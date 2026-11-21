@@ -36,18 +36,24 @@ in the ui-plugins skill.
 - **Who:** thread "I made changes in the conversation and composer…", worktree
   `../halicarnassus-ui-driving`, branch `ui-driving`.
 
-## Next
+### Project Rust code-quality review skills
+Add Claude Code skills under `.claude/skills/` for reviewing the quality of this repo's Rust
+(host and plugins), based on research into existing Rust guidelines and review skills.
+- **Who:** thread "We need to add some local Rust skills for review…", on `main` (new files
+  only).
 
 ### Tell threads which Halicarnassus instance they run in
 A thread didn't know it was running inside the dev bundle (`target/release/Halicarnassus.app`).
-It checked only `/Applications`, decided "no installed copy is running", and ran
-`scripts/install.sh`, which rebuilt the bundle the app was running from. The user wants each
-thread told where its app is running from: bundle path, data dir, version, build (git commit)
-and `hal` path.
-- **Open question:** a short `--append-system-prompt` note conflicts with the earlier decision
-  to keep app knowledge out of always-on prompts (the ui-plugins skill and `hal` instead).
-  Alternatives: `HAL_*` env vars on the CLI (threads already get `HAL_SOCKET`) plus a
-  `hal whoami`.
+It checked only `/Applications` and then ran `scripts/install.sh`, which rebuilt the bundle the
+app was running from.
+- **Decided:** every thread gets a short note in its system prompt saying which instance it is
+  in, plus `HAL_APP`, `HAL_APP_DATA`, `HAL_CLI`, `HAL_VERSION` and `HAL_BUILD` env vars, plus
+  `hal whoami`. The build is stamped by a new `build.rs` (commit, `-dirty`, time).
+  `HAL_DATA_DIR` now wins over an inherited `HAL_SOCKET` in `hal`.
+- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-instance`, branch
+  `instance-info`. Built and tested on an isolated instance; not committed yet.
+
+## Next
 
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
