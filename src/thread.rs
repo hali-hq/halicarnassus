@@ -690,19 +690,23 @@ impl Thread {
             effort: self.effort.clone(),
             permission_mode: self.mode,
             resume: self.session_id.clone(),
-            append_system_prompt: self
-                .plugin_source
-                .as_deref()
-                .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
+            // Which app this is, then (for Customize threads) the plugin brief.
+            append_system_prompt: Some(
+                std::iter::once(crate::instance::prompt())
+                    .chain(
+                        self.plugin_source
+                            .as_deref()
+                            .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            ),
             plugin_dirs: crate::plugins::skill::plugin_dir()
                 .exists()
                 .then(crate::plugins::skill::plugin_dir)
                 .into_iter()
                 .collect(),
-            env: vec![(
-                "HAL_SOCKET".into(),
-                crate::plugins::cli::socket_path().display().to_string(),
-            )],
+            env: crate::instance::env(),
         };
         let (session, mut events) = ClaudeSession::spawn(&config)?;
         self.generation += 1;

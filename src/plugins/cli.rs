@@ -139,6 +139,7 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
 const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
+  hal whoami                        this instance: version, build, app path, data dir
   hal status [id]                   plugins: state, source folder, errors, pending updates
   hal panels                        layouts, panels, and which panel fills each region
   hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
@@ -160,6 +161,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
+        (Some("whoami"), _) => ok(crate::instance::describe()),
         (Some("status"), id) => cx.update(|cx| status(id, cx)),
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {
