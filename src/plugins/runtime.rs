@@ -84,6 +84,8 @@ pub enum Effect {
     SetLayout(String),
     RunCommand(String),
     ReloadPlugin(String),
+    /// Replace the calling plugin's runtime theme overrides.
+    SetTheme(Vec<(String, u32)>),
     SetPluginEnabled(String, bool),
     ClaudeConfigChanged,
     CustomizePlugin(String),

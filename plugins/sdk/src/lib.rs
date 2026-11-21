@@ -244,7 +244,8 @@ impl ManifestBuilder {
         });
         self
     }
-    /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`.
+    /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`. To change
+    /// colors while running, use `host::set_theme` instead.
     pub fn theme(mut self, token: &str, rgba: u32) -> Self {
         self.0.theme.push((token.into(), rgba));
         self

@@ -1,34 +1,34 @@
-//! Terminal colors: the theme's foreground/background/cursor, a 16-color ANSI
-//! palette tuned for the dark theme, the xterm 256-color cube and greys, and
+//! Terminal colors: the theme's foreground/background/cursor and 16 ANSI
+//! colors (`ansi-*` tokens), the xterm 256-color cube and greys, and
 //! truecolor. Colors a program set with OSC 4/10/11 win over all of these.
 
 use alacritty_terminal::{
     term::color::Colors,
     vte::ansi::{Color, NamedColor, Rgb},
 };
+use std::cell::Cell;
+
 use gpui::{Hsla, Rgba};
 
 use crate::ui::theme;
 
-/// The 16 ANSI colors (normal, then bright).
-const ANSI: [u32; 16] = [
-    0x1f1f23, // black
-    0xf87171, // red
-    0x4ade80, // green
-    0xfbbf24, // yellow
-    0x60a5fa, // blue
-    0xc084fc, // magenta
-    0x2dd4bf, // cyan
-    0xd4d4d8, // white
-    0x6b6b76, // bright black
-    0xfca5a5, // bright red
-    0x86efac, // bright green
-    0xfde68a, // bright yellow
-    0x93c5fd, // bright blue
-    0xd8b4fe, // bright magenta
-    0x5eead4, // bright cyan
-    0xfafafa, // bright white
-];
+/// The 16 ANSI colors (normal, then bright): the theme's `ansi-0` …
+/// `ansi-15` tokens, resolved once per theme change (they're read per cell).
+fn ansi(index: u8) -> Hsla {
+    thread_local! {
+        static PALETTE: Cell<Option<(u64, [Hsla; 16])>> = const { Cell::new(None) };
+    }
+    let generation = theme::generation();
+    let palette = PALETTE.with(|cache| match cache.get() {
+        Some((cached, palette)) if cached == generation => palette,
+        _ => {
+            let palette = std::array::from_fn(|i| theme::token(&format!("ansi-{i}")).unwrap_or_else(theme::text));
+            cache.set(Some((generation, palette)));
+            palette
+        }
+    });
+    palette[index as usize & 15]
+}
 
 pub fn foreground() -> Hsla {
     theme::text()
@@ -69,7 +69,7 @@ pub fn to_rgb(color: Hsla) -> Rgb {
 /// An entry of the 256-color table (0–15 ANSI, 16–231 cube, 232–255 greys).
 pub fn indexed(index: u8) -> Hsla {
     match index {
-        0..16 => rgb(ANSI[index as usize]),
+        0..16 => ansi(index),
         16..232 => {
             let i = index - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
@@ -104,8 +104,11 @@ pub fn table(index: usize, overrides: &Colors) -> Hsla {
     }
 }
 
+/// A third of the way toward the background, so dim text recedes on light
+/// themes as well as dark ones.
 fn dim(color: Hsla) -> Hsla {
-    Hsla { l: color.l * 0.66, ..color }
+    let l = color.l + (background().l - color.l) * 0.34;
+    Hsla { l, ..color }
 }
 
 /// Resolve a cell color.
@@ -144,5 +147,16 @@ mod tests {
         assert_eq!(to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)), Rgb { r: 1, g: 2, b: 3 });
         assert_eq!(to_rgb(resolve(&Color::Spec(Rgb { r: 9, g: 8, b: 7 }), &colors)), Rgb { r: 9, g: 8, b: 7 });
         assert_eq!(resolve(&Color::Named(NamedColor::Foreground), &colors), foreground());
+    }
+
+    #[test]
+    fn ansi_follows_the_theme() {
+        let colors = Colors::default();
+        let red = || to_rgb(resolve(&Color::Named(NamedColor::Red), &colors));
+        assert_eq!(red(), Rgb { r: 0xf8, g: 0x71, b: 0x71 });
+        theme::set_overrides(vec![("ansi-1".into(), 0xdc2626ff)]);
+        assert_eq!(red(), Rgb { r: 0xdc, g: 0x26, b: 0x26 });
+        theme::set_overrides(Vec::new());
+        assert_eq!(red(), Rgb { r: 0xf8, g: 0x71, b: 0x71 });
     }
 }
