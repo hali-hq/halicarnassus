@@ -399,6 +399,23 @@ fn with_thread(
     }
 }
 
+/// Sessions and probes pick up a new Claude config folder: idle threads let
+/// go of their process (the next message resumes in the new folder), and
+/// models and slash commands are read again.
+fn claude_config_changed(cx: &mut App) {
+    let state = app_state::get(cx);
+    let threads: Vec<_> = state.read(cx).all_threads().cloned().collect();
+    for thread in threads {
+        thread.update(cx, |t, _| t.claude_config_changed());
+    }
+    crate::project::forget_probes(cx);
+    let active_cwd = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
+    if let Some(cwd) = active_cwd {
+        crate::project::ensure(&cwd, cx);
+    }
+    cx.refresh_windows();
+}
+
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let state = app_state::get(cx);
     for effect in effects {
@@ -513,6 +530,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 });
                 plugins_changed(cx);
             }
+            Effect::ClaudeConfigChanged => claude_config_changed(cx),
             Effect::CustomizePlugin(id) => manager::customize(&id, cx),
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {

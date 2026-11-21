@@ -496,6 +496,19 @@ interface types {
         detail: string,
     }
 
+    /// The Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run
+    /// against: its login, settings, skills and session transcripts.
+    record claude-config-info {
+        /// The folder in use.
+        current: string,
+        /// Chosen in settings; none means `default-dir`.
+        chosen: option<string>,
+        /// Used when nothing is chosen: the app's `$CLAUDE_CONFIG_DIR`, else ~/.claude.
+        default-dir: string,
+        /// Config folders found in the home folder (~/.claude, ~/.claude-work, …).
+        found: list<string>,
+    }
+
     // ---- Processes -------------------------------------------------------------
 
     record spawn-options {
@@ -555,7 +568,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
-        toolchain-info, spawn-options, process-info, process-read-result,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
     };
 
     log: func(message: string);
@@ -647,6 +660,14 @@ interface host {
     install-toolchain: func();
     /// Remove the private toolchain.
     remove-toolchain: func();
+
+    // ---- Settings ---------------------------------------------------------------
+    claude-config: func() -> claude-config-info;
+    /// Choose the Claude config folder (none or "": the default; `~` is
+    /// expanded). It must exist. Threads keep working: a thread's session is
+    /// copied into the new folder when it next resumes. Running turns finish
+    /// in the old one.
+    set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;

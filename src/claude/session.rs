@@ -126,6 +126,7 @@ impl ClaudeSession {
         for dir in &config.plugin_dirs {
             cmd.arg("--plugin-dir").arg(dir);
         }
+        super::config_dir::apply_env(&mut cmd);
         cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
         cmd.current_dir(&config.cwd)
             .stdin(Stdio::piped())
@@ -286,7 +287,9 @@ pub struct InitInfo {
 /// (models, slash commands, version). No API request is made. Blocking.
 pub fn probe(cwd: &Path) -> Result<InitInfo> {
     let bin = find_claude_binary().context("claude CLI not found")?;
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    super::config_dir::apply_env(&mut command);
+    let mut child = command
         .args([
             "-p",
             "--input-format",

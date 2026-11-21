@@ -162,6 +162,12 @@ overlays and regions (`layouts`), modals (`palette`), plugin management (`plugin
   model / effort / permission-mode pickers and a context-window meter
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
   session (`--resume`)
+- **Settings → Claude config folder** (in the Plugins panel, or *Settings…* in ⌘K) picks the
+  `CLAUDE_CONFIG_DIR` sessions run against, e.g. `~/.claude-work` for another account. It's
+  saved in `settings.json` in the data folder. With none chosen, the app's own
+  `$CLAUDE_CONFIG_DIR` is used, else `~/.claude`. Threads survive a switch: each one records the
+  folder its session ran in, and when it resumes under another, the session (transcript,
+  subagents, file history) is copied over. The old folder keeps its copy.
 - Panics are logged to `~/Library/Logs/Halicarnassus/panic.log`
 
 ## Requirements
