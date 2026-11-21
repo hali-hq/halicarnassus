@@ -68,7 +68,7 @@ impl Layouts {
 impl Plugin for Layouts {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Layouts")
-            .description("Classic, focus and split window layouts")
+            .description("Tiling, classic, focus and split window layouts")
             .layout("classic", "Classic", "Sidebar, conversation, and an optional side panel")
             .layout("focus", "Focus", "Just the conversation, centered")
             .layout("split", "Split", "Two conversations side by side")
@@ -96,13 +96,31 @@ impl Plugin for Layouts {
         util::save(self)
     }
 
+    fn on_host_event(&mut self, event: HostEvent) {
+        if !Self::tiling_active(None) {
+            return;
+        }
+        self.load();
+        let changed = match event {
+            HostEvent::FocusChanged(Some(view)) => self.tiling.focus_view(view),
+            // A thread became active without being opened (⌘N, Customize…):
+            // show it, unless a pane already does.
+            HostEvent::ActiveThreadChanged(Some(thread)) => self.tiling.open(&Ref::thread(thread).as_string(), Placement::Auto),
+            _ => false,
+        };
+        if changed {
+            self.save();
+        }
+    }
+
     fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
         match view.surface.as_str() {
             "focus" => self.focus(),
             "split" => self.split(),
             "tiling" => {
-                if self.tiling.sync_aside() {
+                // Both run: each may change the tree.
+                if self.tiling.sync_aside() | self.tiling.pin_followers() {
                     self.save();
                 }
                 self.tiling.render()
@@ -111,9 +129,13 @@ impl Plugin for Layouts {
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.load();
         let action = match event {
+            UiEvent::OpenRequested(request) => {
+                self.open(view, &request);
+                return;
+            }
             UiEvent::Action(a) if a.starts_with("tile-") => {
                 if self.tiling.handle(&UiEvent::Action(a)) {
                     self.save();
@@ -156,6 +178,30 @@ impl Plugin for Layouts {
 }
 
 impl Layouts {
+    fn tiling_active(view: Option<&ViewInfo>) -> bool {
+        match view {
+            Some(view) => view.surface == "tiling",
+            None => host::current_layout() == format!("{ID}/tiling"),
+        }
+    }
+
+    /// Someone called `host::open`.
+    fn open(&mut self, view: Option<&ViewInfo>, request: &OpenRequest) {
+        if Self::tiling_active(view) {
+            if self.tiling.open(&request.reference, request.placement) {
+                self.save();
+            }
+            return;
+        }
+        // Classic, focus and split: a thread becomes the active one, a panel
+        // goes in the side region. Anything else needs tiling.
+        match Ref::parse(&request.reference) {
+            Some(r) if r.kind == Ref::THREAD => host::select_thread(&r.id),
+            Some(r) if r.kind == Ref::PANEL => host::set_region_panel("aside", Some(&r.id)),
+            _ => host::log(&format!("Only the tiling layout can show {}", request.reference)),
+        }
+    }
+
     fn classic(&self) -> El {
         let aside = host::region_panel("aside").is_some();
         div()

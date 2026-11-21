@@ -285,6 +285,31 @@ impl Host for HostState {
         self.effects.push(Effect::CloseModal);
     }
 
+    // ---- What's shown ------------------------------------------------------------
+
+    fn open(&mut self, reference: String, placement: t::Placement) {
+        self.effects.push(Effect::Open(reference, placement));
+    }
+
+    fn views(&mut self) -> Vec<t::ViewEntry> {
+        let cx = self.app();
+        cx.try_global::<super::screen::Screen>()
+            .map(|s| s.views.iter().map(super::screen::ViewRecord::to_wit).collect())
+            .unwrap_or_default()
+    }
+
+    fn focused_view(&mut self) -> Option<u64> {
+        self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
+    }
+
+    fn publish_catalog(&mut self, entries: Vec<t::CatalogEntry>) {
+        self.effects.push(Effect::PublishCatalog(entries));
+    }
+
+    fn catalog(&mut self) -> Vec<t::CatalogItem> {
+        super::screen::catalog(self.app())
+    }
+
     // ---- Layout & plugins --------------------------------------------------------
 
     fn current_layout(&mut self) -> String {

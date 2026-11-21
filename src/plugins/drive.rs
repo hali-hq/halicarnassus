@@ -259,6 +259,9 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
         [(view, a, label)] => {
             let (view, a, label) = (view.clone(), a.clone(), label.clone());
             let name = view_name(view.read(cx));
+            // A real click presses first, which focuses the view (`screen`).
+            let id = view.read(cx).id();
+            super::screen::focus(Some(id), cx);
             view.update(cx, |v, cx| v.fire_action(a.clone(), cx));
             Ok(format!("Clicked {a} ({label}) in {name}."))
         }

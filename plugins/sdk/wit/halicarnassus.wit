@@ -13,6 +13,19 @@
 package hal:plugin@0.1.0;
 
 interface types {
+    // ---- References -------------------------------------------------------------
+
+    /// Names something a pane can show, as "<kind>:<id>" (split at the first
+    /// `:`). Built-in kinds:
+    /// - `thread:<id>`: a conversation
+    /// - `file:<absolute path>`: a file
+    /// - `terminal:<id>`: a terminal
+    /// - `panel:<plugin-id>/<panel>`: a fixed panel, mounted as it is
+    /// A plugin's own kinds start with its id: `me.todo:42`. The host resolves
+    /// `panel:` itself and any other kind to the panel that declared it can
+    /// show it (`manifest.viewers`).
+    type reference = string;
+
     // ---- Styling ------------------------------------------------------------
 
     /// A theme token (`accent`, `surface`, `text-muted`, …; see the docs) or a
@@ -118,6 +131,12 @@ interface types {
         /// Accepts your `drag`s: you get `ui-event::dropped`. The host
         /// highlights the edge (or center) under the pointer while hovering.
         drop,
+        /// The node can be dragged onto any plugin's `drop-reference` targets;
+        /// `action` is the `reference` it carries. A `tooltip` labels the drag.
+        drag-reference,
+        /// Accepts `drag-reference`s from any plugin (yours included): you
+        /// get `ui-event::reference-dropped`, with the reference as `payload`.
+        drop-reference,
     }
 
     record handler {
@@ -155,12 +174,19 @@ interface types {
     }
 
     record slot-spec {
-        /// A region name. The user can assign any panel to a region; if they
-        /// haven't, `fallback` (a qualified panel name `plugin-id/panel`) is used.
-        region: string,
-        fallback: option<string>,
+        /// What to show. `panel:<plugin-id>/<panel>` mounts that panel; any
+        /// other kind mounts the panel that declared it shows that kind,
+        /// which reads it from `view-info.reference`. Empty: nothing.
+        show: reference,
+        /// Names this slot within your view (keep it stable, e.g. "pane-3").
+        /// Reported as `view-entry.slot`, so you can tell which of your slots
+        /// a view is in.
+        id: string,
         /// Passed to the panel as `view-info.props`.
         props: string,
+        /// Legacy: a region name. If the user assigned a panel to it, that
+        /// panel is shown instead of `show`. Regions are going away.
+        region: option<string>,
     }
 
     enum overlay-anchor { below-left, below-right, above-left, above-right }
@@ -264,6 +290,57 @@ interface types {
         surface: string,
         /// From the slot that mounted it.
         props: string,
+        /// What the slot asked to show: for a panel that shows a kind of
+        /// reference (`manifest.viewers`), the thing to show. Otherwise
+        /// `panel:<plugin-id>/<surface>`, or empty for layouts and modals.
+        reference: reference,
+    }
+
+    /// Where `open` should put something. The layout decides what that means.
+    enum placement {
+        /// Show it where it's already shown, else in the pane last used.
+        auto,
+        /// In the pane last used, even if it's shown elsewhere.
+        replace,
+        /// In a new pane beside the one last used.
+        beside,
+    }
+
+    record open-request {
+        reference: reference,
+        placement: placement,
+        /// The plugin that asked.
+        %from: string,
+    }
+
+    /// A view on screen (see `host.views`).
+    record view-entry {
+        id: u64,
+        /// The plugin rendering it, and which of its panels or layouts.
+        plugin: string,
+        surface: string,
+        reference: reference,
+        props: string,
+        /// The view whose slot mounted it; none for the layout and the modal.
+        parent: option<u64>,
+        /// That slot's `id`: "layout" and "modal" for the top-level views.
+        slot: string,
+    }
+
+    /// Something a pane can show, listed in the catalog (`publish-catalog`).
+    record catalog-entry {
+        reference: reference,
+        title: string,
+        /// A built-in icon name.
+        icon: option<string>,
+        /// A second line: a folder, a status…
+        detail: option<string>,
+    }
+
+    record catalog-item {
+        /// The plugin that published it ("hal" for the host's own: threads and panels).
+        plugin: string,
+        entry: catalog-entry,
     }
 
     record input-state {
@@ -305,6 +382,12 @@ interface types {
         dropped(drop-info),
         /// The user finished dragging a split's divider: (split id, sizes).
         split-resized(tuple<string, list<f32>>),
+        /// Layouts: someone called `open`. Show the reference somewhere
+        /// (`view` is the layout's view).
+        open-requested(open-request),
+        /// A `drag-reference` landed on one of your `drop-reference` targets;
+        /// `payload` is the reference.
+        reference-dropped(drop-info),
     }
 
     variant host-event {
@@ -322,6 +405,13 @@ interface types {
         process-exited(tuple<string, option<s32>>),
         /// A PTY process set its window title (OSC 0/2): (id, title).
         process-title(tuple<string, string>),
+        /// What's on screen changed: views were mounted or unmounted, or
+        /// what one shows changed. Read it with `views`.
+        views-changed,
+        /// The user moved focus to another view (or none): `focused-view`.
+        focus-changed(option<u64>),
+        /// A plugin published a new catalog, or threads or panels changed.
+        catalog-changed,
     }
 
     // ---- Manifest ------------------------------------------------------------
@@ -330,6 +420,14 @@ interface types {
         name: string,
         title: string,
         description: string,
+    }
+
+    /// A kind of reference a plugin can show, and the panel that shows it.
+    record viewer-info {
+        /// The part of the reference before `:`, e.g. "thread".
+        kind: string,
+        /// One of your panels. It's mounted with `view-info.reference` set.
+        panel: string,
     }
 
     record command-info {
@@ -354,6 +452,8 @@ interface types {
         /// Powers beyond the sandbox, which the user approves once per plugin.
         /// Known: "process" (spawn processes and terminals, as the user).
         capabilities: list<string>,
+        /// The kinds of reference your panels show (`thread`, `file`, …).
+        viewers: list<viewer-info>,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -663,7 +763,7 @@ interface host {
         attachment, project, thread-summary, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
-        file-info,
+        file-info, reference, placement, view-entry, catalog-entry, catalog-item,
     };
 
     log: func(message: string);
@@ -731,6 +831,24 @@ interface host {
     /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything.
     open-modal: func(panel: string, props: string);
     close-modal: func();
+
+    // ---- What's shown --------------------------------------------------------
+    /// Ask for something to be shown. The current layout decides where
+    /// (`ui-event::open-requested`); the tiling layout reveals a pane that
+    /// already shows it, else uses the pane you last used.
+    open: func(reference: reference, placement: placement);
+    /// Every view on screen as of the last frame: layout, modal, and every
+    /// panel mounted in a slot, with what it shows and where. Changes arrive
+    /// as `host-event::views-changed`.
+    views: func() -> list<view-entry>;
+    /// The view the user last clicked in or typed into (the innermost one).
+    /// Changes arrive as `host-event::focus-changed`.
+    focused-view: func() -> option<u64>;
+    /// Replace your entries in the catalog of things a pane can show, e.g.
+    /// one per terminal or open file. Publish again whenever they change.
+    publish-catalog: func(entries: list<catalog-entry>);
+    /// Everyone's catalog entries, the host's threads and panels first.
+    catalog: func() -> list<catalog-item>;
 
     // ---- Layout & plugins -----------------------------------------------------
     current-layout: func() -> string;

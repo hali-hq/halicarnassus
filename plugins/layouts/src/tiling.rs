@@ -1,10 +1,14 @@
 //! The tiling layout: panes split as deep as you like, in any direction.
 //!
-//! Each pane shows a conversation (header, transcript and composer, following
-//! the active thread or pinned to one) or any plugin's panel. Drag a pane's
-//! grip onto another pane's edge to move it there, or onto its center to swap
-//! the two; drag a divider to resize; use the pane's buttons and menu to split,
-//! close or change what it shows.
+//! Each pane shows a reference: `thread:<id>` (a conversation), `panel:<id>`
+//! (any plugin's panel), or anything else a plugin can show (`file:`,
+//! `terminal:`…). Drag a pane's grip onto another pane's edge to move it
+//! there, or onto its center to swap the two; drag a divider to resize; use the
+//! pane's buttons and menu to split, close or change what it shows.
+//!
+//! `open` requests land here: a pane that already shows the reference is
+//! focused; otherwise it replaces what the last used pane shows (never a
+//! fixed panel such as the sidebar), else it gets a new pane.
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -13,28 +17,34 @@ use hal_sdk::{
 
 use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
 
-const SIDEBAR: &str = "hal.sidebar/threads";
+const SIDEBAR: &str = "panel:hal.sidebar/threads";
 const HEADER: &str = "hal.conversation/header";
-const TRANSCRIPT: &str = "hal.conversation/transcript";
-const COMPOSER: &str = "hal.composer/composer";
+/// Panels that only make sense as part of a conversation pane.
+const CONVERSATION_PARTS: [&str; 4] =
+    ["hal.conversation/header", "hal.conversation/transcript", "hal.conversation/thread", "hal.composer/composer"];
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
 const MIN_PANE: f32 = 160.;
 /// The region plugins put their panel in to be shown beside the conversation.
 const ASIDE: &str = "aside";
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Content {
-    /// A thread's header, transcript and composer; `None` follows the active thread.
-    Conversation(Option<String>),
-    /// Any plugin's panel ("<plugin-id>/<panel>").
-    Panel(String),
-}
-
 #[derive(Clone, Debug)]
 pub struct Pane {
     pub id: u32,
-    pub content: Content,
+    /// What it shows: a reference (`thread:<id>`, `panel:<plugin>/<panel>`, …).
+    /// `thread:` with no id stands for the active thread until it's pinned.
+    pub show: String,
+}
+
+impl Pane {
+    fn new(id: u32, show: impl Into<String>) -> Self {
+        Pane { id, show: show.into() }
+    }
+
+    /// A fixed panel (the sidebar, the file tree…): `open` never replaces it.
+    fn is_fixed(&self) -> bool {
+        self.show.starts_with("panel:")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +63,8 @@ pub struct Tiling {
     next_id: u32,
     /// The pane commands act on: the last one the user touched.
     focused: u32,
+    /// Panes by when they were last focused, most recent first.
+    recent: Vec<u32>,
     /// The pane whose menu is open.
     menu: Option<u32>,
     /// The pane whose header is under the pointer (its buttons show).
@@ -70,13 +82,11 @@ impl Default for Tiling {
                 id: 1,
                 axis: Axis::Horizontal,
                 sizes: vec![0.2, 0.8],
-                children: vec![
-                    Tile::Pane(Pane { id: 2, content: Content::Panel(SIDEBAR.into()) }),
-                    Tile::Pane(Pane { id: 3, content: Content::Conversation(None) }),
-                ],
+                children: vec![Tile::Pane(Pane::new(2, SIDEBAR)), Tile::Pane(Pane::new(3, "thread:"))],
             },
             next_id: 4,
             focused: 3,
+            recent: vec![3],
             menu: None,
             hovered: None,
             aside: None,
@@ -185,7 +195,7 @@ impl Tile {
     fn insert(&mut self, target: u32, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) -> bool {
         match self {
             Tile::Pane(p) if p.id == target => {
-                let old = std::mem::replace(self, Tile::Pane(Pane { id: 0, content: Content::Conversation(None) }));
+                let old = std::mem::replace(self, Tile::Pane(Pane::new(0, "")));
                 *self = beside(old, pane, axis, before, next_id);
                 true
             }
@@ -251,6 +261,126 @@ impl Tiling {
         ids[0]
     }
 
+    fn pane_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        ids
+    }
+
+    /// Make `pane` the one commands and `open` act on.
+    fn focus(&mut self, pane: u32) {
+        self.focused = pane;
+        self.recent.retain(|&id| id != pane);
+        self.recent.insert(0, pane);
+        self.recent.truncate(32);
+    }
+
+    /// Where `open` puts something: the pane used last that isn't a fixed
+    /// panel, else the first such pane.
+    fn target_pane(&self) -> Option<u32> {
+        let usable = |id: &u32| self.root.pane(*id).is_some_and(|p| !p.is_fixed());
+        self.recent.iter().copied().find(usable).or_else(|| self.pane_ids().into_iter().find(usable))
+    }
+
+    /// The pane showing `reference`, the one used most recently if several do.
+    fn showing(&self, reference: &str) -> Option<u32> {
+        let ids = self.pane_ids();
+        let shows = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show == reference);
+        self.recent.iter().copied().find(|id| ids.contains(id) && shows(id)).or_else(|| ids.into_iter().find(shows))
+    }
+
+    /// Show `reference` (an `open` request). Returns whether the tree changed.
+    /// An opened thread becomes the active one.
+    pub fn open(&mut self, reference: &str, placement: Placement) -> bool {
+        let changed = self.place(reference, placement);
+        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        changed
+    }
+
+    fn place(&mut self, reference: &str, placement: Placement) -> bool {
+        if placement == Placement::Auto
+            && let Some(id) = self.showing(reference)
+        {
+            let changed = self.focused != id;
+            self.focus(id);
+            return changed;
+        }
+        match (placement, self.target_pane()) {
+            (Placement::Auto | Placement::Replace, Some(id)) => {
+                if let Some(pane) = self.root.pane_mut(id) {
+                    pane.show = reference.to_owned();
+                }
+                self.focus(id);
+            }
+            // Beside the pane used last, or beside the focused one (the
+            // sidebar, say) when every pane is a fixed panel.
+            (_, target) => {
+                let beside = target.unwrap_or_else(|| self.focused());
+                let pane = Pane::new(self.next_id, reference);
+                self.next_id += 1;
+                let id = pane.id;
+                if self.root.insert(beside, pane, Axis::Horizontal, false, &mut self.next_id) {
+                    self.focus(id);
+                }
+            }
+        }
+        true
+    }
+
+    /// The user focused view `view` (`host::focused_view`): focus the pane
+    /// it's in, if it's one of ours. Returns whether that changed anything.
+    pub fn focus_view(&mut self, view: u64) -> bool {
+        let views = host::views();
+        let mut at = views.iter().find(|v| v.id == view);
+        while let Some(v) = at {
+            let parent = v.parent.and_then(|p| views.iter().find(|w| w.id == p));
+            if let Some(layout) = parent
+                && layout.slot == "layout"
+                && layout.plugin == crate::ID
+            {
+                let pane = v.slot.strip_prefix("pane-").and_then(|s| s.split('/').next()).and_then(|s| s.parse().ok());
+                let Some(id) = pane.filter(|id| self.root.pane(*id).is_some()) else {
+                    return false;
+                };
+                let changed = self.focused != id || self.recent.first() != Some(&id);
+                self.focus(id);
+                // A click in a conversation's header lands outside its
+                // `thread:` view, so the host can't tell; say it here.
+                if let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
+                    && !thread.is_empty()
+                    && host::active_thread().as_deref() != Some(thread)
+                {
+                    host::select_thread(thread);
+                }
+                return changed;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    /// Pin panes that stand for the active thread (`thread:` without an id)
+    /// to it. Returns whether any changed.
+    pub fn pin_followers(&mut self) -> bool {
+        let Some(active) = host::active_thread() else {
+            return false;
+        };
+        let mut changed = false;
+        for id in self.pane_ids() {
+            if let Some(pane) = self.root.pane_mut(id)
+                && pane.show == "thread:"
+            {
+                pane.show = format!("thread:{active}");
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn split_focused(&mut self, axis: Axis) {
         self.split(self.focused(), axis);
     }
@@ -265,34 +395,32 @@ impl Tiling {
 
     fn split(&mut self, target: u32, axis: Axis) {
         // A new pane shows the most recent thread not already on screen.
-        let shown: Vec<Option<String>> = {
-            let mut ids = Vec::new();
-            self.root.pane_ids(&mut ids);
-            ids.iter()
-                .filter_map(|id| match &self.root.pane(*id)?.content {
-                    Content::Conversation(t) => Some(t.clone().or_else(host::active_thread)),
-                    Content::Panel(_) => None,
-                })
-                .collect()
-        };
+        let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
         let mut threads = host::threads();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let thread = threads.into_iter().map(|t| t.id).find(|id| !shown.contains(&Some(id.clone())));
-        let pane = Pane { id: self.next_id, content: Content::Conversation(thread) };
+        let thread = threads
+            .into_iter()
+            .map(|t| format!("thread:{}", t.id))
+            .find(|r| !shown.contains(r))
+            .unwrap_or_else(|| "thread:".into());
+        let pane = Pane::new(self.next_id, thread);
         self.next_id += 1;
         let new_id = pane.id;
         if self.root.insert(target, pane, axis, false, &mut self.next_id) {
-            self.focused = new_id;
+            self.focus(new_id);
         }
     }
 
     fn close(&mut self, pane: u32) {
-        let mut order = Vec::new();
-        self.root.pane_ids(&mut order);
-        if self.root.take(pane).is_some() && self.focused == pane {
-            // Focus the pane before it in reading order (or after, if it was first).
-            let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
-            self.focused = if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
+        let order = self.pane_ids();
+        if self.root.take(pane).is_some() {
+            self.recent.retain(|&id| id != pane);
+            if self.focused == pane {
+                // Focus the pane used before it, else the one before it in reading order.
+                let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
+                let before = if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
+                self.focused = self.recent.first().copied().unwrap_or(before);
+            }
         }
     }
 
@@ -303,10 +431,10 @@ impl Tiling {
         let (axis, before) = match edge {
             DropEdge::Center => {
                 // Swap what the two panes show.
-                let a = self.root.pane(source).unwrap().content.clone();
-                let b = std::mem::replace(&mut self.root.pane_mut(target).unwrap().content, a);
-                self.root.pane_mut(source).unwrap().content = b;
-                self.focused = target;
+                let a = self.root.pane(source).unwrap().show.clone();
+                let b = std::mem::replace(&mut self.root.pane_mut(target).unwrap().show, a);
+                self.root.pane_mut(source).unwrap().show = b;
+                self.focus(target);
                 return;
             }
             DropEdge::Left => (Axis::Horizontal, true),
@@ -316,7 +444,7 @@ impl Tiling {
         };
         if let Some(pane) = self.root.take(source) {
             self.root.insert(target, pane, axis, before, &mut self.next_id);
-            self.focused = source;
+            self.focus(source);
         }
     }
 
@@ -344,10 +472,8 @@ impl Tiling {
             return false;
         }
         if let Some(old) = self.aside.take() {
-            let mut ids = Vec::new();
-            self.root.pane_ids(&mut ids);
-            for id in ids {
-                if self.root.pane(id).is_some_and(|p| p.content == Content::Panel(old.clone())) {
+            for id in self.pane_ids() {
+                if self.root.pane(id).is_some_and(|p| p.show == format!("panel:{old}")) {
                     self.root.take(id);
                 }
             }
@@ -355,20 +481,18 @@ impl Tiling {
         if let Some(panel) = &wanted
             && !self.shows(panel)
         {
-            let pane = Pane { id: self.next_id, content: Content::Panel(panel.clone()) };
+            let pane = Pane::new(self.next_id, format!("panel:{panel}"));
             self.next_id += 1;
-            self.focused = pane.id;
+            self.focus(pane.id);
             self.dock_right(pane);
         }
         self.aside = wanted;
         true
     }
 
+    /// Whether a pane shows this panel ("<plugin-id>/<panel>").
     fn shows(&self, panel: &str) -> bool {
-        let mut ids = Vec::new();
-        self.root.pane_ids(&mut ids);
-        ids.iter()
-            .any(|id| self.root.pane(*id).is_some_and(|p| p.content == Content::Panel(panel.to_owned())))
+        self.showing(&format!("panel:{panel}")).is_some()
     }
 
     /// Add a pane along the window's right edge, a bit under a third wide.
@@ -383,7 +507,7 @@ impl Tiling {
                 children.push(Tile::Pane(pane));
             }
             root => {
-                let old = std::mem::replace(root, Tile::Pane(Pane { id: 0, content: Content::Conversation(None) }));
+                let old = std::mem::replace(root, Tile::Pane(Pane::new(0, "")));
                 let id = self.next_id;
                 self.next_id += 1;
                 self.root = Tile::Split {
@@ -436,7 +560,7 @@ impl Tiling {
             }
             ("tile-menu", Some(id)) => {
                 self.menu = if self.menu == Some(id) { None } else { Some(id) };
-                self.focused = id;
+                self.focus(id);
                 false
             }
             ("tile-split-right", Some(id)) => {
@@ -454,18 +578,12 @@ impl Tiling {
                 self.close(id);
                 true
             }
-            ("tile-show", Some(id)) => {
+            ("tile-show", Some(id)) if !rest.is_empty() => {
                 self.menu = None;
-                self.focused = id;
-                let content = match rest.split_at_checked(1) {
-                    Some(("a", _)) => Content::Conversation(None),
-                    Some(("t", thread)) => Content::Conversation(Some(thread.to_owned())),
-                    Some(("p", panel)) => Content::Panel(panel.to_owned()),
-                    _ => return false,
-                };
+                self.focus(id);
                 match self.root.pane_mut(id) {
                     Some(pane) => {
-                        pane.content = content;
+                        pane.show = rest.to_owned();
                         true
                     }
                     None => false,
@@ -479,21 +597,28 @@ impl Tiling {
 // ---- Rendering ---------------------------------------------------------------------------
 
 struct Ctx {
-    threads: Vec<ThreadSummary>,
-    panels: Vec<SurfaceRef>,
+    /// Everything a pane can show (threads first, most recent first).
+    catalog: Vec<CatalogItem>,
     panes: usize,
     focused: u32,
 }
 
+impl Ctx {
+    fn title(&self, reference: &str) -> String {
+        if let Some(item) = self.catalog.iter().find(|i| i.entry.reference == reference) {
+            return item.entry.title.clone();
+        }
+        match Ref::parse(reference) {
+            // A file or folder: its last component.
+            Some(r) => r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned(),
+            None => reference.to_owned(),
+        }
+    }
+}
+
 impl Tiling {
     pub fn render(&self) -> El {
-        let mut threads = host::threads();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let panels = host::surfaces()
-            .into_iter()
-            .filter(|s| !s.is_layout && ![HEADER, TRANSCRIPT, COMPOSER].contains(&s.id.as_str()))
-            .collect();
-        let cx = Ctx { threads, panels, panes: self.pane_count(), focused: self.focused() };
+        let cx = Ctx { catalog: host::catalog(), panes: self.pane_count(), focused: self.focused() };
         div().size_full().child(self.tile(&self.root, true, true, &cx))
     }
 
@@ -515,55 +640,37 @@ impl Tiling {
 
     fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
-        let thread = match &pane.content {
-            Content::Conversation(Some(t)) => props(&[("thread", t)]),
-            _ => "{}".to_owned(),
-        };
-        let body = match &pane.content {
-            Content::Conversation(_) => div()
-                .flex_1()
-                .min_h_0()
-                .flex_col()
-                .child(div().flex_1().min_h_0().child(slot(
-                    &format!("tile-{id}/transcript"),
-                    Some(TRANSCRIPT),
-                    thread.clone(),
-                )))
-                .child(div().flex_none().child(slot(&format!("tile-{id}/composer"), Some(COMPOSER), thread.clone()))),
-            Content::Panel(panel) => div()
-                .flex_1()
-                .min_h_0()
-                .child(slot(&format!("tile-{id}"), Some(panel), "{}")),
-        };
-        let sidebarish = matches!(&pane.content, Content::Panel(p) if p == SIDEBAR);
+        let sidebarish = pane.show == SIDEBAR;
         div()
             .size_full()
             .flex_col()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
-            .child(self.header(pane, &thread, top, left, cx))
-            .child(body)
+            .child(self.header(pane, top, left, cx))
+            .child(div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}")))
     }
 
-    fn header(&self, pane: &Pane, thread_props: &str, top: bool, left: bool, cx: &Ctx) -> El {
+    fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let focused = cx.panes > 1 && cx.focused == id;
         // Buttons only while hovered (or the menu is open), so narrow panes keep their title.
         let tools = self.hovered == Some(id) || self.menu == Some(id);
-        let title = match &pane.content {
-            Content::Conversation(_) => div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(slot(&format!("tile-{id}/header"), Some(HEADER), thread_props.to_owned())),
-            Content::Panel(panel) => div()
+        let thread = pane.show.strip_prefix("thread:");
+        let title = match thread {
+            // A conversation's header: title, status, model…
+            Some(thread) => div().flex_1().min_w_0().h_full().child(mount(
+                Ref::panel(HEADER),
+                format!("pane-{id}/header"),
+                if thread.is_empty() { "{}".to_owned() } else { props(&[("thread", thread)]) },
+            )),
+            None => div()
                 .flex_1()
                 .min_w_0()
                 .text_sm()
                 .medium()
                 .text_color("text-muted")
                 .truncate()
-                .child(panel_title(panel, cx)),
+                .child(cx.title(&pane.show)),
         };
         div()
             .h(if top { TITLEBAR_H } else { PANE_HEADER_H })
@@ -574,7 +681,7 @@ impl Tiling {
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(8.)
             .border_b(1.)
-            .border_color("border")
+            .border_color(if focused { "accent" } else { "border" })
             .when(top, |d| d.window_drag())
             .on_hover(action("tile-hover", id))
             .child(
@@ -663,7 +770,6 @@ impl Tiling {
                 .text_color("text-faint")
                 .child(label.to_owned())
         };
-        let show = |code: String| format!("tile-show:{id}:{code}");
         let mut menu = overlay(OverlayAnchor::BelowRight)
             .on_click_outside("tile-close-menu")
             .id(format!("tile-menu-{id}"))
@@ -679,27 +785,31 @@ impl Tiling {
             .shadow()
             .flex_col()
             .child(item("Split right".into(), false, action("tile-split-right", id)))
-            .child(item("Split down".into(), false, action("tile-split-down", id)))
-            .child(heading("Conversation"))
-            .child(item(
-                "Active thread".into(),
-                pane.content == Content::Conversation(None),
-                show("a".into()),
-            ));
-        for t in cx.threads.iter().take(15) {
-            menu = menu.child(item(
-                t.title.clone().unwrap_or_else(|| "New thread".into()),
-                pane.content == Content::Conversation(Some(t.id.clone())),
-                show(format!("t{}", t.id)),
-            ));
-        }
-        menu = menu.child(heading("Panels"));
-        for p in &cx.panels {
-            menu = menu.child(item(
-                p.title.clone(),
-                pane.content == Content::Panel(p.id.clone()),
-                show(format!("p{}", p.id)),
-            ));
+            .child(item("Split down".into(), false, action("tile-split-down", id)));
+        // Threads (the 15 most recent), then panels, then what plugins published.
+        let kind = |i: &&CatalogItem| Ref::parse(&i.entry.reference).map(|r| r.kind).unwrap_or_default();
+        let shown = |i: &CatalogItem| {
+            !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
+        };
+        let sections: [(&str, Box<dyn Fn(&&CatalogItem) -> bool>, usize); 3] = [
+            ("Conversations", Box::new(|i| kind(i) == Ref::THREAD), 15),
+            ("Panels", Box::new(|i| kind(i) == Ref::PANEL), usize::MAX),
+            ("Open", Box::new(|i| ![Ref::THREAD, Ref::PANEL].contains(&kind(i).as_str())), usize::MAX),
+        ];
+        for (title, matches, limit) in sections {
+            let items: Vec<&CatalogItem> = cx.catalog.iter().filter(|i| matches(i) && shown(i)).take(limit).collect();
+            if items.is_empty() {
+                continue;
+            }
+            menu = menu.child(heading(title));
+            for i in items {
+                let reference = &i.entry.reference;
+                menu = menu.child(item(
+                    i.entry.title.clone(),
+                    pane.show == *reference,
+                    format!("tile-show:{id}:{reference}"),
+                ));
+            }
         }
         if cx.panes > 1 {
             menu = menu
@@ -710,14 +820,6 @@ impl Tiling {
     }
 }
 
-fn panel_title(panel: &str, cx: &Ctx) -> String {
-    cx.panels
-        .iter()
-        .find(|p| p.id == panel)
-        .map(|p| p.title.clone())
-        .unwrap_or_else(|| panel.to_owned())
-}
-
 // ---- Saving --------------------------------------------------------------------------------
 
 impl Persist for Tile {
@@ -726,14 +828,7 @@ impl Persist for Tile {
         match self {
             Tile::Pane(p) => {
                 map.insert("pane".into(), p.id.to_json());
-                match &p.content {
-                    Content::Conversation(thread) => {
-                        map.insert("conversation".into(), thread.to_json());
-                    }
-                    Content::Panel(panel) => {
-                        map.insert("panel".into(), panel.to_json());
-                    }
-                }
+                map.insert("show".into(), p.show.to_json());
             }
             Tile::Split { id, axis, sizes, children } => {
                 map.insert("split".into(), id.to_json());
@@ -748,12 +843,18 @@ impl Persist for Tile {
 
     fn from_json(value: &Value) -> Option<Self> {
         if let Some(id) = value.get("pane").and_then(u32::from_json) {
-            let content = match (value.get("panel").and_then(String::from_json), value.get("conversation")) {
-                (Some(panel), _) => Content::Panel(panel),
-                (None, Some(thread)) => Content::Conversation(Option::<String>::from_json(thread)?),
-                (None, None) => return None,
+            let show = match (
+                value.get("show").and_then(String::from_json),
+                value.get("panel").and_then(String::from_json),
+                value.get("conversation"),
+            ) {
+                (Some(show), _, _) => show,
+                // Saved before panes held references.
+                (None, Some(panel), _) => format!("panel:{panel}"),
+                (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
+                (None, None, None) => return None,
             };
-            return Some(Tile::Pane(Pane { id, content }));
+            return Some(Tile::Pane(Pane { id, show }));
         }
         let id = value.get("split").and_then(u32::from_json)?;
         let axis = match value.get("axis")?.as_str()? {
@@ -783,6 +884,7 @@ impl Persist for Tiling {
         let mut map = std::collections::BTreeMap::new();
         map.insert("root".into(), self.root.to_json());
         map.insert("focused".into(), self.focused.to_json());
+        map.insert("recent".into(), self.recent.to_json());
         map.insert("aside".into(), self.aside.to_json());
         Value::Object(map)
     }
@@ -798,9 +900,11 @@ impl Persist for Tiling {
         if ids.len() != count {
             return None;
         }
+        let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
             next_id: root.max_id() + 1,
-            focused: value.get("focused").and_then(u32::from_json).unwrap_or(0),
+            focused,
+            recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
             hovered: None,
@@ -820,7 +924,7 @@ mod tests {
     }
 
     fn conv(id: u32) -> Pane {
-        Pane { id, content: Content::Conversation(None) }
+        Pane::new(id, format!("thread:t{id}"))
     }
 
     #[test]
@@ -871,7 +975,7 @@ mod tests {
         assert_eq!(ids(&t), vec![3, 10, 2]);
         // Swap 3 and 2's contents.
         t.drop_pane(3, 2, DropEdge::Center);
-        assert_eq!(t.root.pane(3).unwrap().content, Content::Panel(SIDEBAR.into()));
+        assert_eq!(t.root.pane(3).unwrap().show, SIDEBAR);
     }
 
     #[test]
@@ -896,10 +1000,55 @@ mod tests {
         let mut t = Tiling::default();
         let mut next = t.next_id;
         t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
-        t.root.pane_mut(10).unwrap().content = Content::Conversation(Some("abc".into()));
+        t.root.pane_mut(10).unwrap().show = "thread:abc".into();
         let back = Tiling::from_json(&Value::parse(&t.to_json().to_string()).unwrap()).unwrap();
         assert_eq!(ids(&back), ids(&t));
-        assert_eq!(back.root.pane(10).unwrap().content, Content::Conversation(Some("abc".into())));
+        assert_eq!(back.root.pane(10).unwrap().show, "thread:abc");
         assert!(back.next_id > 10);
+    }
+
+    #[test]
+    fn reads_tiles_saved_before_references() {
+        let old = r#"{"root":{"split":1,"axis":"horizontal","sizes":[0.2,0.8],"children":[
+            {"pane":2,"panel":"hal.sidebar/threads"},{"pane":3,"conversation":null},{"pane":4,"conversation":"abc"}]},
+            "focused":4}"#;
+        let t = Tiling::from_json(&Value::parse(old).unwrap()).unwrap();
+        let shows: Vec<String> = ids(&t).iter().map(|id| t.root.pane(*id).unwrap().show.clone()).collect();
+        assert_eq!(shows, ["panel:hal.sidebar/threads", "thread:", "thread:abc"]);
+        assert_eq!(t.recent, [4]);
+    }
+
+    #[test]
+    fn open_reveals_replaces_or_splits() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.focus(10);
+        t.focus(3);
+        // Already shown: focus it, nothing moves.
+        assert!(t.place("thread:t10", Placement::Auto));
+        assert_eq!((t.focused, ids(&t).len()), (10, 3));
+        // Not shown: replaces the pane used last.
+        t.place("file:/a.rs", Placement::Auto);
+        assert_eq!(t.root.pane(10).unwrap().show, "file:/a.rs");
+        // Never the sidebar, even when it was used last.
+        t.focus(2);
+        t.place("thread:x", Placement::Replace);
+        assert_eq!(t.root.pane(2).unwrap().show, SIDEBAR);
+        assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
+        // Beside: a new pane next to the one used last.
+        t.place("thread:y", Placement::Beside);
+        assert_eq!(ids(&t).len(), 4);
+        assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:y");
+    }
+
+    #[test]
+    fn open_with_only_fixed_panels_splits() {
+        let mut t = Tiling::default();
+        t.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+        t.place("thread:x", Placement::Auto);
+        assert_eq!(ids(&t).len(), 3);
+        assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:x");
     }
 }

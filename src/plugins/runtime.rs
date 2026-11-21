@@ -93,6 +93,10 @@ pub enum Effect {
     RequestCapability(String),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
+    /// Show a reference; the layout decides where.
+    Open(String, t::Placement),
+    /// Replace the plugin's catalog entries.
+    PublishCatalog(Vec<t::CatalogEntry>),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

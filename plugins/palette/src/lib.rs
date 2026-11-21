@@ -103,7 +103,7 @@ impl Palette {
         host::close_modal();
         match target {
             Target::Command(id) => host::run_command(&id),
-            Target::Thread(id) => host::select_thread(&id),
+            Target::Thread(id) => host::open(&Ref::thread(id).as_string(), Placement::Auto),
             Target::Layout(id) => host::set_layout(&id),
             Target::Plugins => host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}"),
         }

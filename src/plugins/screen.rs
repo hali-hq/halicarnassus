@@ -1,0 +1,231 @@
+//! What's on screen, kept by the host so any plugin can read the current
+//! picture (after a hot reload, a crash or `hal restart` too):
+//!
+//! - every mounted plugin view: what it shows (its reference), and which view's
+//!   slot mounted it. Rebuilt each frame from the views that rendered;
+//! - which view has focus: the innermost one the user last pressed the mouse
+//!   in, or whose input got keyboard focus. The active thread follows it;
+//! - the catalog of things panes can show, as plugins publish it.
+//!
+//! Changes reach plugins as `views-changed`, `focus-changed` and
+//! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
+
+use std::collections::BTreeMap;
+
+use gpui::{App, Global, Window};
+
+use super::{
+    registry::{self, PluginRegistry},
+    runtime::t,
+};
+use crate::app_state;
+
+/// One mounted view (see `t::ViewEntry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewRecord {
+    pub id: u64,
+    pub plugin: String,
+    pub surface: String,
+    pub reference: String,
+    pub props: String,
+    pub parent: Option<u64>,
+    pub slot: String,
+}
+
+impl ViewRecord {
+    pub fn to_wit(&self) -> t::ViewEntry {
+        t::ViewEntry {
+            id: self.id,
+            plugin: self.plugin.clone(),
+            surface: self.surface.clone(),
+            reference: self.reference.clone(),
+            props: self.props.clone(),
+            parent: self.parent,
+            slot: self.slot.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Screen {
+    /// Views that rendered in the frame being drawn.
+    drawing: Vec<ViewRecord>,
+    /// As of the last finished frame: what `views` returns.
+    pub views: Vec<ViewRecord>,
+    pub focused: Option<u64>,
+    /// Set by the views under a mouse press, outermost first, so the
+    /// innermost one wins; committed once the press has been dispatched.
+    pending_focus: Option<u64>,
+    /// Entries plugins published, by plugin id.
+    pub catalogs: BTreeMap<String, Vec<t::CatalogEntry>>,
+}
+
+impl Global for Screen {}
+
+/// The window's root is about to render: start collecting views, and compare
+/// them with the last frame's once this one is drawn.
+pub fn begin_frame(window: &Window, cx: &mut App) {
+    cx.default_global::<Screen>().drawing.clear();
+    window.defer(cx, |_, cx| end_frame(cx));
+}
+
+/// A view rendered this frame.
+pub fn record(view: ViewRecord, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    // A view renders once per frame; a second time means a fresh frame began
+    // without `begin_frame` (it shouldn't, but don't list it twice).
+    screen.drawing.retain(|v| v.id != view.id);
+    screen.drawing.push(view);
+}
+
+fn end_frame(cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    if screen.drawing == screen.views {
+        return;
+    }
+    screen.views = screen.drawing.clone();
+    registry::broadcast(t::HostEvent::ViewsChanged, cx);
+}
+
+/// A mouse press reached view `id` (capture phase: outer views first).
+pub fn press(id: u64, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    let first = screen.pending_focus.is_none();
+    screen.pending_focus = Some(id);
+    if first {
+        cx.defer(|cx| {
+            if let Some(id) = cx.default_global::<Screen>().pending_focus.take() {
+                focus(Some(id), cx);
+            }
+        });
+    }
+}
+
+/// Move focus to a view (or none). Plugins hear `focus-changed`, and the
+/// active thread follows: it becomes the first `thread:` reference on the
+/// focused view or its ancestors.
+pub fn focus(id: Option<u64>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    if screen.focused == id {
+        return;
+    }
+    screen.focused = id;
+    let thread = id.and_then(|id| thread_at(&screen.views, id));
+    if let Some(thread) = thread {
+        let state = app_state::get(cx);
+        state.update(cx, |s, cx| s.select_thread(&thread, cx));
+    }
+    registry::broadcast(t::HostEvent::FocusChanged(id), cx);
+}
+
+/// The thread a view shows, or the nearest ancestor that shows one.
+fn thread_at(views: &[ViewRecord], mut id: u64) -> Option<String> {
+    // Parent chains are short; the bound only guards against a cycle.
+    for _ in 0..views.len() {
+        let view = views.iter().find(|v| v.id == id)?;
+        if let Some(thread) = view.reference.strip_prefix("thread:").filter(|t| !t.is_empty()) {
+            return Some(thread.to_owned());
+        }
+        id = view.parent?;
+    }
+    None
+}
+
+/// A plugin replaced its catalog entries.
+pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    let same = screen.catalogs.get(plugin).is_some_and(|old| {
+        old.len() == entries.len()
+            && old.iter().zip(&entries).all(|(a, b)| {
+                (&a.reference, &a.title, &a.icon, &a.detail) == (&b.reference, &b.title, &b.icon, &b.detail)
+            })
+    });
+    if same {
+        return;
+    }
+    if entries.is_empty() {
+        screen.catalogs.remove(plugin);
+    } else {
+        screen.catalogs.insert(plugin.to_owned(), entries);
+    }
+    registry::broadcast(t::HostEvent::CatalogChanged, cx);
+}
+
+/// Everything a pane can show: the host's threads and panels, then what
+/// loaded plugins published.
+pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
+    let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
+    let state = app_state::get(cx).read(cx);
+    let mut out = Vec::new();
+    for project in &state.projects {
+        let mut threads: Vec<_> = project.threads.iter().map(|t| t.read(cx)).collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        for thread in threads {
+            out.push(host(t::CatalogEntry {
+                reference: format!("thread:{}", thread.id),
+                title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
+                icon: Some("message".into()),
+                detail: Some(project.name.to_string()),
+            }));
+        }
+    }
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<super::config::UiConfig>();
+    for surface in registry.surfaces_with(config) {
+        if !surface.is_layout {
+            out.push(host(t::CatalogEntry {
+                reference: format!("panel:{}", surface.id),
+                title: surface.title,
+                icon: Some("layout".into()),
+                detail: None,
+            }));
+        }
+    }
+    let loaded: Vec<String> = registry.loaded_ids(config);
+    if let Some(screen) = cx.try_global::<Screen>() {
+        for (plugin, entries) in &screen.catalogs {
+            if loaded.contains(plugin) {
+                out.extend(entries.iter().cloned().map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }));
+            }
+        }
+    }
+    out
+}
+
+/// Forget what a plugin published (it was disabled or removed).
+pub fn forget_plugin(plugin: &str, cx: &mut App) {
+    cx.default_global::<Screen>().catalogs.remove(plugin);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(id: u64, parent: Option<u64>, reference: &str) -> ViewRecord {
+        ViewRecord {
+            id,
+            plugin: "p".into(),
+            surface: "s".into(),
+            reference: reference.into(),
+            props: "{}".into(),
+            parent,
+            slot: String::new(),
+        }
+    }
+
+    #[test]
+    fn thread_comes_from_the_view_or_an_ancestor() {
+        let views = vec![
+            view(1, None, ""),
+            view(2, Some(1), "thread:abc"),
+            view(3, Some(2), "panel:hal.composer/composer"),
+            view(4, Some(1), "panel:hal.sidebar/threads"),
+            view(5, Some(1), "thread:"),
+        ];
+        assert_eq!(thread_at(&views, 3).as_deref(), Some("abc"));
+        assert_eq!(thread_at(&views, 2).as_deref(), Some("abc"));
+        assert_eq!(thread_at(&views, 4), None);
+        assert_eq!(thread_at(&views, 5), None);
+        assert_eq!(thread_at(&views, 99), None);
+    }
+}

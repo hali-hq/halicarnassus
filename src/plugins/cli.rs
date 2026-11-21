@@ -150,6 +150,9 @@ hal: drive the running Halicarnassus app.
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
   hal place <region> <panel|default>  put a panel in a region (default: the layout's choice)
   hal layout <layout>               switch layout
+  hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+                                    (the layout picks the pane)
+  hal views                         every view on screen: what it shows, where; * = focused
   hal commands                      plugin commands
   hal run <command>                 run a plugin command
   hal screenshot <file.png>         capture the window
@@ -232,6 +235,28 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             registry::apply_effects("hal", vec![Effect::SetLayout(layout.to_owned())], cx);
             ok(format!("Switched to {layout}."))
         }),
+        (Some("open"), Some(reference)) => {
+            let placement = if args.iter().any(|a| a == "--beside") {
+                t::Placement::Beside
+            } else if args.iter().any(|a| a == "--replace") {
+                t::Placement::Replace
+            } else {
+                t::Placement::Auto
+            };
+            let reference = reference.to_owned();
+            let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
+                Ok(_) => {
+                    registry::apply_effects("hal", vec![Effect::Open(reference.clone(), placement)], cx);
+                    Ok(format!("Asked the layout to open {reference}."))
+                }
+                Err(why) => Err(why),
+            });
+            settled(reply, cx).await
+        }
+        (Some("views"), _) => {
+            settled(Ok(String::new()), cx).await;
+            cx.update(|cx| ok(views(cx)))
+        }
         (Some("commands"), _) => cx.update(|cx| {
             let commands = cx.global::<PluginRegistry>().commands_with(cx.global::<UiConfig>());
             ok(commands
@@ -316,7 +341,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         (
             Some(
                 command @ ("new" | "customize" | "build" | "place" | "layout" | "run" | "screenshot" | "merge"
-                | "reset" | "grant" | "revoke"),
+                | "reset" | "grant" | "revoke" | "open"),
             ),
             None,
         ) => {
@@ -324,6 +349,28 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
     }
+}
+
+/// The view tree as of the last frame, indented by depth.
+fn views(cx: &App) -> String {
+    let Some(screen) = cx.try_global::<super::screen::Screen>() else {
+        return "Nothing has been drawn yet.".into();
+    };
+    fn walk(views: &[super::screen::ViewRecord], parent: Option<u64>, depth: usize, focused: Option<u64>, out: &mut Vec<String>) {
+        for v in views.iter().filter(|v| v.parent == parent) {
+            let mark = if focused == Some(v.id) { "*" } else { " " };
+            let shows = if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
+            let props = if v.props.is_empty() || v.props == "{}" { String::new() } else { format!("  {}", v.props) };
+            out.push(format!("{mark}{}{} {}/{}  [{}]{shows}{props}", "  ".repeat(depth), v.id, v.plugin, v.surface, v.slot));
+            walk(views, Some(v.id), depth + 1, focused, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&screen.views, None, 0, screen.focused, &mut out);
+    if out.is_empty() {
+        return "No views on screen.".into();
+    }
+    out.join("\n")
 }
 
 fn processes(plugin: Option<&str>) -> String {
