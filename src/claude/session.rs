@@ -192,9 +192,6 @@ impl ClaudeSession {
             "--include-partial-messages",
             // Stream subagent text/tool use (tagged with parent_tool_use_id).
             "--forward-subagent-text",
-            // Echo each user message when the CLI reads it: a message sent
-            // mid-turn is read at the next step, or starts the next turn.
-            "--replay-user-messages",
             // Route permission prompts to us as `can_use_tool` control requests.
             "--permission-prompt-tool",
             "stdio",
@@ -204,6 +201,13 @@ impl ClaudeSession {
             "--permission-mode",
             config.permission_mode.cli_value(),
         ]);
+        // Echo each user message when the CLI reads it: a message sent mid-turn
+        // is read at the next step, or starts the next turn. `HAL_NO_REPLAY`
+        // (a test hook) starts sessions like builds before it did.
+        let replays = std::env::var_os("HAL_NO_REPLAY").is_none();
+        if replays {
+            cmd.arg("--replay-user-messages");
+        }
         if let Some(model) = &config.model {
             cmd.args(["--model", model]);
         }
@@ -243,7 +247,7 @@ impl ClaudeSession {
         // neither kills nor waits.
         drop(child);
         let mut session = Self::start(pid, stdin, stdout, stderr, Vec::new(), 1);
-        session.0.replays_user_messages = true;
+        session.0.replays_user_messages = replays;
         session.0.control("initialize", json!({ "subtype": "initialize" }))?;
         Ok(session)
     }

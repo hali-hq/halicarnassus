@@ -23,11 +23,14 @@ use std::{
     collections::{BTreeMap, HashMap},
     os::unix::process::CommandExt as _,
     path::PathBuf,
-    sync::{LazyLock, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use gpui::{App, Bounds, WindowBounds, point, px, size};
+use gpui::{App, Bounds, DisplayId, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
 use crate::{app_state, plugins, processes, thread::ThreadHandoff};
@@ -69,6 +72,9 @@ pub struct Handoff {
     plugin_states: HashMap<String, String>,
     session_store: HashMap<String, BTreeMap<String, String>>,
     window: Option<SavedWindow>,
+    /// When the old build called `exec` (unix ms), to log how long the window was gone.
+    #[serde(default)]
+    exec_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -79,6 +85,62 @@ struct SavedWindow {
     y: f32,
     w: f32,
     h: f32,
+    /// The display it was on (bounds are relative to it).
+    #[serde(default)]
+    display: Option<u64>,
+    /// The app was frontmost; otherwise the new window shouldn't steal focus.
+    #[serde(default = "yes")]
+    active: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The window shows a "Restarting…" screen (see `crate::plugins::root`)
+/// just before the switch, and the new build shows the same screen until its
+/// plugins are ready, so a restart reads as one screen rather than a window
+/// closing and another opening.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+static ARRIVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether to show the restart screen. `ready`: plugins have loaded. Once the
+/// new build is ready the screen goes (and the gap is logged).
+pub fn curtain(ready: bool) -> bool {
+    if LEAVING.load(Ordering::Relaxed) {
+        return true;
+    }
+    if !ARRIVING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !ready {
+        return true;
+    }
+    ARRIVING.store(false, Ordering::Relaxed);
+    let exec_at = take(|h| h.exec_at_ms).unwrap_or(0);
+    if exec_at > 0 {
+        eprintln!("[handoff] back after {} ms", now_ms().saturating_sub(exec_at));
+    }
+    false
+}
+
+/// Log a step of coming back from a restart (ms since the old build's `exec`).
+pub fn mark(step: &str) {
+    if !ARRIVING.load(Ordering::Relaxed) {
+        return;
+    }
+    let exec_at = RECEIVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map_or(0, |h| h.exec_at_ms);
+    if exec_at > 0 {
+        eprintln!("[handoff] {step} at +{} ms", now_ms().saturating_sub(exec_at));
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -108,6 +170,7 @@ pub fn take_from_env() {
     let _ = std::fs::remove_file(&path);
     match serde_json::from_str::<Handoff>(&text) {
         Ok(handoff) if handoff.version == VERSION => {
+            ARRIVING.store(true, Ordering::Relaxed);
             eprintln!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
@@ -190,13 +253,24 @@ pub fn restore_plugin_state() {
 }
 
 /// Where the window was, to open it there again.
-pub fn window_bounds() -> Option<WindowBounds> {
+pub struct RestoredWindow {
+    pub bounds: WindowBounds,
+    pub display: Option<DisplayId>,
+    /// Bring the app to the front (it was frontmost before).
+    pub active: bool,
+}
+
+pub fn window() -> Option<RestoredWindow> {
     let w = take(|h| h.window).flatten()?;
     let bounds = Bounds::new(point(px(w.x), px(w.y)), size(px(w.w), px(w.h)));
-    Some(match w.kind {
-        WindowKind::Windowed => WindowBounds::Windowed(bounds),
-        WindowKind::Maximized => WindowBounds::Maximized(bounds),
-        WindowKind::Fullscreen => WindowBounds::Fullscreen(bounds),
+    Some(RestoredWindow {
+        bounds: match w.kind {
+            WindowKind::Windowed => WindowBounds::Windowed(bounds),
+            WindowKind::Maximized => WindowBounds::Maximized(bounds),
+            WindowKind::Fullscreen => WindowBounds::Fullscreen(bounds),
+        },
+        display: w.display.map(DisplayId::from),
+        active: w.active,
     })
 }
 
@@ -229,9 +303,17 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
             }
             cx.background_executor().timer(Duration::from_millis(10)).await;
         }
+        // Put up the restart screen and let it paint before the code is replaced.
+        cx.update(|cx| {
+            LEAVING.store(true, Ordering::Relaxed);
+            cx.refresh_windows();
+        });
+        cx.background_executor().timer(Duration::from_millis(60)).await;
         cx.update(|cx| {
             if let Err(err) = hand_over_and_exec(&exe, cx) {
                 eprintln!("[handoff] restart failed: {err}");
+                LEAVING.store(false, Ordering::Relaxed);
+                cx.refresh_windows();
                 resume_all(cx);
             }
         });
@@ -277,7 +359,9 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
         .handoff(&dir)
         .map_err(|err| format!("Couldn't save process output: {err}"))?;
     let window = cx.windows().first().and_then(|w| {
-        w.update(cx, |_, window, _| {
+        w.update(cx, |_, window, cx| {
+            let display = window.display(cx).map(|d| u64::from(d.id()));
+            let active = window.is_window_active();
             let (kind, b) = match window.window_bounds() {
                 WindowBounds::Windowed(b) => (WindowKind::Windowed, b),
                 WindowBounds::Maximized(b) => (WindowKind::Maximized, b),
@@ -289,6 +373,8 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
                 y: f32::from(b.origin.y),
                 w: f32::from(b.size.width),
                 h: f32::from(b.size.height),
+                display,
+                active,
             }
         })
         .ok()
@@ -300,6 +386,7 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
         plugin_states: plugins::manager::collect_states(cx),
         session_store: plugins::session_store::export(),
         window,
+        exec_at_ms: now_ms(),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;
