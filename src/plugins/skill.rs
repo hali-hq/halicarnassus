@@ -62,6 +62,30 @@ fn manifest() -> String {
     )
 }
 
+/// `hal` commands every session may run without asking: reading state, building
+/// plugins, driving the window (to test changes) and `restart` (which keeps every
+/// conversation running). Left out on purpose, so they still need the user or
+/// auto mode's check: `grant`/`revoke` (process access is the user's call),
+/// `reset`/`merge` (move or overwrite plugin copies) and `place`/`layout`/`new`/
+/// `customize` (change the user's window or plugins).
+const PREAPPROVED: &[&str] = &[
+    "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
+    "input", "focus", "run", "screenshot",
+];
+
+/// Permission rules for this install's `hal`, written exactly as the skill
+/// tells Claude to run it (same path, same quoting), so they match wherever
+/// the app was launched from.
+pub fn hal_permission_rules() -> Vec<String> {
+    let hal = quote(&cli_path());
+    PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
+}
+
+/// `--settings` for a session: allow the pre-approved `hal` commands.
+pub fn session_settings() -> String {
+    serde_json::json!({ "permissions": { "allow": hal_permission_rules() } }).to_string()
+}
+
 fn quote(path: &Path) -> String {
     let s = path.display().to_string();
     if s.chars()
@@ -111,7 +135,9 @@ compiler errors in the app.
 
 ## The `hal` command
 
-`{hal}` talks to the running app (over {socket}). Use it rather than guessing:
+`{hal}` talks to the running app (over {socket}). Use it rather than guessing. Reading
+state, `build`, `restart` and the commands that drive the window run without asking; `grant`,
+`revoke`, `reset`, `merge`, `place`, `layout`, `new` and `customize` ask the user first.
 
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
@@ -255,4 +281,22 @@ opens a thread for it. In that thread:
 - The message that opened the thread says where backups of both old versions are.
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_rules_cover_routine_commands_only() {
+        let rules = hal_permission_rules();
+        let has = |command: &str| rules.iter().any(|r| r.ends_with(&format!(" {command}:*)")));
+        for command in ["restart", "build", "ui", "click", "keys", "status"] {
+            assert!(has(command), "{command} should be pre-approved");
+        }
+        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize"] {
+            assert!(!has(command), "{command} must still ask");
+        }
+        assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
+    }
 }
