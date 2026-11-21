@@ -160,6 +160,10 @@ hal: drive the running Halicarnassus app.
   hal keys <keys…>                  type into whatever has focus; {enter}, {cmd-k}, {escape}…
   hal input <plugin> <id> [text…]   set an input's text, as if typed (empty text clears it)
   hal focus <plugin> <id>           focus an input
+  hal mouse click <x> <y> [--fast]  a real press and release at window point x,y (hit-tested;
+                                    --fast: press before the frame after arriving is drawn)
+  hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
+  hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
@@ -287,6 +291,43 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             let reply = cx.update(|cx| super::drive::focus(plugin, &id, cx));
             settled(reply, cx).await
         }
+        (Some("mouse"), Some(kind)) => {
+            let num = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
+            let usage = "Usage: hal mouse click|down|up|move <x> <y>, or hal mouse drag <x1> <y1> <x2> <y2>";
+            let (Some(x), Some(y)) = (num(2), num(3)) else { return fail(usage) };
+            // Real input arrives over several frames: let each step render, as
+            // the app would between a press and a release.
+            let mut steps: Vec<(&str, f32, f32, bool)> = Vec::new();
+            match kind {
+                "click" => steps.extend([("move", x, y, false), ("down", x, y, false), ("up", x, y, false)]),
+                "drag" => {
+                    let (Some(x2), Some(y2)) = (num(4), num(5)) else { return fail(usage) };
+                    steps.extend([("move", x, y, false), ("down", x, y, false)]);
+                    for i in 1..=10 {
+                        let f = i as f32 / 10.;
+                        steps.push(("move", x + (x2 - x) * f, y + (y2 - y) * f, true));
+                    }
+                    steps.push(("up", x2, y2, false));
+                }
+                "down" | "up" => steps.push((kind, x, y, false)),
+                "move" => steps.push(("move", x, y, args.iter().any(|a| a == "--pressed"))),
+                _ => return fail(usage),
+            }
+            // --fast: press right after arriving, before a frame is drawn, as a
+            // quick hand does (hover handlers haven't re-rendered yet).
+            let fast = args.iter().any(|a| a == "--fast");
+            let mut done = Vec::new();
+            for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
+                match cx.update(|cx| super::drive::mouse(step, x, y, pressed, cx)) {
+                    Ok(line) => done.push(line),
+                    Err(err) => return fail(err),
+                }
+                if !(fast && ix == 0) {
+                    settled(Ok(String::new()), cx).await;
+                }
+            }
+            ok(format!("Sent: {}", done.join(", ")))
+        }
         (Some("screenshot"), Some(path)) => {
             let path = cwd.join(path);
             screenshot(&path, cx).await
@@ -321,7 +362,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         }
         (
             Some(
-                command @ ("new" | "customize" | "build" | "layout" | "run" | "screenshot" | "merge"
+                command @ ("new" | "customize" | "build" | "layout" | "mouse" | "run" | "screenshot" | "merge"
                 | "reset" | "grant" | "revoke" | "open"),
             ),
             None,

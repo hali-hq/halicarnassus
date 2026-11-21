@@ -71,7 +71,7 @@ fn manifest() -> String {
 /// `thread new`/`thread send` (start work that runs, and costs, on its own).
 const PREAPPROVED: &[&str] = &[
     "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
-    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views",
+    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views", "mouse",
 ];
 
 /// Permission rules for this install's `hal`, written exactly as the skill
@@ -193,6 +193,11 @@ up before it returns.
   else goes in braces: `{{enter}}`, `{{escape}}`, `{{backspace}}`, `{{up}}`, `{{cmd-k}}`.
 - `{hal} input <plugin> <input-id> [text…]` sets an input's text as if it had been typed.
   `{hal} focus <plugin> <input-id>` focuses an input.
+- `{hal} mouse click <x> <y>` and `{hal} mouse drag <x1> <y1> <x2> <y2>` send real pointer
+  events at window points, hit-tested like a mouse (`click` above skips that). Use them for
+  drags, drops and anything that depends on where the press lands; find positions in a
+  screenshot (points are half its pixels). `--fast` presses in the same frame the pointer
+  arrives, as a quick hand does.
 
 A typical check: `{hal} click new-thread`, then `{hal} ui hal.composer` (is the input
 focused?), then `{hal} keys "@rea"` and `{hal} ui hal.composer` (did the popup open?).

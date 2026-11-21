@@ -5,6 +5,17 @@ logged in `docs/history/`.
 
 ## In progress
 
+### Drag and drop between plugins doesn't work; clicks sometimes need a second try
+Reported by the user after the `panes-refs` merge (2026-11-21).
+- **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
+  `.claude/worktrees/pointer-fixes`, branch `pointer-fixes`.
+- **Suspect:** elements without an explicit id are keyed by their index in the view's flat
+  node list, which puts the root last. Any change in node count shifts the ids of every
+  ancestor, so GPUI loses the pending press between mouse down and up. That loses the click
+  and stops a drag from starting.
+- **Status:** reproduced and fixed on the branch (sibling-position ids), verified with
+  `hal mouse`; waiting for the user to try it and say merge.
+
 ## Next
 
 ### Use the 1-hour prompt cache for sessions
