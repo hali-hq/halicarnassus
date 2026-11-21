@@ -954,10 +954,21 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
         return Err(format!("{id} isn't a customized built-in."));
     };
     let backup = upstream::retire(&key, &ours).map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
-    cx.update_global::<PluginRegistry, _>(|r, _| {
+    let plugin_ids: Vec<String> = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let ids = r
+            .entries
+            .iter()
+            .filter(|e| e.key == key)
+            .filter_map(|e| e.id().map(str::to_owned))
+            .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
         r.updates.remove(&key);
+        ids
     });
+    // The built-in starts from a clean slate, not your copy's session state.
+    for plugin_id in plugin_ids {
+        super::session_store::clear(&plugin_id);
+    }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
     eprintln!("[plugins] back to the built-in {key}; your copy is in {}", backup.display());

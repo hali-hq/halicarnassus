@@ -499,6 +499,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::RunCommand(id) => run_command(&id, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetPluginEnabled(id, enabled) => {
+                if !enabled {
+                    // Disabling is a fresh start; hot reloads and crashes aren't.
+                    super::session_store::clear(&id);
+                }
                 config::update(cx, |c| {
                     if enabled {
                         c.disabled.remove(&id);
