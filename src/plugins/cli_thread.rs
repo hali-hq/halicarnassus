@@ -24,7 +24,10 @@ pub const HELP: &str = "\
                                     prints its id. Options: --cwd <dir> (default: here),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
                                     --focus (show it in the window), --wait (until it's done)
-  hal thread send <id> [--wait] <text…>  send a message, as if typed (not while it's working)
+  hal thread send <id> [--queue] [--wait] <text…>  send a message, as if typed. While it's
+                                    working the message steers (Claude reads it at its next
+                                    step); --queue holds it until the turn ends instead
+  hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until it's idle or needs the user; prints its reply
   Ids can be shortened to any unique prefix (`list` shows 8 characters).";
@@ -41,6 +44,20 @@ pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         Some("list" | "ls") => cx.update(list),
         Some("new") => new(&mut opts, cwd, cx).await,
         Some("send") => send(&mut opts, cx).await,
+        Some("fork") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
+            cx.update(|cx| {
+                let thread = match find(&id, cx) {
+                    Ok(thread) => thread,
+                    Err(err) => return fail(err),
+                };
+                let id = thread.read(cx).id.clone();
+                match app_state::get(cx).update(cx, |state, cx| state.fork_thread(&id, opts.focus, cx)) {
+                    Ok(fork) => ok(format!("Forked {id} as {}.", fork.read(cx).id)),
+                    Err(err) => fail(err),
+                }
+            })
+        }
         Some("show") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread show <id>`") };
             cx.update(|cx| match find(&id, cx) {
@@ -70,6 +87,7 @@ struct Options {
     mode: Option<PermissionMode>,
     focus: bool,
     wait: bool,
+    queue: bool,
     timeout: Option<u64>,
     last: Option<usize>,
     /// Everything that isn't an option, in order.
@@ -101,6 +119,7 @@ impl Options {
                 }
                 "--focus" => opts.focus = true,
                 "--wait" => opts.wait = true,
+                "--queue" => opts.queue = true,
                 "--timeout" => {
                     let v = value("--timeout")?;
                     opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
@@ -250,15 +269,12 @@ async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
             if t.has_pending_permission() {
                 return Err(format!("{} is waiting for the user to answer a prompt.", t.id));
             }
-            if t.is_running() {
-                return Err(format!(
-                    "{} is still working. `hal thread wait {}` and send after.",
-                    t.id,
-                    short(&t.id)
-                ));
-            }
             let before = t.items.len();
-            t.send(text.clone(), Vec::new(), cx);
+            if opts.queue {
+                t.queue(text.clone(), Vec::new(), cx);
+            } else {
+                t.send(text.clone(), Vec::new(), cx);
+            }
             match last_notice_error(t) {
                 Some(err) if t.items.len() > before => Err(err),
                 _ => Ok(t.id.clone()),
@@ -283,7 +299,9 @@ async fn wait(thread: &Entity<Thread>, timeout: Duration, cx: &mut AsyncApp) -> 
     loop {
         let (running, needs_you) = cx.update(|cx| {
             let t = thread.read(cx);
-            (t.is_running(), t.has_pending_permission())
+            // A steered message Claude hasn't read yet starts a turn of its own.
+            let steering = t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
+            (t.is_running() || steering, t.has_pending_permission())
         });
         if needs_you {
             return cx.update(|cx| fail(format!("Needs the user:\n{}", show(thread, 3, cx))));

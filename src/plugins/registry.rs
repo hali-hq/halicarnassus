@@ -434,6 +434,23 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 with_thread(&thread, cx, |t, cx| t.send(text, attachments, cx));
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
+            Effect::QueueMessage {
+                thread,
+                text,
+                attachments,
+            } => {
+                let attachments = attachments.iter().map(from_wit_attachment).collect();
+                with_thread(&thread, cx, |t, cx| t.queue(text, attachments, cx));
+            }
+            Effect::Unqueue(id, item) => with_thread(&id, cx, |t, cx| {
+                t.unqueue(item, cx);
+            }),
+            Effect::ForkThread(id) => {
+                let state = crate::app_state::get(cx);
+                if let Err(err) = state.update(cx, |state, cx| state.fork_thread(&id, true, cx)) {
+                    eprintln!("[plugins] fork-thread: {err}");
+                }
+            }
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
             Effect::SetMode(id, mode) => with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx)),

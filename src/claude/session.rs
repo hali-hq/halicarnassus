@@ -79,6 +79,8 @@ pub struct SessionConfig {
     pub permission_mode: PermissionMode,
     /// Resume an existing Claude Code session id (e.g. after the process died).
     pub resume: Option<String>,
+    /// With `resume`: start a new session from that one's transcript (a fork).
+    pub fork_session: bool,
     /// Appended to Claude Code's system prompt (`--append-system-prompt`).
     pub append_system_prompt: Option<String>,
     /// Session-only Claude Code plugins (`--plugin-dir`).
@@ -96,6 +98,9 @@ pub struct ClaudeSession {
     /// The pipes' descriptors, for a handoff (the reader threads own the files).
     fds: SessionFds,
     next_request: AtomicU64,
+    /// Started with `--replay-user-messages` (sessions handed over by builds
+    /// before it weren't).
+    replays_user_messages: bool,
 }
 
 /// The CLI process, by pid. It may have been started by an earlier build of
@@ -162,6 +167,8 @@ pub struct SessionHandoff {
     /// Output read past the last complete line (base64).
     pub partial: String,
     pub next_request: u64,
+    #[serde(default)]
+    pub replays_user_messages: bool,
 }
 
 /// How often a paused-able reader checks in (the longest a pause waits).
@@ -185,6 +192,9 @@ impl ClaudeSession {
             "--include-partial-messages",
             // Stream subagent text/tool use (tagged with parent_tool_use_id).
             "--forward-subagent-text",
+            // Echo each user message when the CLI reads it: a message sent
+            // mid-turn is read at the next step, or starts the next turn.
+            "--replay-user-messages",
             // Route permission prompts to us as `can_use_tool` control requests.
             "--permission-prompt-tool",
             "stdio",
@@ -202,6 +212,9 @@ impl ClaudeSession {
         }
         if let Some(session_id) = &config.resume {
             cmd.args(["--resume", session_id]);
+            if config.fork_session {
+                cmd.arg("--fork-session");
+            }
         }
         if let Some(prompt) = &config.append_system_prompt {
             cmd.args(["--append-system-prompt", prompt]);
@@ -229,7 +242,8 @@ impl ClaudeSession {
         // Tracked by pid from here on (see `ChildHandle`); dropping a `Child`
         // neither kills nor waits.
         drop(child);
-        let session = Self::start(pid, stdin, stdout, stderr, Vec::new(), 1);
+        let mut session = Self::start(pid, stdin, stdout, stderr, Vec::new(), 1);
+        session.0.replays_user_messages = true;
         session.0.control("initialize", json!({ "subtype": "initialize" }))?;
         Ok(session)
     }
@@ -248,14 +262,21 @@ impl ClaudeSession {
         let partial = base64::engine::general_purpose::STANDARD
             .decode(&handoff.partial)
             .unwrap_or_default();
-        Self::start(
+        let mut session = Self::start(
             handoff.pid,
             own(handoff.fds.stdin),
             own(handoff.fds.stdout),
             own(handoff.fds.stderr),
             partial,
             handoff.next_request,
-        )
+        );
+        session.0.replays_user_messages = handoff.replays_user_messages;
+        session
+    }
+
+    /// Whether the CLI echoes user messages as it reads them.
+    pub fn replays_user_messages(&self) -> bool {
+        self.replays_user_messages
     }
 
     fn start(
@@ -282,6 +303,7 @@ impl ClaudeSession {
             reader,
             fds,
             next_request: AtomicU64::new(next_request),
+            replays_user_messages: false,
         };
         (session, rx)
     }
@@ -322,6 +344,7 @@ impl ClaudeSession {
             fds: self.fds,
             partial: base64::engine::general_purpose::STANDARD.encode(partial),
             next_request: self.next_request.load(Ordering::Relaxed),
+            replays_user_messages: self.replays_user_messages,
         }
     }
 

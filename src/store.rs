@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claude::{ContextUsage, PermissionMode},
-    thread::Item,
+    thread::{CacheState, Item, Outgoing},
 };
 
 pub fn data_dir() -> PathBuf {
@@ -71,6 +71,15 @@ pub struct ThreadSnapshot {
     /// is there). `None` for threads saved before this was recorded.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// Messages steered or queued and not yet in the transcript.
+    #[serde(default)]
+    pub outbox: Vec<Outgoing>,
+    /// When the prompt cache was last refreshed, and its lifetime.
+    #[serde(default)]
+    pub cache: Option<CacheState>,
+    /// A fork whose first message starts a new session from `session_id`'s.
+    #[serde(default)]
+    pub fork_pending: bool,
     pub items: Vec<Item>,
 }
 
@@ -90,6 +99,9 @@ pub struct ThreadSnapshotRef<'a> {
     pub plugin_source: Option<&'a str>,
     pub context: Option<&'a ContextUsage>,
     pub claude_config_dir: Option<&'a Path>,
+    pub outbox: &'a [Outgoing],
+    pub cache: Option<CacheState>,
+    pub fork_pending: bool,
     pub items: &'a [Item],
 }
 

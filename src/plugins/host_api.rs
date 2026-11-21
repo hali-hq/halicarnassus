@@ -194,6 +194,28 @@ impl Host for HostState {
             attachments,
         });
     }
+    fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
+        self.effects.push(Effect::QueueMessage {
+            thread,
+            text,
+            attachments,
+        });
+    }
+    fn unqueue_message(&mut self, thread: String, id: u64) -> Option<(String, Vec<t::Attachment>)> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let outgoing = entity
+            .read(cx)
+            .outbox
+            .iter()
+            .find(|o| o.id == id && o.state == crate::thread::OutgoingState::Queued)?
+            .clone();
+        self.effects.push(Effect::Unqueue(thread, id));
+        Some((outgoing.text, outgoing.attachments.iter().map(to_wit_attachment).collect()))
+    }
+    fn fork_thread(&mut self, thread: String) {
+        self.effects.push(Effect::ForkThread(thread));
+    }
     fn interrupt(&mut self, thread: String) {
         self.effects.push(Effect::Interrupt(thread));
     }
@@ -534,6 +556,21 @@ fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
         needs_input: t.has_pending_permission(),
         plugin_source: t.plugin_source.clone(),
         session_id: t.session_id.clone(),
+        outbox: t
+            .outbox
+            .iter()
+            .map(|o| t::Outgoing {
+                id: o.id,
+                text: o.text.clone(),
+                attachments: o.attachments.len() as u32,
+                state: match o.state {
+                    crate::thread::OutgoingState::Steering => t::OutgoingState::Steering,
+                    crate::thread::OutgoingState::Queued => t::OutgoingState::Queued,
+                },
+            })
+            .collect(),
+        cache_expires_at: t.cache.map(|c| c.expires_at()),
+        cache_ttl: t.cache.map(|c| c.ttl_secs),
     }
 }
 
