@@ -2,6 +2,9 @@
 
 use hal_sdk::*;
 
+/// The title editor shown in place of a thread's title while renaming.
+const RENAME: &str = "rename";
+
 #[derive(Default)]
 struct Sidebar {
     /// Thread row under the pointer (shows its delete button).
@@ -10,6 +13,16 @@ struct Sidebar {
     collapsed: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
+    /// The thread whose title is being edited.
+    renaming: Option<Rename>,
+}
+
+struct Rename {
+    thread: String,
+    /// What the editor holds now.
+    text: String,
+    /// The editor has had focus, so losing it means the user clicked away.
+    focused: bool,
 }
 
 impl Plugin for Sidebar {
@@ -154,6 +167,42 @@ impl Plugin for Sidebar {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
+            UiEvent::Timer(t) if t == "focus-rename" => {
+                if let Some(rename) = &self.renaming {
+                    host::set_input_text(RENAME, &rename.text);
+                    host::focus_input(RENAME);
+                }
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == RENAME => {
+                if let Some(rename) = &mut self.renaming {
+                    rename.text = state.text;
+                }
+                return;
+            }
+            UiEvent::InputSubmit(state) if state.id == RENAME => {
+                if let Some(rename) = self.renaming.take() {
+                    host::rename_thread(&rename.thread, &state.text);
+                }
+                return;
+            }
+            UiEvent::InputKey((state, key)) if state.id == RENAME && key == "escape" => {
+                self.renaming = None;
+                return;
+            }
+            UiEvent::InputFocus((id, focused)) if id == RENAME => {
+                // Clicking away keeps the edit, as in Finder.
+                if focused {
+                    if let Some(rename) = &mut self.renaming {
+                        rename.focused = true;
+                    }
+                } else if self.renaming.as_ref().is_some_and(|r| r.focused)
+                    && let Some(rename) = self.renaming.take()
+                {
+                    host::rename_thread(&rename.thread, &rename.text);
+                }
+                return;
+            }
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
@@ -179,6 +228,22 @@ impl Plugin for Sidebar {
             "fork" => {
                 self.menu = None;
                 host::fork_thread(arg);
+            }
+            "rename-done" => {
+                if let Some(rename) = self.renaming.take_if(|r| r.thread == arg) {
+                    host::rename_thread(&rename.thread, &rename.text);
+                }
+            }
+            "rename" => {
+                self.menu = None;
+                let title = host::threads().into_iter().find(|t| t.id == arg).and_then(|t| t.title);
+                self.renaming = Some(Rename {
+                    thread: arg.to_owned(),
+                    text: title.unwrap_or_default(),
+                    focused: false,
+                });
+                // Once the editor has rendered.
+                host::set_timer(30, "focus-rename");
             }
             "toggle-project" => {
                 if let Some(ix) = self.collapsed.iter().position(|p| p == arg) {
@@ -210,6 +275,7 @@ impl Sidebar {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
+        let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         div()
             .id(format!("thread-{}", thread.id))
             .relative()
@@ -242,12 +308,22 @@ impl Sidebar {
             .on_right_click(action("row-menu", &thread.id))
             .on_hover(action("hover", &thread.id))
             // Drag onto a pane: its center shows the thread there, an edge splits.
-            .draggable_reference(Ref::thread(thread.id.clone()))
+            .when(!renaming, |d| d.draggable_reference(Ref::thread(thread.id.clone())))
             .when(thread.plugin_source.is_some(), |d| {
                 d.child(icon("puzzle").size(12.).text_color("accent"))
             })
-            .child(div().flex_1().min_w_0().truncate().child(title))
-            .child(if thread.needs_input {
+            .child(if renaming {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .on_click_outside(action("rename-done", &thread.id))
+                    .child(text_input(RENAME, "Thread title").max_lines(1).intercept(&["escape"]))
+            } else {
+                div().flex_1().min_w_0().truncate().child(title)
+            })
+            .child(if renaming {
+                div()
+            } else if thread.needs_input {
                 div().size(7.).rounded_full().bg("warning").tooltip("Waiting for you")
             } else if running {
                 spinner()
@@ -261,6 +337,14 @@ impl Sidebar {
                                 .size(18.)
                                 .tooltip("Fork: a new thread from this conversation so far")
                                 .on_click(action("fork", &thread.id)),
+                        )
+                    })
+                    .when(thread.title.is_some(), |d| {
+                        d.child(
+                            icon_button("pencil")
+                                .size(18.)
+                                .tooltip("Rename")
+                                .on_click(action("rename", &thread.id)),
                         )
                     })
                     .child(
@@ -311,6 +395,7 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .child(item("Open", "", action("select", id)))
         .child(item("Open in a new pane", "⌘-click", action("open-beside", id)))
         .child(div().h(1.).my(4.).bg("border"))
+        .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
         .child(item("Delete", "", action("delete", id)))
 }

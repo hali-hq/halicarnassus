@@ -815,6 +815,8 @@ interface host {
     interrupt: func(thread: string);
     set-model: func(thread: string, model: option<string>);
     set-effort: func(thread: string, effort: option<string>);
+    /// Retitle a thread. A blank title is ignored.
+    rename-thread: func(thread: string, title: string);
     set-mode: func(thread: string, mode: permission-mode);
     /// Answer a pending permission prompt on tool `tool-id`.
     answer-permission: func(thread: string, tool-id: string, allow: bool, always: bool);

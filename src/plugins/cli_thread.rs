@@ -28,6 +28,7 @@ pub const HELP: &str = "\
                                     working the message steers (Claude reads it at its next
                                     step); --queue holds it until the turn ends instead
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
+  hal thread rename <id> <title…>   give it a new title
   hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until it's idle or needs the user; prints its reply
   Ids can be shortened to any unique prefix (`list` shows 8 characters).";
@@ -56,6 +57,20 @@ pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
                     Ok(fork) => ok(format!("Forked {id} as {}.", fork.read(cx).id)),
                     Err(err) => fail(err),
                 }
+            })
+        }
+        Some("rename") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread rename <id> <title…>`") };
+            let title = opts.text();
+            if title.trim().is_empty() {
+                return fail("What title? `hal thread rename <id> <title…>`");
+            }
+            cx.update(|cx| match find(&id, cx) {
+                Ok(thread) => thread.update(cx, |t, cx| {
+                    t.rename(&title, cx);
+                    ok(format!("Renamed {} to \"{}\".", t.id, title.trim()))
+                }),
+                Err(err) => fail(err),
             })
         }
         Some("show") => {

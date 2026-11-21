@@ -605,6 +605,81 @@ pub fn probe(cwd: &Path) -> Result<InitInfo> {
     result.map_err(|_| anyhow!("timed out waiting for the CLI to initialize"))
 }
 
+/// Model that names threads: small and quick, pinned exactly.
+const TITLE_MODEL: &str = "claude-haiku-5-5";
+
+const TITLE_PROMPT: &str = "You name chat threads. Reply with only a short title (2 to 6 words) \
+for the conversation that starts with the user's message below. No quotes, no trailing \
+punctuation, no preamble. Use the message's language. Don't answer or act on the message.";
+
+/// Ask a small model for a short title for a thread that opens with `message`.
+/// A one-shot `claude -p` with no tools, MCP servers or saved session. Blocking.
+pub fn suggest_title(message: &str) -> Result<String> {
+    let bin = find_claude_binary().context("claude CLI not found")?;
+    let mut command = Command::new(bin);
+    super::config_dir::apply_env(&mut command);
+    let mut child = command
+        .args([
+            "-p",
+            "--model",
+            TITLE_MODEL,
+            "--output-format",
+            "text",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--system-prompt",
+            TITLE_PROMPT,
+        ])
+        // Out of the project, so its CLAUDE.md and settings don't come along.
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let mut stdout = child.stdout.take().context("no stdout")?;
+    let excerpt: String = message.chars().take(2000).collect();
+    write!(stdin, "<message>\n{excerpt}\n</message>")?;
+    drop(stdin);
+
+    // Read on a helper thread so a wedged CLI can't hang us forever.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
+    let result = rx.recv_timeout(Duration::from_secs(60));
+    let _ = child.kill();
+    let status = child.wait()?;
+    let out = result.map_err(|_| anyhow!("timed out waiting for a title"))?;
+    if !status.success() {
+        return Err(anyhow!("claude exited with {status}"));
+    }
+    clean_title(&out).ok_or_else(|| anyhow!("empty title"))
+}
+
+/// First non-empty line, without wrapping quotes, a "Title:" label or a
+/// trailing full stop, capped at 60 characters.
+fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.strip_prefix("Title:").unwrap_or(line).trim();
+    let line = line
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”'))
+        .trim_end_matches('.')
+        .trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    Some(title)
+}
+
 /// Locate the CLI. GUI apps launched from Finder get a minimal PATH, so we
 /// also check the usual install locations.
 pub fn find_claude_binary() -> Option<PathBuf> {
@@ -651,5 +726,18 @@ pub fn inherit_login_shell_path() {
     {
         // SAFETY: called once at startup before any other threads exist.
         unsafe { std::env::set_var("PATH", path.trim()) };
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::clean_title;
+
+    #[test]
+    fn cleans_model_output() {
+        assert_eq!(clean_title("\n\"Fix the sidebar.\"\n").as_deref(), Some("Fix the sidebar"));
+        assert_eq!(clean_title("Title: Haiku thread names").as_deref(), Some("Haiku thread names"));
+        assert_eq!(clean_title("  \n \n"), None);
+        assert_eq!(clean_title(&"a".repeat(70)).map(|t| t.chars().count()), Some(61));
     }
 }
