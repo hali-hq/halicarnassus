@@ -1,0 +1,458 @@
+//! Terminals in tabs. Each tab is a login shell on a PTY, owned by the host
+//! (so it keeps running across hot reloads and crashes) and drawn by the
+//! native `terminal` node.
+//!
+//! Tab order and titles are written to session state as they change, and
+//! carried over hot reloads with `save_state`. After a reload or crash the
+//! plugin picks its processes back up with `host::processes()`.
+
+use hal_sdk::*;
+
+const ID: &str = "hal.terminal";
+const PANEL: &str = "hal.terminal/terminal";
+/// Where the panel goes when a command opens it and no layout shows it.
+const REGION: &str = "aside";
+/// Session-state key for the tab list.
+const STATE_KEY: &str = "tabs";
+
+#[derive(Default, Clone)]
+struct Tab {
+    /// The process id.
+    id: String,
+    /// Set by the program (OSC 0/2).
+    title: Option<String>,
+    cwd: String,
+    /// Once the process exited: its code (`None` if killed by a signal).
+    /// Not persisted; re-read from the host.
+    exited: Option<Option<i32>>,
+}
+persist!(Tab { id, title, cwd });
+
+#[derive(Default)]
+struct Terminal {
+    tabs: Vec<Tab>,
+    active: Option<String>,
+    /// Next process number (ids are "term-<n>").
+    next: u64,
+    /// The last spawn error, shown until dismissed.
+    error: Option<String>,
+    /// Processes closed while still running, forgotten once they exit.
+    closing: Vec<String>,
+    attached: bool,
+}
+persist!(Terminal { tabs, active, next, closing });
+
+impl Plugin for Terminal {
+    fn manifest(&self) -> Manifest {
+        let mut manifest = manifest(ID, "Terminal")
+            .description("Terminals in tabs, in the folder of the thread you're in")
+            .panel("terminal", "Terminal")
+            .command("new-terminal", "New terminal", Some("ctrl-`"))
+            .command("toggle", "Toggle terminal", None)
+            .build();
+        manifest.capabilities = vec!["process".into()];
+        manifest
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        if let Some(saved) = util::restore::<Terminal>(previous) {
+            *self = saved;
+        }
+    }
+
+    fn save_state(&self) -> Option<String> {
+        util::save(self)
+    }
+
+    fn render(&mut self, _view: &ViewInfo) -> El {
+        self.attach();
+        div()
+            .size_full()
+            .flex_col()
+            .bg("code-bg")
+            .child(self.tab_bar())
+            .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
+            .child(self.body())
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        self.attach();
+        let action = match event {
+            UiEvent::Action(a) | UiEvent::Command(a) => a,
+            _ => return,
+        };
+        let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
+        match name {
+            "new" => self.new_tab(),
+            "new-terminal" => {
+                self.new_tab();
+                show_panel();
+            }
+            "toggle" => {
+                if host::region_panel(REGION).as_deref() == Some(PANEL) {
+                    host::set_region_panel(REGION, None);
+                } else {
+                    show_panel();
+                    if self.tabs.is_empty() {
+                        self.new_tab();
+                    }
+                }
+            }
+            "select" => {
+                self.active = Some(arg.to_owned());
+                self.save_session();
+            }
+            "close" => self.close(arg),
+            "restart" => self.restart(arg),
+            "dismiss-error" => self.error = None,
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        self.attach();
+        match event {
+            HostEvent::ProcessExited((id, code)) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.exited = Some(code);
+                } else {
+                    // A closed tab's process finally exited.
+                    host::process_forget(&id);
+                    self.closing.retain(|c| c != &id);
+                    self.save_session();
+                }
+            }
+            HostEvent::ProcessTitle((id, title)) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.title = (!title.trim().is_empty()).then_some(title);
+                    self.save_session();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Terminal {
+    /// Pick up our processes (after a load, reload or crash). Runs once, on
+    /// the first call after `init`.
+    fn attach(&mut self) {
+        if self.attached {
+            return;
+        }
+        self.attached = true;
+        // Saved by `save_state` before a hot reload, else from session state
+        // (which also survives crashes); else nothing, and processes come in
+        // the host's order.
+        if self.tabs.is_empty()
+            && let Some(saved) = util::restore::<Terminal>(host::state_get(STATE_KEY))
+        {
+            self.tabs = saved.tabs;
+            self.active = saved.active;
+            self.next = saved.next;
+            self.closing = saved.closing;
+        }
+        let processes: Vec<ProcessInfo> = host::processes().into_iter().filter(|p| p.pty).collect();
+        self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
+        let mut others: Vec<&ProcessInfo> = processes
+            .iter()
+            .filter(|p| !self.tabs.iter().any(|t| t.id == p.id) && !self.closing.contains(&p.id))
+            .collect();
+        others.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+        for p in others {
+            self.tabs.push(Tab {
+                id: p.id.clone(),
+                title: None,
+                cwd: p.cwd.clone(),
+                exited: None,
+            });
+        }
+        for tab in &mut self.tabs {
+            if let Some(p) = processes.iter().find(|p| p.id == tab.id) {
+                tab.exited = (!p.running).then_some(p.exit_code);
+            }
+        }
+        // Closed tabs whose processes already exited.
+        for id in std::mem::take(&mut self.closing) {
+            match processes.iter().find(|p| p.id == id) {
+                Some(p) if p.running => self.closing.push(id),
+                Some(_) => host::process_forget(&id),
+                None => {}
+            }
+        }
+        let highest = processes
+            .iter()
+            .filter_map(|p| p.id.strip_prefix("term-")?.parse::<u64>().ok())
+            .max();
+        if let Some(n) = highest {
+            self.next = self.next.max(n + 1);
+        }
+        if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
+            self.active = self.tabs.last().map(|t| t.id.clone());
+        }
+        self.save_session();
+    }
+
+    fn save_session(&self) {
+        host::state_set(STATE_KEY, util::save(self).as_deref());
+    }
+
+    fn spawn(&mut self, cwd: &str) -> Option<String> {
+        let id = format!("term-{}", self.next);
+        self.next += 1;
+        let opts = SpawnOptions {
+            // The user's login shell.
+            command: Vec::new(),
+            cwd: cwd.to_owned(),
+            env: vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+                ("TERM_PROGRAM".into(), "Halicarnassus".into()),
+            ],
+            // The terminal node resizes it to fit as soon as it's drawn.
+            pty: Some((24, 80)),
+        };
+        match host::process_spawn(&id, &opts) {
+            Ok(()) => {
+                self.error = None;
+                Some(id)
+            }
+            Err(err) => {
+                self.error = Some(format!("Couldn't start a shell: {err}"));
+                None
+            }
+        }
+    }
+
+    fn new_tab(&mut self) {
+        let cwd = default_cwd();
+        if let Some(id) = self.spawn(&cwd) {
+            self.tabs.push(Tab {
+                id: id.clone(),
+                title: None,
+                cwd,
+                exited: None,
+            });
+            self.active = Some(id);
+            self.save_session();
+        }
+    }
+
+    fn close(&mut self, id: &str) {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let tab = self.tabs.remove(ix);
+        if tab.exited.is_some() {
+            host::process_forget(id);
+        } else {
+            host::process_kill(id, None);
+            // Forgotten when it exits (see `on_host_event`).
+            self.closing.push(id.to_owned());
+        }
+        if self.active.as_deref() == Some(id) {
+            let next = ix.min(self.tabs.len().saturating_sub(1));
+            self.active = self.tabs.get(next).map(|t| t.id.clone());
+        }
+        self.save_session();
+    }
+
+    /// A fresh shell in place of an exited one (under a new id, so the
+    /// terminal starts from a clean screen).
+    fn restart(&mut self, id: &str) {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let cwd = self.tabs[ix].cwd.clone();
+        let Some(new_id) = self.spawn(&cwd) else { return };
+        host::process_forget(id);
+        self.tabs[ix] = Tab {
+            id: new_id.clone(),
+            title: None,
+            cwd,
+            exited: None,
+        };
+        self.active = Some(new_id);
+        self.save_session();
+    }
+
+    // ---- Rendering ----------------------------------------------------------------
+
+    fn tab_bar(&self) -> El {
+        let mut bar = div()
+            .id("terminal-tabs")
+            .flex_none()
+            .h(34.)
+            .px(6.)
+            .flex_row()
+            .items_center()
+            .gap(2.)
+            .border_b(1.)
+            .border_color("border")
+            .bg("sidebar-bg")
+            .scroll_x();
+        for tab in &self.tabs {
+            bar = bar.child(self.tab(tab));
+        }
+        bar.child(
+            icon_button("plus")
+                .flex_none()
+                .tooltip("New terminal (ctrl-`)")
+                .on_click("new"),
+        )
+    }
+
+    fn tab(&self, tab: &Tab) -> El {
+        let active = self.active.as_deref() == Some(&tab.id);
+        div()
+            .id(format!("tab-{}", tab.id))
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .pl(8.)
+            .pr(3.)
+            .py(3.)
+            .max_w(180.)
+            .rounded(6.)
+            .text_xs()
+            .when(active, |d| d.bg("surface-raised").text_color("text"))
+            .when(!active, |d| d.text_color("text-muted"))
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .on_click(action("select", &tab.id))
+            .tooltip(tab.cwd.clone())
+            .child(
+                icon("terminal")
+                    .size(12.)
+                    .flex_none()
+                    .text_color(if tab.exited.is_some() { "text-faint" } else { "accent" }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(tab.exited.is_some(), |d| d.text_color("text-faint"))
+                    .child(tab_title(tab)),
+            )
+            .child(
+                icon_button("x")
+                    .size(16.)
+                    .flex_none()
+                    .tooltip("Close")
+                    .on_click(action("close", &tab.id)),
+            )
+    }
+
+    fn body(&self) -> El {
+        let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.iter().find(|t| &t.id == a)) else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(10.)
+                .text_sm()
+                .text_color("text-faint")
+                .child("No terminals open")
+                .child(primary_button("New terminal").on_click("new"))
+                .child(text("ctrl-`").text_xs());
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .child(
+                // Keyed by process, so switching tabs swaps terminals.
+                terminal(&tab.id)
+                    .id(format!("terminal-{}", tab.id))
+                    .flex_1()
+                    .min_h_0()
+                    .pl(8.)
+                    .pr(4.)
+                    .pt(6.),
+            )
+            .when_some(tab.exited, |d, code| d.child(exited_bar(&tab.id, code)))
+    }
+}
+
+fn tab_title(tab: &Tab) -> String {
+    if let Some(title) = &tab.title {
+        return title.clone();
+    }
+    let name = tab.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if name.is_empty() { "Terminal".into() } else { name.to_owned() }
+}
+
+fn exited_bar(id: &str, code: Option<i32>) -> El {
+    let message = match code {
+        Some(0) => "Process exited".to_owned(),
+        Some(code) => format!("Process exited with code {code}"),
+        None => "Process was killed".to_owned(),
+    };
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(10.)
+        .py(6.)
+        .border_t(1.)
+        .border_color("border")
+        .bg("surface")
+        .text_xs()
+        .text_color("text-muted")
+        .child(icon("alert").size(13.).text_color(if code == Some(0) { "text-faint" } else { "warning" }))
+        .child(div().flex_1().min_w_0().truncate().child(message))
+        .child(button("Restart").on_click(action("restart", id)))
+        .child(ghost_button("Close").on_click(action("close", id)))
+}
+
+fn error_bar(err: &str) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .m(8.)
+        .px(10.)
+        .py(6.)
+        .rounded(8.)
+        .bg("danger-soft")
+        .text_xs()
+        .text_color("danger")
+        .child(div().flex_1().min_w_0().child(sel_text(err)))
+        .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
+}
+
+/// Make sure a region shows the panel.
+fn show_panel() {
+    if host::region_panel(REGION).as_deref() != Some(PANEL) {
+        host::set_region_panel(REGION, Some(PANEL));
+    }
+}
+
+/// The active thread's folder, else the home folder.
+fn default_cwd() -> String {
+    host::active_thread()
+        .and_then(|id| host::thread(&id))
+        .map(|t| t.cwd)
+        .filter(|cwd| !cwd.is_empty())
+        .unwrap_or_else(home_dir)
+}
+
+/// The sandbox has no environment, so $HOME is usually unset: infer it from
+/// a project path under /Users/<name>, else the filesystem root.
+fn home_dir() -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return home;
+    }
+    host::projects()
+        .iter()
+        .find_map(|p| {
+            let rest = p.path.strip_prefix("/Users/")?;
+            let user = rest.split('/').next().filter(|u| !u.is_empty())?;
+            Some(format!("/Users/{user}"))
+        })
+        .unwrap_or_else(|| "/".into())
+}
+
+export_plugin!(Terminal);

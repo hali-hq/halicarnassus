@@ -233,9 +233,9 @@ impl PluginView {
             None => ElementId::Integer(ix as u64),
         };
         let mut el = div().id(id);
-        // Slots and lists fill the box they're put in (overridable by styles):
-        // a mounted panel or a virtual list has no natural size of its own.
-        if matches!(node.kind, t::NodeKind::Slot(_) | t::NodeKind::List(_)) {
+        // Slots, lists and terminals fill the box they're put in (overridable by styles):
+        // a mounted panel, a virtual list or a terminal has no natural size of its own.
+        if matches!(node.kind, t::NodeKind::Slot(_) | t::NodeKind::List(_) | t::NodeKind::Terminal(_)) {
             el = el.size_full().flex().flex_col();
         }
         let mut el = apply_styles(el, &node.style);
