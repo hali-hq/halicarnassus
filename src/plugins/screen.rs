@@ -7,12 +7,16 @@
 //!   in, or whose input got keyboard focus. The active thread follows it;
 //! - the catalog of things panes can show, as plugins publish it.
 //!
+//! - the focusable widgets each view draws (inputs, terminals, file views),
+//!   and which one had keyboard focus last in each view's subtree, so
+//!   `focus-view` can hand the keyboard to any view, whoever drew it.
+//!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use gpui::{App, Global, Window};
+use gpui::{App, FocusHandle, Global, Window};
 
 use super::{
     registry::{self, PluginRegistry},
@@ -58,6 +62,12 @@ pub struct Screen {
     pending_focus: Option<u64>,
     /// Entries plugins published, by plugin id.
     pub catalogs: BTreeMap<String, Vec<t::CatalogEntry>>,
+    /// Focusable widgets each view drew in the frame being drawn, in order.
+    drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
+    /// The same, as of the last finished frame.
+    focusables: HashMap<u64, Vec<FocusHandle>>,
+    /// The widget that last had keyboard focus in each view or below it.
+    last_focused: HashMap<u64, FocusHandle>,
 }
 
 impl Global for Screen {}
@@ -65,8 +75,15 @@ impl Global for Screen {}
 /// The window's root is about to render: start collecting views, and compare
 /// them with the last frame's once this one is drawn.
 pub fn begin_frame(window: &Window, cx: &mut App) {
-    cx.default_global::<Screen>().drawing.clear();
-    window.defer(cx, |_, cx| end_frame(cx));
+    let screen = cx.default_global::<Screen>();
+    screen.drawing.clear();
+    screen.drawing_focusables.clear();
+    window.defer(cx, end_frame);
+}
+
+/// View `view` drew a focusable widget (in tree order).
+pub fn focusable(view: u64, handle: FocusHandle, cx: &mut App) {
+    cx.default_global::<Screen>().drawing_focusables.entry(view).or_default().push(handle);
 }
 
 /// A view rendered this frame.
@@ -75,11 +92,23 @@ pub fn record(view: ViewRecord, cx: &mut App) {
     // A view renders once per frame; a second time means a fresh frame began
     // without `begin_frame` (it shouldn't, but don't list it twice).
     screen.drawing.retain(|v| v.id != view.id);
+    screen.drawing_focusables.remove(&view.id);
     screen.drawing.push(view);
 }
 
-fn end_frame(cx: &mut App) {
+fn end_frame(window: &mut Window, cx: &mut App) {
+    let focused = window.focused(cx);
     let screen = cx.default_global::<Screen>();
+    screen.focusables = std::mem::take(&mut screen.drawing_focusables);
+    // Remember the focused widget for its view and every view around it.
+    let owner = focused.as_ref().and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
+    if let (Some(handle), Some(owner)) = (focused, owner) {
+        for id in lineage(&screen.drawing, owner) {
+            screen.last_focused.insert(id, handle.clone());
+        }
+    }
+    let drawn: Vec<u64> = screen.drawing.iter().map(|v| v.id).collect();
+    screen.last_focused.retain(|id, _| drawn.contains(id));
     if screen.drawing == screen.views {
         return;
     }
@@ -116,6 +145,55 @@ pub fn focus(id: Option<u64>, cx: &mut App) {
         state.update(cx, |s, cx| s.select_thread(&thread, cx));
     }
     registry::broadcast(t::HostEvent::FocusChanged(id), cx);
+}
+
+/// Give the keyboard to view `view` (`host::focus-view`): to the widget that
+/// last had focus in it or below it, else to the first one it or a view
+/// inside it draws. Focus moves to that view (or to `view` when it has
+/// nothing focusable).
+pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    let Some(target) = pick_focus(&screen.views, &screen.focusables, screen.last_focused.get(&view), view) else {
+        return;
+    };
+    match target {
+        Some((owner, handle)) => {
+            window.focus(&handle, cx);
+            focus(Some(owner), cx);
+        }
+        None => focus(Some(view), cx),
+    }
+}
+
+/// What `focus_view` focuses: `None` if `view` isn't on screen, else the
+/// widget (and the view that drew it), or `Some(None)` if there's none.
+#[allow(clippy::option_option)]
+fn pick_focus(
+    views: &[ViewRecord],
+    focusables: &HashMap<u64, Vec<FocusHandle>>,
+    last: Option<&FocusHandle>,
+    view: u64,
+) -> Option<Option<(u64, FocusHandle)>> {
+    views.iter().find(|v| v.id == view)?;
+    // `view` and the views inside it, in drawing order (parents first).
+    let subtree: Vec<u64> =
+        views.iter().filter(|v| lineage(views, v.id).contains(&view)).map(|v| v.id).collect();
+    let all: Vec<(u64, &FocusHandle)> =
+        subtree.iter().flat_map(|id| focusables.get(id).into_iter().flatten().map(move |h| (*id, h))).collect();
+    let pick = last.and_then(|last| all.iter().find(|(_, h)| *h == last)).or_else(|| all.first());
+    Some(pick.map(|(id, h)| (*id, (*h).clone())))
+}
+
+/// `id` and its ancestors, innermost first.
+fn lineage(views: &[ViewRecord], mut id: u64) -> Vec<u64> {
+    let mut out = vec![id];
+    // Parent chains are short; the bound only guards against a cycle.
+    for _ in 0..views.len() {
+        let Some(parent) = views.iter().find(|v| v.id == id).and_then(|v| v.parent) else { break };
+        out.push(parent);
+        id = parent;
+    }
+    out
 }
 
 /// The thread a view shows, or the nearest ancestor that shows one.

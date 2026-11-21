@@ -335,6 +335,10 @@ impl Host for HostState {
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
     }
 
+    fn focus_view(&mut self, view: u64) {
+        self.effects.push(Effect::FocusView(view));
+    }
+
     fn publish_catalog(&mut self, entries: Vec<t::CatalogEntry>) {
         self.effects.push(Effect::PublishCatalog(entries));
     }

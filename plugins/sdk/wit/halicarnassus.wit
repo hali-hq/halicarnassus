@@ -891,6 +891,11 @@ interface host {
     /// The view the user last clicked in or typed into (the innermost one).
     /// Changes arrive as `host-event::focus-changed`.
     focused-view: func() -> option<u64>;
+    /// Give the keyboard to view `view`, whichever plugin drew it: to what
+    /// last had focus in it or a view inside it (an input, a terminal, a
+    /// file view), else to the first such thing there. Focus moves to that
+    /// view (`host-event::focus-changed`).
+    focus-view: func(view: u64);
     /// Replace your entries in the catalog of things a pane can show, e.g.
     /// one per terminal or open file. Publish again whenever they change.
     publish-catalog: func(entries: list<catalog-entry>);

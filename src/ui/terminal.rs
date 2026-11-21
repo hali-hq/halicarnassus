@@ -681,3 +681,9 @@ mod tests {
         assert_eq!(mouse_report(0, true, (0, 300), none, TermMode::NONE), None);
     }
 }
+
+/// The focus handle of `plugin`'s terminal on `process`, once it's drawn.
+pub fn focus_handle(plugin: &str, process: &str, cx: &App) -> Option<FocusHandle> {
+    let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), process.to_owned()))?;
+    Some(view.read(cx).focus.clone())
+}

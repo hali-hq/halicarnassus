@@ -604,6 +604,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::InstallToolchain => super::toolchain::install(cx),
             Effect::RemoveToolchain => super::toolchain::uninstall(cx),
             Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
+            Effect::FocusView(view) => inputs::with_window(cx, |window, cx| super::screen::focus_view(view, window, cx)),
             Effect::SetInputText(id, text) => inputs::set_text(plugin_id, &id, &text, cx),
             Effect::ReplaceInputRange(id, start, end, text) => {
                 inputs::replace_range(plugin_id, &id, start as usize..end as usize, &text, cx)
