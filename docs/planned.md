@@ -42,19 +42,6 @@ Add Claude Code skills under `.claude/skills/` for reviewing the quality of this
 - **Who:** thread "We need to add some local Rust skills for review…", on `main` (new files
   only).
 
-### Tell threads which Halicarnassus instance they run in
-A thread didn't know it was running inside the dev bundle (`target/release/Halicarnassus.app`).
-It checked only `/Applications` and then ran `scripts/install.sh`, which rebuilt the bundle the
-app was running from.
-- **Decided:** every thread gets a short note in its system prompt saying which instance it is
-  in, plus `HAL_APP`, `HAL_APP_DATA`, `HAL_CLI`, `HAL_VERSION` and `HAL_BUILD` env vars, plus
-  `hal whoami`. The build is stamped by a new `build.rs` (commit, `-dirty`, time).
-  `HAL_DATA_DIR` now wins over an inherited `HAL_SOCKET` in `hal`.
-- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-instance`, branch
-  `instance-info`. Built and tested on an isolated instance; not committed yet.
-
-## Next
-
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
 everyday app runs from there, so installing swaps the running app's bundle out from under it.
