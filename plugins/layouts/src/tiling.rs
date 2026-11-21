@@ -67,6 +67,8 @@ pub struct Tiling {
     recent: Vec<u32>,
     /// The pane whose menu is open.
     menu: Option<u32>,
+    /// The pane whose close is waiting for a confirmation (something runs in it).
+    confirm_close: Option<u32>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
 }
@@ -85,6 +87,7 @@ impl Default for Tiling {
             focused: 3,
             recent: vec![3],
             menu: None,
+            confirm_close: None,
             sidebar_share: None,
         }
     }
@@ -417,12 +420,39 @@ impl Tiling {
         changed
     }
 
-    pub fn split_focused(&mut self, axis: Axis) {
-        self.split(self.focused(), axis);
+    /// The pane ⌘D, ⇧⌘D and ⌘W act on: the last content pane used, so a
+    /// click in the sidebar doesn't make it the target; else the focused one.
+    fn command_pane(&self) -> u32 {
+        self.target_pane().unwrap_or_else(|| self.focused())
     }
 
-    pub fn close_focused(&mut self) {
-        self.close(self.focused());
+    pub fn split_focused(&mut self, axis: Axis) {
+        self.split(self.command_pane(), axis);
+    }
+
+    /// ⌘W. Returns whether the tree changed.
+    pub fn close_focused(&mut self) -> bool {
+        self.request_close(self.command_pane())
+    }
+
+    /// Close a pane, unless something runs in what it shows (a turn, a
+    /// process): then ask first, and close when asked again. The last pane
+    /// stays. Returns whether the tree changed.
+    fn request_close(&mut self, pane: u32) -> bool {
+        self.menu = None;
+        if self.pane_count() <= 1 {
+            return false;
+        }
+        let busy = self.root.pane(pane).is_some_and(|p| {
+            host::catalog().iter().any(|i| i.entry.reference == p.show && i.entry.busy)
+        });
+        if busy && self.confirm_close != Some(pane) {
+            self.confirm_close = Some(pane);
+            return false;
+        }
+        self.confirm_close = None;
+        self.close(pane);
+        true
     }
 
     pub fn reset(&mut self) {
@@ -636,10 +666,10 @@ impl Tiling {
                 self.split(id, Axis::Vertical);
                 true
             }
-            ("tile-close", Some(id)) => {
-                self.menu = None;
-                self.close(id);
-                true
+            ("tile-close", Some(id)) => self.request_close(id),
+            ("tile-close-cancel", _) => {
+                self.confirm_close = None;
+                false
             }
             ("tile-show", Some(id)) if !rest.is_empty() => {
                 self.menu = None;
@@ -667,21 +697,28 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// What a pane is called: its catalog title, else something readable
+    /// from the reference (never a bare id like "term-2").
     fn title(&self, reference: &str) -> String {
         if let Some(item) = self.catalog.iter().find(|i| i.entry.reference == reference) {
             return item.entry.title.clone();
         }
-        match Ref::parse(reference) {
-            // A file or folder: its last component.
-            Some(r) => r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned(),
-            None => reference.to_owned(),
+        let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
+        let last = || r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned();
+        match r.kind.as_str() {
+            Ref::FILE | Ref::PANEL => last(),
+            Ref::TERMINAL => "Terminal".into(),
+            Ref::THREAD => "Conversation".into(),
+            // A plugin's own kind ("me.todo"): its last part.
+            kind => kind.rsplit('.').next().unwrap_or(kind).to_owned(),
         }
     }
 }
 
 impl Tiling {
     pub fn render(&self) -> El {
-        let cx = Ctx { catalog: host::catalog(), panes: self.pane_count(), focused: self.focused() };
+        // The accent marks where ⌘D and ⌘W go.
+        let cx = Ctx { catalog: host::catalog(), panes: self.pane_count(), focused: self.command_pane() };
         div().size_full().child(self.tile(&self.root, true, true, &cx))
     }
 
@@ -725,6 +762,8 @@ impl Tiling {
                 format!("pane-{id}/header"),
                 if thread.is_empty() { "{}".to_owned() } else { props(&[("thread", thread)]) },
             )),
+            // The sidebar says what it is; a title would only repeat "Threads".
+            None if pane.show == SIDEBAR => div().flex_1(),
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -769,23 +808,28 @@ impl Tiling {
 
     fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
         let id = pane.id;
+        // Fixed panels (the sidebar…) are often narrow and rarely split: their
+        // split buttons stay in the menu, so the header fits.
+        let splits = !pane.is_fixed();
         div()
             .flex_none()
             .flex_row()
             .items_center()
             .gap(2.)
-            .child(
-                icon_button("columns")
-                    .flex_none()
-                    .tooltip("Split right (⌘D)")
-                    .on_click(action("tile-split-right", id)),
-            )
-            .child(
-                icon_button("rows")
-                    .flex_none()
-                    .tooltip("Split down (⇧⌘D)")
-                    .on_click(action("tile-split-down", id)),
-            )
+            .when(splits, |d| {
+                d.child(
+                    icon_button("columns")
+                        .flex_none()
+                        .tooltip("Split right (⌘D)")
+                        .on_click(action("tile-split-right", id)),
+                )
+                .child(
+                    icon_button("rows")
+                        .flex_none()
+                        .tooltip("Split down (⇧⌘D)")
+                        .on_click(action("tile-split-down", id)),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -799,12 +843,41 @@ impl Tiling {
             )
             .when(cx.panes > 1, |d| {
                 d.child(
-                    icon_button("x")
+                    div()
+                        .relative()
                         .flex_none()
-                        .tooltip("Close pane")
-                        .on_click(action("tile-close", id)),
+                        .child(icon_button("x").tooltip("Close pane (⌘W)").on_click(action("tile-close", id)))
+                        .when(self.confirm_close == Some(id), |d| d.child(Self::confirm_card(pane, cx))),
                 )
             })
+    }
+
+    /// "Close this pane?" when something runs in it.
+    fn confirm_card(pane: &Pane, cx: &Ctx) -> El {
+        let id = pane.id;
+        overlay(OverlayAnchor::BelowRight)
+            .on_click_outside("tile-close-cancel")
+            .id(format!("tile-confirm-{id}"))
+            .mt(4.)
+            .w(280.)
+            .p(12.)
+            .rounded(10.)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .flex_col()
+            .gap(10.)
+            .child(text("Close this pane?").text_sm().medium().text_color("text"))
+            .child(text(confirm_text(&pane.show, &cx.title(&pane.show))).text_xs().text_color("text-muted"))
+            .child(
+                div()
+                    .flex_row()
+                    .justify_end()
+                    .gap(6.)
+                    .child(ghost_button("Cancel").on_click("tile-close-cancel"))
+                    .child(primary_button("Close pane  ⌘W").on_click(action("tile-close", id))),
+            )
     }
 
     fn menu(&self, pane: &Pane, cx: &Ctx) -> El {
@@ -881,6 +954,16 @@ impl Tiling {
         }
         menu
     }
+}
+
+/// Why closing a pane needs a second look, by what it shows.
+fn confirm_text(reference: &str, title: &str) -> String {
+    let what = match Ref::parse(reference).map(|r| r.kind) {
+        Some(kind) if kind == Ref::THREAD => format!("Claude is still working in “{title}”."),
+        Some(kind) if kind == Ref::TERMINAL => format!("A program is still running in the terminal “{title}”."),
+        _ => format!("“{title}” is still running."),
+    };
+    format!("{what} Closing the pane doesn't stop it, and ⌘K opens it again.")
 }
 
 // ---- Saving --------------------------------------------------------------------------------
@@ -970,6 +1053,7 @@ impl Persist for Tiling {
             recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
+            confirm_close: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
@@ -1127,6 +1211,34 @@ mod tests {
         let (w, h) = t.root.extent(t.focused).unwrap();
         assert!((w - 0.4).abs() < 1e-5 && (h - 0.5).abs() < 1e-5, "{w} {h}");
         assert_eq!(t.root.extent(a).unwrap().1, 0.5);
+    }
+
+    #[test]
+    fn pane_commands_skip_fixed_panels() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.focus(10);
+        // A click in the sidebar focuses it, but ⌘D/⌘W keep acting on 10.
+        t.focus(2);
+        assert_eq!(t.command_pane(), 10);
+        t.focus(3);
+        assert_eq!(t.command_pane(), 3);
+        // Only fixed panels left: the focused one.
+        let mut only = Tiling::default();
+        only.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+        only.focus(2);
+        assert_eq!(only.command_pane(), 2);
+    }
+
+    #[test]
+    fn titles_never_show_bare_ids() {
+        let cx = Ctx { catalog: Vec::new(), panes: 1, focused: 0 };
+        assert_eq!(cx.title("terminal:term-2"), "Terminal");
+        assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
+        assert_eq!(cx.title("panel:hal.files/files"), "files");
+        assert_eq!(cx.title("me.todo:42"), "todo");
     }
 
     #[test]

@@ -43,8 +43,8 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
-    /// What we last put in the catalog.
-    published: Vec<(String, String)>,
+    /// What we last put in the catalog: (id, title, running).
+    published: Vec<(String, String, bool)>,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -195,7 +195,7 @@ impl Terminal {
     /// Put each terminal in the catalog, so a pane can show it. Only when
     /// they changed (never from `render`: publishing re-renders).
     fn publish(&mut self) {
-        let now: Vec<(String, String)> = self
+        let now: Vec<(String, String, bool)> = self
             .tabs
             .iter()
             .map(|t| {
@@ -203,7 +203,7 @@ impl Terminal {
                     Some(n) => format!("{} {n}", tab_title(t)),
                     None => tab_title(t),
                 };
-                (t.id.clone(), title)
+                (t.id.clone(), title, t.exited.is_none())
             })
             .collect();
         if now == self.published {
@@ -212,11 +212,12 @@ impl Terminal {
         let entries: Vec<CatalogEntry> = now
             .iter()
             .zip(&self.tabs)
-            .map(|((id, title), tab)| CatalogEntry {
+            .map(|((id, title, running), tab)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
                 detail: Some(tab.cwd.clone()),
+                busy: *running,
             })
             .collect();
         host::publish_catalog(&entries);

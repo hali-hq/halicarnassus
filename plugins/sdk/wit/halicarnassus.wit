@@ -332,6 +332,9 @@ interface types {
         icon: option<string>,
         /// A second line: a folder, a status…
         detail: option<string>,
+        /// Something is running there now (a turn, a process), so closing a
+        /// pane that shows it is worth a confirmation.
+        busy: bool,
     }
 
     record catalog-item {

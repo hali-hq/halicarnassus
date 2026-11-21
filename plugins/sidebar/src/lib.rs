@@ -94,6 +94,10 @@ impl Plugin for Sidebar {
                     .child(
                         div()
                             .flex_1()
+                            // Shrinks in a narrow pane (label first), so the
+                            // folder button keeps its room.
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex_row()
                             .items_center()
                             .gap(8.)
@@ -108,9 +112,9 @@ impl Plugin for Sidebar {
                             .hover(|s| s.bg("surface-hover"))
                             .on_click("new-thread")
                             .child(icon("plus").size(14.).text_color("text-muted"))
-                            .child("New thread")
+                            .child(div().min_w_0().truncate().child("New thread"))
                             .child(div().flex_1())
-                            .child(text("⌘N").text_xs().text_color("text-faint")),
+                            .child(text("⌘N").flex_none().text_xs().text_color("text-faint")),
                     )
                     .child(
                         div()
@@ -118,6 +122,7 @@ impl Plugin for Sidebar {
                             .items_center()
                             .justify_center()
                             .w(34.)
+                            .flex_none()
                             .rounded(8.)
                             .bg("surface")
                             .border_1()

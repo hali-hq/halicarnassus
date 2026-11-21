@@ -137,7 +137,7 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
     let same = screen.catalogs.get(plugin).is_some_and(|old| {
         old.len() == entries.len()
             && old.iter().zip(&entries).all(|(a, b)| {
-                (&a.reference, &a.title, &a.icon, &a.detail) == (&b.reference, &b.title, &b.icon, &b.detail)
+                (&a.reference, &a.title, &a.icon, &a.detail, a.busy) == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
             })
     });
     if same {
@@ -166,6 +166,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
                 icon: Some("message".into()),
                 detail: Some(project.name.to_string()),
+                busy: thread.is_running(),
             }));
         }
     }
@@ -179,6 +180,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 title: surface.title,
                 icon: Some("layout".into()),
                 detail: None,
+                busy: false,
             }));
         }
     }
