@@ -85,35 +85,14 @@ the removal.
 - No "follow the active thread" panes: every pane shows something specific. Saved follow
   panes are pinned to the active thread when the layout loads.
 
-### Send while a turn runs: steer or queue
-Today you can't send while a turn is running. The composer's `submit` returns early, and
-`Thread::send` refuses while `is_running()`. The user wants two ways to send mid-turn, each
-with a shortcut:
-- **Steer:** send now; Claude Code's stream-json input takes the message during the turn.
-  Check how the CLI applies a mid-turn message before building on it.
-- **Queue:** hold the message and send it when the turn ends. Show queued messages in the
-  composer so they can be edited or cancelled.
-- **Open:** the default for Enter while running (steer or queue), and the other shortcut
-  (e.g. ⌘Enter). Both should be rebindable (next item).
-- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-convo`, branch
-  `convo-features`, together with the cache expiry display.
-- **CLI behaviour (tested 2026-11-21):** a message written to stdin mid-turn is read at the
-  next tool boundary and folded into the running turn. If no tool call is left, the turn
-  finishes and the message runs as a new turn right after (a second `result`).
-  `--replay-user-messages` echoes each message when the CLI reads it.
-
-### Conversation forking
-Branch a thread into a new one that shares its history up to that point, so you can try
-another direction without losing the original.
-- **The CLI supports it:** `--resume <session> --fork-session` starts a new session id from an
-  existing session's transcript.
-- **Open:** fork from the end only, or from any message (that needs the transcript cut at that
-  point)? Where the action lives: thread menu, message hover, ⌘K. How a fork shows in the
-  sidebar (nested under its parent?).
-- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-convo`, branch
-  `convo-features`, together with the cache expiry display.
-
 ## Next
+
+### Fork from any message
+Forking (⌘K "Fork thread", the sidebar's fork button) copies the whole conversation and needs the
+thread idle. Forking from an earlier message would need the Claude session cut at that point:
+`--fork-session` forks from the session's end. Options: resume with a cut-down session file, or
+`--resume-session-at`, if the CLI grows one. Also open: showing forks nested under their
+parent in the sidebar.
 
 ### Compact before the prompt cache expires (setting)
 Claude's prompt cache expires 5 minutes after the last request (1 hour when the CLI uses the
