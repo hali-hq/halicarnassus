@@ -14313,6 +14313,26 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// How strongly glass blurs, in points (0 = no blur): what shows through
+            /// a see-through window (a theme with a translucent `app-bg`), and
+            /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
+            #[allow(async_fn_in_trait)]
+            pub fn set_blur(radius: f32) -> () {
+                unsafe {
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-blur"]
+                        fn wit_import0(_: f32);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import0(_: f32) {
+                        unreachable!()
+                    }
+                    wit_import0(_rt::as_f32(&radius));
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             #[allow(async_fn_in_trait)]
             pub fn file_close(handle: u32) -> () {
                 unsafe {
@@ -14506,9 +14526,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 9585] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 9612] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf4I\x01A\x02\x01A9\x01\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x8fJ\x01A\x02\x01A9\x01\
 B\xb6\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -14630,7 +14650,7 @@ command-ref\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0
 \0\x0cprocess-info\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-conf\
 ig-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09reference\x02\x03\0\0\x09placeme\
 nt\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog\
--item\x02\x03\0\0\x0dbackdrop-spec\x01B\xf7\x01\x02\x03\x02\x01\x01\x04\0\x0aatt\
+-item\x02\x03\0\0\x0dbackdrop-spec\x01B\xf9\x01\x02\x03\x02\x01\x01\x04\0\x0aatt\
 achment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
 \0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
@@ -14706,18 +14726,18 @@ paths\0\x92\x01\x04\0\x09file-open\x01\x93\x01\x01k'\x01@\x01\x06handley\0\x94\x
 ytesy\0\xc5\0\x04\0\x0afile-lines\x01\x96\x01\x01@\x02\x06handley\x04linew\x01\0\
 \x04\0\x10file-view-scroll\x01\x97\x01\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0f\
 scroll-to-child\x01\x98\x01\x01k3\x01@\x02\x02ids\x04spec\x99\x01\x01\0\x04\0\x0d\
-backdrop-blur\x01\x9a\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x9b\x01\
-\x03\0\x15hal:plugin/host@0.1.0\x05\x1b\x02\x03\0\0\x08manifest\x03\0\x08manifes\
-t\x03\0\x1c\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1e\x02\x03\0\0\x09view-info\
-\x03\0\x09view-info\x03\0\x20\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0\"\x02\
-\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0$\x01@\0\0\x1d\x04\0\x08manifest\
-\x01&\x01ks\x01@\x01\x08previous'\x01\0\x04\0\x04init\x01(\x01p\x1f\x01@\x01\x04\
-view!\0)\x04\0\x06render\x01*\x01@\x03\x04view!\x04lists\x03keys\0)\x04\0\x0bren\
-der-item\x01+\x01k!\x01@\x02\x04view,\x05event#\x01\0\x04\0\x06handle\x01-\x01@\x01\
-\x05event%\x01\0\x04\0\x0don-host-event\x01.\x01@\0\0'\x04\0\x0asave-state\x01/\x04\
-\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09produc\
-ers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060\
-.63.0";
+backdrop-blur\x01\x9a\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x9b\x01\
+\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x9c\x01\x03\0\x15hal:plugin/h\
+ost@0.1.0\x05\x1b\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\x1c\x02\x03\0\0\
+\x04node\x03\0\x04node\x03\0\x1e\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\
+\0\x20\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0\"\x02\x03\0\0\x0ahost-eve\
+nt\x03\0\x0ahost-event\x03\0$\x01@\0\0\x1d\x04\0\x08manifest\x01&\x01ks\x01@\x01\
+\x08previous'\x01\0\x04\0\x04init\x01(\x01p\x1f\x01@\x01\x04view!\0)\x04\0\x06re\
+nder\x01*\x01@\x03\x04view!\x04lists\x03keys\0)\x04\0\x0brender-item\x01+\x01k!\x01\
+@\x02\x04view,\x05event#\x01\0\x04\0\x06handle\x01-\x01@\x01\x05event%\x01\0\x04\
+\0\x0don-host-event\x01.\x01@\0\0'\x04\0\x0asave-state\x01/\x04\0\x17hal:plugin/\
+plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cproces\
+sed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -14730,8 +14750,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 9459] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd6H\x01A\x02\x01A(\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 9486] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf1H\x01A\x02\x01A(\x01\
 B\xb6\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -14853,7 +14873,7 @@ command-ref\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0
 \0\x0cprocess-info\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-conf\
 ig-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09reference\x02\x03\0\0\x09placeme\
 nt\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog\
--item\x02\x03\0\0\x0dbackdrop-spec\x01B\xf7\x01\x02\x03\x02\x01\x01\x04\0\x0aatt\
+-item\x02\x03\0\0\x0dbackdrop-spec\x01B\xf9\x01\x02\x03\x02\x01\x01\x04\0\x0aatt\
 achment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
 \0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
@@ -14929,14 +14949,15 @@ paths\0\x92\x01\x04\0\x09file-open\x01\x93\x01\x01k'\x01@\x01\x06handley\0\x94\x
 ytesy\0\xc5\0\x04\0\x0afile-lines\x01\x96\x01\x01@\x02\x06handley\x04linew\x01\0\
 \x04\0\x10file-view-scroll\x01\x97\x01\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0f\
 scroll-to-child\x01\x98\x01\x01k3\x01@\x02\x02ids\x04spec\x99\x01\x01\0\x04\0\x0d\
-backdrop-blur\x01\x9a\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x9b\x01\
-\x03\0\x15hal:plugin/host@0.1.0\x05\x1b\x02\x03\0\0\x08manifest\x03\0\x08manifes\
-t\x03\0\x1c\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1e\x02\x03\0\0\x09view-info\
-\x03\0\x09view-info\x03\0\x20\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0\"\x02\
-\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0$\x04\07hal:plugin/plugin-with-a\
-ll-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-\
-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.26\
-2.0\x10wit-bindgen-rust\x060.63.0";
+backdrop-blur\x01\x9a\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\x9b\x01\
+\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\x9c\x01\x03\0\x15hal:plugin/h\
+ost@0.1.0\x05\x1b\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\x1c\x02\x03\0\0\
+\x04node\x03\0\x04node\x03\0\x1e\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\
+\0\x20\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0\"\x02\x03\0\0\x0ahost-eve\
+nt\x03\0\x0ahost-event\x03\0$\x04\07hal:plugin/plugin-with-all-of-its-exports-re\
+moved@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09\
+producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rus\
+t\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

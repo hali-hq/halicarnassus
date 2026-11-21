@@ -7,17 +7,26 @@
 //! in that container, above it, over the node's bounds.
 //!
 //! Everything under a frosted view is blurred, the node's own contents
-//! included, so a node can keep one child sharp (its "cutout"): the glass is
-//! then four strips around it. A rim view on top draws the 1px edge. None of
-//! them take clicks; those go through to GPUI's view.
+//! included, so text goes on a card the host draws natively on top. On macOS
+//! 26 and later the glass is Liquid Glass (`NSGlassEffectView`), whose edge
+//! catches the light like the system's own; before that it's an
+//! `NSVisualEffectView` with a 1px rim. A node can also keep one child sharp
+//! (its "cutout"), with frosted strips around it. None of these take clicks;
+//! those go through to GPUI's view.
+//!
+//! The window's own see-through background (translucent themes) is blurred
+//! here too, with a radius to match (`set_window_blur`).
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use gpui::{Bounds, Hsla, Pixels, Window};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained, runtime::AnyClass};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor,
-    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSLayoutAttribute, NSResponder, NSStackView, NSTextField,
+    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSGlassEffectView, NSGlassEffectViewStyle, NSLayoutAttribute, NSResponder, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
@@ -41,13 +50,14 @@ define_class!(
 );
 
 define_class!(
-    /// The glass's rim: a border only, letting clicks through.
+    /// A plain view that lets clicks through: holds Liquid Glass, the rim
+    /// and the card.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "HalBackdropRim"]
-    struct RimView;
+    #[name = "HalBackdropPass"]
+    struct PassView;
 
-    impl RimView {
+    impl PassView {
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
             std::ptr::null_mut()
@@ -82,18 +92,43 @@ pub struct Card {
 
 struct Shown {
     glass: Glass,
-    strips: Vec<Retained<GlassView>>,
-    rim: Option<Retained<RimView>>,
+    blur: f32,
+    /// Everything put in the window for it, to take away together.
+    views: Vec<Retained<NSView>>,
 }
 
 thread_local! {
     static SHOWN: RefCell<HashMap<String, Shown>> = RefCell::new(HashMap::new());
+    /// How strongly glass blurs (`set-blur`), in points; 0 is no blur.
+    static BLUR: Cell<f32> = const { Cell::new(DEFAULT_BLUR) };
+}
+
+/// The blur radius until a plugin sets one.
+pub const DEFAULT_BLUR: f32 = 30.;
+
+/// Below this blur, Liquid Glass uses its clearer style.
+const CLEAR_BELOW: f32 = 24.;
+
+/// `set-blur`: how strongly glass blurs. Glass already showing is redone
+/// when it next draws.
+pub fn set_blur(radius: f32) {
+    BLUR.set(radius.clamp(0., 100.));
+}
+
+pub fn blur() -> f32 {
+    BLUR.get()
+}
+
+/// Liquid Glass (`NSGlassEffectView`, macOS 26 and later), when the system has it.
+fn liquid_glass() -> bool {
+    AnyClass::get(c"NSGlassEffectView").is_some()
 }
 
 /// Show (or move) the glass called `key` in `window`.
 pub fn show(window: &Window, key: &str, glass: Glass) {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(|s| s.glass == glass)) {
+    let blur = blur();
+    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(|s| s.glass == glass && s.blur == blur)) {
         return;
     }
     hide(key);
@@ -105,61 +140,95 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
         let y = if flipped { y as f64 } else { height - (y + h) as f64 };
         NSRect::new(NSPoint::new(x as f64, y), NSSize::new(w.max(0.) as f64, h.max(0.) as f64))
     };
-    let appearance = NSAppearance::appearanceNamed(
-        // SAFETY: AppKit's appearance name constants, always initialized.
-        unsafe { if glass.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } },
-    );
-    let mut strips = Vec::new();
-    for (x, y, w, h, corners) in pieces(&glass) {
-        if w <= 0.5 || h <= 0.5 {
-            continue;
-        }
+    let b = glass.bounds;
+    let whole = frame(b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32());
+    let mut views: Vec<Retained<NSView>> = Vec::new();
+    if glass.cutout.is_none() && liquid_glass() {
+        // Liquid Glass: one view, with the system's refracting, light-catching
+        // edge, in a holder that lets clicks through; the card sits on it.
         // SAFETY: `initWithFrame:` is NSView's designated initializer, called once on a
         // fresh allocation, on the main thread (`mtm`).
-        let view: Retained<GlassView> = unsafe { msg_send![GlassView::alloc(mtm), initWithFrame: frame(x, y, w, h)] };
-        view.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
-        view.setMaterial(if glass.dark { NSVisualEffectMaterial::HUDWindow } else { NSVisualEffectMaterial::Popover });
-        view.setState(NSVisualEffectState::Active);
-        view.setAppearance(appearance.as_deref());
-        view.setWantsLayer(true);
-        if let Some(layer) = view.layer() {
-            layer.setCornerRadius(glass.radius as f64);
-            layer.setMaskedCorners(corners);
-            layer.setMasksToBounds(true);
+        let holder: Retained<PassView> = unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
+        let inside = NSRect::new(NSPoint::new(0., 0.), whole.size);
+        if blur > 0. {
+            let liquid = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), inside);
+            liquid.setCornerRadius(glass.radius as f64);
+            liquid.setStyle(if blur < CLEAR_BELOW { NSGlassEffectViewStyle::Clear } else { NSGlassEffectViewStyle::Regular });
+            if let Some(rim) = glass.rim {
+                liquid.setTintColor(Some(&ns_color(Hsla { a: 0.22, ..rim })));
+            }
+            liquid.setAppearance(appearance(glass.dark).as_deref());
+            holder.addSubview(&liquid);
+        } else if let Some(rim) = glass.rim {
+            rim_layer(&holder, rim, glass.radius);
         }
-        container.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, Some(&gpui_view));
-        strips.push(view);
-    }
-    // The card goes on the first piece: the whole glass when there's no cutout.
-    if let (Some(card), Some(glass_view)) = (&glass.card, strips.first()) {
-        let card = card_view(mtm, card);
-        let size = card.fittingSize();
-        let area = glass_view.bounds().size;
-        card.setFrame(NSRect::new(
-            NSPoint::new(((area.width - size.width) / 2.).round(), ((area.height - size.height) / 2.).round()),
-            size,
-        ));
-        glass_view.addSubview(&card);
-    }
-    let rim = glass.rim.map(|color| {
-        let b = glass.bounds;
-        let (x, y, w, h) = (b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32());
+        if let Some(card) = &glass.card {
+            place_card(&holder, &card_view(mtm, card, false));
+        }
+        container.addSubview_positioned_relativeTo(&holder, NSWindowOrderingMode::Above, Some(&gpui_view));
+        views.push(Retained::into_super(holder));
+    } else {
+        let mut strips = Vec::new();
+        for (x, y, w, h, corners) in pieces(&glass) {
+            if w <= 0.5 || h <= 0.5 || blur <= 0. {
+                continue;
+            }
+            // SAFETY: as above.
+            let view: Retained<GlassView> = unsafe { msg_send![GlassView::alloc(mtm), initWithFrame: frame(x, y, w, h)] };
+            view.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+            view.setMaterial(if glass.dark { NSVisualEffectMaterial::HUDWindow } else { NSVisualEffectMaterial::Popover });
+            view.setState(NSVisualEffectState::Active);
+            view.setAppearance(appearance(glass.dark).as_deref());
+            view.setWantsLayer(true);
+            if let Some(layer) = view.layer() {
+                layer.setCornerRadius(glass.radius as f64);
+                layer.setMaskedCorners(corners);
+                layer.setMasksToBounds(true);
+            }
+            container.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, Some(&gpui_view));
+            strips.push(view);
+        }
         // SAFETY: as above.
-        let view: Retained<RimView> = unsafe { msg_send![RimView::alloc(mtm), initWithFrame: frame(x, y, w, h)] };
-        view.setWantsLayer(true);
-        if let Some(layer) = view.layer() {
-            let rgba = gpui::Rgba::from(color);
-            let ns = NSColor::colorWithSRGBRed_green_blue_alpha(rgba.r as f64, rgba.g as f64, rgba.b as f64, rgba.a as f64);
-            layer.setCornerRadius(glass.radius as f64);
-            layer.setBorderWidth(1.);
-            layer.setBorderColor(Some(&ns.CGColor()));
+        let top: Retained<PassView> = unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
+        if let Some(rim) = glass.rim {
+            rim_layer(&top, rim, glass.radius);
         }
-        container.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
-        view
-    });
+        if let Some(card) = &glass.card {
+            place_card(&top, &card_view(mtm, card, true));
+        }
+        container.addSubview_positioned_relativeTo(&top, NSWindowOrderingMode::Above, None);
+        views.extend(strips.into_iter().map(|v| Retained::into_super(Retained::into_super(v))));
+        views.push(Retained::into_super(top));
+    }
     SHOWN.with_borrow_mut(|shown| {
-        shown.insert(key.to_owned(), Shown { glass, strips, rim });
+        shown.insert(key.to_owned(), Shown { glass, blur, views });
     });
+}
+
+fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
+    // SAFETY: AppKit's appearance name constants, always initialized.
+    NSAppearance::appearanceNamed(unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } })
+}
+
+/// A 1px rounded border on `view`.
+fn rim_layer(view: &NSView, color: Hsla, radius: f32) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setCornerRadius(radius as f64);
+        layer.setBorderWidth(1.);
+        layer.setBorderColor(Some(&ns_color(color).CGColor()));
+    }
+}
+
+/// Put `card` in the middle of `on`.
+fn place_card(on: &NSView, card: &NSStackView) {
+    let size = card.fittingSize();
+    let area = on.bounds().size;
+    card.setFrame(NSRect::new(
+        NSPoint::new(((area.width - size.width) / 2.).round(), ((area.height - size.height) / 2.).round()),
+        size,
+    ));
+    on.addSubview(card);
 }
 
 fn ns_color(color: Hsla) -> Retained<NSColor> {
@@ -199,7 +268,9 @@ fn boxed(view: &NSView, background: Hsla, border: Hsla, radius: f64) {
 }
 
 /// The card: title, then a row per hint with the keys in a keycap.
-fn card_view(mtm: MainThreadMarker, card: &Card) -> Retained<NSStackView> {
+/// `boxed`: on a card of its own (frosted glass); on Liquid Glass the text
+/// sits right on the glass, as macOS lays it out.
+fn card_view(mtm: MainThreadMarker, card: &Card, boxed_card: bool) -> Retained<NSStackView> {
     let insets = |v: f64, h: f64| NSEdgeInsets { top: v, left: h, bottom: v, right: h };
     // SAFETY: AppKit's font weight constants, always initialized.
     let (medium, regular) = unsafe { (NSFontWeightMedium, NSFontWeightRegular) };
@@ -218,18 +289,37 @@ fn card_view(mtm: MainThreadMarker, card: &Card) -> Retained<NSStackView> {
         row.addArrangedSubview(&label(mtm, what, 11.5, regular, card.muted));
         view.addArrangedSubview(&row);
     }
-    boxed(&view, card.background, card.border, 12.);
+    if boxed_card {
+        boxed(&view, card.background, card.border, 12.);
+    }
     view
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    // The window server's private calls for blurring what's behind a window,
+    // as terminals with a blur setting use them (Alacritty, iTerm2).
+    fn CGSMainConnectionID() -> i32;
+    fn CGSSetWindowBackgroundBlurRadius(connection: i32, window: isize, radius: isize) -> i32;
+}
+
+/// Blur what's behind `window` (its see-through parts) by `radius` points;
+/// 0 turns it off.
+pub fn set_window_blur(window: &Window, radius: f32) {
+    let Some((_, gpui_view)) = container(window) else { return };
+    let Some(ns_window) = gpui_view.window() else { return };
+    // SAFETY: both take plain integers; the connection is this process's own, and
+    // the window number is a live window of ours.
+    unsafe {
+        CGSSetWindowBackgroundBlurRadius(CGSMainConnectionID(), ns_window.windowNumber(), radius.round() as isize);
+    }
 }
 
 /// Take the glass called `key` away, if it's there.
 pub fn hide(key: &str) {
     if let Some(shown) = SHOWN.with_borrow_mut(|shown| shown.remove(key)) {
-        for strip in &shown.strips {
-            strip.removeFromSuperview();
-        }
-        if let Some(rim) = &shown.rim {
-            rim.removeFromSuperview();
+        for view in &shown.views {
+            view.removeFromSuperview();
         }
     }
 }

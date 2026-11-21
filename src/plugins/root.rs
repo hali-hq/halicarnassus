@@ -43,9 +43,9 @@ pub struct Root {
     modal: Option<(String, String, Entity<PluginView>)>,
     /// Plugin errors the user closed: (plugin key, error).
     dismissed: HashSet<(String, String)>,
-    /// Whether the window is see-through (blurred) right now: it is while
-    /// the theme's `app-bg` is translucent (glass themes).
-    glass: bool,
+    /// The window's see-through state: whether it is (while the theme's
+    /// `app-bg` is translucent) and the blur behind it, as last applied.
+    glass: (bool, f32),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,7 +62,7 @@ impl Root {
             layout: None,
             modal: None,
             dismissed: HashSet::new(),
-            glass: false,
+            glass: (false, 0.),
             _subscriptions: vec![
                 cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
@@ -434,16 +434,25 @@ fn restart_screen() -> AnyElement {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::screen::begin_frame(window, cx);
-        // A translucent `app-bg` (a glass theme) shows the desktop through
-        // the window, blurred by the system; an opaque one doesn't.
-        let glass = theme::app_bg().a < 0.999;
-        if glass != self.glass {
-            self.glass = glass;
-            window.set_background_appearance(if glass {
-                gpui::WindowBackgroundAppearance::Blurred
-            } else {
-                gpui::WindowBackgroundAppearance::Opaque
-            });
+        // A translucent `app-bg` (see-through themes) shows the desktop through
+        // the window, blurred as strongly as the blur setting says; an opaque
+        // one doesn't. (GPUI's own `Blurred` has a fixed strength.)
+        let see_through = theme::app_bg().a < 0.999;
+        #[cfg(target_os = "macos")]
+        let blur = if see_through { crate::ui::backdrop::blur() } else { 0. };
+        #[cfg(not(target_os = "macos"))]
+        let blur = 0.;
+        if (see_through, blur) != self.glass {
+            if see_through != self.glass.0 {
+                window.set_background_appearance(if see_through {
+                    gpui::WindowBackgroundAppearance::Transparent
+                } else {
+                    gpui::WindowBackgroundAppearance::Opaque
+                });
+            }
+            #[cfg(target_os = "macos")]
+            crate::ui::backdrop::set_window_blur(window, blur);
+            self.glass = (see_through, blur);
         }
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;

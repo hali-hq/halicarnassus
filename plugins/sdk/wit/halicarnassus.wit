@@ -1020,6 +1020,10 @@ interface host {
     /// drawn inside the node is blurred too, except the `cutout`. The glass
     /// takes no clicks: they go to what's under it.
     backdrop-blur: func(id: string, spec: option<backdrop-spec>);
+    /// How strongly glass blurs, in points (0 = no blur): what shows through
+    /// a see-through window (a theme with a translucent `app-bg`), and
+    /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
+    set-blur: func(radius: f32);
     file-close: func(handle: u32);
 }
 
