@@ -16,6 +16,10 @@
 //! - `HAL_INSTALL_TOOLCHAIN_AT="3"`  press Install toolchain (with `HAL_NO_SYSTEM_RUST=1`
 //!   to ignore your own Rust)
 //! - `HAL_APPROVE_AT="8"`, `HAL_INTERRUPT_AT="6"`, `HAL_EXPAND_TOOLS_AT="10"`
+//! - `HAL_RESTART_AT="12"`           restart in place (like `hal restart`). One-shot
+//!   hooks aren't run again after it; `HAL_SCREENSHOTS`, `HAL_EXIT_AFTER`,
+//!   `HAL_APPROVE_AT`, `HAL_INTERRUPT_AT` and `HAL_EXPAND_TOOLS_AT` start over,
+//!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
@@ -111,6 +115,9 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
     if let Some(secs) = env_secs("HAL_EXPAND_TOOLS_AT") {
         timeline.push((secs, Step::ExpandTools));
     }
+    if let Some(secs) = env_secs("HAL_RESTART_AT") {
+        timeline.push((secs, Step::Restart));
+    }
     if let Some(secs) = env_secs("HAL_INTERRUPT_AT") {
         timeline.push((secs, Step::Interrupt));
     }
@@ -150,6 +157,7 @@ enum Step {
     Approve,
     ExpandTools,
     Interrupt,
+    Restart,
     Exit,
 }
 
@@ -187,6 +195,11 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         }),
         Step::ExpandTools => cx.update(|cx| with_active(cx, |t, cx| t.dev_expand_tools(cx))),
         Step::Interrupt => cx.update(|cx| with_active(cx, |t, cx| t.interrupt(cx))),
+        Step::Restart => cx.update(|cx| {
+            if let Err(err) = crate::handoff::restart(cx) {
+                eprintln!("[dev] restart: {err}");
+            }
+        }),
         Step::Exit => cx.update(|cx| cx.quit()),
     }
 }

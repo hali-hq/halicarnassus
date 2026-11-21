@@ -19,7 +19,7 @@ use crate::{
     attachments::{self, Attachment},
     claude::{
         CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
-        PermissionRequest, SessionConfig,
+        PermissionRequest, SessionConfig, SessionHandoff,
         protocol::{self, BlockKind, ContentBlock, Delta, TurnResult},
     },
     project,
@@ -215,6 +215,27 @@ pub struct Thread {
     _ticker: Option<Task<()>>,
 }
 
+/// A thread's live process and mid-turn state, handed from one build of the
+/// app to the next across an `exec` (see `crate::handoff`). The transcript
+/// itself goes through the normal save.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThreadHandoff {
+    pub id: String,
+    pub session: SessionHandoff,
+    /// A turn was running, for this long.
+    pub running_for_ms: Option<u64>,
+    process_cost: f64,
+    stderr_tail: Vec<String>,
+    current_message: String,
+    block_items: Vec<(usize, usize)>,
+    streamed: Vec<(String, Vec<(StreamedKind, usize, bool)>)>,
+    /// Tool input JSON still streaming in, by item index.
+    partial_inputs: Vec<(usize, String)>,
+    resolved_model: Option<String>,
+    restart_after_turn: bool,
+    mode_before_plan: Option<PermissionMode>,
+}
+
 /// Bookkeeping for `get_context_usage` requests.
 #[derive(Default)]
 struct ContextPoll {
@@ -227,8 +248,8 @@ struct ContextPoll {
     unsupported: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamedKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamedKind {
     Text,
     Thinking,
 }
@@ -280,6 +301,14 @@ impl Thread {
     /// Restore a saved thread. The Claude Code session is resumed lazily on
     /// the next message via `--resume`.
     pub fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
+        let mut thread = Self::from_snapshot_as_is(snapshot);
+        thread.settle_interrupted();
+        thread
+    }
+
+    /// Restore a saved thread exactly as saved, mid-turn state included (for
+    /// a thread whose process is being handed over; see [`Thread::adopt`]).
+    pub fn from_snapshot_as_is(snapshot: ThreadSnapshot) -> Self {
         let mut thread = Thread::new(snapshot.cwd, snapshot.model, snapshot.effort, snapshot.mode);
         thread.id = snapshot.id;
         thread.title = snapshot.title.map(Into::into);
@@ -291,8 +320,13 @@ impl Thread {
         thread.context = snapshot.context;
         thread.claude_config_dir = snapshot.claude_config_dir;
         thread.items = snapshot.items;
-        // Anything mid-flight when the app quit is over now.
-        for item in &mut thread.items {
+        thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        thread
+    }
+
+    /// Anything mid-flight when the app quit is over now.
+    fn settle_interrupted(&mut self) {
+        for item in &mut self.items {
             match &mut item.kind {
                 ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
                     *streaming = false
@@ -312,8 +346,6 @@ impl Thread {
                 _ => {}
             }
         }
-        thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
-        thread
     }
 
     pub fn snapshot(&self) -> ThreadSnapshotRef<'_> {
@@ -708,13 +740,29 @@ impl Thread {
                 .collect(),
             env: crate::instance::env(),
         };
-        let (session, mut events) = ClaudeSession::spawn(&config)?;
-        self.generation += 1;
+        let (session, events) = ClaudeSession::spawn(&config)?;
         self.process_cost = 0.;
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
-        let generation = self.generation;
+        self.listen(session, events, cx);
+        self.restart_after_turn = false;
+        if self.claude_config_dir.as_ref() != Some(&claude_dir) {
+            self.claude_config_dir = Some(claude_dir);
+            self.persist_dirty = true;
+        }
+        Ok(())
+    }
 
+    /// Take on a running process and handle its events.
+    fn listen(
+        &mut self,
+        session: ClaudeSession,
+        mut events: futures::channel::mpsc::UnboundedReceiver<ClaudeEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation += 1;
+        let generation = self.generation;
+        let handled = session.handled_counter();
         self._events = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Drain whatever else is queued so a burst of deltas costs one update.
@@ -725,24 +773,98 @@ impl Thread {
                         Err(_) => break,
                     }
                 }
+                let count = batch.len() as u64;
                 let alive = this.update(cx, |thread, cx| {
                     for event in batch {
                         thread.handle_event(generation, event, cx);
                     }
                     cx.notify();
                 });
+                handled.fetch_add(count, std::sync::atomic::Ordering::AcqRel);
                 if alive.is_err() {
                     break;
                 }
             }
         }));
         self.session = Some(session);
-        self.restart_after_turn = false;
-        if self.claude_config_dir.as_ref() != Some(&claude_dir) {
-            self.claude_config_dir = Some(claude_dir);
-            self.persist_dirty = true;
+    }
+
+    // ---- Restarting in place (see `crate::handoff`) ---------------------------
+
+    /// Stop reading the process's output, at a clean point.
+    pub fn pause_for_handoff(&self) {
+        if let Some(session) = &self.session {
+            session.pause();
         }
-        Ok(())
+    }
+
+    /// Paused, with every event read so far handled (or no process).
+    pub fn is_quiet(&self) -> bool {
+        self.session.as_ref().is_none_or(ClaudeSession::is_quiet)
+    }
+
+    /// The handoff didn't happen: carry on.
+    pub fn resume_after_handoff(&self) {
+        if let Some(session) = &self.session {
+            session.resume();
+        }
+    }
+
+    /// Describe the live process and mid-turn state for the next build (and
+    /// keep its pipes open across `exec`). Call once paused and quiet.
+    pub fn handoff(&self) -> Option<ThreadHandoff> {
+        let session = self.session.as_ref()?;
+        let handoff = ThreadHandoff {
+            id: self.id.clone(),
+            session: session.handoff(),
+            running_for_ms: self
+                .is_running()
+                .then(|| self.turn_started.map_or(0, |t| t.elapsed().as_millis() as u64)),
+            process_cost: self.process_cost,
+            stderr_tail: self.stderr_tail.iter().cloned().collect(),
+            current_message: self.current_message.clone(),
+            block_items: self.block_items.iter().map(|(k, v)| (*k, *v)).collect(),
+            streamed: self.streamed.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            partial_inputs: self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| match &item.kind {
+                    ItemKind::Tool(tool) if !tool.partial_input.is_empty() => {
+                        Some((ix, tool.partial_input.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            resolved_model: self.resolved_model.clone(),
+            restart_after_turn: self.restart_after_turn,
+            mode_before_plan: self.mode_before_plan,
+        };
+        Some(handoff)
+    }
+
+    /// Take over the process and mid-turn state an earlier build handed over.
+    /// `self` must come from [`Thread::from_snapshot_as_is`].
+    pub fn adopt(&mut self, handoff: ThreadHandoff, cx: &mut Context<Self>) {
+        let (session, events) = ClaudeSession::adopt(&handoff.session);
+        self.process_cost = handoff.process_cost;
+        self.stderr_tail = handoff.stderr_tail.into();
+        self.current_message = handoff.current_message;
+        self.block_items = handoff.block_items.into_iter().collect();
+        self.streamed = handoff.streamed.into_iter().collect();
+        for (ix, partial) in handoff.partial_inputs {
+            if let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(ix) {
+                tool.partial_input = partial;
+            }
+        }
+        self.resolved_model = handoff.resolved_model;
+        self.restart_after_turn = handoff.restart_after_turn;
+        self.mode_before_plan = handoff.mode_before_plan;
+        self.listen(session, events, cx);
+        if let Some(ms) = handoff.running_for_ms {
+            self.set_running(true, cx);
+            self.turn_started = Instant::now().checked_sub(Duration::from_millis(ms));
+        }
     }
 
     /// Ask the CLI for a fresh context breakdown (coalesced: at most one

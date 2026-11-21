@@ -97,6 +97,7 @@ impl AppState {
             this.last_mode = mode;
         }
         this.restore(&index, cx);
+        crate::handoff::discard_unclaimed_threads();
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
         match (explicit_project, restored) {
@@ -120,7 +121,15 @@ impl AppState {
                 let Some(snapshot) = store::load_thread(id) else {
                     continue;
                 };
-                let thread = cx.new(|_| Thread::from_snapshot(snapshot));
+                // A restart in place hands over the thread's live process.
+                let thread = match crate::handoff::take_thread(id) {
+                    Some(handoff) => cx.new(|cx| {
+                        let mut thread = Thread::from_snapshot_as_is(snapshot);
+                        thread.adopt(handoff, cx);
+                        thread
+                    }),
+                    None => cx.new(|_| Thread::from_snapshot(snapshot)),
+                };
                 self.register_thread(&thread, cx);
                 threads.push(thread);
             }
@@ -392,6 +401,11 @@ impl AppState {
             })
             .ok();
         }));
+    }
+
+    /// Save everything now, synchronously (before a restart in place).
+    pub fn save_now(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.collect_save(true, cx).write()
     }
 
     /// Serialize the index and every changed thread (all threads if `all`).

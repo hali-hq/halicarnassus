@@ -4,15 +4,24 @@
 //! control requests (interrupt, model/mode changes) are written to stdin as
 //! NDJSON; stdout is parsed on a background OS thread and forwarded to the UI
 //! over an unbounded channel.
+//!
+//! A session can outlive the app's code: on a restart in place (see
+//! `crate::handoff`) the process keeps running, its pipes stay open across the
+//! `exec`, and the new build adopts it with [`ClaudeSession::adopt`]. That's
+//! why the child is tracked by pid rather than `std::process::Child`, and why
+//! the stdout reader can be paused at a clean point ([`ClaudeSession::pause`]).
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    fs::File,
+    io::{BufRead, BufReader, Read as _, Write},
+    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -79,10 +88,82 @@ pub struct SessionConfig {
 }
 
 pub struct ClaudeSession {
-    stdin: Arc<Mutex<ChildStdin>>,
-    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<File>>,
+    child: Arc<ChildHandle>,
+    reader: Arc<ReaderCtl>,
+    /// The pipes' descriptors, for a handoff (the reader threads own the files).
+    fds: SessionFds,
     next_request: AtomicU64,
 }
+
+/// The CLI process, by pid. It may have been started by an earlier build of
+/// the app (same process, before an `exec`), so there's no `Child` for it.
+struct ChildHandle {
+    pid: i32,
+    /// Waited for: the pid may be reused, never signal it again.
+    reaped: AtomicBool,
+}
+
+impl ChildHandle {
+    /// Block until the process exits; its exit code (`None` if killed by a signal).
+    fn wait(&self) -> Option<i32> {
+        let mut status = 0;
+        loop {
+            // SAFETY: plain syscall; `status` is a valid out-pointer.
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            self.reaped.store(true, Ordering::Release);
+            if rc == -1 {
+                return None;
+            }
+            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        }
+    }
+
+    fn kill(&self) {
+        if !self.reaped.load(Ordering::Acquire) {
+            // SAFETY: plain syscall; the pid is ours and not yet reaped.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Lets a handoff pause the stdout reader between reads, so no output is
+/// half-read when the app's code is replaced.
+#[derive(Default)]
+struct ReaderCtl {
+    pause: AtomicBool,
+    /// The reader is idle at the top of its loop (or gone).
+    parked: AtomicBool,
+    /// Bytes read but not yet a complete line.
+    partial: Mutex<Vec<u8>>,
+    /// Events sent to the UI, and events the UI has handled: equal once the
+    /// channel is drained.
+    sent: AtomicU64,
+    handled: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SessionFds {
+    pub stdin: RawFd,
+    pub stdout: RawFd,
+    pub stderr: RawFd,
+}
+
+/// A live session, as handed to the next build of the app.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct SessionHandoff {
+    pub pid: i32,
+    pub fds: SessionFds,
+    /// Output read past the last complete line (base64).
+    pub partial: String,
+    pub next_request: u64,
+}
+
+/// How often a paused-able reader checks in (the longest a pause waits).
+const READER_TICK_MS: i32 = 50;
 
 impl ClaudeSession {
     /// Spawn the CLI and return the session plus the stream of parsed events.
@@ -136,23 +217,107 @@ impl ClaudeSession {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to start {}", bin.display()))?;
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
-        let stderr = child.stderr.take().context("no stderr")?;
+        let stdin = File::from(OwnedFd::from(child.stdin.take().context("no stdin")?));
+        let stdout = File::from(OwnedFd::from(child.stdout.take().context("no stdout")?));
+        let stderr = File::from(OwnedFd::from(child.stderr.take().context("no stderr")?));
+        let pid = child.id() as i32;
+        // Tracked by pid from here on (see `ChildHandle`); dropping a `Child`
+        // neither kills nor waits.
+        drop(child);
+        let session = Self::start(pid, stdin, stdout, stderr, Vec::new(), 1);
+        session.0.control("initialize", json!({ "subtype": "initialize" }))?;
+        Ok(session)
+    }
 
+    /// Take over a session an earlier build of the app was running (after an
+    /// `exec`; see `crate::handoff`).
+    pub fn adopt(handoff: &SessionHandoff) -> (Self, UnboundedReceiver<ClaudeEvent>) {
+        use base64::Engine as _;
+        let own = |fd: RawFd| {
+            // SAFETY: the handoff passed these descriptors to us, open, and
+            // nothing else in this process uses them.
+            let file = unsafe { File::from_raw_fd(fd) };
+            set_cloexec(fd, true);
+            file
+        };
+        let partial = base64::engine::general_purpose::STANDARD
+            .decode(&handoff.partial)
+            .unwrap_or_default();
+        Self::start(
+            handoff.pid,
+            own(handoff.fds.stdin),
+            own(handoff.fds.stdout),
+            own(handoff.fds.stderr),
+            partial,
+            handoff.next_request,
+        )
+    }
+
+    fn start(
+        pid: i32,
+        stdin: File,
+        stdout: File,
+        stderr: File,
+        partial: Vec<u8>,
+        next_request: u64,
+    ) -> (Self, UnboundedReceiver<ClaudeEvent>) {
+        let fds = SessionFds {
+            stdin: stdin.as_raw_fd(),
+            stdout: stdout.as_raw_fd(),
+            stderr: stderr.as_raw_fd(),
+        };
         let (tx, rx) = unbounded();
-        let child = Arc::new(Mutex::new(child));
-
-        spawn_stdout_reader(stdout, tx.clone(), child.clone());
+        let child = Arc::new(ChildHandle { pid, reaped: AtomicBool::new(false) });
+        let reader = Arc::new(ReaderCtl { partial: Mutex::new(partial), ..Default::default() });
+        spawn_stdout_reader(stdout, tx.clone(), child.clone(), reader.clone());
         spawn_stderr_reader(stderr, tx);
-
         let session = ClaudeSession {
             stdin: Arc::new(Mutex::new(stdin)),
             child,
-            next_request: AtomicU64::new(1),
+            reader,
+            fds,
+            next_request: AtomicU64::new(next_request),
         };
-        session.control("initialize", json!({ "subtype": "initialize" }))?;
-        Ok((session, rx))
+        (session, rx)
+    }
+
+    /// Count of events the UI has handled; bump it as events are processed, so
+    /// a handoff can tell when the channel is drained.
+    pub fn handled_counter(&self) -> Arc<AtomicU64> {
+        self.reader.handled.clone()
+    }
+
+    /// Stop reading output (between reads). See [`ClaudeSession::is_quiet`].
+    pub fn pause(&self) {
+        self.reader.parked.store(false, Ordering::Release);
+        self.reader.pause.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.reader.pause.store(false, Ordering::Release);
+    }
+
+    /// Paused and every event sent has been handled.
+    pub fn is_quiet(&self) -> bool {
+        self.reader.parked.load(Ordering::Acquire)
+            && self.reader.sent.load(Ordering::Acquire) == self.reader.handled.load(Ordering::Acquire)
+    }
+
+    /// Hand the session to the next build: keep its pipes open across `exec`
+    /// and describe it. Call once paused and quiet. The session must not be
+    /// dropped afterwards (that would kill the process): forget it.
+    pub fn handoff(&self) -> SessionHandoff {
+        use base64::Engine as _;
+        for fd in [self.fds.stdin, self.fds.stdout, self.fds.stderr] {
+            set_cloexec(fd, false);
+        }
+        let partial = self.reader.partial.lock().map(|p| p.clone()).unwrap_or_default();
+        SessionHandoff {
+            pid: self.child.pid,
+            fds: self.fds,
+            partial: base64::engine::general_purpose::STANDARD.encode(partial),
+            next_request: self.next_request.load(Ordering::Relaxed),
+        }
     }
 
     /// Send a user turn made of content blocks (text and/or images).
@@ -230,40 +395,113 @@ impl ClaudeSession {
 
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
-        // If the lock is held, the reader thread is already reaping the exited child.
-        if let Ok(mut child) = self.child.try_lock() {
-            let _ = child.kill();
+        self.child.kill();
+    }
+}
+
+/// Set or clear close-on-exec on a descriptor.
+pub fn set_cloexec(fd: RawFd, on: bool) {
+    // SAFETY: plain fcntl calls on a descriptor the caller owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
+            libc::fcntl(fd, libc::F_SETFD, flags);
         }
     }
 }
 
+/// Whether `fd` has something to read (or hit EOF/error) within `timeout_ms`.
+pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    match unsafe { libc::poll(&mut pfd, 1, timeout_ms) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => Ok(false),
+        _ => Ok(true),
+    }
+}
+
 fn spawn_stdout_reader(
-    stdout: impl std::io::Read + Send + 'static,
+    stdout: File,
     tx: UnboundedSender<ClaudeEvent>,
-    child: Arc<Mutex<Child>>,
+    child: Arc<ChildHandle>,
+    ctl: Arc<ReaderCtl>,
 ) {
     std::thread::Builder::new()
         .name("claude-stdout".into())
         .spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Some(event) = protocol::parse_line(&line)
-                    && tx.unbounded_send(event).is_err()
-                {
-                    return; // UI side went away.
-                }
+            if read_lines(stdout, &tx, &ctl).is_err() {
+                // The UI side went away (the session was dropped, which kills
+                // the process): reap it.
+                child.wait();
+                ctl.parked.store(true, Ordering::Release);
+                return;
             }
-            let code = child
-                .lock()
-                .ok()
-                .and_then(|mut c| c.wait().ok())
-                .and_then(|status| status.code());
+            // Anything after the last newline is still a line.
+            let rest = std::mem::take(&mut *ctl.partial.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(event) = protocol::parse_line(&String::from_utf8_lossy(&rest)) {
+                ctl.sent.fetch_add(1, Ordering::AcqRel);
+                let _ = tx.unbounded_send(event);
+            }
+            let code = child.wait();
+            ctl.sent.fetch_add(1, Ordering::AcqRel);
             let _ = tx.unbounded_send(ClaudeEvent::Exited { code });
+            ctl.parked.store(true, Ordering::Release);
         })
         .expect("spawn stdout reader");
 }
 
-fn spawn_stderr_reader(stderr: impl std::io::Read + Send + 'static, tx: UnboundedSender<ClaudeEvent>) {
+/// Read stdout until EOF, sending each complete line's event. Between reads
+/// it honours `ctl.pause`. `Err` if the UI side went away.
+fn read_lines(mut stdout: File, tx: &UnboundedSender<ClaudeEvent>, ctl: &ReaderCtl) -> Result<(), ()> {
+    let fd = stdout.as_raw_fd();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if ctl.pause.load(Ordering::Acquire) {
+            ctl.parked.store(true, Ordering::Release);
+            while ctl.pause.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctl.parked.store(false, Ordering::Release);
+        }
+        match readable(fd, READER_TICK_MS) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(()),
+        }
+        // Checked again so a pause that came in while polling reads nothing more.
+        if ctl.pause.load(Ordering::Acquire) {
+            continue;
+        }
+        let n = match stdout.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(()),
+        };
+        let mut partial = ctl.partial.lock().unwrap_or_else(|e| e.into_inner());
+        let scan_from = partial.len();
+        partial.extend_from_slice(&buf[..n]);
+        let Some(last_newline) = partial[scan_from..].iter().rposition(|&b| b == b'\n') else {
+            continue;
+        };
+        let complete: Vec<u8> = partial.drain(..=scan_from + last_newline).collect();
+        drop(partial);
+        for line in complete.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(event) = protocol::parse_line(&String::from_utf8_lossy(line)) {
+                ctl.sent.fetch_add(1, Ordering::AcqRel);
+                tx.unbounded_send(event).map_err(|_| ())?;
+            }
+        }
+    }
+}
+
+fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<ClaudeEvent>) {
     std::thread::Builder::new()
         .name("claude-stderr".into())
         .spawn(move || {

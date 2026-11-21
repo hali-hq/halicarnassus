@@ -42,6 +42,23 @@ pub fn keys(plugin: &str) -> Vec<String> {
     store().keys(plugin)
 }
 
+/// Everything stored, by plugin (for a restart in place; see `crate::handoff`).
+pub fn export() -> HashMap<String, BTreeMap<String, String>> {
+    store().plugins.iter().map(|(id, state)| (id.clone(), state.values.clone())).collect()
+}
+
+/// Put back what [`export`] gave (in a fresh process, before plugins load).
+pub fn import(plugins: HashMap<String, BTreeMap<String, String>>) {
+    let mut store = store();
+    for (plugin, values) in plugins {
+        for (key, value) in values {
+            if let Err(err) = store.set(&plugin, key, Some(value)) {
+                eprintln!("[plugin {plugin}] restoring session state: {err}");
+            }
+        }
+    }
+}
+
 /// Drop everything a plugin stored (it was disabled, reset or removed).
 pub fn clear(plugin: &str) {
     store().clear(plugin);

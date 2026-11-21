@@ -32,7 +32,7 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, Global};
 
 pub use grants::{CAPABILITY, grant, is_allowed, request_approval};
-pub use registry::{Key, Registry};
+pub use registry::{Key, ProcHandoff, Registry};
 
 use crate::plugins::{
     registry as plugins,
@@ -76,6 +76,8 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+    // Processes an earlier build handed over (a restart in place).
+    global().adopt(crate::handoff::take_processes());
     cx.on_app_quit(|_| {
         global().kill_all_blocking(Duration::from_millis(500));
         async {}
@@ -260,6 +262,11 @@ pub fn write_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<()
 
 pub fn resize_native(plugin: &str, id: &str, rows: u16, cols: u16, _cx: &App) {
     global().resize(plugin, id, rows, cols);
+}
+
+/// A PTY's current size (rows, cols).
+pub fn pty_size(plugin: &str, id: &str, _cx: &App) -> Option<(u16, u16)> {
+    global().pty_size(plugin, id)
 }
 
 type Listener = dyn Fn(&str, &str, u64, &mut App);
