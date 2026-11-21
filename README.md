@@ -46,8 +46,9 @@ and watch the window update while you keep working.
   *catalog* of what they can show (each terminal, each open file), which the pane menu and ⌘K
   list, and anything carrying a reference can be dragged onto a pane.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
-  right, ⇧⌘D down, or the pane's buttons): drag a pane's grip onto another pane's edge to move
-  it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
+  about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
+  Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
   `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build

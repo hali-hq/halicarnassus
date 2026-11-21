@@ -68,6 +68,7 @@ impl Plugin for Layouts {
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
+            .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close", Some("cmd-w"))
             .command("reset-tiling", "Layout: Reset panes", None)
@@ -128,6 +129,7 @@ impl Plugin for Layouts {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
+                    "new-pane" => self.command(tiling::Tiling::new_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
