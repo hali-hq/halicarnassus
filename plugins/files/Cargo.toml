@@ -1,0 +1,12 @@
+[package]
+name = "files"
+description = "The project's files as a folder tree"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

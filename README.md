@@ -25,6 +25,7 @@ and watch the window update while you keep working.
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
 │  hal.palette   ⌘K over every plugin's commands  (panel, modal)            │
 │  hal.plugins   manage · customize · create · arrange (panel, ⌘,)          │
+│  hal.files     the project's files as a tree    (panel, ⌘⇧E)              │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -198,7 +199,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` plugins · `⌘B` sidebar · `⌘⇧F` focus layout · `⌘\` split layout ·
-`⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Plugins can rebind or add any of these.
 
 ## Layout
@@ -231,7 +232,7 @@ src/
 plugins/
   sdk/                 hal-sdk crate (no dependencies) + wit/halicarnassus.wit;
                        gen/ regenerates src/bindings.rs after WIT changes
-  layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/
+  layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/ terminal/ files/
 ```
 
 ## Restarting in place
