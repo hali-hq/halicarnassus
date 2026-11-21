@@ -5,6 +5,44 @@ logged in `docs/history/`.
 
 ## In progress
 
+### Panes and references: follow-ups
+Left over from the merge of `panes-refs` (2026-11-21).
+- **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
+  `.claude/worktrees/pane-followups`, branch `pane-followups` (took over the tiling list from
+  "How flexible are layouts?…" with the user's OK, 2026-11-21).
+- **Decided:** pane commands (⌘D, ⇧⌘D, ⌘W) act on the last *content* pane, skipping fixed
+  panels, the same rule `open` uses. Clicking the sidebar never makes it their target.
+- **Fixed panels take focus:** `open` never replaces the sidebar, but ⌘D splits whichever
+  pane was clicked last, the sidebar included.
+- **Pane titles fall back to raw ids:** a terminal pane whose terminal is gone is titled
+  "term-2". Show the kind and a friendlier name.
+- **Unshown views are never freed:** `PluginView.slots` (`src/plugins/view.rs`) keeps every
+  view a slot has mounted. Prune what a frame didn't show (older than this work).
+- **One terminal can be drawn twice for a frame** right after it moves into its own pane,
+  before the tabbed panel sees the new view index. Harmless so far.
+
+### Tiling layout follow-ups
+The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these.
+- **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
+  `.claude/worktrees/pane-followups`, branch `pane-followups` (took over the tiling list from
+  "How flexible are layouts?…" with the user's OK, 2026-11-21).
+- **Every tile can show anything, but it's hidden and busy.** The only way is the small
+  chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make
+  it searchable (recent threads first, then panels), and show the picker in a newly split
+  pane instead of guessing a thread.
+- **⌘W closes the focused pane, confirming only when something runs** (decided: ask only if
+  the pane shows a thread mid-turn or a terminal with a running process). Today `hal.layouts/close-pane` has no
+  key, and nothing binds ⌘W. Use the app's in-app confirm card (like the capability prompt),
+  not a native sheet: sheets block quitting and don't show in test screenshots. Closing only
+  takes the pane away; the thread or terminal it showed keeps running. On the last pane ⌘W
+  does nothing, or maybe offers to close the window. Tiling now tracks the focused pane
+  (`focused` in `tiling.rs`), so this is ready to build.
+- **Small layout issues** (screenshot: the top-left of the tiling layout). The grip and the
+  pane title sit tight against the traffic lights. The sidebar pane's header repeats
+  "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
+  touches the pane edge. Give the top-left header more room, and consider hiding the title
+  for panels that have their own.
+
 ## Next
 
 ### Use the 1-hour prompt cache for sessions
@@ -59,17 +97,6 @@ Drag projects, and threads within a project, into the order you want.
   and other plugins (⌘K) see it too. The second is the more consistent choice.
 - **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
 
-### Panes and references: follow-ups
-Left over from the merge of `panes-refs` (2026-11-21).
-- **Fixed panels take focus:** `open` never replaces the sidebar, but ⌘D splits whichever
-  pane was clicked last, the sidebar included.
-- **Pane titles fall back to raw ids:** a terminal pane whose terminal is gone is titled
-  "term-2". Show the kind and a friendlier name.
-- **Unshown views are never freed:** `PluginView.slots` (`src/plugins/view.rs`) keeps every
-  view a slot has mounted. Prune what a frame didn't show (older than this work).
-- **One terminal can be drawn twice for a frame** right after it moves into its own pane,
-  before the tabbed panel sees the new view index. Harmless so far.
-
 ### Clickable @-mentions in the composer
 An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the
 file (or switches to the thread). The composer's text is the native `text-input`, which only
@@ -77,26 +104,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 `plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
-
-### Tiling layout follow-ups
-The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
-next for this thread, once the Rust review skills work lands.
-- **Who:** thread "How flexible are layouts?…" (not started).
-- **Every tile can show anything, but it's hidden and busy.** The only way is the small
-  chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make
-  it searchable (recent threads first, then panels), and show the picker in a newly split
-  pane instead of guessing a thread.
-- **⌘W closes the focused pane, after a confirmation.** Today `hal.layouts/close-pane` has no
-  key, and nothing binds ⌘W. Use the app's in-app confirm card (like the capability prompt),
-  not a native sheet: sheets block quitting and don't show in test screenshots. Closing only
-  takes the pane away; the thread or terminal it showed keeps running. On the last pane ⌘W
-  does nothing, or maybe offers to close the window. Tiling now tracks the focused pane
-  (`focused` in `tiling.rs`), so this is ready to build.
-- **Small layout issues** (screenshot: the top-left of the tiling layout). The grip and the
-  pane title sit tight against the traffic lights. The sidebar pane's header repeats
-  "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
-  touches the pane edge. Give the top-left header more room, and consider hiding the title
-  for panels that have their own.
 
 ### Settings panel: sections, and customizable shortcuts
 The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
