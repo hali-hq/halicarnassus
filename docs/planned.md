@@ -140,6 +140,12 @@ next for this thread, once the Rust review skills work lands.
   chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make
   it searchable (recent threads first, then panels), and show the picker in a newly split
   pane instead of guessing a thread.
+- **⌘W closes the focused pane, after a confirmation.** Today `hal.layouts/close-pane` has no
+  key, and nothing binds ⌘W. Use the app's in-app confirm card (like the capability prompt),
+  not a native sheet: sheets block quitting and don't show in test screenshots. Closing only
+  takes the pane away; the thread or terminal it showed keeps running. On the last pane ⌘W
+  does nothing, or maybe offers to close the window. Use the focused pane, so it depends on
+  the focused-tile fix above.
 - **Small layout issues** (screenshot: the top-left of the tiling layout). The grip and the
   pane title sit tight against the traffic lights. The sidebar pane's header repeats
   "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
