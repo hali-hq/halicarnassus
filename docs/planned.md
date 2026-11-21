@@ -75,9 +75,8 @@ with a shortcut:
 ### Settings panel: sections, and customizable shortcuts
 The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
 plugins and layouts (Claude config folder, Layout, Regions, new plugin…), which is confusing as
-the app's settings. Rework it into **Settings** with sections: **Plugins**, **Library** (what
-this means is to be decided with the user: likely panels and layouts to place),
-**Claude** (config folder, models, defaults), and **Keybindings**.
+the app's settings. Rework it into **Settings** with sections: **Plugins**, **Layouts** (pick a
+layout, place panels), **Claude** (config folder, models, defaults), and **Keybindings**.
 - **Keybindings:** every shortcut should be customizable there: plugin commands, the host's
   base keys, and the composer's (send, steer, queue). Today plugin keys are only the
   manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
