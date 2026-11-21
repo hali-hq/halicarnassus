@@ -50,3 +50,17 @@ The user usually has several threads working on this repo at once.
 - **Host changes:** never restart the app you're running in. Build the worktree and launch a
   separate instance with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own
   `hal` socket. The other `HAL_*` test hooks are documented at the top of `src/dev.rs`.
+
+## "Merge and install"
+
+When the user says **merge and install**, do all of these:
+
+1. Commit the work on its branch.
+2. Merge it into `main` with `--no-ff`.
+3. Close out the docs: take the item out of `planned.md` and log it in today's history file.
+4. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
+   Spotlight finds it. It refuses to run while the installed app is open, so ask the user to
+   quit it first. Don't quit it yourself: other threads may be running in it.
+5. Remove the worktree and delete the merged branch.
+
+"Merge" on its own means steps 1–3 and 5.

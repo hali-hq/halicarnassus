@@ -44,6 +44,12 @@ in the ui-plugins skill.
 
 ## Next
 
+### Click through a live Claude folder switch
+Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been
+clicked through. In that path, idle threads drop their process, running turns finish first,
+and models and commands are probed again. Do it once UI driving (`hal click`) exists, or by
+hand.
+
 ### Move the pinned-effort change into its own commit (optional)
 The composer's "no Auto effort, pin `high`" change ended up inside `a1f0d04` (the plugin
 contract commit) by accident.
