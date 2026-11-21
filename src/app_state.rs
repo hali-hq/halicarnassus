@@ -302,6 +302,28 @@ impl AppState {
         thread
     }
 
+    /// A new thread in `cwd`'s project (added if needed), created in the
+    /// background: the window stays where it is, and an untouched thread is
+    /// never reused (the user may be about to type into it). For `hal thread new`.
+    pub fn start_thread(&mut self, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<Thread> {
+        let ix = self.ensure_project(cwd.clone());
+        let (model, effort) = self
+            .active
+            .as_ref()
+            .map(|t| {
+                let t = t.read(cx);
+                (t.model.clone(), t.effort.clone())
+            })
+            .unwrap_or_default();
+        let thread = cx.new(|_| Thread::new(cwd, model, effort, self.last_mode));
+        self.register_thread(&thread, cx);
+        self.projects[ix].threads.insert(0, thread.clone());
+        cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
+        self.schedule_save(cx);
+        cx.notify();
+        thread
+    }
+
     pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(id, cx) else {
             return;
