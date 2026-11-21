@@ -539,9 +539,25 @@ async fn settled(result: Result<String, String>, cx: &mut AsyncApp) -> Reply {
     }
 }
 
-/// Capture the app's window with `screencapture`. macOS asks once for the
-/// Screen Recording permission.
+/// Capture the app's window: rendered by the app itself when it can (no
+/// Screen Recording permission, which macOS ties to each ad-hoc signed build),
+/// else with `screencapture`.
 async fn screenshot(path: &Path, cx: &mut AsyncApp) -> Reply {
+    if cfg!(feature = "window-capture") {
+        let Some(window) = cx.update(|cx| cx.windows().first().copied()) else {
+            return fail("There's no Halicarnassus window to capture.");
+        };
+        return match crate::dev::capture(window, path, cx) {
+            Ok(()) => ok(format!("Saved {}", path.display())),
+            Err(err) => fail(err),
+        };
+    }
+    screencapture(path, cx).await
+}
+
+/// Capture the app's window with `screencapture`. macOS asks for the Screen
+/// Recording permission.
+async fn screencapture(path: &Path, cx: &mut AsyncApp) -> Reply {
     let Some(window) = cx.update(|_| window_number()) else {
         return fail("There's no visible Halicarnassus window to capture.");
     };
