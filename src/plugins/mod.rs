@@ -15,6 +15,7 @@
 //! - `cli`: the socket the `hal` command talks to
 
 pub mod cli;
+mod cli_thread;
 pub mod config;
 pub mod drive;
 mod host_api;

@@ -80,6 +80,7 @@ over a socket in its data folder. Claude uses it from the skill; it works from y
 ```
 hal whoami                         this instance: version, build, app path, data dir
 hal restart                        restart in place on the current binary (keeps conversations running)
+hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source folder, errors, pending updates
 hal panels                         layouts, panels, and which panel fills each region
 hal new <name> [idea…]             scaffold a plugin (shown in the side region)

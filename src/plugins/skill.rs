@@ -63,14 +63,15 @@ fn manifest() -> String {
 }
 
 /// `hal` commands every session may run without asking: reading state, building
-/// plugins, driving the window (to test changes) and `restart` (which keeps every
-/// conversation running). Left out on purpose, so they still need the user or
-/// auto mode's check: `grant`/`revoke` (process access is the user's call),
-/// `reset`/`merge` (move or overwrite plugin copies) and `place`/`layout`/`new`/
-/// `customize` (change the user's window or plugins).
+/// plugins, driving the window (to test changes), `restart` (which keeps every
+/// conversation running) and reading threads. Left out on purpose, so they still
+/// need the user or auto mode's check: `grant`/`revoke` (process access is the
+/// user's call), `reset`/`merge` (move or overwrite plugin copies),
+/// `place`/`layout`/`new`/`customize` (change the user's window or plugins) and
+/// `thread new`/`thread send` (start work that runs, and costs, on its own).
 const PREAPPROVED: &[&str] = &[
     "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
-    "input", "focus", "run", "screenshot",
+    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait",
 ];
 
 /// Permission rules for this install's `hal`, written exactly as the skill
@@ -139,6 +140,12 @@ compiler errors in the app.
 state, `build`, `restart` and the commands that drive the window run without asking; `grant`,
 `revoke`, `reset`, `merge`, `place`, `layout`, `new` and `customize` ask the user first.
 
+- `{hal} thread …` starts and talks to other Claude threads in the app, which the user sees in
+  the sidebar: `{hal} thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
+  [--wait] <prompt…>` starts one in the background and prints its id. `{hal} thread send <id>
+  <text…>` sends a message as if typed. `{hal} thread wait <id>` waits until it's done (or
+  needs the user) and prints its reply. `{hal} thread show <id>` and `{hal} thread list` read
+  them. Start threads only when the user wants work handed off or run in parallel.
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.

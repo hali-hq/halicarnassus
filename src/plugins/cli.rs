@@ -35,19 +35,19 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 
-struct Reply {
-    ok: bool,
-    output: String,
+pub(super) struct Reply {
+    pub ok: bool,
+    pub output: String,
 }
 
-fn ok(output: impl Into<String>) -> Reply {
+pub(super) fn ok(output: impl Into<String>) -> Reply {
     Reply {
         ok: true,
         output: output.into(),
     }
 }
 
-fn fail(output: impl Into<String>) -> Reply {
+pub(super) fn fail(output: impl Into<String>) -> Reply {
     Reply {
         ok: false,
         output: output.into(),
@@ -142,6 +142,7 @@ hal: drive the running Halicarnassus app.
   hal whoami                        this instance: version, build, app path, data dir
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
+  hal thread …                      start Claude threads, message them, read them (`hal thread`)
   hal status [id]                   plugins: state, source folder, errors, pending updates
   hal panels                        layouts, panels, and which panel fills each region
   hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
@@ -169,6 +170,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
+        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, cx).await,
         (Some("restart"), _) => cx.update(|cx| match crate::handoff::restart(cx) {
             Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
             Err(err) => fail(err),

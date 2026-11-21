@@ -1,0 +1,462 @@
+//! `hal thread …`: start Claude threads in the app, send them messages, and
+//! read what they did. Lets one thread hand work to another that the user can
+//! watch in the sidebar. Messages go through the app exactly like typed ones,
+//! so the transcript shows what Claude saw.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use gpui::{App, AsyncApp, Entity};
+
+use super::cli::{Reply, fail, ok};
+use crate::{
+    app_state,
+    claude::PermissionMode,
+    store,
+    thread::{Item, ItemKind, PermissionState, Thread},
+};
+
+pub const HELP: &str = "\
+  hal thread list                   threads, most recent first: id, status, age, project, title
+  hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
+                                    prints its id. Options: --cwd <dir> (default: here),
+                                    --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
+                                    --focus (show it in the window), --wait (until it's done)
+  hal thread send <id> [--wait] <text…>  send a message, as if typed (not while it's working)
+  hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
+  hal thread wait <id> [--timeout S]  until it's idle or needs the user; prints its reply
+  Ids can be shortened to any unique prefix (`list` shows 8 characters).";
+
+/// How long `--wait` and `wait` wait by default.
+const DEFAULT_WAIT: Duration = Duration::from_secs(600);
+
+pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+    let mut opts = match Options::parse(args.get(1..).unwrap_or_default()) {
+        Ok(opts) => opts,
+        Err(err) => return fail(format!("{err}\n\n{HELP}")),
+    };
+    match args.first().map(String::as_str) {
+        Some("list" | "ls") => cx.update(list),
+        Some("new") => new(&mut opts, cwd, cx).await,
+        Some("send") => send(&mut opts, cx).await,
+        Some("show") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread show <id>`") };
+            cx.update(|cx| match find(&id, cx) {
+                Ok(thread) => ok(show(&thread, opts.last.unwrap_or(10), cx)),
+                Err(err) => fail(err),
+            })
+        }
+        Some("wait") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread wait <id>`") };
+            match cx.update(|cx| find(&id, cx)) {
+                Ok(thread) => wait(&thread, opts.timeout(), cx).await,
+                Err(err) => fail(err),
+            }
+        }
+        None => ok(HELP),
+        Some(other) => fail(format!("Unknown `hal thread {other}`.\n\n{HELP}")),
+    }
+}
+
+// ---- Options ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Options {
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<PermissionMode>,
+    focus: bool,
+    wait: bool,
+    timeout: Option<u64>,
+    last: Option<usize>,
+    /// Everything that isn't an option, in order.
+    words: Vec<String>,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut opts = Options::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let mut value = |name: &str| {
+                it.next().cloned().ok_or_else(|| format!("`{name}` needs a value."))
+            };
+            match arg.as_str() {
+                "--cwd" => opts.cwd = Some(value("--cwd")?),
+                "--model" => opts.model = Some(value("--model")?),
+                "--effort" => opts.effort = Some(value("--effort")?),
+                "--mode" => {
+                    let mode = value("--mode")?;
+                    opts.mode = Some(match mode.as_str() {
+                        "auto" => PermissionMode::Auto,
+                        "ask" => PermissionMode::Ask,
+                        "edits" => PermissionMode::AcceptEdits,
+                        "plan" => PermissionMode::Plan,
+                        "full" => PermissionMode::FullAccess,
+                        _ => return Err(format!("Unknown mode `{mode}` (auto, ask, edits, plan, full).")),
+                    });
+                }
+                "--focus" => opts.focus = true,
+                "--wait" => opts.wait = true,
+                "--timeout" => {
+                    let v = value("--timeout")?;
+                    opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
+                }
+                "--last" => {
+                    let v = value("--last")?;
+                    opts.last = Some(v.parse().map_err(|_| format!("`--last {v}`: a number, please."))?);
+                }
+                "--" => {
+                    opts.words.extend(it.by_ref().cloned());
+                    break;
+                }
+                _ => opts.words.push(arg.clone()),
+            }
+        }
+        Ok(opts)
+    }
+
+    fn take_id(&mut self) -> Option<String> {
+        (!self.words.is_empty()).then(|| self.words.remove(0))
+    }
+
+    fn text(&self) -> String {
+        self.words.join(" ")
+    }
+
+    fn timeout(&self) -> Duration {
+        self.timeout.map_or(DEFAULT_WAIT, Duration::from_secs)
+    }
+}
+
+// ---- Commands ----------------------------------------------------------------------------
+
+fn threads(cx: &App) -> Vec<Entity<Thread>> {
+    let mut threads: Vec<Entity<Thread>> = app_state::get(cx).read(cx).all_threads().cloned().collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
+    threads
+}
+
+/// A thread by id or unique id prefix.
+fn find(id: &str, cx: &App) -> Result<Entity<Thread>, String> {
+    let id = id.trim();
+    if id.len() < 4 {
+        return Err(format!("“{id}” is too short to identify a thread (use 4+ characters of its id)."));
+    }
+    let matches: Vec<Entity<Thread>> = threads(cx).into_iter().filter(|t| t.read(cx).id.starts_with(id)).collect();
+    match matches.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("No thread with id {id}. `hal thread list` shows them.")),
+        _ => Err(format!("{} threads start with {id}; give more of the id.", matches.len())),
+    }
+}
+
+fn status(thread: &Thread) -> &'static str {
+    if thread.has_pending_permission() {
+        "needs you"
+    } else if thread.is_running() {
+        "working"
+    } else {
+        "idle"
+    }
+}
+
+fn title(thread: &Thread) -> String {
+    thread.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string)
+}
+
+fn list(cx: &mut App) -> Reply {
+    let now = store::now_unix();
+    let rows: Vec<String> = threads(cx)
+        .iter()
+        .map(|t| {
+            let t = t.read(cx);
+            let project = t.cwd.file_name().map_or_else(|| t.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
+            format!(
+                "{}  {:<9}  {:>4}  {:<20}  {}",
+                short(&t.id),
+                status(t),
+                age(now.saturating_sub(t.updated_at)),
+                truncate(&project, 20),
+                title(t)
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return ok("No threads.");
+    }
+    ok(rows.join("\n"))
+}
+
+async fn new(opts: &mut Options, cwd: &Path, cx: &mut AsyncApp) -> Reply {
+    let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
+    let dir = match dir.canonicalize() {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => return fail(format!("{} isn't a folder.", dir.display())),
+    };
+    let prompt = opts.text();
+    let thread = cx.update(|cx| {
+        let state = app_state::get(cx);
+        let thread = state.update(cx, |state, cx| state.start_thread(dir.clone(), cx));
+        thread.update(cx, |t, cx| {
+            if let Some(model) = opts.model.take() {
+                t.set_model(Some(model), cx);
+            }
+            if let Some(effort) = opts.effort.take() {
+                t.set_effort(Some(effort), cx);
+            }
+            if let Some(mode) = opts.mode {
+                t.set_mode(mode, cx);
+            }
+            if !prompt.trim().is_empty() {
+                t.send(prompt.clone(), Vec::new(), cx);
+            }
+        });
+        if opts.focus {
+            state.update(cx, |state, cx| state.activate(thread.clone(), cx));
+        }
+        thread
+    });
+    let (id, started) = cx.update(|cx| {
+        let t = thread.read(cx);
+        (t.id.clone(), last_notice_error(t))
+    });
+    if let Some(err) = started {
+        return fail(format!("Created thread {id}, but its message didn't go out:\n{err}"));
+    }
+    let header = format!("Started thread {id} in {}.", dir.display());
+    if opts.wait && !prompt.trim().is_empty() {
+        let reply = wait(&thread, opts.timeout(), cx).await;
+        return Reply { output: format!("{header}\n{}", reply.output), ..reply };
+    }
+    ok(header)
+}
+
+async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
+    let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread send <id> <text…>`") };
+    let text = opts.text();
+    if text.trim().is_empty() {
+        return fail("Nothing to send.");
+    }
+    let thread = match cx.update(|cx| find(&id, cx)) {
+        Ok(thread) => thread,
+        Err(err) => return fail(err),
+    };
+    let result = cx.update(|cx| {
+        thread.update(cx, |t, cx| {
+            if t.has_pending_permission() {
+                return Err(format!("{} is waiting for the user to answer a prompt.", t.id));
+            }
+            if t.is_running() {
+                return Err(format!(
+                    "{} is still working. `hal thread wait {}` and send after.",
+                    t.id,
+                    short(&t.id)
+                ));
+            }
+            let before = t.items.len();
+            t.send(text.clone(), Vec::new(), cx);
+            match last_notice_error(t) {
+                Some(err) if t.items.len() > before => Err(err),
+                _ => Ok(t.id.clone()),
+            }
+        })
+    });
+    match result {
+        Ok(id) if opts.wait => {
+            let reply = wait(&thread, opts.timeout(), cx).await;
+            Reply { output: format!("Sent to {id}.\n{}", reply.output), ..reply }
+        }
+        Ok(id) => ok(format!("Sent to {id}.")),
+        Err(err) => fail(err),
+    }
+}
+
+/// Wait until the thread is idle or needs the user, then report.
+async fn wait(thread: &Entity<Thread>, timeout: Duration, cx: &mut AsyncApp) -> Reply {
+    let deadline = Instant::now() + timeout;
+    // The turn may not have registered as running yet: give it a moment.
+    let settle = Instant::now() + Duration::from_millis(1500);
+    loop {
+        let (running, needs_you) = cx.update(|cx| {
+            let t = thread.read(cx);
+            (t.is_running(), t.has_pending_permission())
+        });
+        if needs_you {
+            return cx.update(|cx| fail(format!("Needs the user:\n{}", show(thread, 3, cx))));
+        }
+        if !running && Instant::now() > settle {
+            return cx.update(|cx| ok(finished(thread, cx)));
+        }
+        if Instant::now() > deadline {
+            return cx.update(|cx| fail(format!("Still working after {}s.\n{}", timeout.as_secs(), show(thread, 3, cx))));
+        }
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+    }
+}
+
+/// The last turn's reply (and how it ended).
+fn finished(thread: &Entity<Thread>, cx: &App) -> String {
+    let t = thread.read(cx);
+    let mut out = format!("{} is idle.", t.id);
+    let last_user = t.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })).unwrap_or(0);
+    for item in &t.items[last_user..] {
+        match &item.kind {
+            ItemKind::Assistant { text, .. } if !text.trim().is_empty() => {
+                out.push_str("\n\n");
+                out.push_str(text.trim());
+            }
+            ItemKind::TurnEnd { result, .. } if result.is_error => {
+                out.push_str(&format!("\n\nThe turn ended with an error ({}).", result.subtype));
+            }
+            ItemKind::Notice { text, error: true } => {
+                out.push_str("\n\n");
+                out.push_str(text.trim());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
+    let t = thread.read(cx);
+    let mut out = format!(
+        "{}  {}\n{}  ·  {}  ·  {}{}",
+        t.id,
+        title(t),
+        status(t),
+        t.cwd.display(),
+        t.model.as_deref().unwrap_or("default model"),
+        if t.total_cost > 0. { format!("  ·  ${:.4}", t.total_cost) } else { String::new() },
+    );
+    let entries: Vec<String> = t.items.iter().filter_map(entry).collect();
+    let skip = entries.len().saturating_sub(last);
+    if skip > 0 {
+        out.push_str(&format!("\n\n… {skip} earlier entries"));
+    }
+    for entry in &entries[skip..] {
+        out.push_str("\n\n");
+        out.push_str(entry);
+    }
+    out
+}
+
+/// One transcript item as text, or `None` for ones not worth showing.
+fn entry(item: &Item) -> Option<String> {
+    Some(match &item.kind {
+        ItemKind::User { text, attachments } => {
+            let mut s = format!("› {}", truncate(text.trim(), 2000));
+            if !attachments.is_empty() {
+                s.push_str(&format!(" (+{} attachment(s))", attachments.len()));
+            }
+            s
+        }
+        ItemKind::Assistant { text, .. } if !text.trim().is_empty() => truncate(text.trim(), 4000),
+        ItemKind::Tool(tool) => {
+            let mut s = format!("[{}] {}", tool.name, truncate(&tool_summary(&tool.input), 160));
+            match &tool.permission {
+                Some(PermissionState::Pending(_)) => s.push_str("  ← waiting for the user to allow it"),
+                Some(PermissionState::Denied) => s.push_str("  (denied)"),
+                _ => {}
+            }
+            if let Some(output) = &tool.output {
+                let first = output.content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                let lines = output.content.lines().count();
+                s.push_str(&format!(
+                    "\n  {}{}{}",
+                    if output.is_error { "error: " } else { "→ " },
+                    truncate(first.trim(), 160),
+                    if lines > 1 { format!(" (+{} lines)", lines - 1) } else { String::new() }
+                ));
+            }
+            s
+        }
+        ItemKind::TurnEnd { result, turn_cost } => format!(
+            "— turn ended: {}{}",
+            result.subtype,
+            turn_cost.map(|c| format!(", ${c:.4}")).unwrap_or_default()
+        ),
+        ItemKind::Notice { text, error } => {
+            format!("{} {}", if *error { "! " } else { "· " }, truncate(text.trim(), 500))
+        }
+        _ => return None,
+    })
+}
+
+/// The most telling field of a tool's input.
+fn tool_summary(input: &serde_json::Value) -> String {
+    for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
+        if let Some(value) = input.get(key).and_then(|v| v.as_str()) {
+            return value.replace('\n', " ");
+        }
+    }
+    let text = input.to_string();
+    if text == "null" { String::new() } else { text }
+}
+
+/// An error notice the last action added (e.g. the CLI couldn't start).
+fn last_notice_error(thread: &Thread) -> Option<String> {
+    match thread.items.last().map(|i| &i.kind) {
+        Some(ItemKind::Notice { text, error: true }) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The first 8 characters of an id (what `list` shows).
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn age(secs: u64) -> String {
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn options_split_flags_from_words() {
+        let o = Options::parse(&args("--cwd sub --mode full --wait fix the bug --last 3")).unwrap();
+        assert_eq!(o.cwd.as_deref(), Some("sub"));
+        assert_eq!(o.mode, Some(PermissionMode::FullAccess));
+        assert!(o.wait);
+        assert_eq!(o.last, Some(3));
+        assert_eq!(o.text(), "fix the bug");
+        // `--` ends options.
+        let o = Options::parse(&args("abcd -- --wait is text")).unwrap();
+        assert!(!o.wait);
+        assert_eq!(o.words, args("abcd --wait is text"));
+        assert!(Options::parse(&args("--mode yolo")).is_err());
+        assert!(Options::parse(&args("--model")).is_err());
+    }
+
+    #[test]
+    fn tool_summary_picks_the_telling_field() {
+        assert_eq!(tool_summary(&serde_json::json!({"command": "ls\n-la", "description": "x"})), "ls -la");
+        assert_eq!(tool_summary(&serde_json::json!({"file_path": "/a"})), "/a");
+        assert_eq!(tool_summary(&serde_json::Value::Null), "");
+    }
+}
