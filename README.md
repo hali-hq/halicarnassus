@@ -49,6 +49,7 @@ and watch the window update while you keep working.
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
   `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build

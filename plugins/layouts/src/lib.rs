@@ -71,6 +71,8 @@ impl Plugin for Layouts {
             .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close", Some("cmd-w"))
+            .command("back", "Pane: Back to what it showed before", Some("cmd-["))
+            .command("forward", "Pane: Forward", Some("cmd-]"))
             .command("focus-left", "Pane: Focus the one to the left", Some("cmd-alt-left"))
             .command("focus-right", "Pane: Focus the one to the right", Some("cmd-alt-right"))
             .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
@@ -137,6 +139,12 @@ impl Plugin for Layouts {
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
+                    }),
+                    "back" => self.command(|t| {
+                        t.go(false);
+                    }),
+                    "forward" => self.command(|t| {
+                        t.go(true);
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
                     "focus-left" => self.command(|t| {

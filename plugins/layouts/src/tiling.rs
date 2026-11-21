@@ -11,6 +11,9 @@
 //! `open` requests land here: a pane that already shows the reference is
 //! focused; otherwise it replaces what the last used pane shows (never a
 //! fixed panel such as the sidebar), else it gets a new pane.
+//!
+//! Each pane remembers what it showed before, like a browser tab: ⌘[ and ⌘]
+//! go back and forward through it.
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -29,6 +32,8 @@ const PANE_HEADER_H: f32 = 34.;
 const MIN_PANE: f32 = 160.;
 /// The sidebar's share of the window when it comes back and we don't know better.
 const SIDEBAR_SHARE: f32 = 0.2;
+/// How far back a pane remembers what it showed.
+const MAX_HISTORY: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct Pane {
@@ -36,11 +41,50 @@ pub struct Pane {
     /// What it shows: a reference (`thread:<id>`, `panel:<plugin>/<panel>`, …).
     /// `thread:` with no id stands for the active thread until it's pinned.
     pub show: String,
+    /// What it showed before, oldest first (⌘[).
+    back: Vec<String>,
+    /// What ⌘[ went back from, nearest last (⌘]).
+    forward: Vec<String>,
 }
 
 impl Pane {
     fn new(id: u32, show: impl Into<String>) -> Self {
-        Pane { id, show: show.into() }
+        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new() }
+    }
+
+    /// Show `reference` instead of what it shows, which ⌘[ can go back to.
+    fn navigate(&mut self, reference: &str) {
+        if self.show == reference {
+            return;
+        }
+        let old = std::mem::replace(&mut self.show, reference.to_owned());
+        // An empty pane, or one standing for the active thread, isn't a place.
+        if !old.is_empty() && old != "thread:" {
+            self.back.retain(|r| *r != old);
+            self.back.push(old);
+            if self.back.len() > MAX_HISTORY {
+                self.back.remove(0);
+            }
+        }
+        self.forward.clear();
+    }
+
+    /// Step back (or forward) to the nearest place `alive` accepts, dropping
+    /// the ones it doesn't. Returns whether it moved.
+    fn step(&mut self, forward: bool, alive: impl Fn(&str) -> bool) -> bool {
+        let (from, to) = if forward { (&mut self.forward, &mut self.back) } else { (&mut self.back, &mut self.forward) };
+        while let Some(next) = from.pop() {
+            if next == self.show || !alive(&next) {
+                continue;
+            }
+            to.push(std::mem::replace(&mut self.show, next));
+            return true;
+        }
+        false
+    }
+
+    fn can_step(&self, forward: bool) -> bool {
+        !if forward { &self.forward } else { &self.back }.is_empty()
     }
 
     /// A fixed panel (the sidebar, the file tree…): `open` never replaces it.
@@ -474,7 +518,7 @@ impl Tiling {
         match (placement, self.target_pane()) {
             (Placement::Auto | Placement::Replace, Some(id)) => {
                 if let Some(pane) = self.root.pane_mut(id) {
-                    pane.show = reference.to_owned();
+                    pane.navigate(reference);
                 }
                 self.focus(id);
             }
@@ -648,6 +692,39 @@ impl Tiling {
             Some(view) => host::focus_view(view),
             None => focus_soon(to),
         }
+        true
+    }
+
+    /// ⌘[ / ⌘]: show what the pane showed before (or what it went back
+    /// from). Acts on the focused pane if it has somewhere to go, else on the
+    /// pane commands act on. Places that are gone (a deleted thread, a closed
+    /// terminal) are skipped. Returns whether anything changed.
+    pub fn go(&mut self, forward: bool) -> bool {
+        let focused = self.focused();
+        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) { focused } else { self.command_pane() };
+        let catalog = host::catalog();
+        let alive = |reference: &str| match Ref::parse(reference) {
+            Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
+            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE => true,
+            Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
+            None => false,
+        };
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        if !p.step(forward, alive) {
+            return false;
+        }
+        let show = p.show.clone();
+        self.menu = None;
+        self.query = None;
+        self.focus(pane);
+        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        // Give the keyboard to what it shows now, once it's mounted.
+        host::set_timer(30, &format!("tile-focus-view:{pane}"));
+        host::set_timer(250, &format!("tile-focus-view:{pane}:again"));
         true
     }
 
@@ -995,6 +1072,10 @@ impl Tiling {
             UiEvent::Timer(token) => {
                 if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
+                } else if let Some(id) = token.strip_prefix("tile-focus-view:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
+                    if let Some(view) = pane_view(id) {
+                        host::focus_view(view);
+                    }
                 } else if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
                     host::focus_input(&filter_id(id));
                 }
@@ -1028,7 +1109,7 @@ impl Tiling {
         self.query = None;
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
-        p.show = reference.to_owned();
+        p.navigate(reference);
         if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
             && host::active_thread().as_deref() != Some(thread)
         {
@@ -1075,7 +1156,7 @@ impl Tiling {
         let (axis, before) = match edge {
             DropEdge::Center => {
                 if let Some(pane) = self.root.pane_mut(target) {
-                    pane.show = reference.to_owned();
+                    pane.navigate(reference);
                 }
                 self.focus(target);
                 return true;
@@ -1685,6 +1766,12 @@ impl Persist for Tile {
             Tile::Pane(p) => {
                 map.insert("pane".into(), p.id.to_json());
                 map.insert("show".into(), p.show.to_json());
+                if !p.back.is_empty() {
+                    map.insert("back".into(), p.back.to_json());
+                }
+                if !p.forward.is_empty() {
+                    map.insert("forward".into(), p.forward.to_json());
+                }
             }
             Tile::Split { id, axis, sizes, children } => {
                 map.insert("split".into(), id.to_json());
@@ -1710,7 +1797,8 @@ impl Persist for Tile {
                 (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
                 (None, None, None) => return None,
             };
-            return Some(Tile::Pane(Pane { id, show }));
+            let history = |key: &str| value.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            return Some(Tile::Pane(Pane { id, show, back: history("back"), forward: history("forward") }));
         }
         let id = value.get("split").and_then(u32::from_json)?;
         let axis = match value.get("axis")?.as_str()? {
@@ -2037,6 +2125,41 @@ mod tests {
         let only = t.root.pane(3).unwrap().show.clone();
         assert!(!t.close_reference(&only));
         assert_eq!(ids(&t), vec![3]);
+    }
+
+    #[test]
+    fn panes_go_back_and_forward_through_what_they_showed() {
+        let mut p = Pane::new(3, "");
+        p.navigate("thread:a");
+        p.navigate("file:/x");
+        p.navigate("thread:b");
+        assert!(p.step(false, |_| true));
+        assert_eq!(p.show, "file:/x");
+        // Gone places are skipped, and forgotten.
+        assert!(!p.step(false, |r| r != "thread:a"));
+        assert_eq!(p.show, "file:/x");
+        assert!(p.step(true, |_| true));
+        assert_eq!(p.show, "thread:b");
+        assert!(!p.step(true, |_| true));
+        // Going somewhere new drops what's ahead.
+        p.step(false, |_| true);
+        p.navigate("terminal:t1");
+        assert!(!p.can_step(true));
+        assert_eq!(p.back, vec!["file:/x".to_owned()]);
+        // Showing the same thing again isn't a step.
+        p.navigate("terminal:t1");
+        assert_eq!(p.back.len(), 1);
+    }
+
+    #[test]
+    fn history_round_trips_through_json() {
+        let mut p = Pane::new(3, "thread:a");
+        p.navigate("thread:b");
+        p.navigate("thread:c");
+        p.step(false, |_| true);
+        let back = Tile::from_json(&Value::parse(&Tile::Pane(p.clone()).to_json().to_string()).unwrap()).unwrap();
+        let Tile::Pane(q) = back else { panic!() };
+        assert_eq!((q.show, q.back, q.forward), (p.show, p.back, p.forward));
     }
 
     #[test]
