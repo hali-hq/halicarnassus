@@ -42,6 +42,31 @@ Add Claude Code skills under `.claude/skills/` for reviewing the quality of this
 - **Who:** thread "We need to add some local Rust skills for review…", on `main` (new files
   only).
 
+### Tiling layout follow-ups
+The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
+next for this thread, once the Rust review skills work lands.
+- **Who:** thread "How flexible are layouts?…" (not started).
+- **"Toggle sidebar" (⌘B) does nothing in tiling.** The command only flips `sidebar_hidden`,
+  which only Classic and Split read. In tiling it should hide or show the pane holding
+  `hal.sidebar/threads`, and put it back on the left with its old width.
+- **No focused tile in practice.** `focused` exists, but only the grip, menu, split and close
+  change it. Clicking inside a pane doesn't. Opening a conversation from ⌘K or the sidebar
+  changes the global active thread, and the first pane following it (often the leftmost)
+  shows it. Wanted: clicking in a pane focuses it, and an opened conversation lands in the
+  focused pane. This needs a way to see a click anywhere in a pane without swallowing it
+  (likely a new non-propagation-stopping `pointer-down` event kind). Then, on
+  `active-thread-changed`, the layout points the focused pane at that thread. Mark the
+  focused pane visibly.
+- **Every tile can show anything, but it's hidden and busy.** The only way is the small
+  chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make
+  it searchable (recent threads first, then panels), and show the picker in a newly split
+  pane instead of guessing a thread.
+- **Small layout issues** (screenshot: the top-left of the tiling layout). The grip and the
+  pane title sit tight against the traffic lights. The sidebar pane's header repeats
+  "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
+  touches the pane edge. Give the top-left header more room, and consider hiding the title
+  for panels that have their own.
+
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
 everyday app runs from there, so installing swaps the running app's bundle out from under it.
