@@ -36,12 +36,6 @@ in the ui-plugins skill.
 - **Who:** thread "I made changes in the conversation and composer…", worktree
   `../halicarnassus-ui-driving`, branch `ui-driving`.
 
-### Project Rust code-quality review skills
-Add Claude Code skills under `.claude/skills/` for reviewing the quality of this repo's Rust
-(host and plugins), based on research into existing Rust guidelines and review skills.
-- **Who:** thread "We need to add some local Rust skills for review…", on `main` (new files
-  only).
-
 ### Tiling layout follow-ups
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
@@ -66,6 +60,28 @@ next for this thread, once the Rust review skills work lands.
   "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
   touches the pane edge. Give the top-left header more room, and consider hiding the title
   for panels that have their own.
+
+### Send while a turn runs: steer or queue
+Today you can't send while a turn is running. The composer's `submit` returns early, and
+`Thread::send` refuses while `is_running()`. The user wants two ways to send mid-turn, each
+with a shortcut:
+- **Steer:** send now; Claude Code's stream-json input takes the message during the turn.
+  Check how the CLI applies a mid-turn message before building on it.
+- **Queue:** hold the message and send it when the turn ends. Show queued messages in the
+  composer so they can be edited or cancelled.
+- **Open:** the default for Enter while running (steer or queue), and the other shortcut
+  (e.g. ⌘Enter). Both should be rebindable (next item).
+
+### Settings panel: sections, and customizable shortcuts
+The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
+plugins and layouts (Claude config folder, Layout, Regions, new plugin…), which is confusing as
+the app's settings. Rework it into **Settings** with sections: **Plugins**, **Library** (what
+this means is to be decided with the user: likely panels and layouts to place),
+**Claude** (config folder, models, defaults), and **Keybindings**.
+- **Keybindings:** every shortcut should be customizable there: plugin commands, the host's
+  base keys, and the composer's (send, steer, queue). Today plugin keys are only the
+  manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
+  overrides in `ui.json` and apply them in `rebind_keys`.
 
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
@@ -103,6 +119,16 @@ There's no "plugin removed" path in the manager. Deleting a plugin's folder does
 processes or clear its session state; only disable, reset, revoke and quit do.
 
 ## Ideas
+
+### Adopt rustfmt and a clippy lint policy
+Neither workspace is rustfmt-clean (most files would change), and there's no `[lints]` table or
+`clippy.toml`. Clippy's defaults are almost clean, with 1 host warning and 2 in the plugins.
+If the user wants it:
+- one formatting commit per workspace, landed when no other branches are open, since it
+  conflicts with everything;
+- a `[workspace.lints]` table built from the `rust-lint` skill's review tier (see its
+  `lints.md`), with `needless_pass_by_ref_mut` and `future_not_send` allowed for GPUI.
+Until then the lint skill reports only on changed lines and never reformats whole files.
 
 ### MoonBit as a second plugin language
 Asked 2026-11-21 what MoonBit would buy us. Assessment: not worth it now. The gains would be a
