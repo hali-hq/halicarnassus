@@ -23,6 +23,8 @@ const TRAFFIC_LIGHTS_W: f32 = 78.;
 struct Layouts {
     tiling: tiling::Tiling,
     loaded: bool,
+    /// The first render made sure the active thread is on screen.
+    started: bool,
 }
 persist!(Layouts { tiling });
 
@@ -103,7 +105,15 @@ impl Plugin for Layouts {
 
     fn render(&mut self, _view: &ViewInfo) -> El {
         self.load();
-        if self.tiling.fix_threads() {
+        let mut changed = self.tiling.fix_threads();
+        // A thread made active before we loaded (launching with a folder
+        // starts one) never reached `on_host_event`: show it now.
+        if !std::mem::replace(&mut self.started, true)
+            && let Some(thread) = host::active_thread()
+        {
+            changed |= self.tiling.open(&Ref::thread(thread).as_string(), Placement::Auto);
+        }
+        if changed {
             self.save();
         }
         self.tiling.render()
