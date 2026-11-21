@@ -80,6 +80,28 @@ another direction without losing the original.
   point)? Where the action lives: thread menu, message hover, ⌘K. How a fork shows in the
   sidebar (nested under its parent?).
 
+### Drag a thread from the sidebar into a pane
+Dragging a conversation from the thread list onto a tiling pane opens it there: on a pane's
+center it replaces what the pane shows, on an edge it splits that pane.
+- **Needs cross-plugin drags:** the `drag`/`drop` events only reach drop targets of the plugin
+  the drag started in (`NodeDrag.plugin` in `src/plugins/view.rs`). Here the sidebar
+  (`hal.sidebar`) drags and the layout (`hal.layouts`) drops. Add a shared kind of payload,
+  e.g. a drag with a type such as `thread` plus a value that any plugin's drop target can
+  accept by type. That's a WIT change. Keep plugin-private drags as they are.
+- **Layout side:** `tiling.rs` already handles drops by edge; it would accept a thread payload
+  as `Content::Conversation(Some(id))`.
+
+### Reorder projects and threads in the thread list
+Drag projects, and threads within a project, into the order you want.
+- **Today:** projects follow the app's saved order, and threads are sorted most recent first
+  in `plugins/sidebar/src/lib.rs` (`sort_by_key(updated_at)`), so a manual order would fight
+  that sort. Decide: manual order replaces recency, or pinned threads stay on top in your
+  order and the rest stay by recency.
+- **Where the order lives:** either the sidebar keeps it in its own plugin storage (no host
+  change), or the host gets `move-project` / `move-thread` calls, so the order is the app's
+  and other plugins (⌘K) see it too. The second is the more consistent choice.
+- **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
+
 ### Tiling layout follow-ups
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
