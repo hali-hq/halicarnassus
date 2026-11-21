@@ -5,22 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### `hal thread` commands: start, message and read threads
-A thread can't start or message other threads in the app. `hal run hal.sidebar/new-thread`
-only does what ⌘N does: an empty thread, with the window switched to it. The plugin interface
-already has `new-thread`, `send` and `select-thread`; `hal` just doesn't expose them. Wanted:
-- `hal thread new [--cwd DIR] [--model M] "prompt"`: create it in the background (without
-  switching the window), send the prompt, and print the thread id.
-- `hal thread send <id> "text"`: goes through the app like a typed message, so the transcript
-  shows it.
-- `hal thread show <id>`: status (running, idle, waiting on the user) and the latest messages.
-- `hal thread list`.
-- **Why not Claude Code's own messaging between sessions:** it found no app threads when tried,
-  and it would bypass the app, so the transcript wouldn't match what Claude saw.
-- **Code:** `src/plugins/cli.rs`, plus the ui-plugins skill docs.
-- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-hal-thread`, branch
-  `hal-thread`.
-
 ## Next
 
 ### Model menu shows family aliases again ("Opus", not "Opus 5.5")
