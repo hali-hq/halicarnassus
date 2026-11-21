@@ -117,6 +117,20 @@ Today it's only possible through `hal grant` / `hal revoke`. Needs a WIT field p
 There's no "plugin removed" path in the manager. Deleting a plugin's folder doesn't kill its
 processes or clear its session state; only disable, reset, revoke and quit do.
 
+### Files panel: a read-folder host function
+`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
+since plugins can't read the disk. So gitignored files and empty folders don't show, and it
+stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
+fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
+an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
+or needs a capability.
+
+### Files panel: mention a file in the composer
+Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set
+its own inputs (`inputs::set_text` is keyed by plugin id), so this needs a host route. Options:
+a host call to insert text into the active composer, or a cross-plugin message that the composer
+handles.
+
 ## Ideas
 
 ### Adopt rustfmt and a clippy lint policy
