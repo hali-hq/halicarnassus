@@ -160,8 +160,9 @@ hal: drive the running Halicarnassus app.
   hal keys <keys…>                  type into whatever has focus; {enter}, {cmd-k}, {escape}…
   hal input <plugin> <id> [text…]   set an input's text, as if typed (empty text clears it)
   hal focus <plugin> <id>           focus an input
-  hal mouse click <x> <y> [--fast]  a real press and release at window point x,y (hit-tested;
-                                    --fast: press before the frame after arriving is drawn)
+  hal mouse click <x> <y> [--fast] [--cmd]  a real press and release at window point x,y
+                                    (hit-tested; --fast: press before the frame after arriving
+                                    is drawn; --cmd: with ⌘ held; --right: right button)
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
@@ -316,9 +317,13 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             // --fast: press right after arriving, before a frame is drawn, as a
             // quick hand does (hover handlers haven't re-rendered yet).
             let fast = args.iter().any(|a| a == "--fast");
+            // --cmd: with ⌘ held.
+            let cmd = args.iter().any(|a| a == "--cmd");
+            // --right: the right button (click only).
+            let right = args.iter().any(|a| a == "--right");
             let mut done = Vec::new();
             for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
-                match cx.update(|cx| super::drive::mouse(step, x, y, pressed, cx)) {
+                match cx.update(|cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
                     Ok(line) => done.push(line),
                     Err(err) => return fail(err),
                 }

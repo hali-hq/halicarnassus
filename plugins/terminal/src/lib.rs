@@ -43,8 +43,11 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
-    /// What we last put in the catalog.
-    published: Vec<(String, String)>,
+    /// A tab just moved into its own pane: shown as such here until the
+    /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
+    moving_out: Option<String>,
+    /// What we last put in the catalog: (id, title, running).
+    published: Vec<(String, String, bool)>,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -136,7 +139,8 @@ impl Terminal {
             // Show the tab in a pane of its own.
             "pop-out" => {
                 if let Some(id) = self.active.clone() {
-                    host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                    host::open(&Ref::terminal(&id).as_string(), Placement::Beside);
+                    self.moving_out = Some(id);
                 }
             }
             // A pane whose terminal was closed: a new one, in that pane.
@@ -165,6 +169,8 @@ impl Terminal {
     fn host_event(&mut self, event: HostEvent) {
         self.attach();
         match event {
+            // The view index now says where the moved tab is.
+            HostEvent::ViewsChanged => self.moving_out = None,
             HostEvent::ProcessExited((id, code)) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.exited = Some(code);
@@ -195,7 +201,7 @@ impl Terminal {
     /// Put each terminal in the catalog, so a pane can show it. Only when
     /// they changed (never from `render`: publishing re-renders).
     fn publish(&mut self) {
-        let now: Vec<(String, String)> = self
+        let now: Vec<(String, String, bool)> = self
             .tabs
             .iter()
             .map(|t| {
@@ -203,7 +209,7 @@ impl Terminal {
                     Some(n) => format!("{} {n}", tab_title(t)),
                     None => tab_title(t),
                 };
-                (t.id.clone(), title)
+                (t.id.clone(), title, t.exited.is_none())
             })
             .collect();
         if now == self.published {
@@ -212,11 +218,12 @@ impl Terminal {
         let entries: Vec<CatalogEntry> = now
             .iter()
             .zip(&self.tabs)
-            .map(|((id, title), tab)| CatalogEntry {
+            .map(|((id, title, running), tab)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
                 detail: Some(tab.cwd.clone()),
+                busy: *running,
             })
             .collect();
         host::publish_catalog(&entries);
@@ -554,7 +561,7 @@ impl Terminal {
                 .child(primary_button("New terminal").on_click("new"))
                 .child(text("ctrl-`").text_xs());
         };
-        if Self::in_own_pane(&tab.id) {
+        if self.moving_out.as_deref() == Some(tab.id.as_str()) || Self::in_own_pane(&tab.id) {
             // Drawing it twice would fight over one screen.
             return div()
                 .flex_1()

@@ -180,6 +180,9 @@ impl Host for HostState {
     fn new_thread(&mut self, cwd: Option<String>) {
         self.effects.push(Effect::NewThread(cwd));
     }
+    fn new_pane_thread(&mut self, cwd: Option<String>) {
+        self.effects.push(Effect::NewPaneThread(cwd));
+    }
     fn delete_thread(&mut self, id: String) {
         self.effects.push(Effect::DeleteThread(id));
     }

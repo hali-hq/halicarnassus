@@ -17,7 +17,7 @@ const ID: &str = "hal.layouts";
 const LAYOUT: &str = "hal.layouts/tiling";
 const TITLEBAR_H: f32 = 44.;
 /// Room for the window's traffic lights when nothing else is at the top left.
-const TRAFFIC_LIGHTS_W: f32 = 78.;
+const TRAFFIC_LIGHTS_W: f32 = 88.;
 
 #[derive(Default)]
 struct Layouts {
@@ -68,7 +68,8 @@ impl Plugin for Layouts {
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
-            .command("close-pane", "Pane: Close", None)
+            .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
+            .command("close-pane", "Pane: Close", Some("cmd-w"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .build()
     }
@@ -93,9 +94,7 @@ impl Plugin for Layouts {
             HostEvent::FocusChanged(Some(view)) => self.tiling.focus_view(view),
             // A thread became active without being opened (⌘N, Customize…):
             // show it, unless a pane already does.
-            HostEvent::ActiveThreadChanged(Some(thread)) => {
-                self.tiling.open(&Ref::thread(thread).as_string(), Placement::Auto)
-            }
+            HostEvent::ActiveThreadChanged(Some(thread)) => self.tiling.thread_activated(&thread),
             _ => false,
         };
         if changed {
@@ -129,7 +128,10 @@ impl Plugin for Layouts {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
-                    "close-pane" => self.command(tiling::Tiling::close_focused),
+                    "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
+                    "close-pane" => self.command(|t| {
+                        t.close_focused();
+                    }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
                     _ => {}
                 }

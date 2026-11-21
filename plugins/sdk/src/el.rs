@@ -119,6 +119,12 @@ impl El {
         self
     }
 
+    /// What a click with ⌘ held does, instead of [`El::on_click`]'s action
+    /// (e.g. open in a new pane).
+    pub fn on_cmd_click(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::CmdClick, action)
+    }
+
     pub fn on_click(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Click, action).cursor_pointer()
     }

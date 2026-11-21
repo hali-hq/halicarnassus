@@ -10,6 +10,8 @@ Left over from the merge of `panes-refs` (2026-11-21).
 - **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
   `.claude/worktrees/pane-followups`, branch `pane-followups` (took over the tiling list from
   "How flexible are layouts?…" with the user's OK, 2026-11-21).
+- **Status:** all of both lists built on the branch (not merged), plus ⌘-click and a
+  right-click menu on threads.
 - **Decided:** pane commands (⌘D, ⇧⌘D, ⌘W) act on the last *content* pane, skipping fixed
   panels, the same rule `open` uses. Clicking the sidebar never makes it their target.
 - **Fixed panels take focus:** `open` never replaces the sidebar, but ⌘D splits whichever

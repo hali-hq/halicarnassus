@@ -1,7 +1,12 @@
 //! `PluginView`: a mounted panel or layout. Calls the plugin's `render`,
 //! turns the returned nodes into GPUI elements, and routes events back.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Anchor, CursorStyle, Div, ElementId,
@@ -53,6 +58,9 @@ pub struct PluginView {
     lists: HashMap<String, ListEntry>,
     list_generation: u64,
     slots: HashMap<String, Entity<PluginView>>,
+    /// When each slot's view was last on screen: views off it for a while
+    /// are dropped (see `prune_slots`).
+    slot_seen: HashMap<String, Instant>,
     /// Keys of the slots the last frame showed, in document order (`slots`
     /// also keeps panels a layout has stopped showing).
     mounted_slots: Vec<String>,
@@ -109,6 +117,7 @@ impl PluginView {
             lists: HashMap::new(),
             list_generation: 0,
             slots: HashMap::new(),
+            slot_seen: HashMap::new(),
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
             drop_hover: None,
@@ -180,6 +189,25 @@ impl PluginView {
             trees.extend(list.keys.iter().filter_map(|k| list.cache.get(k).cloned()));
         }
         trees
+    }
+
+    /// Drop the views of slots that haven't been on screen for a while (a
+    /// pane now shows something else, a panel was closed). Not at once: a
+    /// pane switched away and back keeps its view, scroll position and all.
+    fn prune_slots(&mut self) {
+        const KEEP_UNSHOWN: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        for key in &self.mounted_slots {
+            self.slot_seen.insert(key.clone(), now);
+        }
+        let seen = &mut self.slot_seen;
+        self.slots.retain(|key, _| {
+            let keep = seen.get(key).is_some_and(|at| now.duration_since(*at) < KEEP_UNSHOWN);
+            if !keep {
+                seen.remove(key);
+            }
+            keep
+        });
     }
 
     /// Panels this view's slots showed in the last frame, in document order.
@@ -372,11 +400,27 @@ impl PluginView {
         for handler in &node.on {
             let action = handler.action.clone();
             el = match handler.event {
-                t::EventKind::Click => el
-                    // Keep the press from starting a window drag or a text selection.
+                t::EventKind::Click => {
+                    // With ⌘ held, the node's `cmd-click` action instead.
+                    let with_cmd = node.on.iter().find(|h| h.event == t::EventKind::CmdClick).map(|h| h.action.clone());
+                    el
+                        // Keep the press from starting a window drag or a text selection.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            let action = match &with_cmd {
+                                Some(cmd) if event.modifiers().platform => cmd.clone(),
+                                _ => action.clone(),
+                            };
+                            this.fire(t::UiEvent::Action(action), cx)
+                        }))
+                }
+                // A node with only a ⌘-click: plain clicks do nothing.
+                t::EventKind::CmdClick if !node.on.iter().any(|h| h.event == t::EventKind::Click) => el
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.fire(t::UiEvent::Action(action.clone()), cx)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.modifiers().platform {
+                            this.fire(t::UiEvent::Action(action.clone()), cx)
+                        }
                     })),
                 t::EventKind::RightClick => el.on_mouse_down(
                     MouseButton::Right,
@@ -424,8 +468,9 @@ impl PluginView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragGhost(Some(drag.label.clone()))))
                 }
-                // Handled together below: one node can take both kinds.
-                t::EventKind::Drop | t::EventKind::DropReference => el,
+                // Drops: handled together below, as one node can take both kinds.
+                // A ⌘-click next to a click: part of the click's handler above.
+                t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick => el,
             };
         }
         let targets = DropTargets {
@@ -956,6 +1001,7 @@ impl Render for PluginView {
             },
             cx,
         );
+        self.prune_slots();
         self.mounted_slots.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
