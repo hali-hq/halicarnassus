@@ -808,12 +808,16 @@ impl Composer {
                 .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
         });
 
+        // When the pane is narrow, the model label truncates; everything
+        // else keeps its size.
         let toolbar = div()
             .flex_row()
             .items_center()
             .gap(4.)
+            .min_w_0()
             .child(
                 div()
+                    .flex_none()
                     .p(4.)
                     .rounded(6.)
                     .text_color("text-faint")
@@ -822,7 +826,8 @@ impl Composer {
                     .on_click(action("attach", thread))
                     .child(icon("paperclip").size(16.)),
             )
-            .child(menu_trigger(thread, Menu::Model, open, "sparkle", model, "text-muted", self.model_menu(info)))
+            // Shrinks down to about "Opus…".
+            .child(menu_trigger(thread, Menu::Model, open, "sparkle", model, "text-muted", self.model_menu(info)).min_w(84.))
             .child(menu_trigger(
                 thread,
                 Menu::Mode,
@@ -831,8 +836,10 @@ impl Composer {
                 (*mode_label).to_owned(),
                 mode_color,
                 mode_menu(info),
-            ))
-            .child(div().flex_1())
+            )
+            // Short and worth reading whole (Full access is a warning): only the model truncates.
+            .flex_none())
+            .child(div().flex_1().min_w(4.))
             .when_some(info.cache_expires_at, |d, at| d.child(cache_indicator(at, info.cache_ttl.unwrap_or(300))))
             .when_some(info.context.as_ref(), |d, usage| d.child(context_meter(thread, usage, open)))
             .when_some(send, |d, send| d.child(send))
@@ -1019,10 +1026,11 @@ fn menu_trigger(
         .text_color(color)
         .when(is_open, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
+        .min_w_0()
         .on_click(format!("menu:{which}:{thread}"))
-        .child(icon(icon_name).size(14.).text_color(color))
-        .child(text(label).nowrap())
-        .child(icon("chevron-down").size(12.).text_color("text-faint"))
+        .child(icon(icon_name).size(14.).text_color(color).flex_none())
+        .child(text(label).nowrap().truncate().min_w_0())
+        .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
         .when(is_open, |d| d.child(panel))
 }
 
@@ -1260,12 +1268,14 @@ fn cache_indicator(expires_at: u64, ttl: u32) -> El {
     };
     div()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(4.)
         .px(6.)
         .py(4.)
         .rounded(6.)
         .text_xs()
+        .nowrap()
         .text_color(color)
         .tooltip(format!(
             "Claude caches this conversation for {lifetime} after each request. Sending before it \
@@ -1281,6 +1291,7 @@ fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
     div()
         .flex_row()
         .items_center()
+        .flex_none()
         .gap(6.)
         .px(8.)
         .py(4.)
@@ -1301,7 +1312,7 @@ fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
                 .bg("border-strong")
                 .child(div().h_full().w_frac(context_fraction(usage)).bg(context_level_color(usage))),
         )
-        .child(format!("{percent}%"))
+        .child(text(format!("{percent}%")).nowrap())
         .when(is_open, |d| d.child(context_popover(usage)))
 }
 
