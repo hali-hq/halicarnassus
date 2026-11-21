@@ -1,0 +1,359 @@
+//! Mouse text selection across the transcript.
+//!
+//! GPUI's text elements aren't selectable, so every piece of transcript text
+//! is wrapped in a [`Selectable`] element. During prepaint each one registers
+//! its laid-out text with the shared [`SelectionState`]; the chat view
+//! hit-tests against that registry on mouse events, and each `Selectable`
+//! paints its own slice of the highlight.
+//!
+//! Blocks are keyed by `(item index, order within item)`, which is also
+//! document order, so a selection is just an ordered pair of points.
+
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
+
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement as _,
+    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, point, px,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::ui::theme;
+
+pub type BlockKey = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SelPoint {
+    pub key: BlockKey,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Selection {
+    pub anchor: SelPoint,
+    pub head: SelPoint,
+}
+
+impl Selection {
+    pub fn ordered(&self) -> (SelPoint, SelPoint) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+struct Entry {
+    key: BlockKey,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+}
+
+#[derive(Default)]
+pub struct SelectionState {
+    pub selection: Option<Selection>,
+    pub dragging: bool,
+    /// Blocks painted this frame, for hit-testing.
+    frame: Vec<Entry>,
+    /// Text of every block we've rendered, for copying.
+    pub texts: BTreeMap<BlockKey, SharedString>,
+}
+
+pub type SharedSelection = Rc<RefCell<SelectionState>>;
+
+impl SelectionState {
+    pub fn begin_frame(&mut self) {
+        self.frame.clear();
+    }
+
+    /// The block and offset exactly under `position`, if any.
+    pub fn hit(&self, position: Point<Pixels>) -> Option<SelPoint> {
+        let entry = self.frame.iter().find(|e| e.bounds.contains(&position))?;
+        Some(SelPoint {
+            key: entry.key,
+            offset: clamp_index(&entry.layout, position),
+        })
+    }
+
+    /// The closest text position to `position` (for drags that leave text).
+    pub fn nearest(&self, position: Point<Pixels>) -> Option<SelPoint> {
+        if let Some(hit) = self.hit(position) {
+            return Some(hit);
+        }
+        let mut best: Option<(Pixels, SelPoint)> = None;
+        for e in &self.frame {
+            let (dist, offset) = if position.y < e.bounds.top() {
+                (e.bounds.top() - position.y, 0)
+            } else if position.y > e.bounds.bottom() {
+                (position.y - e.bounds.bottom(), e.layout.len())
+            } else {
+                // Beside the block on the same rows.
+                // (min/max, not clamp: empty blocks have zero width.)
+                let x = position.x.min(e.bounds.right() - px(1.)).max(e.bounds.left());
+                (px(0.), clamp_index(&e.layout, point(x, position.y)))
+            };
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, SelPoint { key: e.key, offset }));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Selected byte range within one block.
+    pub fn range_in(&self, key: BlockKey, len: usize) -> Option<Range<usize>> {
+        let selection = self.selection?;
+        if selection.is_empty() {
+            return None;
+        }
+        let (start, end) = selection.ordered();
+        if key < start.key || key > end.key {
+            return None;
+        }
+        let from = if key == start.key { start.offset } else { 0 };
+        let to = if key == end.key { end.offset } else { len };
+        (from < to).then_some(from..to.min(len))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        if selection.is_empty() {
+            return None;
+        }
+        let (start, end) = selection.ordered();
+        let mut parts = Vec::new();
+        for (&key, text) in self.texts.range(start.key..=end.key) {
+            let from = if key == start.key { start.offset } else { 0 };
+            let to = if key == end.key { end.offset } else { text.len() };
+            let from = floor_boundary(text, from);
+            let to = floor_boundary(text, to);
+            if from < to {
+                parts.push(&text[from..to]);
+            } else if key != start.key && key != end.key {
+                parts.push("");
+            }
+        }
+        let joined = parts.join("\n");
+        (!joined.is_empty()).then_some(joined)
+    }
+
+    /// Word around a point (double-click).
+    pub fn word_at(&self, at: SelPoint) -> Selection {
+        let Some(text) = self.texts.get(&at.key) else {
+            return Selection { anchor: at, head: at };
+        };
+        for (start, word) in text.split_word_bound_indices() {
+            let end = start + word.len();
+            if at.offset >= start && at.offset < end {
+                return Selection {
+                    anchor: SelPoint { key: at.key, offset: start },
+                    head: SelPoint { key: at.key, offset: end },
+                };
+            }
+        }
+        Selection { anchor: at, head: at }
+    }
+
+    /// The whole block (triple-click).
+    pub fn block_at(&self, at: SelPoint) -> Selection {
+        let len = self.texts.get(&at.key).map_or(0, |t| t.len());
+        Selection {
+            anchor: SelPoint { key: at.key, offset: 0 },
+            head: SelPoint { key: at.key, offset: len },
+        }
+    }
+}
+
+fn clamp_index(layout: &TextLayout, position: Point<Pixels>) -> usize {
+    match layout.index_for_position(position) {
+        Ok(ix) | Err(ix) => ix.min(layout.len()),
+    }
+}
+
+fn floor_boundary(text: &str, mut ix: usize) -> usize {
+    ix = ix.min(text.len());
+    while !text.is_char_boundary(ix) {
+        ix -= 1;
+    }
+    ix
+}
+
+/// Hands out block keys while one transcript item renders.
+pub struct SelCtx {
+    pub state: SharedSelection,
+    item: usize,
+    seq: usize,
+}
+
+impl SelCtx {
+    pub fn new(state: SharedSelection, item: usize) -> Self {
+        // The item is re-rendering; drop text cached from its last render.
+        {
+            let mut st = state.borrow_mut();
+            let mut tail = st.texts.split_off(&(item, 0));
+            let rest = tail.split_off(&(item + 1, 0));
+            st.texts.extend(rest);
+        }
+        SelCtx {
+            state,
+            item,
+            seq: 0,
+        }
+    }
+
+    /// Make plain text selectable (styled by the inherited text style).
+    pub fn text(&mut self, text: impl Into<SharedString>) -> Selectable {
+        let text = text.into();
+        let styled = StyledText::new(text.clone());
+        self.styled(text, styled)
+    }
+
+    /// Make a prepared `StyledText` selectable.
+    pub fn styled(&mut self, text: SharedString, styled: StyledText) -> Selectable {
+        let layout = styled.layout().clone();
+        self.wrap(text, layout, styled.into_any_element())
+    }
+
+    /// Wrap an element that renders `layout` (e.g. an `InteractiveText`).
+    pub fn wrap(&mut self, text: SharedString, layout: TextLayout, inner: AnyElement) -> Selectable {
+        let key = (self.item, self.seq);
+        self.seq += 1;
+        self.state.borrow_mut().texts.insert(key, text);
+        Selectable {
+            key,
+            layout,
+            inner,
+            state: self.state.clone(),
+        }
+    }
+}
+
+pub struct Selectable {
+    key: BlockKey,
+    layout: TextLayout,
+    inner: AnyElement,
+    state: SharedSelection,
+}
+
+impl Element for Selectable {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.inner.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.prepaint(window, cx);
+        self.state.borrow_mut().frame.push(Entry {
+            key: self.key,
+            layout: self.layout.clone(),
+            bounds,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let range = self.state.borrow().range_in(self.key, self.layout.len());
+        if let Some(range) = range {
+            paint_highlight(&self.layout, bounds, range, window);
+        }
+        self.inner.paint(window, cx);
+    }
+}
+
+fn paint_highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usize>, window: &mut Window) {
+    let line_height = layout.line_height();
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(range.start),
+        layout.position_for_index(range.end),
+    ) else {
+        return;
+    };
+    let color = theme::selection();
+    let row = |top: Pixels, left: Pixels, right: Pixels| {
+        fill(
+            Bounds::from_corners(point(left, top), point(right.max(left + px(3.)), top + line_height)),
+            color,
+        )
+    };
+    if start.y == end.y {
+        window.paint_quad(row(start.y, start.x, end.x));
+    } else {
+        window.paint_quad(row(start.y, start.x, bounds.right()));
+        let mut y = start.y + line_height;
+        while y < end.y {
+            window.paint_quad(row(y, bounds.left(), bounds.right()));
+            y += line_height;
+        }
+        window.paint_quad(row(end.y, bounds.left(), end.x));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(texts: &[(BlockKey, &str)]) -> SelectionState {
+        let mut s = SelectionState::default();
+        for (k, t) in texts {
+            s.texts.insert(*k, SharedString::from(t.to_string()));
+        }
+        s
+    }
+
+    #[test]
+    fn copies_across_blocks_in_document_order() {
+        let mut s = state_with(&[((0, 0), "hello world"), ((1, 0), "second"), ((1, 1), "third block")]);
+        s.selection = Some(Selection {
+            anchor: SelPoint { key: (1, 1), offset: 5 },
+            head: SelPoint { key: (0, 0), offset: 6 },
+        });
+        assert_eq!(s.selected_text().as_deref(), Some("world\nsecond\nthird"));
+        assert_eq!(s.range_in((1, 0), 6), Some(0..6));
+        assert_eq!(s.range_in((0, 0), 11), Some(6..11));
+    }
+
+    #[test]
+    fn word_and_block_selection() {
+        let s = state_with(&[((2, 0), "fn add(a, b)")]);
+        let at = SelPoint { key: (2, 0), offset: 4 };
+        let w = s.word_at(at);
+        assert_eq!((w.anchor.offset, w.head.offset), (3, 6));
+        let b = s.block_at(at);
+        assert_eq!((b.anchor.offset, b.head.offset), (0, 12));
+    }
+}

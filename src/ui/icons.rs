@@ -1,0 +1,239 @@
+//! A tiny embedded icon set (24×24 stroke SVGs, tinted at render time).
+
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{AssetSource, SharedString, Svg, prelude::*, svg};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Plus,
+    ArrowUp,
+    Stop,
+    Folder,
+    FolderOpen,
+    ChevronRight,
+    ChevronDown,
+    Terminal,
+    File,
+    Pencil,
+    Search,
+    Globe,
+    Check,
+    X,
+    Sparkle,
+    Copy,
+    List,
+    Bot,
+    Shield,
+    Message,
+    Tool,
+    Alert,
+    Paperclip,
+    Slash,
+    Trash,
+    Help,
+    Puzzle,
+    Layout,
+    Refresh,
+    Command,
+    Sidebar,
+    Columns,
+    Code,
+}
+
+impl Icon {
+    fn name(self) -> &'static str {
+        match self {
+            Icon::Plus => "plus",
+            Icon::ArrowUp => "arrow-up",
+            Icon::Stop => "stop",
+            Icon::Folder => "folder",
+            Icon::FolderOpen => "folder-open",
+            Icon::ChevronRight => "chevron-right",
+            Icon::ChevronDown => "chevron-down",
+            Icon::Terminal => "terminal",
+            Icon::File => "file",
+            Icon::Pencil => "pencil",
+            Icon::Search => "search",
+            Icon::Globe => "globe",
+            Icon::Check => "check",
+            Icon::X => "x",
+            Icon::Sparkle => "sparkle",
+            Icon::Copy => "copy",
+            Icon::List => "list",
+            Icon::Bot => "bot",
+            Icon::Shield => "shield",
+            Icon::Message => "message",
+            Icon::Tool => "tool",
+            Icon::Alert => "alert",
+            Icon::Paperclip => "paperclip",
+            Icon::Slash => "slash",
+            Icon::Trash => "trash",
+            Icon::Help => "help",
+            Icon::Puzzle => "puzzle",
+            Icon::Layout => "layout",
+            Icon::Refresh => "refresh",
+            Icon::Command => "command",
+            Icon::Sidebar => "sidebar",
+            Icon::Columns => "columns",
+            Icon::Code => "code",
+        }
+    }
+
+    fn body(self) -> &'static str {
+        match self {
+            Icon::Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
+            Icon::ArrowUp => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
+            Icon::Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="black"/>"#,
+            Icon::Folder => {
+                r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#
+            }
+            Icon::FolderOpen => {
+                r#"<path d="M3 17V7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1"/><path d="M3 17l2.5-6a2 2 0 0 1 1.8-1H21l-3 8a2 2 0 0 1-1.9 1.4H5a2 2 0 0 1-2-2.4z"/>"#
+            }
+            Icon::ChevronRight => r#"<path d="M9 6l6 6-6 6"/>"#,
+            Icon::ChevronDown => r#"<path d="M6 9l6 6 6-6"/>"#,
+            Icon::Terminal => r#"<path d="M4 17l6-6-6-6M12 19h8"/>"#,
+            Icon::File => {
+                r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>"#
+            }
+            Icon::Pencil => r#"<path d="M16.5 3.5l4 4L8 20H4v-4z"/>"#,
+            Icon::Search => r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>"#,
+            Icon::Globe => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/>"#
+            }
+            Icon::Check => r#"<path d="M5 12l5 5L20 7"/>"#,
+            Icon::X => r#"<path d="M6 6l12 12M18 6L6 18"/>"#,
+            Icon::Sparkle => {
+                r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.7 1.8 1.8.7-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7z"/>"#
+            }
+            Icon::Copy => {
+                r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>"#
+            }
+            Icon::List => r#"<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>"#,
+            Icon::Bot => {
+                r#"<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13v2M15 13v2"/>"#
+            }
+            Icon::Shield => r#"<path d="M12 3l8 3v6c0 4.6-3.4 8-8 9-4.6-1-8-4.4-8-9V6z"/>"#,
+            Icon::Message => {
+                r#"<path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#
+            }
+            Icon::Tool => {
+                r#"<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/>"#
+            }
+            Icon::Alert => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16.5h.01"/>"#,
+            Icon::Paperclip => {
+                r#"<path d="M20.5 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>"#
+            }
+            Icon::Slash => r#"<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M14.5 7.5l-5 9"/>"#,
+            Icon::Trash => {
+                r#"<path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5.5M14 11v5.5"/>"#
+            }
+            Icon::Help => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.7-2.5 2.2-2.5 3.9M12 17h.01"/>"#
+            }
+            Icon::Puzzle => {
+                r#"<path d="M10 3.5a2 2 0 0 1 4 0V5h4a1 1 0 0 1 1 1v4h-1.5a2 2 0 0 0 0 4H19v4a1 1 0 0 1-1 1h-4v-1.5a2 2 0 0 0-4 0V19H6a1 1 0 0 1-1-1v-4h1.5a2 2 0 0 0 0-4H5V6a1 1 0 0 1 1-1h4z"/>"#
+            }
+            Icon::Layout => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M9 10h12"/>"#
+            }
+            Icon::Refresh => {
+                r#"<path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/>"#
+            }
+            Icon::Command => {
+                r#"<path d="M9 6v12M15 6v12M6 9h12M6 15h12M9 6a3 3 0 1 0-3 3M15 6a3 3 0 1 1 3 3M9 18a3 3 0 1 1-3-3M15 18a3 3 0 1 0 3-3"/>"#
+            }
+            Icon::Sidebar => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>"#
+            }
+            Icon::Columns => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#
+            }
+            Icon::Code => {
+                r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"#
+            }
+        }
+    }
+
+    pub fn path(self) -> SharedString {
+        format!("icons/{}.svg", self.name()).into()
+    }
+
+    pub fn svg(self) -> Svg {
+        svg().path(self.path()).flex_none()
+    }
+
+    /// Look an icon up by its asset name ("chevron-down").
+    pub fn from_name(name: &str) -> Option<Icon> {
+        Icon::ALL.iter().copied().find(|i| i.name() == name)
+    }
+
+    const ALL: [Icon; 33] = [
+        Icon::Plus,
+        Icon::ArrowUp,
+        Icon::Stop,
+        Icon::Folder,
+        Icon::FolderOpen,
+        Icon::ChevronRight,
+        Icon::ChevronDown,
+        Icon::Terminal,
+        Icon::File,
+        Icon::Pencil,
+        Icon::Search,
+        Icon::Globe,
+        Icon::Check,
+        Icon::X,
+        Icon::Sparkle,
+        Icon::Copy,
+        Icon::List,
+        Icon::Bot,
+        Icon::Shield,
+        Icon::Message,
+        Icon::Tool,
+        Icon::Alert,
+        Icon::Paperclip,
+        Icon::Slash,
+        Icon::Trash,
+        Icon::Help,
+        Icon::Puzzle,
+        Icon::Layout,
+        Icon::Refresh,
+        Icon::Command,
+        Icon::Sidebar,
+        Icon::Columns,
+        Icon::Code,
+    ];
+}
+
+/// Serves the icon set to GPUI's `svg()` element.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let Some(name) = path
+            .strip_prefix("icons/")
+            .and_then(|p| p.strip_suffix(".svg"))
+        else {
+            return Ok(None);
+        };
+        Ok(Icon::ALL.iter().find(|i| i.name() == name).map(|icon| {
+            Cow::Owned(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+                    icon.body()
+                )
+                .into_bytes(),
+            )
+        }))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(Icon::ALL
+            .iter()
+            .map(|i| i.path())
+            .filter(|p| p.starts_with(path))
+            .collect())
+    }
+}

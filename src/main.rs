@@ -1,0 +1,131 @@
+//! Halicarnassus — a native desktop harness for Claude Code, built on GPUI.
+//!
+//! The native side is the engine (Claude Code sessions, threads,
+//! persistence) and a few UI primitives. Everything in the window — layouts,
+//! sidebar, conversation, composer — is a WebAssembly plugin (see `plugins`).
+
+mod app_state;
+mod attachments;
+mod claude;
+mod dev;
+mod locations;
+mod plugins;
+mod project;
+mod store;
+mod thread;
+mod ui;
+
+use std::path::PathBuf;
+
+use gpui::{
+    App, AppContext as _, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
+    point, px, size,
+};
+use gpui_platform::application;
+
+use ui::icons::Assets;
+
+fn main() {
+    install_panic_log();
+    claude::session::inherit_login_shell_path();
+    let explicit = explicit_project();
+    let fallback = default_project();
+
+    application().with_assets(Assets).run(move |cx: &mut App| {
+        set_dock_icon();
+        let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
+        cx.set_global(app_state::AppStateHandle(state));
+        plugins::init(cx);
+        cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::Quit)])]);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let window = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Halicarnassus".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.), px(15.))),
+                }),
+                window_min_size: Some(size(px(720.), px(480.))),
+                focus: true,
+                ..Default::default()
+            },
+            |_, cx| cx.new(plugins::root::Root::new),
+        )
+        .expect("failed to open window");
+        cx.activate(true);
+        dev::install(window, cx);
+    });
+}
+
+/// A project passed on the command line (`halicarnassus [path]`).
+fn explicit_project() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::args().nth(1)?).canonicalize().ok()?;
+    path.is_dir().then_some(path)
+}
+
+/// Where to start when there's no saved state: the current directory, or
+/// $HOME when launched from Finder (where the cwd is `/`).
+fn default_project() -> PathBuf {
+    match std::env::current_dir() {
+        Ok(dir) if dir != std::path::Path::new("/") => dir,
+        _ => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into()),
+    }
+}
+
+/// A bare binary has no bundle icon, so give the Dock ours at runtime.
+/// (A `.app` built with `scripts/bundle.sh` also gets it from `AppIcon.icns`.)
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    static ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_PNG);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe { app.setApplicationIconImage(Some(&image)) };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
+
+/// Record panics (with a backtrace) in ~/Library/Logs/Halicarnassus/panic.log,
+/// since a GUI app's stderr usually goes nowhere.
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join("Library/Logs/Halicarnassus");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("panic.log"))
+            {
+                use std::io::Write as _;
+                let thread = std::thread::current();
+                let _ = writeln!(
+                    file,
+                    "=== panic at unix {} on thread {:?}\n{info}\n{backtrace}\n",
+                    store::now_unix(),
+                    thread.name().unwrap_or("?"),
+                );
+            }
+        }
+        default_hook(info);
+    }));
+}

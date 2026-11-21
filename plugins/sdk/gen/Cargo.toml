@@ -1,0 +1,16 @@
+# Regenerates ../src/bindings.rs from ../wit. Dev-only (runs on the host):
+#   cargo run --manifest-path plugins/sdk/gen/Cargo.toml
+# The SDK checks the output in so plugin builds need no proc macros or build
+# scripts — and so no Mac linker (Xcode) at all.
+[package]
+name = "hal-sdk-gen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+wit-bindgen-core = "0.63"
+wit-bindgen-rust = "0.63"
+
+[workspace]

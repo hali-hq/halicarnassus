@@ -1,0 +1,369 @@
+//! The window's root: the active layout plugin, a modal layer, and native
+//! fallbacks (a build splash, and a rescue screen when no layout runs) so
+//! the window is never blank, whatever state the plugins are in.
+
+use std::collections::HashSet;
+
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, IntoElement,
+    ParentElement, Render, Styled, Subscription, Window, deferred, div, prelude::*, px,
+};
+
+use super::{
+    manager,
+    registry::{self, PluginRegistry, RenderEpoch},
+    view::PluginView,
+};
+use crate::ui::{spinner, theme};
+
+/// A panel shown over everything (`open-modal`).
+#[derive(Default)]
+struct Modal(Option<(String, String)>);
+
+impl Global for Modal {}
+
+pub fn open_modal(panel: String, props: String, cx: &mut App) {
+    cx.set_global(Modal(Some((panel, props))));
+}
+
+pub fn close_modal(cx: &mut App) {
+    cx.set_global(Modal(None));
+}
+
+pub struct Root {
+    layout: Option<(String, Entity<PluginView>)>,
+    modal: Option<(String, String, Entity<PluginView>)>,
+    /// Plugin errors the user closed: (plugin key, error).
+    dismissed: HashSet<(String, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Root {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.default_global::<Modal>();
+        Root {
+            layout: None,
+            modal: None,
+            dismissed: HashSet::new(),
+            _subscriptions: vec![
+                cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
+                cx.observe_global::<Modal>(|_, cx| cx.notify()),
+                cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
+            ],
+        }
+    }
+
+    fn sync_views(&mut self, cx: &mut Context<Self>) {
+        let wanted = registry::current_layout(cx);
+        if self.layout.as_ref().map(|(name, _)| name) != wanted.as_ref() {
+            self.layout = wanted.and_then(|name| {
+                let (plugin, surface) = registry::split_qualified(&name)?;
+                let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
+                let view = cx.new(|cx| PluginView::new(plugin, surface, "{}".into(), cx));
+                Some((name, view))
+            });
+        }
+        let modal = cx
+            .global::<Modal>()
+            .0
+            .clone()
+            .filter(|(panel, _)| registry::has_surface(panel, cx));
+        let current = self.modal.as_ref().map(|(p, props, _)| (p.clone(), props.clone()));
+        if current != modal {
+            self.modal = modal.and_then(|(panel, props)| {
+                let (plugin, surface) = registry::split_qualified(&panel)?;
+                let (plugin, surface, view_props) =
+                    (plugin.to_owned(), surface.to_owned(), props.clone());
+                let view = cx.new(|cx| PluginView::new(plugin, surface, view_props, cx));
+                Some((panel, props, view))
+            });
+        }
+    }
+
+    fn render_splash(&self, cx: &mut Context<Self>) -> AnyElement {
+        let registry = cx.global::<PluginRegistry>();
+        let building: Vec<String> = registry
+            .entries
+            .iter()
+            .filter(|e| e.building)
+            .map(|e| e.key.clone())
+            .collect();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(spinner("splash"))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Building plugins…"),
+            )
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child(
+                        "Everything in this window is a plugin. The first build compiles \
+                         them all and takes a minute; after that they load instantly and \
+                         rebuild in seconds when their source changes.",
+                    ),
+            )
+            .when(!building.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .font_family(theme::MONO_FONT)
+                        .text_color(theme::text_faint())
+                        .child(building.join("  ")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// No layout is running: say why, and offer the way out.
+    fn render_rescue(&self, cx: &mut Context<Self>) -> AnyElement {
+        let statuses = cx.global::<PluginRegistry>().statuses(cx);
+        let fatal = cx.global::<PluginRegistry>().fatal.clone();
+        let mut list = div().flex().flex_col().gap_2().w(px(640.));
+        for status in statuses {
+            let ok = status.state == super::runtime::t::PluginState::Loaded;
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(status.name.clone()))
+                            .child(
+                                div()
+                                    .text_color(if ok { theme::success() } else { theme::danger() })
+                                    .child(format!("{:?}", status.state).to_lowercase()),
+                            ),
+                    )
+                    .children(status.error.map(|e| {
+                        div()
+                            .text_xs()
+                            .font_family(theme::MONO_FONT)
+                            .text_color(theme::text_muted())
+                            .child(truncate(&e, 1200))
+                    })),
+            );
+        }
+        div()
+            .id("rescue")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .pt(px(72.))
+            .pb_8()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("No layout plugin is running"),
+            )
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child(
+                        "The window is drawn by plugins, and none of them provides a working \
+                         layout right now. Fix the errors below (plugins rebuild as soon as \
+                         their source changes), or reload them.",
+                    ),
+            )
+            .children(fatal.map(|f| {
+                div()
+                    .max_w(px(640.))
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::danger_soft())
+                    .text_sm()
+                    .child(f)
+            }))
+            .child(native_button("reload-all", "Reload all plugins", |cx| {
+                manager::reload_all(cx)
+            }))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Build failures and crashes, so a broken plugin can't fail silently.
+    fn render_problems(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let problems: Vec<(String, String, String)> = cx
+            .global::<PluginRegistry>()
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let err = e.error.clone().or_else(|| {
+                    e.instance
+                        .as_ref()
+                        .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
+                })?;
+                let name = e.manifest.as_ref().map_or(e.key.clone(), |m| m.name.clone());
+                (!self.dismissed.contains(&(e.key.clone(), err.clone()))).then(|| (e.key.clone(), name, err))
+            })
+            .take(3)
+            .collect();
+        if problems.is_empty() {
+            return None;
+        }
+        let mut stack = div().absolute().bottom_4().right_4().flex().flex_col().gap_2().w(px(420.));
+        for (key, name, err) in problems {
+            let dismiss = (key.clone(), err.clone());
+            stack = stack.child(
+                div()
+                    .id(gpui::SharedString::from(format!("problem-{key}")))
+                    .occlude()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::surface_raised())
+                    .border_1()
+                    .border_color(theme::danger().opacity(0.5))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(div().text_color(theme::danger()).child(format!("{name}: problem")))
+                            .child(
+                                div()
+                                    .id("dismiss")
+                                    .cursor_pointer()
+                                    .text_color(theme::text_faint())
+                                    .hover(|s| s.text_color(theme::text()))
+                                    .child("✕")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismissed.insert(dismiss.clone());
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("problem-body")
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .text_xs()
+                            .font_family(theme::MONO_FONT)
+                            .text_color(theme::text_muted())
+                            .child(truncate(&err, 4000)),
+                    )
+                    .child(native_button("problem-reload", "Reload", move |cx| {
+                        manager::reload_key(&key, cx)
+                    })),
+            );
+        }
+        Some(stack.into_any_element())
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn native_button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .self_start()
+        .px_3()
+        .py_1()
+        .rounded_lg()
+        .bg(theme::surface_raised())
+        .border_1()
+        .border_color(theme::border_strong())
+        .text_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::surface_hover()))
+        .child(label)
+        .on_click(move |_, _, cx| on_click(cx))
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_views(cx);
+        let ready = cx.global::<PluginRegistry>().ready;
+        let body = if !ready {
+            self.render_splash(cx)
+        } else if let Some((_, view)) = &self.layout {
+            view.clone().into_any_element()
+        } else {
+            self.render_rescue(cx)
+        };
+        let viewport = window.viewport_size();
+        div()
+            .relative()
+            .size_full()
+            .bg(theme::app_bg())
+            .text_color(theme::text())
+            .text_size(px(14.))
+            .font_family(theme::UI_FONT)
+            .child(body)
+            .children(self.modal.as_ref().map(|(_, _, view)| {
+                deferred(
+                    div()
+                        .id("modal-layer")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .bg(gpui::rgba(0x00000066))
+                        .flex()
+                        .justify_center()
+                        .pt(viewport.height * 0.14)
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
+                        .child(
+                            div()
+                                .id("modal")
+                                .w(px(640.))
+                                .max_h(viewport.height * 0.7)
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(view.clone()),
+                        ),
+                )
+                .priority(3)
+            }))
+            // Above the modal too: a broken plugin may be the reason it's open.
+            .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
+    }
+}

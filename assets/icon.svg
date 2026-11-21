@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Halicarnassus app icon: the Mausoleum at Halicarnassus in Claude coral,
+       crowned with the app's sparkle where the quadriga once stood. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#23222a"/>
+      <stop offset="1" stop-color="#0d0d10"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="230" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#d97757" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#d97757" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="stone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2a383"/>
+      <stop offset="0.55" stop-color="#d97757"/>
+      <stop offset="1" stop-color="#a9502f"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff1e8"/>
+      <stop offset="1" stop-color="#f2a383"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#glow)"/>
+  </g>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+  <g transform="translate(0 28)">
+    <g fill="url(#stone)">
+      <!-- Stepped pyramid roof -->
+      <rect x="312" y="362" width="400" height="24" rx="3"/>
+      <rect x="342" y="338" width="340" height="24" rx="3"/>
+      <rect x="372" y="314" width="280" height="24" rx="3"/>
+      <rect x="402" y="290" width="220" height="24" rx="3"/>
+      <rect x="432" y="266" width="160" height="24" rx="3"/>
+      <rect x="462" y="242" width="100" height="24" rx="3"/>
+      <!-- Plinth for the crown -->
+      <rect x="486" y="222" width="52" height="20" rx="3"/>
+
+      <!-- Cornice + entablature -->
+      <rect x="290" y="386" width="444" height="14" rx="3"/>
+      <rect x="302" y="400" width="420" height="22" rx="2"/>
+
+      <!-- Colonnade: 9 columns with capitals and bases -->
+      <g id="column">
+        <rect x="320" y="426" width="32" height="8" rx="2"/>
+        <rect x="325" y="434" width="22" height="104" rx="2"/>
+        <rect x="320" y="538" width="32" height="6" rx="2"/>
+      </g>
+      <use href="#column" x="44"/>
+      <use href="#column" x="88"/>
+      <use href="#column" x="132"/>
+      <use href="#column" x="176"/>
+      <use href="#column" x="220"/>
+      <use href="#column" x="264"/>
+      <use href="#column" x="308"/>
+      <use href="#column" x="352"/>
+
+      <!-- Stylobate -->
+      <rect x="298" y="548" width="428" height="18" rx="3"/>
+
+      <!-- Podium -->
+      <rect x="318" y="570" width="388" height="160" rx="4"/>
+
+      <!-- Stepped base -->
+      <rect x="290" y="734" width="444" height="26" rx="3"/>
+      <rect x="258" y="764" width="508" height="26" rx="3"/>
+      <rect x="226" y="794" width="572" height="26" rx="3"/>
+    </g>
+
+    <!-- Podium masonry courses -->
+    <g fill="#0d0d10" fill-opacity="0.22">
+      <rect x="318" y="622" width="388" height="3"/>
+      <rect x="318" y="676" width="388" height="3"/>
+    </g>
+
+    <!-- Sparkle crown -->
+    <path d="M512 118 C518 158 530 170 570 176 C530 182 518 194 512 234 C506 194 494 182 454 176 C494 170 506 158 512 118 Z"
+          fill="url(#spark)" transform="translate(0 -14) scale(1) "/>
+    <path d="M574 116 C576 128 580 132 592 134 C580 136 576 140 574 152 C572 140 568 136 556 134 C568 132 572 128 574 116 Z"
+          fill="#fff1e8" fill-opacity="0.85"/>
+  </g>
+</svg>

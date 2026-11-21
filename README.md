@@ -1,0 +1,249 @@
+# Halicarnassus
+
+A native desktop harness for [Claude Code](https://claude.com/claude-code), built in Rust with
+[GPUI](https://gpui.rs) (Zed's GPU-accelerated UI framework). Inspired by T3 Code.
+
+**Everything you see in the window is a plugin.** The layout, the sidebar, the conversation,
+the composer, the ⌘K palette and the plugin manager are WebAssembly components that the app
+loads at runtime, rebuilds when their source changes, and hot-swaps into the open window with
+their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
+and watch the window update while you keep working.
+
+## How it fits together
+
+```
+┌──────────────────────── native host (Rust + GPUI) ────────────────────────┐
+│  Claude Code engine: sessions over stream-json, threads, permissions,     │
+│  persistence, file index · primitives: text editing (IME), selectable     │
+│  markdown, virtual lists, overlays · wasmtime + the plugin manager        │
+└──────────────▲──────────────────────────────────────────▲─────────────────┘
+               │ host API (read state, act)               │ nodes to draw
+┌──────────────┴──────────────── plugins (wasm32-wasip2) ─┴─────────────────┐
+│  hal.layouts   classic · focus · split          (arrange regions)         │
+│  hal.sidebar   projects and threads             (panel)                   │
+│  hal.conversation  header + transcript          (panels, Esc)             │
+│  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
+│  hal.palette   ⌘K over every plugin's commands  (panel, modal)            │
+│  hal.plugins   manage · customize · create · arrange (panel, ⌘,)          │
+│  …your own                                                                │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+- **A plugin** describes itself in a manifest (panels, layouts, commands with keybindings, theme
+  colors), returns a tree of *nodes* to render (boxes with Tailwind-like styles, text, markdown,
+  icons, images, inputs, virtualized lists, overlays, **slots**), and handles events (clicks
+  arrive as action strings it chose, input edits, commands, timers). It reads app state and acts
+  through the host API: threads and their items, sending messages, permissions, models, layouts,
+  regions, other plugins' commands, per-plugin storage.
+- **Layouts are plugins too.** A layout arranges *regions* with `slot(region, fallback, props)`.
+  Any panel can go in any region — pick it in **Plugins → Layout**. The classic layout has a
+  sidebar, title bar, conversation, composer and an optional side panel; *split* shows two
+  conversations side by side; *focus* is just the conversation.
+- **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
+  --target wasm32-wasip2` (well under a second for a small change), then swaps the new build in,
+  carrying state over (`save_state` → `init`). A failed build leaves the previous version
+  running and shows the compiler errors.
+- **Isolation**: each plugin runs in its own sandbox with a time limit per call. A panic or a
+  runaway loop shows an error box with a **Reload** button where that plugin's panel was; the rest
+  of the app carries on. If no layout works at all, a native rescue screen lists what's wrong.
+
+The contract is [`plugins/sdk/wit/halicarnassus.wit`](plugins/sdk/wit/halicarnassus.wit); the
+Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
+
+## Customizing from inside the app
+
+- **Just ask, in any thread.** Every Claude session gets a session-only Claude Code plugin
+  (`--plugin-dir <data>/claude-plugin`) with one skill, `halicarnassus:ui-plugins`. Until a
+  conversation turns to changing the app, only its one-line description is in context, so threads
+  in your other projects don't pay for it. Ask "add a panel that shows today's cost" in any
+  project and Claude loads the skill, which explains the SDK, the reload loop, and the `hal`
+  command. The app writes the skill at launch with this install's real paths.
+- **Plugins** (sidebar footer, ⌘, or the palette) lists every plugin with its status and errors.
+  **Customize** opens a Claude thread on that plugin's source. When running from this repo,
+  built-in plugins are edited in place under `plugins/`; from the installed app they're first
+  copied to your plugin folder, where your copy replaces the built-in.
+- **New plugin** takes a name and an idea, scaffolds a crate in
+  `~/Library/Application Support/Halicarnassus/plugins/`, puts its panel in the side region, and
+  starts a Claude thread that builds it.
+- Any crate dropped into that folder (or a prebuilt `.wasm`) is picked up automatically.
+
+### The `hal` command
+
+`hal` (next to the app's binary: `Halicarnassus.app/Contents/MacOS/hal`) drives the running app
+over a socket in its data folder. Claude uses it from the skill; it works from your terminal too.
+
+```
+hal status [id]                    plugins: state, source folder, errors, pending updates
+hal panels                         layouts, panels, and which panel fills each region
+hal new <name> [idea…]             scaffold a plugin (shown in the side region)
+hal customize <id>                 the folder to edit (copies a built-in if needed)
+hal build <id>                     build now and wait; prints compiler errors, fails if it fails
+hal place <region> <panel|default> put a panel in a region
+hal layout <layout>                switch layout
+hal commands / hal run <command>   list and run plugin commands
+hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
+hal merge <id>                     hand a pending update to a new Claude thread
+hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
+```
+
+### When the app updates a plugin you customized
+
+Your copy of a built-in replaces it, so app updates to that built-in have to be merged into it.
+When you customize one, the app keeps the built-in's source as it was in
+`<data>/plugin-bases/<crate>/`: the common ancestor. On launch, if a built-in no longer matches
+that base, the new version is merged into your copy, three-way:
+
+- **Clean, and it builds** (checked in a scratch folder first): applied silently and hot-swapped.
+- **Conflicts, or it doesn't build:** your copy is left alone and keeps running. The Plugins panel
+  shows the update with **Merge with Claude**. That writes the merge into your copy (diff3
+  conflict markers included), backs up your version and the old built-in under
+  `<data>/plugin-backups/`, and opens a Claude thread to finish the merge and make it build.
+- **Your copy doesn't load at all** (say the plugin contract changed): the built-in runs in its
+  place and the panel marks the plugin *paused*, until you fix the copy or **Reset** it.
+
+User plugins build against a copy of the SDK in `<data>/sdk`, refreshed from the app on launch,
+so they don't depend on where the app is installed. New plugins never conflict; they only need
+attention when the plugin contract itself changes.
+
+### The plugin toolchain
+
+Running Halicarnassus needs no compiler: built-in plugins ship prebuilt. Customizing or creating
+plugins needs Rust with its `wasm32-wasip2` target, and the app takes care of that:
+
+- If your Rust has the target, it's used.
+- Otherwise **Plugins → Install toolchain** installs a private copy into the app's data folder
+  (rustup's minimal profile plus the WebAssembly target, about 425 MB on disk). No Docker, no
+  admin password, no Xcode, and nothing outside that folder changes. **Remove** deletes it.
+
+No Xcode is needed because the SDK has **no dependencies, build scripts or proc macros**:
+bindings are pre-generated (`plugins/sdk/gen`), and `hal_sdk::json` with `persist!` replaces
+serde. Nothing is ever compiled for the Mac itself, so a plugin builds with only the wasm target —
+a clean build of all six built-ins takes about a second. Plugins that add crates with build
+scripts or derive macros still work if Apple's command-line tools are installed; otherwise the
+build error says so.
+
+## Writing a plugin
+
+```rust
+use hal_sdk::*;
+
+#[derive(Default)]
+struct Counter { n: u32 }
+
+impl Plugin for Counter {
+    fn manifest(&self) -> Manifest {
+        manifest("me.counter", "Counter").panel("main", "Counter").build()
+    }
+    fn render(&mut self, _view: &ViewInfo) -> El {
+        div().p(16.).gap(8.).flex_row().items_center()
+            .child(text(format!("Clicked {} times", self.n)))
+            .child(button("Click").on_click("inc"))
+    }
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        if let UiEvent::Action(a) = event && a == "inc" { self.n += 1 }
+    }
+}
+
+export_plugin!(Counter);
+```
+
+The built-in plugins in [`plugins/`](plugins) cover every feature: virtual lists with
+key-based row caching (`conversation`), inputs with intercepted keys and popups (`composer`),
+overlays and regions (`layouts`), modals (`palette`), plugin management (`plugin-manager`).
+
+## Features
+
+- Streaming Markdown, a selectable transcript (drag, double/triple-click, ⌘C), tool calls as a
+  compact work log with diffs, todo lists, plans and nested **subagent** activity
+- Inline permission prompts, **AskUserQuestion** as a real question card
+- Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
+  model / effort / permission-mode pickers and a context-window meter
+- Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
+  session (`--resume`)
+- Panics are logged to `~/Library/Logs/Halicarnassus/panic.log`
+
+## Requirements
+
+- macOS with Xcode installed
+- Rust 1.100+ with the WebAssembly target (`rustup target add wasm32-wasip2`) to build the
+  app from source; a bundled app can install its own toolchain (see above)
+- Claude Code CLI on `PATH` (or set `CLAUDE_BIN=/path/to/claude`)
+
+## Run
+
+```sh
+cargo run --release -- /path/to/project   # defaults to the current directory
+```
+
+The first launch builds all plugins (a second or two); after that they load from a compiled cache
+instantly. To build `Halicarnassus.app` (icon and prebuilt plugins
+included) in `target/release/`:
+
+```sh
+./scripts/bundle.sh && open target/release/Halicarnassus.app
+```
+
+Keys: `⌘K` palette · `⌘,` plugins · `⌘B` sidebar · `⌘⇧F` focus layout · `⌘\` split layout ·
+`⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+Plugins can rebind or add any of these.
+
+## Layout
+
+```
+src/
+  main.rs              app bootstrap and window
+  app_state.rs         projects, threads, active thread, persistence (no UI)
+  thread.rs            conversation model: transcript items, streaming, permissions
+  claude/              stream-json protocol and the CLI child process
+  store.rs, project.rs, attachments.rs
+  plugins/
+    runtime.rs         wasmtime, WIT bindings, time-limited calls
+    host_api.rs        the functions plugins import
+    registry.rs        loaded plugins, events, effects, keybindings, theme
+    manager.rs         discover · build · watch · hot-swap · customize · create
+    view.rs            plugin nodes → GPUI elements (lists, slots, overlays, selection)
+    inputs.rs          native text inputs owned by plugins
+    root.rs            window root: layout, modal, build splash, rescue screen
+    config.rs          layout / region / disabled choices (ui.json), plugin storage
+    toolchain.rs       finding, installing and removing the Rust used to build plugins
+    upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
+    skill.rs           the halicarnassus:ui-plugins skill every session can load
+    cli.rs             the socket `hal` talks to, and its commands
+  bin/hal.rs           the `hal` CLI (a thin client of cli.rs)
+  locations.rs         data folder and socket path (shared with bin/hal.rs)
+  ui/                  primitives: text_input, markdown, selection, icons, theme
+  dev.rs               env-driven test hooks
+plugins/
+  sdk/                 hal-sdk crate (no dependencies) + wit/halicarnassus.wit;
+                       gen/ regenerates src/bindings.rs after WIT changes
+  layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/
+```
+
+## Scripted testing
+
+`src/dev.rs` drives the app from environment variables, and with `--features dev-screenshot`
+writes rendered frames to PNG:
+
+```sh
+cargo build --features dev-screenshot
+HAL_DATA_DIR=/tmp/hal-test HAL_MODEL=haiku HAL_AUTOSEND='Run ls' \
+HAL_RUN="10:hal.palette/open" HAL_SCREENSHOTS="8:/tmp/a.png,12:/tmp/b.png" HAL_EXIT_AFTER=13 \
+  ./target/debug/halicarnassus /path/to/project
+```
+
+Also `HAL_INSTALL_TOOLCHAIN_AT` (with `HAL_NO_SYSTEM_RUST=1` to ignore your own Rust), `HAL_EFFORT`, `HAL_MODE`, `HAL_LAYOUT`, `HAL_INPUT` (set a plugin input's text),
+`HAL_CUSTOMIZE`, `HAL_CREATE`, `HAL_APPROVE_AT`, `HAL_EXPAND_TOOLS_AT`, `HAL_INTERRUPT_AT`, `HAL_TRACE_VIEWS`. Set
+`HAL_DATA_DIR` to keep test runs (and their plugin folder) away from your real data.
+`HAL_AS_INSTALLED=1` makes a bundle built on this machine behave like a downloaded one (built-ins
+come from the bundle and Customize copies them), for testing updates: run a copy of the bundle,
+customize a plugin, then edit the copy's `Contents/Resources/plugins/` and relaunch.
+
+## Notes
+
+- GPUI is pinned to a Zed `main` commit; bump `rev` in `Cargo.toml` deliberately.
+- `gpui_platform` needs `font-kit` on macOS or no text renders; `runtime_shaders` avoids needing
+  Xcode's separately downloaded Metal toolchain.
+- Changing the WIT file means regenerating the SDK bindings
+  (`cargo run --manifest-path plugins/sdk/gen/Cargo.toml`), then rebuilding the host; the app
+  rebuilds plugins itself. A plugin built against a different contract fails to load with a link
+  error rather than misbehaving.

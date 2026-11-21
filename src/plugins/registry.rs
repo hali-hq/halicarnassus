@@ -1,0 +1,526 @@
+//! Loaded plugins, calling into them, and applying what they ask for.
+
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+
+use gpui::{App, ClipboardItem, Global, KeyBinding, Keystroke};
+
+use super::{
+    RunPluginCommand,
+    config::{self, UiConfig},
+    host_api::{from_wit_attachment, from_wit_mode},
+    inputs, manager,
+    runtime::{Effect, HostState, Instance, t, wit},
+};
+use crate::app_state;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// Ships with the app (`plugins/` in the source tree).
+    Builtin,
+    /// In the user's plugin folder (created, customized or installed).
+    User,
+}
+
+pub struct PluginEntry {
+    /// Crate or file name; unique per origin.
+    pub key: String,
+    pub origin: Origin,
+    /// Crate directory, when the plugin can be rebuilt from source.
+    pub source_dir: Option<PathBuf>,
+    pub wasm_path: PathBuf,
+    pub manifest: Option<t::Manifest>,
+    pub building: bool,
+    /// Last load/build/crash error (the previous build may still be running).
+    pub error: Option<String>,
+    pub instance: Option<Rc<RefCell<Instance>>>,
+    /// Bumped on every (re)load, so views drop cached renders.
+    pub generation: u64,
+    /// Newest source mtime we've built (or decided not to build).
+    pub built_mtime: Option<std::time::SystemTime>,
+    /// Modification time of the `.wasm` the running instance came from.
+    pub loaded_mtime: Option<std::time::SystemTime>,
+}
+
+impl PluginEntry {
+    pub fn new(key: String, origin: Origin, source_dir: Option<PathBuf>, wasm_path: PathBuf) -> Self {
+        PluginEntry {
+            key,
+            origin,
+            source_dir,
+            wasm_path,
+            manifest: None,
+            building: false,
+            error: None,
+            instance: None,
+            generation: 0,
+            built_mtime: None,
+            loaded_mtime: None,
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.manifest.as_ref().map(|m| m.id.as_str())
+    }
+
+    pub fn running(&self) -> bool {
+        self.instance
+            .as_ref()
+            .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
+    }
+}
+
+#[derive(Default)]
+pub struct PluginRegistry {
+    pub entries: Vec<PluginEntry>,
+    /// The first build/load pass finished (until then the window shows a splash).
+    pub ready: bool,
+    /// Why plugins can't be built at all (no cargo, no wasm target, …).
+    pub fatal: Option<String>,
+    pub next_view_id: u64,
+    /// Newer built-ins that couldn't be merged into the user's copies of them
+    /// automatically, by crate key.
+    pub updates: std::collections::BTreeMap<String, super::upstream::PendingUpdate>,
+}
+
+impl Global for PluginRegistry {}
+
+/// Bumped whenever plugin views should re-render.
+#[derive(Default)]
+pub struct RenderEpoch(pub u64);
+
+impl Global for RenderEpoch {}
+
+pub fn bump_epoch(cx: &mut App) {
+    let next = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0) + 1;
+    cx.set_global(RenderEpoch(next));
+}
+
+impl PluginRegistry {
+    /// The entry serving plugin `id`: user copies win over built-ins, and
+    /// disabled plugins don't count.
+    pub fn active(&self, id: &str, config: &UiConfig) -> Option<&PluginEntry> {
+        if config.disabled.contains(id) {
+            return None;
+        }
+        let mut candidates = self.entries.iter().filter(|e| e.id() == Some(id) && e.instance.is_some());
+        let first = candidates.next()?;
+        Some(
+            std::iter::once(first)
+                .chain(candidates)
+                .find(|e| e.origin == Origin::User)
+                .unwrap_or(first),
+        )
+    }
+
+    /// Every plugin id with a loaded instance, in load order.
+    fn active_entries<'a>(&'a self, config: &'a UiConfig) -> impl Iterator<Item = &'a PluginEntry> {
+        let mut seen = std::collections::HashSet::new();
+        self.entries.iter().filter_map(move |e| {
+            let id = e.id()?;
+            if !seen.insert(id.to_owned()) {
+                return None;
+            }
+            self.active(id, config)
+        })
+    }
+
+    pub fn surfaces_with(&self, config: &UiConfig) -> Vec<t::SurfaceRef> {
+        let mut out = Vec::new();
+        for entry in self.active_entries(config) {
+            let Some(m) = &entry.manifest else { continue };
+            for (list, is_layout) in [(&m.layouts, true), (&m.panels, false)] {
+                for s in list {
+                    out.push(t::SurfaceRef {
+                        id: format!("{}/{}", m.id, s.name),
+                        title: s.title.clone(),
+                        description: s.description.clone(),
+                        is_layout,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn surfaces(&self) -> Vec<t::SurfaceRef> {
+        self.surfaces_with(&UiConfig::default())
+    }
+
+    pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
+        let mut out = Vec::new();
+        for entry in self.active_entries(config) {
+            let Some(m) = &entry.manifest else { continue };
+            for c in &m.commands {
+                out.push(t::CommandRef {
+                    id: format!("{}/{}", m.id, c.name),
+                    title: c.title.clone(),
+                    keys: c.keys.clone(),
+                    plugin_name: m.name.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn commands(&self) -> Vec<t::CommandRef> {
+        self.commands_with(&UiConfig::default())
+    }
+
+    /// One row per plugin. A customized built-in is one plugin: the row
+    /// describes the user's copy, or the built-in standing in for it while
+    /// the copy doesn't load (`paused`).
+    pub fn statuses(&self, cx: &App) -> Vec<t::PluginStatus> {
+        let config = cx.global::<UiConfig>();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for first in &self.entries {
+            if !seen.insert(first.key.as_str()) {
+                continue;
+            }
+            let find = |origin| self.entries.iter().find(|e| e.key == first.key && e.origin == origin);
+            let (builtin, user) = (find(Origin::Builtin), find(Origin::User));
+            let paused = matches!((builtin, user), (Some(b), Some(u)) if u.instance.is_none() && b.running());
+            // What runs (or tried to), and what Customize/errors refer to.
+            let running = if paused { builtin } else { user.or(builtin) }.unwrap_or(first);
+            let main = user.unwrap_or(running);
+            let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
+            let id = manifest.map_or_else(|| first.key.clone(), |m| m.id.clone());
+            let state = if main.building {
+                t::PluginState::Building
+            } else if config.disabled.contains(&id) {
+                t::PluginState::Disabled
+            } else if running.running() {
+                t::PluginState::Loaded
+            } else {
+                t::PluginState::Failed
+            };
+            // A crash shows up as a poisoned instance.
+            let crash = running
+                .instance
+                .as_ref()
+                .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
+            out.push(t::PluginStatus {
+                id,
+                name: manifest.map_or_else(|| first.key.clone(), |m| m.name.clone()),
+                description: manifest.map(|m| m.description.clone()).unwrap_or_default(),
+                version: manifest.map(|m| m.version.clone()).unwrap_or_default(),
+                state,
+                error: crash.or_else(|| main.error.clone()),
+                has_source: main.source_dir.is_some(),
+                source_dir: main.source_dir.as_ref().map(|d| d.display().to_string()),
+                builtin: builtin.is_some(),
+                customized: builtin.is_some() && user.is_some(),
+                paused,
+                update: self.updates.get(&first.key).map(|u| t::PluginUpdate {
+                    conflicts: u.conflicts.clone(),
+                    build_error: u.build_error.clone(),
+                }),
+            });
+        }
+        out
+    }
+
+    /// Theme overrides from every active plugin, in load order.
+    pub fn theme(&self, config: &UiConfig) -> Vec<(String, u32)> {
+        self.active_entries(config)
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| m.theme.iter().cloned())
+            .collect()
+    }
+}
+
+/// The layout to show: the user's pick if it's available, else the first one.
+pub fn current_layout(cx: &App) -> Option<String> {
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<UiConfig>();
+    let layouts: Vec<String> = registry
+        .surfaces_with(config)
+        .into_iter()
+        .filter(|s| s.is_layout)
+        .map(|s| s.id)
+        .collect();
+    config
+        .layout
+        .clone()
+        .filter(|l| layouts.contains(l))
+        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/classic").cloned())
+        .or_else(|| layouts.into_iter().next())
+}
+
+/// Does an active plugin provide this panel/layout ("<id>/<name>")?
+pub fn has_surface(qualified: &str, cx: &App) -> bool {
+    let registry = cx.global::<PluginRegistry>();
+    registry
+        .surfaces_with(cx.global::<UiConfig>())
+        .iter()
+        .any(|s| s.id == qualified)
+}
+
+/// (plugin id, surface name) from "<id>/<name>".
+pub fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
+    qualified.rsplit_once('/')
+}
+
+fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
+    let registry = cx.try_global::<PluginRegistry>()?;
+    registry
+        .active(plugin_id, cx.global::<UiConfig>())?
+        .instance
+        .clone()
+}
+
+/// The generation of the instance serving `plugin_id` (changes on reload).
+pub fn generation(plugin_id: &str, cx: &App) -> u64 {
+    cx.try_global::<PluginRegistry>()
+        .and_then(|r| r.active(plugin_id, cx.global::<UiConfig>()))
+        .map_or(0, |e| e.generation)
+}
+
+/// Call into a plugin. Effects it requests are applied right after.
+pub fn call<R>(
+    plugin_id: &str,
+    cx: &mut App,
+    f: impl FnOnce(&wit::Plugin, &mut wasmtime::Store<HostState>) -> wasmtime::Result<R>,
+) -> Result<R, String> {
+    let Some(instance) = instance(plugin_id, cx) else {
+        return Err(format!("The plugin “{plugin_id}” isn't loaded."));
+    };
+    let Ok(mut guard) = instance.try_borrow_mut() else {
+        return Err(format!("The plugin “{plugin_id}” is busy."));
+    };
+    let was_poisoned = guard.poisoned().is_some();
+    let result = guard.call(cx, f);
+    let state = guard.state();
+    let effects = std::mem::take(&mut state.effects);
+    if std::mem::take(&mut state.kv_dirty) {
+        config::save_kv(plugin_id, &state.kv);
+    }
+    drop(guard);
+    if result.is_err() && !was_poisoned {
+        // Just crashed: show it everywhere this plugin renders.
+        cx.defer(bump_epoch);
+    }
+    if !effects.is_empty() {
+        let id = plugin_id.to_owned();
+        cx.defer(move |cx| apply_effects(&id, effects, cx));
+    }
+    result
+}
+
+/// Deliver a UI event, then re-render.
+pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
+    if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
+        eprintln!("[plugins] {plugin_id} failed handling an event: {err}");
+    }
+    bump_epoch(cx);
+}
+
+pub fn broadcast(event: t::HostEvent, cx: &mut App) {
+    let ids: Vec<String> = {
+        let registry = cx.global::<PluginRegistry>();
+        let config = cx.global::<UiConfig>();
+        registry
+            .active_entries(config)
+            .filter_map(|e| e.id().map(str::to_owned))
+            .collect()
+    };
+    for id in ids {
+        let _ = call(&id, cx, |p, s| p.call_on_host_event(s, &event));
+    }
+    bump_epoch(cx);
+}
+
+/// Run "<plugin-id>/<command>".
+pub fn run_command(id: &str, cx: &mut App) {
+    if let Some((plugin, name)) = split_qualified(id) {
+        dispatch(plugin, None, t::UiEvent::Command(name.to_owned()), cx);
+    }
+}
+
+/// Key bindings want `&'static str`; plugin keys are few, so keep each once.
+fn intern(keys: &str) -> &'static str {
+    thread_local! {
+        static INTERNED: RefCell<std::collections::HashSet<&'static str>> = RefCell::default();
+    }
+    INTERNED.with(|set| {
+        let mut set = set.borrow_mut();
+        if let Some(existing) = set.get(keys) {
+            return *existing;
+        }
+        let leaked: &'static str = Box::leak(keys.to_owned().into_boxed_str());
+        set.insert(leaked);
+        leaked
+    })
+}
+
+/// Base keybindings plus every active plugin command's.
+pub fn rebind_keys(cx: &mut App) {
+    cx.clear_key_bindings();
+    super::bind_base_keys(cx);
+    let commands = cx
+        .global::<PluginRegistry>()
+        .commands_with(cx.global::<UiConfig>());
+    let mut bindings = Vec::new();
+    for command in commands {
+        let Some(keys) = command.keys.as_deref().map(intern) else { continue };
+        if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
+            bindings.push(KeyBinding::new(keys, RunPluginCommand { id: command.id.clone() }, None));
+        } else {
+            eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", command.id);
+        }
+    }
+    cx.bind_keys(bindings);
+}
+
+/// Push plugin theme overrides into the native theme.
+pub fn apply_theme(cx: &mut App) {
+    let overrides = cx
+        .global::<PluginRegistry>()
+        .theme(cx.global::<UiConfig>());
+    crate::ui::theme::set_overrides(overrides);
+}
+
+/// Something about the set of loaded plugins changed.
+pub fn plugins_changed(cx: &mut App) {
+    rebind_keys(cx);
+    apply_theme(cx);
+    broadcast(t::HostEvent::PluginsChanged, cx);
+    cx.refresh_windows();
+}
+
+fn with_thread(
+    id: &str,
+    cx: &mut App,
+    f: impl FnOnce(&mut crate::thread::Thread, &mut gpui::Context<crate::thread::Thread>),
+) {
+    let state = app_state::get(cx);
+    if let Some(thread) = state.read(cx).thread(id, cx) {
+        thread.update(cx, f);
+    }
+}
+
+pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
+    let state = app_state::get(cx);
+    for effect in effects {
+        match effect {
+            Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
+            Effect::SelectThread(id) => state.update(cx, |s, cx| s.select_thread(&id, cx)),
+            Effect::NewThread(cwd) => state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx)),
+            Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
+            Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
+            Effect::Send {
+                thread,
+                text,
+                attachments,
+            } => {
+                let attachments = attachments.iter().map(from_wit_attachment).collect();
+                with_thread(&thread, cx, |t, cx| t.send(text, attachments, cx));
+            }
+            Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
+            Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
+            Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
+            Effect::SetMode(id, mode) => with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx)),
+            Effect::AnswerPermission {
+                thread,
+                tool,
+                allow,
+                always,
+            } => with_thread(&thread, cx, |t, cx| {
+                if let Some(ix) = t.find_tool(&tool) {
+                    t.answer_permission(ix, allow, always, cx);
+                }
+            }),
+            Effect::AnswerQuestion {
+                thread,
+                tool,
+                answers,
+            } => with_thread(&thread, cx, |t, cx| {
+                if let Some(ix) = t.find_tool(&tool) {
+                    t.answer_question(ix, answers, cx);
+                }
+            }),
+            Effect::ToggleExpanded(thread, item) => with_thread(&thread, cx, |t, cx| {
+                if let Some(ix) = t.item_index(item) {
+                    t.toggle_expanded(ix, cx);
+                }
+            }),
+            Effect::PickFiles(token, images_only) => {
+                let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(if images_only { "Attach images".into() } else { "Choose files".into() }),
+                });
+                let id = plugin_id.to_owned();
+                cx.spawn(async move |cx| {
+                    let picked: Vec<String> = match paths.await {
+                        Ok(Ok(Some(paths))) => paths
+                            .iter()
+                            .filter(|p| !images_only || crate::attachments::is_image(p))
+                            .map(|p| p.display().to_string())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));
+                })
+                .detach();
+            }
+            Effect::InstallToolchain => super::toolchain::install(cx),
+            Effect::RemoveToolchain => super::toolchain::uninstall(cx),
+            Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
+            Effect::SetInputText(id, text) => inputs::set_text(plugin_id, &id, &text, cx),
+            Effect::ReplaceInputRange(id, start, end, text) => {
+                inputs::replace_range(plugin_id, &id, start as usize..end as usize, &text, cx)
+            }
+            Effect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Effect::OpenUrl(url) => cx.open_url(&url),
+            Effect::RequestRender => {}
+            Effect::SetTimer(ms, token) => {
+                let id = plugin_id.to_owned();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms as u64))
+                        .await;
+                    cx.update(|cx| dispatch(&id, None, t::UiEvent::Timer(token), cx));
+                })
+                .detach();
+            }
+            Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
+            Effect::CloseModal => super::root::close_modal(cx),
+            Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
+            Effect::SetRegionPanel(region, panel) => config::update(cx, |c| match panel {
+                Some(panel) => {
+                    c.regions.insert(region, panel);
+                }
+                None => {
+                    c.regions.remove(&region);
+                }
+            }),
+            Effect::RunCommand(id) => run_command(&id, cx),
+            Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
+            Effect::SetPluginEnabled(id, enabled) => {
+                config::update(cx, |c| {
+                    if enabled {
+                        c.disabled.remove(&id);
+                    } else {
+                        c.disabled.insert(id);
+                    }
+                });
+                plugins_changed(cx);
+            }
+            Effect::CustomizePlugin(id) => manager::customize(&id, cx),
+            Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
+            Effect::MergePluginUpdate(id) => {
+                if let Err(err) = manager::merge_update(&id, cx) {
+                    eprintln!("[plugins] {err}");
+                }
+            }
+            Effect::ResetPlugin(id) => {
+                if let Err(err) = manager::reset(&id, cx) {
+                    eprintln!("[plugins] {err}");
+                }
+            }
+        }
+    }
+    bump_epoch(cx);
+}

@@ -1,0 +1,202 @@
+//! Native text inputs owned by plugins, keyed by (plugin id, input id). The
+//! text lives here, so it survives re-renders and plugin hot reloads.
+
+use std::{collections::HashMap, ops::Range};
+
+use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
+
+use super::{
+    host_api::to_wit_attachment,
+    registry,
+    runtime::t,
+};
+use crate::{
+    attachments,
+    ui::text_input::{TextInput, TextInputEvent},
+};
+
+struct InputEntry {
+    entity: Entity<TextInput>,
+    /// The view that last rendered it (events are delivered with it).
+    view: Option<t::ViewInfo>,
+    _subscription: Subscription,
+}
+
+#[derive(Default)]
+pub struct Inputs {
+    map: HashMap<(String, String), InputEntry>,
+    /// The input that last had focus: typing elsewhere is redirected to it.
+    pub last_focused: Option<(String, String)>,
+}
+
+impl Global for Inputs {}
+
+/// The input for `spec`, created on first use and kept in sync with it.
+pub fn get_or_create(
+    plugin_id: &str,
+    spec: &t::InputSpec,
+    view: &t::ViewInfo,
+    cx: &mut App,
+) -> Entity<TextInput> {
+    let key = (plugin_id.to_owned(), spec.id.clone());
+    if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(&key) {
+        entry.view = Some(view.clone());
+        let entity = entry.entity.clone();
+        entity.update(cx, |input, cx| {
+            input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx)
+        });
+        return entity;
+    }
+    let entity = cx.new(|cx| {
+        let mut input = TextInput::new(spec.placeholder.clone(), cx);
+        input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
+        input
+    });
+    let plugin = plugin_id.to_owned();
+    let input_id = spec.id.clone();
+    let subscription = cx.subscribe(&entity, move |entity, event: &TextInputEvent, cx| {
+        on_input_event(&plugin, &input_id, &entity, event, cx)
+    });
+    cx.default_global::<Inputs>().map.insert(
+        key,
+        InputEntry {
+            entity: entity.clone(),
+            view: Some(view.clone()),
+            _subscription: subscription,
+        },
+    );
+    entity
+}
+
+fn on_input_event(
+    plugin: &str,
+    input_id: &str,
+    entity: &Entity<TextInput>,
+    event: &TextInputEvent,
+    cx: &mut App,
+) {
+    let state = {
+        let input = entity.read(cx);
+        t::InputState {
+            id: input_id.to_owned(),
+            text: input.text().to_owned(),
+            cursor: input.cursor() as u32,
+        }
+    };
+    let event = match event {
+        TextInputEvent::Submit => t::UiEvent::InputSubmit(state),
+        TextInputEvent::Changed => t::UiEvent::InputChanged(state),
+        TextInputEvent::Focused => {
+            cx.default_global::<Inputs>().last_focused = Some((plugin.to_owned(), input_id.to_owned()));
+            t::UiEvent::InputFocus((input_id.to_owned(), true))
+        }
+        TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
+        TextInputEvent::Key(key) => t::UiEvent::InputKey((state, key.clone())),
+        TextInputEvent::PasteImage(image) => {
+            let Some(media_type) = attachments::media_type_for_format(image.format) else {
+                return;
+            };
+            match attachments::store_bytes(image.bytes.clone(), media_type, "Pasted image".into()) {
+                Ok(a) => t::UiEvent::InputAttachments((input_id.to_owned(), vec![to_wit_attachment(&a)])),
+                Err(err) => {
+                    eprintln!("[inputs] couldn't store pasted image: {err:#}");
+                    return;
+                }
+            }
+        }
+        TextInputEvent::PastePaths(paths) => {
+            let (images, others): (Vec<_>, Vec<_>) =
+                paths.iter().partition(|p| attachments::is_image(p));
+            let imported: Vec<t::Attachment> = images
+                .iter()
+                .filter_map(|p| attachments::import_file(p).ok())
+                .map(|a| to_wit_attachment(&a))
+                .collect();
+            let view = cx
+                .default_global::<Inputs>()
+                .map
+                .get(&(plugin.to_owned(), input_id.to_owned()))
+                .and_then(|e| e.view.clone());
+            if !others.is_empty() {
+                let others = others.iter().map(|p| p.display().to_string()).collect();
+                registry::dispatch(plugin, view.as_ref(), t::UiEvent::InputPaths((input_id.to_owned(), others)), cx);
+            }
+            if imported.is_empty() {
+                return;
+            }
+            t::UiEvent::InputAttachments((input_id.to_owned(), imported))
+        }
+    };
+    let view = cx
+        .default_global::<Inputs>()
+        .map
+        .get(&(plugin.to_owned(), input_id.to_owned()))
+        .and_then(|e| e.view.clone());
+    registry::dispatch(plugin, view.as_ref(), event, cx);
+}
+
+/// Route an intercepted keystroke to the focused plugin input, if it wants it.
+pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
+    let focused = cx.try_global::<Inputs>().and_then(|inputs| {
+        inputs
+            .map
+            .values()
+            .find(|e| e.entity.focus_handle(cx).is_focused(window))
+            .map(|e| e.entity.clone())
+    });
+    match focused {
+        Some(input) => input.update(cx, |input, cx| input.intercept_key(key, cx)),
+        None => false,
+    }
+}
+
+fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
+    cx.default_global::<Inputs>()
+        .map
+        .get(&(plugin.to_owned(), id.to_owned()))
+        .map(|e| e.entity.clone())
+}
+
+fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
+    if let Some(window) = cx.windows().into_iter().next() {
+        window.update(cx, |_, window, cx| f(window, cx)).ok();
+    }
+}
+
+pub fn focus(plugin: &str, id: &str, cx: &mut App) {
+    let Some(input) = entity(plugin, id, cx) else {
+        return;
+    };
+    with_window(cx, |window, cx| {
+        let handle = input.focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+}
+
+/// Focus the input the user typed in last (when typing lands elsewhere).
+pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {
+    let (plugin, id) = cx.default_global::<Inputs>().last_focused.clone()?;
+    let input = entity(&plugin, &id, cx)?;
+    focus(&plugin, &id, cx);
+    Some(input)
+}
+
+pub fn set_text(plugin: &str, id: &str, text: &str, cx: &mut App) {
+    let Some(input) = entity(plugin, id, cx) else {
+        return;
+    };
+    let text = text.to_owned();
+    with_window(cx, move |window, cx| {
+        input.update(cx, |input, cx| input.set_text(text, window, cx));
+    });
+}
+
+pub fn replace_range(plugin: &str, id: &str, range: Range<usize>, text: &str, cx: &mut App) {
+    let Some(input) = entity(plugin, id, cx) else {
+        return;
+    };
+    let text = text.to_owned();
+    with_window(cx, move |window, cx| {
+        input.update(cx, |input, cx| input.replace_range(range, &text, window, cx));
+    });
+}

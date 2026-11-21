@@ -1,0 +1,234 @@
+//! The project/thread sidebar.
+
+use hal_sdk::*;
+
+#[derive(Default)]
+struct Sidebar {
+    /// Thread row under the pointer (shows its delete button).
+    hovered: Option<String>,
+    /// Projects the user folded away.
+    collapsed: Vec<String>,
+}
+
+impl Plugin for Sidebar {
+    fn manifest(&self) -> Manifest {
+        manifest("hal.sidebar", "Sidebar")
+            .description("Projects and their threads")
+            .panel("threads", "Threads")
+            .command("new-thread", "New thread", Some("cmd-n"))
+            .command("open-folder", "Open folder…", Some("cmd-o"))
+            .build()
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        if let Some(collapsed) = util::restore(previous) {
+            self.collapsed = collapsed;
+        }
+    }
+
+    fn save_state(&self) -> Option<String> {
+        util::save(&self.collapsed)
+    }
+
+    fn render(&mut self, _view: &ViewInfo) -> El {
+        let projects = host::projects();
+        let threads = host::threads();
+        let active = host::active_thread();
+        let now = host::now();
+
+        let mut list = div().id("sidebar-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
+        for project in &projects {
+            let collapsed = self.collapsed.contains(&project.path);
+            let mut rows: Vec<&ThreadSummary> = project
+                .threads
+                .iter()
+                .filter_map(|id| threads.iter().find(|t| &t.id == id))
+                .collect();
+            rows.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+            let mut group = div().flex_col().gap(1.).child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(8.)
+                    .py(4.)
+                    .rounded(6.)
+                    .text_xs()
+                    .medium()
+                    .text_color("text-faint")
+                    .hover(|s| s.text_color("text-muted"))
+                    .on_click(action("toggle-project", &project.path))
+                    .tooltip(project.path.clone())
+                    .child(icon(if collapsed { "folder" } else { "folder-open" }).size(13.))
+                    .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
+                    .child(
+                        icon_button("plus")
+                            .size(18.)
+                            .tooltip("New thread in this project")
+                            .on_click(action("new-in", &project.path)),
+                    ),
+            );
+            if !collapsed {
+                for thread in rows {
+                    group = group.child(self.thread_row(thread, active.as_deref() == Some(&thread.id), now));
+                }
+            }
+            list = list.child(group);
+        }
+
+        div()
+            .size_full()
+            .flex_col()
+            .child(
+                div()
+                    .px(8.)
+                    .pb(8.)
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .gap(8.)
+                            .px(10.)
+                            .py(6.)
+                            .rounded(8.)
+                            .text_sm()
+                            .text_color("text")
+                            .bg("surface")
+                            .border_1()
+                            .border_color("border")
+                            .hover(|s| s.bg("surface-hover"))
+                            .on_click("new-thread")
+                            .child(icon("plus").size(14.).text_color("text-muted"))
+                            .child("New thread")
+                            .child(div().flex_1())
+                            .child(text("⌘N").text_xs().text_color("text-faint")),
+                    )
+                    .child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .w(34.)
+                            .rounded(8.)
+                            .bg("surface")
+                            .border_1()
+                            .border_color("border")
+                            .text_color("text-muted")
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                            .tooltip("Open folder (⌘O)")
+                            .on_click("open-folder")
+                            .child(icon("folder-open").size(14.)),
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex_none()
+                    .border_t(1.)
+                    .border_color("border")
+                    .p(8.)
+                    .flex_row()
+                    .gap(4.)
+                    .child(footer_button("puzzle", "Plugins", "plugins"))
+                    .child(div().flex_1())
+                    .child(footer_button("command", "Commands  ⌘K", "palette")),
+            )
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        let action = match event {
+            UiEvent::Action(a) | UiEvent::Command(a) => a,
+            _ => return,
+        };
+        let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
+        match name {
+            "new-thread" => host::new_thread(None),
+            "open-folder" => host::open_folder(),
+            "new-in" => host::new_thread(Some(arg)),
+            "select" => host::select_thread(arg),
+            "delete" => host::delete_thread(arg),
+            "toggle-project" => {
+                if let Some(ix) = self.collapsed.iter().position(|p| p == arg) {
+                    self.collapsed.remove(ix);
+                } else {
+                    self.collapsed.push(arg.to_owned());
+                }
+            }
+            "hover" => {
+                // "hover:<id>:in" / "hover:<id>:out"
+                if let Some((id, edge)) = arg.rsplit_once(':') {
+                    if edge == "in" {
+                        self.hovered = Some(id.to_owned());
+                    } else if self.hovered.as_deref() == Some(id) {
+                        self.hovered = None;
+                    }
+                }
+            }
+            "plugins" => host::run_command("hal.plugins/open"),
+            "palette" => host::run_command("hal.palette/open"),
+            _ => {}
+        }
+    }
+}
+
+impl Sidebar {
+    fn thread_row(&self, thread: &ThreadSummary, active: bool, now: u64) -> El {
+        let hovered = self.hovered.as_deref() == Some(&thread.id);
+        let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
+        let running = thread.status == ThreadStatus::Running;
+        div()
+            .id(format!("thread-{}", thread.id))
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .pl(28.)
+            .pr(6.)
+            .py(5.)
+            .rounded(6.)
+            .text_sm()
+            .when(active, |d| d.bg("surface-raised").text_color("text"))
+            .when(!active, |d| d.text_color("text-muted"))
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .on_click(action("select", &thread.id))
+            .on_hover(action("hover", &thread.id))
+            .when(thread.plugin_source.is_some(), |d| {
+                d.child(icon("puzzle").size(12.).text_color("accent"))
+            })
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(if thread.needs_input {
+                div().size(7.).rounded_full().bg("warning").tooltip("Waiting for you")
+            } else if running {
+                spinner()
+            } else if hovered {
+                icon_button("trash")
+                    .size(18.)
+                    .tooltip("Delete thread")
+                    .on_click(action("delete", &thread.id))
+            } else {
+                text(util::short_age(now.saturating_sub(thread.updated_at)))
+                    .text_xs()
+                    .text_color("text-faint")
+            })
+    }
+}
+
+fn footer_button(icon_name: &str, label: &str, act: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .on_click(act)
+        .child(icon(icon_name).size(13.))
+        .child(label)
+}
+
+export_plugin!(Sidebar);

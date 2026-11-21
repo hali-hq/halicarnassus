@@ -1,0 +1,99 @@
+//! The plugin system. Every part of the window is drawn by a WebAssembly
+//! plugin; this module hosts them:
+//!
+//! - `runtime`: wasmtime, the WIT bindings, calling exports with a time limit
+//! - `host_api`: the functions plugins import (app state in, effects out)
+//! - `registry`: loaded plugins, dispatching events, applying effects
+//! - `manager`: finding, building, watching and hot-swapping plugins
+//! - `view`: turning a plugin's nodes into GPUI elements
+//! - `inputs`: native text inputs owned by plugins
+//! - `root`: the window root (layout, modal, native fallbacks)
+//! - `config`: the user's layout/region/disabled choices
+//! - `upstream`: merging app updates into the user's copies of built-ins
+//! - `skill`: the Claude Code skill that teaches threads to change the app
+//! - `cli`: the socket the `hal` command talks to
+
+pub mod cli;
+pub mod config;
+mod host_api;
+pub mod inputs;
+pub mod manager;
+pub mod registry;
+pub mod root;
+pub mod runtime;
+pub mod skill;
+pub mod toolchain;
+pub mod upstream;
+pub mod view;
+
+use gpui::{Action, App, KeyBinding, actions};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::{
+    app_state::{self, AppEvent},
+    ui::text_input,
+};
+
+actions!(hal, [Quit, ReloadPlugins]);
+
+/// Run a plugin command ("<plugin-id>/<name>"); bound to commands' keys.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = hal)]
+pub struct RunPluginCommand {
+    pub id: String,
+}
+
+pub fn bind_base_keys(cx: &mut App) {
+    text_input::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-alt-r", ReloadPlugins, None),
+        // Copies the selection of whichever plugin view has focus.
+        KeyBinding::new("cmd-c", text_input::Copy, Some("PluginView")),
+    ]);
+}
+
+/// Set up the plugin host and start loading plugins. Call after the app
+/// state exists.
+pub fn init(cx: &mut App) {
+    cx.set_global(config::load());
+    cx.set_global(registry::RenderEpoch(0));
+    cx.set_global(registry::PluginRegistry::default());
+    cx.set_global(inputs::Inputs::default());
+
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
+    cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
+    bind_base_keys(cx);
+
+    // Inputs can claim keys (enter/up/down while a popup is open) before
+    // key bindings see them.
+    cx.intercept_keystrokes(|event, window, cx| {
+        if inputs::intercept(&event.keystroke.unparse(gpui::OperatingSystem::Mac), window, cx) {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+
+    let state = app_state::get(cx);
+    cx.observe(&state, |_, cx| registry::bump_epoch(cx)).detach();
+    cx.subscribe(&state, |_, event: &AppEvent, cx| {
+        use runtime::t::HostEvent as H;
+        let event = match event.clone() {
+            AppEvent::ActiveThreadChanged(id) => H::ActiveThreadChanged(id),
+            AppEvent::TurnStarted(id) => H::TurnStarted(id),
+            AppEvent::TurnFinished(id) => H::TurnFinished(id),
+            AppEvent::ThreadCreated(id) => H::ThreadCreated(id),
+            AppEvent::ThreadDeleted(id) => H::ThreadDeleted(id),
+        };
+        // Not mid-update of the app state: plugins may read it.
+        cx.defer(move |cx| registry::broadcast(event, cx));
+    })
+    .detach();
+
+    toolchain::init(cx);
+    skill::write(cx);
+    cli::start(cx);
+    manager::start(cx);
+}

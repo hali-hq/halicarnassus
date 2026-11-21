@@ -1,0 +1,73 @@
+[package]
+name = "halicarnassus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A native desktop harness for Claude Code, built with GPUI"
+publish = false
+
+[[bin]]
+name = "halicarnassus"
+path = "src/main.rs"
+
+# Drives the running app from a terminal or a Claude thread (see src/bin/hal.rs).
+[[bin]]
+name = "hal"
+path = "src/bin/hal.rs"
+
+[dependencies]
+# GPUI tracks Zed's main branch; the crates.io release lags by a year.
+# Pinned to a specific commit for reproducible builds — bump deliberately.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "0a514d7ef59c6357878a244fdf8365d03c504767" }
+# - `font-kit`: the macOS text system. Without it GPUI renders *no text at all*.
+# - `runtime_shaders`: compile Metal shaders at launch instead of build time, so
+#   we don't depend on Xcode's separately-downloaded Metal Toolchain component.
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "0a514d7ef59c6357878a244fdf8365d03c504767", features = ["font-kit", "runtime_shaders"] }
+
+anyhow = "1"
+base64 = "0.22"
+# Only with `hot-reload`, so GPUI's "hot reload applied/failed" logs are visible.
+env_logger = { version = "0.11", optional = true }
+# Only with `hot-reload`: listen to the dx devserver for build status (same
+# versions GPUI uses, so nothing extra is compiled).
+async-tungstenite = { version = "0.33", optional = true }
+smol = { version = "2", optional = true }
+futures = "0.3"
+# Project file index for @-mentions (respects .gitignore).
+ignore = "0.4"
+# Downscale oversized image attachments before sending.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4"] }
+# The local timezone offset for plugins (WASI clocks are UTC-only).
+libc = "0.2"
+# The plugin runtime: every panel of the UI is a WebAssembly component.
+wasmtime = { version = "51", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "component-model", "parallel-compilation", "addr2line", "demangle", "backtrace"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+# Keybindings that carry data (plugin command ids).
+schemars = "1"
+diffy = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Only to set the Dock icon when running as a bare binary (e.g. `cargo run`).
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry"] }
+
+[features]
+# Dev-only: lets HAL_SCREENSHOTS write rendered frames to PNG files (see src/dev.rs).
+dev-screenshot = ["gpui_platform/test-support"]
+# Dev-only: live code patching. Run under `dx serve --hot-patch` (scripts/live.sh):
+# edits to render code are patched into the running app without a restart.
+# GPUI only enables it in debug builds, so it can't leak into release binaries.
+hot-reload = ["gpui/hot-reload", "dep:env_logger", "dep:async-tungstenite", "dep:smol"]
+
+[profile.dev]
+# GPUI is slow unoptimized; optimize dependencies but keep our crate fast to build.
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,111 @@
+//! Dark palette loosely modeled on T3 Code: neutral zinc surfaces, quiet
+//! borders, and a single warm accent (Claude's coral) for primary actions.
+
+//!
+//! Plugins can override any color by token name (`accent`, `text-muted`, …);
+//! the overrides apply to native widgets (markdown, inputs) too.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use gpui::{Hsla, rgb, rgba};
+
+thread_local! {
+    static OVERRIDES: RefCell<HashMap<String, Hsla>> = RefCell::new(HashMap::new());
+}
+
+/// Replace the plugin color overrides: (token, 0xRRGGBBAA), later wins.
+pub fn set_overrides(overrides: Vec<(String, u32)>) {
+    OVERRIDES.with(|o| {
+        let mut o = o.borrow_mut();
+        o.clear();
+        for (token, value) in overrides {
+            o.insert(token, rgba(value).into());
+        }
+    });
+}
+
+fn overridden(token: &str) -> Option<Hsla> {
+    OVERRIDES.with(|o| o.borrow().get(token).copied())
+}
+
+macro_rules! colors {
+    ($($name:ident = $value:expr;)*) => {
+        // Native widgets use some directly; plugins reach all of them by name.
+        $(#[allow(dead_code)]
+        pub fn $name() -> Hsla {
+            overridden(&stringify!($name).replace('_', "-")).unwrap_or_else(|| $value.into())
+        })*
+
+        /// A color by token name (`text-muted`), with plugin overrides.
+        pub fn token(name: &str) -> Option<Hsla> {
+            if let Some(color) = overridden(name) {
+                return Some(color);
+            }
+            match name.replace('-', "_").as_str() {
+                $(stringify!($name) => Some($value.into()),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+colors! {
+    app_bg = rgb(0x0e0e10);
+    sidebar_bg = rgb(0x131315);
+    surface = rgb(0x18181b);
+    surface_raised = rgb(0x1f1f23);
+    surface_hover = rgb(0x26262b);
+    code_bg = rgb(0x141417);
+    user_bubble = rgb(0x232328);
+
+    border = rgb(0x26262b);
+    border_strong = rgb(0x34343b);
+
+    text = rgb(0xe7e7ea);
+    text_muted = rgb(0xa1a1aa);
+    text_faint = rgb(0x6b6b76);
+
+    accent = rgb(0xd97757);
+    accent_hover = rgb(0xe48a6c);
+    accent_soft = rgba(0xd977572a);
+    selection = rgba(0xd977573d);
+
+    success = rgb(0x4ade80);
+    danger = rgb(0xf87171);
+    danger_soft = rgba(0xf8717120);
+    warning = rgb(0xfbbf24);
+    warning_soft = rgba(0xfbbf2418);
+    info = rgb(0x7dd3fc);
+
+    // Categorical series (context breakdown), distinct on the dark surfaces.
+    series_1 = rgb(0xd97757);
+    series_2 = rgb(0x7dd3fc);
+    series_3 = rgb(0xc084fc);
+    series_4 = rgb(0xfbbf24);
+    series_5 = rgb(0x4ade80);
+    series_6 = rgb(0xf472b6);
+    series_7 = rgb(0x2dd4bf);
+    series_8 = rgb(0x94a3b8);
+
+    diff_add_bg = rgba(0x4ade8018);
+    diff_del_bg = rgba(0xf8717118);
+}
+
+pub const UI_FONT: &str = ".SystemUIFont";
+pub const MONO_FONT: &str = "Menlo";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_resolve_and_overrides_win() {
+        assert_eq!(token("text-muted"), Some(text_muted()));
+        assert_eq!(token("no-such-token"), None);
+        set_overrides(vec![("accent".into(), 0x7dd3fcff)]);
+        assert_eq!(token("accent"), Some(rgba(0x7dd3fcff).into()));
+        assert_eq!(accent(), Hsla::from(rgba(0x7dd3fcff)));
+        set_overrides(Vec::new());
+        assert_eq!(accent(), Hsla::from(rgb(0xd97757)));
+    }
+}

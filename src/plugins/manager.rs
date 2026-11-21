@@ -1,0 +1,1131 @@
+//! Finding, building, loading and hot-reloading plugins.
+//!
+//! Built-in plugins live in `plugins/` next to the app's source (or in the
+//! bundle's Resources). User plugins live in `<data dir>/plugins/`: crates the
+//! app builds itself, or prebuilt `.wasm` files. Any plugin with source is
+//! watched: save a file and the app rebuilds it and swaps it in, state intact.
+
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
+
+use super::{
+    config,
+    registry::{self, Origin, PluginEntry, PluginRegistry},
+    runtime,
+    toolchain::{self, Toolchain},
+    upstream::{self, Outcome},
+};
+use crate::{app_state, store};
+
+const WASM_TARGET: &str = "wasm32-wasip2";
+const WATCH_EVERY: Duration = Duration::from_millis(700);
+
+// ---- Locations -------------------------------------------------------------------
+
+/// The source tree's `plugins/` dir when running from it: built-ins are then
+/// edited in place.
+fn dev_root() -> Option<PathBuf> {
+    // Testing hook: behave like the installed app (run the bundle with it).
+    if std::env::var_os("HAL_AS_INSTALLED").is_some() {
+        return None;
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    dir.join("Cargo.toml").exists().then_some(dir)
+}
+
+/// Running from the source tree (built-ins are edited in place there).
+pub fn running_from_source() -> bool {
+    dev_root().is_some()
+}
+
+/// Where the built-in plugins are: the source tree, else the app bundle.
+pub fn builtin_root() -> Option<PathBuf> {
+    dev_root().or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?.parent()?.join("Resources/plugins");
+        dir.exists().then_some(dir)
+    })
+}
+
+pub fn sdk_dir() -> Option<PathBuf> {
+    let dir = builtin_root()?.join("sdk");
+    dir.exists().then_some(dir)
+}
+
+pub fn user_dir() -> PathBuf {
+    store::data_dir().join("plugins")
+}
+
+pub fn user_target_dir() -> PathBuf {
+    store::data_dir().join("plugin-target")
+}
+
+fn cache_dir() -> PathBuf {
+    store::data_dir().join("plugin-cache")
+}
+
+fn wasm_path(target: &Path, crate_name: &str) -> PathBuf {
+    target
+        .join(WASM_TARGET)
+        .join("release")
+        .join(format!("{}.wasm", crate_name.replace('-', "_")))
+}
+
+/// `name = "…"` from a Cargo.toml's [package] section.
+fn crate_name(manifest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some(value) = rest.trim_start().strip_prefix('=')
+        {
+            return Some(value.trim().trim_matches('"').to_owned());
+        }
+    }
+    None
+}
+
+/// (key, origin, source dir, wasm path) of every plugin on disk.
+type Found = (String, Origin, Option<PathBuf>, PathBuf);
+
+fn discover() -> Vec<PluginEntry> {
+    find_plugins()
+        .into_iter()
+        .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
+        .collect()
+}
+
+fn find_plugins() -> Vec<Found> {
+    let mut entries = Vec::new();
+    if let Some(root) = builtin_root() {
+        for dir in sorted_dirs(&root) {
+            let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if name == "sdk" || name == "target" || name.starts_with('.') {
+                continue;
+            }
+            let Some(crate_name) = crate_name(&dir.join("Cargo.toml")) else {
+                continue;
+            };
+            let wasm = wasm_path(&root.join("target"), &crate_name);
+            entries.push((crate_name, Origin::Builtin, Some(dir), wasm));
+        }
+    }
+    let user = user_dir();
+    for dir in sorted_dirs(&user) {
+        if let Some(crate_name) = crate_name(&dir.join("Cargo.toml")) {
+            let wasm = wasm_path(&user_target_dir(), &crate_name);
+            entries.push((crate_name, Origin::User, Some(dir), wasm));
+        }
+    }
+    if let Ok(files) = std::fs::read_dir(&user) {
+        let mut files: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "wasm"))
+            .collect();
+        files.sort();
+        for wasm in files {
+            let key = wasm.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            entries.push((key, Origin::User, None, wasm));
+        }
+    }
+    entries
+}
+
+fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+/// Newest modification time of a crate's sources (and the SDK's, which every
+/// plugin builds against).
+fn newest_source_mtime(dir: &Path, sdk: Option<&Path>) -> Option<SystemTime> {
+    fn walk(dir: &Path, newest: &mut Option<SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == "target" || name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, newest);
+            } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                *newest = Some(newest.map_or(modified, |n: SystemTime| n.max(modified)));
+            }
+        }
+    }
+    let mut newest = None;
+    walk(dir, &mut newest);
+    if let Some(sdk) = sdk {
+        walk(sdk, &mut newest);
+    }
+    newest
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+// ---- Building ----------------------------------------------------------------------
+
+struct BuildJob {
+    key: String,
+    origin: Origin,
+    dir: PathBuf,
+}
+
+/// Run cargo for one crate (or several built-ins at once). Blocking.
+pub fn run_cargo(
+    toolchain: &Toolchain,
+    manifest: &Path,
+    target: &Path,
+    packages: &[String],
+) -> Result<(), String> {
+    let mut command = toolchain.command();
+    command
+        .arg("build")
+        .arg("--release")
+        .arg("--target")
+        .arg(WASM_TARGET)
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_TERM_COLOR", "never");
+    for package in packages {
+        command.arg("-p").arg(package);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("Couldn't run cargo ({}): {e}", toolchain.cargo.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("target may not be installed") || stderr.contains("can't find crate for `core`") {
+        return Err(format!(
+            "This Rust has no {WASM_TARGET} target. Install Halicarnassus's own toolchain from \
+             the Plugins panel, or run: rustup target add {WASM_TARGET}"
+        ));
+    }
+    // Something compiled for the Mac itself: a dependency with a build script
+    // or a derive/proc macro. That needs Apple's linker (Xcode tools).
+    if stderr.contains("linker `cc` not found")
+        || stderr.contains("xcrun: error")
+        || stderr.contains("error: linking with")
+        || stderr.contains("xcode-select")
+    {
+        return Err(format!(
+            "A dependency of this plugin has a build script or a derive macro, which must be \
+             compiled for the Mac and needs Apple's command-line tools. Remove that dependency \
+             (the SDK's json/persist! replace serde), or install the tools with \
+             `xcode-select --install`.\n\n{}",
+            summarize_errors(&stderr)
+        ));
+    }
+    Err(summarize_errors(&stderr))
+}
+
+/// The compiler errors, without the progress noise.
+fn summarize_errors(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            !(l.starts_with("Compiling")
+                || l.starts_with("Checking")
+                || l.starts_with("Downloaded")
+                || l.starts_with("Downloading")
+                || l.starts_with("Updating")
+                || l.starts_with("Locking")
+                || l.starts_with("Adding"))
+        })
+        .collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with("error"))
+        .unwrap_or(0);
+    lines[start..].iter().take(80).cloned().collect::<Vec<_>>().join("\n")
+}
+
+/// Build jobs; returns each crate's result. Built-ins go in one cargo run
+/// (falling back to one per crate to pin failures on the right plugin).
+fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<(), String>)> {
+    let mut results = Vec::new();
+    let builtins: Vec<&BuildJob> = jobs.iter().filter(|j| j.origin == Origin::Builtin).collect();
+    if let (false, Some(root)) = (builtins.is_empty(), builtin_root()) {
+        let manifest = root.join("Cargo.toml");
+        let target = root.join("target");
+        let packages: Vec<String> = builtins.iter().map(|j| j.key.clone()).collect();
+        match run_cargo(toolchain, &manifest, &target, &packages) {
+            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Ok(())))),
+            Err(err) if packages.len() == 1 => results.push((packages[0].clone(), Err(err))),
+            Err(_) => {
+                for package in packages {
+                    let result = run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&package));
+                    results.push((package, result));
+                }
+            }
+        }
+    }
+    for job in jobs.iter().filter(|j| j.origin == Origin::User) {
+        let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &user_target_dir(), &[]);
+        results.push((job.key.clone(), result));
+    }
+    results
+}
+
+// ---- Loading -------------------------------------------------------------------------
+
+/// Discover plugins, build what's stale, load everything, then keep watching.
+pub fn start(cx: &mut App) {
+    if let Err(err) = runtime::runtime() {
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            r.fatal = Some(format!("{err:#}"));
+            r.ready = true;
+        });
+        return;
+    }
+    prepare_user_plugins();
+    let entries = discover();
+    if entries.is_empty() {
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            r.fatal = Some("No plugins were found (looked in the app's plugins folder and your plugin folder).".into());
+            r.ready = true;
+        });
+        return;
+    }
+    cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
+    cx.spawn(async move |cx| {
+        let keys: Vec<(String, Origin)> = cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.origin))
+                .collect()
+        });
+        rebuild_stale(cx, None).await;
+        for (key, origin) in keys {
+            load(&key, origin, cx).await;
+        }
+        cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|r, _| r.ready = true);
+            registry::plugins_changed(cx);
+        });
+        check_updates(cx).await;
+        watch(cx).await;
+    })
+    .detach();
+}
+
+/// Build every plugin whose sources are newer than its last build (or only
+/// `only`, if given). Marks them building meanwhile.
+async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec<(String, Origin)> {
+    let candidates: Vec<(String, Origin, PathBuf, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .filter(|e| !e.building)
+            .filter(|e| only.as_ref().is_none_or(|(k, o)| *k == e.key && *o == e.origin))
+            .filter_map(|e| {
+                Some((e.key.clone(), e.origin, e.source_dir.clone()?, e.wasm_path.clone(), e.built_mtime))
+            })
+            .collect()
+    });
+    let (builtin_sdk, user_sdk) = (sdk_dir(), upstream::user_sdk_dir());
+    let stale: Vec<(BuildJob, Option<SystemTime>)> = cx
+        .background_spawn(async move {
+            candidates
+                .into_iter()
+                .filter_map(|(key, origin, dir, wasm, built)| {
+                    let sdk = match origin {
+                        Origin::Builtin => builtin_sdk.as_deref(),
+                        Origin::User => user_sdk.as_deref(),
+                    };
+                    let newest = newest_source_mtime(&dir, sdk);
+                    let wasm_time = mtime(&wasm);
+                    // Never rebuild sources we already tried (a failed
+                    // first build would otherwise retry on every tick).
+                    let untried = built.is_none_or(|b| newest.is_some_and(|src| src > b));
+                    let stale = match (newest, wasm_time) {
+                        (_, None) => untried,
+                        (Some(src), Some(bin)) => src > bin && untried,
+                        (None, Some(_)) => false,
+                    };
+                    stale.then_some((BuildJob { key, origin, dir }, newest))
+                })
+                .collect()
+        })
+        .await;
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    let Some(toolchain) = cx.update(|cx| toolchain::current(cx)) else {
+        // Nothing to build with: keep running what's there, and say why
+        // changes aren't showing up.
+        cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for (job, _) in &stale {
+                    if let Some(entry) = registry
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.key == job.key && e.origin == job.origin)
+                    {
+                        entry.error = Some(
+                            "There's no Rust toolchain to build this plugin's source with. Open \
+                             Plugins and click Install toolchain."
+                                .into(),
+                        );
+                    }
+                }
+            });
+        });
+        return Vec::new();
+    };
+    // Claim the jobs in one step: another pass (the watcher, `hal build`) may
+    // have started building one of them while we were checking.
+    let stale: Vec<(BuildJob, Option<SystemTime>)> = cx.update(|cx| {
+        let claimed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+            stale
+                .into_iter()
+                .filter(|(job, _)| {
+                    match registry.entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin) {
+                        Some(entry) if !entry.building => {
+                            entry.building = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        registry::bump_epoch(cx);
+        claimed
+    });
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    let jobs: Vec<BuildJob> = stale
+        .iter()
+        .map(|(j, _)| BuildJob {
+            key: j.key.clone(),
+            origin: j.origin,
+            dir: j.dir.clone(),
+        })
+        .collect();
+    let names: Vec<&str> = jobs.iter().map(|j| j.key.as_str()).collect();
+    eprintln!("[plugins] building {}", names.join(", "));
+    let started = std::time::Instant::now();
+    let results = cx.background_spawn(async move { build_all(&toolchain, &jobs) }).await;
+    for (key, result) in &results {
+        match result {
+            Ok(()) => eprintln!("[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32()),
+            Err(_) => eprintln!("[plugins] {key} failed to build"),
+        }
+    }
+    let mut built = Vec::new();
+    cx.update(|cx| {
+        cx.update_global::<PluginRegistry, _>(|registry, _| {
+            for (job, newest) in &stale {
+                let result = results.iter().find(|(k, _)| *k == job.key).map(|(_, r)| r.clone());
+                let Some(entry) = registry
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.key == job.key && e.origin == job.origin)
+                else {
+                    continue;
+                };
+                entry.building = false;
+                entry.built_mtime = *newest;
+                match result {
+                    Some(Ok(())) => {
+                        entry.error = None;
+                        built.push((job.key.clone(), job.origin));
+                    }
+                    Some(Err(err)) => entry.error = Some(format!("Build failed:\n{err}")),
+                    None => {}
+                }
+            }
+        });
+        registry::bump_epoch(cx);
+    });
+    built
+}
+
+
+/// Compile (off the main thread) and swap in the current build of a plugin,
+/// carrying its state over from the running instance.
+async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
+    let wasm = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .map(|e| e.wasm_path.clone())
+    });
+    let Some(wasm) = wasm else { return };
+    let Some(wasm_mtime) = mtime(&wasm) else { return };
+    let key_owned = key.to_owned();
+    cx.update(|cx| {
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            if let Some(e) = r.entries.iter_mut().find(|e| e.key == key_owned && e.origin == origin) {
+                e.loaded_mtime = Some(wasm_mtime);
+            }
+        })
+    });
+    let compiled = cx
+        .background_spawn(async move {
+            runtime::runtime().and_then(|rt| rt.compile(&wasm, &cache_dir()))
+        })
+        .await;
+    let key = key.to_owned();
+    cx.update(|cx| {
+        let component = match compiled {
+            Ok(component) => component,
+            Err(err) => {
+                set_error(&key, origin, Some(format!("{err:#}")), cx);
+                return;
+            }
+        };
+        swap_in(&key, origin, &component, cx);
+    });
+}
+
+fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component, cx: &mut App) {
+    let old = cx
+        .global::<PluginRegistry>()
+        .entries
+        .iter()
+        .find(|e| e.key == key && e.origin == origin)
+        .and_then(|e| e.instance.clone());
+    // Ask the running build for its state (unless it crashed).
+    let previous = old.as_ref().and_then(|old| {
+        let mut old = old.try_borrow_mut().ok()?;
+        if old.poisoned().is_some() {
+            return None;
+        }
+        old.call(cx, |p, s| p.call_save_state(s)).ok().flatten()
+    });
+    let rt = match runtime::runtime() {
+        Ok(rt) => rt,
+        Err(err) => return set_error(key, origin, Some(format!("{err:#}")), cx),
+    };
+    let (mut instance, manifest) = match rt.instantiate(component, Default::default(), cx) {
+        Ok(pair) => pair,
+        Err(err) => return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx),
+    };
+    instance.state().kv = config::load_kv(&manifest.id);
+    if let Err(err) = instance.call_init(cx, previous) {
+        return set_error(key, origin, Some(err), cx);
+    }
+    let effects = std::mem::take(&mut instance.state().effects);
+    let plugin_id = manifest.id.clone();
+    cx.update_global::<PluginRegistry, _>(|registry, _| {
+        if let Some(entry) = registry
+            .entries
+            .iter_mut()
+            .find(|e| e.key == key && e.origin == origin)
+        {
+            entry.instance = Some(Rc::new(RefCell::new(instance)));
+            entry.manifest = Some(manifest);
+            entry.generation += 1;
+            entry.error = None;
+        }
+    });
+    eprintln!("[plugins] loaded {plugin_id} ({key})");
+    if !effects.is_empty() {
+        registry::apply_effects(&plugin_id, effects, cx);
+    }
+    if cx.global::<PluginRegistry>().ready {
+        registry::plugins_changed(cx);
+    }
+}
+
+fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
+    cx.update_global::<PluginRegistry, _>(|registry, _| {
+        if let Some(entry) = registry
+            .entries
+            .iter_mut()
+            .find(|e| e.key == key && e.origin == origin)
+        {
+            entry.error = error;
+        }
+    });
+    registry::bump_epoch(cx);
+}
+
+/// Poll sources; rebuild and reload whatever changed.
+async fn watch(cx: &mut AsyncApp) {
+    loop {
+        cx.background_executor().timer(WATCH_EVERY).await;
+        // New plugin folders (created by hand or by Claude) join in.
+        let known: Vec<(String, Origin)> = cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.origin))
+                .collect()
+        });
+        let fresh: Vec<Found> = cx
+            .background_spawn(async move {
+                find_plugins()
+                    .into_iter()
+                    .filter(|(key, origin, ..)| !known.iter().any(|(k, o)| k == key && o == origin))
+                    .collect()
+            })
+            .await;
+        let mut to_load: Vec<(String, Origin)> =
+            fresh.iter().map(|(key, origin, ..)| (key.clone(), *origin)).collect();
+        if !fresh.is_empty() {
+            cx.update(|cx| {
+                cx.update_global::<PluginRegistry, _>(|r, _| {
+                    r.entries.extend(
+                        fresh
+                            .into_iter()
+                            .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm)),
+                    )
+                })
+            });
+        }
+        to_load.extend(rebuild_stale(cx, None).await);
+        to_load.extend(changed_on_disk(cx).await);
+        to_load.sort();
+        to_load.dedup();
+        for (key, origin) in to_load {
+            load(&key, origin, cx).await;
+        }
+    }
+}
+
+/// Plugins whose `.wasm` changed since we loaded it: built by something else
+/// (another window, a terminal) or replaced by hand.
+async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
+    let candidates: Vec<(String, Origin, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .filter(|e| !e.building && e.loaded_mtime.is_some())
+            .map(|e| (e.key.clone(), e.origin, e.wasm_path.clone(), e.loaded_mtime))
+            .collect()
+    });
+    cx.background_spawn(async move {
+        candidates
+            .into_iter()
+            .filter(|(_, _, wasm, loaded)| {
+                // Settled for a moment, so we don't read a half-written file.
+                mtime(wasm).is_some_and(|m| {
+                    Some(m) != *loaded && m.elapsed().is_ok_and(|age| age > Duration::from_millis(400))
+                })
+            })
+            .map(|(key, origin, ..)| (key, origin))
+            .collect()
+    })
+    .await
+}
+
+// ---- Commands from the UI --------------------------------------------------------------
+
+/// The crate key of the plugin `id` names (a manifest id or a crate name).
+fn key_of(id: &str, cx: &App) -> Option<String> {
+    let entries = &cx.global::<PluginRegistry>().entries;
+    entries
+        .iter()
+        .find(|e| e.id() == Some(id))
+        .or_else(|| entries.iter().find(|e| e.key == id))
+        .map(|e| e.key.clone())
+}
+
+/// The entry to act on for a crate: the user's copy when there is one.
+fn preferred(key: &str, cx: &App) -> Option<(String, Origin)> {
+    cx.global::<PluginRegistry>()
+        .entries
+        .iter()
+        .filter(|e| e.key == key)
+        .max_by_key(|e| e.origin)
+        .map(|e| (e.key.clone(), e.origin))
+}
+
+fn source_of(key: &str, origin: Origin, cx: &App) -> Option<PathBuf> {
+    cx.global::<PluginRegistry>()
+        .entries
+        .iter()
+        .find(|e| e.key == key && e.origin == origin)
+        .and_then(|e| e.source_dir.clone())
+}
+
+/// Rebuild (if needed) and reload the plugin `id` (its user copy, if any).
+pub fn reload_by_id(id: &str, cx: &mut App) {
+    if let Some((key, origin)) = key_of(id, cx).and_then(|key| preferred(&key, cx)) {
+        reload(key, origin, cx);
+    }
+}
+
+/// Rebuild (if needed) and reload a plugin by its crate/file name.
+pub fn reload_key(key: &str, cx: &mut App) {
+    if let Some((key, origin)) = preferred(key, cx) {
+        reload(key, origin, cx);
+    }
+}
+
+fn reload(key: String, origin: Origin, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        rebuild_stale(cx, Some((key.clone(), origin))).await;
+        load(&key, origin, cx).await;
+    })
+    .detach();
+}
+
+pub fn reload_all(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let keys: Vec<(String, Origin)> = cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|r, _| r.fatal = None);
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.origin))
+                .collect()
+        });
+        rebuild_stale(cx, None).await;
+        for (key, origin) in keys {
+            load(&key, origin, cx).await;
+        }
+    })
+    .detach();
+}
+
+/// Build the plugin `id` now if its source changed, load the result, and say
+/// how it went: `Err` carries the compiler (or load, or crash) error.
+pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
+    let target = cx.update(|cx| key_of(id, cx).and_then(|key| preferred(&key, cx)));
+    let Some((key, origin)) = target else {
+        return Err(format!("There's no plugin called {id}."));
+    };
+    let state = |cx: &mut AsyncApp| {
+        cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .find(|e| e.key == key && e.origin == origin)
+                .map(|e| {
+                    let crash = e
+                        .instance
+                        .as_ref()
+                        .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
+                    (e.building, crash.or_else(|| e.error.clone()), e.running())
+                })
+        })
+    };
+    // Let a build the watcher already started finish, build if still needed,
+    // and wait again in case another pass claimed that build.
+    while state(cx).is_some_and(|(building, ..)| building) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    let built = !rebuild_stale(cx, Some((key.clone(), origin))).await.is_empty();
+    while state(cx).is_some_and(|(building, ..)| building) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    // Load unless the running instance already comes from the current build.
+    let current = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .is_some_and(|e| e.running() && e.loaded_mtime.is_some() && e.loaded_mtime == mtime(&e.wasm_path))
+    });
+    if built || !current {
+        load(&key, origin, cx).await;
+    }
+    match state(cx) {
+        Some((_, Some(error), _)) => Err(error),
+        Some((_, None, true)) => Ok(()),
+        Some((_, None, false)) => Err(format!("{id} isn't running.")),
+        None => Err(format!("{id} is gone.")),
+    }
+}
+
+/// The folder to edit for plugin `id`: the user's copy if there is one; a
+/// built-in in place when running from the source tree; otherwise a fresh
+/// copy of the built-in in the user's plugin folder (which then replaces it).
+/// Returns (plugin id, display name, folder).
+pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, PathBuf), String> {
+    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let (plugin_id, name) = {
+        let entries = &cx.global::<PluginRegistry>().entries;
+        let manifest = entries.iter().filter(|e| e.key == key).find_map(|e| e.manifest.as_ref());
+        (
+            manifest.map_or_else(|| id.to_owned(), |m| m.id.clone()),
+            manifest.map_or_else(|| key.clone(), |m| m.name.clone()),
+        )
+    };
+    if let Some(dir) = source_of(&key, Origin::User, cx) {
+        return Ok((plugin_id, name, dir));
+    }
+    let builtin = source_of(&key, Origin::Builtin, cx)
+        .ok_or_else(|| format!("{plugin_id} has no source to edit (it's a prebuilt .wasm)."))?;
+    if running_from_source() {
+        return Ok((plugin_id, name, builtin));
+    }
+    let dir = eject(&key, &builtin).map_err(|e| format!("Couldn't copy {plugin_id} to your plugin folder: {e:#}"))?;
+    let wasm = wasm_path(&user_target_dir(), &key);
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        r.entries.push(PluginEntry::new(key.clone(), Origin::User, Some(dir.clone()), wasm));
+    });
+    reload(key, Origin::User, cx);
+    Ok((plugin_id, name, dir))
+}
+
+/// Open a Claude thread on a plugin's source (see `source_for_editing`).
+pub fn customize(id: &str, cx: &mut App) {
+    match source_for_editing(id, cx) {
+        Ok((plugin_id, name, dir)) => {
+            let state = app_state::get(cx);
+            state.update(cx, |s, cx| {
+                s.open_plugin_thread(&plugin_id, dir, format!("Customize {name}"), None, cx)
+            });
+        }
+        Err(err) => eprintln!("[plugins] {err}"),
+    }
+}
+
+/// Copy a built-in plugin's source into the user's plugin folder, recording
+/// the built-in as the copy's base for future updates.
+fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
+    let dest = user_dir().join(key);
+    if !dest.exists() {
+        let sdk = upstream::user_sdk_dir().ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
+        let mut files = upstream::read_files(source);
+        if let Some(manifest) = files.get_mut(Path::new("Cargo.toml")) {
+            *manifest = upstream::standalone_manifest(&String::from_utf8_lossy(manifest), &sdk).into_bytes();
+        }
+        std::fs::create_dir_all(&dest)?;
+        upstream::write_files(&dest, &files)?;
+        upstream::record_base(key, source)?;
+    }
+    Ok(dest)
+}
+
+/// Before discovery: refresh the SDK copy user plugins build against, and
+/// point every user plugin at it (the app may have moved since).
+fn prepare_user_plugins() {
+    if let Err(err) = upstream::sync_sdk() {
+        eprintln!("[plugins] couldn't refresh the plugin SDK: {err:#}");
+    }
+    let Some(sdk) = upstream::user_sdk_dir() else { return };
+    for dir in sorted_dirs(&user_dir()) {
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        match upstream::repoint_sdk(&manifest, &sdk) {
+            Ok(true) => eprintln!("[plugins] pointed {} at {}", dir.display(), sdk.display()),
+            Ok(false) => {}
+            Err(err) => eprintln!("[plugins] couldn't update {}: {err}", manifest.display()),
+        }
+    }
+}
+
+// ---- Updates to customized built-ins ----------------------------------------------------
+
+/// Merge newer built-ins into the user's copies of them (see `upstream`).
+async fn check_updates(cx: &mut AsyncApp) {
+    let pairs: Vec<(String, PathBuf, PathBuf)> = cx.update(|cx| {
+        let entries = &cx.global::<PluginRegistry>().entries;
+        entries
+            .iter()
+            .filter(|e| e.origin == Origin::User)
+            .filter_map(|user| {
+                let builtin = entries
+                    .iter()
+                    .find(|b| b.origin == Origin::Builtin && b.key == user.key)?;
+                Some((user.key.clone(), user.source_dir.clone()?, builtin.source_dir.clone()?))
+            })
+            .collect()
+    });
+    if pairs.is_empty() {
+        return;
+    }
+    let toolchain = cx.update(|cx| toolchain::current(cx));
+    let outcomes: Vec<(String, Outcome)> = cx
+        .background_spawn(async move {
+            pairs
+                .into_iter()
+                .map(|(key, ours, builtin)| {
+                    let outcome = upstream::check(&key, &ours, &builtin, toolchain.as_ref());
+                    (key, outcome)
+                })
+                .collect()
+        })
+        .await;
+    cx.update(|cx| {
+        cx.update_global::<PluginRegistry, _>(|registry, _| {
+            for (key, outcome) in outcomes {
+                match outcome {
+                    Outcome::Pending(update) => {
+                        eprintln!("[plugins] an update to {key} needs merging by hand");
+                        registry.updates.insert(key, update);
+                    }
+                    other => {
+                        if other == Outcome::Applied {
+                            eprintln!("[plugins] merged the new built-in {key} into your copy");
+                        }
+                        registry.updates.remove(&key);
+                    }
+                }
+            }
+        });
+        registry::bump_epoch(cx);
+    });
+}
+
+/// Check for updates again (e.g. once a toolchain is there to verify merges).
+pub fn recheck_updates(cx: &mut App) {
+    cx.spawn(async move |cx| check_updates(cx).await).detach();
+}
+
+/// *Merge with Claude*: write the pending merge into the user's copy (with
+/// conflict markers) and open a thread to finish it.
+pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
+    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let (Some(ours), Some(builtin)) = (source_of(&key, Origin::User, cx), source_of(&key, Origin::Builtin, cx))
+    else {
+        return Err(format!("{id} isn't a customized built-in."));
+    };
+    let pending = cx.global::<PluginRegistry>().updates.get(&key).cloned();
+    let handoff = upstream::hand_off(&key, &ours, &builtin).map_err(|e| format!("{e:#}"))?;
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        r.updates.remove(&key);
+    });
+    registry::bump_epoch(cx);
+    let (plugin_id, name) = {
+        let entries = &cx.global::<PluginRegistry>().entries;
+        let manifest = entries.iter().filter(|e| e.key == key).find_map(|e| e.manifest.as_ref());
+        (
+            manifest.map_or_else(|| id.to_owned(), |m| m.id.clone()),
+            manifest.map_or_else(|| key.clone(), |m| m.name.clone()),
+        )
+    };
+    let problem = if handoff.conflicts.is_empty() {
+        let error = pending.and_then(|p| p.build_error).unwrap_or_default();
+        format!("The merge had no conflicts, but it doesn't build:\n\n```\n{error}\n```")
+    } else {
+        format!(
+            "These files have conflicts, marked diff3-style (`<<<<<<< ours` is the user's version, \
+             `||||||| original` the built-in they started from, `>>>>>>> theirs` the new built-in): {}",
+            handoff.conflicts.join(", ")
+        )
+    };
+    let message = format!(
+        "Halicarnassus was updated, and the built-in version of this plugin changed since it was \
+         customized. I've merged the new version into this folder. {problem}\n\nFinish the merge: \
+         keep the user's changes while adopting the new version's fixes and API changes, remove \
+         every conflict marker, and make it build. For reference, the user's version before the \
+         merge is in {backup}/yours, the built-in it was based on in {backup}/old-builtin, and the \
+         new built-in in {builtin}.",
+        backup = handoff.backup.display(),
+        builtin = builtin.display(),
+    );
+    let state = app_state::get(cx);
+    state.update(cx, |s, cx| {
+        s.open_plugin_thread(&plugin_id, ours.clone(), format!("Update {name}"), Some(message), cx)
+    });
+    Ok(ours)
+}
+
+/// Stop using the user's copy of a built-in: move it to a backup folder and
+/// let the built-in run again. Returns the backup.
+pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
+    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let (Some(ours), Some(_)) = (source_of(&key, Origin::User, cx), source_of(&key, Origin::Builtin, cx)) else {
+        return Err(format!("{id} isn't a customized built-in."));
+    };
+    let backup = upstream::retire(&key, &ours).map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
+        r.updates.remove(&key);
+    });
+    registry::plugins_changed(cx);
+    registry::bump_epoch(cx);
+    eprintln!("[plugins] back to the built-in {key}; your copy is in {}", backup.display());
+    Ok(backup)
+}
+
+// ---- Creating plugins -------------------------------------------------------------------
+
+/// Scaffold a new plugin in the user's plugin folder and start building it.
+/// With `show`, its panel goes in the layout's side region. Returns its id
+/// and folder.
+pub fn create_files(name: &str, idea: &str, show: bool, cx: &mut App) -> Result<(String, PathBuf), String> {
+    let name = if name.trim().is_empty() { "My plugin" } else { name.trim() };
+    let slug = {
+        let s: String = name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+        if s.is_empty() { "plugin".to_owned() } else { s }
+    };
+    let mut dir = user_dir().join(&slug);
+    let mut n = 2;
+    while dir.exists() {
+        dir = user_dir().join(format!("{slug}-{n}"));
+        n += 1;
+    }
+    let crate_name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let id = format!("user.{crate_name}");
+    scaffold(&dir, &crate_name, &id, name, idea).map_err(|e| format!("Couldn't create the plugin: {e:#}"))?;
+    let wasm = wasm_path(&user_target_dir(), &crate_name);
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        r.entries.push(PluginEntry::new(crate_name.clone(), Origin::User, Some(dir.clone()), wasm));
+    });
+    reload(crate_name, Origin::User, cx);
+    if show {
+        config::update(cx, |c| {
+            c.regions.insert("aside".into(), format!("{id}/main"));
+        });
+    }
+    Ok((id, dir))
+}
+
+/// Scaffold a new plugin, show it in the layout's side region, and ask Claude
+/// to build it.
+pub fn create(name: &str, idea: &str, cx: &mut App) {
+    let (id, dir) = match create_files(name, idea, true, cx) {
+        Ok(created) => created,
+        Err(err) => {
+            eprintln!("[plugins] {err}");
+            return;
+        }
+    };
+    let message = format!(
+        "Build this plugin: {idea}\n\n(This folder has a skeleton that already builds and is \
+         showing in the app as the panel “{id}/main”, in the side region of the layout.)"
+    );
+    let title = if name.trim().is_empty() { "My plugin" } else { name.trim() };
+    let state = app_state::get(cx);
+    state.update(cx, |s, cx| s.open_plugin_thread(&id, dir, title.to_owned(), Some(message), cx));
+}
+
+fn scaffold(dir: &Path, crate_name: &str, id: &str, name: &str, idea: &str) -> anyhow::Result<()> {
+    let sdk = upstream::user_sdk_dir().ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "{crate_name}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = {{ path = {sdk:?} }}
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+codegen-units = 16
+strip = true
+panic = "abort"
+"#,
+            sdk = sdk.display().to_string()
+        ),
+    )?;
+    let doc = idea.lines().map(|l| format!("//! {l}\n")).collect::<String>();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        format!(
+            r#"//! {name}
+//!
+{doc}
+use hal_sdk::*;
+
+#[derive(Default)]
+struct Plugin_ {{}}
+
+impl Plugin for Plugin_ {{
+    fn manifest(&self) -> Manifest {{
+        manifest({id:?}, {name:?})
+            .description({idea_short:?})
+            .panel("main", {name:?})
+            .build()
+    }}
+
+    fn render(&mut self, _view: &ViewInfo) -> El {{
+        div()
+            .size_full()
+            .p(16.)
+            .flex_col()
+            .gap(8.)
+            .child(text({name:?}).semibold())
+            .child(text("Claude is building this plugin…").text_sm().text_color("text-muted"))
+    }}
+}}
+
+export_plugin!(Plugin_);
+"#,
+            idea_short = idea.lines().next().unwrap_or_default(),
+        ),
+    )?;
+    Ok(())
+}
+
+/// Appended to the system prompt of threads working on a plugin's source.
+/// The know-how itself is in the `halicarnassus:ui-plugins` skill (see
+/// `skill`), which every thread can load when it's needed.
+pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
+    format!(
+        "This thread works on the Halicarnassus plugin `{plugin_id}`, whose source is this folder \
+         ({dir}). It is running in the app window the user is looking at, and saved changes \
+         hot-reload into it. Before changing anything, load the `{skill}` skill and follow it.",
+        dir = dir.display(),
+        skill = super::skill::SKILL,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_crate_name_from_package_section() {
+        let dir = std::env::temp_dir().join(format!("hal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[workspace]\nname = \"nope\"\n\n[package]\nname = \"cost-tracker\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(crate_name(&manifest).as_deref(), Some("cost-tracker"));
+        assert!(wasm_path(Path::new("/t"), "cost-tracker").ends_with("wasm32-wasip2/release/cost_tracker.wasm"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_only_compiler_errors() {
+        let stderr = "   Compiling hal-sdk v0.1.0\n   Compiling sidebar v0.1.0\nerror[E0425]: cannot find value `x`\n --> src/lib.rs:3:5\nerror: could not compile `sidebar`\n";
+        let summary = summarize_errors(stderr);
+        assert!(summary.starts_with("error[E0425]"));
+        assert!(!summary.contains("Compiling"));
+    }
+}

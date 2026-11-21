@@ -1,0 +1,9 @@
+[package]
+name = "hal-sdk"
+description = "Write Halicarnassus plugins in Rust"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# Deliberately none: see "Building anywhere" in src/lib.rs.
+[dependencies]

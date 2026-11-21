@@ -1,0 +1,429 @@
+//! The socket the `hal` command talks to (see `src/bin/hal.rs`).
+//!
+//! One request per connection: a JSON line `{"args": [...], "cwd": "..."}`,
+//! answered with `{"ok": bool, "output": "..."}`. Connections are read on
+//! their own threads; commands run on the app's main thread like any other
+//! UI action, so `hal` sees and changes exactly what the window shows.
+
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+};
+
+use futures::{
+    StreamExt as _,
+    channel::{mpsc, oneshot},
+};
+use gpui::{App, AppContext as _, AsyncApp};
+
+use super::{
+    config::UiConfig,
+    manager,
+    registry::{self, PluginRegistry},
+    runtime::{Effect, t},
+};
+use crate::{locations, store};
+
+pub fn socket_path() -> PathBuf {
+    locations::socket_path(&store::data_dir())
+}
+
+struct Request {
+    args: Vec<String>,
+    cwd: PathBuf,
+    reply: oneshot::Sender<Reply>,
+}
+
+struct Reply {
+    ok: bool,
+    output: String,
+}
+
+fn ok(output: impl Into<String>) -> Reply {
+    Reply {
+        ok: true,
+        output: output.into(),
+    }
+}
+
+fn fail(output: impl Into<String>) -> Reply {
+    Reply {
+        ok: false,
+        output: output.into(),
+    }
+}
+
+/// Start listening, unless another instance of the app already is.
+pub fn start(cx: &mut App) {
+    let path = socket_path();
+    if UnixStream::connect(&path).is_ok() {
+        eprintln!(
+            "[hal] another Halicarnassus is answering on {}",
+            path.display()
+        );
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[hal] couldn't listen on {}: {err}", path.display());
+            return;
+        }
+    };
+    let (tx, mut rx) = mpsc::unbounded::<Request>();
+    std::thread::Builder::new()
+        .name("hal-socket".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                std::thread::spawn(move || serve(stream, tx));
+            }
+        })
+        .ok();
+    cx.spawn(async move |cx| {
+        while let Some(request) = rx.next().await {
+            cx.spawn(async move |cx| {
+                let reply = run(&request.args, &request.cwd, cx).await;
+                let _ = request.reply.send(reply);
+            })
+            .detach();
+        }
+    })
+    .detach();
+}
+
+fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
+    let mut line = String::new();
+    let Ok(read) = stream.try_clone() else { return };
+    if BufReader::new(read).read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = match serde_json::from_str::<serde_json::Value>(&line) {
+        Ok(value) => {
+            let args = value["args"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .unbounded_send(Request {
+                    args,
+                    cwd,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+            futures::executor::block_on(reply_rx)
+                .unwrap_or_else(|_| fail("The app is shutting down."))
+        }
+        Err(err) => fail(format!("Bad request: {err}")),
+    };
+    let json = serde_json::json!({ "ok": reply.ok, "output": reply.output });
+    let mut stream = stream;
+    let _ = writeln!(stream, "{json}");
+    let _ = stream.flush();
+}
+
+const HELP: &str = "\
+hal: drive the running Halicarnassus app.
+
+  hal status [id]                   plugins: state, source folder, errors, pending updates
+  hal panels                        layouts, panels, and which panel fills each region
+  hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
+  hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
+  hal build <id>                    build now and wait; prints compiler errors, fails if it fails
+  hal place <region> <panel|default>  put a panel in a region (default: the layout's choice)
+  hal layout <layout>               switch layout
+  hal commands                      plugin commands
+  hal run <command>                 run a plugin command
+  hal screenshot <file.png>         capture the window
+  hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
+  hal reset <id>                    drop your copy of a built-in (moved to a backup folder)";
+
+async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
+    match (arg(0), arg(1)) {
+        (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
+        (Some("status"), id) => cx.update(|cx| status(id, cx)),
+        (Some("panels"), _) => cx.update(panels),
+        (Some("new"), Some(name)) => {
+            let created = cx.update(|cx| manager::create_files(name, &rest(2), true, cx));
+            match created {
+                Ok((id, dir)) => {
+                    let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let built = manager::rebuild_now(&key, cx).await;
+                    let header = format!(
+                        "Created {id} in {}\nIts panel {id}/main is showing in the side region.",
+                        dir.display()
+                    );
+                    match built {
+                        Ok(()) => ok(format!("{header}\nBuilt and loaded.")),
+                        Err(err) => fail(format!("{header}\nBut it doesn't build yet:\n{err}")),
+                    }
+                }
+                Err(err) => fail(err),
+            }
+        }
+        (Some("customize"), Some(id)) => cx.update(|cx| match manager::source_for_editing(id, cx) {
+            Ok((plugin_id, _, dir)) => ok(format!(
+                "Edit {plugin_id} in {}\nSaved changes rebuild and hot-reload; run `hal build {plugin_id}` \
+                 to see errors.",
+                dir.display()
+            )),
+            Err(err) => fail(err),
+        }),
+        (Some("build"), Some(id)) => match manager::rebuild_now(id, cx).await {
+            Ok(()) => ok(format!("{id} built and loaded.")),
+            Err(err) => fail(err),
+        },
+        (Some("place"), Some(region)) => {
+            let Some(panel) = arg(2) else {
+                return fail("Usage: hal place <region> <panel|default>");
+            };
+            let panel = (!matches!(panel, "default" | "none")).then(|| panel.to_owned());
+            cx.update(|cx| {
+                if let Some(p) = &panel
+                    && !registry::has_surface(p, cx)
+                {
+                    return fail(format!("There's no panel {p}. `hal panels` lists them."));
+                }
+                registry::apply_effects("hal", vec![Effect::SetRegionPanel(region.to_owned(), panel.clone())], cx);
+                ok(match panel {
+                    Some(p) => format!("{p} is in the {region} region."),
+                    None => format!("The {region} region shows the layout's default."),
+                })
+            })
+        }
+        (Some("layout"), Some(layout)) => cx.update(|cx| {
+            if !registry::has_surface(layout, cx) {
+                return fail(format!("There's no layout {layout}. `hal panels` lists them."));
+            }
+            registry::apply_effects("hal", vec![Effect::SetLayout(layout.to_owned())], cx);
+            ok(format!("Switched to {layout}."))
+        }),
+        (Some("commands"), _) => cx.update(|cx| {
+            let commands = cx.global::<PluginRegistry>().commands_with(cx.global::<UiConfig>());
+            ok(commands
+                .iter()
+                .map(|c| {
+                    let keys = c.keys.as_deref().map(|k| format!("  [{k}]")).unwrap_or_default();
+                    format!("{}  {}{keys}", c.id, c.title)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }),
+        (Some("run"), Some(command)) => cx.update(|cx| {
+            let known = cx
+                .global::<PluginRegistry>()
+                .commands_with(cx.global::<UiConfig>())
+                .iter()
+                .any(|c| c.id == command);
+            if !known {
+                return fail(format!("There's no command {command}. `hal commands` lists them."));
+            }
+            registry::run_command(command, cx);
+            ok(format!("Ran {command}."))
+        }),
+        (Some("screenshot"), Some(path)) => {
+            let path = cwd.join(path);
+            screenshot(&path, cx).await
+        }
+        (Some("merge"), Some(id)) => cx.update(|cx| match manager::merge_update(id, cx) {
+            Ok(dir) => ok(format!(
+                "Merged the new version into {} (conflict markers included) and opened a Claude thread to finish it.",
+                dir.display()
+            )),
+            Err(err) => fail(err),
+        }),
+        (Some("reset"), Some(id)) => cx.update(|cx| match manager::reset(id, cx) {
+            Ok(backup) => ok(format!("Back to the built-in {id}. Your copy was moved to {}", backup.display())),
+            Err(err) => fail(err),
+        }),
+        (
+            Some(
+                command @ ("new" | "customize" | "build" | "place" | "layout" | "run" | "screenshot" | "merge"
+                | "reset"),
+            ),
+            None,
+        ) => {
+            fail(format!("`hal {command}` needs an argument.\n\n{HELP}"))
+        }
+        (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
+    }
+}
+
+fn state_name(p: &t::PluginStatus) -> &'static str {
+    match p.state {
+        t::PluginState::Loaded if p.paused => "paused (the built-in is running instead)",
+        t::PluginState::Loaded if p.error.is_some() => "running, last build failed",
+        t::PluginState::Loaded => "running",
+        t::PluginState::Building => "building",
+        t::PluginState::Failed => "failed",
+        t::PluginState::Disabled => "off",
+    }
+}
+
+fn status(id: Option<&str>, cx: &mut App) -> Reply {
+    let statuses = cx.global::<PluginRegistry>().statuses(cx);
+    let kind = |p: &t::PluginStatus| {
+        if p.customized {
+            "built-in, customized"
+        } else if p.builtin {
+            "built-in"
+        } else {
+            "user"
+        }
+    };
+    let Some(id) = id else {
+        let mut out = Vec::new();
+        for p in &statuses {
+            let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
+            if let Some(dir) = &p.source_dir {
+                line.push_str(&format!("\n    source: {dir}"));
+            }
+            if let Some(err) = &p.error {
+                line.push_str(&format!(
+                    "\n    error: {}",
+                    err.lines().next().unwrap_or_default()
+                ));
+            }
+            if p.update.is_some() {
+                line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with Claude)");
+            }
+            out.push(line);
+        }
+        return ok(out.join("\n"));
+    };
+    let Some(p) = statuses.iter().find(|p| p.id == id) else {
+        return fail(format!("There's no plugin {id}. `hal status` lists them."));
+    };
+    let registry = cx.global::<PluginRegistry>();
+    let surfaces: Vec<String> = registry
+        .surfaces()
+        .into_iter()
+        .filter(|s| s.id.starts_with(&format!("{id}/")))
+        .map(|s| format!("{}{}", s.id, if s.is_layout { " (layout)" } else { "" }))
+        .collect();
+    let mut out = format!(
+        "{}  {}\n  kind: {}\n  state: {}\n",
+        p.id,
+        p.name,
+        kind(p),
+        state_name(p)
+    );
+    if !p.description.is_empty() {
+        out.push_str(&format!("  description: {}\n", p.description));
+    }
+    if let Some(dir) = &p.source_dir {
+        out.push_str(&format!("  source: {dir}\n"));
+    }
+    if !surfaces.is_empty() {
+        out.push_str(&format!("  provides: {}\n", surfaces.join(", ")));
+    }
+    if let Some(update) = &p.update {
+        out.push_str("  update pending: a newer built-in couldn't be merged automatically\n");
+        if !update.conflicts.is_empty() {
+            out.push_str(&format!(
+                "    conflicts in: {}\n",
+                update.conflicts.join(", ")
+            ));
+        }
+        if let Some(err) = &update.build_error {
+            out.push_str(&format!("    the clean merge doesn't build:\n{err}\n"));
+        }
+    }
+    if let Some(err) = &p.error {
+        out.push_str(&format!("  error:\n{err}\n"));
+    }
+    ok(out)
+}
+
+fn panels(cx: &mut App) -> Reply {
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<UiConfig>();
+    let surfaces = registry.surfaces_with(config);
+    let current = registry::current_layout(cx).unwrap_or_default();
+    let mut out = String::from("Layouts:\n");
+    for s in surfaces.iter().filter(|s| s.is_layout) {
+        let mark = if s.id == current { "*" } else { " " };
+        out.push_str(&format!(" {mark} {}  {}\n", s.id, s.title));
+    }
+    out.push_str("\nPanels:\n");
+    for s in surfaces.iter().filter(|s| !s.is_layout) {
+        out.push_str(&format!("   {}  {}\n", s.id, s.title));
+    }
+    out.push_str(
+        "\nRegions (the built-in layouts use sidebar, header, conversation, composer, aside):\n",
+    );
+    if config.regions.is_empty() {
+        out.push_str("   all show the layout's defaults\n");
+    }
+    for (region, panel) in &config.regions {
+        out.push_str(&format!("   {region} → {panel}\n"));
+    }
+    ok(out)
+}
+
+/// Capture the app's window with `screencapture`. macOS asks once for the
+/// Screen Recording permission.
+async fn screenshot(path: &Path, cx: &mut AsyncApp) -> Reply {
+    let Some(window) = cx.update(|_| window_number()) else {
+        return fail("There's no visible Halicarnassus window to capture.");
+    };
+    let path = path.to_owned();
+    let result = cx
+        .background_spawn(async move {
+            std::process::Command::new("/usr/sbin/screencapture")
+                .args(["-x", "-o", &format!("-l{window}")])
+                .arg(&path)
+                .output()
+                .map(|out| (out, path))
+        })
+        .await;
+    match result {
+        Ok((out, path)) if out.status.success() && path.exists() => {
+            ok(format!("Saved {}", path.display()))
+        }
+        Ok((out, _)) => fail(format!(
+            "screencapture failed: {}. If macOS denied Screen Recording, allow Halicarnassus in System \
+             Settings → Privacy & Security → Screen Recording.",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) => fail(format!("Couldn't run screencapture: {err}")),
+    }
+}
+
+/// The window server's number for the app's largest visible window.
+#[cfg(target_os = "macos")]
+fn window_number() -> Option<isize> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    let mtm = MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.windows()
+        .iter()
+        .filter(|w| w.isVisible())
+        .max_by(|a, b| {
+            let (a, b) = (a.frame().size, b.frame().size);
+            (a.width * a.height).total_cmp(&(b.width * b.height))
+        })
+        .map(|w| w.windowNumber())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_number() -> Option<isize> {
+    None
+}

@@ -1,0 +1,23 @@
+# First-party Halicarnassus plugins. Each member (except `sdk`) builds to a
+# WebAssembly component the app loads at runtime:
+#
+#   cargo build --release --target wasm32-wasip2
+#
+# The app does this itself on startup and whenever a plugin's source changes.
+[workspace]
+resolver = "3"
+exclude = ["sdk/gen"]
+members = ["sdk", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[profile.release]
+# Small, quick-to-build components. The host JIT-compiles them anyway.
+opt-level = "s"
+codegen-units = 16
+debug = false
+strip = true
+panic = "abort"

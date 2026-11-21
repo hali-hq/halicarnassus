@@ -1,0 +1,8 @@
+pub mod protocol;
+pub mod session;
+
+pub use protocol::{
+    ClaudeEvent, CommandInfo, ContextKind, ContextUsage, ModelInfo,
+    PermissionRequest,
+};
+pub use session::{CONTEXT_USAGE_REQUEST, ClaudeSession, PermissionMode, SessionConfig};

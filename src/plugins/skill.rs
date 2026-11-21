@@ -1,0 +1,189 @@
+//! What Claude knows about Halicarnassus, loaded only when it's needed.
+//!
+//! Every session gets `--plugin-dir <data>/claude-plugin`: a session-only
+//! Claude Code plugin with one skill, `halicarnassus:ui-plugins`. Until a
+//! conversation turns to changing the app, the skill's one-line description
+//! is all that's in context, so ordinary threads in other projects don't pay
+//! for it. The skill is written at launch (and when the toolchain changes)
+//! with this install's real paths: the SDK, the plugin folders, the `hal` CLI.
+
+use std::path::{Path, PathBuf};
+
+use gpui::App;
+
+use super::{cli, manager, toolchain, upstream};
+use crate::store;
+
+/// How threads refer to the skill.
+pub const SKILL: &str = "halicarnassus:ui-plugins";
+
+pub fn plugin_dir() -> PathBuf {
+    store::data_dir().join("claude-plugin")
+}
+
+/// The `hal` CLI next to the app's binary.
+pub fn cli_path() -> PathBuf {
+    std::env::current_exe()
+        .map(|exe| exe.with_file_name("hal"))
+        .unwrap_or_else(|_| PathBuf::from("hal"))
+}
+
+const DESCRIPTION: &str = "Use when the user wants to change Halicarnassus itself, the desktop \
+app this conversation runs in: its window, panels, sidebar, conversation view, composer, layouts, \
+theme, keybindings or commands, or to add a new panel or plugin to it (rather than to work on the \
+project in the current folder). Also for fixing or updating Halicarnassus plugins.";
+
+/// (Re)write the plugin folder if anything in it changed.
+pub fn write(cx: &App) {
+    let dir = plugin_dir();
+    let files = [
+        (dir.join(".claude-plugin/plugin.json"), manifest()),
+        (dir.join("skills/ui-plugins/SKILL.md"), skill_markdown(cx)),
+    ];
+    for (path, contents) in files {
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == contents) {
+            continue;
+        }
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, contents));
+        if let Err(err) = written {
+            eprintln!("[skill] couldn't write {}: {err}", path.display());
+        }
+    }
+}
+
+fn manifest() -> String {
+    format!(
+        "{{\n  \"name\": \"halicarnassus\",\n  \"version\": {:?},\n  \"description\": \"Change the \
+         Halicarnassus app from inside it: create and customize its plugins.\"\n}}\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn quote(path: &Path) -> String {
+    let s = path.display().to_string();
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c))
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn skill_markdown(cx: &App) -> String {
+    let hal = quote(&cli_path());
+    let sdk = upstream::user_sdk_dir()
+        .or_else(manager::sdk_dir)
+        .map_or("<sdk>".into(), |d| d.display().to_string());
+    let builtins = manager::builtin_root().map_or("<plugins>".into(), |d| d.display().to_string());
+    let user_dir = manager::user_dir().display().to_string();
+    let cargo = toolchain::current(cx).map_or_else(|| "cargo".to_owned(), |t| t.shell_prefix());
+    let user_target = quote(&manager::user_target_dir());
+    let in_place = if manager::running_from_source() {
+        format!(
+            "This build runs from its source tree, so `customize` on a built-in returns its folder in \
+             {builtins} and you edit it in place (it's the app's own repository)."
+        )
+    } else {
+        format!(
+            "`customize` on a built-in copies it into {user_dir}, where the copy replaces the \
+             built-in. The app keeps the original it was copied from, to merge future updates."
+        )
+    };
+    let socket = cli::socket_path().display().to_string();
+    format!(
+        r#"---
+name: ui-plugins
+description: {DESCRIPTION}
+---
+
+# Changing Halicarnassus
+
+You are running inside Halicarnassus, a desktop app for Claude Code. Everything in its window
+(layouts, sidebar, conversation, composer, ⌘K palette, the Plugins panel) is a WebAssembly
+plugin written in Rust. The app watches every plugin's source: a second or two after a file
+changes, it rebuilds that plugin and hot-swaps it into the open window, keeping its state
+(`save_state` → `init`). A failed build leaves the previous version running and shows the
+compiler errors in the app.
+
+## The `hal` command
+
+`{hal}` talks to the running app (over {socket}). Use it rather than guessing:
+
+- `{hal} status` lists every plugin: id, state, source folder, errors, pending updates.
+  `{hal} status <id>` shows one in full.
+- `{hal} panels` lists layouts and panels, and which panel fills each region.
+- `{hal} new <name> [idea…]` scaffolds a plugin in the user's plugin folder. It already
+  builds and shows in the layout's side region. Prints its id and folder.
+- `{hal} customize <id>` prints the folder to edit for an existing plugin.
+- `{hal} build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
+  fails. Run it after every round of edits, and fix what it reports.
+- `{hal} place <region> <panel|default>` and `{hal} layout <layout>` arrange the window.
+- `{hal} commands` and `{hal} run <command>` list and run plugin commands.
+- `{hal} screenshot <file.png>` captures the window, to check your work visually.
+- `{hal} merge <id>` hands a pending update of a customized built-in to a new Claude thread.
+- `{hal} reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
+
+## Choosing how to make a change
+
+Prefer, in this order:
+
+1. Rearranging what exists: `place` a panel in a region, switch `layout`.
+2. A new plugin: a panel placed in a region, a command with a keybinding, theme colors in its
+   manifest. New plugins never conflict with app updates.
+3. Customizing a built-in. {in_place} Only do this when the change needs the built-in's own
+   code, and keep the diff small and local: every app update to that built-in has to be merged
+   into the copy, and small diffs merge cleanly.
+
+If the user asked for something specific, do that; this order is for when there's a choice.
+
+## Writing plugin code
+
+Read these before writing code:
+
+- `{sdk}/src/lib.rs`: the `Plugin` trait, the manifest builder, `export_plugin!`, helpers,
+  `json` and the `persist!`/`persist_enum!` macros for saving state.
+- `{sdk}/src/el.rs`: the element builder. `div()`, `text()`, `sel_text()`, `markdown()`,
+  `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
+  (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
+  Theme tokens and icon names are listed at the top.
+- `{sdk}/wit/halicarnassus.wit`: the contract. Every node kind and style, and every host
+  function: threads, items, sending messages, permissions, layouts, regions, commands,
+  plugins, storage.
+- Examples of every feature: the built-in plugins in `{builtins}` (layouts, sidebar,
+  conversation, composer, palette, plugin-manager).
+
+Rules:
+
+- Don't modify the SDK or the WIT file: the app is compiled against them.
+- Dependencies must build with nothing but Rust's wasm32-wasip2 target: no crates with build
+  scripts or derive/proc macros, serde included. `hal_sdk::json` and `persist!` cover JSON.
+- `render()` runs whenever app state changes, so keep it cheap. Keep state in the plugin
+  struct and change it in `handle()`; the host re-renders.
+- Panels appear where layouts mount them with `slot(region, fallback, props)`. Commands with
+  keys get keybindings and appear in the ⌘K palette.
+- Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
+  running in.
+- Only edit the plugin's own folder. User plugins live in `{user_dir}`.
+
+Building by hand, if `hal` isn't available:
+`{cargo} build --release --target wasm32-wasip2 --manifest-path <folder>/Cargo.toml --target-dir {user_target}`
+
+## Merging an update
+
+When the app updates a built-in the user has customized, it merges the new version into their
+copy by itself if that's clean and builds. Otherwise `hal status` shows the update as pending,
+and the Plugins panel offers *Merge with Claude*, which writes the merge into the copy and
+opens a thread for it. In that thread:
+
+- Conflict markers are diff3-style: `<<<<<<< ours` is the user's version, `||||||| original`
+  the built-in they started from, `>>>>>>> theirs` the new built-in.
+- Keep the user's changes and adopt the new version's fixes and API changes. Remove every
+  marker, then `hal build` until it's clean.
+- The message that opened the thread says where backups of both old versions are.
+"#
+    )
+}

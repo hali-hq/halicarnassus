@@ -1,0 +1,485 @@
+//! The element builder: a GPUI/Tailwind-flavored way to describe views.
+//!
+//! Sizes are in pixels unless a method says otherwise. Colors are theme
+//! tokens (`"accent"`, `"text-muted"`, …) or `rgba(0xRRGGBBAA)`.
+//!
+//! Theme tokens: app-bg, sidebar-bg, surface, surface-raised, surface-hover,
+//! code-bg, user-bubble, border, border-strong, text, text-muted, text-faint,
+//! accent, accent-hover, accent-soft, selection, success, danger, danger-soft,
+//! warning, warning-soft, info, series-1 … series-8, diff-add-bg, diff-del-bg.
+//!
+//! Icons: plus, arrow-up, stop, folder, folder-open, chevron-right,
+//! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
+//! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
+//! help, puzzle, layout, refresh, command, sidebar, columns, code.
+
+use crate::{
+    Align, Color, CursorStyle, EventKind, Handler, InputSpec, Justify, Length, ListSpec, Node,
+    NodeKind, OverlayAnchor, SlotSpec, Style, TextSpec, Weight,
+};
+
+/// An element: one node of a view, with its children.
+#[derive(Clone, Debug)]
+pub struct El {
+    kind: NodeKind,
+    id: Option<String>,
+    style: Vec<Style>,
+    hover: Vec<Style>,
+    children: Vec<El>,
+    on: Vec<Handler>,
+    tooltip: Option<String>,
+}
+
+impl El {
+    fn new(kind: NodeKind) -> Self {
+        El {
+            kind,
+            id: None,
+            style: Vec::new(),
+            hover: Vec::new(),
+            children: Vec::new(),
+            on: Vec::new(),
+            tooltip: None,
+        }
+    }
+
+    /// Flatten into the wire format (children first, root last).
+    pub fn into_nodes(self) -> Vec<Node> {
+        let mut out = Vec::new();
+        self.push_into(&mut out);
+        out
+    }
+
+    fn push_into(self, out: &mut Vec<Node>) -> u32 {
+        let children = self
+            .children
+            .into_iter()
+            .map(|child| child.push_into(out))
+            .collect();
+        out.push(Node {
+            kind: self.kind,
+            id: self.id,
+            style: self.style,
+            hover: self.hover,
+            children,
+            on: self.on,
+            tooltip: self.tooltip,
+        });
+        (out.len() - 1) as u32
+    }
+
+    // ---- Structure ----------------------------------------------------------
+
+    pub fn child(mut self, child: impl Into<El>) -> Self {
+        self.children.push(child.into());
+        self
+    }
+
+    pub fn children<E: Into<El>>(mut self, children: impl IntoIterator<Item = E>) -> Self {
+        self.children.extend(children.into_iter().map(Into::into));
+        self
+    }
+
+    /// Stable identity; needed for scrolling and hover styles to persist.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<String>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    pub fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if condition { f(self) } else { self }
+    }
+
+    pub fn when_some<T>(self, value: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match value {
+            Some(value) => f(self, value),
+            None => self,
+        }
+    }
+
+    /// Styles applied while the pointer is over this element.
+    pub fn hover(mut self, f: impl FnOnce(HoverStyle) -> HoverStyle) -> Self {
+        self.hover.extend(f(HoverStyle(Vec::new())).0);
+        self
+    }
+
+    // ---- Events ---------------------------------------------------------------
+
+    fn on(mut self, event: EventKind, action: impl Into<String>) -> Self {
+        self.on.push(Handler {
+            event,
+            action: action.into(),
+        });
+        self
+    }
+
+    pub fn on_click(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::Click, action).cursor_pointer()
+    }
+    pub fn on_click_outside(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::ClickOutside, action)
+    }
+    pub fn on_right_click(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::RightClick, action)
+    }
+    /// Files dropped from Finder: you get `UiEvent::FilesDropped((action, paths))`.
+    pub fn on_drop(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::DropFiles, action)
+    }
+    /// Pointer enters/leaves: you get `"<action>:in"` / `"<action>:out"`.
+    pub fn on_hover(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::Hover, action)
+    }
+
+    // ---- Input-only options ---------------------------------------------------
+
+    /// For [`text_input`]: keystrokes to receive as `UiEvent::InputKey`.
+    pub fn intercept(mut self, keys: &[&str]) -> Self {
+        if let NodeKind::TextInput(spec) = &mut self.kind {
+            spec.intercept = keys.iter().map(|k| (*k).to_owned()).collect();
+        }
+        self
+    }
+
+    /// For [`text_input`]: grow to this many lines before scrolling.
+    pub fn max_lines(mut self, lines: u32) -> Self {
+        if let NodeKind::TextInput(spec) = &mut self.kind {
+            spec.max_lines = lines;
+        }
+        self
+    }
+}
+
+impl Styled for El {
+    fn push_style(&mut self, style: Style) {
+        self.style.push(style);
+    }
+}
+
+/// Collects styles for [`El::hover`].
+pub struct HoverStyle(Vec<Style>);
+
+impl Styled for HoverStyle {
+    fn push_style(&mut self, style: Style) {
+        self.0.push(style);
+    }
+}
+
+impl From<&str> for El {
+    fn from(s: &str) -> Self {
+        text(s)
+    }
+}
+
+impl From<String> for El {
+    fn from(s: String) -> Self {
+        text(s)
+    }
+}
+
+impl From<&String> for El {
+    fn from(s: &String) -> Self {
+        text(s.clone())
+    }
+}
+
+// ---- Constructors ---------------------------------------------------------------
+
+/// A box (flex container once you add `flex_row`/`flex_col`).
+pub fn div() -> El {
+    El::new(NodeKind::Container)
+}
+
+/// Plain text, styled by inherited text styles.
+pub fn text(content: impl Into<String>) -> El {
+    El::new(NodeKind::Text(TextSpec {
+        content: content.into(),
+        selectable: false,
+    }))
+}
+
+/// Text the user can select and copy.
+pub fn sel_text(content: impl Into<String>) -> El {
+    El::new(NodeKind::Text(TextSpec {
+        content: content.into(),
+        selectable: true,
+    }))
+}
+
+/// Markdown rendered natively (selectable, with code blocks and links).
+pub fn markdown(source: impl Into<String>) -> El {
+    El::new(NodeKind::Markdown(source.into()))
+}
+
+/// A built-in icon (see the module docs). Size it with `size(..)`, color it
+/// with `text_color(..)`; defaults to 16px in the current text color.
+pub fn icon(name: &str) -> El {
+    El::new(NodeKind::Icon(name.into()))
+}
+
+/// An image file on disk.
+pub fn image(path: impl Into<String>) -> El {
+    El::new(NodeKind::Image(path.into()))
+}
+
+/// The pulsing activity dot.
+pub fn spinner() -> El {
+    El::new(NodeKind::Spinner)
+}
+
+/// The native multi-line editor. `id` must be unique within your plugin and
+/// stable across renders; its text lives in the host (you get
+/// `UiEvent::InputChanged`/`InputSubmit`, and set it with `host::set_input_text`).
+pub fn text_input(id: impl Into<String>, placeholder: impl Into<String>) -> El {
+    El::new(NodeKind::TextInput(InputSpec {
+        id: id.into(),
+        placeholder: placeholder.into(),
+        intercept: Vec::new(),
+        max_lines: 12,
+    }))
+}
+
+/// A virtualized list. Each key becomes a row rendered by
+/// [`crate::Plugin::render_item`] and cached by key — change a row's key to
+/// re-render it.
+pub fn list(id: impl Into<String>, items: Vec<String>, follow_tail: bool) -> El {
+    El::new(NodeKind::List(ListSpec {
+        id: id.into(),
+        items,
+        follow_tail,
+    }))
+}
+
+/// Mount whatever panel the user assigned to `region`, else `fallback`
+/// ("<plugin-id>/<panel>"). `props` is JSON (see [`crate::props`]).
+pub fn slot(region: &str, fallback: Option<&str>, props: impl Into<String>) -> El {
+    El::new(NodeKind::Slot(SlotSpec {
+        region: region.into(),
+        fallback: fallback.map(Into::into),
+        props: props.into(),
+    }))
+}
+
+/// Children float above everything (menus, popovers), anchored to the
+/// element this is a child of. Styles apply to the floating box.
+pub fn overlay(anchor: OverlayAnchor) -> El {
+    El::new(NodeKind::Overlay(anchor))
+}
+
+/// A small text button. Add `.on_click(..)`.
+pub fn button(label: impl Into<String>) -> El {
+    div()
+        .px(10.)
+        .py(4.)
+        .rounded(8.)
+        .text_sm()
+        .medium()
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .text_color("text")
+        .hover(|s| s.bg("surface-hover"))
+        .child(text(label))
+}
+
+/// The accent-colored primary button.
+pub fn primary_button(label: impl Into<String>) -> El {
+    div()
+        .px(10.)
+        .py(4.)
+        .rounded(8.)
+        .text_sm()
+        .medium()
+        .bg("accent")
+        .text_color("app-bg")
+        .hover(|s| s.bg("accent-hover"))
+        .child(text(label))
+}
+
+/// A borderless button that lights up on hover.
+pub fn ghost_button(label: impl Into<String>) -> El {
+    div()
+        .px(8.)
+        .py(4.)
+        .rounded(8.)
+        .text_sm()
+        .text_color("text-muted")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .child(text(label))
+}
+
+/// A square icon-only button.
+pub fn icon_button(name: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .size(24.)
+        .rounded(6.)
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .child(icon(name).size(14.))
+}
+
+// ---- Colors ---------------------------------------------------------------------
+
+impl From<&str> for Color {
+    fn from(token: &str) -> Self {
+        Color::Token(token.into())
+    }
+}
+
+impl From<String> for Color {
+    fn from(token: String) -> Self {
+        Color::Token(token)
+    }
+}
+
+/// A literal 0xRRGGBBAA color.
+pub fn rgba(value: u32) -> Color {
+    Color::Rgba(value)
+}
+
+/// A theme token at an opacity (0–1), e.g. `faded("danger", 0.4)` for a soft
+/// border that still follows the theme.
+pub fn faded(token: &str, opacity: f32) -> Color {
+    Color::Faded((token.into(), opacity))
+}
+
+// ---- Styling ------------------------------------------------------------------
+
+/// Style methods shared by [`El`] and hover styles.
+pub trait Styled: Sized {
+    fn push_style(&mut self, style: Style);
+
+    fn with(mut self, style: Style) -> Self {
+        self.push_style(style);
+        self
+    }
+
+    // Flex layout
+    fn flex_row(self) -> Self { self.with(Style::FlexRow) }
+    fn flex_col(self) -> Self { self.with(Style::FlexCol) }
+    fn flex_wrap(self) -> Self { self.with(Style::FlexWrap) }
+    /// Take `n` shares of the free space (CSS `flex: n 1 0`).
+    fn grow(self, n: f32) -> Self { self.with(Style::Grow(n)) }
+    /// `grow(1.)`: fill the remaining space.
+    fn flex_1(self) -> Self { self.grow(1.) }
+    fn shrink(self, n: f32) -> Self { self.with(Style::Shrink(n)) }
+    /// Never shrink below the content size.
+    fn flex_none(self) -> Self { self.with(Style::Shrink(0.)) }
+    fn gap(self, px: f32) -> Self { self.with(Style::Gap(px)) }
+    fn items_start(self) -> Self { self.with(Style::Items(Align::Start)) }
+    fn items_center(self) -> Self { self.with(Style::Items(Align::Center)) }
+    fn items_end(self) -> Self { self.with(Style::Items(Align::End)) }
+    fn items_stretch(self) -> Self { self.with(Style::Items(Align::Stretch)) }
+    fn items_baseline(self) -> Self { self.with(Style::Items(Align::Baseline)) }
+    fn justify_start(self) -> Self { self.with(Style::Justify(Justify::Start)) }
+    fn justify_center(self) -> Self { self.with(Style::Justify(Justify::Center)) }
+    fn justify_end(self) -> Self { self.with(Style::Justify(Justify::End)) }
+    fn justify_between(self) -> Self { self.with(Style::Justify(Justify::Between)) }
+    fn justify_around(self) -> Self { self.with(Style::Justify(Justify::Around)) }
+    fn self_start(self) -> Self { self.with(Style::SelfAlign(Align::Start)) }
+    fn self_center(self) -> Self { self.with(Style::SelfAlign(Align::Center)) }
+    fn self_end(self) -> Self { self.with(Style::SelfAlign(Align::End)) }
+    fn self_stretch(self) -> Self { self.with(Style::SelfAlign(Align::Stretch)) }
+
+    // Sizing
+    fn w(self, px: f32) -> Self { self.with(Style::W(Length::Px(px))) }
+    fn h(self, px: f32) -> Self { self.with(Style::H(Length::Px(px))) }
+    /// Width as a fraction of the parent (1.0 = full).
+    fn w_frac(self, f: f32) -> Self { self.with(Style::W(Length::Fraction(f))) }
+    fn h_frac(self, f: f32) -> Self { self.with(Style::H(Length::Fraction(f))) }
+    fn w_full(self) -> Self { self.w_frac(1.) }
+    fn h_full(self) -> Self { self.h_frac(1.) }
+    fn size_full(self) -> Self { self.w_full().h_full() }
+    fn w_auto(self) -> Self { self.with(Style::W(Length::Auto)) }
+    fn size(self, px: f32) -> Self { self.w(px).h(px) }
+    fn min_w(self, px: f32) -> Self { self.with(Style::MinW(Length::Px(px))) }
+    fn min_h(self, px: f32) -> Self { self.with(Style::MinH(Length::Px(px))) }
+    /// Let a flex child shrink below its content width (needed for truncation).
+    fn min_w_0(self) -> Self { self.min_w(0.) }
+    /// Let a flex child shrink below its content height (needed for scrolling).
+    fn min_h_0(self) -> Self { self.min_h(0.) }
+    fn max_w(self, px: f32) -> Self { self.with(Style::MaxW(Length::Px(px))) }
+    fn max_h(self, px: f32) -> Self { self.with(Style::MaxH(Length::Px(px))) }
+
+    // Spacing
+    fn p(self, px: f32) -> Self { self.with(Style::P(px)) }
+    fn px(self, px: f32) -> Self { self.with(Style::Px(px)) }
+    fn py(self, px: f32) -> Self { self.with(Style::Py(px)) }
+    fn pt(self, px: f32) -> Self { self.with(Style::Pt(px)) }
+    fn pr(self, px: f32) -> Self { self.with(Style::Pr(px)) }
+    fn pb(self, px: f32) -> Self { self.with(Style::Pb(px)) }
+    fn pl(self, px: f32) -> Self { self.with(Style::Pl(px)) }
+    fn m(self, px: f32) -> Self { self.with(Style::M(px)) }
+    fn mx(self, px: f32) -> Self { self.with(Style::Mx(px)) }
+    fn my(self, px: f32) -> Self { self.with(Style::My(px)) }
+    fn mt(self, px: f32) -> Self { self.with(Style::Mt(px)) }
+    fn mr(self, px: f32) -> Self { self.with(Style::Mr(px)) }
+    fn mb(self, px: f32) -> Self { self.with(Style::Mb(px)) }
+    fn ml(self, px: f32) -> Self { self.with(Style::Ml(px)) }
+
+    // Positioning
+    fn absolute(self) -> Self { self.with(Style::Absolute) }
+    fn relative(self) -> Self { self.with(Style::Relative) }
+    fn top(self, px: f32) -> Self { self.with(Style::Top(px)) }
+    fn right(self, px: f32) -> Self { self.with(Style::Right(px)) }
+    fn bottom(self, px: f32) -> Self { self.with(Style::Bottom(px)) }
+    fn left(self, px: f32) -> Self { self.with(Style::Left(px)) }
+    fn inset(self, px: f32) -> Self { self.with(Style::Inset(px)) }
+    fn overflow_hidden(self) -> Self { self.with(Style::OverflowHidden) }
+    /// Scroll vertically. The element needs an `id`.
+    fn scroll_y(self) -> Self { self.with(Style::ScrollY) }
+    fn scroll_x(self) -> Self { self.with(Style::ScrollX) }
+
+    // Look
+    fn bg(self, color: impl Into<Color>) -> Self { self.with(Style::Bg(color.into())) }
+    fn border(self, px: f32) -> Self { self.with(Style::Border(px)) }
+    fn border_1(self) -> Self { self.border(1.) }
+    fn border_t(self, px: f32) -> Self { self.with(Style::BorderT(px)) }
+    fn border_r(self, px: f32) -> Self { self.with(Style::BorderR(px)) }
+    fn border_b(self, px: f32) -> Self { self.with(Style::BorderB(px)) }
+    fn border_l(self, px: f32) -> Self { self.with(Style::BorderL(px)) }
+    fn border_color(self, color: impl Into<Color>) -> Self { self.with(Style::BorderColor(color.into())) }
+    fn rounded(self, px: f32) -> Self { self.with(Style::Rounded(px)) }
+    fn rounded_full(self) -> Self { self.rounded(9999.) }
+    fn shadow(self) -> Self { self.with(Style::Shadow) }
+    fn opacity(self, opacity: f32) -> Self { self.with(Style::Opacity(opacity)) }
+
+    // Text
+    fn text_color(self, color: impl Into<Color>) -> Self { self.with(Style::TextColor(color.into())) }
+    fn text_size(self, px: f32) -> Self { self.with(Style::TextSize(px)) }
+    fn text_xs(self) -> Self { self.text_size(11.) }
+    fn text_sm(self) -> Self { self.text_size(13.) }
+    fn text_base(self) -> Self { self.text_size(14.) }
+    fn text_lg(self) -> Self { self.text_size(16.) }
+    fn text_xl(self) -> Self { self.text_size(19.) }
+    fn weight(self, weight: Weight) -> Self { self.with(Style::FontWeight(weight)) }
+    fn medium(self) -> Self { self.weight(Weight::Medium) }
+    fn semibold(self) -> Self { self.weight(Weight::Semibold) }
+    fn bold(self) -> Self { self.weight(Weight::Bold) }
+    fn mono(self) -> Self { self.with(Style::Mono) }
+    fn italic(self) -> Self { self.with(Style::Italic) }
+    /// Line height as a multiple of the font size.
+    fn line_height(self, multiple: f32) -> Self { self.with(Style::LineHeight(multiple)) }
+    /// One line, cut off with "…".
+    fn truncate(self) -> Self { self.with(Style::Truncate) }
+    fn text_center(self) -> Self { self.with(Style::TextCenter) }
+    fn text_right(self) -> Self { self.with(Style::TextRight) }
+    fn nowrap(self) -> Self { self.with(Style::Nowrap) }
+    fn underline(self) -> Self { self.with(Style::Underline) }
+    fn strikethrough(self) -> Self { self.with(Style::Strikethrough) }
+    fn cursor(self, cursor: CursorStyle) -> Self { self.with(Style::Cursor(cursor)) }
+    fn cursor_pointer(self) -> Self { self.cursor(CursorStyle::Pointer) }
+    fn cursor_text(self) -> Self { self.cursor(CursorStyle::Text) }
+    /// Dragging this element moves the window (custom title bars).
+    fn window_drag(self) -> Self { self.with(Style::WindowDrag) }
+    /// For [`image`]: fill the box, cropping rather than letterboxing.
+    fn object_cover(self) -> Self { self.with(Style::ObjectCover) }
+}

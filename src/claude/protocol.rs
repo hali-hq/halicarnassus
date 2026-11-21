@@ -1,0 +1,586 @@
+//! Typed view of the Claude Code `--output-format stream-json` protocol.
+//!
+//! The CLI emits one JSON object per line. We parse into a small set of
+//! events the UI cares about and deliberately ignore everything else, so new
+//! fields or message types added by future CLI versions don't break us.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// A model the CLI reports as available (from the `initialize` handshake).
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    /// Value to pass to `--model` / `set_model`, e.g. `"opus"` or `"default"`.
+    pub value: String,
+    pub display_name: String,
+    pub description: String,
+    /// Effort levels the model accepts (`--effort` / `effortLevel`), e.g.
+    /// `["low", "medium", "high"]`. Empty when the model doesn't support effort.
+    pub effort_levels: Vec<String>,
+}
+
+/// A slash command or skill the CLI accepts (from the `initialize` handshake).
+#[derive(Clone, Debug)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolUse { id: String, name: String },
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub enum Delta {
+    Text(String),
+    Thinking(String),
+    InputJson(String),
+}
+
+/// A content block from a complete `assistant` message.
+#[derive(Clone, Debug)]
+pub enum ContentBlock {
+    Text(String),
+    Thinking(String),
+    ToolUse { id: String, name: String, input: Value },
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    pub tool_use_id: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    pub input: Value,
+    pub description: Option<String>,
+    pub tool_use_id: Option<String>,
+    /// Rules the CLI suggests persisting if the user picks "always allow".
+    pub suggestions: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TurnResult {
+    pub is_error: bool,
+    pub subtype: String,
+    pub result: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// One slice of the context window (from `get_context_usage`, i.e. `/context`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategory {
+    /// Stable id, e.g. `system_prompt`, `messages`, `free_space`.
+    pub id: String,
+    pub name: String,
+    pub tokens: u64,
+    pub kind: ContextKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextKind {
+    /// Occupies the window (system prompt, tools, messages, …).
+    Used,
+    /// Reserved headroom for auto-compaction.
+    Buffer,
+    Free,
+}
+
+/// How full the context window is, and with what.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    /// Used, buffer and free slices, in the CLI's order. (Deferred tools,
+    /// which don't occupy the window, are dropped.)
+    pub categories: Vec<ContextCategory>,
+    /// What's inside "Messages": tool calls, tool results, … (non-zero only).
+    #[serde(default)]
+    pub message_parts: Vec<(String, u64)>,
+    pub total_tokens: u64,
+    pub max_tokens: u64,
+    /// Auto-compaction kicks in at this many tokens (`None` when disabled).
+    pub auto_compact_at: Option<u64>,
+}
+
+impl ContextUsage {
+}
+
+/// Everything the session reader can report to the UI.
+#[derive(Clone, Debug)]
+pub enum ClaudeEvent {
+    /// Response to our `initialize` control request.
+    Initialized {
+        models: Vec<ModelInfo>,
+        commands: Vec<CommandInfo>,
+        version: Option<String>,
+    },
+    /// The `system/init` message at the start of each turn.
+    SystemInit {
+        session_id: String,
+        model: Option<String>,
+        permission_mode: Option<String>,
+    },
+    MessageStart {
+        message_id: String,
+    },
+    BlockStart {
+        index: usize,
+        kind: BlockKind,
+    },
+    BlockDelta {
+        index: usize,
+        delta: Delta,
+    },
+    BlockStop {
+        index: usize,
+    },
+    /// A complete assistant message (authoritative content for streamed blocks).
+    Assistant {
+        message_id: String,
+        parent_tool_use_id: Option<String>,
+        blocks: Vec<ContentBlock>,
+    },
+    ToolResults {
+        parent_tool_use_id: Option<String>,
+        results: Vec<ToolResult>,
+    },
+    PermissionRequest(PermissionRequest),
+    /// The CLI withdrew a pending control request (e.g. after an interrupt).
+    ControlCancelled {
+        request_id: String,
+    },
+    ControlError {
+        request_id: String,
+        error: String,
+    },
+    /// Response to `get_context_usage`.
+    ContextUsage(ContextUsage),
+    Result(TurnResult),
+    Stderr(String),
+    Exited {
+        code: Option<i32>,
+    },
+}
+
+/// Parse one stdout line. Returns `None` for messages the UI doesn't need.
+pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
+    let msg: Value = serde_json::from_str(line).ok()?;
+    let ty = msg.get("type")?.as_str()?;
+    let parent = msg
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    match ty {
+        "system" => match msg.get("subtype").and_then(Value::as_str) {
+            Some("init") => Some(ClaudeEvent::SystemInit {
+                session_id: str_field(&msg, "session_id")?,
+                model: str_field(&msg, "model"),
+                permission_mode: str_field(&msg, "permissionMode"),
+            }),
+            _ => None,
+        },
+
+        // Partial streaming events. Subagent streams are skipped; their
+        // complete messages still arrive and are summarized under the parent tool.
+        "stream_event" if parent.is_none() => parse_stream_event(msg.get("event")?),
+        "stream_event" => None,
+
+        "assistant" => {
+            let message = msg.get("message")?;
+            let blocks = message
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter_map(parse_content_block)
+                .collect();
+            Some(ClaudeEvent::Assistant {
+                message_id: str_field(message, "id").unwrap_or_default(),
+                parent_tool_use_id: parent,
+                blocks,
+            })
+        }
+
+        "user" => {
+            let content = msg.get("message")?.get("content")?.as_array()?;
+            let results: Vec<ToolResult> = content
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .filter_map(|block| {
+                    Some(ToolResult {
+                        tool_use_id: str_field(block, "tool_use_id")?,
+                        content: flatten_tool_result(block.get("content")),
+                        is_error: block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+            (!results.is_empty()).then_some(ClaudeEvent::ToolResults {
+                parent_tool_use_id: parent,
+                results,
+            })
+        }
+
+        "control_request" => {
+            let request = msg.get("request")?;
+            if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+                return None;
+            }
+            Some(ClaudeEvent::PermissionRequest(PermissionRequest {
+                request_id: str_field(&msg, "request_id")?,
+                tool_name: str_field(request, "tool_name").unwrap_or_else(|| "tool".into()),
+                input: request.get("input").cloned().unwrap_or(Value::Null),
+                description: str_field(request, "description"),
+                tool_use_id: str_field(request, "tool_use_id"),
+                suggestions: request
+                    .get("permission_suggestions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            }))
+        }
+
+        "control_cancel_request" => Some(ClaudeEvent::ControlCancelled {
+            request_id: str_field(&msg, "request_id")?,
+        }),
+
+        "control_response" => {
+            let response = msg.get("response")?;
+            let request_id = str_field(response, "request_id").unwrap_or_default();
+            if response.get("subtype").and_then(Value::as_str) == Some("error") {
+                return Some(ClaudeEvent::ControlError {
+                    request_id,
+                    error: str_field(response, "error").unwrap_or_else(|| "unknown error".into()),
+                });
+            }
+            let payload = response.get("response")?;
+            if payload.get("categories").is_some() {
+                return parse_context_usage(payload).map(ClaudeEvent::ContextUsage);
+            }
+            let models = payload.get("models")?.as_array()?;
+            let commands = payload
+                .get("commands")
+                .and_then(Value::as_array)
+                .map(|cmds| {
+                    cmds.iter()
+                        .filter_map(|c| {
+                            let name = str_field(c, "name")?;
+                            // Internal commands are prefixed with `__`.
+                            (!name.starts_with("__")).then(|| CommandInfo {
+                                name,
+                                description: str_field(c, "description").unwrap_or_default(),
+                                argument_hint: str_field(c, "argumentHint").unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ClaudeEvent::Initialized {
+                commands,
+                models: models
+                    .iter()
+                    .filter_map(|m| {
+                        Some(ModelInfo {
+                            value: str_field(m, "value")?,
+                            display_name: str_field(m, "displayName")
+                                .or_else(|| str_field(m, "value"))?,
+                            description: str_field(m, "description").unwrap_or_default(),
+                            effort_levels: m
+                                .get("supportedEffortLevels")
+                                .and_then(Value::as_array)
+                                .filter(|_| {
+                                    m.get("supportsEffort").and_then(Value::as_bool) != Some(false)
+                                })
+                                .map(|levels| {
+                                    levels
+                                        .iter()
+                                        .filter_map(|l| l.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect(),
+                version: str_field(payload, "claude_code_version"),
+            })
+        }
+
+        "result" => {
+            let usage = msg.get("usage");
+            Some(ClaudeEvent::Result(TurnResult {
+                is_error: msg.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                subtype: str_field(&msg, "subtype").unwrap_or_default(),
+                result: str_field(&msg, "result"),
+                cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                duration_ms: msg.get("duration_ms").and_then(Value::as_u64),
+                output_tokens: usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64),
+            }))
+        }
+
+        _ => None,
+    }
+}
+
+fn parse_context_usage(payload: &Value) -> Option<ContextUsage> {
+    let u64_field = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let categories = payload
+        .get("categories")?
+        .as_array()?
+        .iter()
+        .filter_map(|c| {
+            let kind = match c.get("kind").and_then(Value::as_str) {
+                Some("buffer") => ContextKind::Buffer,
+                Some("free") => ContextKind::Free,
+                Some("deferred") => return None,
+                _ if c.get("isDeferred").and_then(Value::as_bool) == Some(true) => return None,
+                _ => ContextKind::Used,
+            };
+            Some(ContextCategory {
+                id: str_field(c, "id").unwrap_or_default(),
+                name: str_field(c, "name")?,
+                tokens: u64_field(c, "tokens").unwrap_or(0),
+                kind,
+            })
+        })
+        .collect();
+    let message_parts = payload
+        .get("messageBreakdown")
+        .map(|b| {
+            [
+                ("toolCallTokens", "Tool calls"),
+                ("toolResultTokens", "Tool results"),
+                ("userMessageTokens", "Your messages"),
+                ("assistantMessageTokens", "Claude's replies"),
+                ("attachmentTokens", "Attachments"),
+                ("redirectedContextTokens", "Redirected context"),
+                ("unattributedTokens", "Other"),
+            ]
+            .into_iter()
+            .filter_map(|(key, label)| {
+                u64_field(b, key)
+                    .filter(|&t| t > 0)
+                    .map(|t| (label.to_owned(), t))
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let auto_compact = payload.get("isAutoCompactEnabled").and_then(Value::as_bool) != Some(false);
+    Some(ContextUsage {
+        categories,
+        message_parts,
+        total_tokens: u64_field(payload, "totalTokens")?,
+        max_tokens: u64_field(payload, "maxTokens")?,
+        auto_compact_at: u64_field(payload, "autoCompactThreshold").filter(|_| auto_compact),
+    })
+}
+
+fn parse_stream_event(event: &Value) -> Option<ClaudeEvent> {
+    let index = || event.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    match event.get("type")?.as_str()? {
+        "message_start" => Some(ClaudeEvent::MessageStart {
+            message_id: str_field(event.get("message")?, "id").unwrap_or_default(),
+        }),
+        "content_block_start" => {
+            let block = event.get("content_block")?;
+            let kind = match block.get("type").and_then(Value::as_str) {
+                Some("text") => BlockKind::Text,
+                Some("thinking") => BlockKind::Thinking,
+                Some("tool_use") | Some("server_tool_use") => BlockKind::ToolUse {
+                    id: str_field(block, "id").unwrap_or_default(),
+                    name: str_field(block, "name").unwrap_or_default(),
+                },
+                _ => BlockKind::Other,
+            };
+            Some(ClaudeEvent::BlockStart {
+                index: index()?,
+                kind,
+            })
+        }
+        "content_block_delta" => {
+            let delta = event.get("delta")?;
+            let delta = match delta.get("type")?.as_str()? {
+                "text_delta" => Delta::Text(str_field(delta, "text")?),
+                "thinking_delta" => Delta::Thinking(str_field(delta, "thinking")?),
+                "input_json_delta" => Delta::InputJson(str_field(delta, "partial_json")?),
+                _ => return None,
+            };
+            Some(ClaudeEvent::BlockDelta {
+                index: index()?,
+                delta,
+            })
+        }
+        "content_block_stop" => Some(ClaudeEvent::BlockStop { index: index()? }),
+        _ => None,
+    }
+}
+
+fn parse_content_block(block: &Value) -> Option<ContentBlock> {
+    match block.get("type")?.as_str()? {
+        "text" => Some(ContentBlock::Text(str_field(block, "text")?)),
+        "thinking" => Some(ContentBlock::Thinking(
+            str_field(block, "thinking").unwrap_or_default(),
+        )),
+        "tool_use" | "server_tool_use" => Some(ContentBlock::ToolUse {
+            id: str_field(block, "id")?,
+            name: str_field(block, "name")?,
+            input: block.get("input").cloned().unwrap_or(Value::Null),
+        }),
+        _ => None,
+    }
+}
+
+/// Tool results are either a string or an array of content blocks.
+fn flatten_tool_result(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .map(|b| match b.get("type").and_then(Value::as_str) {
+                Some("text") => str_field(b, "text").unwrap_or_default(),
+                Some("image") => "[image]".to_owned(),
+                _ => String::new(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn str_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+// ---- Outbound messages -------------------------------------------------------
+
+pub fn user_message(content: Vec<Value>) -> Value {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+        "parent_tool_use_id": null,
+        "session_id": "",
+    })
+}
+
+pub fn text_block(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+pub fn image_block(media_type: &str, base64_data: String) -> Value {
+    json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": media_type, "data": base64_data },
+    })
+}
+
+pub fn control_request(request_id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": request })
+}
+
+pub fn permission_allow(request_id: &str, input: &Value, updated_permissions: Option<&[Value]>) -> Value {
+    let mut response = json!({ "behavior": "allow", "updatedInput": input });
+    if let Some(perms) = updated_permissions {
+        response["updatedPermissions"] = Value::Array(perms.to_vec());
+    }
+    control_success(request_id, response)
+}
+
+pub fn permission_deny(request_id: &str, message: &str) -> Value {
+    control_success(
+        request_id,
+        json!({ "behavior": "deny", "message": message, "interrupt": false }),
+    )
+}
+
+fn control_success(request_id: &str, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_permission_request() {
+        let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"description":"List","permission_suggestions":[{"type":"addRules"}],"tool_use_id":"t1"}}"#;
+        let Some(ClaudeEvent::PermissionRequest(req)) = parse_line(line) else {
+            panic!("expected permission request");
+        };
+        assert_eq!(req.request_id, "r1");
+        assert_eq!(req.tool_name, "Bash");
+        assert_eq!(req.tool_use_id.as_deref(), Some("t1"));
+        assert_eq!(req.suggestions.len(), 1);
+    }
+
+    #[test]
+    fn parses_text_delta() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hi"}},"parent_tool_use_id":null}"#;
+        match parse_line(line) {
+            Some(ClaudeEvent::BlockDelta {
+                index: 2,
+                delta: Delta::Text(t),
+            }) => assert_eq!(t, "hi"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skips_subagent_stream_events() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_1"}"#;
+        assert!(parse_line(line).is_none());
+    }
+
+    #[test]
+    fn flattens_array_tool_results() {
+        let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
+        let Some(ClaudeEvent::ToolResults { results, .. }) = parse_line(line) else {
+            panic!("expected tool results");
+        };
+        assert_eq!(results[0].content, "a\nb");
+        assert!(results[0].is_error);
+    }
+
+    #[test]
+    fn parses_context_usage() {
+        let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"get_context_usage_3","response":{"categories":[{"id":"system_prompt","name":"System prompt","tokens":2522,"kind":"used"},{"id":"system_tools_deferred","name":"System tools (deferred)","tokens":19750,"isDeferred":true,"kind":"deferred"},{"id":"messages","name":"Messages","tokens":10,"kind":"used"},{"id":"autocompact_buffer","name":"Autocompact buffer","tokens":33000,"kind":"buffer"},{"id":"free_space","name":"Free space","tokens":945329,"kind":"free"}],"totalTokens":2532,"maxTokens":1000000,"autoCompactThreshold":967000,"isAutoCompactEnabled":true,"messageBreakdown":{"toolCallTokens":4,"toolResultTokens":0,"userMessageTokens":6}}}}"#;
+        let Some(ClaudeEvent::ContextUsage(usage)) = parse_line(line) else {
+            panic!("expected context usage");
+        };
+        assert_eq!(usage.total_tokens, 2532);
+        assert_eq!(usage.max_tokens, 1_000_000);
+        assert_eq!(usage.auto_compact_at, Some(967_000));
+        assert_eq!(usage.categories.len(), 4, "deferred tools are dropped");
+        assert_eq!(usage.categories[3].kind, ContextKind::Free);
+        assert_eq!(
+            usage.message_parts,
+            vec![("Tool calls".to_owned(), 4), ("Your messages".to_owned(), 6)]
+        );
+    }
+
+    #[test]
+    fn parses_result() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":9}}"#;
+        let Some(ClaudeEvent::Result(r)) = parse_line(line) else {
+            panic!("expected result");
+        };
+        assert_eq!(r.duration_ms, Some(1200));
+        assert_eq!(r.output_tokens, Some(9));
+    }
+}

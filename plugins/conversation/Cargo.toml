@@ -1,0 +1,12 @@
+[package]
+name = "conversation"
+description = "The transcript and thread header"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

@@ -1,0 +1,438 @@
+//! The app's data model, independent of any UI: projects, their threads, the
+//! active thread, and persistence. Plugins read and change it through the
+//! host API (see `plugins::host_api`).
+
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, Global, PathPromptOptions, SharedString,
+    Subscription, Task,
+};
+
+use crate::{
+    claude::PermissionMode,
+    store::{self, Index, ProjectEntry, SaveBatch},
+    thread::{Thread, ThreadEvent, ThreadStatus},
+};
+
+pub struct Project {
+    pub path: PathBuf,
+    pub name: SharedString,
+    /// Most recent first.
+    pub threads: Vec<Entity<Thread>>,
+}
+
+/// Coarse notifications for plugins (`on-host-event`).
+#[derive(Clone, Debug)]
+pub enum AppEvent {
+    ActiveThreadChanged(Option<String>),
+    TurnStarted(String),
+    TurnFinished(String),
+    ThreadCreated(String),
+    ThreadDeleted(String),
+}
+
+impl EventEmitter<AppEvent> for AppState {}
+
+/// Per-thread item revisions, so plugin list rows can be cached by key.
+#[derive(Default)]
+struct Revs {
+    revs: Vec<u64>,
+    status: Option<ThreadStatus>,
+}
+
+pub struct AppState {
+    pub projects: Vec<Project>,
+    pub active: Option<Entity<Thread>>,
+    /// Thread files to remove on the next save.
+    deleted: Vec<String>,
+    save_task: Option<Task<()>>,
+    /// Permission mode new threads start in: the last one the user picked
+    /// (never Plan), defaulting to Auto.
+    last_mode: PermissionMode,
+    revs: HashMap<String, Revs>,
+    next_rev: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The app state, reachable from anywhere (plugins' host calls in particular).
+pub struct AppStateHandle(pub Entity<AppState>);
+
+impl Global for AppStateHandle {}
+
+pub fn get(cx: &App) -> Entity<AppState> {
+    cx.global::<AppStateHandle>().0.clone()
+}
+
+impl AppState {
+    /// Restore saved projects/threads. `explicit_project` (from the command
+    /// line) gets a fresh thread; otherwise we return to the last active thread,
+    /// falling back to `default_project`.
+    pub fn new(
+        explicit_project: Option<PathBuf>,
+        default_project: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = AppState {
+            projects: Vec::new(),
+            active: None,
+            deleted: Vec::new(),
+            save_task: None,
+            last_mode: PermissionMode::Auto,
+            revs: HashMap::new(),
+            next_rev: 1,
+            _subscriptions: Vec::new(),
+        };
+        let quit = cx.on_app_quit(|this, cx| {
+            // Flush synchronously; the app is about to exit.
+            if let Err(err) = this.collect_save(true, cx).write() {
+                eprintln!("[store] save on quit failed: {err:#}");
+            }
+            async {}
+        });
+        this._subscriptions.push(quit);
+
+        let index = store::load_index();
+        if let Some(mode) = index.last_mode.filter(|m| *m != PermissionMode::Plan) {
+            this.last_mode = mode;
+        }
+        this.restore(&index, cx);
+
+        let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
+        match (explicit_project, restored) {
+            (Some(path), _) => this.add_project(path, cx),
+            (None, Some(thread)) => this.activate(thread, cx),
+            (None, None) => match this.projects.first().map(|p| p.path.clone()) {
+                Some(path) => this.add_project(path, cx),
+                None => this.add_project(default_project, cx),
+            },
+        }
+        this
+    }
+
+    fn restore(&mut self, index: &Index, cx: &mut Context<Self>) {
+        for entry in &index.projects {
+            if !entry.path.is_dir() {
+                continue;
+            }
+            let mut threads = Vec::new();
+            for id in &entry.threads {
+                let Some(snapshot) = store::load_thread(id) else {
+                    continue;
+                };
+                let thread = cx.new(|_| Thread::from_snapshot(snapshot));
+                self.register_thread(&thread, cx);
+                threads.push(thread);
+            }
+            self.projects.push(Project {
+                name: project_name(&entry.path),
+                path: entry.path.clone(),
+                threads,
+            });
+        }
+    }
+
+    // ---- Queries -------------------------------------------------------------
+
+    pub fn all_threads(&self) -> impl Iterator<Item = &Entity<Thread>> {
+        self.projects.iter().flat_map(|p| p.threads.iter())
+    }
+
+    pub fn thread(&self, id: &str, cx: &App) -> Option<Entity<Thread>> {
+        self.all_threads().find(|t| t.read(cx).id == id).cloned()
+    }
+
+    pub fn active_id(&self, cx: &App) -> Option<String> {
+        self.active.as_ref().map(|t| t.read(cx).id.clone())
+    }
+
+    /// Revision of each item in a thread (bumped whenever an item changes).
+    pub fn item_revs(&self, thread_id: &str) -> &[u64] {
+        self.revs.get(thread_id).map_or(&[], |r| &r.revs)
+    }
+
+    // ---- Changes ---------------------------------------------------------------
+
+    /// Wire a thread in: track item revisions and turn transitions, save soon
+    /// after anything happens.
+    fn register_thread(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
+        self._subscriptions
+            .push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
+                // Plan is a one-off step, not a default to start threads in.
+                if let ThreadEvent::ModeChosen(mode) = event
+                    && *mode != PermissionMode::Plan
+                {
+                    this.last_mode = *mode;
+                }
+                this.schedule_save(cx);
+                cx.notify();
+            }));
+        self._subscriptions.push(cx.observe(thread, |this, thread, cx| {
+            this.sync_revs(&thread, cx);
+            this.schedule_save(cx);
+            cx.notify();
+        }));
+        self.sync_revs(thread, cx);
+    }
+
+    fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
+        let (id, dirty, len, status) = thread.update(cx, |t, _| {
+            (t.id.clone(), t.take_dirty(), t.items.len(), t.status.clone())
+        });
+        let entry = self.revs.entry(id.clone()).or_default();
+        // Everything from the first touched item on gets a fresh revision.
+        let from = dirty.unwrap_or(entry.revs.len()).min(entry.revs.len());
+        if from < len || entry.revs.len() != len {
+            let rev = self.next_rev;
+            self.next_rev += 1;
+            entry.revs.truncate(from.min(len));
+            entry.revs.resize(len, rev);
+        }
+
+        let previous = entry.status.replace(status.clone());
+        match (previous, status) {
+            (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
+                cx.emit(AppEvent::TurnStarted(id))
+            }
+            (Some(ThreadStatus::Running), ThreadStatus::Idle) => {
+                cx.emit(AppEvent::TurnFinished(id))
+            }
+            _ => {}
+        }
+    }
+
+    pub fn activate(&mut self, thread: Entity<Thread>, cx: &mut Context<Self>) {
+        if self.active.as_ref() == Some(&thread) {
+            return;
+        }
+        let id = thread.read(cx).id.clone();
+        self.active = Some(thread);
+        cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn select_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread(id, cx) {
+            self.activate(thread, cx);
+        }
+    }
+
+    /// A new thread in `cwd`'s project (or the active thread's), reusing an
+    /// untouched one rather than piling up empty threads.
+    pub fn new_thread(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        let path = cwd.or_else(|| self.active.as_ref().map(|t| t.read(cx).cwd.clone()));
+        match path {
+            Some(path) => self.add_project(path, cx),
+            None => {
+                if let Some(path) = self.projects.first().map(|p| p.path.clone()) {
+                    self.add_project(path, cx)
+                }
+            }
+        }
+    }
+
+    pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let ix = self.ensure_project(path);
+        self.new_thread_in(ix, cx);
+    }
+
+    /// Index of the project at `path`, adding it (at the top) if needed.
+    fn ensure_project(&mut self, path: PathBuf) -> usize {
+        match self.projects.iter().position(|p| p.path == path) {
+            Some(ix) => ix,
+            None => {
+                self.projects.insert(
+                    0,
+                    Project {
+                        name: project_name(&path),
+                        path,
+                        threads: Vec::new(),
+                    },
+                );
+                0
+            }
+        }
+    }
+
+    fn new_thread_in(&mut self, project_ix: usize, cx: &mut Context<Self>) -> Entity<Thread> {
+        if let Some(existing) = self.projects[project_ix]
+            .threads
+            .iter()
+            .find(|t| {
+                let t = t.read(cx);
+                t.items.is_empty() && t.plugin_source.is_none()
+            })
+            .cloned()
+        {
+            self.activate(existing.clone(), cx);
+            return existing;
+        }
+        // Carry the current model/effort over, like T3 Code does; the mode is
+        // the last one the user picked.
+        let (model, effort) = self
+            .active
+            .as_ref()
+            .map(|t| {
+                let t = t.read(cx);
+                (t.model.clone(), t.effort.clone())
+            })
+            .unwrap_or_default();
+        let path = self.projects[project_ix].path.clone();
+        let mode = self.last_mode;
+        let thread = cx.new(|_| Thread::new(path, model, effort, mode));
+        self.register_thread(&thread, cx);
+        self.projects[project_ix].threads.insert(0, thread.clone());
+        cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
+        self.activate(thread.clone(), cx);
+        thread
+    }
+
+    pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread(id, cx) else {
+            return;
+        };
+        let Some(pix) = self.projects.iter().position(|p| p.threads.contains(&thread)) else {
+            return;
+        };
+        self.projects[pix].threads.retain(|t| t != &thread);
+        thread.update(cx, |t, cx| t.interrupt(cx));
+        self.deleted.push(id.to_owned());
+        self.revs.remove(id);
+        cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
+        if self.active.as_ref() == Some(&thread) {
+            self.active = None;
+            match self.projects[pix].threads.first().cloned() {
+                Some(next) => self.activate(next, cx),
+                None => {
+                    self.new_thread_in(pix, cx);
+                }
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Ask for a folder and start a thread there.
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = paths.await
+                && let Some(path) = paths.pop()
+            {
+                this.update(cx, |this, cx| this.add_project(path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Open (or return to) the thread that works on a plugin's source.
+    pub fn open_plugin_thread(
+        &mut self,
+        plugin_id: &str,
+        dir: PathBuf,
+        title: String,
+        first_message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let pix = self.ensure_project(dir);
+        let existing = self.projects[pix]
+            .threads
+            .iter()
+            .filter(|t| t.read(cx).plugin_source.as_deref() == Some(plugin_id))
+            .max_by_key(|t| t.read(cx).updated_at)
+            .cloned();
+        let thread = match existing {
+            Some(thread) => {
+                self.activate(thread.clone(), cx);
+                thread
+            }
+            None => {
+                let thread = self.new_thread_in(pix, cx);
+                thread.update(cx, |t, cx| {
+                    t.set_plugin_source(Some(plugin_id.to_owned()), cx);
+                    if t.title.is_none() {
+                        t.title = Some(title.into());
+                    }
+                });
+                thread
+            }
+        };
+        if let Some(message) = first_message {
+            thread.update(cx, |t, cx| t.send(message, Vec::new(), cx));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    // ---- Persistence ---------------------------------------------------------
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.save_task.is_some() {
+            return;
+        }
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(750)).await;
+            this.update(cx, |this, cx| {
+                this.save_task = None;
+                let batch = this.collect_save(false, cx);
+                if !batch.is_empty() {
+                    cx.background_spawn(async move {
+                        if let Err(err) = batch.write() {
+                            eprintln!("[store] save failed: {err:#}");
+                        }
+                    })
+                    .detach();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Serialize the index and every changed thread (all threads if `all`).
+    fn collect_save(&mut self, all: bool, cx: &mut App) -> SaveBatch {
+        let mut batch = SaveBatch {
+            deleted: std::mem::take(&mut self.deleted),
+            ..Default::default()
+        };
+        let mut index = Index::default();
+        for project in &self.projects {
+            let mut ids = Vec::new();
+            for thread in &project.threads {
+                thread.update(cx, |thread, _| {
+                    // Untouched threads aren't worth keeping, except plugin
+                    // threads (they're how you get back to a plugin's source).
+                    if thread.items.is_empty() && thread.plugin_source.is_none() {
+                        return;
+                    }
+                    ids.push(thread.id.clone());
+                    if (thread.take_persist_dirty() || all)
+                        && let Ok(bytes) = store::encode_thread(&thread.snapshot())
+                    {
+                        batch.threads.push((thread.id.clone(), bytes));
+                    }
+                });
+            }
+            index.projects.push(ProjectEntry {
+                path: project.path.clone(),
+                threads: ids,
+            });
+        }
+        index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
+        index.last_mode = Some(self.last_mode);
+        batch.index = store::encode_index(&index).ok();
+        batch
+    }
+}
+
+pub fn project_name(path: &std::path::Path) -> SharedString {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+        .into()
+}

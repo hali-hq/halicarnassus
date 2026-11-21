@@ -1,0 +1,12 @@
+[package]
+name = "palette"
+description = "The ⌘K command palette"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

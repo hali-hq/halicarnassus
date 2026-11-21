@@ -1,0 +1,12 @@
+[package]
+name = "plugin-manager"
+description = "Manage, customize and create plugins"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

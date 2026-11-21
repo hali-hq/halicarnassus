@@ -1,0 +1,157 @@
+//! On-disk persistence for projects and threads.
+//!
+//! Layout (under `~/Library/Application Support/Halicarnassus`, or `$HAL_DATA_DIR`):
+//!   index.json            projects, thread order, active thread
+//!   threads/<id>.json     one file per thread (metadata + transcript)
+//!   attachments/<uuid>.*  images attached to messages
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    claude::{ContextUsage, PermissionMode},
+    thread::Item,
+};
+
+pub fn data_dir() -> PathBuf {
+    crate::locations::data_dir()
+}
+
+pub fn attachments_dir() -> PathBuf {
+    data_dir().join("attachments")
+}
+
+fn threads_dir() -> PathBuf {
+    data_dir().join("threads")
+}
+
+fn thread_path(id: &str) -> PathBuf {
+    threads_dir().join(format!("{id}.json"))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Index {
+    pub projects: Vec<ProjectEntry>,
+    pub active_thread: Option<String>,
+    /// Permission mode last picked by the user; new threads start in it.
+    #[serde(default)]
+    pub last_mode: Option<PermissionMode>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectEntry {
+    pub path: PathBuf,
+    /// Thread ids, most recent first.
+    pub threads: Vec<String>,
+}
+
+/// Everything needed to restore a thread.
+#[derive(Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub id: String,
+    pub title: Option<String>,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+    pub session_id: Option<String>,
+    pub total_cost: f64,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// A Customize thread: the id of the plugin whose source it edits.
+    #[serde(default)]
+    pub plugin_source: Option<String>,
+    /// Last known context-window usage, so the meter shows before resuming.
+    #[serde(default)]
+    pub context: Option<ContextUsage>,
+    pub items: Vec<Item>,
+}
+
+/// Borrowing twin of [`ThreadSnapshot`] so saving doesn't clone the transcript.
+#[derive(Serialize)]
+pub struct ThreadSnapshotRef<'a> {
+    pub id: &'a str,
+    pub title: Option<&'a str>,
+    pub cwd: &'a Path,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub mode: PermissionMode,
+    pub session_id: Option<&'a str>,
+    pub total_cost: f64,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub plugin_source: Option<&'a str>,
+    pub context: Option<&'a ContextUsage>,
+    pub items: &'a [Item],
+}
+
+pub fn load_index() -> Index {
+    std::fs::read(data_dir().join("index.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_thread(id: &str) -> Option<ThreadSnapshot> {
+    let bytes = std::fs::read(thread_path(id)).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            eprintln!("[store] couldn't parse thread {id}: {err}");
+            None
+        }
+    }
+}
+
+pub fn encode_index(index: &Index) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec_pretty(index)?)
+}
+
+pub fn encode_thread(snapshot: &ThreadSnapshotRef) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(snapshot)?)
+}
+
+/// Pending writes, produced on the main thread and flushed off it.
+#[derive(Default)]
+pub struct SaveBatch {
+    pub index: Option<Vec<u8>>,
+    pub threads: Vec<(String, Vec<u8>)>,
+    pub deleted: Vec<String>,
+}
+
+impl SaveBatch {
+    pub fn is_empty(&self) -> bool {
+        self.index.is_none() && self.threads.is_empty() && self.deleted.is_empty()
+    }
+
+    pub fn write(self) -> Result<()> {
+        std::fs::create_dir_all(threads_dir())?;
+        for (id, bytes) in self.threads {
+            write_atomic(&thread_path(&id), &bytes)?;
+        }
+        for id in self.deleted {
+            let _ = std::fs::remove_file(thread_path(&id));
+        }
+        if let Some(index) = self.index {
+            write_atomic(&data_dir().join("index.json"), &index)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}

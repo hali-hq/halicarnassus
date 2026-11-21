@@ -1,0 +1,295 @@
+//! The WebAssembly runtime: compiling plugin components, instantiating them
+//! with the host API linked in, and calling their exports with a time limit.
+
+use std::{
+    collections::BTreeMap,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result};
+use gpui::App;
+use wasmtime::{
+    Config, Engine, Store,
+    component::{Component, HasSelf, Linker, ResourceTable},
+};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
+
+pub mod wit {
+    wasmtime::component::bindgen!({
+        path: "plugins/sdk/wit",
+        world: "plugin",
+    });
+}
+
+pub use wit::hal::plugin::types as t;
+
+/// How long one call into a plugin may run before it's stopped (ticks of 10ms).
+const CALL_BUDGET_TICKS: u64 = 150;
+const INIT_BUDGET_TICKS: u64 = 500;
+
+/// Something a plugin asked the host to do. Collected during the call and
+/// applied right after it returns, when the app isn't borrowed.
+#[derive(Debug)]
+pub enum Effect {
+    EnsureProject(PathBuf),
+    SelectThread(String),
+    NewThread(Option<String>),
+    DeleteThread(String),
+    OpenFolder,
+    Send {
+        thread: String,
+        text: String,
+        attachments: Vec<t::Attachment>,
+    },
+    Interrupt(String),
+    SetModel(String, Option<String>),
+    SetEffort(String, Option<String>),
+    SetMode(String, t::PermissionMode),
+    AnswerPermission {
+        thread: String,
+        tool: String,
+        allow: bool,
+        always: bool,
+    },
+    AnswerQuestion {
+        thread: String,
+        tool: String,
+        answers: Vec<(String, String)>,
+    },
+    ToggleExpanded(String, u64),
+    PickFiles(String, bool),
+    InstallToolchain,
+    RemoveToolchain,
+    FocusInput(String),
+    SetInputText(String, String),
+    ReplaceInputRange(String, u32, u32, String),
+    Copy(String),
+    OpenUrl(String),
+    RequestRender,
+    SetTimer(u32, String),
+    OpenModal(String, String),
+    CloseModal,
+    SetLayout(String),
+    SetRegionPanel(String, Option<String>),
+    RunCommand(String),
+    ReloadPlugin(String),
+    SetPluginEnabled(String, bool),
+    CustomizePlugin(String),
+    CreatePlugin(String, String),
+    MergePluginUpdate(String),
+    ResetPlugin(String),
+}
+
+/// `*mut App`, valid only while the host is inside a call into the plugin.
+pub struct AppPtr(*mut App);
+
+// SAFETY: plugins only ever run on the main thread; wasmtime merely requires
+// store data to be `Send`.
+unsafe impl Send for AppPtr {}
+
+pub struct HostState {
+    pub plugin_id: String,
+    wasi: WasiCtx,
+    table: ResourceTable,
+    stderr: MemoryOutputPipe,
+    app: AppPtr,
+    pub effects: Vec<Effect>,
+    pub kv: BTreeMap<String, String>,
+    pub kv_dirty: bool,
+}
+
+impl WasiView for HostState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+impl HostState {
+    /// The app, for reading state from host functions.
+    pub fn app(&self) -> &App {
+        assert!(!self.app.0.is_null(), "host function called outside a plugin call");
+        // SAFETY: set from a live `&mut App` for the duration of the call, and
+        // the caller doesn't touch the app until the call returns.
+        unsafe { &*self.app.0 }
+    }
+}
+
+pub struct Runtime {
+    engine: Engine,
+    linker: Linker<HostState>,
+}
+
+static RUNTIME: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
+
+pub fn runtime() -> Result<&'static Runtime> {
+    RUNTIME
+        .get_or_init(|| Runtime::new().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("plugin runtime failed to start: {e}"))
+}
+
+impl Runtime {
+    fn new() -> Result<Self> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config)?;
+        let mut linker = Linker::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+        wit::Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+
+        // Drives call time limits.
+        let ticker = engine.clone();
+        std::thread::Builder::new()
+            .name("plugin-epoch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(10));
+                    ticker.increment_epoch();
+                }
+            })?;
+        Ok(Runtime { engine, linker })
+    }
+
+    /// Compile a component, reusing a cached native build when the bytes
+    /// haven't changed. Slow on a miss: call off the main thread.
+    pub fn compile(&self, wasm: &Path, cache_dir: &Path) -> Result<Component> {
+        let bytes = std::fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        self.engine.precompile_compatibility_hash().hash(&mut hasher);
+        let cached = cache_dir.join(format!("{:016x}.cwasm", hasher.finish()));
+        if cached.exists() {
+            // SAFETY: we wrote this file ourselves from `precompile_component`
+            // with a compatible engine (the hash covers engine settings).
+            if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &cached) } {
+                return Ok(component);
+            }
+        }
+        let native = self
+            .engine
+            .precompile_component(&bytes)
+            .map_err(|e| anyhow::anyhow!("compiling {}: {e:#}", wasm.display()))?;
+        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = std::fs::write(&cached, &native);
+        // SAFETY: produced by this engine just now.
+        unsafe { Component::deserialize(&self.engine, &native) }.map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    pub fn instantiate(
+        &self,
+        component: &Component,
+        kv: BTreeMap<String, String>,
+        cx: &mut App,
+    ) -> Result<(Instance, t::Manifest)> {
+        let stderr = MemoryOutputPipe::new(64 * 1024);
+        let wasi = WasiCtxBuilder::new().stderr(stderr.clone()).build();
+        let mut store = Store::new(
+            &self.engine,
+            HostState {
+                plugin_id: String::new(),
+                wasi,
+                table: ResourceTable::new(),
+                stderr,
+                app: AppPtr(std::ptr::null_mut()),
+                effects: Vec::new(),
+                kv,
+                kv_dirty: false,
+            },
+        );
+        store.epoch_deadline_trap();
+        store.set_epoch_deadline(INIT_BUDGET_TICKS);
+        let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker)?;
+        let mut instance = Instance {
+            store,
+            bindings,
+            poisoned: None,
+        };
+        let manifest = instance
+            .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
+            .map_err(anyhow::Error::msg)?;
+        instance.store.data_mut().plugin_id = manifest.id.clone();
+        Ok((instance, manifest))
+    }
+}
+
+pub struct Instance {
+    store: Store<HostState>,
+    bindings: wit::Plugin,
+    /// Set after a trap: a trapped instance can't be entered again.
+    poisoned: Option<String>,
+}
+
+impl Instance {
+    pub fn state(&mut self) -> &mut HostState {
+        self.store.data_mut()
+    }
+
+    pub fn poisoned(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    /// Call into the plugin. Effects it requested are left in `state().effects`.
+    pub fn call<R>(
+        &mut self,
+        cx: &mut App,
+        f: impl FnOnce(&wit::Plugin, &mut Store<HostState>) -> wasmtime::Result<R>,
+    ) -> std::result::Result<R, String> {
+        self.call_with_budget(cx, CALL_BUDGET_TICKS, f)
+    }
+
+    pub fn call_init(&mut self, cx: &mut App, previous: Option<String>) -> std::result::Result<(), String> {
+        self.call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_init(s, previous.as_deref()))
+    }
+
+    fn call_with_budget<R>(
+        &mut self,
+        cx: &mut App,
+        ticks: u64,
+        f: impl FnOnce(&wit::Plugin, &mut Store<HostState>) -> wasmtime::Result<R>,
+    ) -> std::result::Result<R, String> {
+        if let Some(err) = &self.poisoned {
+            return Err(err.clone());
+        }
+        self.store.data_mut().app = AppPtr(cx as *mut App);
+        self.store.set_epoch_deadline(ticks);
+        let result = f(&self.bindings, &mut self.store);
+        self.store.data_mut().app = AppPtr(std::ptr::null_mut());
+        result.map_err(|err| {
+            let message = describe_trap(&err, &self.store.data().stderr);
+            self.poisoned = Some(message.clone());
+            message
+        })
+    }
+}
+
+/// A readable account of why a call failed: the panic message the guest
+/// printed (if any), else the trap.
+fn describe_trap(err: &wasmtime::Error, stderr: &MemoryOutputPipe) -> String {
+    let output = String::from_utf8_lossy(&stderr.contents()).into_owned();
+    let panic = output
+        .lines()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trap = match err.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => "it took too long (over 1.5s) and was stopped".to_owned(),
+        Some(trap) => format!("{trap}"),
+        None => format!("{err:#}"),
+    };
+    if panic.trim().is_empty() {
+        format!("The plugin crashed: {trap}")
+    } else {
+        format!("The plugin crashed: {trap}\n{}", panic.trim())
+    }
+}

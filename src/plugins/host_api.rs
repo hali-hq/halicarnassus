@@ -1,0 +1,552 @@
+//! The `host` interface plugins import: reads answer from live app state,
+//! actions are queued as [`Effect`]s and applied after the call returns.
+
+use std::path::{Path, PathBuf};
+
+use gpui::App;
+
+use super::{
+    config::UiConfig,
+    registry::{self, PluginRegistry},
+    runtime::{Effect, HostState, t, wit::hal::plugin::host::Host},
+};
+use crate::{
+    app_state,
+    attachments::{self, Attachment},
+    claude::{ContextKind, PermissionMode},
+    project,
+    thread::{
+        self, ItemKind, ModelCatalog, PermissionState, SubStatus, SubStep, Thread, ThreadStatus,
+    },
+    ui::tool_summary,
+};
+
+impl t::Host for HostState {}
+
+impl Host for HostState {
+    fn log(&mut self, message: String) {
+        eprintln!("[plugin {}] {message}", self.plugin_id);
+    }
+
+    // ---- Reading app state ---------------------------------------------------
+
+    fn projects(&mut self) -> Vec<t::Project> {
+        let cx = self.app();
+        let state = app_state::get(cx);
+        state
+            .read(cx)
+            .projects
+            .iter()
+            .map(|p| t::Project {
+                path: p.path.display().to_string(),
+                name: p.name.to_string(),
+                threads: p.threads.iter().map(|t| t.read(cx).id.clone()).collect(),
+            })
+            .collect()
+    }
+
+    fn threads(&mut self) -> Vec<t::ThreadSummary> {
+        let cx = self.app();
+        let state = app_state::get(cx);
+        state
+            .read(cx)
+            .all_threads()
+            .map(|t| {
+                let t = t.read(cx);
+                t::ThreadSummary {
+                    id: t.id.clone(),
+                    title: t.title.as_ref().map(|s| s.to_string()),
+                    cwd: t.cwd.display().to_string(),
+                    status: status(&t.status),
+                    updated_at: t.updated_at,
+                    needs_input: t.has_pending_permission(),
+                    plugin_source: t.plugin_source.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn active_thread(&mut self) -> Option<String> {
+        let cx = self.app();
+        app_state::get(cx).read(cx).active_id(cx)
+    }
+
+    fn thread(&mut self, id: String) -> Option<t::ThreadInfo> {
+        let cx = self.app();
+        let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
+        Some(thread_info(thread.read(cx), cx))
+    }
+
+    fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
+        let cx = self.app();
+        let state = app_state::get(cx);
+        let state = state.read(cx);
+        let Some(entity) = state.thread(&thread, cx) else {
+            return Vec::new();
+        };
+        let revs = state.item_revs(&thread);
+        entity
+            .read(cx)
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| t::ItemKey {
+                id: item.id,
+                rev: revs.get(ix).copied().unwrap_or(0),
+            })
+            .collect()
+    }
+
+    fn thread_item(&mut self, thread: String, item: u64) -> Option<t::Item> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let thread = entity.read(cx);
+        let ix = thread.item_index(item)?;
+        Some(convert_item(&thread.items[ix].kind, &thread.cwd))
+    }
+
+    fn models(&mut self) -> Vec<t::ModelInfo> {
+        let cx = self.app();
+        cx.try_global::<ModelCatalog>()
+            .map(|c| {
+                c.models
+                    .iter()
+                    .map(|m| t::ModelInfo {
+                        value: m.value.clone(),
+                        display_name: m.display_name.clone(),
+                        description: m.description.clone(),
+                        effort_levels: m.effort_levels.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn cli_version(&mut self) -> Option<String> {
+        let cx = self.app();
+        cx.try_global::<ModelCatalog>()?.cli_version.clone()
+    }
+
+    fn slash_commands(&mut self, cwd: String) -> Vec<t::SlashCommand> {
+        let path = PathBuf::from(&cwd);
+        self.effects.push(Effect::EnsureProject(path.clone()));
+        let cx = self.app();
+        project::info(&path, cx)
+            .map(|info| {
+                info.commands
+                    .iter()
+                    .map(|c| t::SlashCommand {
+                        name: c.name.clone(),
+                        description: c.description.clone(),
+                        argument_hint: c.argument_hint.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
+        let path = PathBuf::from(&cwd);
+        self.effects.push(Effect::EnsureProject(path.clone()));
+        let cx = self.app();
+        let Some(info) = project::info(&path, cx) else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(i32, &String)> = info
+            .files
+            .iter()
+            .filter_map(|f| project::fuzzy_score(&query, f).map(|s| (s, f)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    fn now(&mut self) -> u64 {
+        crate::store::now_unix()
+    }
+
+    fn utc_offset(&mut self) -> i32 {
+        local_utc_offset()
+    }
+
+    // ---- Acting on threads -----------------------------------------------------
+
+    fn select_thread(&mut self, id: String) {
+        self.effects.push(Effect::SelectThread(id));
+    }
+    fn new_thread(&mut self, cwd: Option<String>) {
+        self.effects.push(Effect::NewThread(cwd));
+    }
+    fn delete_thread(&mut self, id: String) {
+        self.effects.push(Effect::DeleteThread(id));
+    }
+    fn open_folder(&mut self) {
+        self.effects.push(Effect::OpenFolder);
+    }
+    fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
+        self.effects.push(Effect::Send {
+            thread,
+            text,
+            attachments,
+        });
+    }
+    fn interrupt(&mut self, thread: String) {
+        self.effects.push(Effect::Interrupt(thread));
+    }
+    fn set_model(&mut self, thread: String, model: Option<String>) {
+        self.effects.push(Effect::SetModel(thread, model));
+    }
+    fn set_effort(&mut self, thread: String, effort: Option<String>) {
+        self.effects.push(Effect::SetEffort(thread, effort));
+    }
+    fn set_mode(&mut self, thread: String, mode: t::PermissionMode) {
+        self.effects.push(Effect::SetMode(thread, mode));
+    }
+    fn answer_permission(&mut self, thread: String, tool_id: String, allow: bool, always: bool) {
+        self.effects.push(Effect::AnswerPermission {
+            thread,
+            tool: tool_id,
+            allow,
+            always,
+        });
+    }
+    fn answer_question(&mut self, thread: String, tool_id: String, answers: Vec<(String, String)>) {
+        self.effects.push(Effect::AnswerQuestion {
+            thread,
+            tool: tool_id,
+            answers,
+        });
+    }
+    fn toggle_expanded(&mut self, thread: String, item: u64) {
+        self.effects.push(Effect::ToggleExpanded(thread, item));
+    }
+    fn pick_files(&mut self, token: String, images_only: bool) {
+        self.effects.push(Effect::PickFiles(token, images_only));
+    }
+    fn import_attachment(&mut self, path: String) -> Result<t::Attachment, String> {
+        attachments::import_file(Path::new(&path))
+            .map(|a| to_wit_attachment(&a))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    // ---- UI ----------------------------------------------------------------------
+
+    fn focus_input(&mut self, id: String) {
+        self.effects.push(Effect::FocusInput(id));
+    }
+    fn set_input_text(&mut self, id: String, text: String) {
+        self.effects.push(Effect::SetInputText(id, text));
+    }
+    fn replace_input_range(&mut self, id: String, start: u32, end: u32, text: String) {
+        self.effects.push(Effect::ReplaceInputRange(id, start, end, text));
+    }
+    fn copy_to_clipboard(&mut self, text: String) {
+        self.effects.push(Effect::Copy(text));
+    }
+    fn open_url(&mut self, url: String) {
+        self.effects.push(Effect::OpenUrl(url));
+    }
+    fn request_render(&mut self) {
+        self.effects.push(Effect::RequestRender);
+    }
+    fn set_timer(&mut self, ms: u32, token: String) {
+        self.effects.push(Effect::SetTimer(ms, token));
+    }
+    fn open_modal(&mut self, panel: String, props: String) {
+        self.effects.push(Effect::OpenModal(panel, props));
+    }
+    fn close_modal(&mut self) {
+        self.effects.push(Effect::CloseModal);
+    }
+
+    // ---- Layout & plugins --------------------------------------------------------
+
+    fn current_layout(&mut self) -> String {
+        let cx = self.app();
+        registry::current_layout(cx).unwrap_or_default()
+    }
+    fn set_layout(&mut self, layout: String) {
+        self.effects.push(Effect::SetLayout(layout));
+    }
+    fn surfaces(&mut self) -> Vec<t::SurfaceRef> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().surfaces()
+    }
+    fn region_panel(&mut self, region: String) -> Option<String> {
+        let cx = self.app();
+        cx.global::<UiConfig>().regions.get(&region).cloned()
+    }
+    fn set_region_panel(&mut self, region: String, panel: Option<String>) {
+        self.effects.push(Effect::SetRegionPanel(region, panel));
+    }
+    fn commands(&mut self) -> Vec<t::CommandRef> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().commands()
+    }
+    fn run_command(&mut self, id: String) {
+        self.effects.push(Effect::RunCommand(id));
+    }
+    fn plugins(&mut self) -> Vec<t::PluginStatus> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().statuses(cx)
+    }
+    fn reload_plugin(&mut self, id: String) {
+        self.effects.push(Effect::ReloadPlugin(id));
+    }
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
+        self.effects.push(Effect::SetPluginEnabled(id, enabled));
+    }
+    fn customize_plugin(&mut self, id: String) {
+        self.effects.push(Effect::CustomizePlugin(id));
+    }
+    fn create_plugin(&mut self, name: String, idea: String) {
+        self.effects.push(Effect::CreatePlugin(name, idea));
+    }
+    fn merge_plugin_update(&mut self, id: String) {
+        self.effects.push(Effect::MergePluginUpdate(id));
+    }
+    fn reset_plugin(&mut self, id: String) {
+        self.effects.push(Effect::ResetPlugin(id));
+    }
+
+    fn toolchain(&mut self) -> t::ToolchainInfo {
+        use super::toolchain::{State, ToolchainStatus};
+        let cx = self.app();
+        let state = cx.try_global::<ToolchainStatus>().map(|s| s.0.clone());
+        match state {
+            Some(State::Ready(tc)) => t::ToolchainInfo {
+                state: t::ToolchainState::Ready,
+                managed: tc.managed,
+                version: tc.version,
+                detail: tc.cargo.display().to_string(),
+            },
+            Some(State::Installing(line)) => t::ToolchainInfo {
+                state: t::ToolchainState::Installing,
+                managed: true,
+                version: String::new(),
+                detail: line,
+            },
+            Some(State::Failed(err)) => t::ToolchainInfo {
+                state: t::ToolchainState::Failed,
+                managed: true,
+                version: String::new(),
+                detail: err,
+            },
+            Some(State::Missing(reason)) => t::ToolchainInfo {
+                state: t::ToolchainState::Missing,
+                managed: false,
+                version: String::new(),
+                detail: reason,
+            },
+            None => t::ToolchainInfo {
+                state: t::ToolchainState::Missing,
+                managed: false,
+                version: String::new(),
+                detail: String::new(),
+            },
+        }
+    }
+    fn install_toolchain(&mut self) {
+        self.effects.push(Effect::InstallToolchain);
+    }
+    fn remove_toolchain(&mut self) {
+        self.effects.push(Effect::RemoveToolchain);
+    }
+
+    // ---- Storage -----------------------------------------------------------------
+
+    fn kv_get(&mut self, key: String) -> Option<String> {
+        self.kv.get(&key).cloned()
+    }
+    fn kv_set(&mut self, key: String, value: Option<String>) {
+        match value {
+            Some(value) => self.kv.insert(key, value),
+            None => self.kv.remove(&key),
+        };
+        self.kv_dirty = true;
+    }
+}
+
+// ---- Conversions ---------------------------------------------------------------------
+
+fn status(status: &ThreadStatus) -> t::ThreadStatus {
+    match status {
+        ThreadStatus::Idle => t::ThreadStatus::Idle,
+        ThreadStatus::Running => t::ThreadStatus::Running,
+    }
+}
+
+pub fn to_wit_mode(mode: PermissionMode) -> t::PermissionMode {
+    match mode {
+        PermissionMode::Auto => t::PermissionMode::Auto,
+        PermissionMode::Ask => t::PermissionMode::Ask,
+        PermissionMode::AcceptEdits => t::PermissionMode::AcceptEdits,
+        PermissionMode::Plan => t::PermissionMode::Plan,
+        PermissionMode::FullAccess => t::PermissionMode::FullAccess,
+    }
+}
+
+pub fn from_wit_mode(mode: t::PermissionMode) -> PermissionMode {
+    match mode {
+        t::PermissionMode::Auto => PermissionMode::Auto,
+        t::PermissionMode::Ask => PermissionMode::Ask,
+        t::PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+        t::PermissionMode::Plan => PermissionMode::Plan,
+        t::PermissionMode::FullAccess => PermissionMode::FullAccess,
+    }
+}
+
+pub fn to_wit_attachment(a: &Attachment) -> t::Attachment {
+    t::Attachment {
+        path: a.path.display().to_string(),
+        media_type: a.media_type.clone(),
+        name: a.name.clone(),
+    }
+}
+
+pub fn from_wit_attachment(a: &t::Attachment) -> Attachment {
+    Attachment {
+        path: PathBuf::from(&a.path),
+        media_type: a.media_type.clone(),
+        name: a.name.clone(),
+    }
+}
+
+fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
+    t::ThreadInfo {
+        id: t.id.clone(),
+        title: t.title.as_ref().map(|s| s.to_string()),
+        cwd: t.cwd.display().to_string(),
+        status: status(&t.status),
+        model: t.model.clone(),
+        model_label: thread::model_label(t.model.as_deref(), cx).to_string(),
+        resolved_model: t.resolved_model.clone(),
+        effort: t.effort.clone(),
+        effort_levels: thread::effort_levels(t.model.as_deref(), cx).unwrap_or_default(),
+        mode: to_wit_mode(t.mode),
+        total_cost: t.total_cost,
+        turn_elapsed_ms: t
+            .turn_started
+            .filter(|_| t.is_running())
+            .map(|s| s.elapsed().as_millis() as u64),
+        context: t.context.as_ref().map(|c| t::ContextUsage {
+            slices: c
+                .categories
+                .iter()
+                .map(|s| t::ContextSlice {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    tokens: s.tokens,
+                    kind: match s.kind {
+                        ContextKind::Used => "used",
+                        ContextKind::Buffer => "buffer",
+                        ContextKind::Free => "free",
+                    }
+                    .into(),
+                })
+                .collect(),
+            total_tokens: c.total_tokens,
+            max_tokens: c.max_tokens,
+            auto_compact_at: c.auto_compact_at,
+            message_parts: c.message_parts.clone(),
+        }),
+        needs_input: t.has_pending_permission(),
+        plugin_source: t.plugin_source.clone(),
+        session_id: t.session_id.clone(),
+    }
+}
+
+/// Seconds east of UTC for the local timezone, right now.
+fn local_utc_offset() -> i32 {
+    let now = crate::store::now_unix() as libc::time_t;
+    // SAFETY: `localtime_r` only writes into the `tm` we pass it.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i32
+    }
+}
+
+fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
+    match kind {
+        ItemKind::User { text, attachments } => t::Item::User((
+            text.clone(),
+            attachments.iter().map(to_wit_attachment).collect(),
+        )),
+        ItemKind::Assistant { text, streaming } => t::Item::Assistant((text.clone(), *streaming)),
+        ItemKind::Thinking {
+            text,
+            streaming,
+            expanded,
+        } => t::Item::Thinking((text.clone(), *streaming, *expanded)),
+        ItemKind::Tool(tool) => {
+            // While streaming, the input is still partial JSON.
+            let input = if tool.input.is_null() && !tool.partial_input.is_empty() {
+                serde_json::from_str(&tool.partial_input).unwrap_or(serde_json::Value::Null)
+            } else {
+                tool.input.clone()
+            };
+            t::Item::Tool(t::ToolItem {
+                id: tool.id.clone(),
+                name: tool.name.clone(),
+                summary: tool_summary(&tool.name, &input, cwd),
+                input: input.to_string(),
+                output: tool.output.as_ref().map(|o| t::ToolOutput {
+                    content: o.content.clone(),
+                    is_error: o.is_error,
+                }),
+                permission_detail: match &tool.permission {
+                    Some(PermissionState::Pending(request)) => request.description.clone(),
+                    _ => None,
+                },
+                can_always_allow: matches!(&tool.permission,
+                    Some(PermissionState::Pending(request)) if !request.suggestions.is_empty()),
+                permission: match &tool.permission {
+                    None => t::PermissionState::None,
+                    Some(PermissionState::Pending(_)) => t::PermissionState::Pending,
+                    Some(PermissionState::Allowed) => t::PermissionState::Allowed,
+                    Some(PermissionState::Denied) => t::PermissionState::Denied,
+                },
+                subagent: tool
+                    .subagent
+                    .iter()
+                    .map(|step| match step {
+                        SubStep::Text(text) => t::SubStep::Text(text.clone()),
+                        SubStep::Tool {
+                            id,
+                            name,
+                            summary,
+                            status,
+                        } => t::SubStep::Tool(t::SubTool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary: summary.clone(),
+                            status: match status {
+                                SubStatus::Running => t::SubStatus::Running,
+                                SubStatus::Done => t::SubStatus::Done,
+                                SubStatus::Failed => t::SubStatus::Failed,
+                            },
+                        }),
+                    })
+                    .collect(),
+                answers: tool.answers.clone(),
+                expanded: tool.expanded,
+            })
+        }
+        ItemKind::TurnEnd { result, turn_cost } => t::Item::TurnEnd(t::TurnEnd {
+            is_error: result.is_error,
+            subtype: result.subtype.clone(),
+            message: result.result.clone(),
+            duration_ms: result.duration_ms,
+            cost: *turn_cost,
+            output_tokens: result.output_tokens,
+        }),
+        ItemKind::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
+    }
+}

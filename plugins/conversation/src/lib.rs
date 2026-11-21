@@ -1,0 +1,1162 @@
+//! The conversation: the thread header and the transcript.
+//!
+//! The transcript is a virtual list whose rows are cached by key, so each
+//! row's key carries everything that changes how it looks: the host's item
+//! revision, whether the thread is running (for tool calls still in flight)
+//! and the revision of any local UI state (question drafts).
+
+use std::collections::{BTreeSet, HashMap};
+
+use hal_sdk::*;
+use hal_sdk::json::Value;
+
+const CONTENT_MAX_W: f32 = 760.;
+/// Subagent steps shown under a collapsed, still-running Agent call.
+const LIVE_SUBAGENT_STEPS: usize = 4;
+const OUTPUT_PREVIEW_LINES: usize = 40;
+
+
+#[derive(Default)]
+struct Conversation {
+    /// In-progress answers to AskUserQuestion cards, keyed by "<thread>|<item>".
+    drafts: HashMap<String, Draft>,
+    /// Source of fresh draft revisions (so row keys never repeat).
+    counter: u64,
+    /// Per "<thread>|<item>": (rev, whether the row depends on the thread
+    /// running). Saves refetching unchanged items on every render.
+    live: HashMap<String, (u64, bool)>,
+}
+persist!(Conversation { drafts, counter });
+
+/// Answers being put together for one AskUserQuestion card.
+#[derive(Default, Clone)]
+struct Draft {
+    /// Per question: chosen option indices (`options.len()` = "Other").
+    selected: Vec<BTreeSet<usize>>,
+    /// Per question: the "Other" free text.
+    other: Vec<String>,
+    rev: u64,
+}
+persist!(Draft { selected, other, rev });
+
+impl Plugin for Conversation {
+    fn manifest(&self) -> Manifest {
+        manifest("hal.conversation", "Conversation")
+            .description("Thread header and transcript")
+            .panel("header", "Thread header")
+            .panel("transcript", "Transcript")
+            .command("interrupt", "Interrupt Claude", Some("escape"))
+            .build()
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        if let Some(saved) = util::restore::<Conversation>(previous) {
+            *self = saved;
+        }
+    }
+
+    fn save_state(&self) -> Option<String> {
+        util::save(self)
+    }
+
+    fn render(&mut self, view: &ViewInfo) -> El {
+        let thread = view_thread(view);
+        match view.surface.as_str() {
+            "header" => header(thread.as_deref()),
+            _ => match thread {
+                Some(thread) => self.transcript(&thread),
+                None => empty_state(None),
+            },
+        }
+    }
+
+    fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
+        let Some((thread, rest)) = key.split_once('|') else {
+            return div();
+        };
+        if rest == "end" {
+            return div().h(24.);
+        }
+        let Some(id) = rest.split(['@', '~', '#']).next().and_then(|s| s.parse::<u64>().ok()) else {
+            return div();
+        };
+        let Some(item) = host::thread_item(thread, id) else {
+            return div();
+        };
+        let content = match item {
+            Item::User((text, attachments)) => user_message(text, &attachments),
+            Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
+            // Thinking that finished without any visible text is just noise.
+            Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
+                return div();
+            }
+            Item::Thinking((text, streaming, expanded)) => thinking(thread, id, text, streaming, expanded),
+            Item::Tool(tool) if tool.name == "AskUserQuestion" => self.question(thread, id, &tool),
+            Item::Tool(tool) => {
+                let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+                tool_call(thread, id, &tool, running)
+            }
+            Item::TurnEnd(end) => turn_end(&end),
+            Item::Notice((text, error)) => notice(text, error),
+        };
+        div()
+            .w_full()
+            .flex_row()
+            .justify_center()
+            .px(24.)
+            .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(content))
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::Command(c) if c == "interrupt" => {
+                if let Some(thread) = host::active_thread()
+                    && host::thread(&thread).is_some_and(|t| t.status == ThreadStatus::Running)
+                {
+                    host::interrupt(&thread);
+                }
+            }
+            UiEvent::Action(a) => self.action(&a),
+            UiEvent::Timer(t) => {
+                if let Some(input) = t.strip_prefix("focus:") {
+                    host::focus_input(input);
+                }
+            }
+            UiEvent::InputChanged(state) => self.other_changed(&state.id, &state.text),
+            UiEvent::InputSubmit(state) => {
+                if let Some((slot, _)) = parse_other_input(&state.id) {
+                    self.other_changed(&state.id, &state.text);
+                    self.submit_question(&slot);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- Transcript ------------------------------------------------------------------
+
+impl Conversation {
+    fn transcript(&mut self, thread: &str) -> El {
+        let items = host::thread_items(thread);
+        if items.is_empty() {
+            return empty_state(host::thread(thread));
+        }
+        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+        let mut keys: Vec<String> = items.iter().map(|k| self.row_key(thread, k, running)).collect();
+        // Breathing room under the last row.
+        keys.push(format!("{thread}|end"));
+        div().size_full().child(list("transcript", keys, true))
+    }
+
+    fn row_key(&mut self, thread: &str, key: &ItemKey, running: bool) -> String {
+        let slot = format!("{thread}|{}", key.id);
+        let live = match self.live.get(&slot) {
+            Some(&(rev, live)) if rev == key.rev => live,
+            _ => {
+                // A tool call without output spins while the thread runs and
+                // goes quiet when it stops, without its own revision changing.
+                let live = matches!(
+                    host::thread_item(thread, key.id),
+                    Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied
+                );
+                self.live.insert(slot.clone(), (key.rev, live));
+                live
+            }
+        };
+        let mut out = format!("{slot}@{}", key.rev);
+        if live {
+            out.push_str(if running { "~r" } else { "~i" });
+        }
+        if let Some(draft) = self.drafts.get(&slot) {
+            out.push_str(&format!("#q{}", draft.rev));
+        }
+        out
+    }
+
+    fn action(&mut self, action: &str) {
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        let mut parts = arg.split('|');
+        let (Some(thread), Some(item)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let Ok(id) = item.parse::<u64>() else { return };
+        let slot = format!("{thread}|{id}");
+        match name {
+            "toggle" => host::toggle_expanded(thread, id),
+            "allow" | "always" | "deny" => {
+                if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
+                    host::answer_permission(thread, &tool.id, name != "deny", name == "always");
+                }
+            }
+            "opt" => {
+                let mut nums = parts.filter_map(|p| p.parse::<usize>().ok());
+                if let (Some(qi), Some(oi)) = (nums.next(), nums.next()) {
+                    self.toggle_option(thread, id, qi, oi);
+                }
+            }
+            "q-submit" => self.submit_question(&slot),
+            "q-skip" => {
+                self.drafts.remove(&slot);
+                if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
+                    host::answer_permission(thread, &tool.id, false, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bump(&mut self, slot: &str) {
+        self.counter += 1;
+        if let Some(draft) = self.drafts.get_mut(slot) {
+            draft.rev = self.counter;
+        }
+    }
+
+    // ---- AskUserQuestion ---------------------------------------------------------
+
+    fn toggle_option(&mut self, thread: &str, id: u64, qi: usize, oi: usize) {
+        let Some(Item::Tool(tool)) = host::thread_item(thread, id) else { return };
+        let questions = questions_of(&parse_input(&tool.input));
+        let Some(q) = questions.get(qi) else { return };
+        let other_ix = q.options.len();
+        let slot = format!("{thread}|{id}");
+        let draft = self.drafts.entry(slot.clone()).or_default();
+        if draft.selected.len() < questions.len() {
+            draft.selected.resize_with(questions.len(), BTreeSet::new);
+            draft.other.resize_with(questions.len(), String::new);
+        }
+        let set = &mut draft.selected[qi];
+        if q.multi {
+            if !set.remove(&oi) {
+                set.insert(oi);
+            }
+        } else {
+            set.clear();
+            set.insert(oi);
+        }
+        // "Other" gets a text field, focused once it exists.
+        if oi == other_ix && set.contains(&oi) {
+            host::set_timer(60, &format!("focus:{}", other_input_id(&slot, qi)));
+        }
+        self.bump(&slot);
+    }
+
+    fn other_changed(&mut self, input: &str, text: &str) {
+        let Some((slot, qi)) = parse_other_input(input) else { return };
+        let Some(draft) = self.drafts.get_mut(&slot) else { return };
+        let Some(other) = draft.other.get_mut(qi) else { return };
+        let was_empty = other.trim().is_empty();
+        *other = text.to_owned();
+        // Only readiness (the Submit button) depends on the text.
+        if was_empty != text.trim().is_empty() {
+            self.bump(&slot);
+        }
+    }
+
+    /// The answers, if every question has one.
+    fn answers(&self, slot: &str, questions: &[Question]) -> Option<Vec<(String, String)>> {
+        let draft = self.drafts.get(slot)?;
+        let mut answers = Vec::new();
+        for (qi, q) in questions.iter().enumerate() {
+            let chosen = draft.selected.get(qi)?;
+            let mut parts: Vec<String> = chosen
+                .iter()
+                .filter_map(|&oi| q.options.get(oi).map(|o| o.0.clone()))
+                .collect();
+            if chosen.contains(&q.options.len()) {
+                let text = draft.other.get(qi).map(|t| t.trim()).unwrap_or("");
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            answers.push((q.question.clone(), parts.join(", ")));
+        }
+        Some(answers)
+    }
+
+    fn submit_question(&mut self, slot: &str) {
+        let Some((thread, id)) = slot.split_once('|') else { return };
+        let Ok(id) = id.parse::<u64>() else { return };
+        let Some(Item::Tool(tool)) = host::thread_item(thread, id) else { return };
+        if tool.permission != PermissionState::Pending {
+            return;
+        }
+        let questions = questions_of(&parse_input(&tool.input));
+        let Some(answers) = self.answers(slot, &questions) else { return };
+        self.drafts.remove(slot);
+        host::answer_question(thread, &tool.id, &answers);
+    }
+
+    fn question(&self, thread: &str, id: u64, tool: &ToolItem) -> El {
+        let questions = questions_of(&parse_input(&tool.input));
+        let pending = tool.permission == PermissionState::Pending;
+
+        // Answered (or skipped): a compact Q → A summary.
+        if !pending {
+            let label = match (&tool.answers, tool.permission) {
+                (Some(_), _) => "You answered",
+                (None, PermissionState::Denied) => "Question skipped",
+                _ => "Claude is asking…",
+            };
+            return div()
+                .flex_col()
+                .gap(4.)
+                .px(8.)
+                .py(4.)
+                .text_sm()
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .text_color("text-muted")
+                        .child(icon("help").size(14.).text_color("text-faint"))
+                        .child(label),
+                )
+                .children(tool.answers.iter().flatten().map(|(q, a)| {
+                    div()
+                        .ml(22.)
+                        .flex_row()
+                        .gap(8.)
+                        .child(div().flex_none().with(Style::MaxW(Length::Fraction(0.5))).text_color("text-faint").child(sel_text(q)))
+                        .child(div().flex_1().min_w_0().text_color("text").child(sel_text(a)))
+                }));
+        }
+
+        let slot = format!("{thread}|{id}");
+        let draft = self.drafts.get(&slot);
+        let mut card = div()
+            .flex_col()
+            .gap(12.)
+            .p(12.)
+            .rounded(12.)
+            .border_1()
+            .border_color(faded("accent", 0.4))
+            .bg("accent-soft")
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .text_sm()
+                    .text_color("text")
+                    .child(icon("help").size(16.).text_color("accent"))
+                    .child(if questions.len() == 1 {
+                        "Claude has a question"
+                    } else {
+                        "Claude has some questions"
+                    }),
+            );
+
+        for (qi, q) in questions.iter().enumerate() {
+            let chosen = draft.and_then(|d| d.selected.get(qi)).cloned().unwrap_or_default();
+            let other_ix = q.options.len();
+            let mut block = div().flex_col().gap(6.).child(
+                div()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(8.)
+                    .when(!q.header.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(6.)
+                                .rounded(4.)
+                                .bg("surface-hover")
+                                .text_xs()
+                                .text_color("text-muted")
+                                .child(q.header.clone()),
+                        )
+                    })
+                    .child(div().text_sm().medium().text_color("text").child(sel_text(&q.question)))
+                    .when(q.multi, |d| d.child(text("choose any").text_xs().text_color("text-faint"))),
+            );
+            let options = q
+                .options
+                .iter()
+                .cloned()
+                .chain(std::iter::once(("Other…".to_owned(), String::new())));
+            for (oi, (label, desc)) in options.enumerate() {
+                let on = chosen.contains(&oi);
+                block = block.child(
+                    div()
+                        .id(format!("q-{slot}-{qi}-{oi}"))
+                        .flex_row()
+                        .items_start()
+                        .gap(8.)
+                        .px(10.)
+                        .py(6.)
+                        .rounded(8.)
+                        .border_1()
+                        .when(on, |d| d.border_color("accent").bg("surface"))
+                        .when(!on, |d| {
+                            d.border_color("border").bg("app-bg").hover(|s| s.bg("surface"))
+                        })
+                        .on_click(action("opt", format!("{slot}|{qi}|{oi}")))
+                        .child(choice_mark(on, q.multi))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .child(div().text_sm().text_color("text").child(label))
+                                .when(!desc.is_empty(), |d| {
+                                    d.child(div().text_xs().text_color("text-faint").child(desc))
+                                }),
+                        ),
+                );
+            }
+            if chosen.contains(&other_ix) {
+                block = block.child(
+                    div()
+                        .px(10.)
+                        .py(6.)
+                        .rounded(8.)
+                        .border_1()
+                        .border_color("border-strong")
+                        .bg("app-bg")
+                        .text_sm()
+                        .text_color("text")
+                        .child(text_input(other_input_id(&slot, qi), "Type your answer…").max_lines(6)),
+                );
+            }
+            card = card.child(block);
+        }
+
+        let ready = self.answers(&slot, &questions).is_some();
+        card.child(
+            div()
+                .flex_row()
+                .justify_end()
+                .gap(8.)
+                .child(ghost_button("Skip").on_click(action("q-skip", &slot)))
+                .child(if ready {
+                    primary_button("Submit").on_click(action("q-submit", &slot))
+                } else {
+                    button("Submit").opacity(0.5).tooltip("Answer every question first")
+                }),
+        )
+    }
+}
+
+// ---- Rows ---------------------------------------------------------------------------
+
+fn user_message(text: String, attachments: &[Attachment]) -> El {
+    div()
+        .flex_col()
+        .items_end()
+        .gap(8.)
+        .pt(16.)
+        .when(!attachments.is_empty(), |d| {
+            d.child(
+                div().flex_row().flex_wrap().justify_end().gap(8.).children(attachments.iter().map(|att| {
+                    image(&att.path)
+                        .object_cover()
+                        .w(240.)
+                        .h(180.)
+                        .rounded(8.)
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color("border")
+                        .bg("code-bg")
+                        .tooltip(att.name.clone())
+                })),
+            )
+        })
+        .when(!text.is_empty(), |d| {
+            d.child(
+                div()
+                    .with(Style::MaxW(Length::Fraction(0.85)))
+                    .px(16.)
+                    .py(10.)
+                    .rounded(16.)
+                    .bg("user-bubble")
+                    .border_1()
+                    .border_color("border")
+                    .text_color("text")
+                    .child(sel_text(text)),
+            )
+        })
+}
+
+fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool) -> El {
+    let has_text = !text.is_empty();
+    let header = div()
+        .id(format!("think-{thread}-{id}"))
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .text_sm()
+        .text_color("text-faint")
+        .hover(|s| s.text_color("text-muted"))
+        .on_click(action("toggle", format!("{thread}|{id}")))
+        .child(icon("sparkle").size(14.))
+        .child(if streaming { "Thinking…" } else { "Thought" })
+        .when(has_text, |d| {
+            d.child(icon(if expanded { "chevron-down" } else { "chevron-right" }).size(12.))
+        })
+        .when(streaming, |d| d.child(spinner()));
+    div()
+        .flex_col()
+        .gap(4.)
+        .py(2.)
+        .child(header)
+        .when(expanded && has_text, |d| {
+            d.child(
+                div()
+                    .ml(20.)
+                    .pl(12.)
+                    .border_l(1.)
+                    .border_color("border")
+                    .text_sm()
+                    .text_color("text-muted")
+                    .child(markdown(text)),
+            )
+        })
+}
+
+fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El {
+    let input = parse_input(&tool.input);
+    let pending = tool.permission == PermissionState::Pending;
+    let denied = tool.permission == PermissionState::Denied;
+    let in_flight = tool.output.is_none() && thread_running && !denied;
+    let slot = format!("{thread}|{id}");
+
+    let status = if pending {
+        Some(pill("Needs approval", "warning", "warning-soft"))
+    } else if denied {
+        Some(pill("Denied", "danger", "danger-soft"))
+    } else if let Some(output) = &tool.output {
+        Some(if output.is_error {
+            icon("x").size(14.).text_color("danger")
+        } else {
+            icon("check").size(14.).text_color("success")
+        })
+    } else if in_flight {
+        Some(spinner())
+    } else {
+        None
+    };
+
+    let steps = tool.subagent.len();
+    let header = div()
+        .id(format!("tool-{slot}"))
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(8.)
+        .py(4.)
+        .rounded(6.)
+        .text_sm()
+        .hover(|s| s.bg("surface"))
+        .on_click(action("toggle", &slot))
+        .child(icon(tool_icon(&tool.name)).size(14.).text_color("text-faint"))
+        .child(div().flex_none().medium().text_color("text-muted").child(tool_display_name(&tool.name)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .mono()
+                .text_size(12.)
+                .text_color("text-faint")
+                .child(tool.summary.clone()),
+        )
+        .when(steps > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(format!("{steps} step{}", plural(steps))),
+            )
+        })
+        .when_some(status, |d, s| d.child(s))
+        .child(
+            icon(if tool.expanded { "chevron-down" } else { "chevron-right" })
+                .size(12.)
+                .text_color("text-faint"),
+        );
+
+    // Subagent activity: everything when expanded, a live tail while running.
+    let subagent = if steps == 0 {
+        None
+    } else if tool.expanded {
+        Some(subagent_steps(&tool.subagent, None))
+    } else if in_flight {
+        Some(subagent_steps(&tool.subagent, Some(LIVE_SUBAGENT_STEPS)))
+    } else {
+        None
+    };
+
+    let details = (tool.expanded || pending).then(|| {
+        let is_agent = matches!(tool.name.as_str(), "Agent" | "Task");
+        div()
+            .flex_col()
+            .gap(8.)
+            .ml(28.)
+            .mt(4.)
+            .when_some(tool_input(&tool.name, &input), |d, el| d.child(el))
+            .when_some(tool.output.as_ref(), |d, output| {
+                d.child(if is_agent && !output.is_error {
+                    // The subagent's final report reads best as markdown.
+                    div()
+                        .px(12.)
+                        .py(8.)
+                        .rounded(8.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .text_sm()
+                        .text_color("text")
+                        .child(markdown(clean_agent_output(&output.content)))
+                } else {
+                    tool_output(&output.content, output.is_error)
+                })
+            })
+    });
+
+    let card = div()
+        .flex_col()
+        .child(header)
+        .when_some(subagent, |d, steps| d.child(div().ml(28.).mt(4.).child(steps)))
+        .when_some(details, |d, details| d.child(details));
+
+    if !pending {
+        return card;
+    }
+    div()
+        .flex_col()
+        .gap(8.)
+        .p(8.)
+        .rounded(12.)
+        .border_1()
+        .border_color(faded("warning", 0.35))
+        .bg("warning-soft")
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(8.)
+                .pt(4.)
+                .text_sm()
+                .text_color("text")
+                .child(icon("shield").size(16.).text_color("warning"))
+                .child(format!("Claude wants to {}", permission_verb(&tool.name))),
+        )
+        .when_some(tool.permission_detail.clone(), |d, detail| {
+            d.child(div().px(8.).text_xs().text_color("text-muted").child(sel_text(detail)))
+        })
+        .child(card)
+        .child(
+            div()
+                .flex_row()
+                .justify_end()
+                .gap(8.)
+                .px(4.)
+                .pb(4.)
+                .child(ghost_button("Deny").on_click(action("deny", &slot)))
+                .when(tool.can_always_allow, |d| {
+                    d.child(
+                        button("Always allow")
+                            .tooltip("Allow, and don't ask again for this in this project")
+                            .on_click(action("always", &slot)),
+                    )
+                })
+                .child(primary_button("Allow").on_click(action("allow", &slot))),
+        )
+}
+
+fn turn_end(end: &TurnEnd) -> El {
+    let label = if end.is_error {
+        match end.subtype.as_str() {
+            "error_max_turns" => "Stopped: max turns",
+            "error_during_execution" => "Interrupted",
+            _ => "Ended with an error",
+        }
+    } else {
+        "Worked"
+    };
+    let mut parts = vec![match end.duration_ms {
+        Some(ms) => format!("{label} for {}", util::format_duration(ms)),
+        None => label.to_owned(),
+    }];
+    if let Some(tokens) = end.output_tokens.filter(|t| *t > 0) {
+        parts.push(format!("{} tokens", util::format_tokens(tokens)));
+    }
+    if let Some(cost) = end.cost.filter(|c| *c > 0.) {
+        parts.push(format!("${cost:.4}"));
+    }
+    div()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .py(8.)
+        .text_xs()
+        .text_color(if end.is_error && end.subtype != "error_during_execution" { "danger" } else { "text-faint" })
+        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        .child(div().flex_none().child(parts.join("  ·  ")))
+        .child(div().flex_1().h(1.).bg("border"))
+}
+
+fn notice(text: String, error: bool) -> El {
+    let color = if error { "danger" } else { "text-muted" };
+    div()
+        .flex_row()
+        .gap(8.)
+        .px(12.)
+        .py(8.)
+        .rounded(8.)
+        .border_1()
+        .when(error, |d| d.border_color(faded("danger", 0.3)).bg("danger-soft"))
+        .when(!error, |d| d.border_color("border").bg("surface"))
+        .text_sm()
+        .child(icon("alert").size(16.).mt(2.).flex_none().text_color(color))
+        .child(div().flex_1().min_w_0().text_color("text").child(sel_text(text)))
+}
+
+fn empty_state(thread: Option<ThreadInfo>) -> El {
+    let subtitle = match &thread {
+        Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
+        None => "Open a folder to start a thread".to_owned(),
+    };
+    div()
+        .size_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(8.)
+        .px(24.)
+        .child(
+            div()
+                .size(40.)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(12.)
+                .bg("accent-soft")
+                .child(icon("sparkle").size(20.).text_color("accent")),
+        )
+        .child(div().mt(8.).text_xl().semibold().text_color("text").child("Let's build"))
+        .child(div().text_sm().text_color("text-muted").child(subtitle))
+}
+
+// ---- Header -----------------------------------------------------------------------
+
+fn header(thread: Option<&str>) -> El {
+    let row = div().h_full().w_full().flex_row().items_center().gap(12.);
+    let Some(info) = thread.and_then(host::thread) else {
+        return row;
+    };
+    let title = info.title.clone().unwrap_or_else(|| "New thread".into());
+    // The friendly name (as in the composer), with the exact model id on hover.
+    let (_, model) = model_name(&info, &host::models());
+    let model_detail = info.resolved_model.clone().unwrap_or_default();
+    let session = info.session_id.as_deref().map(|s| s.chars().take(8).collect::<String>());
+    let running = info.status == ThreadStatus::Running;
+    row.child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
+        .child(
+            div()
+                .flex_none()
+                .px(6.)
+                .py(2.)
+                .rounded(6.)
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .text_xs()
+                .text_color("text-muted")
+                .tooltip(info.cwd.clone())
+                .child(project_name(&info.cwd)),
+        )
+        .when(info.needs_input, |d| {
+            d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+        })
+        .when(running && !info.needs_input, |d| d.child(spinner()))
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(12.)
+                .text_xs()
+                .text_color("text-faint")
+                .when(info.total_cost > 0., |d| d.child(format!("${:.4}", info.total_cost)))
+                .when_some(session, |d, session| {
+                    d.child(div().mono().tooltip("Claude Code session (resumes with --resume)").child(format!("session {session}")))
+                })
+                .when(!model.is_empty(), |d| d.child(div().tooltip(model_detail).child(model))),
+        )
+}
+
+// ---- Tool details -------------------------------------------------------------------
+
+fn mono_block() -> El {
+    div()
+        .px(12.)
+        .py(8.)
+        .rounded(8.)
+        .bg("code-bg")
+        .border_1()
+        .border_color("border")
+        .mono()
+        .text_size(12.)
+        .line_height(1.5)
+        .text_color("text-muted")
+}
+
+/// The interesting part of a tool's input, or `None` when the one-line
+/// summary already says it all.
+fn tool_input(name: &str, input: &Value) -> Option<El> {
+    let s = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
+    Some(match name {
+        "Bash" => mono_block().text_color("text").child(sel_text(format!("$ {}", s("command")))),
+        "Edit" => diff(s("old_string"), s("new_string")),
+        "MultiEdit" => div().flex_col().gap(4.).children(
+            input
+                .get("edits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|e| {
+                    let field = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
+                    diff(field("old_string"), field("new_string"))
+                }),
+        ),
+        "Write" => mono_block().child(sel_text(util::truncate_lines(s("content"), OUTPUT_PREVIEW_LINES))),
+        "TodoWrite" => div().flex_col().gap(2.).text_sm().children(
+            input.get("todos").and_then(Value::as_array).into_iter().flatten().map(|todo| {
+                let field = |k: &str| todo.get(k).and_then(Value::as_str).unwrap_or("");
+                let (mark, color) = match field("status") {
+                    "completed" => ("☑", "text-faint"),
+                    "in_progress" => ("◐", "accent"),
+                    _ => ("☐", "text-muted"),
+                };
+                div()
+                    .flex_row()
+                    .gap(8.)
+                    .text_color(color)
+                    .child(text(mark).flex_none())
+                    .child(div().flex_1().min_w_0().child(sel_text(field("content"))))
+            }),
+        ),
+        "ExitPlanMode" => div()
+            .px(16.)
+            .py(12.)
+            .rounded(8.)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .text_color("text")
+            .child(markdown(s("plan"))),
+        "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent" | "AskUserQuestion" => {
+            return None;
+        }
+        _ if input.is_null() => return None,
+        _ => mono_block().child(sel_text(util::truncate_lines(
+            &input.pretty(),
+            OUTPUT_PREVIEW_LINES,
+        ))),
+    })
+}
+
+fn diff(old: &str, new: &str) -> El {
+    fn lines(text: &str, prefix: &str, bg: &str, fg: &str) -> Vec<El> {
+        let total = text.lines().count();
+        let mut out: Vec<El> = text
+            .lines()
+            .take(OUTPUT_PREVIEW_LINES)
+            .map(|l| div().px(8.).bg(bg).text_color(fg).child(sel_text(format!("{prefix} {l}"))))
+            .collect();
+        if total > OUTPUT_PREVIEW_LINES {
+            out.push(
+                div()
+                    .px(8.)
+                    .text_color("text-faint")
+                    .child(format!("… {} more lines", total - OUTPUT_PREVIEW_LINES)),
+            );
+        }
+        out
+    }
+    div()
+        .flex_col()
+        .py(4.)
+        .rounded(8.)
+        .bg("code-bg")
+        .border_1()
+        .border_color("border")
+        .mono()
+        .text_size(12.)
+        .line_height(1.5)
+        .overflow_hidden()
+        .children(lines(old, "-", "diff-del-bg", "danger"))
+        .children(lines(new, "+", "diff-add-bg", "success"))
+}
+
+fn tool_output(content: &str, is_error: bool) -> El {
+    if content.trim().is_empty() {
+        return div().text_xs().text_color("text-faint").child("(no output)");
+    }
+    mono_block()
+        .when(is_error, |d| d.text_color("danger").border_color(faded("danger", 0.3)))
+        .child(sel_text(util::truncate_lines(content.trim_end(), OUTPUT_PREVIEW_LINES)))
+}
+
+/// The subagent's work, nested under its Agent tool row. With `tail`, only
+/// the last few steps (live progress while collapsed).
+fn subagent_steps(steps: &[SubStep], tail: Option<usize>) -> El {
+    let skip = tail.map_or(0, |n| steps.len().saturating_sub(n));
+    div()
+        .flex_col()
+        .gap(4.)
+        .pl(12.)
+        .border_l(1.)
+        .border_color("border-strong")
+        .when(skip > 0, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(format!("… {skip} earlier step{}", plural(skip))),
+            )
+        })
+        .children(steps.iter().skip(skip).map(|step| match step {
+            SubStep::Text(text) => div()
+                .text_sm()
+                .text_color("text-muted")
+                .child(markdown(util::truncate_lines(text.trim(), 12))),
+            SubStep::Tool(sub) => div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .text_xs()
+                .child(icon(tool_icon(&sub.name)).size(12.).text_color("text-faint"))
+                .child(div().flex_none().text_color("text-muted").child(tool_display_name(&sub.name)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .mono()
+                        .text_color("text-faint")
+                        .child(sub.summary.clone()),
+                )
+                .child(match sub.status {
+                    SubStatus::Running => spinner(),
+                    SubStatus::Done => icon("check").size(12.).text_color("success"),
+                    SubStatus::Failed => icon("x").size(12.).text_color("danger"),
+                }),
+        }))
+}
+
+/// The subagent's own report, without Claude Code's hand-back framing
+/// (preamble, `agentId:` footer, `<usage>` block) and its indentation.
+fn clean_agent_output(content: &str) -> String {
+    let body = content.split_once("The report follows:").map_or(content, |(_, rest)| rest);
+    let body = body.split("\nagentId:").next().unwrap_or(body);
+    let body = body.split("\n<usage>").next().unwrap_or(body);
+    let lines: Vec<&str> = body.lines().collect();
+    let indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|l| l.get(indent..).unwrap_or(l.trim_start()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+// ---- Small components -----------------------------------------------------------------
+
+fn pill(label: &str, fg: &str, bg: &str) -> El {
+    div().flex_none().px(6.).rounded(4.).text_xs().bg(bg).text_color(fg).child(label.to_owned())
+}
+
+fn choice_mark(on: bool, multi: bool) -> El {
+    div()
+        .mt(2.)
+        .size(16.)
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .rounded(if multi { 4. } else { 9999. })
+        .when(on, |d| d.border_color("accent").bg("accent").child(icon("check").size(12.).text_color("app-bg")))
+        .when(!on, |d| d.border_color("border-strong"))
+}
+
+// ---- Helpers ------------------------------------------------------------------------
+
+struct Question {
+    question: String,
+    header: String,
+    multi: bool,
+    /// (label, description)
+    options: Vec<(String, String)>,
+}
+
+fn questions_of(input: &Value) -> Vec<Question> {
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|q| {
+            let s = |k: &str| q.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+            Question {
+                question: s("question"),
+                header: s("header"),
+                multi: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+                options: q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|o| {
+                        let f = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                        (f("label"), f("description"))
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn parse_input(input: &str) -> Value {
+    Value::parse(input).unwrap_or(Value::Null)
+}
+
+/// The "Other" answer field of question `qi` on a card.
+fn other_input_id(slot: &str, qi: usize) -> String {
+    format!("q-other|{slot}|{qi}")
+}
+
+/// Inverse of [`other_input_id`]: (card slot, question index).
+fn parse_other_input(id: &str) -> Option<(String, usize)> {
+    let rest = id.strip_prefix("q-other|")?;
+    let (slot, qi) = rest.rsplit_once('|')?;
+    Some((slot.to_owned(), qi.parse().ok()?))
+}
+
+fn project_name(cwd: &str) -> String {
+    cwd.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(cwd).to_owned()
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "Bash" | "BashOutput" | "KillShell" => "terminal",
+        "Read" | "NotebookRead" => "file",
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "pencil",
+        "Glob" | "Grep" | "ToolSearch" => "search",
+        "WebFetch" | "WebSearch" => "globe",
+        "Task" | "Agent" => "bot",
+        "TodoWrite" | "ExitPlanMode" => "list",
+        _ => "tool",
+    }
+}
+
+/// Short display name; MCP tools are `mcp__server__tool`.
+fn tool_display_name(name: &str) -> String {
+    match name.strip_prefix("mcp__") {
+        Some(rest) => rest.replacen("__", " · ", 1),
+        None => name.to_owned(),
+    }
+}
+
+/// "Claude wants to …" phrasing for permission prompts.
+fn permission_verb(name: &str) -> String {
+    match name {
+        "Bash" => "run a command".into(),
+        "Write" => "create a file".into(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "edit a file".into(),
+        "WebFetch" => "fetch a URL".into(),
+        "WebSearch" => "search the web".into(),
+        "ExitPlanMode" => "start implementing this plan".into(),
+        other => format!("use {}", tool_display_name(other)),
+    }
+}
+
+export_plugin!(Conversation);
+
+// ---- Model name (kept in step with the composer's) ----------------------------------
+
+/// The model a thread runs, always by its exact id and versioned name. A
+/// thread with no model selected runs the CLI default, shown as the model it
+/// resolved to. Returns the exact id (if known) and the display name.
+fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
+    let selected = info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
+    let Some(selected) = selected else {
+        // Before the session reports its model: the catalog's description of
+        // the default starts with the model it stands for ("Opus 5.5 · …").
+        let name = models
+            .iter()
+            .find(|m| m.value == "default")
+            .and_then(|m| m.description.split(" · ").next())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Claude");
+        return (None, name.to_owned());
+    };
+    let bare = selected.split('[').next().unwrap_or(selected);
+    match models.iter().find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare)) {
+        Some(m) => (Some(model_id(m)), m.display_name.clone()),
+        None => (Some(bare.to_owned()), pretty_model_id(bare)),
+    }
+}
+
+/// A catalog entry's exact model id: its value when that's already an id,
+/// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
+fn model_id(m: &ModelInfo) -> String {
+    if m.value.starts_with("claude-") {
+        return m.value.clone();
+    }
+    match family_version(m) {
+        Some((family, version)) => {
+            let version: Vec<String> = version.iter().map(u32::to_string).collect();
+            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
+        }
+        None => m.value.clone(),
+    }
+}
+
+/// "Opus 5.5" → ("Opus", [5, 5]).
+fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
+    let (family, version) = m.display_name.split_once(' ')?;
+    let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
+    Some((family, version?))
+}
+
+/// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
+fn pretty_model_id(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let parts: Vec<&str> = id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
+    let (words, nums): (Vec<&str>, Vec<&str>) = parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let mut name: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .collect();
+    if !nums.is_empty() {
+        name.push(nums.join("."));
+    }
+    if name.is_empty() { id.to_owned() } else { name.join(" ") }
+}

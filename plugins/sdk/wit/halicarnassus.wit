@@ -1,0 +1,610 @@
+// The Halicarnassus plugin contract.
+//
+// Everything you see in the app is drawn by plugins. The native host owns the
+// Claude Code engine (sessions, threads, persistence) and a small set of
+// primitives that are hard to do well from WebAssembly (text editing with IME,
+// selectable markdown, virtualized lists). Plugins compose those primitives
+// into layouts and panels by returning a *view*: a flat list of nodes.
+//
+// A view is a tree stored as a list: each node lists the indices of its
+// children, and the root is the LAST node. (WIT has no recursive types; the
+// Rust SDK's builder hides this.)
+
+package hal:plugin@0.1.0;
+
+interface types {
+    // ---- Styling ------------------------------------------------------------
+
+    /// A theme token (`accent`, `surface`, `text-muted`, …; see the docs) or a
+    /// literal 0xRRGGBBAA color.
+    variant color {
+        token(string),
+        rgba(u32),
+        /// A theme token at an opacity (0–1): soft tints that follow the theme.
+        faded(tuple<string, f32>),
+    }
+
+    variant length {
+        px(f32),
+        /// Fraction of the parent (1.0 = 100%).
+        fraction(f32),
+        auto,
+    }
+
+    enum align { start, center, end, stretch, baseline }
+    enum justify { start, center, end, between, around }
+    enum cursor-style { arrow, pointer, text, resize-col, resize-row }
+    enum weight { light, normal, medium, semibold, bold }
+
+    /// One style property. A node's style is a list of these, applied in order
+    /// (later wins), like a utility-class list.
+    variant style {
+        // Layout
+        flex-row,
+        flex-col,
+        flex-wrap,
+        grow(f32),
+        shrink(f32),
+        gap(f32),
+        items(align),
+        justify(justify),
+        self-align(align),
+        w(length),
+        h(length),
+        min-w(length),
+        min-h(length),
+        max-w(length),
+        max-h(length),
+        // Spacing (px)
+        p(f32), px(f32), py(f32), pt(f32), pr(f32), pb(f32), pl(f32),
+        m(f32), mx(f32), my(f32), mt(f32), mr(f32), mb(f32), ml(f32),
+        // Positioning
+        absolute,
+        relative,
+        top(f32),
+        right(f32),
+        bottom(f32),
+        left(f32),
+        inset(f32),
+        overflow-hidden,
+        /// Scrolls vertically (the node needs an `id`).
+        scroll-y,
+        scroll-x,
+        // Look
+        bg(color),
+        border(f32),
+        border-t(f32),
+        border-r(f32),
+        border-b(f32),
+        border-l(f32),
+        border-color(color),
+        rounded(f32),
+        shadow,
+        opacity(f32),
+        // Text (inherited by descendants)
+        text-color(color),
+        text-size(f32),
+        font-weight(weight),
+        mono,
+        italic,
+        line-height(f32),
+        truncate,
+        text-center,
+        text-right,
+        nowrap,
+        underline,
+        strikethrough,
+        cursor(cursor-style),
+        /// Dragging moves the window; double-click zooms it (custom title bars).
+        window-drag,
+        /// Images: fill the box, cropping instead of letterboxing.
+        object-cover,
+    }
+
+    // ---- Nodes --------------------------------------------------------------
+
+    enum event-kind {
+        click,
+        /// A mouse press anywhere outside this node (close menus).
+        click-outside,
+        right-click,
+        /// Files dragged from Finder were dropped on this node.
+        drop-files,
+        /// The pointer entered or left the node (`action` gets `:in`/`:out`).
+        hover,
+    }
+
+    record handler {
+        event: event-kind,
+        /// Delivered back to you in `ui-event::action`.
+        action: string,
+    }
+
+    record text-spec {
+        content: string,
+        /// Takes part in mouse selection / ⌘C.
+        selectable: bool,
+    }
+
+    record input-spec {
+        /// Plugin-wide identity of the input (keep it stable across renders).
+        id: string,
+        placeholder: string,
+        /// Keystrokes delivered as `input-key` events instead of editing,
+        /// e.g. ["up", "down", "enter", "tab", "escape"] while a popup is open.
+        intercept: list<string>,
+        /// Grow up to this many lines, then scroll.
+        max-lines: u32,
+    }
+
+    record list-spec {
+        /// Identity of the list within the view.
+        id: string,
+        /// One key per row. Rows are rendered lazily with `render-item` and
+        /// cached BY KEY: when a row's content changes, give it a new key
+        /// (the host's item keys already include a revision).
+        items: list<string>,
+        /// Stick to the bottom while new rows arrive (chat transcripts).
+        follow-tail: bool,
+    }
+
+    record slot-spec {
+        /// A region name. The user can assign any panel to a region; if they
+        /// haven't, `fallback` (a qualified panel name `plugin-id/panel`) is used.
+        region: string,
+        fallback: option<string>,
+        /// Passed to the panel as `view-info.props`.
+        props: string,
+    }
+
+    enum overlay-anchor { below-left, below-right, above-left, above-right }
+
+    variant node-kind {
+        /// A box. Use styles for layout.
+        container,
+        text(text-spec),
+        /// GitHub-flavored markdown, rendered natively (selectable, code blocks
+        /// with copy buttons, links).
+        markdown(string),
+        /// A built-in icon by name (see the docs for the list).
+        icon(string),
+        /// An image file on disk.
+        image(string),
+        /// The pulsing activity dot.
+        spinner,
+        /// The native multi-line editor.
+        text-input(input-spec),
+        /// A virtualized, lazily rendered list of rows.
+        %list(list-spec),
+        /// Mount another panel here.
+        slot(slot-spec),
+        /// Children float above everything, anchored to this node.
+        overlay(overlay-anchor),
+    }
+
+    record node {
+        kind: node-kind,
+        /// Stable identity: needed for hover styles, scrolling and animations.
+        id: option<string>,
+        style: list<style>,
+        /// Styles applied while hovered.
+        hover: list<style>,
+        children: list<u32>,
+        on: list<handler>,
+        tooltip: option<string>,
+    }
+
+    // ---- Views & events ------------------------------------------------------
+
+    record view-info {
+        /// Unique per mounted view (a panel mounted twice gets two ids).
+        id: u64,
+        /// The panel or layout name, unqualified.
+        surface: string,
+        /// From the slot that mounted it.
+        props: string,
+    }
+
+    record input-state {
+        id: string,
+        text: string,
+        /// Byte offset of the cursor.
+        cursor: u32,
+    }
+
+    record attachment {
+        path: string,
+        media-type: string,
+        name: string,
+    }
+
+    variant ui-event {
+        /// A handler fired (click, click-outside, right-click, hover).
+        action(string),
+        /// `drop-files` handler: (action, paths).
+        files-dropped(tuple<string, list<string>>),
+        input-changed(input-state),
+        /// Enter pressed (shift-enter inserts a newline).
+        input-submit(input-state),
+        /// An intercepted keystroke: (input, keystroke).
+        input-key(tuple<input-state, string>),
+        /// Images pasted into an input, already imported: (input id, images).
+        input-attachments(tuple<string, list<attachment>>),
+        /// Non-image files pasted into an input (copied in Finder): (input id, paths).
+        input-paths(tuple<string, list<string>>),
+        /// An input gained or lost focus: (input id, focused).
+        input-focus(tuple<string, bool>),
+        /// The user picked files after `pick-files`: (token, paths). Empty if cancelled.
+        files-picked(tuple<string, list<string>>),
+        /// One of your contributed commands ran (keybinding or palette).
+        command(string),
+        /// A `set-timer` fired.
+        timer(string),
+    }
+
+    variant host-event {
+        active-thread-changed(option<string>),
+        turn-started(string),
+        turn-finished(string),
+        thread-created(string),
+        thread-deleted(string),
+        /// The set of loaded plugins (and so panels/commands) changed.
+        plugins-changed,
+    }
+
+    // ---- Manifest ------------------------------------------------------------
+
+    record surface-info {
+        name: string,
+        title: string,
+        description: string,
+    }
+
+    record command-info {
+        name: string,
+        title: string,
+        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p".
+        keys: option<string>,
+    }
+
+    record manifest {
+        /// Reverse-DNS-ish unique id, e.g. "hal.sidebar". Panels are referred to
+        /// as "<id>/<panel>".
+        id: string,
+        name: string,
+        version: string,
+        description: string,
+        panels: list<surface-info>,
+        layouts: list<surface-info>,
+        commands: list<command-info>,
+        /// Theme token overrides: (token, 0xRRGGBBAA). Later plugins win.
+        theme: list<tuple<string, u32>>,
+    }
+
+    // ---- App data ------------------------------------------------------------
+
+    enum thread-status { idle, running }
+    enum permission-mode { auto, ask, accept-edits, plan, full-access }
+
+    record project {
+        path: string,
+        name: string,
+        /// Most recent first.
+        threads: list<string>,
+    }
+
+    record thread-summary {
+        id: string,
+        title: option<string>,
+        cwd: string,
+        status: thread-status,
+        /// Unix seconds.
+        updated-at: u64,
+        /// Waiting on the user (permission prompt or question).
+        needs-input: bool,
+        /// Editing a plugin's source (a Customize thread).
+        plugin-source: option<string>,
+    }
+
+    record context-slice {
+        id: string,
+        name: string,
+        tokens: u64,
+        /// "used", "buffer" or "free".
+        kind: string,
+    }
+
+    record context-usage {
+        slices: list<context-slice>,
+        total-tokens: u64,
+        max-tokens: u64,
+        auto-compact-at: option<u64>,
+        /// What's inside the "messages" slice: tool calls, tool results, … (non-zero only).
+        message-parts: list<tuple<string, u64>>,
+    }
+
+    record thread-info {
+        id: string,
+        title: option<string>,
+        cwd: string,
+        status: thread-status,
+        /// Selected model alias (none = CLI default) and its display name.
+        model: option<string>,
+        model-label: string,
+        /// The concrete model id the CLI reported.
+        resolved-model: option<string>,
+        effort: option<string>,
+        /// Levels the selected model accepts (empty if unknown).
+        effort-levels: list<string>,
+        mode: permission-mode,
+        total-cost: f64,
+        /// Milliseconds since the running turn started.
+        turn-elapsed-ms: option<u64>,
+        context: option<context-usage>,
+        needs-input: bool,
+        plugin-source: option<string>,
+        /// The Claude Code session this thread resumes.
+        session-id: option<string>,
+    }
+
+    record item-key {
+        id: u64,
+        /// Changes whenever the item does.
+        rev: u64,
+    }
+
+    record tool-output {
+        content: string,
+        is-error: bool,
+    }
+
+    enum permission-state { none, pending, allowed, denied }
+    enum sub-status { running, done, failed }
+
+    record sub-tool {
+        id: string,
+        name: string,
+        summary: string,
+        status: sub-status,
+    }
+
+    variant sub-step {
+        text(string),
+        tool(sub-tool),
+    }
+
+    record tool-item {
+        id: string,
+        name: string,
+        /// The tool input as JSON.
+        input: string,
+        /// One-line description (paths relative to the thread's cwd).
+        summary: string,
+        output: option<tool-output>,
+        permission: permission-state,
+        /// The CLI's explanation for a pending permission request, if any.
+        permission-detail: option<string>,
+        /// Whether "always allow" means anything for this request (the CLI
+        /// suggested rules to remember).
+        can-always-allow: bool,
+        /// Agent/Task tools: what the subagent did.
+        subagent: list<sub-step>,
+        /// AskUserQuestion: the answers given, (question, answer).
+        answers: option<list<tuple<string, string>>>,
+        expanded: bool,
+    }
+
+    record turn-end {
+        is-error: bool,
+        subtype: string,
+        message: option<string>,
+        duration-ms: option<u64>,
+        cost: option<f64>,
+        output-tokens: option<u64>,
+    }
+
+    variant item {
+        user(tuple<string, list<attachment>>),
+        /// (text, still streaming)
+        assistant(tuple<string, bool>),
+        /// (text, still streaming, expanded)
+        thinking(tuple<string, bool, bool>),
+        tool(tool-item),
+        turn-end(turn-end),
+        /// (text, is error)
+        notice(tuple<string, bool>),
+    }
+
+    record model-info {
+        value: string,
+        display-name: string,
+        description: string,
+        effort-levels: list<string>,
+    }
+
+    record slash-command {
+        name: string,
+        description: string,
+        argument-hint: string,
+    }
+
+    enum plugin-state { loaded, building, failed, disabled }
+
+    record plugin-status {
+        id: string,
+        name: string,
+        description: string,
+        version: string,
+        state: plugin-state,
+        error: option<string>,
+        /// Has source the host can rebuild (Customize edits it in place).
+        has-source: bool,
+        source-dir: option<string>,
+        /// Shipped with the app (vs. installed or created by the user).
+        builtin: bool,
+        /// A built-in you have your own copy of (made by Customize); the copy
+        /// is what runs, and `source-dir` points at it.
+        customized: bool,
+        /// Your copy doesn't load (`error` says why), so the built-in is
+        /// running in its place until the copy is fixed.
+        paused: bool,
+        /// A newer version of this built-in that couldn't be merged into your
+        /// copy automatically.
+        update: option<plugin-update>,
+    }
+
+    /// See `plugin-status.update`. Clean merges that build are applied
+    /// without asking; this is what's left.
+    record plugin-update {
+        /// Files where your changes and the new version's overlap.
+        conflicts: list<string>,
+        /// The merge was clean but doesn't build (e.g. an API it used changed).
+        build-error: option<string>,
+    }
+
+    enum toolchain-state { ready, missing, installing, failed }
+
+    /// The Rust toolchain plugins are built with.
+    record toolchain-info {
+        state: toolchain-state,
+        /// Halicarnassus's own private copy (vs. the user's Rust).
+        managed: bool,
+        version: string,
+        /// Why it's missing, install progress, or what failed.
+        detail: string,
+    }
+
+    record surface-ref {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        title: string,
+        description: string,
+        is-layout: bool,
+    }
+
+    record command-ref {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        title: string,
+        keys: option<string>,
+        plugin-name: string,
+    }
+}
+
+interface host {
+    use types.{
+        attachment, project, thread-summary, thread-info, item-key, item, model-info,
+        slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
+        toolchain-info,
+    };
+
+    log: func(message: string);
+
+    // ---- Reading app state (always current) ----------------------------------
+    projects: func() -> list<project>;
+    threads: func() -> list<thread-summary>;
+    active-thread: func() -> option<string>;
+    thread: func(id: string) -> option<thread-info>;
+    /// Cheap: ids + revisions only. Fetch content with `thread-item`.
+    thread-items: func(thread: string) -> list<item-key>;
+    thread-item: func(thread: string, item: u64) -> option<item>;
+    models: func() -> list<model-info>;
+    cli-version: func() -> option<string>;
+    slash-commands: func(cwd: string) -> list<slash-command>;
+    /// Fuzzy file search in a project (respects .gitignore). Relative paths.
+    search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
+    /// Unix seconds.
+    now: func() -> u64;
+    /// The local timezone's offset from UTC in seconds (now + offset = local time).
+    utc-offset: func() -> s32;
+
+    // ---- Acting on threads (applied right after your call returns) -----------
+    select-thread: func(id: string);
+    /// In the given project (or the active thread's), reusing an empty thread.
+    new-thread: func(cwd: option<string>);
+    delete-thread: func(id: string);
+    /// Ask for a folder and start a thread in it.
+    open-folder: func();
+    send: func(thread: string, text: string, attachments: list<attachment>);
+    interrupt: func(thread: string);
+    set-model: func(thread: string, model: option<string>);
+    set-effort: func(thread: string, effort: option<string>);
+    set-mode: func(thread: string, mode: permission-mode);
+    /// Answer a pending permission prompt on tool `tool-id`.
+    answer-permission: func(thread: string, tool-id: string, allow: bool, always: bool);
+    answer-question: func(thread: string, tool-id: string, answers: list<tuple<string, string>>);
+    /// Toggle the persisted expanded state of a tool call or thinking block.
+    toggle-expanded: func(thread: string, item: u64);
+    /// Show a file picker; the result arrives as `ui-event::files-picked(token, paths)`.
+    pick-files: func(token: string, images-only: bool);
+    /// Copy a file into app storage as an attachment (images only).
+    import-attachment: func(path: string) -> result<attachment, string>;
+
+    // ---- UI ------------------------------------------------------------------
+    focus-input: func(id: string);
+    set-input-text: func(id: string, text: string);
+    /// Replace a byte range of an input's text; the cursor lands after it.
+    replace-input-range: func(id: string, start: u32, end: u32, text: string);
+    copy-to-clipboard: func(text: string);
+    open-url: func(url: string);
+    /// Re-render all your views.
+    request-render: func();
+    /// Fire `ui-event::timer(token)` after `ms` milliseconds.
+    set-timer: func(ms: u32, token: string);
+    /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything.
+    open-modal: func(panel: string, props: string);
+    close-modal: func();
+
+    // ---- Layout & plugins -----------------------------------------------------
+    current-layout: func() -> string;
+    set-layout: func(layout: string);
+    surfaces: func() -> list<surface-ref>;
+    /// Which panel the user put in a region (none = the layout's fallback).
+    region-panel: func(region: string) -> option<string>;
+    set-region-panel: func(region: string, panel: option<string>);
+    commands: func() -> list<command-ref>;
+    run-command: func(id: string);
+    plugins: func() -> list<plugin-status>;
+    reload-plugin: func(id: string);
+    set-plugin-enabled: func(id: string, enabled: bool);
+    /// Open a Claude thread working on this plugin's source (copying a built-in
+    /// plugin into the user's plugin folder first). Edits hot-reload.
+    customize-plugin: func(id: string);
+    /// Scaffold a new plugin from the template and open a Claude thread on it.
+    create-plugin: func(name: string, idea: string);
+    /// Merge the pending update of a customized built-in into your copy with
+    /// Claude: writes the merge (conflict markers included) into the copy,
+    /// keeps a backup, and opens a Claude thread to finish it.
+    merge-plugin-update: func(id: string);
+    /// Stop using your copy of a built-in (it's moved to a backup folder) and
+    /// go back to the built-in.
+    reset-plugin: func(id: string);
+
+    /// The toolchain used to build plugins from source.
+    toolchain: func() -> toolchain-info;
+    /// Install Halicarnassus's private toolchain (minimal Rust + the wasm
+    /// target, ~425 MB on disk, in the app's data folder; no Xcode or admin).
+    install-toolchain: func();
+    /// Remove the private toolchain.
+    remove-toolchain: func();
+
+    // ---- Storage (per plugin, persisted) --------------------------------------
+    kv-get: func(key: string) -> option<string>;
+    kv-set: func(key: string, value: option<string>);
+}
+
+world plugin {
+    use types.{manifest, node, view-info, ui-event, host-event};
+    import host;
+
+    export manifest: func() -> manifest;
+    /// Called once after loading. `previous` is what `save-state` returned
+    /// before a hot reload, so a rebuilt plugin picks up where it left off.
+    export init: func(previous: option<string>);
+    export render: func(view: view-info) -> list<node>;
+    /// Render one row of a `list` node.
+    export render-item: func(view: view-info, %list: string, key: string) -> list<node>;
+    export handle: func(view: option<view-info>, event: ui-event);
+    export on-host-event: func(event: host-event);
+    export save-state: func() -> option<string>;
+}

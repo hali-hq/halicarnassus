@@ -1,0 +1,72 @@
+//! User choices about the plugin UI: the active layout, which panel goes in
+//! which region, and disabled plugins. Saved to `ui.json` in the data dir.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::{App, Global};
+use serde::{Deserialize, Serialize};
+
+use crate::store;
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Qualified layout name ("hal.layouts/classic").
+    #[serde(default)]
+    pub layout: Option<String>,
+    /// Region → qualified panel name.
+    #[serde(default)]
+    pub regions: BTreeMap<String, String>,
+    /// Plugin ids the user switched off.
+    #[serde(default)]
+    pub disabled: BTreeSet<String>,
+}
+
+impl Global for UiConfig {}
+
+fn path() -> std::path::PathBuf {
+    store::data_dir().join("ui.json")
+}
+
+pub fn load() -> UiConfig {
+    std::fs::read(path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Change the config and save it.
+pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
+    let mut config = cx.global::<UiConfig>().clone();
+    f(&mut config);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&config) {
+        let _ = std::fs::create_dir_all(store::data_dir());
+        let _ = std::fs::write(path(), bytes);
+    }
+    cx.set_global(config);
+}
+
+/// Per-plugin key-value storage (`kv-get`/`kv-set`).
+pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
+    std::fs::read(kv_path(plugin_key))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) {
+    let path = kv_path(plugin_id);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(kv) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn kv_path(plugin_id: &str) -> std::path::PathBuf {
+    let safe: String = plugin_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    store::data_dir().join("plugin-data").join(format!("{safe}.json"))
+}

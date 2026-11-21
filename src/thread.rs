@@ -1,0 +1,1194 @@
+//! A conversation thread: the transcript model plus its Claude Code process.
+//!
+//! The transcript is an append-only list of items. Streaming deltas mutate the
+//! last few items in place; `dirty_from` records the lowest index touched since
+//! the view last synced so the virtualized list only re-measures what changed.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use futures::StreamExt;
+use gpui::{App, Context, EventEmitter, Global, SharedString, Task};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    attachments::{self, Attachment},
+    claude::{
+        CONTEXT_USAGE_REQUEST, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
+        PermissionRequest, SessionConfig,
+        protocol::{self, BlockKind, ContentBlock, Delta, TurnResult},
+    },
+    project,
+    store::{self, ThreadSnapshot, ThreadSnapshotRef},
+};
+
+/// Models reported by the CLI, shared app-wide once any session initializes.
+#[derive(Default)]
+pub struct ModelCatalog {
+    pub models: Vec<ModelInfo>,
+    pub cli_version: Option<String>,
+}
+
+impl Global for ModelCatalog {}
+
+pub fn model_label(value: Option<&str>, cx: &App) -> SharedString {
+    let Some(value) = value else {
+        return "Default model".into();
+    };
+    cx.try_global::<ModelCatalog>()
+        .and_then(|c| c.models.iter().find(|m| m.value == value))
+        .map(|m| m.display_name.clone().into())
+        .unwrap_or_else(|| value.to_owned().into())
+}
+
+/// Effort levels the given model accepts, per the CLI's model list.
+/// `None` means the catalog hasn't loaded or doesn't know the model.
+pub fn effort_levels(model: Option<&str>, cx: &App) -> Option<Vec<String>> {
+    let value = model.unwrap_or("default");
+    cx.try_global::<ModelCatalog>()?
+        .models
+        .iter()
+        .find(|m| m.value == value)
+        .map(|m| m.effort_levels.clone())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ThreadStatus {
+    Idle,
+    /// A turn is in flight.
+    Running,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum PermissionState {
+    Pending(PermissionRequest),
+    Allowed,
+    Denied,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON as it streams in; parsed into `input` once complete.
+    #[serde(skip)]
+    pub partial_input: String,
+    pub input: Value,
+    pub output: Option<ToolOutput>,
+    pub permission: Option<PermissionState>,
+    /// For Agent/Task tools: what the subagent did, in order.
+    #[serde(default)]
+    pub subagent: Vec<SubStep>,
+    /// For AskUserQuestion: the answers the user gave (question → answer).
+    #[serde(default)]
+    pub answers: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+/// One step of a subagent's work, nested under its parent Agent tool call.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SubStep {
+    Text(String),
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        status: SubStatus,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SubStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ItemKind {
+    User {
+        text: String,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
+    },
+    Assistant {
+        text: String,
+        streaming: bool,
+    },
+    Thinking {
+        text: String,
+        streaming: bool,
+        expanded: bool,
+    },
+    Tool(Box<ToolCall>),
+    TurnEnd {
+        result: TurnResult,
+        turn_cost: Option<f64>,
+    },
+    Notice {
+        text: String,
+        error: bool,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub id: u64,
+    pub kind: ItemKind,
+}
+
+pub enum ThreadEvent {
+    /// The thread's title, status or settings changed (sidebar should refresh).
+    MetadataChanged,
+    /// The user picked a permission mode (remembered for new threads).
+    ModeChosen(PermissionMode),
+}
+
+impl EventEmitter<ThreadEvent> for Thread {}
+
+pub struct Thread {
+    /// Stable id; also the file name it's saved under.
+    pub id: String,
+    pub title: Option<SharedString>,
+    pub cwd: PathBuf,
+    /// Selected model alias; `None` means the CLI default.
+    pub model: Option<String>,
+    /// Selected effort level; `None` means the CLI default.
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+    /// Mode to return to once a plan is approved.
+    mode_before_plan: Option<PermissionMode>,
+    pub items: Vec<Item>,
+    pub status: ThreadStatus,
+    pub session_id: Option<String>,
+    /// The concrete model the CLI reported for the current session.
+    pub resolved_model: Option<String>,
+    pub turn_started: Option<Instant>,
+    pub total_cost: f64,
+    /// Editing this plugin's source (a Customize thread): gets the plugin
+    /// authoring system prompt.
+    pub plugin_source: Option<String>,
+    pub created_at: u64,
+    /// Last activity (unix seconds), for sidebar ordering and ages.
+    pub updated_at: u64,
+    /// Latest context-window breakdown reported by the CLI.
+    pub context: Option<ContextUsage>,
+    context_poll: ContextPoll,
+
+    next_item_id: u64,
+    dirty_from: Option<usize>,
+    /// Changed since last saved to disk.
+    persist_dirty: bool,
+
+    session: Option<ClaudeSession>,
+    /// Bumped on every spawn so events from a dead process are ignored.
+    generation: u64,
+    /// Cumulative cost reported by the current process (resets on respawn).
+    process_cost: f64,
+    stderr_tail: VecDeque<String>,
+
+    // Streaming bookkeeping for the current assistant message.
+    current_message: String,
+    block_items: HashMap<usize, usize>,
+    /// Items created by streaming, per message id, so the authoritative
+    /// `assistant` message can be matched back to them.
+    streamed: HashMap<String, Vec<(StreamedKind, usize, bool)>>,
+
+    _events: Option<Task<()>>,
+    _ticker: Option<Task<()>>,
+}
+
+/// Bookkeeping for `get_context_usage` requests.
+#[derive(Default)]
+struct ContextPoll {
+    /// A request is outstanding (sent at this time).
+    in_flight: Option<Instant>,
+    /// Something changed while a request was outstanding: ask again after it.
+    stale: bool,
+    last_update: Option<Instant>,
+    /// The CLI rejected the request; stop asking for this process.
+    unsupported: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamedKind {
+    Text,
+    Thinking,
+}
+
+impl Thread {
+    pub fn new(
+        cwd: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: PermissionMode,
+    ) -> Self {
+        let now = store::now_unix();
+        Thread {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: None,
+            cwd,
+            model,
+            effort,
+            mode,
+            mode_before_plan: None,
+            items: Vec::new(),
+            status: ThreadStatus::Idle,
+            session_id: None,
+            resolved_model: None,
+            turn_started: None,
+            total_cost: 0.,
+            plugin_source: None,
+            created_at: now,
+            updated_at: now,
+            context: None,
+            context_poll: ContextPoll::default(),
+            next_item_id: 0,
+            dirty_from: None,
+            persist_dirty: false,
+            session: None,
+            generation: 0,
+            process_cost: 0.,
+            stderr_tail: VecDeque::new(),
+            current_message: String::new(),
+            block_items: HashMap::new(),
+            streamed: HashMap::new(),
+            _events: None,
+            _ticker: None,
+        }
+    }
+
+    /// Restore a saved thread. The Claude Code session is resumed lazily on
+    /// the next message via `--resume`.
+    pub fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
+        let mut thread = Thread::new(snapshot.cwd, snapshot.model, snapshot.effort, snapshot.mode);
+        thread.id = snapshot.id;
+        thread.title = snapshot.title.map(Into::into);
+        thread.session_id = snapshot.session_id;
+        thread.total_cost = snapshot.total_cost;
+        thread.created_at = snapshot.created_at;
+        thread.plugin_source = snapshot.plugin_source;
+        thread.updated_at = snapshot.updated_at;
+        thread.context = snapshot.context;
+        thread.items = snapshot.items;
+        // Anything mid-flight when the app quit is over now.
+        for item in &mut thread.items {
+            match &mut item.kind {
+                ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
+                    *streaming = false
+                }
+                ItemKind::Tool(tool) => {
+                    if matches!(tool.permission, Some(PermissionState::Pending(_))) {
+                        tool.permission = Some(PermissionState::Denied);
+                    }
+                    for step in &mut tool.subagent {
+                        if let SubStep::Tool { status, .. } = step
+                            && *status == SubStatus::Running
+                        {
+                            *status = SubStatus::Failed;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        thread
+    }
+
+    pub fn snapshot(&self) -> ThreadSnapshotRef<'_> {
+        ThreadSnapshotRef {
+            id: &self.id,
+            title: self.title.as_deref(),
+            cwd: &self.cwd,
+            model: self.model.as_deref(),
+            effort: self.effort.as_deref(),
+            mode: self.mode,
+            session_id: self.session_id.as_deref(),
+            total_cost: self.total_cost,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            plugin_source: self.plugin_source.as_deref(),
+            context: self.context.as_ref(),
+            items: &self.items,
+        }
+    }
+
+    pub fn set_plugin_source(&mut self, plugin: Option<String>, cx: &mut Context<Self>) {
+        if self.plugin_source != plugin {
+            self.plugin_source = plugin;
+            self.persist_dirty = true;
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
+    }
+
+    /// Whether the thread changed since the last save (and reset the flag).
+    pub fn take_persist_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.persist_dirty)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == ThreadStatus::Running
+    }
+
+    pub fn has_pending_permission(&self) -> bool {
+        self.items.iter().rev().take(50).any(|item| {
+            matches!(&item.kind, ItemKind::Tool(tool)
+                if matches!(tool.permission, Some(PermissionState::Pending(_))))
+        })
+    }
+
+    /// Returns the lowest item index changed since the last call.
+    pub fn take_dirty(&mut self) -> Option<usize> {
+        self.dirty_from.take()
+    }
+
+    fn mark_dirty(&mut self, ix: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(ix, |d| d.min(ix)));
+        self.persist_dirty = true;
+    }
+
+    fn push(&mut self, kind: ItemKind) -> usize {
+        let ix = self.items.len();
+        self.items.push(Item {
+            id: self.next_item_id,
+            kind,
+        });
+        self.next_item_id += 1;
+        self.mark_dirty(ix);
+        ix
+    }
+
+    fn notice(&mut self, text: impl Into<String>, error: bool) {
+        self.push(ItemKind::Notice {
+            text: text.into(),
+            error,
+        });
+    }
+
+    // ---- User actions -----------------------------------------------------
+
+    pub fn send(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        if (text.is_empty() && attachments.is_empty()) || self.is_running() {
+            return;
+        }
+        if self.title.is_none() {
+            let title = if text.is_empty() { "Image" } else { &text };
+            self.title = Some(make_title(title).into());
+        }
+        self.updated_at = store::now_unix();
+
+        // Images first, then the text — the order the API docs recommend.
+        let mut content = Vec::new();
+        for attachment in &attachments {
+            match attachments::base64_contents(attachment) {
+                Ok(data) => content.push(protocol::image_block(&attachment.media_type, data)),
+                Err(err) => {
+                    self.notice(format!("{err:#}"), true);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if !text.is_empty() {
+            content.push(protocol::text_block(&text));
+        }
+        self.push(ItemKind::User { text, attachments });
+
+        if self.session.is_none()
+            && let Err(err) = self.start_session(cx)
+        {
+            self.notice(format!("{err:#}"), true);
+            cx.emit(ThreadEvent::MetadataChanged);
+            cx.notify();
+            return;
+        }
+
+        let result = self
+            .session
+            .as_ref()
+            .map(|s| s.send_user_content(content))
+            .unwrap_or(Ok(()));
+        match result {
+            Ok(()) => self.set_running(true, cx),
+            Err(err) => {
+                self.notice(format!("Failed to send message: {err:#}"), true);
+                self.session = None;
+            }
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            return;
+        }
+        // Withdraw any prompt the user hasn't answered; the CLI cancels it too.
+        self.resolve_pending_permissions(false);
+        if let Some(session) = &self.session
+            && let Err(err) = session.interrupt()
+        {
+            self.notice(format!("Interrupt failed: {err:#}"), true);
+        }
+        cx.notify();
+    }
+
+    pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        if self.model == model {
+            return;
+        }
+        self.model = model;
+        self.persist_dirty = true;
+        if let Some(session) = &self.session {
+            let value = self.model.as_deref().unwrap_or("default");
+            if let Err(err) = session.set_model(value) {
+                self.notice(format!("Couldn't switch model: {err:#}"), true);
+            }
+        }
+        // The window size depends on the model.
+        self.refresh_context();
+        // Drop an effort level the new model doesn't accept.
+        if let Some(effort) = &self.effort
+            && let Some(levels) = effort_levels(self.model.as_deref(), cx)
+            && !levels.contains(effort)
+        {
+            self.set_effort(None, cx);
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    pub fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        if self.effort == effort {
+            return;
+        }
+        self.effort = effort;
+        self.persist_dirty = true;
+        if let Some(session) = &self.session
+            && let Err(err) = session.set_effort(self.effort.as_deref())
+        {
+            self.notice(format!("Couldn't change effort: {err:#}"), true);
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        if mode == PermissionMode::Plan {
+            self.mode_before_plan = Some(self.mode);
+        }
+        self.mode = mode;
+        self.persist_dirty = true;
+        if let Some(session) = &self.session
+            && let Err(err) = session.set_permission_mode(mode)
+        {
+            self.notice(format!("Couldn't switch permission mode: {err:#}"), true);
+        }
+        cx.emit(ThreadEvent::ModeChosen(mode));
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Answer a pending permission prompt on the tool at `item_ix`.
+    pub fn answer_permission(
+        &mut self,
+        item_ix: usize,
+        allow: bool,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Item {
+            kind: ItemKind::Tool(tool),
+            ..
+        }) = self.items.get_mut(item_ix)
+        else {
+            return;
+        };
+        let Some(PermissionState::Pending(request)) = tool.permission.take() else {
+            return;
+        };
+        let result = match &self.session {
+            Some(session) if allow => session.allow(&request, remember),
+            Some(session) => session.deny(&request),
+            None => Ok(()),
+        };
+        tool.permission = Some(if allow {
+            PermissionState::Allowed
+        } else {
+            PermissionState::Denied
+        });
+        // Approving a plan leaves plan mode: go back to where the user was.
+        if allow && request.tool_name == "ExitPlanMode" && self.mode == PermissionMode::Plan {
+            let next = self.mode_before_plan.take().unwrap_or(PermissionMode::Auto);
+            self.mode = next;
+            self.persist_dirty = true;
+            if let Some(session) = &self.session {
+                let _ = session.set_permission_mode(next);
+            }
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
+        self.mark_dirty(item_ix);
+        if let Err(err) = result {
+            self.notice(format!("Couldn't deliver permission answer: {err:#}"), true);
+        }
+        cx.notify();
+    }
+
+    /// Answer a pending AskUserQuestion with `(question, answer)` pairs.
+    pub fn answer_question(
+        &mut self,
+        item_ix: usize,
+        answers: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Item {
+            kind: ItemKind::Tool(tool),
+            ..
+        }) = self.items.get_mut(item_ix)
+        else {
+            return;
+        };
+        let Some(PermissionState::Pending(request)) = tool.permission.take() else {
+            return;
+        };
+        let mut input = request.input.clone();
+        if let Some(obj) = input.as_object_mut() {
+            obj.insert(
+                "answers".into(),
+                Value::Object(
+                    answers
+                        .iter()
+                        .map(|(q, a)| (q.clone(), Value::String(a.clone())))
+                        .collect(),
+                ),
+            );
+        }
+        let result = match &self.session {
+            Some(session) => session.allow_with_input(&request, &input),
+            None => Ok(()),
+        };
+        tool.permission = Some(PermissionState::Allowed);
+        tool.answers = Some(answers);
+        self.mark_dirty(item_ix);
+        if let Err(err) = result {
+            self.notice(format!("Couldn't deliver your answer: {err:#}"), true);
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Dev hook: approve every pending permission prompt once.
+    pub fn dev_approve_all(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<usize> = (0..self.items.len())
+            .filter(|&ix| {
+                matches!(&self.items[ix].kind,
+                    ItemKind::Tool(t) if matches!(t.permission, Some(PermissionState::Pending(_))))
+            })
+            .collect();
+        for ix in pending {
+            self.answer_permission(ix, true, false, cx);
+        }
+    }
+
+    /// Dev hook: expand every tool call.
+    pub fn dev_expand_tools(&mut self, cx: &mut Context<Self>) {
+        for ix in 0..self.items.len() {
+            if let ItemKind::Tool(tool) = &mut self.items[ix].kind {
+                tool.expanded = true;
+                self.mark_dirty(ix);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_expanded(&mut self, item_ix: usize, cx: &mut Context<Self>) {
+        match self.items.get_mut(item_ix).map(|i| &mut i.kind) {
+            Some(ItemKind::Tool(tool)) => tool.expanded = !tool.expanded,
+            Some(ItemKind::Thinking { expanded, .. }) => *expanded = !*expanded,
+            _ => return,
+        }
+        self.mark_dirty(item_ix);
+        cx.notify();
+    }
+
+    // ---- Session plumbing -------------------------------------------------
+
+    fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let config = SessionConfig {
+            cwd: self.cwd.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            permission_mode: self.mode,
+            resume: self.session_id.clone(),
+            append_system_prompt: self
+                .plugin_source
+                .as_deref()
+                .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
+            plugin_dirs: crate::plugins::skill::plugin_dir()
+                .exists()
+                .then(crate::plugins::skill::plugin_dir)
+                .into_iter()
+                .collect(),
+            env: vec![(
+                "HAL_SOCKET".into(),
+                crate::plugins::cli::socket_path().display().to_string(),
+            )],
+        };
+        let (session, mut events) = ClaudeSession::spawn(&config)?;
+        self.generation += 1;
+        self.process_cost = 0.;
+        self.context_poll = ContextPoll::default();
+        self.stderr_tail.clear();
+        let generation = self.generation;
+
+        self._events = Some(cx.spawn(async move |this, cx| {
+            while let Some(first) = events.next().await {
+                // Drain whatever else is queued so a burst of deltas costs one update.
+                let mut batch = vec![first];
+                while batch.len() < 256 {
+                    match events.try_recv() {
+                        Ok(event) => batch.push(event),
+                        Err(_) => break,
+                    }
+                }
+                let alive = this.update(cx, |thread, cx| {
+                    for event in batch {
+                        thread.handle_event(generation, event, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+        self.session = Some(session);
+        Ok(())
+    }
+
+    /// Ask the CLI for a fresh context breakdown (coalesced: at most one
+    /// request outstanding, plus one follow-up if asked again meanwhile).
+    fn refresh_context(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.context_poll.unsupported {
+            return;
+        }
+        // A response can go missing (e.g. the process restarted); don't wait forever.
+        if self
+            .context_poll
+            .in_flight
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            self.context_poll.stale = true;
+            return;
+        }
+        if session.request_context_usage().is_ok() {
+            self.context_poll.in_flight = Some(Instant::now());
+        }
+    }
+
+    fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if running {
+            self.status = ThreadStatus::Running;
+            self.turn_started = Some(Instant::now());
+            // Tick once a second so the elapsed-time indicator stays live.
+            self._ticker = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            self.status = ThreadStatus::Idle;
+            self.turn_started = None;
+            self._ticker = None;
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+    }
+
+    fn handle_event(&mut self, generation: u64, event: ClaudeEvent, cx: &mut Context<Self>) {
+        if generation != self.generation {
+            return;
+        }
+        match event {
+            ClaudeEvent::Initialized {
+                models,
+                commands,
+                version,
+            } => {
+                project::set_commands(&self.cwd, commands, cx);
+                self.refresh_context();
+                if !models.is_empty() {
+                    cx.set_global(ModelCatalog {
+                        models,
+                        cli_version: version,
+                    });
+                }
+            }
+            ClaudeEvent::SystemInit {
+                session_id,
+                model,
+                permission_mode,
+            } => {
+                if self.session_id.as_deref() != Some(&session_id) {
+                    self.persist_dirty = true;
+                }
+                self.session_id = Some(session_id);
+                self.resolved_model = model;
+                // The CLI is the source of truth (e.g. it leaves plan mode itself).
+                if let Some(mode) = permission_mode.as_deref().and_then(PermissionMode::from_cli)
+                    && mode != self.mode
+                {
+                    self.mode = mode;
+                    cx.emit(ThreadEvent::MetadataChanged);
+                }
+            }
+            ClaudeEvent::MessageStart { message_id } => {
+                self.current_message = message_id;
+                self.block_items.clear();
+            }
+            ClaudeEvent::BlockStart { index, kind } => self.block_start(index, kind),
+            ClaudeEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
+            ClaudeEvent::BlockStop { index } => self.block_stop(index),
+            ClaudeEvent::Assistant {
+                message_id,
+                parent_tool_use_id,
+                blocks,
+            } => match parent_tool_use_id {
+                Some(parent) => self.subagent_activity(&parent, &blocks),
+                None => {
+                    self.assistant_message(&message_id, blocks);
+                    // Keep the meter moving during long turns, without
+                    // asking after every single message.
+                    if self
+                        .context_poll
+                        .last_update
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+                    {
+                        self.refresh_context();
+                    }
+                }
+            },
+            ClaudeEvent::ToolResults {
+                parent_tool_use_id: None,
+                results,
+            } => {
+                for result in results {
+                    if let Some(ix) = self.find_tool(&result.tool_use_id)
+                        && let ItemKind::Tool(tool) = &mut self.items[ix].kind
+                    {
+                        tool.output = Some(ToolOutput {
+                            content: result.content,
+                            is_error: result.is_error,
+                        });
+                        self.mark_dirty(ix);
+                    }
+                }
+            }
+            ClaudeEvent::ToolResults {
+                parent_tool_use_id: Some(parent),
+                results,
+            } => self.subagent_results(&parent, results),
+            ClaudeEvent::PermissionRequest(request) => {
+                self.permission_request(request);
+                cx.emit(ThreadEvent::MetadataChanged);
+            }
+            ClaudeEvent::ControlCancelled { request_id } => {
+                for ix in 0..self.items.len() {
+                    if let ItemKind::Tool(tool) = &mut self.items[ix].kind
+                        && matches!(&tool.permission, Some(PermissionState::Pending(r)) if r.request_id == request_id)
+                    {
+                        tool.permission = Some(PermissionState::Denied);
+                        self.mark_dirty(ix);
+                    }
+                }
+            }
+            ClaudeEvent::ControlError { request_id, error } => {
+                if request_id.starts_with(CONTEXT_USAGE_REQUEST) {
+                    // Older CLIs don't support it: just go without the meter.
+                    self.context_poll.in_flight = None;
+                    self.context_poll.unsupported = true;
+                } else {
+                    self.notice(format!("Claude Code rejected `{request_id}`: {error}"), true);
+                }
+            }
+            ClaudeEvent::ContextUsage(usage) => {
+                self.context_poll.in_flight = None;
+                self.context_poll.last_update = Some(Instant::now());
+                if self.context.as_ref() != Some(&usage) {
+                    self.context = Some(usage);
+                    self.persist_dirty = true;
+                }
+                if std::mem::take(&mut self.context_poll.stale) {
+                    self.refresh_context();
+                }
+            }
+            ClaudeEvent::Result(result) => {
+                self.finish_streaming();
+                let turn_cost = result.cost_usd.map(|total| {
+                    let turn = (total - self.process_cost).max(0.);
+                    self.process_cost = total;
+                    self.total_cost += turn;
+                    turn
+                });
+                if result.is_error
+                    && let Some(text) = result.result.clone().filter(|t| !t.is_empty())
+                {
+                    self.notice(text, true);
+                }
+                self.updated_at = store::now_unix();
+                self.push(ItemKind::TurnEnd { result, turn_cost });
+                self.resolve_pending_permissions(false);
+                self.set_running(false, cx);
+                self.refresh_context();
+            }
+            ClaudeEvent::Stderr(line) => {
+                if self.stderr_tail.len() >= 20 {
+                    self.stderr_tail.pop_front();
+                }
+                self.stderr_tail.push_back(line);
+            }
+            ClaudeEvent::Exited { code } => {
+                self.session = None;
+                self._events = None;
+                self.finish_streaming();
+                self.resolve_pending_permissions(false);
+                let was_running = self.is_running();
+                if was_running || code.is_some_and(|c| c != 0) {
+                    let mut text = format!(
+                        "Claude Code exited unexpectedly{}.",
+                        code.map(|c| format!(" (code {c})")).unwrap_or_default()
+                    );
+                    if !self.stderr_tail.is_empty() {
+                        text.push_str("\n\n");
+                        text.push_str(&Vec::from(self.stderr_tail.clone()).join("\n"));
+                    }
+                    if self.session_id.is_some() {
+                        text.push_str("\n\nSending another message will resume the session.");
+                    }
+                    self.notice(text, true);
+                }
+                if was_running {
+                    self.set_running(false, cx);
+                }
+            }
+        }
+    }
+
+    fn block_start(&mut self, index: usize, kind: BlockKind) {
+        let msg = self.current_message.clone();
+        let ix = match kind {
+            BlockKind::Text => {
+                let ix = self.push(ItemKind::Assistant {
+                    text: String::new(),
+                    streaming: true,
+                });
+                self.streamed
+                    .entry(msg)
+                    .or_default()
+                    .push((StreamedKind::Text, ix, false));
+                ix
+            }
+            BlockKind::Thinking => {
+                let ix = self.push(ItemKind::Thinking {
+                    text: String::new(),
+                    streaming: true,
+                    expanded: false,
+                });
+                self.streamed
+                    .entry(msg)
+                    .or_default()
+                    .push((StreamedKind::Thinking, ix, false));
+                ix
+            }
+            BlockKind::ToolUse { id, name } => match self.find_tool(&id) {
+                Some(ix) => ix,
+                None => self.push(ItemKind::Tool(Box::new(ToolCall::new(id, name, Value::Null)))),
+            },
+            BlockKind::Other => return,
+        };
+        self.block_items.insert(index, ix);
+    }
+
+    fn block_delta(&mut self, index: usize, delta: Delta) {
+        let Some(&ix) = self.block_items.get(&index) else {
+            return;
+        };
+        match (&mut self.items[ix].kind, delta) {
+            (ItemKind::Assistant { text, .. }, Delta::Text(chunk)) => text.push_str(&chunk),
+            (ItemKind::Thinking { text, .. }, Delta::Thinking(chunk)) => text.push_str(&chunk),
+            (ItemKind::Tool(tool), Delta::InputJson(chunk)) => tool.partial_input.push_str(&chunk),
+            _ => return,
+        }
+        self.mark_dirty(ix);
+    }
+
+    fn block_stop(&mut self, index: usize) {
+        let Some(ix) = self.block_items.remove(&index) else {
+            return;
+        };
+        match &mut self.items[ix].kind {
+            ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
+                *streaming = false
+            }
+            ItemKind::Tool(tool) => {
+                if tool.input.is_null()
+                    && let Ok(input) = serde_json::from_str(&tool.partial_input)
+                {
+                    tool.input = input;
+                }
+            }
+            _ => {}
+        }
+        self.mark_dirty(ix);
+    }
+
+    /// Reconcile a complete assistant message with what was streamed.
+    fn assistant_message(&mut self, message_id: &str, blocks: Vec<ContentBlock>) {
+        for block in blocks {
+            match block {
+                ContentBlock::ToolUse { id, name, input } => match self.find_tool(&id) {
+                    Some(ix) => {
+                        if let ItemKind::Tool(tool) = &mut self.items[ix].kind {
+                            tool.input = input;
+                        }
+                        self.mark_dirty(ix);
+                    }
+                    None => {
+                        self.push(ItemKind::Tool(Box::new(ToolCall::new(id, name, input))));
+                    }
+                },
+                ContentBlock::Text(text) => {
+                    self.reconcile_streamed(message_id, StreamedKind::Text, text)
+                }
+                ContentBlock::Thinking(text) => {
+                    self.reconcile_streamed(message_id, StreamedKind::Thinking, text)
+                }
+            }
+        }
+    }
+
+    fn reconcile_streamed(&mut self, message_id: &str, kind: StreamedKind, text: String) {
+        let entries = self.streamed.entry(message_id.to_owned()).or_default();
+        // Already reconciled (the CLI may repeat earlier blocks)?
+        let duplicate = entries.iter().any(|&(k, ix, done)| {
+            done && k == kind
+                && matches!(&self.items[ix].kind,
+                    ItemKind::Assistant { text: t, .. } | ItemKind::Thinking { text: t, .. } if *t == text)
+        });
+        if duplicate {
+            return;
+        }
+        let slot = entries
+            .iter_mut()
+            .find(|(k, _, done)| *k == kind && !*done)
+            .map(|entry| {
+                entry.2 = true;
+                entry.1
+            });
+        match slot {
+            Some(ix) => {
+                match &mut self.items[ix].kind {
+                    ItemKind::Assistant {
+                        text: t, streaming, ..
+                    }
+                    | ItemKind::Thinking {
+                        text: t, streaming, ..
+                    } => {
+                        // Thinking may arrive redacted in the final message; keep the stream.
+                        if !text.is_empty() {
+                            *t = text;
+                        }
+                        *streaming = false;
+                    }
+                    _ => {}
+                }
+                self.mark_dirty(ix);
+            }
+            None if text.trim().is_empty() => {}
+            None => {
+                let item = match kind {
+                    StreamedKind::Text => ItemKind::Assistant {
+                        text,
+                        streaming: false,
+                    },
+                    StreamedKind::Thinking => ItemKind::Thinking {
+                        text,
+                        streaming: false,
+                        expanded: false,
+                    },
+                };
+                let ix = self.push(item);
+                self.streamed
+                    .entry(message_id.to_owned())
+                    .or_default()
+                    .push((kind, ix, true));
+            }
+        }
+    }
+
+    fn subagent_activity(&mut self, parent: &str, blocks: &[ContentBlock]) {
+        let Some(ix) = self.find_tool(parent) else {
+            return;
+        };
+        let cwd = self.cwd.clone();
+        let ItemKind::Tool(tool) = &mut self.items[ix].kind else {
+            return;
+        };
+        for block in blocks {
+            match block {
+                ContentBlock::Text(text) if !text.trim().is_empty() => {
+                    tool.subagent.push(SubStep::Text(text.clone()))
+                }
+                ContentBlock::ToolUse { id, name, input } => {
+                    if tool
+                        .subagent
+                        .iter()
+                        .any(|s| matches!(s, SubStep::Tool { id: existing, .. } if existing == id))
+                    {
+                        continue;
+                    }
+                    tool.subagent.push(SubStep::Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        summary: crate::ui::tool_summary(name, input, &cwd),
+                        status: SubStatus::Running,
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.mark_dirty(ix);
+    }
+
+    fn subagent_results(&mut self, parent: &str, results: Vec<protocol::ToolResult>) {
+        let Some(ix) = self.find_tool(parent) else {
+            return;
+        };
+        let ItemKind::Tool(tool) = &mut self.items[ix].kind else {
+            return;
+        };
+        for result in results {
+            for step in &mut tool.subagent {
+                if let SubStep::Tool { id, status, .. } = step
+                    && *id == result.tool_use_id
+                {
+                    *status = if result.is_error {
+                        SubStatus::Failed
+                    } else {
+                        SubStatus::Done
+                    };
+                }
+            }
+        }
+        self.mark_dirty(ix);
+    }
+
+    fn permission_request(&mut self, request: PermissionRequest) {
+        let ix = request
+            .tool_use_id
+            .as_deref()
+            .and_then(|id| self.find_tool(id))
+            .unwrap_or_else(|| {
+                let id = request.tool_use_id.clone().unwrap_or_default();
+                self.push(ItemKind::Tool(Box::new(ToolCall::new(
+                    id,
+                    request.tool_name.clone(),
+                    request.input.clone(),
+                ))))
+            });
+        if let ItemKind::Tool(tool) = &mut self.items[ix].kind {
+            if tool.input.is_null() {
+                tool.input = request.input.clone();
+            }
+            tool.permission = Some(PermissionState::Pending(request));
+        }
+        self.mark_dirty(ix);
+    }
+
+    fn resolve_pending_permissions(&mut self, allowed: bool) {
+        for ix in 0..self.items.len() {
+            if let ItemKind::Tool(tool) = &mut self.items[ix].kind
+                && matches!(tool.permission, Some(PermissionState::Pending(_)))
+            {
+                tool.permission = Some(if allowed {
+                    PermissionState::Allowed
+                } else {
+                    PermissionState::Denied
+                });
+                self.mark_dirty(ix);
+            }
+        }
+    }
+
+    fn finish_streaming(&mut self) {
+        for (_, ix) in std::mem::take(&mut self.block_items) {
+            if let ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } =
+                &mut self.items[ix].kind
+            {
+                *streaming = false;
+                self.mark_dirty(ix);
+            }
+        }
+        self.streamed.clear();
+    }
+
+    /// Index of the item with this id (ids ascend with position).
+    pub fn item_index(&self, id: u64) -> Option<usize> {
+        self.items.binary_search_by_key(&id, |item| item.id).ok()
+    }
+
+    pub fn find_tool(&self, id: &str) -> Option<usize> {
+        if id.is_empty() {
+            return None;
+        }
+        self.items
+            .iter()
+            .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
+    }
+}
+
+impl ToolCall {
+    fn new(id: String, name: String, input: Value) -> Self {
+        ToolCall {
+            id,
+            name,
+            partial_input: String::new(),
+            input,
+            output: None,
+            permission: None,
+            subagent: Vec::new(),
+            answers: None,
+            expanded: false,
+        }
+    }
+}
+
+fn make_title(text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let mut title: String = first_line.chars().take(48).collect();
+    if first_line.chars().count() > 48 {
+        title.push('…');
+    }
+    title
+}

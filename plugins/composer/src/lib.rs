@@ -1,0 +1,1242 @@
+//! The message composer: the input card under the transcript, with `@file`
+//! and `/command` completion, image attachments, and the toolbar (model and
+//! effort, permission mode, context-window meter, send/stop).
+//!
+//! Several composers can be mounted at once (split layout); everything that
+//! isn't the draft text itself (which lives in the host's input) is kept per
+//! thread. The input id is `composer:<thread-id>` — other plugins rely on it.
+
+use std::collections::HashMap;
+
+use hal_sdk::*;
+
+const ID: &str = "hal.composer";
+const CONTENT_MAX_W: f32 = 780.;
+const PLACEHOLDER: &str = "Ask Claude anything — @ to mention files, / for commands";
+/// Completion candidates fetched per query.
+const MAX_ITEMS: usize = 50;
+/// Completion rows shown at once (the window follows the selection).
+const VISIBLE_ITEMS: usize = 9;
+/// Keys the input hands to us while the completion popup is open.
+const COMPLETION_KEYS: &[&str] = &["up", "down", "enter", "tab", "escape", "ctrl-n", "ctrl-p"];
+/// Retries while a project's file index / command list is still loading.
+const MAX_RETRIES: u32 = 12;
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+const MODES: [(PermissionMode, &str, &str); 5] = [
+    (PermissionMode::Auto, "Auto", "Routine actions run; a safety check blocks risky ones"),
+    (PermissionMode::Ask, "Ask first", "Approve each edit and command"),
+    (PermissionMode::AcceptEdits, "Accept edits", "Edits run automatically; commands still ask"),
+    (PermissionMode::Plan, "Plan", "Read-only research, then propose a plan"),
+    (PermissionMode::FullAccess, "Full access", "Never ask — Claude runs everything"),
+];
+
+// ---- State ---------------------------------------------------------------------
+
+#[derive(Default)]
+struct Composer {
+    threads: HashMap<String, ThreadState>,
+    /// The open toolbar menu, and the thread whose composer it belongs to.
+    menu: Option<(String, Menu)>,
+    /// A one-second re-render timer is pending (for the "Working for Ns" line).
+    tick_pending: bool,
+}
+persist!(Composer { threads });
+
+#[derive(Default)]
+struct ThreadState {
+    /// Images waiting to be sent with the next message.
+    attachments: Vec<Att>,
+    /// Mirror of the host input (from `input-changed`).
+    text: String,
+    cursor: usize,
+    completion: Option<Completion>,
+    /// Start of a trigger the user dismissed with Escape (don't reopen it).
+    dismissed: Option<usize>,
+    retries: u32,
+    retry_pending: bool,
+    /// Attachment chip under the pointer (shows its remove button).
+    hovered_attachment: Option<usize>,
+    /// The input has keyboard focus (the card border lights up).
+    focused: bool,
+}
+persist!(ThreadState { attachments, text, cursor });
+
+#[derive(Clone, Default)]
+struct Att {
+    path: String,
+    media_type: String,
+    name: String,
+}
+persist!(Att { path, media_type, name });
+
+impl From<Attachment> for Att {
+    fn from(a: Attachment) -> Self {
+        Att { path: a.path, media_type: a.media_type, name: a.name }
+    }
+}
+
+impl From<&Att> for Attachment {
+    fn from(a: &Att) -> Self {
+        Attachment { path: a.path.clone(), media_type: a.media_type.clone(), name: a.name.clone() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Model,
+    Mode,
+    Context,
+}
+
+impl Menu {
+    fn parse(s: &str) -> Option<Menu> {
+        match s {
+            "model" => Some(Menu::Model),
+            "mode" => Some(Menu::Mode),
+            "context" => Some(Menu::Context),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionKind {
+    File,
+    Command,
+}
+
+struct CompletionItem {
+    label: String,
+    detail: String,
+    /// Replaces the trigger + query.
+    insert: String,
+}
+
+struct Completion {
+    kind: CompletionKind,
+    /// Byte range of trigger + query in the input text.
+    start: usize,
+    end: usize,
+    query: String,
+    items: Vec<CompletionItem>,
+    selected: usize,
+    /// First visible row.
+    top: usize,
+}
+
+impl Completion {
+    fn select(&mut self, ix: usize) {
+        self.selected = ix.min(self.items.len().saturating_sub(1));
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + VISIBLE_ITEMS {
+            self.top = self.selected + 1 - VISIBLE_ITEMS;
+        }
+    }
+}
+
+fn input_id(thread: &str) -> String {
+    format!("composer:{thread}")
+}
+
+// ---- Plugin ----------------------------------------------------------------------
+
+impl Plugin for Composer {
+    fn manifest(&self) -> Manifest {
+        manifest(ID, "Composer")
+            .description("Write messages to Claude: @files, /commands, images, model and mode")
+            .panel("composer", "Composer")
+            .command("focus", "Focus composer", Some("cmd-l"))
+            .build()
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        if let Some(saved) = util::restore::<Composer>(previous) {
+            *self = saved;
+        }
+    }
+
+    fn save_state(&self) -> Option<String> {
+        util::save(self)
+    }
+
+    fn render(&mut self, view: &ViewInfo) -> El {
+        let Some(thread) = view_thread(view) else { return div() };
+        let Some(info) = host::thread(&thread) else { return div() };
+        let running = info.status == ThreadStatus::Running;
+        if running && !self.tick_pending {
+            self.tick_pending = true;
+            host::set_timer(1000, "tick");
+        }
+        div()
+            .w_full()
+            .flex_row()
+            .justify_center()
+            .px(24.)
+            .pb(20.)
+            .pt(4.)
+            .child(self.composer(&thread, &info))
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::InputChanged(state) => {
+                let Some(thread) = state.id.strip_prefix("composer:") else { return };
+                let st = self.threads.entry(thread.to_owned()).or_default();
+                st.text = state.text;
+                st.cursor = state.cursor as usize;
+                self.update_completion(thread);
+            }
+            UiEvent::InputSubmit(state) => {
+                if let Some(thread) = state.id.strip_prefix("composer:") {
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    st.text = state.text;
+                    st.cursor = state.cursor as usize;
+                    self.submit(thread);
+                }
+            }
+            UiEvent::InputKey((state, key)) => {
+                if let Some(thread) = state.id.strip_prefix("composer:") {
+                    self.on_key(thread, &key);
+                }
+            }
+            UiEvent::InputAttachments((id, attachments)) => {
+                if let Some(thread) = id.strip_prefix("composer:") {
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    st.attachments.extend(attachments.into_iter().map(Att::from));
+                }
+            }
+            UiEvent::InputPaths((id, paths)) => {
+                // Files copied in Finder and pasted: non-images become @mentions.
+                if let Some(thread) = id.strip_prefix("composer:") {
+                    self.attach_paths(thread, paths);
+                }
+            }
+            UiEvent::InputFocus((id, focused)) => {
+                if let Some(thread) = id.strip_prefix("composer:") {
+                    self.threads.entry(thread.to_owned()).or_default().focused = focused;
+                }
+            }
+            UiEvent::FilesPicked((token, paths)) => {
+                if let Some(thread) = token.strip_prefix("attach:") {
+                    self.attach_paths(thread, paths);
+                    host::focus_input(&input_id(thread));
+                }
+            }
+            UiEvent::FilesDropped((action, paths)) => {
+                if let Some(thread) = action.strip_prefix("drop:") {
+                    self.attach_paths(thread, paths);
+                }
+            }
+            UiEvent::Command(c) if c == "focus" => {
+                if let Some(thread) = host::active_thread() {
+                    host::focus_input(&input_id(&thread));
+                }
+            }
+            UiEvent::Timer(token) => {
+                if token == "tick" {
+                    self.tick_pending = false;
+                } else if let Some(thread) = token.strip_prefix("complete:") {
+                    if let Some(st) = self.threads.get_mut(thread) {
+                        st.retry_pending = false;
+                    }
+                    self.update_completion(thread);
+                }
+            }
+            UiEvent::Action(a) => self.on_action(&a),
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::ThreadDeleted(id) = event {
+            self.threads.remove(&id);
+            if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
+                self.menu = None;
+            }
+        }
+    }
+}
+
+// ---- Events ------------------------------------------------------------------------
+
+impl Composer {
+    fn on_action(&mut self, action: &str) {
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        match name {
+            "send" => self.submit(arg),
+            "stop" => host::interrupt(arg),
+            "focus" => host::focus_input(&input_id(arg)),
+            "attach" => host::pick_files(&format!("attach:{arg}"), true),
+            "menu" => {
+                // "menu:<which>:<thread>"
+                let Some((which, thread)) = arg.split_once(':') else { return };
+                let Some(menu) = Menu::parse(which) else { return };
+                let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
+                self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
+            }
+            "close-menu" => self.menu = None,
+            "model" => {
+                if let Some((thread, _)) = self.menu.take() {
+                    let model = (!arg.is_empty() && arg != "default").then_some(arg);
+                    host::set_model(&thread, model);
+                }
+            }
+            "effort" => {
+                if let Some((thread, _)) = self.menu.take() {
+                    host::set_effort(&thread, (!arg.is_empty()).then_some(arg));
+                }
+            }
+            "mode" => {
+                if let Some((thread, _)) = self.menu.take()
+                    && let Some((mode, _, _)) = arg.parse::<usize>().ok().and_then(|i| MODES.get(i))
+                {
+                    host::set_mode(&thread, *mode);
+                }
+            }
+            "pick" => {
+                // "pick:<ix>:<thread>"
+                if let Some((ix, thread)) = arg.split_once(':')
+                    && let Ok(ix) = ix.parse()
+                {
+                    self.accept_completion(thread, ix);
+                }
+            }
+            "remove-attachment" => {
+                if let Some((ix, thread)) = arg.split_once(':')
+                    && let Ok(ix) = ix.parse::<usize>()
+                    && let Some(st) = self.threads.get_mut(thread)
+                    && ix < st.attachments.len()
+                {
+                    st.attachments.remove(ix);
+                    st.hovered_attachment = None;
+                }
+            }
+            "hover-attachment" => {
+                // "hover-attachment:<ix>:<thread>:in|out"
+                let Some((rest, edge)) = arg.rsplit_once(':') else { return };
+                let Some((ix, thread)) = rest.split_once(':') else { return };
+                let Ok(ix) = ix.parse::<usize>() else { return };
+                let st = self.threads.entry(thread.to_owned()).or_default();
+                if edge == "in" {
+                    st.hovered_attachment = Some(ix);
+                } else if st.hovered_attachment == Some(ix) {
+                    st.hovered_attachment = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, thread: &str, key: &str) {
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        let Some(c) = st.completion.as_mut() else {
+            // Escape with a menu open (and no popup): close the menu.
+            if key == "escape" {
+                self.menu = None;
+            }
+            return;
+        };
+        let len = c.items.len();
+        match key {
+            "up" | "ctrl-p" => c.select((c.selected + len - 1) % len),
+            "down" | "ctrl-n" => c.select((c.selected + 1) % len),
+            "enter" | "tab" => {
+                let ix = c.selected;
+                self.accept_completion(thread, ix);
+            }
+            "escape" => {
+                st.dismissed = Some(c.start);
+                st.completion = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self, thread: &str) {
+        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+        if running {
+            return;
+        }
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        if st.text.trim().is_empty() && st.attachments.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut st.text);
+        let attachments: Vec<Attachment> = st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
+        st.cursor = 0;
+        st.completion = None;
+        st.dismissed = None;
+        st.hovered_attachment = None;
+        host::send(thread, &text, &attachments);
+        host::set_input_text(&input_id(thread), "");
+    }
+
+    /// Dropped files: images become attachments, anything else an `@mention`.
+    fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
+        let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        let mut mentions = String::new();
+        for path in paths {
+            if is_image(&path) {
+                match host::import_attachment(&path) {
+                    Ok(att) => {
+                        st.attachments.push(att.into());
+                        continue;
+                    }
+                    Err(err) => host::log(&format!("couldn't attach {path}: {err}")),
+                }
+            }
+            mentions.push_str(&mention(relative_to(&path, &cwd)));
+        }
+        if !mentions.is_empty() {
+            let mut at = st.cursor.min(st.text.len());
+            while !st.text.is_char_boundary(at) {
+                at -= 1;
+            }
+            host::replace_input_range(&input_id(thread), at as u32, at as u32, &mentions);
+        }
+        host::focus_input(&input_id(thread));
+    }
+
+    // ---- Completion ------------------------------------------------------------------
+
+    /// Recompute the popup from the input's text and cursor.
+    fn update_completion(&mut self, thread: &str) {
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        let Some((kind, start, end, query)) = detect(&st.text, st.cursor) else {
+            st.dismissed = None;
+            st.completion = None;
+            st.retries = 0;
+            return;
+        };
+        if st.dismissed == Some(start) {
+            return;
+        }
+        let Some(cwd) = host::thread(thread).map(|t| t.cwd) else { return };
+        let items = completion_items(kind, &query, &cwd);
+        if items.is_empty() {
+            st.completion = None;
+            // The project's file index or command list may still be loading.
+            if st.retries < MAX_RETRIES && !st.retry_pending {
+                st.retries += 1;
+                st.retry_pending = true;
+                host::set_timer(250, &action("complete", thread));
+            }
+            return;
+        }
+        st.retries = 0;
+        let selected = match &st.completion {
+            Some(c) if c.kind == kind && c.query == query => c.selected,
+            _ => 0,
+        };
+        let mut completion = Completion { kind, start, end, query, items, selected: 0, top: 0 };
+        completion.select(selected);
+        st.completion = Some(completion);
+    }
+
+    fn accept_completion(&mut self, thread: &str, ix: usize) {
+        let Some(st) = self.threads.get_mut(thread) else { return };
+        let Some(c) = st.completion.take() else { return };
+        let Some(item) = c.items.get(ix) else { return };
+        let id = input_id(thread);
+        host::replace_input_range(&id, c.start as u32, c.end as u32, &item.insert);
+        host::focus_input(&id);
+    }
+}
+
+/// Find an active `/command` (at the very start) or `@mention` ending at the
+/// cursor: (kind, start, end, query).
+fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, String)> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &text[..cursor];
+    if let Some(rest) = before.strip_prefix('/')
+        && !rest.contains(char::is_whitespace)
+    {
+        return Some((CompletionKind::Command, 0, cursor, rest.to_owned()));
+    }
+    let at = before.rfind('@')?;
+    let query = &before[at + 1..];
+    if query.contains(char::is_whitespace) {
+        return None;
+    }
+    // `@` must start a word (so emails like a@b.com don't trigger).
+    let starts_word = before[..at].chars().next_back().is_none_or(char::is_whitespace);
+    starts_word.then(|| (CompletionKind::File, at, cursor, query.to_owned()))
+}
+
+fn completion_items(kind: CompletionKind, query: &str, cwd: &str) -> Vec<CompletionItem> {
+    match kind {
+        CompletionKind::File => host::search_files(cwd, query, MAX_ITEMS as u32)
+            .into_iter()
+            .map(|path| {
+                let (dir, name) = match path.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+                    None => (String::new(), path.clone()),
+                };
+                CompletionItem { label: name, detail: dir, insert: mention(&path) }
+            })
+            .collect(),
+        CompletionKind::Command => {
+            let commands = host::slash_commands(cwd);
+            let mut scored: Vec<(i32, &SlashCommand)> = commands
+                .iter()
+                .filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c)))
+                .collect();
+            // Prefix matches first, then by score.
+            scored.sort_by(|a, b| {
+                let pa = a.1.name.starts_with(query);
+                let pb = b.1.name.starts_with(query);
+                pb.cmp(&pa).then(b.0.cmp(&a.0)).then_with(|| a.1.name.cmp(&b.1.name))
+            });
+            scored
+                .into_iter()
+                .take(MAX_ITEMS)
+                .map(|(_, c)| {
+                    let detail = if c.argument_hint.is_empty() {
+                        c.description.clone()
+                    } else {
+                        format!("{}  {}", c.argument_hint, c.description)
+                    };
+                    CompletionItem {
+                        label: format!("/{}", c.name),
+                        detail,
+                        insert: format!("/{} ", c.name),
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn mention(path: &str) -> String {
+    if path.contains(' ') { format!("@\"{path}\" ") } else { format!("@{path} ") }
+}
+
+fn relative_to<'a>(path: &'a str, cwd: &str) -> &'a str {
+    let cwd = cwd.trim_end_matches('/');
+    if cwd.is_empty() {
+        return path;
+    }
+    path.strip_prefix(cwd).and_then(|p| p.strip_prefix('/')).unwrap_or(path)
+}
+
+fn is_image(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+// ---- Rendering ---------------------------------------------------------------------------
+
+impl Composer {
+    fn composer(&self, thread: &str, info: &ThreadInfo) -> El {
+        let empty = ThreadState::default();
+        let st = self.threads.get(thread).unwrap_or(&empty);
+        let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
+        let running = info.status == ThreadStatus::Running;
+        let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
+
+        let intercept: &[&str] = if st.completion.is_some() {
+            COMPLETION_KEYS
+        } else if open.is_some() {
+            &["escape"]
+        } else {
+            &[]
+        };
+
+        let (_, model_label) = model_name(info, &host::models());
+        let model = match &info.effort {
+            Some(effort) => format!("{model_label} · {}", effort_label(effort)),
+            None => model_label,
+        };
+        let (_, mode_label, _) = MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
+        let mode_color = match info.mode {
+            PermissionMode::FullAccess => "warning",
+            PermissionMode::Plan => "info",
+            _ => "text-muted",
+        };
+
+        let send = if running {
+            div()
+                .size(32.)
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg("surface-hover")
+                .border_1()
+                .border_color("border-strong")
+                .hover(|s| s.bg("border-strong"))
+                .tooltip("Stop (esc)")
+                .on_click(action("stop", thread))
+                .child(icon("stop").size(14.).text_color("text"))
+        } else {
+            div()
+                .size(32.)
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(if has_content { "accent" } else { "surface-hover" })
+                .when(has_content, |d| d.hover(|s| s.bg("accent-hover")).on_click(action("send", thread)))
+                .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
+        };
+
+        let toolbar = div()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .child(
+                div()
+                    .p(4.)
+                    .rounded(6.)
+                    .text_color("text-faint")
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .tooltip("Attach images (or paste / drop them)")
+                    .on_click(action("attach", thread))
+                    .child(icon("paperclip").size(16.)),
+            )
+            .child(menu_trigger(thread, Menu::Model, open, "sparkle", model, "text-muted", self.model_menu(info)))
+            .child(menu_trigger(
+                thread,
+                Menu::Mode,
+                open,
+                "shield",
+                (*mode_label).to_owned(),
+                mode_color,
+                mode_menu(info),
+            ))
+            .child(div().flex_1())
+            .when_some(info.context.as_ref(), |d, usage| d.child(context_meter(thread, usage, open)))
+            .child(send);
+
+        let card = div()
+            .id(format!("composer-card-{thread}"))
+            .flex_col()
+            .gap(8.)
+            .p(12.)
+            .rounded(16.)
+            .bg("surface")
+            .border_1()
+            .border_color(if st.focused { "border-strong" } else { "border" })
+            .hover(|s| s.border_color("border-strong"))
+            .shadow()
+            .on_drop(action("drop", thread))
+            .on_click(action("focus", thread))
+            .cursor_text()
+            .when(!st.attachments.is_empty(), |d| d.child(attachments(thread, st)))
+            .child(
+                div().px(4.).text_color("text").line_height(1.5).child(
+                    text_input(input_id(thread), PLACEHOLDER).intercept(intercept).max_lines(12),
+                ),
+            )
+            .child(toolbar);
+
+        div()
+            .w_full()
+            .max_w(CONTENT_MAX_W)
+            .flex_col()
+            .when(running, |d| d.child(status_line(thread, info)))
+            .child(
+                // Zero-height strip at the card's top edge: the completion
+                // popup hangs above it at the card's full width.
+                div()
+                    .w_full()
+                    .h(0.)
+                    .relative()
+                    .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c))),
+            )
+            .child(card)
+    }
+
+    fn model_menu(&self, info: &ThreadInfo) -> El {
+        let models = host::models();
+        // Models are always named and pinned to an exact id: an unselected
+        // thread highlights the model the CLI default resolved to, "Default"
+        // isn't offered, and only the latest of each family is listed (plus
+        // the thread's own model, if older).
+        let (current, _) = model_name(info, &models);
+        let current = current.as_deref();
+        let entries: Vec<(String, String, bool, String)> = latest_models(&models, current)
+            .into_iter()
+            .map(|m| {
+                let id = model_id(m);
+                (m.display_name.clone(), m.description.clone(), current == Some(id.as_str()), action("model", &id))
+            })
+            .collect();
+
+        // Effort levels the selected model accepts; `None` = the catalog
+        // doesn't know it (offer the usual levels).
+        const FALLBACK: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        let levels: Vec<String> = models
+            .iter()
+            .find(|m| m.value != "default" && Some(model_id(m).as_str()) == current)
+            .map(|m| m.effort_levels.clone())
+            .unwrap_or_else(|| {
+                if info.effort_levels.is_empty() {
+                    FALLBACK.iter().map(|l| (*l).to_owned()).collect()
+                } else {
+                    info.effort_levels.clone()
+                }
+            });
+
+        let effort_body = if levels.is_empty() {
+            div()
+                .px(8.)
+                .pb(6.)
+                .text_xs()
+                .text_color("text-muted")
+                .child("This model doesn't support effort levels")
+        } else {
+            let options = std::iter::once(None).chain(levels.iter().map(|l| Some(l.as_str())));
+            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(options.map(|level| {
+                let selected = info.effort.as_deref() == level;
+                let label = level.map(effort_label).unwrap_or_else(|| "Auto".into());
+                div()
+                    .px(8.)
+                    .py(4.)
+                    .rounded(6.)
+                    .text_xs()
+                    .border_1()
+                    .when(selected, |d| d.bg("accent-soft").border_color("accent").text_color("text"))
+                    .when(!selected, |d| {
+                        d.border_color("border").text_color("text-muted").hover(|s| s.bg("surface-hover"))
+                    })
+                    .on_click(action("effort", level.unwrap_or("")))
+                    .child(label)
+            }))
+        };
+
+        let loading = entries.is_empty();
+        menu_panel("model-menu")
+            .when(loading, |d| {
+                d.child(div().px(8.).py(6.).text_xs().text_color("text-muted").child("Models load once Claude Code starts"))
+            })
+            .children(entries.into_iter().map(|(label, desc, selected, act)| menu_item(label, desc, selected, act)))
+            .child(
+                div()
+                    .mt(4.)
+                    .border_t(1.)
+                    .border_color("border")
+                    .flex_col()
+                    .child(div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child("Effort"))
+                    .child(effort_body),
+            )
+    }
+}
+
+fn mode_menu(info: &ThreadInfo) -> El {
+    menu_panel("mode-menu").children(MODES.iter().enumerate().map(|(i, (mode, label, desc))| {
+        menu_item((*label).to_owned(), (*desc).to_owned(), info.mode == *mode, action("mode", i))
+    }))
+}
+
+fn menu_panel(id: &str) -> El {
+    overlay(OverlayAnchor::AboveLeft)
+        .on_click_outside("close-menu")
+        .id(id)
+        .mb(6.)
+        .w(360.)
+        .max_h(420.)
+        .scroll_y()
+        .flex_col()
+        .p(4.)
+        .rounded(12.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+}
+
+fn menu_item(label: String, desc: String, selected: bool, act: String) -> El {
+    div()
+        .flex_row()
+        .items_start()
+        .gap(8.)
+        .px(8.)
+        .py(6.)
+        .rounded(8.)
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(
+            div()
+                .w(16.)
+                .flex_none()
+                .pt(2.)
+                .when(selected, |d| d.child(icon("check").size(14.).text_color("accent"))),
+        )
+        .child(
+            div()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(text(label).text_sm().text_color("text"))
+                .child(text(desc).text_xs().text_color("text-faint")),
+        )
+}
+
+/// A toolbar button that opens `panel` (an overlay) above itself.
+#[allow(clippy::too_many_arguments)]
+fn menu_trigger(
+    thread: &str,
+    menu: Menu,
+    open: Option<Menu>,
+    icon_name: &str,
+    label: String,
+    color: &str,
+    panel: El,
+) -> El {
+    let is_open = open == Some(menu);
+    let which = match menu {
+        Menu::Model => "model",
+        Menu::Mode => "mode",
+        Menu::Context => "context",
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color(color)
+        .when(is_open, |d| d.bg("surface-hover"))
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(format!("menu:{which}:{thread}"))
+        .child(icon(icon_name).size(14.).text_color(color))
+        .child(text(label).nowrap())
+        .child(icon("chevron-down").size(12.).text_color("text-faint"))
+        .when(is_open, |d| d.child(panel))
+}
+
+fn status_line(thread: &str, info: &ThreadInfo) -> El {
+    let label = if info.needs_input {
+        if waiting_on_question(thread) { "Waiting for your answer".to_owned() } else { "Waiting for your approval".to_owned() }
+    } else {
+        format!("Working for {}s", info.turn_elapsed_ms.unwrap_or_default() / 1000)
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(8.)
+        .pb(8.)
+        .text_xs()
+        .text_color("text-muted")
+        .child(spinner())
+        .child(label)
+        .child(text("esc to interrupt").text_color("text-faint"))
+}
+
+/// Is the pending prompt an AskUserQuestion (vs. a tool permission)?
+fn waiting_on_question(thread: &str) -> bool {
+    host::thread_items(thread).iter().rev().take(40).any(|key| {
+        matches!(
+            host::thread_item(thread, key.id),
+            Some(Item::Tool(tool)) if tool.permission == PermissionState::Pending && tool.name == "AskUserQuestion"
+        )
+    })
+}
+
+fn attachments(thread: &str, st: &ThreadState) -> El {
+    div().flex_row().flex_wrap().gap(8.).px(4.).children(st.attachments.iter().enumerate().map(|(i, att)| {
+        let hovered = st.hovered_attachment == Some(i);
+        div()
+            .id(format!("attachment-{thread}-{i}"))
+            .relative()
+            .size(56.)
+            .rounded(8.)
+            .overflow_hidden()
+            .border_1()
+            .border_color("border-strong")
+            .tooltip(att.name.clone())
+            .on_hover(format!("hover-attachment:{i}:{thread}"))
+            .child(image(att.path.clone()).size_full().object_cover())
+            .when(hovered, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(2.)
+                        .right(2.)
+                        .size(16.)
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgba(0x0000_00d9))
+                        .tooltip("Remove")
+                        .on_click(format!("remove-attachment:{i}:{thread}"))
+                        .child(icon("x").size(10.).text_color("text")),
+                )
+            })
+    }))
+}
+
+fn completion_popup(thread: &str, c: &Completion) -> El {
+    let (title, icon_name) = match c.kind {
+        CompletionKind::File => ("Files", "file"),
+        CompletionKind::Command => ("Commands", "slash"),
+    };
+    let end = (c.top + VISIBLE_ITEMS).min(c.items.len());
+    let above = c.top;
+    let below = c.items.len() - end;
+    div()
+        .absolute()
+        .left(0.)
+        .right(0.)
+        .bottom(8.)
+        .flex_col()
+        .p(4.)
+        .rounded(12.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .child(
+            div()
+                .flex_row()
+                .justify_between()
+                .px(8.)
+                .py(4.)
+                .text_xs()
+                .text_color("text-faint")
+                .child(title)
+                .child("↑↓ navigate · ↵ insert · esc close"),
+        )
+        .when(above > 0, |d| d.child(more_row(above, "↑")))
+        .children(c.items[c.top..end].iter().enumerate().map(|(row, item)| {
+            let i = c.top + row;
+            let selected = i == c.selected;
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(8.)
+                .py(4.)
+                .rounded(8.)
+                .when(selected, |d| d.bg("surface-hover"))
+                .hover(|s| s.bg("surface-hover"))
+                .on_click(format!("pick:{i}:{thread}"))
+                .child(icon(icon_name).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+                .child(text(item.label.clone()).flex_none().text_sm().text_color("text").nowrap())
+                .child(text(item.detail.clone()).flex_1().min_w_0().truncate().text_xs().text_color("text-faint"))
+        }))
+        .when(below > 0, |d| d.child(more_row(below, "↓")))
+}
+
+fn more_row(n: usize, arrow: &str) -> El {
+    div().px(8.).py(2.).text_xs().text_color("text-faint").child(format!("{arrow} {n} more"))
+}
+
+// ---- Context meter --------------------------------------------------------------------
+
+fn context_fraction(usage: &ContextUsage) -> f32 {
+    (usage.total_tokens as f32 / usage.max_tokens.max(1) as f32).clamp(0., 1.)
+}
+
+/// Calm until auto-compaction (or the hard limit) gets close.
+fn context_level_color(usage: &ContextUsage) -> &'static str {
+    let limit = usage.auto_compact_at.unwrap_or(usage.max_tokens).max(1);
+    let level = usage.total_tokens as f32 / limit as f32;
+    if level >= 0.9 {
+        "danger"
+    } else if level >= 0.75 {
+        "warning"
+    } else {
+        "text-muted"
+    }
+}
+
+/// Stable color per category; unknown ids fall back to the palette by position.
+fn context_category_color(id: &str, ix: usize) -> &'static str {
+    match id {
+        "messages" => "series-1",
+        "system_tools" => "series-2",
+        "mcp_tools" => "series-7",
+        "custom_agents" => "series-3",
+        "memory_files" => "series-4",
+        "skills" => "series-6",
+        "system_prompt" => "series-8",
+        _ => ["series-5", "series-3", "series-4", "series-7"][ix % 4],
+    }
+}
+
+/// Compact token count: 980, 21.1k, 967k, 1M, 1.5M.
+fn format_tokens(tokens: u64) -> String {
+    let one_decimal = |n: f64| format!("{n:.1}").trim_end_matches(".0").to_owned();
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..100_000 => format!("{}k", one_decimal(tokens as f64 / 1e3)),
+        100_000..1_000_000 => format!("{}k", tokens / 1_000),
+        _ => format!("{}M", one_decimal(tokens as f64 / 1e6)),
+    }
+}
+
+/// Compact context-window gauge for the toolbar; click for the breakdown.
+fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
+    let is_open = open == Some(Menu::Context);
+    let percent = (context_fraction(usage) * 100.).round() as u32;
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(4.)
+        .mr(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-muted")
+        .when(is_open, |d| d.bg("surface-hover"))
+        .hover(|s| s.bg("surface-hover"))
+        .tooltip("Context window")
+        .on_click(format!("menu:context:{thread}"))
+        .child(
+            div()
+                .w(28.)
+                .h(4.)
+                .rounded_full()
+                .overflow_hidden()
+                .bg("border-strong")
+                .child(div().h_full().w_frac(context_fraction(usage)).bg(context_level_color(usage))),
+        )
+        .child(format!("{percent}%"))
+        .when(is_open, |d| d.child(context_popover(usage)))
+}
+
+/// The `/context` breakdown: a stacked bar plus one row per category.
+fn context_popover(usage: &ContextUsage) -> El {
+    let max = usage.max_tokens.max(1) as f32;
+    let share = |tokens: u64| (tokens as f32 / max).clamp(0., 1.);
+    let percent = |tokens: u64| {
+        let p = tokens as f32 / max * 100.;
+        if tokens > 0 && p < 1. { "<1%".to_owned() } else { format!("{p:.0}%") }
+    };
+    let used: Vec<(&ContextSlice, &str)> = usage
+        .slices
+        .iter()
+        .filter(|c| c.kind == "used" && c.tokens > 0)
+        .enumerate()
+        .map(|(ix, c)| (c, context_category_color(&c.id, ix)))
+        .collect();
+    let buffer = usage.slices.iter().find(|c| c.kind == "buffer");
+    let free = usage.slices.iter().find(|c| c.kind == "free");
+
+    let row = |swatch: &str, name: &str, tokens: u64| {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .py(2.)
+            .text_xs()
+            .child(div().size(8.).flex_none().rounded(2.).bg(swatch))
+            .child(text(name.to_owned()).flex_1().min_w_0().truncate().text_color("text-muted"))
+            .child(text(format_tokens(tokens)).text_color("text"))
+            .child(text(percent(tokens)).w(34.).flex_none().text_right().text_color("text-faint"))
+    };
+
+    let mut rows: Vec<El> = Vec::new();
+    for (c, color) in &used {
+        rows.push(row(color, &c.name, c.tokens));
+        // What the conversation itself is made of, nested under "Messages".
+        if c.id == "messages" {
+            for (name, tokens) in &usage.message_parts {
+                rows.push(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .pl(16.)
+                        .py(1.)
+                        .text_xs()
+                        .child(text(name.clone()).flex_1().min_w_0().truncate().text_color("text-faint"))
+                        .child(text(format_tokens(*tokens)).text_color("text-muted"))
+                        .child(text(percent(*tokens)).w(34.).flex_none().text_right().text_color("text-faint")),
+                );
+            }
+        }
+    }
+    if let Some(b) = buffer.filter(|b| b.tokens > 0) {
+        rows.push(row("border-strong", &b.name, b.tokens));
+    }
+    if let Some(f) = free {
+        rows.push(row("surface-hover", &f.name, f.tokens));
+    }
+
+    let subtitle = match usage.auto_compact_at {
+        Some(at) => format!("{} used · auto-compacts at {}", percent(usage.total_tokens), format_tokens(at)),
+        None => format!("{} used · auto-compact off", percent(usage.total_tokens)),
+    };
+
+    overlay(OverlayAnchor::AboveRight)
+        .on_click_outside("close-menu")
+        .id("context-popover")
+        .mb(6.)
+        .w(300.)
+        .flex_col()
+        .gap(8.)
+        .p(12.)
+        .rounded(12.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .child(
+            div()
+                .flex_row()
+                .items_baseline()
+                .justify_between()
+                .child(text("Context window").text_sm().medium().text_color("text"))
+                .child(
+                    text(format!("{} / {}", format_tokens(usage.total_tokens), format_tokens(usage.max_tokens)))
+                        .text_xs()
+                        .text_color("text-muted"),
+                ),
+        )
+        .child(
+            div()
+                .flex_row()
+                .w_full()
+                .h(8.)
+                .rounded_full()
+                .overflow_hidden()
+                .bg("surface-hover")
+                .children(used.iter().map(|(c, color)| div().h_full().w_frac(share(c.tokens)).bg(*color)))
+                .child(div().flex_1())
+                .when_some(buffer, |d, b| d.child(div().h_full().w_frac(share(b.tokens)).bg("border-strong"))),
+        )
+        .child(text(subtitle).text_xs().text_color("text-faint"))
+        .child(div().flex_col().pt(4.).border_t(1.).border_color("border").children(rows))
+}
+
+fn effort_label(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
+export_plugin!(Composer);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_triggers() {
+        let d = |t: &str, c| detect(t, c).map(|(k, s, e, q)| (k == CompletionKind::File, s, e, q));
+        assert_eq!(d("/comp", 5), Some((false, 0, 5, "comp".into())));
+        assert_eq!(d("/compact now", 12), None);
+        assert_eq!(d("look at @src/ma", 15), Some((true, 8, 15, "src/ma".into())));
+        assert_eq!(d("mail a@b.com", 12), None);
+        assert_eq!(d("@", 1), Some((true, 0, 1, String::new())));
+        assert_eq!(d("@done then", 10), None);
+    }
+
+    #[test]
+    fn formats_token_counts_compactly() {
+        assert_eq!(format_tokens(980), "980");
+        assert_eq!(format_tokens(21_118), "21.1k");
+        assert_eq!(format_tokens(967_000), "967k");
+        assert_eq!(format_tokens(1_500_000), "1.5M");
+    }
+}
+
+/// The model a thread runs, always by its exact id and versioned name. A
+/// thread with no model selected runs the CLI default, shown as the model it
+/// resolved to. Returns the exact id (if known) and the display name.
+fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
+    let selected = info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
+    let Some(selected) = selected else {
+        // Before the session reports its model: the catalog's description of
+        // the default starts with the model it stands for ("Opus 5.5 · …").
+        let name = models
+            .iter()
+            .find(|m| m.value == "default")
+            .and_then(|m| m.description.split(" · ").next())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Claude");
+        return (None, name.to_owned());
+    };
+    let bare = selected.split('[').next().unwrap_or(selected);
+    match models.iter().find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare)) {
+        Some(m) => (Some(model_id(m)), m.display_name.clone()),
+        None => (Some(bare.to_owned()), pretty_model_id(bare)),
+    }
+}
+
+/// A catalog entry's exact model id: its value when that's already an id,
+/// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
+fn model_id(m: &ModelInfo) -> String {
+    if m.value.starts_with("claude-") {
+        return m.value.clone();
+    }
+    match family_version(m) {
+        Some((family, version)) => {
+            let version: Vec<String> = version.iter().map(u32::to_string).collect();
+            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
+        }
+        None => m.value.clone(),
+    }
+}
+
+/// "Opus 5.5" → ("Opus", [5, 5]).
+fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
+    let (family, version) = m.display_name.split_once(' ')?;
+    let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
+    Some((family, version?))
+}
+
+/// The newest model of each family, in catalog order, plus `current` if it's
+/// an older one.
+fn latest_models<'a>(models: &'a [ModelInfo], current: Option<&str>) -> Vec<&'a ModelInfo> {
+    let named: Vec<&ModelInfo> = models.iter().filter(|m| m.value != "default").collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<&ModelInfo> = Vec::new();
+    for m in &named {
+        let id = model_id(m);
+        if seen.contains(&id) {
+            continue;
+        }
+        let newest = match family_version(m) {
+            Some((family, version)) => !named
+                .iter()
+                .filter_map(|o| family_version(o))
+                .any(|(f, v)| f == family && v > version),
+            None => true,
+        };
+        if newest || current == Some(id.as_str()) {
+            seen.push(id);
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
+fn pretty_model_id(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let parts: Vec<&str> = id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
+    let (words, nums): (Vec<&str>, Vec<&str>) = parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let mut name: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .collect();
+    if !nums.is_empty() {
+        name.push(nums.join("."));
+    }
+    if name.is_empty() { id.to_owned() } else { name.join(" ") }
+}

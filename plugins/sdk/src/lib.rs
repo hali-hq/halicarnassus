@@ -1,0 +1,260 @@
+//! # Writing Halicarnassus plugins
+//!
+//! Every part of the Halicarnassus window — the layout, the sidebar, the
+//! conversation, the composer — is a plugin: a WebAssembly component built
+//! from a small Rust crate. The app rebuilds and hot-swaps a plugin within a
+//! second or two of its source changing, keeping its state.
+//!
+//! A plugin:
+//! - describes itself in a [`Manifest`]: the **panels** and **layouts** it
+//!   provides, **commands** (with optional keybindings), and **theme** colors;
+//! - **renders** each mounted panel/layout into an [`El`] tree built from
+//!   native primitives (boxes, text, markdown, icons, inputs, virtual lists,
+//!   slots that mount other panels, floating overlays);
+//! - **handles** events: clicks (as action strings you chose), input edits,
+//!   commands, timers;
+//! - reads app state and acts through the [`host`] module.
+//!
+//! ```ignore
+//! use hal_sdk::*;
+//!
+//! #[derive(Default)]
+//! struct Counter { n: u32 }
+//!
+//! impl Plugin for Counter {
+//!     fn manifest(&self) -> Manifest {
+//!         manifest("me.counter", "Counter").panel("main", "Counter").build()
+//!     }
+//!     fn render(&mut self, _view: &ViewInfo) -> El {
+//!         div().p(16.).gap(8.).flex_row().items_center()
+//!             .child(text(format!("Clicked {} times", self.n)))
+//!             .child(button("Click").on_click("inc"))
+//!     }
+//!     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+//!         if let UiEvent::Action(a) = event && a == "inc" { self.n += 1 }
+//!     }
+//! }
+//!
+//! export_plugin!(Counter);
+//! ```
+//!
+//! After `handle` returns the host re-renders your views, so just mutate state.
+//! Views also re-render whenever app state changes (a thread streams, etc.).
+
+//! ## Building anywhere
+//!
+//! The SDK has no dependencies, no build scripts and no proc macros, so a
+//! plugin builds with nothing but Rust and its `wasm32-wasip2` target — no
+//! Xcode, no Docker. Keep it that way in your plugin: avoid crates with build
+//! scripts or derive macros (serde included). Use [`json`] and
+//! [`persist!`] for state instead.
+
+// The bindings `wit_bindgen::generate!` would produce, pre-generated (see
+// gen/) so plugins don't need the proc macro.
+#[doc(hidden)]
+#[allow(clippy::all, dead_code, unused_imports)]
+#[rustfmt::skip]
+#[path = "bindings.rs"]
+pub mod bindings;
+
+#[doc(hidden)]
+pub mod rt;
+
+mod el;
+pub mod json;
+pub mod util;
+
+pub use bindings::hal::plugin::host;
+pub use bindings::hal::plugin::types::*;
+pub use el::*;
+
+/// Implement this for your plugin type (which must also be `Default`) and
+/// register it with [`export_plugin!`].
+pub trait Plugin: Default + 'static {
+    fn manifest(&self) -> Manifest;
+
+    /// Called once after loading. `previous` is what [`Plugin::save_state`]
+    /// returned before a hot reload.
+    fn init(&mut self, previous: Option<String>) {
+        let _ = previous;
+    }
+
+    /// Render a mounted panel or layout (`view.surface` says which).
+    fn render(&mut self, view: &ViewInfo) -> El;
+
+    /// Render one row of a [`list`] node. Rows are cached by key.
+    fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
+        let _ = (view, list, key);
+        div()
+    }
+
+    /// A click/input/command/timer event. `view` is the view it came from
+    /// (`None` for commands and timers).
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        let _ = (view, event);
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        let _ = event;
+    }
+
+    /// State to carry over a hot reload (see [`util::save`]/[`util::restore`]).
+    fn save_state(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Export a [`Plugin`] type as this component's implementation.
+#[macro_export]
+macro_rules! export_plugin {
+    ($ty:ty) => {
+        struct __HalGuest;
+
+        impl $crate::bindings::Guest for __HalGuest {
+            fn manifest() -> $crate::Manifest {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::manifest(p))
+            }
+            fn init(previous: Option<String>) {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::init(p, previous))
+            }
+            fn render(view: $crate::ViewInfo) -> Vec<$crate::Node> {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::render(p, &view)).into_nodes()
+            }
+            fn render_item(view: $crate::ViewInfo, list: String, key: String) -> Vec<$crate::Node> {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::render_item(p, &view, &list, &key))
+                    .into_nodes()
+            }
+            fn handle(view: Option<$crate::ViewInfo>, event: $crate::UiEvent) {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::handle(p, view.as_ref(), event))
+            }
+            fn on_host_event(event: $crate::HostEvent) {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::on_host_event(p, event))
+            }
+            fn save_state() -> Option<String> {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::save_state(p))
+            }
+        }
+
+        $crate::bindings::__export_plugin_world!(__HalGuest with_types_in $crate::bindings);
+    };
+}
+
+#[doc(hidden)]
+pub mod __glue {
+    use std::{any::Any, cell::RefCell};
+
+    thread_local! {
+        static INSTANCE: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+    }
+
+    pub fn with<P: crate::Plugin, R>(f: impl FnOnce(&mut P) -> R) -> R {
+        INSTANCE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let plugin = slot
+                .get_or_insert_with(|| Box::new(P::default()))
+                .downcast_mut::<P>()
+                .expect("plugin type");
+            f(plugin)
+        })
+    }
+}
+
+// ---- Manifest builder ------------------------------------------------------
+
+/// Start a [`Manifest`]: `manifest("me.thing", "Thing").panel(...).build()`.
+pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
+    ManifestBuilder(Manifest {
+        id: id.into(),
+        name: name.into(),
+        version: "0.1.0".into(),
+        description: String::new(),
+        panels: Vec::new(),
+        layouts: Vec::new(),
+        commands: Vec::new(),
+        theme: Vec::new(),
+    })
+}
+
+pub struct ManifestBuilder(Manifest);
+
+impl ManifestBuilder {
+    pub fn version(mut self, version: &str) -> Self {
+        self.0.version = version.into();
+        self
+    }
+    pub fn description(mut self, description: &str) -> Self {
+        self.0.description = description.into();
+        self
+    }
+    /// A panel other layouts can mount in a slot as "<plugin-id>/<name>".
+    pub fn panel(mut self, name: &str, title: &str) -> Self {
+        self.0.panels.push(SurfaceInfo {
+            name: name.into(),
+            title: title.into(),
+            description: String::new(),
+        });
+        self
+    }
+    /// A whole-window layout the user can switch to.
+    pub fn layout(mut self, name: &str, title: &str, description: &str) -> Self {
+        self.0.layouts.push(SurfaceInfo {
+            name: name.into(),
+            title: title.into(),
+            description: description.into(),
+        });
+        self
+    }
+    /// A command (shown in the palette); `keys` like "cmd-k" binds it.
+    pub fn command(mut self, name: &str, title: &str, keys: Option<&str>) -> Self {
+        self.0.commands.push(CommandInfo {
+            name: name.into(),
+            title: title.into(),
+            keys: keys.map(Into::into),
+        });
+        self
+    }
+    /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`.
+    pub fn theme(mut self, token: &str, rgba: u32) -> Self {
+        self.0.theme.push((token.into(), rgba));
+        self
+    }
+    pub fn build(self) -> Manifest {
+        self.0
+    }
+}
+
+// ---- Small conveniences ------------------------------------------------------
+
+/// Read a string field from a view's JSON props (`{"thread": "…"}`).
+pub fn prop(view: &ViewInfo, key: &str) -> Option<String> {
+    match json::Value::parse(&view.props)?.get(key)? {
+        json::Value::String(s) => Some(s.clone()),
+        json::Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// Build JSON props for a [`slot`]: `props(&[("thread", id)])`.
+pub fn props(pairs: &[(&str, &str)]) -> String {
+    json::Value::Object(
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), json::Value::String((*v).to_owned())))
+            .collect(),
+    )
+    .to_string()
+}
+
+/// Encode an action with an argument: `action("select", id)` → `"select:<id>"`.
+/// Decode with `str::split_once(':')`.
+pub fn action(name: &str, arg: impl std::fmt::Display) -> String {
+    format!("{name}:{arg}")
+}
+
+/// The thread a conversation-style panel shows: its `thread` prop, or the
+/// active thread.
+pub fn view_thread(view: &ViewInfo) -> Option<String> {
+    prop(view, "thread")
+        .filter(|t| !t.is_empty())
+        .or_else(host::active_thread)
+}
