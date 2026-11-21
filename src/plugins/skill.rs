@@ -144,7 +144,9 @@ state, `build`, `restart` and the commands that drive the window run without ask
 - `{hal} thread …` starts and talks to other Claude threads in the app, which the user sees in
   the sidebar: `{hal} thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
   [--wait] <prompt…>` starts one in the background and prints its id. `{hal} thread send <id>
-  <text…>` sends a message as if typed. `{hal} thread wait <id>` waits until it's done (or
+  [--queue] <text…>` sends a message as if typed (while it works, the message steers: Claude
+  reads it at its next step; `--queue` holds it until the turn ends). `{hal} thread fork <id>`
+  starts a new thread from its conversation so far. `{hal} thread wait <id>` waits until it's done (or
   needs the user) and prints its reply. `{hal} thread show <id>` and `{hal} thread list` read
   them. Start threads only when the user wants work handed off or run in parallel.
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a

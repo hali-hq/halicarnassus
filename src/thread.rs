@@ -148,6 +148,40 @@ pub struct Item {
     pub kind: ItemKind,
 }
 
+/// A message on its way to Claude, shown apart from the transcript until
+/// Claude reads it (then it becomes a `User` item at that point).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Outgoing {
+    pub id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    pub state: OutgoingState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutgoingState {
+    /// Written to the CLI mid-turn; it reads it at its next step.
+    Steering,
+    /// Held by the app until the running turn ends.
+    Queued,
+}
+
+/// Claude's prompt cache for this conversation: refreshed by every request
+/// that uses it, gone `ttl_secs` after the last one.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheState {
+    /// Unix seconds of the last request that used the cache.
+    pub refreshed_at: u64,
+    pub ttl_secs: u32,
+}
+
+impl CacheState {
+    pub fn expires_at(&self) -> u64 {
+        self.refreshed_at + u64::from(self.ttl_secs)
+    }
+}
+
 pub enum ThreadEvent {
     /// The thread's title, status or settings changed (sidebar should refresh).
     MetadataChanged,
@@ -191,6 +225,18 @@ pub struct Thread {
     /// The config folder changed mid-turn: end the process once the turn is
     /// over, so the next message starts in the new folder.
     restart_after_turn: bool,
+    /// Messages steered or queued, not yet in the transcript.
+    pub outbox: Vec<Outgoing>,
+    next_outgoing_id: u64,
+    /// Messages written to the CLI and not yet echoed back, oldest first: the
+    /// outbox id of a steered one, `None` for one already in the transcript.
+    written: VecDeque<Option<u64>>,
+    pub cache: Option<CacheState>,
+    /// Unix seconds when the current API response started (the request time,
+    /// near enough, for the cache).
+    request_started: Option<u64>,
+    /// A fork: the next process starts a new session from `session_id`'s.
+    pub fork_pending: bool,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -234,6 +280,11 @@ pub struct ThreadHandoff {
     resolved_model: Option<String>,
     restart_after_turn: bool,
     mode_before_plan: Option<PermissionMode>,
+    /// Messages written and not yet echoed (see `Thread::written`).
+    #[serde(default)]
+    written: Vec<Option<u64>>,
+    #[serde(default)]
+    request_started: Option<u64>,
 }
 
 /// Bookkeeping for `get_context_usage` requests.
@@ -283,6 +334,12 @@ impl Thread {
             context_poll: ContextPoll::default(),
             claude_config_dir: None,
             restart_after_turn: false,
+            outbox: Vec::new(),
+            next_outgoing_id: 0,
+            written: VecDeque::new(),
+            cache: None,
+            request_started: None,
+            fork_pending: false,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -321,11 +378,20 @@ impl Thread {
         thread.claude_config_dir = snapshot.claude_config_dir;
         thread.items = snapshot.items;
         thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        thread.outbox = snapshot.outbox;
+        thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
+        thread.cache = snapshot.cache;
+        thread.fork_pending = snapshot.fork_pending;
         thread
     }
 
     /// Anything mid-flight when the app quit is over now.
     fn settle_interrupted(&mut self) {
+        // The process that would have read a steered message is gone: send it
+        // again after the next turn instead.
+        for outgoing in &mut self.outbox {
+            outgoing.state = OutgoingState::Queued;
+        }
         for item in &mut self.items {
             match &mut item.kind {
                 ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
@@ -363,6 +429,9 @@ impl Thread {
             plugin_source: self.plugin_source.as_deref(),
             context: self.context.as_ref(),
             claude_config_dir: self.claude_config_dir.as_deref(),
+            outbox: &self.outbox,
+            cache: self.cache,
+            fork_pending: self.fork_pending,
             items: &self.items,
         }
     }
@@ -391,6 +460,7 @@ impl Thread {
 
     /// Drop the process on purpose (its exit isn't reported as a crash).
     fn end_process(&mut self) {
+        self.requeue_unread();
         self.session = None;
         self._events = None;
         self.restart_after_turn = false;
@@ -443,9 +513,15 @@ impl Thread {
 
     // ---- User actions -----------------------------------------------------
 
+    /// Send a message. While a turn runs it steers instead: Claude reads it at
+    /// its next step (see [`Thread::steer`]).
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let text = text.trim().to_owned();
-        if (text.is_empty() && attachments.is_empty()) || self.is_running() {
+        if text.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if self.is_running() {
+            self.steer(text, attachments, cx);
             return;
         }
         if self.title.is_none() {
@@ -454,21 +530,14 @@ impl Thread {
         }
         self.updated_at = store::now_unix();
 
-        // Images first, then the text — the order the API docs recommend.
-        let mut content = Vec::new();
-        for attachment in &attachments {
-            match attachments::base64_contents(attachment) {
-                Ok(data) => content.push(protocol::image_block(&attachment.media_type, data)),
-                Err(err) => {
-                    self.notice(format!("{err:#}"), true);
-                    cx.notify();
-                    return;
-                }
+        let content = match message_content(&text, &attachments) {
+            Ok(content) => content,
+            Err(err) => {
+                self.notice(err, true);
+                cx.notify();
+                return;
             }
-        }
-        if !text.is_empty() {
-            content.push(protocol::text_block(&text));
-        }
+        };
         self.push(ItemKind::User { text, attachments });
 
         if self.session.is_none()
@@ -486,7 +555,10 @@ impl Thread {
             .map(|s| s.send_user_content(content))
             .unwrap_or(Ok(()));
         match result {
-            Ok(()) => self.set_running(true, cx),
+            Ok(()) => {
+                self.written.push_back(None);
+                self.set_running(true, cx);
+            }
             Err(err) => {
                 self.notice(format!("Failed to send message: {err:#}"), true);
                 self.session = None;
@@ -494,6 +566,92 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+    }
+
+    /// Write a message to the CLI mid-turn. It waits in the outbox until the
+    /// CLI echoes it (it read it), then joins the transcript at that point.
+    fn steer(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return self.queue(text, attachments, cx);
+        };
+        let written = message_content(&text, &attachments)
+            .and_then(|content| session.send_user_content(content).map_err(|err| format!("{err:#}")));
+        if let Err(err) = written {
+            self.notice(format!("Failed to send message: {err}"), true);
+            cx.notify();
+            return;
+        }
+        let id = self.next_outgoing_id;
+        self.next_outgoing_id += 1;
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering });
+        self.written.push_back(Some(id));
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Hold a message until the running turn ends (send it now if idle).
+    pub fn queue(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if !self.is_running() {
+            return self.send(text, attachments, cx);
+        }
+        let id = self.next_outgoing_id;
+        self.next_outgoing_id += 1;
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued });
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Take back a queued message (steered ones are already with Claude).
+    pub fn unqueue(&mut self, id: u64, cx: &mut Context<Self>) -> Option<(String, Vec<Attachment>)> {
+        let ix = self
+            .outbox
+            .iter()
+            .position(|o| o.id == id && o.state == OutgoingState::Queued)?;
+        let outgoing = self.outbox.remove(ix);
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        Some((outgoing.text, outgoing.attachments))
+    }
+
+    /// The CLI read the oldest message we wrote. A steered one joins the
+    /// transcript here; if no turn was running, the CLI just started one for it.
+    fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(written) = self.written.pop_front() else { return };
+        if let Some(id) = written {
+            if let Some(o) = self.outbox.iter().find(|o| o.id == id)
+                && o.text.trim() != text.trim()
+            {
+                eprintln!("[thread {}] echo doesn't match the oldest steered message", self.id);
+            }
+            self.deliver(id);
+        }
+        if !self.is_running() {
+            self.set_running(true, cx);
+        }
+    }
+
+    /// Move a steered message from the outbox into the transcript.
+    fn deliver(&mut self, id: u64) {
+        if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
+            let outgoing = self.outbox.remove(ix);
+            self.push(ItemKind::User { text: outgoing.text, attachments: outgoing.attachments });
+        }
+    }
+
+    /// The process is gone with messages it may not have read: send them again
+    /// after the next turn.
+    fn requeue_unread(&mut self) {
+        self.written.clear();
+        for outgoing in &mut self.outbox {
+            outgoing.state = OutgoingState::Queued;
+        }
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -722,6 +880,7 @@ impl Thread {
             effort: self.effort.clone(),
             permission_mode: self.mode,
             resume: self.session_id.clone(),
+            fork_session: self.fork_pending && self.session_id.is_some(),
             // Which app this is, then (for Customize threads) the plugin brief.
             append_system_prompt: Some(
                 std::iter::once(crate::instance::prompt())
@@ -841,6 +1000,8 @@ impl Thread {
             resolved_model: self.resolved_model.clone(),
             restart_after_turn: self.restart_after_turn,
             mode_before_plan: self.mode_before_plan,
+            written: self.written.iter().copied().collect(),
+            request_started: self.request_started,
         };
         Some(handoff)
     }
@@ -862,10 +1023,31 @@ impl Thread {
         self.resolved_model = handoff.resolved_model;
         self.restart_after_turn = handoff.restart_after_turn;
         self.mode_before_plan = handoff.mode_before_plan;
+        self.written = handoff.written.into();
+        self.request_started = handoff.request_started;
         self.listen(session, events, cx);
         if let Some(ms) = handoff.running_for_ms {
             self.set_running(true, cx);
             self.turn_started = Instant::now().checked_sub(Duration::from_millis(ms));
+        }
+    }
+
+    /// A request used the prompt cache, refreshing its lifetime. Anything
+    /// written with the 5-minute lifetime expires first, so that's the one
+    /// that counts; a request that only read keeps the lifetime we knew.
+    fn cache_used(&mut self, cache: protocol::CacheUsage) {
+        let ttl_secs = if cache.written_5m > 0 {
+            300
+        } else if cache.written_1h > 0 {
+            3600
+        } else {
+            self.cache.map_or(300, |c| c.ttl_secs)
+        };
+        let refreshed_at = self.request_started.unwrap_or_else(store::now_unix);
+        let next = CacheState { refreshed_at, ttl_secs };
+        if self.cache != Some(next) {
+            self.cache = Some(next);
+            self.persist_dirty = true;
         }
     }
 
@@ -939,6 +1121,8 @@ impl Thread {
             } => {
                 if self.session_id.as_deref() != Some(&session_id) {
                     self.persist_dirty = true;
+                    // A fork's first turn: it has a session of its own now.
+                    self.fork_pending = false;
                 }
                 self.session_id = Some(session_id);
                 self.resolved_model = model;
@@ -953,7 +1137,9 @@ impl Thread {
             ClaudeEvent::MessageStart { message_id } => {
                 self.current_message = message_id;
                 self.block_items.clear();
+                self.request_started = Some(store::now_unix());
             }
+            ClaudeEvent::UserEcho { text } => self.user_echo(&text, cx),
             ClaudeEvent::BlockStart { index, kind } => self.block_start(index, kind),
             ClaudeEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
             ClaudeEvent::BlockStop { index } => self.block_stop(index),
@@ -961,9 +1147,13 @@ impl Thread {
                 message_id,
                 parent_tool_use_id,
                 blocks,
+                cache,
             } => match parent_tool_use_id {
                 Some(parent) => self.subagent_activity(&parent, &blocks),
                 None => {
+                    if let Some(cache) = cache.filter(protocol::CacheUsage::used) {
+                        self.cache_used(cache);
+                    }
                     self.assistant_message(&message_id, blocks);
                     // Keep the meter moving during long turns, without
                     // asking after every single message.
@@ -1032,6 +1222,7 @@ impl Thread {
             }
             ClaudeEvent::Result(result) => {
                 self.finish_streaming();
+                let result_failed = result.is_error;
                 let turn_cost = result.cost_usd.map(|total| {
                     let turn = (total - self.process_cost).max(0.);
                     self.process_cost = total;
@@ -1046,11 +1237,29 @@ impl Thread {
                 self.updated_at = store::now_unix();
                 self.push(ItemKind::TurnEnd { result, turn_cost });
                 self.resolve_pending_permissions(false);
+                let succeeded = !result_failed;
                 self.set_running(false, cx);
+                // Without echoes, take steered messages as read during the turn.
+                if !self.session.as_ref().is_some_and(ClaudeSession::replays_user_messages) {
+                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                        self.deliver(id);
+                    }
+                }
                 if self.restart_after_turn {
                     self.end_process();
                 } else {
                     self.refresh_context();
+                }
+                // Next in the queue, unless the turn failed (or was stopped), or
+                // a steered message is about to start a turn of its own.
+                let steering = self.outbox.iter().any(|o| o.state == OutgoingState::Steering);
+                if succeeded
+                    && !steering
+                    && let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued)
+                {
+                    let next = self.outbox.remove(ix);
+                    self.persist_dirty = true;
+                    self.send(next.text, next.attachments, cx);
                 }
             }
             ClaudeEvent::Stderr(line) => {
@@ -1062,6 +1271,7 @@ impl Thread {
             ClaudeEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;
+                self.requeue_unread();
                 self.finish_streaming();
                 self.resolve_pending_permissions(false);
                 let was_running = self.is_running();
@@ -1373,6 +1583,20 @@ impl ToolCall {
             expanded: false,
         }
     }
+}
+
+/// A user message's content blocks: images first, then the text (the order
+/// the API docs recommend).
+fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>, String> {
+    let mut content = Vec::new();
+    for attachment in attachments {
+        let data = attachments::base64_contents(attachment).map_err(|err| format!("{err:#}"))?;
+        content.push(protocol::image_block(&attachment.media_type, data));
+    }
+    if !text.is_empty() {
+        content.push(protocol::text_block(text));
+    }
+    Ok(content)
 }
 
 fn make_title(text: &str) -> String {

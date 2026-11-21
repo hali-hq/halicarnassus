@@ -41,6 +41,7 @@ pub enum Icon {
     Columns,
     Rows,
     Grip,
+    Fork,
     Code,
 }
 
@@ -81,6 +82,7 @@ impl Icon {
             Icon::Columns => "columns",
             Icon::Rows => "rows",
             Icon::Grip => "grip",
+            Icon::Fork => "fork",
             Icon::Code => "code",
         }
     }
@@ -158,6 +160,9 @@ impl Icon {
             Icon::Rows => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>"#
             }
+            Icon::Fork => {
+                r#"<circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="12" cy="19" r="2"/><path d="M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7M12 12v5"/>"#
+            }
             Icon::Grip => {
                 r#"<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/>"#
             }
@@ -180,7 +185,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 36] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -215,6 +220,7 @@ impl Icon {
         Icon::Columns,
         Icon::Rows,
         Icon::Grip,
+        Icon::Fork,
         Icon::Code,
     ];
 }

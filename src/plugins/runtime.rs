@@ -45,6 +45,13 @@ pub enum Effect {
         attachments: Vec<t::Attachment>,
     },
     Interrupt(String),
+    QueueMessage {
+        thread: String,
+        text: String,
+        attachments: Vec<t::Attachment>,
+    },
+    Unqueue(String, u64),
+    ForkThread(String),
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     SetMode(String, t::PermissionMode),

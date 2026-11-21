@@ -149,6 +149,12 @@ pub enum ClaudeEvent {
         message_id: String,
         parent_tool_use_id: Option<String>,
         blocks: Vec<ContentBlock>,
+        /// How the request used the prompt cache.
+        cache: Option<CacheUsage>,
+    },
+    /// The CLI read one of our user messages (`--replay-user-messages`): its text.
+    UserEcho {
+        text: String,
     },
     ToolResults {
         parent_tool_use_id: Option<String>,
@@ -170,6 +176,37 @@ pub enum ClaudeEvent {
     Exited {
         code: Option<i32>,
     },
+}
+
+/// How one API request used the prompt cache (from its `usage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheUsage {
+    pub read: u64,
+    /// Written with the 5-minute and the 1-hour lifetime.
+    pub written_5m: u64,
+    pub written_1h: u64,
+}
+
+impl CacheUsage {
+    fn parse(usage: &Value) -> Option<Self> {
+        let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+        let creation = usage.get("cache_creation");
+        let mut cache = CacheUsage {
+            read: n(usage.get("cache_read_input_tokens")),
+            written_5m: n(creation.and_then(|c| c.get("ephemeral_5m_input_tokens"))),
+            written_1h: n(creation.and_then(|c| c.get("ephemeral_1h_input_tokens"))),
+        };
+        // Older CLIs report only the total written (5-minute lifetime).
+        if creation.is_none() {
+            cache.written_5m = n(usage.get("cache_creation_input_tokens"));
+        }
+        Some(cache)
+    }
+
+    /// The request touched the cache (which refreshes its lifetime).
+    pub fn used(&self) -> bool {
+        self.read + self.written_5m + self.written_1h > 0
+    }
 }
 
 /// Parse one stdout line. Returns `None` for messages the UI doesn't need.
@@ -208,7 +245,30 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                 message_id: str_field(message, "id").unwrap_or_default(),
                 parent_tool_use_id: parent,
                 blocks,
+                cache: message.get("usage").and_then(CacheUsage::parse),
             })
+        }
+
+        // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
+        "user" if parent.is_none() && msg.get("message")?.get("content").is_some_and(|c| {
+            c.as_array().is_some_and(|blocks| {
+                !blocks.is_empty()
+                    && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) != Some("tool_result"))
+            }) || c.is_string()
+        }) =>
+        {
+            let content = msg.get("message")?.get("content")?;
+            let text = match content.as_str() {
+                Some(text) => text.to_owned(),
+                None => content
+                    .as_array()?
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|b| str_field(b, "text"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            Some(ClaudeEvent::UserEcho { text })
         }
 
         "user" => {
@@ -549,6 +609,9 @@ mod tests {
 
     #[test]
     fn flattens_array_tool_results() {
+        // A message of ours echoed back (`--replay-user-messages`) isn't a tool result.
+        let echo = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#;
+        assert!(matches!(parse_line(echo), Some(ClaudeEvent::UserEcho { text }) if text == "hi"));
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
         let Some(ClaudeEvent::ToolResults { results, .. }) = parse_line(line) else {
             panic!("expected tool results");
@@ -583,4 +646,19 @@ mod tests {
         assert_eq!(r.duration_ms, Some(1200));
         assert_eq!(r.output_tokens, Some(9));
     }
+
+    #[test]
+    fn assistant_usage_says_how_the_cache_was_used() {
+        let line = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"cache_creation_input_tokens":204,"cache_read_input_tokens":22961,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":204}}}}"#;
+        let Some(ClaudeEvent::Assistant { cache: Some(cache), .. }) = parse_line(line) else {
+            panic!("expected cache usage");
+        };
+        assert_eq!(cache, CacheUsage { read: 22961, written_5m: 0, written_1h: 204 });
+        assert!(cache.used());
+        // Older CLIs: only the total written, at the 5-minute lifetime.
+        let old = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"cache_creation_input_tokens":10,"cache_read_input_tokens":0}}}"#;
+        let Some(ClaudeEvent::Assistant { cache: Some(cache), .. }) = parse_line(old) else { panic!() };
+        assert_eq!(cache.written_5m, 10);
+    }
+
 }

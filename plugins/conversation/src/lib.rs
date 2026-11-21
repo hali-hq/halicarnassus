@@ -46,6 +46,7 @@ impl Plugin for Conversation {
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
             .command("interrupt", "Interrupt Claude", Some("escape"))
+            .command("fork", "Fork thread", None)
             .build()
     }
 
@@ -109,6 +110,11 @@ impl Plugin for Conversation {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Command(c) if c == "fork" => {
+                if let Some(thread) = host::active_thread() {
+                    host::fork_thread(&thread);
+                }
+            }
             UiEvent::Command(c) if c == "interrupt" => {
                 if let Some(thread) = host::active_thread()
                     && host::thread(&thread).is_some_and(|t| t.status == ThreadStatus::Running)

@@ -324,6 +324,50 @@ impl AppState {
         thread
     }
 
+    /// A new thread from `id`'s conversation so far: a copy of its transcript,
+    /// whose first message starts a new Claude session from the original's
+    /// (`--fork-session`). It goes right below the original.
+    pub fn fork_thread(&mut self, id: &str, activate: bool, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+        let parent = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
+        let (bytes, title) = {
+            let p = parent.read(cx);
+            if p.is_running() {
+                return Err("It's still working; fork it once the turn ends.".into());
+            }
+            if p.session_id.is_none() {
+                return Err("There's nothing to fork yet: it has no conversation with Claude.".into());
+            }
+            let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
+            (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
+        };
+        let mut snapshot: store::ThreadSnapshot = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        let now = store::now_unix();
+        snapshot.id = uuid::Uuid::new_v4().to_string();
+        snapshot.title = Some(format!("{title} (fork)"));
+        snapshot.created_at = now;
+        snapshot.updated_at = now;
+        snapshot.total_cost = 0.;
+        snapshot.outbox.clear();
+        snapshot.fork_pending = true;
+        let fork = cx.new(|_| Thread::from_snapshot(snapshot));
+        self.register_thread(&fork, cx);
+        let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
+        match project {
+            Some(project) => {
+                let at = project.threads.iter().position(|t| t == &parent).map_or(0, |i| i + 1);
+                project.threads.insert(at, fork.clone());
+            }
+            None => return Err("The thread isn't in any project.".into()),
+        }
+        cx.emit(AppEvent::ThreadCreated(fork.read(cx).id.clone()));
+        if activate {
+            self.activate(fork.clone(), cx);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(fork)
+    }
+
     pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(id, cx) else {
             return;

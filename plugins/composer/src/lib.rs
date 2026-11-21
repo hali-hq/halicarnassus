@@ -192,7 +192,9 @@ impl Plugin for Composer {
             host::set_timer(50, &format!("focus:{thread}"));
         }
         let running = info.status == ThreadStatus::Running;
-        if running && !self.tick_pending {
+        // Tick while working (the elapsed time) and while the cache counts down.
+        let counting = info.cache_expires_at.is_some_and(|at| at + 1 >= host::now());
+        if (running || counting) && !self.tick_pending {
             self.tick_pending = true;
             host::set_timer(1000, "tick");
         }
@@ -252,12 +254,19 @@ impl Composer {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.text = state.text;
                     st.cursor = state.cursor as usize;
-                    self.submit(thread);
+                    self.submit(thread, false);
                 }
             }
             UiEvent::InputKey((state, key)) => {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
-                    self.on_key(thread, &key);
+                    if key == "cmd-enter" {
+                        let st = self.threads.entry(thread.to_owned()).or_default();
+                        st.text = state.text;
+                        st.cursor = state.cursor as usize;
+                        self.submit(thread, true);
+                    } else {
+                        self.on_key(thread, &key);
+                    }
                 }
             }
             UiEvent::InputAttachments((id, attachments)) => {
@@ -313,7 +322,29 @@ impl Composer {
     fn on_action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
-            "send" => self.submit(arg),
+            "send" => self.submit(arg, false),
+            "queue" => self.submit(arg, true),
+            // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
+            // it back in the input to edit, or send it now (steering).
+            "unqueue" => {
+                let mut parts = arg.splitn(3, ':');
+                let (Some(thread), Some(id)) = (parts.next(), parts.next().and_then(|i| i.parse::<u64>().ok())) else {
+                    return;
+                };
+                let then = parts.next().unwrap_or("");
+                let Some((text, attachments)) = host::unqueue_message(thread, id) else { return };
+                match then {
+                    "send" => host::send(thread, &text, &attachments),
+                    "edit" => {
+                        let st = self.threads.entry(thread.to_owned()).or_default();
+                        let joined = if st.text.trim().is_empty() { text } else { format!("{text}\n\n{}", st.text) };
+                        st.attachments.extend(attachments.into_iter().map(Into::into));
+                        host::set_input_text(&input_id(thread), &joined);
+                        host::focus_input(&input_id(thread));
+                    }
+                    _ => {}
+                }
+            }
             "stop" => host::interrupt(arg),
             "focus" => host::focus_input(&input_id(arg)),
             "attach" => host::pick_files(&format!("attach:{arg}"), true),
@@ -403,11 +434,9 @@ impl Composer {
         }
     }
 
-    fn submit(&mut self, thread: &str) {
-        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        if running {
-            return;
-        }
+    /// Send what's in the input. While Claude works it steers (read at its
+    /// next step), or with `queue` waits for the turn to end.
+    fn submit(&mut self, thread: &str, queue: bool) {
         let st = self.threads.entry(thread.to_owned()).or_default();
         if st.text.trim().is_empty() && st.attachments.is_empty() {
             return;
@@ -424,7 +453,11 @@ impl Composer {
         st.dismissed = None;
         st.hovered_attachment = None;
         pin_effort(thread);
-        host::send(thread, &text, &attachments);
+        if queue {
+            host::queue_message(thread, &text, &attachments);
+        } else {
+            host::send(thread, &text, &attachments);
+        }
         host::set_input_text(&input_id(thread), "");
     }
 
@@ -725,9 +758,9 @@ impl Composer {
         let intercept: &[&str] = if st.completion.is_some() {
             COMPLETION_KEYS
         } else if open.is_some() {
-            &["escape"]
+            &["escape", "cmd-enter"]
         } else {
-            &[]
+            &["cmd-enter"]
         };
 
         let models = host::models();
@@ -743,7 +776,7 @@ impl Composer {
             _ => "text-muted",
         };
 
-        let send = if running {
+        let stop = running.then(|| {
             div()
                 .size(32.)
                 .flex_none()
@@ -758,7 +791,8 @@ impl Composer {
                 .tooltip("Stop (esc)")
                 .on_click(action("stop", thread))
                 .child(icon("stop").size(14.).text_color("text"))
-        } else {
+        });
+        let send = (!running || has_content).then(|| {
             div()
                 .size(32.)
                 .flex_none()
@@ -768,8 +802,9 @@ impl Composer {
                 .rounded_full()
                 .bg(if has_content { "accent" } else { "surface-hover" })
                 .when(has_content, |d| d.hover(|s| s.bg("accent-hover")).on_click(action("send", thread)))
+                .when(running, |d| d.tooltip("Send now: Claude reads it at its next step (⏎). ⌘⏎ queues it for after this turn."))
                 .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
-        };
+        });
 
         let toolbar = div()
             .flex_row()
@@ -796,8 +831,10 @@ impl Composer {
                 mode_menu(info),
             ))
             .child(div().flex_1())
+            .when_some(info.cache_expires_at, |d, at| d.child(cache_indicator(at, info.cache_ttl.unwrap_or(300))))
             .when_some(info.context.as_ref(), |d, usage| d.child(context_meter(thread, usage, open)))
-            .child(send);
+            .when_some(send, |d, send| d.child(send))
+            .when_some(stop, |d, stop| d.child(stop));
 
         let card = div()
             .id(format!("composer-card-{thread}"))
@@ -826,6 +863,7 @@ impl Composer {
             .max_w(CONTENT_MAX_W)
             .flex_col()
             .when(running, |d| d.child(status_line(thread, info)))
+            .when(!info.outbox.is_empty(), |d| d.child(outbox(thread, &info.outbox)))
             .child(
                 // Zero-height strip at the card's top edge: the completion
                 // popup hangs above it at the card's full width.
@@ -1148,6 +1186,90 @@ fn format_tokens(tokens: u64) -> String {
         100_000..1_000_000 => format!("{}k", tokens / 1_000),
         _ => format!("{}M", one_decimal(tokens as f64 / 1e6)),
     }
+}
+
+/// Messages on their way: steered ones Claude hasn't read yet, and queued ones
+/// waiting for the turn to end (which can be edited, sent now or dropped).
+fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
+    div().flex_col().gap(4.).px(4.).pb(8.).children(outgoing.iter().map(|o| {
+        let queued = o.state == OutgoingState::Queued;
+        let preview = o.text.lines().next().unwrap_or("").to_owned();
+        let preview = if o.attachments > 0 {
+            format!("{preview}  (+{} image{})", o.attachments, if o.attachments == 1 { "" } else { "s" })
+        } else {
+            preview
+        };
+        let small = |label: &str, act: String, tip: &str| {
+            div()
+                .px(6.)
+                .py(2.)
+                .rounded(5.)
+                .text_xs()
+                .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .tooltip(tip)
+                .on_click(act)
+                .child(label.to_owned())
+        };
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(10.)
+            .py(6.)
+            .rounded(10.)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .child(icon(if queued { "list" } else { "arrow-up" }).size(13.).text_color("text-faint"))
+            .child(div().flex_1().min_w_0().text_sm().truncate().child(preview))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(if queued { "Queued for after this turn" } else { "Claude reads this at its next step" }),
+            )
+            .when(queued, |d| {
+                let id = format!("{thread}:{}", o.id);
+                d.child(small("Send now", action("unqueue", format!("{id}:send")), "Send it now; Claude reads it at its next step"))
+                    .child(small("Edit", action("unqueue", format!("{id}:edit")), "Back into the input"))
+                    .child(
+                        icon_button("x")
+                            .flex_none()
+                            .tooltip("Remove")
+                            .on_click(action("unqueue", id)),
+                    )
+            })
+    }))
+}
+
+/// Time left on Claude's prompt cache for this conversation. After it expires
+/// the next message re-sends the whole context at full price.
+fn cache_indicator(expires_at: u64, ttl: u32) -> El {
+    let now = host::now();
+    let left = expires_at.saturating_sub(now);
+    let lifetime = if ttl >= 3600 { "1 hour" } else { "5 minutes" };
+    let (label, color) = if left == 0 {
+        ("Cache expired".to_owned(), "text-faint")
+    } else {
+        let color = if left <= 60 { "warning" } else { "text-faint" };
+        (format!("Cache {}:{:02}", left / 60, left % 60), color)
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color(color)
+        .tooltip(format!(
+            "Claude caches this conversation for {lifetime} after each request. Sending before it \
+             expires is cheaper and faster; after, the whole context is sent again at full price."
+        ))
+        .child(label)
 }
 
 /// Compact context-window gauge for the toolbar; click for the breakdown.

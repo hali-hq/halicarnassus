@@ -150,6 +150,7 @@ impl Plugin for Sidebar {
             "new-in" => host::new_thread(Some(arg)),
             "select" => host::select_thread(arg),
             "delete" => host::delete_thread(arg),
+            "fork" => host::fork_thread(arg),
             "toggle-project" => {
                 if let Some(ix) = self.collapsed.iter().position(|p| p == arg) {
                     self.collapsed.remove(ix);
@@ -203,10 +204,23 @@ impl Sidebar {
             } else if running {
                 spinner()
             } else if hovered {
-                icon_button("trash")
-                    .size(18.)
-                    .tooltip("Delete thread")
-                    .on_click(action("delete", &thread.id))
+                div()
+                    .flex_row()
+                    .gap(2.)
+                    .when(thread.title.is_some(), |d| {
+                        d.child(
+                            icon_button("fork")
+                                .size(18.)
+                                .tooltip("Fork: a new thread from this conversation so far")
+                                .on_click(action("fork", &thread.id)),
+                        )
+                    })
+                    .child(
+                        icon_button("trash")
+                            .size(18.)
+                            .tooltip("Delete thread")
+                            .on_click(action("delete", &thread.id)),
+                    )
             } else {
                 text(util::short_age(now.saturating_sub(thread.updated_at)))
                     .text_xs()

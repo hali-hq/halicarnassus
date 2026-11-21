@@ -398,6 +398,22 @@ interface types {
         message-parts: list<tuple<string, u64>>,
     }
 
+    enum outgoing-state {
+        /// Sent while Claude was working; it reads it at its next step.
+        steering,
+        /// Held by the app; sent when the running turn ends.
+        queued,
+    }
+
+    /// A message on its way: not in the transcript until Claude reads it.
+    record outgoing {
+        id: u64,
+        text: string,
+        /// How many attachments go with it.
+        attachments: u32,
+        state: outgoing-state,
+    }
+
     record thread-info {
         id: string,
         title: option<string>,
@@ -420,6 +436,13 @@ interface types {
         plugin-source: option<string>,
         /// The Claude Code session this thread resumes.
         session-id: option<string>,
+        /// Messages steered or queued while a turn runs, oldest first.
+        outbox: list<outgoing>,
+        /// When Claude's prompt cache for this conversation expires (unix
+        /// seconds; it may be past), and its lifetime in seconds (300 or 3600).
+        /// None until a request has used the cache.
+        cache-expires-at: option<u64>,
+        cache-ttl: option<u32>,
     }
 
     record item-key {
@@ -670,7 +693,16 @@ interface host {
     delete-thread: func(id: string);
     /// Ask for a folder and start a thread in it.
     open-folder: func();
+    /// Send a message. While a turn runs it steers: Claude reads it at its next
+    /// step (it shows in `thread-info.outbox` until then).
     send: func(thread: string, text: string, attachments: list<attachment>);
+    /// Hold a message until the running turn ends, then send it (sends now if idle).
+    queue-message: func(thread: string, text: string, attachments: list<attachment>);
+    /// Take back a queued message (e.g. to edit it): its text and attachments.
+    unqueue-message: func(thread: string, id: u64) -> option<tuple<string, list<attachment>>>;
+    /// Start a new thread from this one's conversation so far (it must be idle)
+    /// and switch to it.
+    fork-thread: func(thread: string);
     interrupt: func(thread: string);
     set-model: func(thread: string, model: option<string>);
     set-effort: func(thread: string, effort: option<string>);
