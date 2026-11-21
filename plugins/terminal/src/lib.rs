@@ -36,11 +36,16 @@ struct Terminal {
     next: u64,
     /// The last spawn error, shown until dismissed.
     error: Option<String>,
+    /// A new tab waiting for the user to allow running processes: its
+    /// folder. Retried on `plugins-changed`.
+    pending: Option<String>,
+    /// The user declined to let this plugin run processes.
+    declined: bool,
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
 }
-persist!(Terminal { tabs, active, next, closing });
+persist!(Terminal { tabs, active, next, closing, pending });
 
 impl Plugin for Terminal {
     fn manifest(&self) -> Manifest {
@@ -72,6 +77,7 @@ impl Plugin for Terminal {
             .bg("code-bg")
             .child(self.tab_bar())
             .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
+            .when(self.pending.is_some() || self.declined, |d| d.child(self.permission_bar()))
             .child(self.body())
     }
 
@@ -105,6 +111,15 @@ impl Plugin for Terminal {
             "close" => self.close(arg),
             "restart" => self.restart(arg),
             "dismiss-error" => self.error = None,
+            "retry" => {
+                let cwd = self.pending.clone().unwrap_or_else(default_cwd);
+                self.open_tab(cwd);
+            }
+            "cancel-pending" => {
+                self.pending = None;
+                self.declined = false;
+                self.save_session();
+            }
             _ => {}
         }
     }
@@ -120,6 +135,13 @@ impl Plugin for Terminal {
                     host::process_forget(&id);
                     self.closing.retain(|c| c != &id);
                     self.save_session();
+                }
+            }
+            // Sent (among other times) when the user answers the permission
+            // question or runs `hal grant`.
+            HostEvent::PluginsChanged => {
+                if let Some(cwd) = self.pending.clone() {
+                    self.open_tab(cwd);
                 }
             }
             HostEvent::ProcessTitle((id, title)) => {
@@ -215,17 +237,32 @@ impl Terminal {
         match host::process_spawn(&id, &opts) {
             Ok(()) => {
                 self.error = None;
+                self.pending = None;
+                self.declined = false;
                 Some(id)
             }
             Err(err) => {
-                self.error = Some(format!("Couldn't start a shell: {err}"));
+                // Permission problems get their own friendly state (the
+                // host's messages are written for developers).
+                if err.contains("Waiting for the user") {
+                    self.pending = Some(cwd.to_owned());
+                    self.declined = false;
+                } else if err.contains("declined") {
+                    self.pending = Some(cwd.to_owned());
+                    self.declined = true;
+                } else {
+                    self.error = Some(format!("Couldn't start a shell: {err}"));
+                }
                 None
             }
         }
     }
 
     fn new_tab(&mut self) {
-        let cwd = default_cwd();
+        self.open_tab(default_cwd());
+    }
+
+    fn open_tab(&mut self, cwd: String) {
         if let Some(id) = self.spawn(&cwd) {
             self.tabs.push(Tab {
                 id: id.clone(),
@@ -309,7 +346,7 @@ impl Terminal {
             .pl(8.)
             .pr(3.)
             .py(3.)
-            .max_w(180.)
+            .max_w(160.)
             .rounded(6.)
             .text_xs()
             .when(active, |d| d.bg("surface-raised").text_color("text"))
@@ -330,6 +367,10 @@ impl Terminal {
                     .when(tab.exited.is_some(), |d| d.text_color("text-faint"))
                     .child(tab_title(tab)),
             )
+            // Kept out of the truncated title so it always shows.
+            .when_some(self.tab_number(tab), |d, n| {
+                d.child(text(n.to_string()).flex_none().text_color("text-faint"))
+            })
             .child(
                 icon_button("x")
                     .size(16.)
@@ -337,6 +378,56 @@ impl Terminal {
                     .tooltip("Close")
                     .on_click(action("close", &tab.id)),
             )
+    }
+
+    /// A number to tell apart tabs with the same title ("src 1", "src 2").
+    fn tab_number(&self, tab: &Tab) -> Option<usize> {
+        let title = tab_title(tab);
+        let same: Vec<&Tab> = self.tabs.iter().filter(|t| tab_title(t) == title).collect();
+        (same.len() > 1).then(|| same.iter().position(|t| t.id == tab.id).unwrap_or(0) + 1)
+    }
+
+    fn permission_bar(&self) -> El {
+        let (message, detail) = if self.declined {
+            (
+                "Terminal isn't allowed to run programs",
+                "Permission was declined. Allow it with `hal grant hal.terminal process`, then retry.",
+            )
+        } else {
+            (
+                "Waiting for permission to run programs…",
+                "Allow Terminal in the dialog to open a shell.",
+            )
+        };
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .m(8.)
+            .px(12.)
+            .py(8.)
+            .rounded(8.)
+            .bg(if self.declined { "warning-soft" } else { "surface-raised" })
+            .border_1()
+            .border_color("border")
+            .text_xs()
+            .child(if self.declined {
+                icon("shield").size(14.).text_color("warning")
+            } else {
+                spinner()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(2.)
+                    .child(text(message).text_color("text").medium())
+                    .child(text(detail).text_color("text-muted")),
+            )
+            .when(self.declined, |d| d.child(button("Retry").on_click("retry")))
+            .child(ghost_button("Cancel").on_click("cancel-pending"))
     }
 
     fn body(&self) -> El {
@@ -365,7 +456,7 @@ impl Terminal {
                     .flex_1()
                     .min_h_0()
                     .pl(8.)
-                    .pr(4.)
+                    .pr(8.)
                     .pt(6.),
             )
             .when_some(tab.exited, |d, code| d.child(exited_bar(&tab.id, code)))
