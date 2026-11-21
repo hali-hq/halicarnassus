@@ -1,0 +1,52 @@
+# Working on Halicarnassus
+
+Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
+covers plugin work. This file is about how we track work.
+
+## Plans: `docs/planned.md`
+
+Every fix, feature or idea the user mentions goes into `docs/planned.md`, written **the moment
+it comes up**, even when you're about to do it yourself. That way any thread can pick it up
+later.
+
+- File it under the right section: **In progress**, **Next** or **Ideas**. Write it as a
+  `###` heading followed by a few lines: what, why, and anything already decided.
+- An item someone is working on says who: the thread title, plus the worktree/branch if there
+  is one. Change it to In progress when you start, and back to Next if you stop partway.
+- When it's finished (merged or committed to `main`), delete it from `planned.md` and write it
+  up in today's history file.
+- Looking for something to do? Take the first unowned item in **Next**.
+
+## History: `docs/history/`
+
+- **One file per day:** `docs/history/YYYY-MM-DD.md`, using the local date. Create it the first
+  time you write to it that day.
+- **What to log:** an entry for every change that lands and every decision made, with the
+  reason. A rejected approach counts as a decision. Entries are short: a `###` heading, then
+  what changed or was decided, why, and where (files, commits, branches). Never rewrite an
+  earlier entry. If things changed, add a new one that says so.
+- **Closing a day:** before your first history entry on a new day, check earlier day files for
+  a `## Summary`. Any file without one gets a 3–6 line summary at the top, plus a one-line entry
+  in `docs/history/README.md`. That index is the place to look things up first; open a day file
+  only for detail.
+
+## Parallel work
+
+The user usually has several threads working on this repo at once.
+
+- **See what others are doing** before touching host code (`src/`, the WIT, the SDK):
+  - `git worktree list`
+  - `git -C <worktree> status`
+  - the thread files in `~/Library/Application Support/Halicarnassus/threads/<id>.json`, which
+    hold each thread's title, cwd and items; if the last item is a `TurnEnd`, the thread is idle.
+- **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
+  first when the user asks you to.
+- **Docs edits in worktrees:** `planned.md` and history files get edited on several branches,
+  so only append or edit your own entries. When merging, keep both sides.
+
+## Testing changes
+
+- **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
+- **Host changes:** never restart the app you're running in. Build the worktree and launch a
+  separate instance with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own
+  `hal` socket. The other `HAL_*` test hooks are documented at the top of `src/dev.rs`.
