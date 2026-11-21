@@ -168,7 +168,9 @@ state, `build`, `restart` and the commands that drive the window run without ask
   `{hal} views` lists every view on screen: what it shows, which slot holds it, and which has
   focus (`*`).
 - `{hal} commands` and `{hal} run <command>` list and run plugin commands.
-- `{hal} screenshot <file.png>` captures the window, to check your work visually.
+- `{hal} screenshot <file.png>` saves the window as a PNG to check your work visually. The
+  app renders it itself: no permission needed, and it works while the window is in the
+  background. Read the PNG to look at it.
 - `{hal} merge <id>` hands a pending update of a customized built-in to a new Claude thread.
 - `{hal} reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
 - `{hal} processes [id]` lists the processes plugins have started: pid, pty or pipe, running

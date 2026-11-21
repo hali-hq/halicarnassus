@@ -62,8 +62,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry"] }
 
 [features]
-# Dev-only: lets HAL_SCREENSHOTS write rendered frames to PNG files (see src/dev.rs).
-dev-screenshot = ["gpui_platform/test-support"]
+default = ["window-capture"]
+# Window capture rendered by the app itself (`hal screenshot`, `HAL_SCREENSHOTS`):
+# GPUI's `render_to_image`, which sits behind its test-support feature. No
+# Screen Recording permission involved (macOS ties that to each ad-hoc signed
+# build, so it never sticks). On by default.
+window-capture = ["gpui_platform/test-support"]
+# Dev-only extras on top (the terminal demo, see src/ui/terminal.rs).
+dev-screenshot = ["window-capture"]
 # Dev-only: live code patching. Run under `dx serve --hot-patch` (scripts/live.sh):
 # edits to render code are patched into the running app without a restart.
 # GPUI only enables it in debug builds, so it can't leak into release binaries.

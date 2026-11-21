@@ -263,11 +263,12 @@ as it was.
 
 ## Scripted testing
 
-`src/dev.rs` drives the app from environment variables, and with `--features dev-screenshot`
-writes rendered frames to PNG:
+`src/dev.rs` drives the app from environment variables, and `HAL_SCREENSHOTS` writes rendered
+frames to PNG. Like `hal screenshot`, the app renders these itself (the default `window-capture`
+feature): no Screen Recording permission, which macOS would tie to each ad-hoc signed build anyway.
 
 ```sh
-cargo build --features dev-screenshot
+cargo build
 HAL_DATA_DIR=/tmp/hal-test HAL_MODEL=haiku HAL_AUTOSEND='Run ls' \
 HAL_RUN="10:hal.palette/open" HAL_SCREENSHOTS="8:/tmp/a.png,12:/tmp/b.png" HAL_EXIT_AFTER=13 \
   ./target/debug/halicarnassus /path/to/project

@@ -5,7 +5,7 @@
 //! - `HAL_LAYOUT="hal.layouts/tiling"`  switch layout at startup
 //! - `HAL_AUTOSEND="prompt"`           send a prompt to the active thread
 //! - `HAL_SCREENSHOTS="3:/tmp/a.png,12:/tmp/b.png"` save the window at those
-//!   second marks (needs `--features dev-screenshot`)
+//!   second marks (needs the default `window-capture` feature)
 //! - `HAL_RUN="4:hal.palette/open,6:hal.layouts/toggle-sidebar"` run plugin
 //!   commands at those second marks
 //! - `HAL_INPUT="3:hal.composer:composer:hello"` set a plugin input's text
@@ -231,27 +231,32 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
     out
 }
 
-#[cfg(feature = "dev-screenshot")]
 fn screenshot(window: WindowHandle<Root>, path: &str, cx: &mut AsyncApp) {
-    // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
-    // capture uses the last drawn frame.
-    let any: gpui::AnyWindowHandle = window.into();
-    let result = any.update(cx, |_, window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-        window.render_to_image()
-    });
-    match result {
-        Ok(Ok(image)) => match image.save(path) {
-            Ok(()) => eprintln!("[dev] saved screenshot {path}"),
-            Err(err) => eprintln!("[dev] couldn't save {path}: {err}"),
-        },
-        Ok(Err(err)) => eprintln!("[dev] render_to_image failed: {err:#}"),
-        Err(err) => eprintln!("[dev] window gone: {err:#}"),
+    match capture(window.into(), std::path::Path::new(path), cx) {
+        Ok(()) => eprintln!("[dev] saved screenshot {path}"),
+        Err(err) => eprintln!("[dev] screenshot {path}: {err}"),
     }
 }
 
-#[cfg(not(feature = "dev-screenshot"))]
-fn screenshot(_: WindowHandle<Root>, path: &str, _: &mut AsyncApp) {
-    eprintln!("[dev] skipping screenshot {path}: build with --features dev-screenshot");
+/// Save what the app draws in `window` as a PNG, rendered by the app itself
+/// (no Screen Recording permission; works when the window is covered). The
+/// traffic lights are macOS's, so they're not in it.
+#[cfg(feature = "window-capture")]
+pub fn capture(window: gpui::AnyWindowHandle, path: &std::path::Path, cx: &mut AsyncApp) -> Result<(), String> {
+    // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
+    // capture uses the last drawn frame.
+    let image = window
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.render_to_image()
+        })
+        .map_err(|_| "The window is gone.".to_owned())?
+        .map_err(|err| format!("Couldn't render the window: {err:#}"))?;
+    image.save(path).map_err(|err| format!("Couldn't save {}: {err}", path.display()))
+}
+
+#[cfg(not(feature = "window-capture"))]
+pub fn capture(_: gpui::AnyWindowHandle, _: &std::path::Path, _: &mut AsyncApp) -> Result<(), String> {
+    Err("This build can't render its window (built without the window-capture feature).".into())
 }
