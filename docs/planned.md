@@ -27,8 +27,6 @@ the first render, with a 50 ms timer because the input doesn't exist before then
 in the app yet.
 - **Who:** same thread as the `@`-mention work.
 
-## Next
-
 ### Let agents drive the UI through `hal`
 Add live `hal` commands that send synthetic input to plugins:
 - `hal input <plugin> <input-id> <text>`
@@ -39,11 +37,12 @@ They go through the existing `UiEvent` paths, so an agent can run a flow end to 
 isolated instance (`HAL_DATA_DIR=…`) and check it with `hal screenshot`. The startup-only
 `HAL_INPUT` / `HAL_RUN` hooks in `src/dev.rs` are the starting point. Document the commands
 in the ui-plugins skill.
-- **Overlap:** touches `src/plugins/cli.rs`, `view.rs`, `dev.rs` and `skill.rs`, the same
-  files as the processes and terminal agents.
-- **Unblocked:** the terminal work merged into `main` in `432a9cc`. That merge also added
-  startup hooks to build on: `HAL_KEYS` (keystrokes), `HAL_CRASH` and `HAL_RELOAD`.
-- **Owner when it starts:** thread "I made changes in the conversation and composer…".
+- **Builds on:** the startup hooks `HAL_KEYS` (keystrokes), `HAL_CRASH` and `HAL_RELOAD`
+  from `432a9cc`.
+- **Who:** thread "I made changes in the conversation and composer…", worktree
+  `../halicarnassus-ui-driving`, branch `ui-driving`.
+
+## Next
 
 ### Move the pinned-effort change into its own commit (optional)
 The composer's "no Auto effort, pin `high`" change ended up inside `a1f0d04` (the plugin
