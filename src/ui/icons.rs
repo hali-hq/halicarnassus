@@ -33,6 +33,7 @@ pub enum Icon {
     Slash,
     Trash,
     Help,
+    Info,
     Puzzle,
     Layout,
     Refresh,
@@ -74,6 +75,7 @@ impl Icon {
             Icon::Slash => "slash",
             Icon::Trash => "trash",
             Icon::Help => "help",
+            Icon::Info => "info",
             Icon::Puzzle => "puzzle",
             Icon::Layout => "layout",
             Icon::Refresh => "refresh",
@@ -139,6 +141,9 @@ impl Icon {
             Icon::Help => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.7-2.5 2.2-2.5 3.9M12 17h.01"/>"#
             }
+            Icon::Info => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-5M12 8h.01"/>"#
+            }
             Icon::Puzzle => {
                 r#"<path d="M10 3.5a2 2 0 0 1 4 0V5h4a1 1 0 0 1 1 1v4h-1.5a2 2 0 0 0 0 4H19v4a1 1 0 0 1-1 1h-4v-1.5a2 2 0 0 0-4 0V19H6a1 1 0 0 1-1-1v-4h1.5a2 2 0 0 0 0-4H5V6a1 1 0 0 1 1-1h4z"/>"#
             }
@@ -185,7 +190,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 36] = [
+    const ALL: [Icon; 37] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -212,6 +217,7 @@ impl Icon {
         Icon::Slash,
         Icon::Trash,
         Icon::Help,
+        Icon::Info,
         Icon::Puzzle,
         Icon::Layout,
         Icon::Refresh,

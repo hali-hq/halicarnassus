@@ -25,6 +25,8 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, whether the row depends on the thread
     /// running). Saves refetching unchanged items on every render.
     live: HashMap<String, (u64, bool)>,
+    /// The thread whose session details popover is open (not persisted).
+    details: Option<String>,
 }
 persist!(Conversation { drafts, counter });
 
@@ -63,7 +65,7 @@ impl Plugin for Conversation {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
         match view.surface.as_str() {
-            "header" => header(thread.as_deref()),
+            "header" => self.header(thread.as_deref()),
             _ => match thread {
                 Some(thread) => self.transcript(&thread),
                 None => empty_state(None),
@@ -182,6 +184,18 @@ impl Conversation {
 
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        match name {
+            "details" => {
+                let same = self.details.as_deref() == Some(arg);
+                self.details = (!same).then(|| arg.to_owned());
+                return;
+            }
+            "details-close" => {
+                self.details = None;
+                return;
+            }
+            _ => {}
+        }
         let mut parts = arg.split('|');
         let (Some(thread), Some(item)) = (parts.next(), parts.next()) else {
             return;
@@ -800,51 +814,102 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
 
 // ---- Header -----------------------------------------------------------------------
 
-fn header(thread: Option<&str>) -> El {
-    let row = div().h_full().w_full().flex_row().items_center().gap(12.);
-    let Some(info) = thread.and_then(host::thread) else {
-        return row;
+impl Conversation {
+    /// Title, project and status. The model, session and cost live in a
+    /// "session details" popover: the info button or a right-click opens it.
+    fn header(&self, thread: Option<&str>) -> El {
+        let row = div().h_full().w_full().flex_row().items_center().gap(12.);
+        let Some(info) = thread.and_then(host::thread) else {
+            return row;
+        };
+        let title = info.title.clone().unwrap_or_else(|| "New thread".into());
+        let running = info.status == ThreadStatus::Running;
+        let open = self.details.as_deref() == Some(info.id.as_str());
+        let toggle = format!("details:{}", info.id);
+        let trigger = div()
+            .relative()
+            .flex_none()
+            .child(
+                icon_button("info")
+                    .tooltip("Session details")
+                    .on_click(toggle.clone())
+                    .when(open, |d| d.bg("surface-hover").text_color("text")),
+            )
+            .when(open, |d| d.child(session_details(&info)));
+        row.on_right_click(toggle)
+            .child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
+            .child(
+                div()
+                    .flex_none()
+                    .px(6.)
+                    .py(2.)
+                    .rounded(6.)
+                    .bg("surface")
+                    .border_1()
+                    .border_color("border")
+                    .text_xs()
+                    .text_color("text-muted")
+                    .tooltip(info.cwd.clone())
+                    .child(project_name(&info.cwd)),
+            )
+            .when(info.needs_input, |d| {
+                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+            })
+            .when(running && !info.needs_input, |d| d.child(spinner()))
+            .child(div().flex_1())
+            .child(trigger)
+    }
+}
+
+/// The popover under the header's info button: model, session, cost, folder.
+fn session_details(info: &ThreadInfo) -> El {
+    let (id, model) = model_name(info, &host::models());
+    let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
+    let row = |label: &str, value: El| {
+        div()
+            .flex_row()
+            .items_start()
+            .gap(12.)
+            .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
+            .child(div().flex_1().min_w_0().text_color("text").child(value))
     };
-    let title = info.title.clone().unwrap_or_else(|| "New thread".into());
-    // The friendly name (as in the composer), with the exact model id on hover.
-    let (_, model) = model_name(&info, &host::models());
-    let model_detail = info.resolved_model.clone().unwrap_or_default();
-    let session = info.session_id.as_deref().map(|s| s.chars().take(8).collect::<String>());
-    let running = info.status == ThreadStatus::Running;
-    row.child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
-        .child(
+    let faint_mono = |s: String| sel_text(s).mono().text_color("text-muted");
+    overlay(OverlayAnchor::BelowRight)
+        .on_click_outside("details-close")
+        .id("session-details")
+        .mt(4.)
+        .w(340.)
+        .flex_col()
+        .gap(8.)
+        .p(12.)
+        .rounded(12.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .text_xs()
+        .child(text("Session details").text_sm().medium().text_color("text"))
+        .child(row(
+            "Model",
             div()
-                .flex_none()
-                .px(6.)
-                .py(2.)
-                .rounded(6.)
-                .bg("surface")
-                .border_1()
-                .border_color("border")
-                .text_xs()
-                .text_color("text-muted")
-                .tooltip(info.cwd.clone())
-                .child(project_name(&info.cwd)),
-        )
-        .when(info.needs_input, |d| {
-            d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-        })
-        .when(running && !info.needs_input, |d| d.child(spinner()))
-        .child(div().flex_1())
-        .child(
-            div()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(12.)
-                .text_xs()
-                .text_color("text-faint")
-                .when(info.total_cost > 0., |d| d.child(format!("${:.4}", info.total_cost)))
-                .when_some(session, |d, session| {
-                    d.child(div().mono().tooltip("Claude Code session (resumes with --resume)").child(format!("session {session}")))
-                })
-                .when(!model.is_empty(), |d| d.child(div().tooltip(model_detail).child(model))),
-        )
+                .flex_col()
+                .gap(2.)
+                .child(sel_text(model))
+                .when_some(model_id, |d, id| d.child(faint_mono(id))),
+        ))
+        .child(row(
+            "Session",
+            match info.session_id.clone() {
+                Some(session) => div()
+                    .flex_col()
+                    .gap(2.)
+                    .child(faint_mono(session).text_color("text"))
+                    .child(div().text_color("text-faint").child("Resumes with claude --resume")),
+                None => div().text_color("text-faint").child("Not started yet"),
+            },
+        ))
+        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
+        .child(row("Folder", faint_mono(info.cwd.clone())))
 }
 
 // ---- Tool details -------------------------------------------------------------------

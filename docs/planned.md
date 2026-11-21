@@ -121,12 +121,6 @@ Drag projects, and threads within a project, into the order you want.
   and other plugins (⌘K) see it too. The second is the more consistent choice.
 - **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
 
-### Simplify the conversation header
-The header (`header` in `plugins/conversation/src/lib.rs`) shows the title, project, model,
-the first 8 characters of the session id, and the total cost. Keep the title and project, plus
-running/needs-input status. Move the model, session id and cost into a "session details"
-popover, opened by right-clicking the header or an info button.
-
 ### Clickable @-mentions in the composer
 An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the
 file (or switches to the thread). The composer's text is the native `text-input`, which only
@@ -237,6 +231,29 @@ read-only and minimal. Gaps, roughly in order of value:
   sometimes lost, even though the filter showed focus. Check whether that also happens by hand.
 
 ## Ideas
+
+### Cost and token tracking over time (a usage plugin)
+Raised 2026-11-21 while simplifying the conversation header. The idea is a separate plugin with
+graphs of how cost and tokens change over time: per thread, per project, per day or per model.
+Fun extras: cache hit rate, and what the cache saved. A per-thread sparkline could also sit in
+the header's session details popover.
+- **Already exposed:** every `turn-end` item has that turn's cost (the host takes the
+  difference of the CLI's running total), its output tokens and its duration. A plugin can
+  walk `thread-items` across all threads today. Threads have `created-at`/`updated-at`.
+- **Missing:**
+  - **Timestamps:** items have none, so the plugin can plot cost per turn but not by time.
+    Record when each turn ends.
+  - **Full usage:** the per-request cache read/written figures are parsed in
+    `src/claude/protocol.rs` (for the cache expiry), but nothing keeps them per turn.
+  - **Per-turn model and input tokens:** not stored either.
+
+  All of this needs host and WIT changes. Turns saved before the change won't have it.
+  Claude Code's own session `.jsonl` files do have per-request usage and timestamps, but they
+  have no cost, and plugins can't read the disk.
+- **Drawing:** bar charts work with today's `div`s (`h`, `w_frac`). Line or area charts need
+  a vector node (a polyline or path) in the WIT, which other plugins could use too.
+- **Suggested first step:** start recording the turn timestamp and full usage on the host
+  now, before the plugin exists, so there's history to graph when it's built.
 
 ### Adopt rustfmt and a clippy lint policy
 Neither workspace is rustfmt-clean (most files would change), and there's no `[lints]` table or
