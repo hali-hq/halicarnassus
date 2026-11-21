@@ -43,6 +43,38 @@ const THEMES: &[Theme] = &[
         tokens: OLED,
         preview: [0x000000ff, 0x000000ff, 0x0b0b0cff, 0x1f1f23ff, 0xe7e7eaff, 0xa1a1aaff, 0xd97757ff],
     },
+    Theme {
+        id: "glass",
+        name: "Glass",
+        description: "See-through frosted panels over your blurred desktop",
+        tokens: GLASS,
+        preview: [0x2a2d3aff, 0x23252fff, 0x343744ff, 0x4a4d5cff, 0xf2f2f5ff, 0xb4b6c2ff, 0xe8896aff],
+    },
+];
+
+/// The window shows the desktop through it, blurred: a translucent `app-bg`
+/// tells the host to make the window see-through. Panels are tints over it,
+/// borders are light catching edges, and menus and popovers stay nearly
+/// opaque so they read over anything.
+const GLASS: &[(&str, u32)] = &[
+    ("app-bg", 0x16171db8),
+    ("sidebar-bg", 0x0000001f),
+    ("surface", 0xffffff0f),
+    ("surface-raised", 0x353845e6),
+    ("surface-hover", 0xffffff17),
+    ("code-bg", 0x00000021),
+    ("user-bubble", 0xffffff14),
+    ("border", 0xffffff1c),
+    ("border-strong", 0xffffff29),
+    ("text", 0xf2f2f5ff),
+    ("text-muted", 0xc3c5cfff),
+    ("text-faint", 0x9699a8ff),
+    ("accent", 0xe8896aff),
+    ("accent-hover", 0xf09c80ff),
+    ("accent-soft", 0xe8896a33),
+    ("selection", 0xe8896a4d),
+    // Black: translucent, as shells paint whole screens with it.
+    ("ansi-0", 0x00000047),
 ];
 
 const LIGHT: &[(&str, u32)] = &[

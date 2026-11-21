@@ -43,6 +43,9 @@ pub struct Root {
     modal: Option<(String, String, Entity<PluginView>)>,
     /// Plugin errors the user closed: (plugin key, error).
     dismissed: HashSet<(String, String)>,
+    /// Whether the window is see-through (blurred) right now: it is while
+    /// the theme's `app-bg` is translucent (glass themes).
+    glass: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -59,6 +62,7 @@ impl Root {
             layout: None,
             modal: None,
             dismissed: HashSet::new(),
+            glass: false,
             _subscriptions: vec![
                 cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
@@ -430,6 +434,17 @@ fn restart_screen() -> AnyElement {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::screen::begin_frame(window, cx);
+        // A translucent `app-bg` (a glass theme) shows the desktop through
+        // the window, blurred by the system; an opaque one doesn't.
+        let glass = theme::app_bg().a < 0.999;
+        if glass != self.glass {
+            self.glass = glass;
+            window.set_background_appearance(if glass {
+                gpui::WindowBackgroundAppearance::Blurred
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
+            });
+        }
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
         let curtain = crate::handoff::curtain(ready);
