@@ -14,8 +14,9 @@
 //! help, puzzle, layout, refresh, command, sidebar, columns, rows, grip, code.
 
 use crate::{
-    Align, Axis, Color, CursorStyle, EventKind, Handler, InputSpec, Justify, Length, ListSpec, Node,
-    NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style, TerminalSpec, TextSpec, Weight,
+    Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Handler, InputSpec, Justify, Length,
+    ListSpec, Node, NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style, TerminalSpec, TextSpec,
+    Weight,
 };
 
 /// An element: one node of a view, with its children.
@@ -176,10 +177,23 @@ impl El {
 
     // ---- Terminal-only options ------------------------------------------------
 
-    /// For [`terminal`]: font size in px (default: the app's mono size).
+    /// For [`terminal`] and [`file_view`]: font size in px (default: the
+    /// app's mono size).
     pub fn terminal_font_size(mut self, px: f32) -> Self {
-        if let NodeKind::Terminal(spec) = &mut self.kind {
-            spec.font_size = Some(px);
+        match &mut self.kind {
+            NodeKind::Terminal(spec) => spec.font_size = Some(px),
+            NodeKind::FileView(spec) => spec.font_size = Some(px),
+            _ => {}
+        }
+        self
+    }
+
+    // ---- File-view-only options -----------------------------------------------
+
+    /// For [`file_view`]: show or hide the line-number gutter (shown by default).
+    pub fn line_numbers(mut self, show: bool) -> Self {
+        if let NodeKind::FileView(spec) = &mut self.kind {
+            spec.line_numbers = show;
         }
         self
     }
@@ -303,6 +317,19 @@ pub fn slot(region: &str, fallback: Option<&str>, props: impl Into<String>) -> E
 pub fn terminal(process_id: impl Into<String>) -> El {
     El::new(NodeKind::Terminal(TerminalSpec {
         process: process_id.into(),
+        font_size: None,
+    }))
+}
+
+/// A read-only view of a text file you opened with `host::file_open` (needs
+/// the "read-files" capability). The host reads and draws only the lines on
+/// screen, so a file of any size scrolls smoothly; it handles the wheel, its
+/// scrollbar and the arrow/page keys, and ⌘C copies the clicked line. Scroll
+/// it from code with `host::file_view_scroll`. It fills the box it's put in.
+pub fn file_view(handle: u32) -> El {
+    El::new(NodeKind::FileView(FileViewSpec {
+        file: handle,
+        line_numbers: true,
         font_size: None,
     }))
 }

@@ -1,6 +1,7 @@
 //! Native UI primitives the plugin host renders with. Everything above this
 //! level (layouts, panels) is drawn by plugins.
 
+pub mod file_view;
 pub mod icons;
 pub mod markdown;
 pub mod selection;

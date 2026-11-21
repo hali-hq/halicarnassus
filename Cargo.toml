@@ -33,6 +33,8 @@ env_logger = { version = "0.11", optional = true }
 async-tungstenite = { version = "0.33", optional = true }
 smol = { version = "2", optional = true }
 futures = "0.3"
+# Finding line breaks in big files (src/textfiles.rs).
+memchr = "2"
 # Project file index for @-mentions (respects .gitignore).
 ignore = "0.4"
 # Downscale oversized image attachments before sending.

@@ -237,7 +237,8 @@ impl ManifestBuilder {
     }
     /// Ask for a power beyond the sandbox. The user approves it once for
     /// your plugin. Known: `"process"` (run programs and terminals, see
-    /// [`process`]).
+    /// [`process`]) and `"read-files"` (open text files of any size with
+    /// `host::file_open` and show them with [`file_view`]).
     pub fn capability(mut self, capability: &str) -> Self {
         if !self.0.capabilities.iter().any(|c| c == capability) {
             self.0.capabilities.push(capability.into());

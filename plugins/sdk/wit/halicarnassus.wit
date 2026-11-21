@@ -199,6 +199,18 @@ interface types {
         font-size: option<f32>,
     }
 
+    record file-view-spec {
+        /// A handle from `file-open`. The host reads and draws only the lines
+        /// on screen, so files of any size scroll smoothly; it handles the
+        /// wheel, the scrollbar and the arrow/page keys itself. Scroll it from
+        /// your code with `file-view-scroll`.
+        file: u32,
+        /// Show line numbers in a gutter.
+        line-numbers: bool,
+        /// Font size in px (default: the app's mono size).
+        font-size: option<f32>,
+    }
+
     variant node-kind {
         /// A box. Use styles for layout.
         container,
@@ -222,6 +234,8 @@ interface types {
         overlay(overlay-anchor),
         /// A live terminal on one of your PTY processes (needs the `process` capability).
         terminal(terminal-spec),
+        /// A read-only view of a text file of any size (needs "read-files").
+        file-view(file-view-spec),
         /// Children laid out along an axis with draggable dividers between
         /// them. The host resizes live while dragging and sends
         /// `ui-event::split-resized` on release: store the sizes and render
@@ -594,6 +608,24 @@ interface types {
         end: u64,
     }
 
+    /// A file opened with `file-open`.
+    record file-info {
+        path: string,
+        /// Bytes, as of opening: later growth isn't read until it's reopened.
+        size: u64,
+        /// Lines found so far (a last line without a line break counts once
+        /// indexing is done).
+        lines: u64,
+        /// Bytes scanned for line breaks so far.
+        indexed: u64,
+        /// Indexing has finished (or stopped at `error`).
+        done: bool,
+        /// There's a NUL byte in the first 8 KB: probably not text.
+        binary: bool,
+        /// Reading failed partway, e.g. the file shrank.
+        error: option<string>,
+    }
+
     record command-ref {
         /// Qualified: "<plugin-id>/<name>".
         id: string,
@@ -608,6 +640,7 @@ interface host {
         attachment, project, thread-summary, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
+        file-info,
     };
 
     log: func(message: string);
@@ -740,6 +773,28 @@ interface host {
     process-kill: func(id: string, signal: option<s32>);
     /// Drop an exited process and its buffered output, freeing the id.
     process-forget: func(id: string);
+
+    // ---- Reading files (needs the "read-files" capability) ----------------------
+    // Files are read from disk as they're needed, never loaded whole, so
+    // they can be any size. Opening one indexes its line breaks on a
+    // background thread; watch progress with `file`. Handles belong to
+    // your plugin id (they survive hot reloads); close them when done. They're
+    // closed when your plugin is disabled or the capability is declined.
+
+    /// Open a file for reading. The first time, the user is asked to allow
+    /// it; until they answer this fails with "Waiting for the user…" and
+    /// every plugin gets `plugins-changed` when they do.
+    file-open: func(path: string) -> result<u32, string>;
+    file: func(handle: u32) -> option<file-info>;
+    /// Up to `count` lines from line `start` (0-based) without their line
+    /// breaks, as UTF-8 (invalid bytes replaced). A line longer than
+    /// `max-line-bytes` is cut there and ends with "…". Only lines indexed so
+    /// far are returned.
+    file-lines: func(handle: u32, start: u64, count: u32, max-line-bytes: u32) -> list<string>;
+    /// Scroll every `file-view` of this file so `line` (0-based) is near the
+    /// top, and highlight it.
+    file-view-scroll: func(handle: u32, line: u64);
+    file-close: func(handle: u32);
 }
 
 world plugin {

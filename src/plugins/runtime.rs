@@ -84,6 +84,8 @@ pub enum Effect {
     ResetPlugin(String),
     /// Ask the user to allow a capability for the calling plugin.
     RequestCapability(String),
+    /// Scroll the plugin's `file-view`s of a file to a line.
+    FileViewScroll(u32, u64),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

@@ -518,6 +518,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetPluginEnabled(id, enabled) => {
                 if !enabled {
                     crate::processes::kill_plugin(&id);
+                    crate::textfiles::close_plugin(&id);
                     // Disabling is a fresh start; hot reloads and crashes aren't.
                     super::session_store::clear(&id);
                 }
@@ -542,6 +543,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let id = plugin_id.to_owned();
                 // Not while a plugin call or render is on the stack.
                 cx.defer(move |cx| crate::processes::request_approval(&id, &capability, cx));
+            }
+            Effect::FileViewScroll(handle, line) => {
+                crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {

@@ -15,6 +15,7 @@ mod plugins;
 mod processes;
 mod project;
 mod store;
+mod textfiles;
 mod thread;
 mod ui;
 

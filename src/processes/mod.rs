@@ -157,29 +157,7 @@ pub fn kill_plugin(plugin: &str) {
 
 /// Whether this plugin may use processes. Asks the user the first time.
 fn gate(host: &mut HostState, ask: bool) -> Result<(), String> {
-    if !host.capabilities.iter().any(|c| c == CAPABILITY) {
-        return Err(format!(
-            "Processes need the \"{CAPABILITY}\" capability: add `.capability(\"{CAPABILITY}\")` to your manifest."
-        ));
-    }
-    match is_allowed(&host.plugin_id, CAPABILITY, host.app()) {
-        Some(true) => Ok(()),
-        Some(false) => Err(format!(
-            "The user declined to let this plugin run processes. They can allow it with `hal grant {} {CAPABILITY}`.",
-            host.plugin_id
-        )),
-        None => {
-            if ask {
-                host.effects
-                    .push(crate::plugins::runtime::Effect::RequestCapability(CAPABILITY.into()));
-            }
-            Err(format!(
-                "Waiting for the user to allow this plugin to run processes. Try again after the next \
-                 `plugins-changed` event (or `hal grant {} {CAPABILITY}`).",
-                host.plugin_id
-            ))
-        }
-    }
+    grants::gate(host, CAPABILITY, "run processes", ask)
 }
 
 pub fn spawn(host: &mut HostState, id: String, opts: t::SpawnOptions) -> Result<(), String> {
