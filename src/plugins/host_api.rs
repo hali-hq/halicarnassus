@@ -180,6 +180,9 @@ impl Host for HostState {
     fn new_thread(&mut self, cwd: Option<String>) {
         self.effects.push(Effect::NewThread(cwd));
     }
+    fn new_pane_thread(&mut self, cwd: Option<String>) {
+        self.effects.push(Effect::NewPaneThread(cwd));
+    }
     fn delete_thread(&mut self, id: String) {
         self.effects.push(Effect::DeleteThread(id));
     }
@@ -345,6 +348,12 @@ impl Host for HostState {
     }
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
         self.effects.push(Effect::SetPluginEnabled(id, enabled));
+    }
+
+    // ---- Theme -------------------------------------------------------------------
+
+    fn set_theme(&mut self, overrides: Vec<(String, u32)>) {
+        self.effects.push(Effect::SetTheme(overrides));
     }
     fn customize_plugin(&mut self, id: String) {
         self.effects.push(Effect::CustomizePlugin(id));

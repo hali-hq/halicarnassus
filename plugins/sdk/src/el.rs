@@ -6,7 +6,8 @@
 //! Theme tokens: app-bg, sidebar-bg, surface, surface-raised, surface-hover,
 //! code-bg, user-bubble, border, border-strong, text, text-muted, text-faint,
 //! accent, accent-hover, accent-soft, selection, success, danger, danger-soft,
-//! warning, warning-soft, info, series-1 … series-8, diff-add-bg, diff-del-bg.
+//! warning, warning-soft, info, series-1 … series-8, diff-add-bg, diff-del-bg,
+//! ansi-0 … ansi-15 (terminal colors: black … white, then bright).
 //!
 //! Icons: plus, arrow-up, stop, folder, folder-open, chevron-right,
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
@@ -117,6 +118,12 @@ impl El {
             action: action.into(),
         });
         self
+    }
+
+    /// What a click with ⌘ held does, instead of [`El::on_click`]'s action
+    /// (e.g. open in a new pane).
+    pub fn on_cmd_click(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::CmdClick, action)
     }
 
     pub fn on_click(self, action: impl Into<String>) -> Self {

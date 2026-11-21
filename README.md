@@ -26,12 +26,13 @@ and watch the window update while you keep working.
 │  hal.palette   ⌘K over every plugin's commands  (panel, modal)            │
 │  hal.plugins   manage · customize · create · arrange (panel, ⌘,)          │
 │  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
+│  hal.themes    Dark, Light, OLED Black          (panel, ⌘K → Theme)       │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
 - **A plugin** describes itself in a manifest (panels, layouts, commands with keybindings, theme
-  colors), returns a tree of *nodes* to render (boxes with Tailwind-like styles, text, markdown,
+  colors, which it can also change while running with `set-theme`), returns a tree of *nodes* to render (boxes with Tailwind-like styles, text, markdown,
   icons, images, inputs, virtualized lists, overlays, **slots**), and handles events (clicks
   arrive as action strings it chose, input edits, commands, timers). It reads app state and acts
   through the host API: threads and their items, sending messages, permissions, models, what's
@@ -166,7 +167,8 @@ export_plugin!(Counter);
 The built-in plugins in [`plugins/`](plugins) cover every feature: virtual lists with
 key-based row caching (`conversation`), inputs with intercepted keys and popups (`composer`),
 overlays, splits and drops (`layouts`), modals (`palette`), plugin management
-(`plugin-manager`), viewers and the catalog (`terminal`, `files`).
+(`plugin-manager`), viewers and the catalog (`terminal`, `files`), switching the theme at
+runtime (`themes`).
 
 ## Features
 
@@ -243,7 +245,7 @@ src/
 plugins/
   sdk/                 hal-sdk crate (no dependencies) + wit/halicarnassus.wit;
                        gen/ regenerates src/bindings.rs after WIT changes
-  layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/ terminal/ files/
+  layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/ terminal/ files/ themes/
 ```
 
 ## Restarting in place

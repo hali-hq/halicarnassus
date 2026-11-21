@@ -212,7 +212,7 @@ Prefer, in this order:
 
 1. Rearranging what exists: `open` a panel in a pane (`panel:<plugin-id>/<panel>`).
 2. A new plugin: a panel opened in a pane, a command with a keybinding, theme colors in its
-   manifest. New plugins never conflict with app updates.
+   manifest (or switched at runtime with `host::set_theme`; `hal.themes` is the example). New plugins never conflict with app updates.
 3. Customizing a built-in. {in_place} Only do this when the change needs the built-in's own
    code, and keep the diff small and local: every app update to that built-in has to be merged
    into the copy, and small diffs merge cleanly.

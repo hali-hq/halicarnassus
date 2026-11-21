@@ -11,6 +11,8 @@ struct Sidebar {
     hovered: Option<String>,
     /// Projects the user folded away.
     collapsed: Vec<String>,
+    /// The thread whose right-click menu is open.
+    menu: Option<String>,
     /// The thread whose title is being edited.
     renaming: Option<Rename>,
 }
@@ -107,6 +109,10 @@ impl Plugin for Sidebar {
                     .child(
                         div()
                             .flex_1()
+                            // Shrinks in a narrow pane (label first), so the
+                            // folder button keeps its room.
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex_row()
                             .items_center()
                             .gap(8.)
@@ -121,9 +127,9 @@ impl Plugin for Sidebar {
                             .hover(|s| s.bg("surface-hover"))
                             .on_click("new-thread")
                             .child(icon("plus").size(14.).text_color("text-muted"))
-                            .child("New thread")
+                            .child(div().min_w_0().truncate().child("New thread"))
                             .child(div().flex_1())
-                            .child(text("⌘N").text_xs().text_color("text-faint")),
+                            .child(text("⌘N").flex_none().text_xs().text_color("text-faint")),
                     )
                     .child(
                         div()
@@ -131,6 +137,7 @@ impl Plugin for Sidebar {
                             .items_center()
                             .justify_center()
                             .w(34.)
+                            .flex_none()
                             .rounded(8.)
                             .bg("surface")
                             .border_1()
@@ -203,15 +210,32 @@ impl Plugin for Sidebar {
             "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
             "new-in" => host::new_thread(Some(arg)),
-            "select" => host::open(&Ref::thread(arg).as_string(), Placement::Auto),
-            "delete" => host::delete_thread(arg),
-            "fork" => host::fork_thread(arg),
+            "select" => {
+                self.menu = None;
+                host::open(&Ref::thread(arg).as_string(), Placement::Auto);
+            }
+            // ⌘-click, or the menu: a new pane beside the one you used last.
+            "open-beside" => {
+                self.menu = None;
+                host::open(&Ref::thread(arg).as_string(), Placement::Beside);
+            }
+            "row-menu" => self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) },
+            "close-menu" => self.menu = None,
+            "delete" => {
+                self.menu = None;
+                host::delete_thread(arg);
+            }
+            "fork" => {
+                self.menu = None;
+                host::fork_thread(arg);
+            }
             "rename-done" => {
                 if let Some(rename) = self.renaming.take_if(|r| r.thread == arg) {
                     host::rename_thread(&rename.thread, &rename.text);
                 }
             }
             "rename" => {
+                self.menu = None;
                 let title = host::threads().into_iter().find(|t| t.id == arg).and_then(|t| t.title);
                 self.renaming = Some(Rename {
                     thread: arg.to_owned(),
@@ -280,7 +304,8 @@ impl Sidebar {
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &thread.id))
-            .on_right_click(action("rename", &thread.id))
+            .on_cmd_click(action("open-beside", &thread.id))
+            .on_right_click(action("row-menu", &thread.id))
             .on_hover(action("hover", &thread.id))
             // Drag onto a pane: its center shows the thread there, an edge splits.
             .when(!renaming, |d| d.draggable_reference(Ref::thread(thread.id.clone())))
@@ -318,7 +343,7 @@ impl Sidebar {
                         d.child(
                             icon_button("pencil")
                                 .size(18.)
-                                .tooltip("Rename (or right-click the thread)")
+                                .tooltip("Rename")
                                 .on_click(action("rename", &thread.id)),
                         )
                     })
@@ -333,7 +358,46 @@ impl Sidebar {
                     .text_xs()
                     .text_color("text-faint")
             })
+            .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| d.child(row_menu(thread)))
     }
+}
+
+/// Right-click on a thread: where to open it, and what else to do with it.
+fn row_menu(thread: &ThreadSummary) -> El {
+    let item = |label: &str, hint: &str, act: String| {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(10.)
+            .py(5.)
+            .rounded(6.)
+            .text_sm()
+            .text_color("text")
+            .hover(|s| s.bg("surface-hover"))
+            .on_click(act)
+            .child(div().flex_1().child(label.to_owned()))
+            .child(text(hint.to_owned()).text_xs().text_color("text-faint"))
+    };
+    let id = &thread.id;
+    overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("close-menu")
+        .id(format!("thread-menu-{id}"))
+        .mt(2.)
+        .w(220.)
+        .p(4.)
+        .rounded(10.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .flex_col()
+        .child(item("Open", "", action("select", id)))
+        .child(item("Open in a new pane", "⌘-click", action("open-beside", id)))
+        .child(div().h(1.).my(4.).bg("border"))
+        .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
+        .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
+        .child(item("Delete", "", action("delete", id)))
 }
 
 fn footer_button(icon_name: &str, label: &str, act: &str) -> El {

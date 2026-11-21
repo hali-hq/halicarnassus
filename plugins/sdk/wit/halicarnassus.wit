@@ -137,6 +137,9 @@ interface types {
         /// Accepts `drag-reference`s from any plugin (yours included): you
         /// get `ui-event::reference-dropped`, with the reference as `payload`.
         drop-reference,
+        /// A click with ⌘ held: you get `ui-event::action` with this action
+        /// instead of the node's `click` action.
+        cmd-click,
     }
 
     record handler {
@@ -332,6 +335,9 @@ interface types {
         icon: option<string>,
         /// A second line: a folder, a status…
         detail: option<string>,
+        /// Something is running there now (a turn, a process), so closing a
+        /// pane that shows it is worth a confirmation.
+        busy: bool,
     }
 
     record catalog-item {
@@ -789,6 +795,10 @@ interface host {
     select-thread: func(id: string);
     /// In the given project (or the active thread's), reusing an empty thread.
     new-thread: func(cwd: option<string>);
+    /// Like `new-thread`, for a pane of its own: it never reuses an empty
+    /// thread that a view already shows. The thread becomes the active one
+    /// (`host-event::active-thread-changed`).
+    new-pane-thread: func(cwd: option<string>);
     delete-thread: func(id: string);
     /// Ask for a folder and start a thread in it.
     open-folder: func();
@@ -884,6 +894,13 @@ interface host {
     install-toolchain: func();
     /// Remove the private toolchain.
     remove-toolchain: func();
+
+    // ---- Theme ------------------------------------------------------------------
+    /// Replace this plugin's theme overrides while it runs: (token,
+    /// 0xRRGGBBAA). They go on top of its manifest's `theme` and follow the
+    /// same order (later plugins win). They last until the plugin reloads, so
+    /// set them again in `init`. An empty list drops them.
+    set-theme: func(overrides: list<tuple<string, u32>>);
 
     // ---- Settings ---------------------------------------------------------------
     claude-config: func() -> claude-config-info;

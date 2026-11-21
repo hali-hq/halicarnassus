@@ -243,7 +243,19 @@ impl AppState {
 
     pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ix = self.ensure_project(path);
-        self.new_thread_in(ix, cx);
+        self.new_thread_in(ix, &[], cx);
+    }
+
+    /// Like `new_thread`, for a pane of its own: an untouched thread is only
+    /// reused if it isn't one of `on_screen` (ids of threads a view shows).
+    pub fn new_pane_thread(&mut self, cwd: Option<PathBuf>, on_screen: &[String], cx: &mut Context<Self>) {
+        let path = cwd
+            .or_else(|| self.active.as_ref().map(|t| t.read(cx).cwd.clone()))
+            .or_else(|| self.projects.first().map(|p| p.path.clone()));
+        if let Some(path) = path {
+            let ix = self.ensure_project(path);
+            self.new_thread_in(ix, on_screen, cx);
+        }
     }
 
     /// Index of the project at `path`, adding it (at the top) if needed.
@@ -264,13 +276,14 @@ impl AppState {
         }
     }
 
-    fn new_thread_in(&mut self, project_ix: usize, cx: &mut Context<Self>) -> Entity<Thread> {
+    /// A new thread in a project, reusing an untouched one that isn't in `skip`.
+    fn new_thread_in(&mut self, project_ix: usize, skip: &[String], cx: &mut Context<Self>) -> Entity<Thread> {
         if let Some(existing) = self.projects[project_ix]
             .threads
             .iter()
             .find(|t| {
                 let t = t.read(cx);
-                t.items.is_empty() && t.plugin_source.is_none()
+                t.items.is_empty() && t.plugin_source.is_none() && !skip.contains(&t.id)
             })
             .cloned()
         {
@@ -385,7 +398,7 @@ impl AppState {
             match self.projects[pix].threads.first().cloned() {
                 Some(next) => self.activate(next, cx),
                 None => {
-                    self.new_thread_in(pix, cx);
+                    self.new_thread_in(pix, &[], cx);
                 }
             }
         }
@@ -433,7 +446,7 @@ impl AppState {
                 thread
             }
             None => {
-                let thread = self.new_thread_in(pix, cx);
+                let thread = self.new_thread_in(pix, &[], cx);
                 thread.update(cx, |t, cx| {
                     t.set_plugin_source(Some(plugin_id.to_owned()), cx);
                     if t.title.is_none() {
