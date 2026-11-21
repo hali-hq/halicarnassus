@@ -49,6 +49,19 @@
 //! scripts or derive macros (serde included). Use [`json`] and
 //! [`persist!`] for state instead.
 
+//! ## Keeping state
+//!
+//! Three places, from shortest-lived to longest:
+//! - [`Plugin::save_state`] → [`Plugin::init`]: handed over on a clean hot
+//!   reload. A plugin that crashed can't run it, so its state is lost.
+//! - [`session`]: kept by the host in memory per plugin. Survives hot reloads
+//!   **and crashes** (write as you go, read back in `init`), but not quitting
+//!   the app. Use it for drafts, selections, open tabs, scroll positions.
+//!   `session::get`/`set` for strings, `session::load`/`save` for any
+//!   [`json::Persist`] type.
+//! - [`host::kv_get`]/[`host::kv_set`]: written to disk; survives restarts.
+//!   Use it for settings.
+
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
@@ -62,6 +75,7 @@ pub mod rt;
 
 mod el;
 pub mod json;
+pub mod session;
 pub mod util;
 
 pub use bindings::hal::plugin::host;
