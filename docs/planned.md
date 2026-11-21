@@ -102,6 +102,41 @@ Drag projects, and threads within a project, into the order you want.
   and other plugins (⌘K) see it too. The second is the more consistent choice.
 - **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
 
+### Panes are boxes for plugins; plugins talk to each other with events
+The user's direction for the layout system: a pane is just a box that holds a plugin. Plugins
+in panes can emit events that other plugins listen to, and each knows where it is. Several
+items get easier on top of this: ⌘K opening a thread in the focused pane, dragging a thread
+into a pane, showing which thread is open where, and the focused tile.
+- **Events:** a host call like `emit(topic, payload)`, delivered to plugins that subscribe
+  (a manifest list or a `subscribe(topic)` call) as a new `host-event`. Topics are namespaced
+  by convention (`thread.open`, `pane.focus`…), with a few standard ones documented in the SDK.
+- **Where am I:** a mounted panel learns its pane (an id, and whether it has focus), e.g. the
+  layout passes it in slot props or the host tracks it per view. The layout publishes what each
+  pane shows, so others can ask "where is thread X open?".
+- **Contract change:** new WIT host calls and events, so every plugin is rebuilt.
+- **Related:** "Remove the legacy layouts and regions" (an explicit "show this panel" call),
+  "Drag a thread from the sidebar into a pane" (cross-plugin drags), and "The active thread is
+  confusing". Design these together.
+
+### Show where each thread is open in the thread list
+In the sidebar, mark the threads that are open in a pane, e.g. a highlight or a small marker
+per pane, and the focused pane's thread more strongly. Today only the global active thread is
+highlighted. Needs the layout to publish what each pane shows (see the item above).
+
+### Simplify the conversation header
+The header (`header` in `plugins/conversation/src/lib.rs`) shows the title, project, model,
+the first 8 characters of the session id, and the total cost. Keep the title and project, plus
+running/needs-input status. Move the model, session id and cost into a "session details"
+popover, opened by right-clicking the header or an info button.
+
+### Clickable @-mentions in the composer
+An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the
+file (or switches to the thread). The composer's text is the native `text-input`, which only
+holds plain text. The composer tracks mentions itself (`mentions` in
+`plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
+the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
+outside the text. The conversation view could render mentions in sent messages as links too.
+
 ### Tiling layout follow-ups
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
