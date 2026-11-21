@@ -239,6 +239,9 @@ Read these before writing code:
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
   palette and the tiling picker do this).
+- Adapting to the space: `view.width`/`view.height` in `render` are the view's size in px
+  (0 before the first layout); the view renders again when they change. Use them to collapse
+  a toolbar in a narrow pane (the composer does this).
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

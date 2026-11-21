@@ -18,6 +18,18 @@ const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
 const CONTENT_MAX_W: f32 = 780.;
+/// Below this card width the toolbar's cache timer folds into the context chip.
+const COMPACT_BELOW: f32 = 480.;
+/// Below this card width the mode shows only its icon and the context chip
+/// only its percentage.
+const TIGHT_BELOW: f32 = 340.;
+/// Below this card width the model shows only its icon.
+const ICONS_ONLY_BELOW: f32 = 270.;
+
+/// Padding either side of the card: less in narrow panes.
+fn side_padding(width: f32) -> f32 {
+    if width > 0. && width < 400. { 12. } else { 24. }
+}
 const PLACEHOLDER: &str = "Ask Claude anything — @ to mention files, / for commands";
 /// Completion candidates fetched per query.
 const MAX_ITEMS: usize = 50;
@@ -202,10 +214,10 @@ impl Plugin for Composer {
             .w_full()
             .flex_row()
             .justify_center()
-            .px(24.)
+            .px(side_padding(view.width))
             .pb(20.)
             .pt(4.)
-            .child(self.composer(&thread, &info))
+            .child(self.composer(&thread, &info, view.width))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
@@ -750,7 +762,8 @@ fn is_image(path: &str) -> bool {
 // ---- Rendering ---------------------------------------------------------------------------
 
 impl Composer {
-    fn composer(&self, thread: &str, info: &ThreadInfo) -> El {
+    /// `width`: the view's width (0 before the first layout).
+    fn composer(&self, thread: &str, info: &ThreadInfo, width: f32) -> El {
         let empty = ThreadState::default();
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
@@ -808,8 +821,18 @@ impl Composer {
                 .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
         });
 
-        // When the pane is narrow, the model label truncates; everything
-        // else keeps its size.
+        // The card's inner width: the view, less its padding, the card's (12)
+        // and its border (1). Below COMPACT_BELOW the cache timer folds into
+        // the context chip (a dot, the time in its popover); below TIGHT_BELOW
+        // the mode shows only its icon and the chip drops its bar; below
+        // ICONS_ONLY_BELOW the model does too. In between, the model label
+        // truncates.
+        let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
+        let compact = width > 0. && inner < COMPACT_BELOW;
+        let tight = width > 0. && inner < TIGHT_BELOW;
+        // Too little room for even "Opus…": the model shows only its icon.
+        let icons_only = width > 0. && inner < ICONS_ONLY_BELOW;
+        let cache = info.cache_expires_at.map(|at| CacheStatus::new(at, info.cache_ttl.unwrap_or(300)));
         let toolbar = div()
             .flex_row()
             .items_center()
@@ -827,21 +850,38 @@ impl Composer {
                     .child(icon("paperclip").size(16.)),
             )
             // Shrinks down to about "Opus…".
-            .child(menu_trigger(thread, Menu::Model, open, "sparkle", model, "text-muted", self.model_menu(info)).min_w(84.))
-            .child(menu_trigger(
-                thread,
-                Menu::Mode,
-                open,
-                "shield",
-                (*mode_label).to_owned(),
-                mode_color,
-                mode_menu(info),
+            .child(
+                menu_trigger(
+                    thread,
+                    Menu::Model,
+                    open,
+                    "sparkle",
+                    if icons_only { String::new() } else { model.clone() },
+                    "text-muted",
+                    self.model_menu(info),
+                )
+                .when(icons_only, |d| d.tooltip(model.clone()).flex_none())
+                .when(!icons_only, |d| d.min_w(84.)),
             )
-            // Short and worth reading whole (Full access is a warning): only the model truncates.
-            .flex_none())
+            .child(
+                menu_trigger(
+                    thread,
+                    Menu::Mode,
+                    open,
+                    "shield",
+                    if tight { String::new() } else { (*mode_label).to_owned() },
+                    mode_color,
+                    mode_menu(info),
+                )
+                .when(tight, |d| d.tooltip(format!("Permissions: {mode_label}")))
+                // Short and worth reading whole (Full access is a warning).
+                .flex_none(),
+            )
             .child(div().flex_1().min_w(4.))
-            .when_some(info.cache_expires_at, |d, at| d.child(cache_indicator(at, info.cache_ttl.unwrap_or(300))))
-            .when_some(info.context.as_ref(), |d, usage| d.child(context_meter(thread, usage, open)))
+            .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| d.child(cache_indicator(c)))
+            .when_some(info.context.as_ref(), |d, usage| {
+                d.child(context_meter(thread, usage, open, cache.as_ref().filter(|_| compact), tight))
+            })
             .when_some(send, |d, send| d.child(send))
             .when_some(stop, |d, stop| d.child(stop));
 
@@ -1029,7 +1069,7 @@ fn menu_trigger(
         .min_w_0()
         .on_click(format!("menu:{which}:{thread}"))
         .child(icon(icon_name).size(14.).text_color(color).flex_none())
-        .child(text(label).nowrap().truncate().min_w_0())
+        .when(!label.is_empty(), |d| d.child(text(label).nowrap().truncate().min_w_0()))
         .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none())
         .when(is_open, |d| d.child(panel))
 }
@@ -1256,16 +1296,34 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
 
 /// Time left on Claude's prompt cache for this conversation. After it expires
 /// the next message re-sends the whole context at full price.
-fn cache_indicator(expires_at: u64, ttl: u32) -> El {
-    let now = host::now();
-    let left = expires_at.saturating_sub(now);
-    let lifetime = if ttl >= 3600 { "1 hour" } else { "5 minutes" };
-    let (label, color) = if left == 0 {
-        ("Cache expired".to_owned(), "text-faint")
-    } else {
-        let color = if left <= 60 { "warning" } else { "text-faint" };
-        (format!("Cache {}:{:02}", left / 60, left % 60), color)
-    };
+struct CacheStatus {
+    /// "Cache 4:31" or "Cache expired".
+    label: String,
+    color: &'static str,
+    /// What the cache is, for a tooltip or the context popover.
+    about: String,
+    expired: bool,
+}
+
+impl CacheStatus {
+    fn new(expires_at: u64, ttl: u32) -> Self {
+        let left = expires_at.saturating_sub(host::now());
+        let lifetime = if ttl >= 3600 { "1 hour" } else { "5 minutes" };
+        let (label, color) = if left == 0 {
+            ("Cache expired".to_owned(), "text-faint")
+        } else {
+            let color = if left <= 60 { "warning" } else { "text-faint" };
+            (format!("Cache {}:{:02}", left / 60, left % 60), color)
+        };
+        let about = format!(
+            "Claude caches this conversation for {lifetime} after each request. Sending before it \
+             expires is cheaper and faster; after, the whole context is sent again at full price."
+        );
+        CacheStatus { label, color, about, expired: left == 0 }
+    }
+}
+
+fn cache_indicator(cache: &CacheStatus) -> El {
     div()
         .flex_row()
         .flex_none()
@@ -1276,16 +1334,22 @@ fn cache_indicator(expires_at: u64, ttl: u32) -> El {
         .rounded(6.)
         .text_xs()
         .nowrap()
-        .text_color(color)
-        .tooltip(format!(
-            "Claude caches this conversation for {lifetime} after each request. Sending before it \
-             expires is cheaper and faster; after, the whole context is sent again at full price."
-        ))
-        .child(label)
+        .text_color(cache.color)
+        .tooltip(cache.about.clone())
+        .child(cache.label.clone())
 }
 
 /// Compact context-window gauge for the toolbar; click for the breakdown.
-fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
+/// With `cache` (narrow panes) it also carries the prompt cache: a dot that
+/// dims once it expires (amber in the last minute), and the timer in the popover.
+/// `tight`: no bar, just the percentage.
+fn context_meter(
+    thread: &str,
+    usage: &ContextUsage,
+    open: Option<Menu>,
+    cache: Option<&CacheStatus>,
+    tight: bool,
+) -> El {
     let is_open = open == Some(Menu::Context);
     let percent = (context_fraction(usage) * 100.).round() as u32;
     div()
@@ -1301,9 +1365,20 @@ fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
         .text_color("text-muted")
         .when(is_open, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
-        .tooltip("Context window")
+        .tooltip(match cache {
+            Some(c) => format!("Context window · {}", c.label),
+            None => "Context window".to_owned(),
+        })
         .on_click(format!("menu:context:{thread}"))
-        .child(
+        .when_some(cache, |d, c| {
+            let dot = match (c.expired, c.color) {
+                (true, _) => "border-strong",
+                (false, "warning") => "warning",
+                _ => "text-muted",
+            };
+            d.child(div().size(6.).flex_none().rounded_full().bg(dot))
+        })
+        .when(!tight, |d| d.child(
             div()
                 .w(28.)
                 .h(4.)
@@ -1311,13 +1386,14 @@ fn context_meter(thread: &str, usage: &ContextUsage, open: Option<Menu>) -> El {
                 .overflow_hidden()
                 .bg("border-strong")
                 .child(div().h_full().w_frac(context_fraction(usage)).bg(context_level_color(usage))),
-        )
+        ))
         .child(text(format!("{percent}%")).nowrap())
-        .when(is_open, |d| d.child(context_popover(usage)))
+        .when(is_open, |d| d.child(context_popover(usage, cache)))
 }
 
 /// The `/context` breakdown: a stacked bar plus one row per category.
-fn context_popover(usage: &ContextUsage) -> El {
+/// With `cache`, the prompt cache's timer heads it.
+fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
     let max = usage.max_tokens.max(1) as f32;
     let share = |tokens: u64| (tokens as f32 / max).clamp(0., 1.);
     let percent = |tokens: u64| {
@@ -1393,6 +1469,22 @@ fn context_popover(usage: &ContextUsage) -> El {
         .border_1()
         .border_color("border-strong")
         .shadow()
+        .when_some(cache, |d, c| {
+            d.child(
+                div()
+                    .flex_col()
+                    .gap(4.)
+                    .pb(8.)
+                    .border_b(1.)
+                    .border_color("border")
+                    .child(text(c.label.clone()).text_sm().medium().text_color(match (c.expired, c.color) {
+                        (true, _) => "text-muted",
+                        (false, "warning") => "warning",
+                        _ => "text",
+                    }))
+                    .child(text(c.about.clone()).text_xs().text_color("text-faint")),
+            )
+        })
         .child(
             div()
                 .flex_row()
