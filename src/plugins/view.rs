@@ -9,7 +9,8 @@ use gpui::{
     IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, deferred, div, img, list,
-    point, prelude::FluentBuilder, px, relative,
+    point, prelude::FluentBuilder, px, relative, Bounds, DispatchPhase, DragMoveEvent, Pixels, Point,
+    canvas,
 };
 
 use super::{
@@ -46,6 +47,11 @@ pub struct PluginView {
     lists: HashMap<String, ListEntry>,
     list_generation: u64,
     slots: HashMap<String, Entity<PluginView>>,
+    /// Sizes of a split while its divider is being dragged (split id → sizes).
+    /// Sent to the plugin on release.
+    split_drag: HashMap<String, Vec<f32>>,
+    /// The `drop` target (its action) and edge under the pointer during a drag.
+    drop_hover: Option<(String, t::DropEdge)>,
     selection: SharedSelection,
     focus_handle: FocusHandle,
     _observe: Subscription,
@@ -76,6 +82,8 @@ impl PluginView {
             lists: HashMap::new(),
             list_generation: 0,
             slots: HashMap::new(),
+            split_drag: HashMap::new(),
+            drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
             _observe: cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
@@ -215,7 +223,13 @@ impl PluginView {
             t::NodeKind::Terminal(spec) => {
                 el = el.child(crate::ui::terminal::element(&self.plugin, spec, window, cx));
             }
+            t::NodeKind::Split(spec) => {
+                el = self.build_split(el, nodes, node, spec, sel, &inherited, window, cx);
+            }
             t::NodeKind::Icon(_) | t::NodeKind::Overlay(_) => unreachable!(),
+        }
+        if let Some(highlight) = self.drop_highlight(node, cx) {
+            el = el.child(highlight);
         }
         el.into_any_element()
     }
@@ -233,10 +247,17 @@ impl PluginView {
             None => ElementId::Integer(ix as u64),
         };
         let mut el = div().id(id);
-        // Slots, lists and terminals fill the box they're put in (overridable by styles):
-        // a mounted panel, a virtual list or a terminal has no natural size of its own.
-        if matches!(node.kind, t::NodeKind::Slot(_) | t::NodeKind::List(_) | t::NodeKind::Terminal(_)) {
+        // Slots, lists, terminals and splits fill the box they're put in (overridable by
+        // styles): none of them has a natural size of its own.
+        if matches!(
+            node.kind,
+            t::NodeKind::Slot(_) | t::NodeKind::List(_) | t::NodeKind::Terminal(_) | t::NodeKind::Split(_)
+        ) {
             el = el.size_full().flex().flex_col();
+        }
+        // Drop targets anchor their edge highlight.
+        if node.on.iter().any(|h| h.event == t::EventKind::Drop) {
+            el = el.relative();
         }
         let mut el = apply_styles(el, &node.style);
         for style in &node.style {
@@ -271,6 +292,7 @@ impl PluginView {
             let text: SharedString = text.clone().into();
             el = el.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into());
         }
+        let mut dragging = false;
         for handler in &node.on {
             let action = handler.action.clone();
             el = match handler.event {
@@ -306,6 +328,61 @@ impl PluginView {
                     let edge = if *hovered { "in" } else { "out" };
                     this.fire(t::UiEvent::Action(format!("{action}:{edge}")), cx)
                 })),
+                t::EventKind::Drag => {
+                    if dragging {
+                        continue; // one drag source per node
+                    }
+                    dragging = true;
+                    let drag = NodeDrag {
+                        plugin: self.plugin.clone(),
+                        payload: action,
+                        label: node.tooltip.clone().unwrap_or_else(|| "Move".into()).into(),
+                    };
+                    el
+                        // Keep the press from starting a window drag or a text selection.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragGhost(Some(drag.label.clone()))))
+                }
+                t::EventKind::Drop => {
+                    let plugin = self.plugin.clone();
+                    let hover_action = action.clone();
+                    el.can_drop(move |value, _, _| {
+                        value.downcast_ref::<NodeDrag>().is_some_and(|d| d.plugin == plugin)
+                    })
+                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
+                        if event.drag(cx).plugin != this.plugin {
+                            return;
+                        }
+                        let next = if event.bounds.contains(&event.event.position) {
+                            Some((hover_action.clone(), drop_edge(event.bounds, event.event.position)))
+                        } else if this.drop_hover.as_ref().is_some_and(|(a, _)| *a == hover_action) {
+                            None
+                        } else {
+                            return;
+                        };
+                        if this.drop_hover != next {
+                            this.drop_hover = next;
+                            cx.notify();
+                        }
+                    }))
+                    .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
+                        if drag.plugin != this.plugin {
+                            return;
+                        }
+                        let edge = match this.drop_hover.take() {
+                            Some((a, edge)) if a == action => edge,
+                            _ => t::DropEdge::Center,
+                        };
+                        this.fire(
+                            t::UiEvent::Dropped(t::DropInfo {
+                                action: action.clone(),
+                                payload: drag.payload.clone(),
+                                edge,
+                            }),
+                            cx,
+                        );
+                    }))
+                }
             };
         }
         el
@@ -461,6 +538,158 @@ impl PluginView {
             })
             .clone();
         div().size_full().child(view).into_any_element()
+    }
+
+    // ---- Splits & drops ------------------------------------------------------------
+
+    /// Children along an axis with draggable dividers. Dividers take no space:
+    /// each child after the first draws a 1px edge, and the grab handles float
+    /// above the children at the boundaries, so shares map exactly to pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn build_split(
+        &mut self,
+        el: Stateful<Div>,
+        nodes: &Rc<Vec<t::Node>>,
+        node: &t::Node,
+        spec: &t::SplitSpec,
+        sel: &mut SelCtx,
+        inherited: &Inherited,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let count = node.children.len();
+        let horizontal = matches!(spec.axis, t::Axis::Horizontal);
+        let declared = normalize_sizes(&spec.sizes, count);
+        let sizes = self
+            .split_drag
+            .get(&spec.id)
+            .filter(|s| s.len() == count)
+            .cloned()
+            .unwrap_or_else(|| declared.clone());
+
+        let mut el = el.flex();
+        el = if horizontal { el.flex_row() } else { el.flex_col() };
+
+        let (view_id, split_id, min_size) = (self.view_id, spec.id.clone(), spec.min_size.max(0.));
+        el = el.on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+            let drag = event.drag(cx).clone();
+            if drag.view != view_id || drag.split != split_id {
+                return;
+            }
+            let (origin, length, at) = if horizontal {
+                (event.bounds.origin.x, event.bounds.size.width, event.event.position.x)
+            } else {
+                (event.bounds.origin.y, event.bounds.size.height, event.event.position.y)
+            };
+            let length = f32::from(length);
+            if length <= 0. {
+                return;
+            }
+            let mut sizes = this
+                .split_drag
+                .get(&split_id)
+                .filter(|s| s.len() == declared.len())
+                .cloned()
+                .unwrap_or_else(|| declared.clone());
+            let ix = drag.index;
+            if ix + 1 >= sizes.len() {
+                return;
+            }
+            let before: f32 = sizes[..ix].iter().sum();
+            let pair = sizes[ix] + sizes[ix + 1];
+            let min = (min_size / length).min(pair / 2.);
+            let first = (f32::from(at - origin) / length - before).clamp(min, pair - min);
+            sizes[ix] = first;
+            sizes[ix + 1] = pair - first;
+            this.split_drag.insert(split_id.clone(), sizes);
+            cx.notify();
+        }));
+
+        for (ix, &child) in node.children.iter().enumerate() {
+            let mut cell = div().relative().flex().flex_col().overflow_hidden();
+            {
+                let style = cell.style();
+                style.flex_grow = Some(sizes[ix].max(0.0001));
+                style.flex_shrink = Some(1.);
+                style.flex_basis = Some(relative(0.).into());
+            }
+            cell = if horizontal { cell.h_full().min_w(px(0.)) } else { cell.w_full().min_h(px(0.)) };
+            if ix > 0 {
+                cell = if horizontal { cell.border_l_1() } else { cell.border_t_1() }
+                    .border_color(theme::border());
+            }
+            el = el.child(cell.child(self.build(nodes, child as usize, sel, inherited, window, cx)));
+        }
+
+        let dragging = self.split_drag.contains_key(&spec.id);
+        let mut edge = 0.;
+        for ix in 0..count.saturating_sub(1) {
+            edge += sizes[ix];
+            let drag = DividerDrag { view: self.view_id, split: spec.id.clone(), index: ix };
+            let handle = div()
+                .id(SharedString::from(format!("split-{}-{ix}", spec.id)))
+                .absolute()
+                .hover(|s| s.bg(theme::accent().opacity(0.35)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
+            let handle = if horizontal {
+                handle.top_0().bottom_0().left(relative(edge)).ml(px(-3.)).w(px(7.)).cursor_col_resize()
+            } else {
+                handle.left_0().right_0().top(relative(edge)).mt(px(-3.)).h(px(7.)).cursor_row_resize()
+            };
+            el = el.child(handle);
+        }
+
+        // Commit the dragged sizes when the mouse is released, wherever it is.
+        if dragging {
+            let view = cx.entity().downgrade();
+            let split_id = spec.id.clone();
+            el = el.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = view.update(cx, |this, cx| this.commit_split(&split_id, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
+        el
+    }
+
+    fn commit_split(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(sizes) = self.split_drag.remove(id) {
+            self.fire(t::UiEvent::SplitResized((id.to_owned(), sizes)), cx);
+            cx.notify();
+        }
+    }
+
+    /// The highlight over the part of a `drop` target a drag would land in.
+    fn drop_highlight(&self, node: &t::Node, cx: &App) -> Option<Div> {
+        let (action, edge) = self.drop_hover.as_ref()?;
+        if !cx.has_active_drag()
+            || !node.on.iter().any(|h| h.event == t::EventKind::Drop && h.action == *action)
+        {
+            return None;
+        }
+        let area = div()
+            .absolute()
+            .rounded(px(6.))
+            .border_2()
+            .border_color(theme::accent())
+            .bg(theme::accent().opacity(0.12));
+        Some(match edge {
+            t::DropEdge::Center => area.inset(px(2.)),
+            t::DropEdge::Left => area.top_0().bottom_0().left_0().w(relative(0.5)),
+            t::DropEdge::Right => area.top_0().bottom_0().right_0().w(relative(0.5)),
+            t::DropEdge::Top => area.left_0().right_0().top_0().h(relative(0.5)),
+            t::DropEdge::Bottom => area.left_0().right_0().bottom_0().h(relative(0.5)),
+        })
     }
 
     // ---- Lists -------------------------------------------------------------------
@@ -627,6 +856,9 @@ impl Focusable for PluginView {
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
+        if !cx.has_active_drag() {
+            self.drop_hover = None;
+        }
         self.selection.borrow_mut().begin_frame();
         let content = match (&self.error, self.nodes.clone()) {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
@@ -803,6 +1035,84 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
         };
     }
     e
+}
+
+// ---- Drag and drop ----------------------------------------------------------------------
+
+/// A split divider being dragged.
+#[derive(Clone)]
+struct DividerDrag {
+    view: u64,
+    split: String,
+    index: usize,
+}
+
+/// A plugin's `drag` node being dragged; only that plugin's `drop` targets accept it.
+#[derive(Clone)]
+struct NodeDrag {
+    plugin: String,
+    payload: String,
+    label: SharedString,
+}
+
+/// What follows the pointer during a drag (nothing for dividers).
+struct DragGhost(Option<SharedString>);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match &self.0 {
+            None => div(),
+            Some(label) => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme::surface_raised())
+                .border_1()
+                .border_color(theme::accent())
+                .shadow_lg()
+                .text_xs()
+                .text_color(theme::text())
+                .child(label.clone()),
+        }
+    }
+}
+
+/// Which part of `bounds` the pointer is over: an edge when within 30% of
+/// it, else the center.
+fn drop_edge(bounds: Bounds<Pixels>, at: Point<Pixels>) -> t::DropEdge {
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if w <= 0. || h <= 0. {
+        return t::DropEdge::Center;
+    }
+    let x = f32::from(at.x - bounds.origin.x) / w;
+    let y = f32::from(at.y - bounds.origin.y) / h;
+    let edges = [
+        (x, t::DropEdge::Left),
+        (1. - x, t::DropEdge::Right),
+        (y, t::DropEdge::Top),
+        (1. - y, t::DropEdge::Bottom),
+    ];
+    let (distance, edge) = edges
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((1., t::DropEdge::Center));
+    if distance < 0.3 { edge } else { t::DropEdge::Center }
+}
+
+/// One positive share per child, summing to 1 (missing or bad = equal).
+fn normalize_sizes(sizes: &[f32], count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let fallback = 1. / count as f32;
+    let mut out: Vec<f32> = (0..count)
+        .map(|i| sizes.get(i).copied().filter(|s| s.is_finite() && *s > 0.).unwrap_or(fallback))
+        .collect();
+    let total: f32 = out.iter().sum();
+    for s in &mut out {
+        *s /= total;
+    }
+    out
 }
 
 // ---- Small native pieces --------------------------------------------------------------

@@ -5,8 +5,15 @@
 //! - **Focus**: just the conversation, centered
 //! - **Split**: sidebar · two conversations side by side (the right one pinned
 //!   to a thread you pick)
+//! - **Tiling**: panes split any way you like, each showing a conversation or
+//!   any panel; drag to move and resize (see `tiling.rs`)
 
-use hal_sdk::*;
+mod tiling;
+
+use hal_sdk::{
+    json::{Persist, Value},
+    *,
+};
 
 const ID: &str = "hal.layouts";
 const SIDEBAR_W: f32 = 264.;
@@ -21,9 +28,10 @@ struct Layouts {
     /// The right-hand thread in the split layout.
     split_thread: Option<String>,
     picker_open: bool,
+    tiling: tiling::Tiling,
     loaded: bool,
 }
-persist!(Layouts { sidebar_hidden, split_thread });
+persist!(Layouts { sidebar_hidden, split_thread, tiling });
 
 impl Layouts {
     fn load(&mut self) {
@@ -31,12 +39,29 @@ impl Layouts {
             self.loaded = true;
             self.sidebar_hidden = host::kv_get("sidebar_hidden").as_deref() == Some("true");
             self.split_thread = host::kv_get("split_thread");
+            if let Some(tiling) = host::kv_get("tiling")
+                .and_then(|s| Value::parse(&s))
+                .and_then(|v| tiling::Tiling::from_json(&v))
+            {
+                self.tiling = tiling;
+            }
         }
     }
 
     fn save(&self) {
         host::kv_set("sidebar_hidden", Some(if self.sidebar_hidden { "true" } else { "false" }));
         host::kv_set("split_thread", self.split_thread.as_deref());
+        host::kv_set("tiling", Some(&self.tiling.to_json().to_string()));
+    }
+
+    /// Tiling commands also switch to the tiling layout.
+    fn tiling_command(&mut self, f: impl FnOnce(&mut tiling::Tiling)) {
+        let layout = format!("{ID}/tiling");
+        if host::current_layout() != layout {
+            host::set_layout(&layout);
+        }
+        f(&mut self.tiling);
+        self.save();
     }
 }
 
@@ -47,10 +72,16 @@ impl Plugin for Layouts {
             .layout("classic", "Classic", "Sidebar, conversation, and an optional side panel")
             .layout("focus", "Focus", "Just the conversation, centered")
             .layout("split", "Split", "Two conversations side by side")
+            .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("use-classic", "Layout: Classic", None)
             .command("use-focus", "Layout: Focus", Some("cmd-shift-f"))
             .command("use-split", "Layout: Split", Some("cmd-\\"))
+            .command("use-tiling", "Layout: Tiling", None)
+            .command("split-right", "Pane: Split right", Some("cmd-d"))
+            .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
+            .command("close-pane", "Pane: Close", None)
+            .command("reset-tiling", "Layout: Reset tiling", None)
             .build()
     }
 
@@ -70,6 +101,7 @@ impl Plugin for Layouts {
         match view.surface.as_str() {
             "focus" => self.focus(),
             "split" => self.split(),
+            "tiling" => self.tiling.render(),
             _ => self.classic(),
         }
     }
@@ -77,6 +109,18 @@ impl Plugin for Layouts {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.load();
         let action = match event {
+            UiEvent::Action(a) if a.starts_with("tile-") => {
+                if self.tiling.handle(&UiEvent::Action(a)) {
+                    self.save();
+                }
+                return;
+            }
+            UiEvent::Dropped(_) | UiEvent::SplitResized(_) => {
+                if self.tiling.handle(&event) {
+                    self.save();
+                }
+                return;
+            }
             UiEvent::Action(a) => a,
             UiEvent::Command(c) => c,
             _ => return,
@@ -89,6 +133,11 @@ impl Plugin for Layouts {
             ("use-classic", _) => host::set_layout(&format!("{ID}/classic")),
             ("use-focus", _) => host::set_layout(&format!("{ID}/focus")),
             ("use-split", _) => host::set_layout(&format!("{ID}/split")),
+            ("use-tiling", _) => host::set_layout(&format!("{ID}/tiling")),
+            ("split-right", _) => self.tiling_command(|t| t.split_focused(Axis::Horizontal)),
+            ("split-down", _) => self.tiling_command(|t| t.split_focused(Axis::Vertical)),
+            ("close-pane", _) => self.tiling_command(|t| t.close_focused()),
+            ("reset-tiling", _) => self.tiling_command(|t| t.reset()),
             ("toggle-picker", _) => self.picker_open = !self.picker_open,
             ("close-picker", _) => self.picker_open = false,
             ("pin", id) => {
