@@ -423,14 +423,14 @@ impl PluginView {
             reference: node.on.iter().find(|h| h.event == t::EventKind::DropReference).map(|h| h.action.clone()),
         };
         if targets.own.is_some() || targets.reference.is_some() {
-            el = self.drop_target(el, Rc::new(targets), cx);
+            el = Self::drop_target(el, Rc::new(targets), cx);
         }
         el
     }
 
     /// Accept drags: the plugin's own on its `drop` action, references from
     /// any plugin on its `drop-reference` action.
-    fn drop_target(&self, el: Stateful<Div>, targets: Rc<DropTargets>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn drop_target(el: Stateful<Div>, targets: Rc<DropTargets>, cx: &mut Context<Self>) -> Stateful<Div> {
         let (can, moving) = (targets.clone(), targets.clone());
         el.can_drop(move |value, _, _| value.downcast_ref::<NodeDrag>().is_some_and(|d| can.action_for(d).is_some()))
             .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {

@@ -447,9 +447,16 @@ impl Tiling {
         let (axis, before) = match edge {
             DropEdge::Center => {
                 // Swap what the two panes show.
-                let a = self.root.pane(source).unwrap().show.clone();
-                let b = std::mem::replace(&mut self.root.pane_mut(target).unwrap().show, a);
-                self.root.pane_mut(source).unwrap().show = b;
+                let (Some(a), Some(b)) =
+                    (self.root.pane(source).map(|p| p.show.clone()), self.root.pane(target).map(|p| p.show.clone()))
+                else {
+                    return;
+                };
+                for (id, show) in [(source, b), (target, a)] {
+                    if let Some(pane) = self.root.pane_mut(id) {
+                        pane.show = show;
+                    }
+                }
                 self.focus(target);
                 return;
             }
@@ -803,17 +810,17 @@ impl Tiling {
             .child(item("Split right".into(), false, action("tile-split-right", id)))
             .child(item("Split down".into(), false, action("tile-split-down", id)));
         // Threads (the 15 most recent), then panels, then what plugins published.
-        let kind = |i: &&CatalogItem| Ref::parse(&i.entry.reference).map(|r| r.kind).unwrap_or_default();
+        let section = |i: &CatalogItem| match Ref::parse(&i.entry.reference).map(|r| r.kind).as_deref() {
+            Some(Ref::THREAD) => 0,
+            Some(Ref::PANEL) => 1,
+            _ => 2,
+        };
         let shown = |i: &CatalogItem| {
             !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
         };
-        let sections: [(&str, Box<dyn Fn(&&CatalogItem) -> bool>, usize); 3] = [
-            ("Conversations", Box::new(|i| kind(i) == Ref::THREAD), 15),
-            ("Panels", Box::new(|i| kind(i) == Ref::PANEL), usize::MAX),
-            ("Open", Box::new(|i| ![Ref::THREAD, Ref::PANEL].contains(&kind(i).as_str())), usize::MAX),
-        ];
-        for (title, matches, limit) in sections {
-            let items: Vec<&CatalogItem> = cx.catalog.iter().filter(|i| matches(i) && shown(i)).take(limit).collect();
+        for (ix, (title, limit)) in [("Conversations", 15), ("Panels", usize::MAX), ("Open", usize::MAX)].into_iter().enumerate() {
+            let items: Vec<&CatalogItem> =
+                cx.catalog.iter().filter(|i| section(i) == ix && shown(i)).take(limit).collect();
             if items.is_empty() {
                 continue;
             }
