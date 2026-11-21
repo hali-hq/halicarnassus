@@ -14,6 +14,8 @@ const CONTENT_MAX_W: f32 = 760.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
 const LIVE_SUBAGENT_STEPS: usize = 4;
 const OUTPUT_PREVIEW_LINES: usize = 40;
+/// Expanded content longer than this gets a "Collapse" at its end too.
+const COLLAPSE_FOOTER_LINES: usize = 12;
 
 
 #[derive(Default)]
@@ -395,27 +397,33 @@ impl Conversation {
         for (qi, q) in questions.iter().enumerate() {
             let chosen = draft.and_then(|d| d.selected.get(qi)).cloned().unwrap_or_default();
             let other_ix = q.options.len();
-            let mut block = div().flex_col().gap(6.).child(
-                div()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(8.)
-                    .when(!q.header.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px(6.)
-                                .rounded(4.)
-                                .bg("surface-hover")
-                                .text_xs()
-                                .text_color("text-muted")
-                                .child(q.header.clone()),
-                        )
-                    })
-                    .child(div().text_sm().medium().text_color("text").child(sel_text(&q.question)))
-                    .when(q.multi, |d| d.child(text("choose any").text_xs().text_color("text-faint"))),
-            );
+            // The question gets the card's full width so long ones wrap
+            // (in a wrapping row, text keeps its one-line width and overflows).
+            let mut block = div()
+                .flex_col()
+                .gap(6.)
+                .when(!q.header.is_empty() || q.multi, |d| {
+                    d.child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .gap(8.)
+                            .when(!q.header.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(6.)
+                                        .rounded(4.)
+                                        .bg("surface-hover")
+                                        .text_xs()
+                                        .text_color("text-muted")
+                                        .child(q.header.clone()),
+                                )
+                            })
+                            .when(q.multi, |d| d.child(text("choose any").text_xs().text_color("text-faint"))),
+                    )
+                })
+                .child(div().w_full().text_sm().medium().text_color("text").child(sel_text(&q.question)));
             let options = q
                 .options
                 .iter()
@@ -571,6 +579,8 @@ fn user_message(message: String, attachments: &[Attachment]) -> El {
 
 fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool) -> El {
     let has_text = !text.is_empty();
+    // Paragraphs wrap, so long thinking can have few lines.
+    let long = text.lines().count() > COLLAPSE_FOOTER_LINES || text.len() > 1500;
     let header = div()
         .id(format!("think-{thread}-{id}"))
         .flex_row()
@@ -603,6 +613,51 @@ fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool
                     .child(markdown(text)),
             )
         })
+        .when(expanded && long, |d| d.child(collapse_footer(format!("think-end-{thread}-{id}"), &format!("{thread}|{id}"))))
+}
+
+/// "Collapse" under long expanded content: the same toggle as the header.
+fn collapse_footer(id: String, slot: &str) -> El {
+    div().ml(28.).mt(4.).flex_row().child(
+        div()
+            .id(id)
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(6.)
+            .py(2.)
+            .rounded(6.)
+            .text_xs()
+            .text_color("text-faint")
+            .hover(|s| s.bg("surface").text_color("text-muted"))
+            .on_click(action("toggle", slot))
+            .child(icon("arrow-up").size(11.))
+            .child("Collapse"),
+    )
+}
+
+/// Roughly how many lines a tool's expanded details take.
+fn details_lines(name: &str, input: &Value, output: Option<&ToolOutput>) -> usize {
+    let s = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
+    let input_lines = match name {
+        "Bash" => s("command").lines().count(),
+        "Edit" => s("old_string").lines().count() + s("new_string").lines().count(),
+        "Write" => s("content").lines().count(),
+        _ => 0,
+    };
+    let output_lines = output.map_or(0, |o| o.content.lines().count());
+    input_lines.min(OUTPUT_PREVIEW_LINES * 2) + output_lines.min(OUTPUT_PREVIEW_LINES)
+}
+
+/// The image a `Read` call looked at, if it read one. The CLI sends the image
+/// itself to Claude; the transcript only gets "[image]", so show the file.
+fn read_image(name: &str, input: &Value, output: Option<&ToolOutput>) -> Option<String> {
+    if name != "Read" || output.is_none_or(|o| o.is_error || !o.content.contains("[image]")) {
+        return None;
+    }
+    let path = input.get("file_path").and_then(Value::as_str)?;
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "heic").then(|| path.to_owned())
 }
 
 fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El {
@@ -679,6 +734,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         None
     };
 
+    let shown_image = read_image(&tool.name, &input, tool.output.as_ref());
     let details = (tool.expanded || pending).then(|| {
         let is_agent = matches!(tool.name.as_str(), "Agent" | "Task");
         div()
@@ -688,7 +744,17 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
             .mt(4.)
             .when_some(tool_input(&tool.name, &input), |d, el| d.child(el))
             .when_some(tool.output.as_ref(), |d, output| {
-                d.child(if is_agent && !output.is_error {
+                d.child(if let Some(path) = &shown_image {
+                    image(path)
+                        .w(360.)
+                        .h(240.)
+                        .rounded(8.)
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color("border")
+                        .bg("code-bg")
+                        .tooltip(path.clone())
+                } else if is_agent && !output.is_error {
                     // The subagent's final report reads best as markdown.
                     div()
                         .px(12.)
@@ -706,11 +772,15 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
             })
     });
 
+    // Long details get a second collapse control at their end, so you don't
+    // have to scroll back up to the header.
+    let long = tool.expanded && !pending && (details_lines(&tool.name, &input, tool.output.as_ref()) > COLLAPSE_FOOTER_LINES || steps > COLLAPSE_FOOTER_LINES);
     let card = div()
         .flex_col()
         .child(header)
         .when_some(subagent, |d, steps| d.child(div().ml(28.).mt(4.).child(steps)))
-        .when_some(details, |d, details| d.child(details));
+        .when_some(details, |d, details| d.child(details))
+        .when(long, |d| d.child(collapse_footer(format!("tool-end-{slot}"), &slot)));
 
     if !pending {
         return card;

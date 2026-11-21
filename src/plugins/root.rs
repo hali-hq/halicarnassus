@@ -34,6 +34,10 @@ pub fn close_modal(cx: &mut App) {
     cx.set_global(Modal(None));
 }
 
+pub fn modal_open(cx: &App) -> bool {
+    cx.try_global::<Modal>().is_some_and(|m| m.0.is_some())
+}
+
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
     modal: Option<(String, String, Entity<PluginView>)>,
