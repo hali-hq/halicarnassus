@@ -152,6 +152,11 @@ hal: drive the running Halicarnassus app.
   hal commands                      plugin commands
   hal run <command>                 run a plugin command
   hal screenshot <file.png>         capture the window
+  hal ui [plugin] [--text]          what's on screen to click or type into (and its text)
+  hal click <action> [plugin]       click the element with that action (or the one containing it)
+  hal keys <keys…>                  type into whatever has focus; {enter}, {cmd-k}, {escape}…
+  hal input <plugin> <id> [text…]   set an input's text, as if typed (empty text clears it)
+  hal focus <plugin> <id>           focus an input
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
@@ -248,6 +253,32 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             registry::run_command(command, cx);
             ok(format!("Ran {command}."))
         }),
+        (Some("ui"), _) => {
+            let with_text = args.iter().any(|a| a == "--text");
+            let plugin = args.iter().skip(1).find(|a| *a != "--text").cloned();
+            // Describe what's drawn after the latest changes, not the last frame.
+            settled(Ok(String::new()), cx).await;
+            cx.update(|cx| ok(super::drive::describe(plugin.as_deref(), with_text, cx)))
+        }
+        (Some("click"), Some(action)) => {
+            let reply = cx.update(|cx| super::drive::click(action, arg(2), cx));
+            settled(reply, cx).await
+        }
+        (Some("keys"), Some(_)) => {
+            let spec = rest(1);
+            let reply = cx.update(|cx| super::drive::keys(&spec, cx));
+            settled(reply, cx).await
+        }
+        (Some("input"), Some(plugin)) if arg(2).is_some() => {
+            let (id, text) = (arg(2).unwrap_or_default().to_owned(), rest(3));
+            let reply = cx.update(|cx| super::drive::set_input(plugin, &id, &text, cx));
+            settled(reply, cx).await
+        }
+        (Some("focus"), Some(plugin)) if arg(2).is_some() => {
+            let id = arg(2).unwrap_or_default().to_owned();
+            let reply = cx.update(|cx| super::drive::focus(plugin, &id, cx));
+            settled(reply, cx).await
+        }
         (Some("screenshot"), Some(path)) => {
             let path = cwd.join(path);
             screenshot(&path, cx).await
@@ -459,6 +490,21 @@ fn panels(cx: &mut App) -> Reply {
         out.push_str(&format!("   {region} → {panel}\n"));
     }
     ok(out)
+}
+
+/// Reply once the UI has caught up with a driving command: plugins handle the
+/// event, re-render, and focus/timer effects (often a frame or two later) run.
+async fn settled(result: Result<String, String>, cx: &mut AsyncApp) -> Reply {
+    if result.is_ok() {
+        for _ in 0..3 {
+            cx.update(super::drive::settle);
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    match result {
+        Ok(out) => ok(out),
+        Err(err) => fail(err),
+    }
 }
 
 /// Capture the app's window with `screencapture`. macOS asks once for the

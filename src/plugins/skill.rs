@@ -62,6 +62,30 @@ fn manifest() -> String {
     )
 }
 
+/// `hal` commands every session may run without asking: reading state, building
+/// plugins, driving the window (to test changes) and `restart` (which keeps every
+/// conversation running). Left out on purpose, so they still need the user or
+/// auto mode's check: `grant`/`revoke` (process access is the user's call),
+/// `reset`/`merge` (move or overwrite plugin copies) and `place`/`layout`/`new`/
+/// `customize` (change the user's window or plugins).
+const PREAPPROVED: &[&str] = &[
+    "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
+    "input", "focus", "run", "screenshot",
+];
+
+/// Permission rules for this install's `hal`, written exactly as the skill
+/// tells Claude to run it (same path, same quoting), so they match wherever
+/// the app was launched from.
+pub fn hal_permission_rules() -> Vec<String> {
+    let hal = quote(&cli_path());
+    PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
+}
+
+/// `--settings` for a session: allow the pre-approved `hal` commands.
+pub fn session_settings() -> String {
+    serde_json::json!({ "permissions": { "allow": hal_permission_rules() } }).to_string()
+}
+
 fn quote(path: &Path) -> String {
     let s = path.display().to_string();
     if s.chars()
@@ -111,7 +135,9 @@ compiler errors in the app.
 
 ## The `hal` command
 
-`{hal}` talks to the running app (over {socket}). Use it rather than guessing:
+`{hal}` talks to the running app (over {socket}). Use it rather than guessing. Reading
+state, `build`, `restart` and the commands that drive the window run without asking; `grant`,
+`revoke`, `reset`, `merge`, `place`, `layout`, `new` and `customize` ask the user first.
 
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
@@ -133,6 +159,31 @@ compiler errors in the app.
 - `{hal} reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
 - `{hal} processes [id]` lists the processes plugins have started: pid, pty or pipe, running
   or exit code, output size, command.
+
+## Trying a change like a user would
+
+`hal` can drive the window, so check your work by using it, not just by building it. These go
+through the same paths as real clicks and typing, and each one waits for the window to catch
+up before it returns.
+
+- `{hal} ui [plugin] [--text]` lists what's on screen, view by view:
+  - every clickable element: its action and the text it shows
+  - every input: its id, its text, and whether it has focus
+  - with `--text`, every text shown as well
+- `{hal} click <action> [plugin]` clicks the element with that action. It takes the exact
+  action, else an action it starts up to a `:` (`menu:model` for `menu:model:<thread>`), else
+  the one action containing it. It also covers click-outside actions such as `close-menu`.
+- `{hal} keys <keys…>` types into whatever has focus. Characters are typed as given; anything
+  else goes in braces: `{{enter}}`, `{{escape}}`, `{{backspace}}`, `{{up}}`, `{{cmd-k}}`.
+- `{hal} input <plugin> <input-id> [text…]` sets an input's text as if it had been typed.
+  `{hal} focus <plugin> <input-id>` focuses an input.
+
+A typical check: `{hal} click new-thread`, then `{hal} ui hal.composer` (is the input
+focused?), then `{hal} keys "@rea"` and `{hal} ui hal.composer` (did the popup open?).
+
+Driving the user's own window works, but it clicks and types in front of them, so it's best for
+small checks. For anything longer, or anything that sends messages, use a separate instance:
+launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> {hal} …`.
 
 ## Choosing how to make a change
 
@@ -245,4 +296,22 @@ opens a thread for it. In that thread:
 - The message that opened the thread says where backups of both old versions are.
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_rules_cover_routine_commands_only() {
+        let rules = hal_permission_rules();
+        let has = |command: &str| rules.iter().any(|r| r.ends_with(&format!(" {command}:*)")));
+        for command in ["restart", "build", "ui", "click", "keys", "status"] {
+            assert!(has(command), "{command} should be pre-approved");
+        }
+        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize"] {
+            assert!(!has(command), "{command} must still ask");
+        }
+        assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
+    }
 }

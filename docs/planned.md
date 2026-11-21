@@ -5,38 +5,15 @@ logged in `docs/history/`.
 
 ## In progress
 
-### `@`-mention threads in the composer
-Committed to `main` in `2ab3bce` (at the user's request to merge everything); builds but hasn't
-been tested in the app.
-- **Popup:** typing `@` lists other threads before files; `@thread:` shows threads only.
-- **Sending:** on send, the composer appends a `<thread-context>` block with the mentioned
-  thread's transcript (messages plus one line per tool call, capped at about 40k characters).
-- **Display:** the conversation view shows that block as a chip.
-- **Who:** thread "I made changes in the conversation and composer…".
-- **Left to do:** test end to end once UI driving exists, then commit.
-
-### Focus the composer when a new thread is created
-Committed to `main` in `2ab3bce`. On `thread-created` it focuses the input after
-the first render, with a 50 ms timer because the input doesn't exist before then. Not tested
-in the app yet.
-- **Who:** same thread as the `@`-mention work.
-
-### Let agents drive the UI through `hal`
-Add live `hal` commands that send synthetic input to plugins:
-- `hal input <plugin> <input-id> <text>`
-- key presses
-- `hal click <plugin> <action>`
-
-They go through the existing `UiEvent` paths, so an agent can run a flow end to end on an
-isolated instance (`HAL_DATA_DIR=…`) and check it with `hal screenshot`. The startup-only
-`HAL_INPUT` / `HAL_RUN` hooks in `src/dev.rs` are the starting point. Document the commands
-in the ui-plugins skill.
-- **Builds on:** the startup hooks `HAL_KEYS` (keystrokes), `HAL_CRASH` and `HAL_RELOAD`
-  from `432a9cc`.
-- **Who:** thread "I made changes in the conversation and composer…", worktree
-  `../halicarnassus-ui-driving`, branch `ui-driving`.
-
 ## Next
+
+### Model menu shows family aliases again ("Opus", not "Opus 5.5")
+Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
+name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
+description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
+display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
+sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
+Parse the version from the description too.
 
 ### `hal thread` commands: start, message and read threads
 A thread can't start or message other threads in the app. `hal run hal.sidebar/new-thread`
@@ -79,6 +56,70 @@ another direction without losing the original.
 - **Open:** fork from the end only, or from any message (that needs the transcript cut at that
   point)? Where the action lives: thread menu, message hover, ⌘K. How a fork shows in the
   sidebar (nested under its parent?).
+
+### Drag a thread from the sidebar into a pane
+Dragging a conversation from the thread list onto a tiling pane opens it there: on a pane's
+center it replaces what the pane shows, on an edge it splits that pane.
+- **Needs cross-plugin drags:** the `drag`/`drop` events only reach drop targets of the plugin
+  the drag started in (`NodeDrag.plugin` in `src/plugins/view.rs`). Here the sidebar
+  (`hal.sidebar`) drags and the layout (`hal.layouts`) drops. Add a shared kind of payload,
+  e.g. a drag with a type such as `thread` plus a value that any plugin's drop target can
+  accept by type. That's a WIT change. Keep plugin-private drags as they are.
+- **Layout side:** `tiling.rs` already handles drops by edge; it would accept a thread payload
+  as `Content::Conversation(Some(id))`.
+
+### Reorder projects and threads in the thread list
+Drag projects, and threads within a project, into the order you want.
+- **Today:** projects follow the app's saved order, and threads are sorted most recent first
+  in `plugins/sidebar/src/lib.rs` (`sort_by_key(updated_at)`), so a manual order would fight
+  that sort. Decide: manual order replaces recency, or pinned threads stay on top in your
+  order and the rest stay by recency.
+- **Where the order lives:** either the sidebar keeps it in its own plugin storage (no host
+  change), or the host gets `move-project` / `move-thread` calls, so the order is the app's
+  and other plugins (⌘K) see it too. The second is the more consistent choice.
+- **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
+
+### Panes are boxes for plugins; plugins talk to each other with events
+The user's direction for the layout system: a pane is just a box that holds a plugin. Plugins
+in panes can emit events that other plugins listen to, and each knows where it is. Several
+items get easier on top of this: ⌘K opening a thread in the focused pane, dragging a thread
+into a pane, showing which thread is open where, and the focused tile.
+- **Events:** a host call like `emit(topic, payload)`, delivered to plugins that subscribe
+  (a manifest list or a `subscribe(topic)` call) as a new `host-event`. Topics are namespaced
+  by convention (`thread.open`, `pane.focus`…), with a few standard ones documented in the SDK.
+- **Where am I:** a mounted panel learns its pane (an id, and whether it has focus), e.g. the
+  layout passes it in slot props or the host tracks it per view. The layout publishes what each
+  pane shows, so others can ask "where is thread X open?".
+- **Plugins announce what they can show:** besides the fixed panels in its manifest, a plugin
+  publishes a live list of things a pane can display, each with a title, an icon and props.
+  For example, one entry per terminal tab, per open file, or per thread. Panes pick from this
+  catalog (the pane menu, ⌘K, drag and drop), and the plugin re-announces as things come and
+  go. One plugin can then fill several panes with different things.
+  - Views of the same plugin already share state, since one instance renders all of them.
+  - Views of different plugins use the events above.
+- **Contract change:** new WIT host calls and events, so every plugin is rebuilt.
+- **Related:** "Remove the legacy layouts and regions" (an explicit "show this panel" call),
+  "Drag a thread from the sidebar into a pane" (cross-plugin drags), and "The active thread is
+  confusing". Design these together.
+
+### Show where each thread is open in the thread list
+In the sidebar, mark the threads that are open in a pane, e.g. a highlight or a small marker
+per pane, and the focused pane's thread more strongly. Today only the global active thread is
+highlighted. Needs the layout to publish what each pane shows (see the item above).
+
+### Simplify the conversation header
+The header (`header` in `plugins/conversation/src/lib.rs`) shows the title, project, model,
+the first 8 characters of the session id, and the total cost. Keep the title and project, plus
+running/needs-input status. Move the model, session id and cost into a "session details"
+popover, opened by right-clicking the header or an info button.
+
+### Clickable @-mentions in the composer
+An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the
+file (or switches to the thread). The composer's text is the native `text-input`, which only
+holds plain text. The composer tracks mentions itself (`mentions` in
+`plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
+the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
+outside the text. The conversation view could render mentions in sent messages as links too.
 
 ### Tiling layout follow-ups
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're

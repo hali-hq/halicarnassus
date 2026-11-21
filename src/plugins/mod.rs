@@ -16,6 +16,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod drive;
 mod host_api;
 pub mod inputs;
 pub mod manager;

@@ -205,7 +205,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
 }
 
 /// `HAL_KEYS` syntax: plain characters, or `{cmd-k}`-style keystrokes.
-fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
+pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
     let mut out = Vec::new();
     let mut chars = spec.chars();
     while let Some(c) = chars.next() {
