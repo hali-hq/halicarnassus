@@ -68,6 +68,7 @@ impl Plugin for Layouts {
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
+            .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close", Some("cmd-w"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .build()
@@ -93,9 +94,7 @@ impl Plugin for Layouts {
             HostEvent::FocusChanged(Some(view)) => self.tiling.focus_view(view),
             // A thread became active without being opened (⌘N, Customize…):
             // show it, unless a pane already does.
-            HostEvent::ActiveThreadChanged(Some(thread)) => {
-                self.tiling.open(&Ref::thread(thread).as_string(), Placement::Auto)
-            }
+            HostEvent::ActiveThreadChanged(Some(thread)) => self.tiling.thread_activated(&thread),
             _ => false,
         };
         if changed {
@@ -129,6 +128,7 @@ impl Plugin for Layouts {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
+                    "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
                     }),

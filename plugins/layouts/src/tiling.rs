@@ -73,6 +73,9 @@ pub struct Tiling {
     query: Option<(u32, String)>,
     /// The highlighted entry in that picker.
     picked: usize,
+    /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
+    /// become active goes there.
+    awaiting_thread: Option<u32>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
 }
@@ -94,6 +97,7 @@ impl Default for Tiling {
             confirm_close: None,
             query: None,
             picked: 0,
+            awaiting_thread: None,
             sidebar_share: None,
         }
     }
@@ -424,6 +428,42 @@ impl Tiling {
             }
         }
         changed
+    }
+
+    /// ⌘⇧N: a new thread in a new pane beside the one used last (in that
+    /// pane's project), focused, with the composer ready. The thread arrives
+    /// as the active one (see `thread_activated`).
+    pub fn new_thread_pane(&mut self) {
+        let beside = self.command_pane();
+        let cwd = self
+            .root
+            .pane(beside)
+            .and_then(|p| p.show.strip_prefix("thread:"))
+            .filter(|t| !t.is_empty())
+            .and_then(host::thread)
+            .map(|t| t.cwd);
+        let pane = Pane::new(self.next_id, "");
+        self.next_id += 1;
+        let id = pane.id;
+        if self.root.insert(beside, pane, self.longer_side(beside), false, &mut self.next_id) {
+            self.focus(id);
+            self.awaiting_thread = Some(id);
+            host::new_pane_thread(cwd.as_deref());
+        }
+    }
+
+    /// A thread became active: it fills the pane ⌘⇧N made for it, else it's
+    /// revealed or opened like any `open`. Returns whether the tree changed.
+    pub fn thread_activated(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        if let Some(pane) = self.awaiting_thread.take()
+            && let Some(p) = self.root.pane_mut(pane)
+        {
+            p.show = reference;
+            self.focus(pane);
+            return true;
+        }
+        self.open(&reference, Placement::Auto)
     }
 
     /// The pane ⌘D, ⇧⌘D and ⌘W act on: the last content pane used, so a
@@ -1249,6 +1289,7 @@ impl Persist for Tiling {
             confirm_close: None,
             query: None,
             picked: 0,
+            awaiting_thread: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
@@ -1455,6 +1496,20 @@ mod tests {
     fn picker_fields_name_their_pane() {
         assert_eq!(picker_input(&filter_id(7)), Some(7));
         assert_eq!(picker_input("composer:abc"), None);
+    }
+
+    #[test]
+    fn a_new_thread_fills_the_pane_waiting_for_it() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.awaiting_thread = Some(10);
+        // Even a thread another pane shows goes in the waiting pane.
+        t.root.pane_mut(3).unwrap().show = "thread:x".into();
+        assert!(t.thread_activated("x"));
+        assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
+        assert_eq!((t.focused, t.awaiting_thread), (10, None));
     }
 
     #[test]

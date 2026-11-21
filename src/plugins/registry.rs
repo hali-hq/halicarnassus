@@ -491,6 +491,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::SelectThread(id) => state.update(cx, |s, cx| s.select_thread(&id, cx)),
             Effect::NewThread(cwd) => state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx)),
+            Effect::NewPaneThread(cwd) => {
+                let on_screen: Vec<String> = cx
+                    .try_global::<super::screen::Screen>()
+                    .map(|s| {
+                        s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect()
+                    })
+                    .unwrap_or_default();
+                state.update(cx, |s, cx| s.new_pane_thread(cwd.map(PathBuf::from), &on_screen, cx));
+            }
             Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
             Effect::Send {

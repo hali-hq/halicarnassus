@@ -795,6 +795,10 @@ interface host {
     select-thread: func(id: string);
     /// In the given project (or the active thread's), reusing an empty thread.
     new-thread: func(cwd: option<string>);
+    /// Like `new-thread`, for a pane of its own: it never reuses an empty
+    /// thread that a view already shows. The thread becomes the active one
+    /// (`host-event::active-thread-changed`).
+    new-pane-thread: func(cwd: option<string>);
     delete-thread: func(id: string);
     /// Ask for a folder and start a thread in it.
     open-folder: func();

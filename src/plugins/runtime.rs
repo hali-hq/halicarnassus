@@ -37,6 +37,8 @@ pub enum Effect {
     EnsureProject(PathBuf),
     SelectThread(String),
     NewThread(Option<String>),
+    /// A new thread for a pane of its own (never one already on screen).
+    NewPaneThread(Option<String>),
     DeleteThread(String),
     OpenFolder,
     Send {
