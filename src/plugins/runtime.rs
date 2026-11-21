@@ -54,6 +54,7 @@ pub enum Effect {
     ForkThread(String),
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
+    RenameThread(String, String),
     SetMode(String, t::PermissionMode),
     AnswerPermission {
         thread: String,

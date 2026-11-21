@@ -221,6 +221,9 @@ impl Host for HostState {
     fn set_model(&mut self, thread: String, model: Option<String>) {
         self.effects.push(Effect::SetModel(thread, model));
     }
+    fn rename_thread(&mut self, thread: String, title: String) {
+        self.effects.push(Effect::RenameThread(thread, title));
+    }
     fn set_effort(&mut self, thread: String, effort: Option<String>) {
         self.effects.push(Effect::SetEffort(thread, effort));
     }

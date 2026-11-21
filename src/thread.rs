@@ -728,6 +728,19 @@ impl Thread {
         cx.notify();
     }
 
+    /// Give the thread a title of the user's choosing. Blank is ignored. A
+    /// title Haiku is still working on won't overwrite it.
+    pub fn rename(&mut self, title: &str, cx: &mut Context<Self>) {
+        let title = title.trim();
+        if title.is_empty() || self.title.as_deref() == Some(title) {
+            return;
+        }
+        self.title = Some(SharedString::from(title.to_owned()));
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
     pub fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
         if self.effort == effort {
             return;

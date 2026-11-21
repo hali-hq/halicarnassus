@@ -521,6 +521,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
+            Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
             Effect::SetMode(id, mode) => with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx)),
             Effect::AnswerPermission {
                 thread,
