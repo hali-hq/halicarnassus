@@ -30,8 +30,11 @@ pub const HELP: &str = "\
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
   hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
-  hal thread wait <id> [--timeout S]  until it's idle or needs the user; prints its reply
-  Ids can be shortened to any unique prefix (`list` shows 8 characters).";
+  hal thread wait <id> [--timeout S]  until its turn ends or it needs the user; prints its reply.
+                                    Default 600 s; --timeout 0 waits as long as it takes
+  <id> is a thread id or any unique prefix of one (`list` shows 8 characters), and can also
+  be given as `thread:<id>`, as an `@thread:<title-slug>` mention, or by its Claude session
+  id (the `session` in a mention's <thread-context>).";
 
 /// How long `--wait` and `wait` wait by default.
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
@@ -161,8 +164,13 @@ impl Options {
         self.words.join(" ")
     }
 
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(DEFAULT_WAIT, Duration::from_secs)
+    /// How long to wait; `None` (`--timeout 0`) is as long as it takes.
+    fn timeout(&self) -> Option<Duration> {
+        match self.timeout {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(DEFAULT_WAIT),
+        }
     }
 }
 
@@ -174,18 +182,58 @@ fn threads(cx: &App) -> Vec<Entity<Thread>> {
     threads
 }
 
-/// A thread by id or unique id prefix.
-fn find(id: &str, cx: &App) -> Result<Entity<Thread>, String> {
-    let id = id.trim();
-    if id.len() < 4 {
-        return Err(format!("“{id}” is too short to identify a thread (use 4+ characters of its id)."));
+/// A thread the way people and mentions refer to one: its id or a unique
+/// prefix (also as `thread:<id>`), an `@thread:<title-slug>` mention, or its
+/// Claude session id.
+fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
+    let all = threads(cx);
+    let key = given.trim().trim_start_matches('@');
+    let key = key.strip_prefix("thread:").unwrap_or(key);
+    let pick = |matches: Vec<Entity<Thread>>, what: &str| match matches.as_slice() {
+        [one] => Some(Ok(one.clone())),
+        [] => None,
+        _ => Some(Err(format!("{} threads match {what} “{key}”; be more specific.", matches.len()))),
+    };
+    if key.len() >= 4 {
+        let by_id = all.iter().filter(|t| t.read(cx).id.starts_with(key)).cloned().collect();
+        if let Some(found) = pick(by_id, "the id") {
+            return found;
+        }
+        let by_session = all
+            .iter()
+            .filter(|t| t.read(cx).session_id.as_deref().is_some_and(|s| s.starts_with(key)))
+            .cloned()
+            .collect();
+        if let Some(found) = pick(by_session, "the session id") {
+            return found;
+        }
     }
-    let matches: Vec<Entity<Thread>> = threads(cx).into_iter().filter(|t| t.read(cx).id.starts_with(id)).collect();
-    match matches.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(format!("No thread with id {id}. `hal thread list` shows them.")),
-        _ => Err(format!("{} threads start with {id}; give more of the id.", matches.len())),
+    let by_title = all
+        .iter()
+        .filter(|t| t.read(cx).title.as_ref().is_some_and(|title| title_slug(title) == key))
+        .cloned()
+        .collect();
+    pick(by_title, "the title").unwrap_or_else(|| {
+        Err(format!("No thread “{given}” (by id, session id or title). `hal thread list` shows them."))
+    })
+}
+
+/// A title as `@thread:` mentions spell it: "Fix the build!" -> "fix-the-build".
+/// The composer's `slug` (plugins/composer) must stay the same.
+fn title_slug(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
     }
+    let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "untitled".into() } else { out }
 }
 
 fn status(thread: &Thread) -> &'static str {
@@ -306,9 +354,10 @@ async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
     }
 }
 
-/// Wait until the thread is idle or needs the user, then report.
-async fn wait(thread: &Entity<Thread>, timeout: Duration, cx: &mut AsyncApp) -> Reply {
-    let deadline = Instant::now() + timeout;
+/// Wait until the thread is idle or needs the user, then report. `None`:
+/// no time limit.
+async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut AsyncApp) -> Reply {
+    let deadline = timeout.map(|t| Instant::now() + t);
     // The turn may not have registered as running yet: give it a moment.
     let settle = Instant::now() + Duration::from_millis(1500);
     loop {
@@ -324,7 +373,9 @@ async fn wait(thread: &Entity<Thread>, timeout: Duration, cx: &mut AsyncApp) -> 
         if !running && Instant::now() > settle {
             return cx.update(|cx| ok(finished(thread, cx)));
         }
-        if Instant::now() > deadline {
+        if let (Some(deadline), Some(timeout)) = (deadline, timeout)
+            && Instant::now() > deadline
+        {
             return cx.update(|cx| fail(format!("Still working after {}s.\n{}", timeout.as_secs(), show(thread, 3, cx))));
         }
         cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -468,6 +519,21 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn slugs_match_mentions() {
+        assert_eq!(title_slug("Let's build a few new themes for the app, add li…"), "let-s-build-a-few-new-themes-for-the-app-add-li");
+        assert_eq!(title_slug("Fix the build!"), "fix-the-build");
+        assert_eq!(title_slug("…"), "untitled");
+    }
+
+    #[test]
+    fn timeout_zero_means_no_limit() {
+        let opts = Options::parse(&args("wait abc --timeout 0")).unwrap();
+        assert_eq!(opts.timeout(), None);
+        let opts = Options::parse(&args("wait abc")).unwrap();
+        assert_eq!(opts.timeout(), Some(DEFAULT_WAIT));
     }
 
     #[test]

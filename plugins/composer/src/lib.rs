@@ -641,6 +641,7 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
 }
 
 /// A title as a mention-safe slug: "Fix the build!" -> "fix-the-build".
+/// `hal thread` resolves these too (`title_slug` in src/plugins/cli_thread.rs): keep them alike.
 fn slug(title: &str) -> String {
     let mut out = String::new();
     for c in title.chars().flat_map(char::to_lowercase) {
@@ -722,8 +723,9 @@ fn thread_context(id: &str) -> Option<String> {
     body.push_str(&lines[lines.len() - kept..].join("\n"));
     let title = info.title.unwrap_or_else(|| "Untitled".into()).replace('"', "'");
     let session = info.session_id.map(|s| format!(" session=\"{s}\"")).unwrap_or_default();
+    // The id is what `hal thread show|wait|send` take, so the reader can act on it.
     Some(format!(
-        "<thread-context title=\"{title}\" cwd=\"{}\"{session}>\n{body}\n</thread-context>",
+        "<thread-context id=\"{id}\" title=\"{title}\" cwd=\"{}\"{session}>\n{body}\n</thread-context>",
         info.cwd
     ))
 }
