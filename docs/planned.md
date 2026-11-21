@@ -21,24 +21,6 @@ panel shows a placeholder for a tab that's in its own pane, and ctrl-` opens a n
 as its own pane. Decide whether the tabbed panel becomes a list of terminals (open, close,
 restart), or goes away in favour of panes plus the catalog and ⌘K.
 
-### Use the 1-hour prompt cache for sessions
-Halicarnassus starts `claude -p`, which writes the prompt cache with the 5-minute lifetime.
-With `ENABLE_PROMPT_CACHING_1H=1` in the environment, the same CLI writes 1-hour entries
-(tested 2026-11-21). T3 Code evidently sets it: the "How flexible are layouts?…" session used 1h
-until it moved into Halicarnassus.
-- **Why:** on Opus 5.5, input costs $4/MTok, cache writes 1.25× (5m) or 2× (1h), and reads
-  $0.20/MTok on either; a read refreshes the timer. Each request only writes its new tokens,
-  so the 1h premium is about half a cent per request at around 2k new tokens. A single 5-60
-  minute break on a 220k-token conversation costs about $1.10 to re-write the expired cache.
-  For a chat app, where people step away, 1h pays for itself quickly.
-- **Plan:** add the variable to the environment sessions get (`crate::instance::env()`),
-  probably behind a setting that is on by default. It only applies to sessions started after
-  the change.
-- **Related:** "Compact before the prompt cache expires", which this mostly makes unnecessary.
-  The composer's cache countdown already reads the lifetime from usage. Known gap: the
-  countdown runs a few seconds optimistic, because it starts at the streamed response rather
-  than at the request.
-
 ### Fork from any message
 Forking (⌘K "Fork thread", the sidebar's fork button) copies the whole conversation and needs the
 thread idle. Forking from an earlier message would need the Claude session cut at that point:
@@ -47,10 +29,10 @@ thread idle. Forking from an earlier message would need the Claude session cut a
 parent in the sidebar.
 
 ### Compact before the prompt cache expires (setting)
-Claude's prompt cache expires 5 minutes after the last request (1 hour when the CLI uses the
-long TTL). The next message after that pays to write the whole context again. A per-thread or
+Claude's prompt cache expires 1 hour after the last request now that sessions use the long
+TTL by default (5 minutes if that setting is off). The next message after that pays to write the whole context again. A per-thread or
 app setting could run `/compact` shortly before the cache expires on an idle thread, so a long
-conversation stays cheap to come back to. Builds on the cache expiry the app now tracks (see
+conversation stays cheap to come back to. Mostly unnecessary with the 1-hour default. Builds on the cache expiry the app now tracks (see
 today's history). Open: whether compacting is worth it (a compact also costs a request), and
 how close to expiry to do it.
 
