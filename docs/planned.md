@@ -5,12 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Flexible layouts (tiling / infinite splits)
-Panels should be easy to move around and split in many ways, rather than only having the
-fixed side region.
-- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-tiling`, branch
-  `tiling-layouts`. It changes the WIT.
-
 ### `@`-mention threads in the composer
 Committed to `main` in `2ab3bce` (at the user's request to merge everything); builds but hasn't
 been tested in the app.
