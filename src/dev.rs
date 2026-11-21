@@ -24,7 +24,7 @@
 //! - `HAL_CRASH="8:hal.terminal"`    make a plugin behave as if it had trapped
 //! - `HAL_RELOAD="10:hal.terminal"`  reload a plugin (the error box's Reload button)
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process")
-//!   without the approval dialog (see src/processes/grants.rs)
+//!   without the approval card (see src/processes/grants.rs)
 
 use std::time::Duration;
 

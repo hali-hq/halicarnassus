@@ -401,6 +401,9 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             .map(|c| match crate::processes::is_allowed(id, c, cx) {
                 Some(true) => format!("{c} (allowed)"),
                 Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
+                None if crate::processes::grants::is_pending(id, c, cx) => {
+                    format!("{c} (waiting for the user to answer)")
+                }
                 None => format!("{c} (not asked yet)"),
             })
             .collect();
