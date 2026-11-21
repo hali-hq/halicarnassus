@@ -1,11 +1,13 @@
 //! The Plugins panel: see what's running, customize any plugin with Claude
 //! (edits hot-reload), create new ones from an idea, and rearrange the window:
-//! pick a layout and choose which panel fills each region.
+//! pick a layout and choose which panel fills each region. Also the app's
+//! settings (which Claude config folder sessions use).
 
 use hal_sdk::*;
 
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
+const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 
 /// Regions the built-in layouts use, with what goes there by default.
 const REGIONS: &[(&str, &str, &str)] = &[
@@ -22,8 +24,9 @@ enum Tab {
     Plugins,
     Layout,
     Create,
+    Settings,
 }
-persist_enum!(Tab { Plugins, Layout, Create });
+persist_enum!(Tab { Plugins, Layout, Create, Settings });
 
 #[derive(Default)]
 struct Manager {
@@ -34,6 +37,10 @@ struct Manager {
     confirm_reset: Option<String>,
     name: String,
     idea: String,
+    /// What's typed in the Claude folder field.
+    claude_dir: String,
+    /// Why the last folder change was refused.
+    claude_dir_error: Option<String>,
 }
 persist!(Manager { tab, name, idea });
 
@@ -44,6 +51,7 @@ impl Plugin for Manager {
             .panel("plugins", "Plugins")
             .command("open", "Plugins…", Some("cmd-,"))
             .command("new", "New plugin…", None)
+            .command("settings", "Settings…", None)
             .build()
     }
 
@@ -63,6 +71,7 @@ impl Plugin for Manager {
             Tab::Plugins => self.plugins_tab(),
             Tab::Layout => self.layout_tab(),
             Tab::Create => self.create_tab(),
+            Tab::Settings => self.settings_tab(),
         };
         div()
             .w_full()
@@ -111,7 +120,8 @@ impl Plugin for Manager {
                             .gap(4.)
                             .child(tab_button("Installed", Tab::Plugins, self.tab, "tab:plugins"))
                             .child(tab_button("Layout", Tab::Layout, self.tab, "tab:layout"))
-                            .child(tab_button("New plugin", Tab::Create, self.tab, "tab:create")),
+                            .child(tab_button("New plugin", Tab::Create, self.tab, "tab:create"))
+                            .child(tab_button("Settings", Tab::Settings, self.tab, "tab:settings")),
                     ),
             )
             .child(
@@ -143,6 +153,11 @@ impl Plugin for Manager {
                     host::set_timer(30, "focus-name");
                     return;
                 }
+                "settings" => {
+                    self.tab = Tab::Settings;
+                    host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}");
+                    return;
+                }
                 _ => return,
             },
             UiEvent::Timer(t) if t == "focus-name" => {
@@ -153,6 +168,10 @@ impl Plugin for Manager {
                 match state.id.as_str() {
                     NAME_INPUT => self.name = state.text,
                     IDEA_INPUT => self.idea = state.text,
+                    CLAUDE_DIR_INPUT => {
+                        self.claude_dir = state.text;
+                        self.claude_dir_error = None;
+                    }
                     _ => {}
                 }
                 return;
@@ -160,6 +179,8 @@ impl Plugin for Manager {
             UiEvent::InputSubmit(state) => {
                 if state.id == NAME_INPUT {
                     host::focus_input(IDEA_INPUT);
+                } else if state.id == CLAUDE_DIR_INPUT {
+                    self.use_typed_claude_dir();
                 } else {
                     self.create();
                 }
@@ -174,6 +195,7 @@ impl Plugin for Manager {
                 self.tab = match arg {
                     "layout" => Tab::Layout,
                     "create" => Tab::Create,
+                    "settings" => Tab::Settings,
                     _ => Tab::Plugins,
                 };
                 self.region_menu = None;
@@ -222,6 +244,9 @@ impl Plugin for Manager {
                 self.region_menu = None;
             }
             "create" => self.create(),
+            // "claude-dir:<path>"; an empty path is the default.
+            "claude-dir" => self.set_claude_dir(arg),
+            "use-claude-dir" => self.use_typed_claude_dir(),
             "install-toolchain" => host::install_toolchain(),
             "remove-toolchain" => host::remove_toolchain(),
             _ => {}
@@ -242,6 +267,92 @@ impl Manager {
         self.idea.clear();
         self.tab = Tab::Plugins;
         host::close_modal();
+    }
+
+    /// The typed folder (empty does nothing; the default has its own row).
+    fn use_typed_claude_dir(&mut self) {
+        let dir = self.claude_dir.trim().to_owned();
+        if !dir.is_empty() {
+            self.set_claude_dir(&dir);
+        }
+    }
+
+    fn set_claude_dir(&mut self, dir: &str) {
+        match host::set_claude_config_dir(Some(dir)) {
+            Ok(()) => {
+                self.claude_dir_error = None;
+                self.claude_dir.clear();
+                host::set_input_text(CLAUDE_DIR_INPUT, "");
+            }
+            Err(err) => self.claude_dir_error = Some(err),
+        }
+    }
+
+    fn settings_tab(&self) -> El {
+        let config = host::claude_config();
+        let mut choices = config.found.clone();
+        if !choices.contains(&config.default_dir) {
+            choices.insert(0, config.default_dir.clone());
+        }
+        let options = choices.into_iter().map(|dir| {
+            let on = dir == config.current;
+            let is_default = dir == config.default_dir;
+            div()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(10.)
+                .py(8.)
+                .rounded(8.)
+                .border_1()
+                .border_color(if on { "accent" } else { "border" })
+                .when(on, |d| d.bg("accent-soft"))
+                .hover(|s| s.bg("surface-hover"))
+                // The default is stored as "nothing chosen", so it keeps following
+                // the environment the app was started in.
+                .on_click(action("claude-dir", if is_default { "" } else { &dir }))
+                .child(icon(if on { "check" } else { "folder" }).size(14.).text_color(if on {
+                    "accent"
+                } else {
+                    "text-faint"
+                }))
+                .child(text(dir.clone()).flex_1().min_w_0().truncate().text_sm().mono())
+                .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
+        });
+        div()
+            .flex_col()
+            .gap(10.)
+            .child(section("Claude config folder"))
+            .child(
+                text(
+                    "The folder Claude Code keeps its login, settings, skills and sessions in \
+                     (CLAUDE_CONFIG_DIR). Pick another to use a different account or setup. Threads \
+                     carry over: when one continues, its session is copied into the new folder. \
+                     Turns already running finish in the old one.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(div().flex_col().gap(6.).children(options))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(
+                        div().flex_1().min_w_0().child(field(
+                            text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work").max_lines(1),
+                        )),
+                    )
+                    .child(
+                        primary_button("Use")
+                            .when(self.claude_dir.trim().is_empty(), |d| d.opacity(0.5))
+                            .on_click("use-claude-dir"),
+                    ),
+            )
+            .when_some(self.claude_dir_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
     }
 
     fn plugins_tab(&self) -> El {

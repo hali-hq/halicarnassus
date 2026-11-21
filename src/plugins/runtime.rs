@@ -77,6 +77,7 @@ pub enum Effect {
     RunCommand(String),
     ReloadPlugin(String),
     SetPluginEnabled(String, bool),
+    ClaudeConfigChanged,
     CustomizePlugin(String),
     CreatePlugin(String, String),
     MergePluginUpdate(String),

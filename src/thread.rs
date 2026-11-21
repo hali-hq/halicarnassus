@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::{
     attachments::{self, Attachment},
     claude::{
-        CONTEXT_USAGE_REQUEST, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
+        CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
         PermissionRequest, SessionConfig,
         protocol::{self, BlockKind, ContentBlock, Delta, TurnResult},
     },
@@ -185,6 +185,12 @@ pub struct Thread {
     /// Latest context-window breakdown reported by the CLI.
     pub context: Option<ContextUsage>,
     context_poll: ContextPoll,
+    /// The Claude config folder the session last ran in (see
+    /// `claude::config_dir`).
+    claude_config_dir: Option<PathBuf>,
+    /// The config folder changed mid-turn: end the process once the turn is
+    /// over, so the next message starts in the new folder.
+    restart_after_turn: bool,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -254,6 +260,8 @@ impl Thread {
             updated_at: now,
             context: None,
             context_poll: ContextPoll::default(),
+            claude_config_dir: None,
+            restart_after_turn: false,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -281,6 +289,7 @@ impl Thread {
         thread.plugin_source = snapshot.plugin_source;
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
+        thread.claude_config_dir = snapshot.claude_config_dir;
         thread.items = snapshot.items;
         // Anything mid-flight when the app quit is over now.
         for item in &mut thread.items {
@@ -321,6 +330,7 @@ impl Thread {
             updated_at: self.updated_at,
             plugin_source: self.plugin_source.as_deref(),
             context: self.context.as_ref(),
+            claude_config_dir: self.claude_config_dir.as_deref(),
             items: &self.items,
         }
     }
@@ -331,6 +341,28 @@ impl Thread {
             self.persist_dirty = true;
             cx.emit(ThreadEvent::MetadataChanged);
         }
+    }
+
+    /// The Claude config folder changed: let go of the process so the next
+    /// message starts in the new folder (after the current turn, if one is
+    /// running). The session itself carries over (see `start_session`).
+    pub fn claude_config_changed(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        if self.is_running() {
+            self.restart_after_turn = true;
+        } else {
+            self.end_process();
+        }
+    }
+
+    /// Drop the process on purpose (its exit isn't reported as a crash).
+    fn end_process(&mut self) {
+        self.session = None;
+        self._events = None;
+        self.restart_after_turn = false;
+        self.generation += 1;
     }
 
     /// Whether the thread changed since the last save (and reset the flag).
@@ -630,6 +662,28 @@ impl Thread {
     // ---- Session plumbing -------------------------------------------------
 
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let claude_dir = config_dir::current();
+        if let Some(session_id) = &self.session_id {
+            // The transcript lives in the folder the session last ran in; bring
+            // it over if that isn't the current one. If no folder has it,
+            // `--resume` reports that itself.
+            match config_dir::prepare_resume(session_id, self.claude_config_dir.as_deref(), &claude_dir) {
+                Ok(config_dir::Resume::CopiedFrom(from)) => eprintln!(
+                    "[thread {}] copied session {session_id} from {} to {}",
+                    self.id,
+                    from.display(),
+                    claude_dir.display()
+                ),
+                Ok(_) => {}
+                Err(err) => self.notice(
+                    format!(
+                        "Couldn't copy this thread's session into {}: {err:#}",
+                        config_dir::tidy(&claude_dir)
+                    ),
+                    true,
+                ),
+            }
+        }
         let config = SessionConfig {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
@@ -679,6 +733,11 @@ impl Thread {
             }
         }));
         self.session = Some(session);
+        self.restart_after_turn = false;
+        if self.claude_config_dir.as_ref() != Some(&claude_dir) {
+            self.claude_config_dir = Some(claude_dir);
+            self.persist_dirty = true;
+        }
         Ok(())
     }
 
@@ -860,7 +919,11 @@ impl Thread {
                 self.push(ItemKind::TurnEnd { result, turn_cost });
                 self.resolve_pending_permissions(false);
                 self.set_running(false, cx);
-                self.refresh_context();
+                if self.restart_after_turn {
+                    self.end_process();
+                } else {
+                    self.refresh_context();
+                }
             }
             ClaudeEvent::Stderr(line) => {
                 if self.stderr_tail.len() >= 20 {

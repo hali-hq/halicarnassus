@@ -112,6 +112,21 @@ pub fn ensure(path: &Path, cx: &mut App) {
     }
 }
 
+/// The Claude config folder changed: models and slash commands (user skills
+/// and commands live there) are read again on the next `ensure`.
+pub fn forget_probes(cx: &mut App) {
+    if let Some(projects) = cx.try_global::<Projects>()
+        && projects.0.values().any(|p| p.probed)
+    {
+        cx.update_global::<Projects, _>(|projects, _| {
+            for info in projects.0.values_mut() {
+                info.probed = false;
+            }
+        });
+    }
+    cx.set_global(ModelCatalog::default());
+}
+
 /// Update the command list from a live session's `initialize` response.
 pub fn set_commands(path: &Path, commands: Vec<CommandInfo>, cx: &mut App) {
     if commands.is_empty() {

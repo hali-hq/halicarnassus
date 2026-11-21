@@ -1,0 +1,315 @@
+//! Which Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run against,
+//! and carrying a thread's session over when that changes.
+//!
+//! The choice is saved in `<data>/settings.json`. With nothing chosen, the CLI
+//! inherits the app's environment: `$CLAUDE_CONFIG_DIR` if it was set when the
+//! app started, else `~/.claude`.
+//!
+//! Claude Code keeps a session's transcript inside its config folder
+//! (`projects/<encoded cwd>/<session id>.jsonl`), so `--resume` only works in
+//! the folder the session was written to. Each thread records that folder;
+//! when it resumes under a different one, [`prepare_resume`] copies the session
+//! across first. The old folder keeps its copy.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+const ENV: &str = "CLAUDE_CONFIG_DIR";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Settings {
+    /// `None`: the default folder (see the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_config_dir: Option<PathBuf>,
+}
+
+fn settings_path() -> PathBuf {
+    crate::store::data_dir().join("settings.json")
+}
+
+fn settings() -> &'static Mutex<Settings> {
+    static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let settings = std::fs::read(settings_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Mutex::new(settings)
+    })
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// `~/.claude`: what the CLI uses when `CLAUDE_CONFIG_DIR` isn't set.
+fn cli_default() -> PathBuf {
+    home().join(".claude")
+}
+
+/// The folder used when none is chosen: the app's own `$CLAUDE_CONFIG_DIR`,
+/// else `~/.claude`.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os(ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(cli_default)
+}
+
+/// The folder chosen in settings, if any.
+pub fn chosen() -> Option<PathBuf> {
+    settings().lock().ok()?.claude_config_dir.clone()
+}
+
+/// The folder new and resumed sessions use.
+pub fn current() -> PathBuf {
+    chosen().unwrap_or_else(default_dir)
+}
+
+/// Point a CLI invocation at the chosen folder. `~/.claude` is chosen by
+/// unsetting the variable rather than setting it: with the variable set, the
+/// CLI keeps its global config and login somewhere else.
+pub fn apply_env(cmd: &mut Command) {
+    match chosen() {
+        None => {}
+        Some(dir) if dir == cli_default() => {
+            cmd.env_remove(ENV);
+        }
+        Some(dir) => {
+            cmd.env(ENV, dir);
+        }
+    }
+}
+
+/// Choose a folder (`None` or an empty string: the default). `~` is expanded.
+/// The folder must exist: a new one has no login, and sessions can't log in.
+/// Returns whether the folder in use changed.
+pub fn set(dir: Option<&str>) -> Result<bool, String> {
+    let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let path = expand(raw);
+            if !path.is_absolute() {
+                return Err(format!("Use a full path, such as ~/.claude ({raw} isn't one)."));
+            }
+            if !path.is_dir() {
+                return Err(format!(
+                    "{} doesn't exist. Set it up first by running \
+                     `CLAUDE_CONFIG_DIR={} claude` in a terminal and logging in.",
+                    tidy(&path),
+                    tidy(&path),
+                ));
+            }
+            // The default is stored as "nothing chosen" so it keeps following
+            // the environment.
+            (path != default_dir()).then_some(path)
+        }
+    };
+    let before = current();
+    {
+        let mut settings = settings().lock().map_err(|_| "settings lock poisoned".to_owned())?;
+        settings.claude_config_dir = dir;
+        let bytes = serde_json::to_vec_pretty(&*settings).map_err(|e| e.to_string())?;
+        let path = settings_path();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir_all(crate::store::data_dir())
+            .and_then(|()| std::fs::write(&tmp, bytes))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
+    }
+    Ok(current() != before)
+}
+
+fn expand(raw: &str) -> PathBuf {
+    let path = match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            home().join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(raw),
+    };
+    // Drop trailing slashes and `.` parts so equal folders compare equal.
+    path.components().collect()
+}
+
+/// A path for display, with the home folder as `~`.
+pub fn tidy(path: &Path) -> String {
+    match path.strip_prefix(home()) {
+        Ok(rest) if !home().as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// Claude config folders in the home folder (`~/.claude`, `~/.claude-work`,
+/// …), for quick picks. A folder counts if Claude Code has used it.
+pub fn found() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(home())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".claude"))
+        .map(|e| e.path())
+        .filter(|p| looks_like_config(p))
+        .collect();
+    for extra in [default_dir(), current()] {
+        if !dirs.contains(&extra) && extra.is_dir() {
+            dirs.push(extra);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+fn looks_like_config(dir: &Path) -> bool {
+    dir.is_dir()
+        && ["projects", "settings.json", ".claude.json", "history.jsonl"]
+            .iter()
+            .any(|name| dir.join(name).exists())
+}
+
+/// Where a session's transcript is in a config folder, if it's there.
+fn find_session(config: &Path, session_id: &str) -> Option<PathBuf> {
+    let file = format!("{session_id}.jsonl");
+    std::fs::read_dir(config.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&file))
+        .find(|path| path.is_file())
+}
+
+/// What [`prepare_resume`] found.
+#[derive(Debug, PartialEq)]
+pub enum Resume {
+    /// The session is in the target folder already.
+    Ready,
+    /// The session was copied from this folder.
+    CopiedFrom(PathBuf),
+    /// No folder has it; the thread has to start a new session.
+    Missing,
+}
+
+/// Make `session_id` resumable from `target`. `recorded` is the folder the
+/// thread last ran in (`None` for threads saved before folders were tracked).
+/// The recorded folder has the newest transcript, so it wins over a stale
+/// copy already in `target` (left there by an earlier switch).
+pub fn prepare_resume(session_id: &str, recorded: Option<&Path>, target: &Path) -> Result<Resume> {
+    if let Some(recorded) = recorded.filter(|r| *r != target)
+        && let Some(transcript) = find_session(recorded, session_id)
+    {
+        copy_session(recorded, &transcript, session_id, target)?;
+        return Ok(Resume::CopiedFrom(recorded.to_owned()));
+    }
+    if find_session(target, session_id).is_some() {
+        return Ok(Resume::Ready);
+    }
+    let mut candidates = vec![default_dir(), cli_default()];
+    candidates.extend(found());
+    candidates.dedup();
+    for source in candidates.iter().filter(|c| *c != target) {
+        if let Some(transcript) = find_session(source, session_id) {
+            copy_session(source, &transcript, session_id, target)?;
+            return Ok(Resume::CopiedFrom(source.clone()));
+        }
+    }
+    Ok(Resume::Missing)
+}
+
+/// Copy the transcript, its sibling folder (subagent transcripts, large tool
+/// results) and its file history (for rewinding) from `source` to `target`,
+/// replacing what's there.
+fn copy_session(source: &Path, transcript: &Path, session_id: &str, target: &Path) -> Result<()> {
+    let project = transcript
+        .parent()
+        .and_then(Path::file_name)
+        .context("transcript has no project folder")?;
+    let target_project = target.join("projects").join(project);
+    std::fs::create_dir_all(&target_project)
+        .with_context(|| format!("creating {}", target_project.display()))?;
+
+    // Write the transcript last and atomically: it's what marks the session
+    // as present, so a half-finished copy is retried next time.
+    let extras = [
+        (
+            transcript.with_file_name(session_id),
+            target_project.join(session_id),
+        ),
+        (
+            source.join("file-history").join(session_id),
+            target.join("file-history").join(session_id),
+        ),
+    ];
+    for (from, to) in extras {
+        if from.is_dir() {
+            copy_dir(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+        }
+    }
+    let to = target_project.join(format!("{session_id}.jsonl"));
+    let tmp = to.with_extension("jsonl.hal-tmp");
+    std::fs::copy(transcript, &tmp)
+        .with_context(|| format!("copying {}", transcript.display()))?;
+    std::fs::rename(&tmp, &to)?;
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn copies_from_the_recorded_folder_over_a_stale_copy() {
+        let root = std::env::temp_dir().join(format!("hal-config-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old"), root.join("new"));
+        let sid = "abc";
+        write(&old.join("projects/-x/abc.jsonl"), "newest");
+        write(&old.join("projects/-x/abc/subagents/a.jsonl"), "sub");
+        write(&old.join("file-history/abc/f@v1"), "v1");
+        write(&new.join("projects/-x/abc.jsonl"), "stale");
+
+        let result = prepare_resume(sid, Some(&old), &new).unwrap();
+        assert_eq!(result, Resume::CopiedFrom(old.clone()));
+        let read = |p: &str| std::fs::read_to_string(new.join(p)).unwrap();
+        assert_eq!(read("projects/-x/abc.jsonl"), "newest");
+        assert_eq!(read("projects/-x/abc/subagents/a.jsonl"), "sub");
+        assert_eq!(read("file-history/abc/f@v1"), "v1");
+        // The source is left alone.
+        assert!(old.join("projects/-x/abc.jsonl").is_file());
+
+        // Already there and recorded there: nothing to do.
+        assert_eq!(prepare_resume(sid, Some(&new), &new).unwrap(), Resume::Ready);
+        assert_eq!(prepare_resume("nope", Some(&old), &new).unwrap(), Resume::Missing);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expands_home() {
+        assert_eq!(expand("~/.claude-hub/"), home().join(".claude-hub"));
+        assert_eq!(expand("/tmp/./x/"), PathBuf::from("/tmp/x"));
+        assert_eq!(expand("~other"), PathBuf::from("~other"));
+    }
+}

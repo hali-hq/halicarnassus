@@ -67,6 +67,10 @@ pub struct ThreadSnapshot {
     /// Last known context-window usage, so the meter shows before resuming.
     #[serde(default)]
     pub context: Option<ContextUsage>,
+    /// The Claude config folder the session was last run in (its transcript
+    /// is there). `None` for threads saved before this was recorded.
+    #[serde(default)]
+    pub claude_config_dir: Option<PathBuf>,
     pub items: Vec<Item>,
 }
 
@@ -85,6 +89,7 @@ pub struct ThreadSnapshotRef<'a> {
     pub updated_at: u64,
     pub plugin_source: Option<&'a str>,
     pub context: Option<&'a ContextUsage>,
+    pub claude_config_dir: Option<&'a Path>,
     pub items: &'a [Item],
 }
 

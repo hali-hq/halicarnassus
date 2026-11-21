@@ -1,3 +1,4 @@
+pub mod config_dir;
 pub mod protocol;
 pub mod session;
 

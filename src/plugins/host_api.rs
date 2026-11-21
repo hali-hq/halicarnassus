@@ -357,6 +357,25 @@ impl Host for HostState {
         self.effects.push(Effect::RemoveToolchain);
     }
 
+    // ---- Settings ----------------------------------------------------------------
+
+    fn claude_config(&mut self) -> t::ClaudeConfigInfo {
+        use crate::claude::config_dir;
+        let show = |p: &Path| config_dir::tidy(p);
+        t::ClaudeConfigInfo {
+            current: show(&config_dir::current()),
+            chosen: config_dir::chosen().as_deref().map(show),
+            default_dir: show(&config_dir::default_dir()),
+            found: config_dir::found().iter().map(|p| show(p)).collect(),
+        }
+    }
+    fn set_claude_config_dir(&mut self, dir: Option<String>) -> Result<(), String> {
+        if crate::claude::config_dir::set(dir.as_deref())? {
+            self.effects.push(Effect::ClaudeConfigChanged);
+        }
+        Ok(())
+    }
+
     // ---- Storage -----------------------------------------------------------------
 
     fn kv_get(&mut self, key: String) -> Option<String> {
