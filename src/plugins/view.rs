@@ -402,7 +402,11 @@ impl PluginView {
                         plugin: self.plugin.clone(),
                         payload: action,
                         reference: handler.event == t::EventKind::DragReference,
-                        label: node.tooltip.clone().unwrap_or_else(|| "Move".into()).into(),
+                        label: node
+                            .tooltip
+                            .clone()
+                            .unwrap_or_else(|| if handler.event == t::EventKind::DragReference { "Open" } else { "Move" }.into())
+                            .into(),
                     };
                     el
                         // Keep the press from starting a window drag or a text selection.

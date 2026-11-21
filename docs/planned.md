@@ -9,6 +9,11 @@ logged in `docs/history/`.
 - **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
   `.claude/worktrees/panes-refs`, branch `panes-refs`. Direction settled with the user in the
   thread "How flexible are layouts?…".
+- **Status:** stages 1–2 built on the branch (not merged). The host side of stages 3–4 (the
+  catalog store, reference drags) is in too; no plugin publishes or drags references yet.
+- **Known gap:** after switching from a legacy layout back to tiling, the active thread may
+  not be in any pane until something is opened. This goes away with the legacy layouts in
+  stage 5.
 - **Principle:** what's on screen is *state* the host keeps and exposes, not fire-and-forget
   events between plugins. A plugin that reloads, crashes or comes back after `hal restart` reads
   the current picture. The layout plugin keeps owning the arrangement; the host only indexes

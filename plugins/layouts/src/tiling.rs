@@ -363,18 +363,34 @@ impl Tiling {
         false
     }
 
-    /// Pin panes that stand for the active thread (`thread:` without an id)
-    /// to it. Returns whether any changed.
-    pub fn pin_followers(&mut self) -> bool {
-        let Some(active) = host::active_thread() else {
+    /// Point conversation panes that have no thread at one: those that stood
+    /// for the active thread (`thread:` without an id, from before panes held
+    /// references) and those whose thread is gone (deleted, or empty and never
+    /// saved). They get the active thread unless another pane shows it, else
+    /// the most recent thread no pane shows. Returns whether any changed.
+    pub fn fix_threads(&mut self) -> bool {
+        let mut threads = host::threads();
+        if threads.is_empty() {
             return false;
-        };
+        }
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let exists = |id: &str| threads.iter().any(|t| t.id == id);
+        let active = host::active_thread().filter(|id| exists(id));
         let mut changed = false;
         for id in self.pane_ids() {
-            if let Some(pane) = self.root.pane_mut(id)
-                && pane.show == "thread:"
-            {
-                pane.show = format!("thread:{active}");
+            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:")) else { continue };
+            if exists(thread) {
+                continue;
+            }
+            let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
+            let free = |t: &String| !shown.contains(&format!("thread:{t}"));
+            let pick = active
+                .clone()
+                .filter(free)
+                .or_else(|| threads.iter().map(|t| t.id.clone()).find(free))
+                .or_else(|| active.clone());
+            if let (Some(pick), Some(pane)) = (pick, self.root.pane_mut(id)) {
+                pane.show = format!("thread:{pick}");
                 changed = true;
             }
         }

@@ -120,7 +120,7 @@ impl Plugin for Layouts {
             "split" => self.split(),
             "tiling" => {
                 // Both run: each may change the tree.
-                if self.tiling.sync_aside() | self.tiling.pin_followers() {
+                if self.tiling.sync_aside() | self.tiling.fix_threads() {
                     self.save();
                 }
                 self.tiling.render()
