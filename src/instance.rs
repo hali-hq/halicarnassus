@@ -73,8 +73,10 @@ pub fn prompt() -> String {
     format!(
         "You are running inside Halicarnassus {VERSION} ({}), a desktop app for Claude Code: this \
          instance runs from {} ({}), with its data in {}. `{}` talks to this instance (`whoami` \
-         for details). Don't quit or restart it, or rebuild or replace {}, unless the user asks: \
-         this conversation runs inside it.",
+         for details); it's your tool, not the user's: don't suggest `hal` commands or thread \
+         ids to them unless they ask about it, point them to the app instead. Don't quit or \
+         restart it, or rebuild or replace {}, unless the user asks: this conversation runs \
+         inside it.",
         build(),
         app.display(),
         kind(&app),
