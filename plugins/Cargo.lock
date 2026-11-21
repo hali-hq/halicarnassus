@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "files"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "hal-sdk"
 version = "0.1.0"
 
