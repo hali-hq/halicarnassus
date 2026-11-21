@@ -7,6 +7,20 @@ logged in `docs/history/`.
 
 ## Next
 
+### ⌘K: open in a new pane
+The palette always opens with the open rules (reveal, else the pane used last). The sidebar
+has ⌘-click and a right-click menu for "open in a new pane"; ⌘K should match, e.g. ⌘Enter
+opens the picked conversation, panel or file with `open(…, beside)`. The palette's input
+already intercepts Enter, so it needs the modifier on the key event (`input-key` gets plain
+key names today).
+
+### One terminal surface instead of two
+Terminals can show in two ways now: the tabbed Terminal panel (`hal.terminal/terminal`) and
+single-terminal panes (`terminal:<id>`, `hal.terminal/single`). They overlap. The tabbed
+panel shows a placeholder for a tab that's in its own pane, and ctrl-` opens a new terminal
+as its own pane. Decide whether the tabbed panel becomes a list of terminals (open, close,
+restart), or goes away in favour of panes plus the catalog and ⌘K.
+
 ### Use the 1-hour prompt cache for sessions
 Halicarnassus starts `claude -p`, which writes the prompt cache with the 5-minute lifetime.
 With `ENABLE_PROMPT_CACHING_1H=1` in the environment, the same CLI writes 1-hour entries
@@ -145,6 +159,17 @@ read-only and minimal. Gaps, roughly in order of value:
   sometimes lost, even though the filter showed focus. Check whether that also happens by hand.
 
 ## Ideas
+
+### Layout presets
+With tiling the only layout, a few starting arrangements could help: one conversation, two
+side by side, a conversation with a terminal below, a conversation with Files beside. Pick one
+from ⌘K or the pane menu ("Layout: Reset panes" only restores the default today). The old
+"remove the legacy layouts" item suggested this.
+
+### Remove the `slot()` alias from the SDK
+`hal_sdk::slot(id, panel, props)` was kept when regions went, so older plugin code still
+builds. It's `mount(panel:<panel>, id, props)` now. Remove it once no plugin (the user's
+included) uses it, or mark it deprecated first.
 
 ### Cost and token tracking over time (a usage plugin)
 Raised 2026-11-21 while simplifying the conversation header. The idea is a separate plugin with
