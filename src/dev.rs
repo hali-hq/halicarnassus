@@ -18,6 +18,8 @@
 //! - `HAL_APPROVE_AT="8"`, `HAL_INTERRUPT_AT="6"`, `HAL_EXPAND_TOOLS_AT="10"`
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process")
+//!   without the approval dialog (see src/processes/grants.rs)
 
 use std::time::Duration;
 

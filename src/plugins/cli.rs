@@ -150,7 +150,10 @@ hal: drive the running Halicarnassus app.
   hal run <command>                 run a plugin command
   hal screenshot <file.png>         capture the window
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
-  hal reset <id>                    drop your copy of a built-in (moved to a backup folder)";
+  hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
+  hal processes [id]                processes plugins have started (all, or one plugin's)
+  hal grant <id> [capability]       allow a plugin a capability (default: process)
+  hal revoke <id> [capability]      decline it (stops the plugin's processes)";
 
 async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     let arg = |i: usize| args.get(i).map(String::as_str);
@@ -252,16 +255,68 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             Ok(backup) => ok(format!("Back to the built-in {id}. Your copy was moved to {}", backup.display())),
             Err(err) => fail(err),
         }),
+        (Some("processes"), plugin) => ok(processes(plugin)),
+        (Some(verb @ ("grant" | "revoke")), Some(id)) => {
+            let capability = arg(2).unwrap_or(crate::processes::CAPABILITY).to_owned();
+            let allow = verb == "grant";
+            cx.update(|cx| {
+                let known = cx.global::<PluginRegistry>().entries.iter().any(|e| e.id() == Some(id));
+                if !known {
+                    return fail(format!("There's no plugin {id}. `hal status` lists them."));
+                }
+                crate::processes::grant(id, &capability, allow, cx);
+                ok(if allow {
+                    format!("{id} may use “{capability}”.")
+                } else {
+                    format!("{id} may not use “{capability}”.")
+                })
+            })
+        }
         (
             Some(
                 command @ ("new" | "customize" | "build" | "place" | "layout" | "run" | "screenshot" | "merge"
-                | "reset"),
+                | "reset" | "grant" | "revoke"),
             ),
             None,
         ) => {
             fail(format!("`hal {command}` needs an argument.\n\n{HELP}"))
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
+    }
+}
+
+fn processes(plugin: Option<&str>) -> String {
+    let rows: Vec<String> = crate::processes::global()
+        .list_all()
+        .into_iter()
+        .filter(|row| plugin.is_none_or(|p| p == row.plugin))
+        .map(|row| {
+            let p = &row.info;
+            let state = match (p.running, p.exit_code) {
+                (true, _) => "running".to_owned(),
+                (false, Some(code)) => format!("exited {code}"),
+                (false, None) => "killed".to_owned(),
+            };
+            format!(
+                "{}/{}  pid {}  {}  {}  {} bytes\n    {}  (in {})",
+                row.plugin,
+                p.id,
+                row.pid,
+                if p.pty { "pty" } else { "pipe" },
+                state,
+                p.output_len,
+                p.command.join(" "),
+                p.cwd,
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        match plugin {
+            Some(p) => format!("{p} has no processes."),
+            None => "No plugin has started a process.".into(),
+        }
+    } else {
+        rows.join("\n")
     }
 }
 
@@ -332,6 +387,24 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     }
     if !surfaces.is_empty() {
         out.push_str(&format!("  provides: {}\n", surfaces.join(", ")));
+    }
+    let asks: Vec<String> = registry
+        .entries
+        .iter()
+        .filter_map(|e| e.manifest.as_ref())
+        .find(|m| m.id == id)
+        .map(|m| m.capabilities.clone())
+        .unwrap_or_default();
+    if !asks.is_empty() {
+        let described: Vec<String> = asks
+            .iter()
+            .map(|c| match crate::processes::is_allowed(id, c, cx) {
+                Some(true) => format!("{c} (allowed)"),
+                Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
+                None => format!("{c} (not asked yet)"),
+            })
+            .collect();
+        out.push_str(&format!("  capabilities: {}\n", described.join(", ")));
     }
     if let Some(update) = &p.update {
         out.push_str("  update pending: a newer built-in couldn't be merged automatically\n");

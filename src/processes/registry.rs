@@ -1,0 +1,719 @@
+//! The processes themselves: spawning (piped or on a PTY), reader/writer/
+//! waiter threads, signals. Nothing here needs GPUI or runs plugin code, so
+//! it's tested on its own.
+
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::process::CommandExt as _,
+    },
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use super::{
+    Chunk,
+    ring::{Ring, TitleScanner},
+};
+use crate::plugins::runtime::t;
+
+/// (plugin id, process id).
+pub type Key = (String, String);
+
+/// Called from any thread when a process has news (output, title, exit).
+pub type Notifier = Arc<dyn Fn(&Key) + Send + Sync>;
+
+/// Output kept per process.
+pub const BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long a process gets to exit after SIGTERM before SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// How long an exit waits for the last output to be read.
+const DRAIN_WAIT: Duration = Duration::from_millis(300);
+
+#[cfg(target_os = "macos")]
+const TIOCSCTTY: libc::c_ulong = 0x2000_7461;
+#[cfg(target_os = "macos")]
+const TIOCSWINSZ: libc::c_ulong = 0x8008_7467;
+#[cfg(not(target_os = "macos"))]
+use libc::{TIOCSCTTY, TIOCSWINSZ};
+
+pub struct Registry {
+    procs: Mutex<HashMap<Key, Arc<Proc>>>,
+    notify: Notifier,
+    serial: AtomicU64,
+}
+
+struct Proc {
+    command: Vec<String>,
+    cwd: String,
+    started_at: u64,
+    pid: i32,
+    /// The PTY master (for resizing and finding the foreground job), if any.
+    master: Option<OwnedFd>,
+    /// Feeds the writer thread; `None` once stdin is closed.
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    shared: Arc<Shared>,
+}
+
+/// What the reader/waiter threads share with the registry.
+struct Shared {
+    key: Key,
+    serial: u64,
+    out: Mutex<Output>,
+    /// A poke is outstanding (the pump hasn't looked yet): don't send another.
+    poked: AtomicBool,
+    /// The process has been waited for: its pid may be reused, never signal it.
+    reaped: AtomicBool,
+    notify: Notifier,
+}
+
+struct Output {
+    ring: Ring,
+    titles: TitleScanner,
+    title: String,
+    /// Set once exited and drained: Some(code), code None if killed by a signal.
+    exit: Option<Option<i32>>,
+}
+
+impl Shared {
+    fn poke(&self) {
+        if !self.poked.swap(true, Ordering::AcqRel) {
+            (self.notify)(&self.key);
+        }
+    }
+}
+
+/// A process's state for the event pump. Taking it re-arms notifications.
+pub struct Status {
+    /// Distinguishes a respawn under the same id.
+    pub serial: u64,
+    pub end: u64,
+    pub title: String,
+    pub exit: Option<Option<i32>>,
+}
+
+/// One row of `hal processes`.
+pub struct Listed {
+    pub plugin: String,
+    pub pid: i32,
+    pub info: t::ProcessInfo,
+}
+
+impl Registry {
+    pub fn new(notify: Notifier) -> Self {
+        Registry {
+            procs: Mutex::default(),
+            notify,
+            serial: AtomicU64::new(1),
+        }
+    }
+
+    fn get(&self, plugin: &str, id: &str) -> Option<Arc<Proc>> {
+        self.procs
+            .lock()
+            .unwrap()
+            .get(&(plugin.to_owned(), id.to_owned()))
+            .cloned()
+    }
+
+    pub fn spawn(&self, plugin: &str, id: &str, opts: t::SpawnOptions) -> Result<(), String> {
+        if id.is_empty() {
+            return Err("A process needs an id.".into());
+        }
+        let key: Key = (plugin.to_owned(), id.to_owned());
+        // Hold the lock throughout so two spawns can't both take the id.
+        let mut procs = self.procs.lock().unwrap();
+        if procs.contains_key(&key) {
+            return Err(format!(
+                "There's already a process “{id}” (call process-forget once it has exited)."
+            ));
+        }
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let proc = start(key.clone(), serial, opts, self.notify.clone())?;
+        procs.insert(key, Arc::new(proc));
+        Ok(())
+    }
+
+    pub fn list(&self, plugin: &str) -> Vec<t::ProcessInfo> {
+        let mut out: Vec<(String, Arc<Proc>)> = self
+            .procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((p, _), _)| p == plugin)
+            .map(|((_, id), proc)| (id.clone(), proc.clone()))
+            .collect();
+        out.sort_by(|a, b| (a.1.started_at, &a.0).cmp(&(b.1.started_at, &b.0)));
+        out.into_iter().map(|(id, proc)| proc.info(id)).collect()
+    }
+
+    /// Every process, for `hal processes`.
+    pub fn list_all(&self) -> Vec<Listed> {
+        let mut out: Vec<Listed> = self
+            .procs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((plugin, id), proc)| Listed {
+                plugin: plugin.clone(),
+                pid: proc.pid,
+                info: proc.info(id.clone()),
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.plugin, a.info.started_at, &a.info.id).cmp(&(&b.plugin, b.info.started_at, &b.info.id)));
+        out
+    }
+
+    pub fn info(&self, plugin: &str, id: &str) -> Option<t::ProcessInfo> {
+        self.get(plugin, id).map(|p| p.info(id.to_owned()))
+    }
+
+    pub fn is_pty(&self, plugin: &str, id: &str) -> Option<bool> {
+        self.get(plugin, id).map(|p| p.master.is_some())
+    }
+
+    pub fn read(&self, plugin: &str, id: &str, offset: u64, max_bytes: usize) -> Option<Chunk> {
+        let proc = self.get(plugin, id)?;
+        let (data, start, end) = proc.shared.out.lock().unwrap().ring.read(offset, max_bytes);
+        Some(Chunk { data, start, end })
+    }
+
+    /// Queue bytes for the process's input. Never blocks: a writer thread
+    /// does the actual writing.
+    pub fn write(&self, plugin: &str, id: &str, data: &[u8]) -> Result<(), String> {
+        let proc = self.get(plugin, id).ok_or_else(|| format!("There's no process “{id}”."))?;
+        if proc.shared.out.lock().unwrap().exit.is_some() {
+            return Err(format!("The process “{id}” has exited."));
+        }
+        let input = proc.input.lock().unwrap();
+        let sender = input.as_ref().ok_or_else(|| format!("The input of “{id}” is closed."))?;
+        sender
+            .send(data.to_vec())
+            .map_err(|_| format!("The input of “{id}” is closed."))
+    }
+
+    /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
+    pub fn close_stdin(&self, plugin: &str, id: &str) {
+        let Some(proc) = self.get(plugin, id) else { return };
+        let mut input = proc.input.lock().unwrap();
+        if proc.master.is_some() {
+            if let Some(sender) = input.as_ref() {
+                let _ = sender.send(vec![0x04]);
+            }
+        } else {
+            input.take();
+        }
+    }
+
+    pub fn resize(&self, plugin: &str, id: &str, rows: u16, cols: u16) {
+        let Some(proc) = self.get(plugin, id) else { return };
+        if let Some(master) = &proc.master {
+            set_winsize(master.as_raw_fd(), rows, cols);
+        }
+    }
+
+    /// Send `signal`, or by default SIGTERM (and SIGHUP on a PTY, which
+    /// interactive shells heed) followed by SIGKILL after a grace period.
+    pub fn kill(&self, plugin: &str, id: &str, signal: Option<i32>) {
+        let Some(proc) = self.get(plugin, id) else { return };
+        match signal {
+            Some(signal) => proc.signal(signal),
+            None => proc.terminate(),
+        }
+    }
+
+    /// Drop a process and its output, freeing the id. A process that's still
+    /// running is killed first.
+    pub fn forget(&self, plugin: &str, id: &str) {
+        let proc = self.procs.lock().unwrap().remove(&(plugin.to_owned(), id.to_owned()));
+        if let Some(proc) = proc {
+            proc.signal(libc::SIGKILL);
+        }
+    }
+
+    /// Stop and drop every process of `plugin` (gracefully, in the background).
+    pub fn kill_plugin(&self, plugin: &str) {
+        let mut procs = self.procs.lock().unwrap();
+        let keys: Vec<Key> = procs.keys().filter(|(p, _)| p == plugin).cloned().collect();
+        for key in keys {
+            if let Some(proc) = procs.remove(&key) {
+                proc.terminate();
+            }
+        }
+    }
+
+    /// Stop everything, waiting up to `grace` before SIGKILL (app quit).
+    pub fn kill_all_blocking(&self, grace: Duration) {
+        let procs: Vec<Arc<Proc>> = self.procs.lock().unwrap().drain().map(|(_, p)| p).collect();
+        for proc in &procs {
+            proc.signal_terminate();
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline && procs.iter().any(|p| !p.shared.reaped.load(Ordering::Acquire)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for proc in &procs {
+            proc.signal(libc::SIGKILL);
+        }
+    }
+
+    /// The process's state for the event pump; re-arms its notifications.
+    pub fn take_status(&self, key: &Key) -> Option<Status> {
+        let proc = self.procs.lock().unwrap().get(key).cloned()?;
+        // Clear first: output arriving after this read pokes again.
+        proc.shared.poked.store(false, Ordering::Release);
+        let out = proc.shared.out.lock().unwrap();
+        Some(Status {
+            serial: proc.shared.serial,
+            end: out.ring.end(),
+            title: out.title.clone(),
+            exit: out.exit,
+        })
+    }
+}
+
+impl Proc {
+    fn info(&self, id: String) -> t::ProcessInfo {
+        let out = self.shared.out.lock().unwrap();
+        t::ProcessInfo {
+            id,
+            command: self.command.clone(),
+            cwd: self.cwd.clone(),
+            pty: self.master.is_some(),
+            running: out.exit.is_none(),
+            exit_code: out.exit.flatten(),
+            output_len: out.ring.end(),
+            started_at: self.started_at,
+        }
+    }
+
+    /// Signal the process group (and a PTY's foreground job, which job
+    /// control puts in a group of its own). Never after the process was
+    /// reaped, since its pid may belong to someone else by then.
+    fn signal(&self, signal: i32) {
+        if self.shared.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(master) = &self.master {
+            // SAFETY: plain syscalls on a descriptor we own.
+            let fg = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+            if fg > 0 && fg != self.pid {
+                unsafe { libc::killpg(fg, signal) };
+            }
+        }
+        unsafe { libc::killpg(self.pid, signal) };
+    }
+
+    fn signal_terminate(&self) {
+        if self.master.is_some() {
+            self.signal(libc::SIGHUP);
+        }
+        self.signal(libc::SIGTERM);
+    }
+
+    /// SIGTERM now, SIGKILL if it's still around after the grace period.
+    fn terminate(self: &Arc<Self>) {
+        if self.shared.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        self.signal_terminate();
+        let proc = self.clone();
+        let _ = std::thread::Builder::new().name("process-kill".into()).spawn(move || {
+            let deadline = std::time::Instant::now() + KILL_GRACE;
+            while std::time::Instant::now() < deadline {
+                if proc.shared.reaped.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            proc.signal(libc::SIGKILL);
+        });
+    }
+}
+
+// ---- Starting ------------------------------------------------------------------------
+
+fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Result<Proc, String> {
+    let command = if opts.command.is_empty() {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        vec![shell, "-l".into()]
+    } else {
+        opts.command.clone()
+    };
+    let cwd = if opts.cwd.is_empty() {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    } else {
+        PathBuf::from(&opts.cwd)
+    };
+    if !cwd.is_dir() {
+        return Err(format!("The folder {} doesn't exist.", cwd.display()));
+    }
+
+    // The app's own environment already carries the login shell's PATH (see
+    // `claude::session::inherit_login_shell_path`, run at startup).
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]).current_dir(&cwd);
+    if opts.pty.is_some() {
+        cmd.env("TERM", "xterm-256color").env("COLORTERM", "truecolor");
+        if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+            // Launched from Finder there's no locale; shells then mangle UTF-8.
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+    }
+    for (k, v) in &opts.env {
+        cmd.env(k, v);
+    }
+
+    let shared = Arc::new(Shared {
+        key,
+        serial,
+        out: Mutex::new(Output {
+            ring: Ring::new(BUFFER_BYTES),
+            titles: TitleScanner::default(),
+            title: String::new(),
+            exit: None,
+        }),
+        poked: AtomicBool::new(false),
+        reaped: AtomicBool::new(false),
+        notify,
+    });
+
+    let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
+    let (child, output, input, master): (std::process::Child, Box<dyn std::io::Read + Send>, Box<dyn std::io::Write + Send>, Option<OwnedFd>) =
+        match opts.pty {
+            Some((rows, cols)) => {
+                let (master, slave) = open_pty(rows, cols).map_err(describe)?;
+                cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
+                    .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
+                    .stderr(Stdio::from(slave));
+                // SAFETY: only async-signal-safe calls between fork and exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        // A session of its own, with the PTY (now stdin) as
+                        // its controlling terminal; its pgid is its pid.
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = cmd.spawn().map_err(describe)?;
+                // Drop our copies of the slave so reads see EOF at the end.
+                drop(cmd);
+                let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
+                let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
+                (child, Box::new(reader), Box::new(writer), Some(master))
+            }
+            None => {
+                // stdout and stderr share one pipe: one stream, in order.
+                let (reader, writer) = std::io::pipe().map_err(describe)?;
+                cmd.stdin(Stdio::piped())
+                    .stdout(writer.try_clone().map_err(describe)?)
+                    .stderr(writer)
+                    .process_group(0);
+                let mut child = cmd.spawn().map_err(describe)?;
+                drop(cmd);
+                let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
+                (child, Box::new(reader), Box::new(stdin), None)
+            }
+        };
+    let pid = child.id() as i32;
+    let is_pty = master.is_some();
+
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let reader_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("process-out".into())
+        .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))
+        .map_err(describe)?;
+
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new()
+        .name("process-in".into())
+        .spawn(move || {
+            let mut input = input;
+            for data in input_rx {
+                if input.write_all(&data).and_then(|()| input.flush()).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(describe)?;
+
+    let waiter_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("process-wait".into())
+        .spawn(move || {
+            let mut child = child;
+            let status = child.wait();
+            waiter_shared.reaped.store(true, Ordering::Release);
+            // Let the reader catch the last output first, unless something
+            // (a background job) keeps the stream open.
+            let _ = done_rx.recv_timeout(DRAIN_WAIT);
+            let code = status.ok().and_then(|s| s.code());
+            waiter_shared.out.lock().unwrap().exit = Some(code);
+            waiter_shared.poke();
+        })
+        .map_err(describe)?;
+
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(Proc {
+        command,
+        cwd: cwd.display().to_string(),
+        started_at,
+        pid,
+        master,
+        input: Mutex::new(Some(input_tx)),
+        shared,
+    })
+}
+
+fn read_output(mut output: Box<dyn std::io::Read + Send>, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match output.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let data = &buf[..n];
+                let mut out = shared.out.lock().unwrap();
+                out.ring.push(data);
+                if is_pty && let Some(title) = out.titles.feed(data) {
+                    out.title = title;
+                }
+                drop(out);
+                shared.poke();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            // A PTY reports EIO once every slave is closed.
+            Err(_) => break,
+        }
+    }
+    let _ = done.send(());
+}
+
+/// A new PTY pair at the given size. Both ends are close-on-exec, so only
+/// the child's stdio (dup'ed) holds the slave.
+fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave): (libc::c_int, libc::c_int) = (-1, -1);
+    let mut size = winsize(rows, cols);
+    // SAFETY: valid out-pointers; the fds are owned right after.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [&master, &slave] {
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok((master, slave))
+}
+
+fn winsize(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
+    let size = winsize(rows, cols);
+    // SAFETY: TIOCSWINSZ reads a winsize; the kernel signals SIGWINCH.
+    unsafe { libc::ioctl(fd, TIOCSWINSZ as _, &size) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn registry() -> (Registry, Arc<Mutex<Vec<Key>>>) {
+        let pokes = Arc::new(Mutex::new(Vec::new()));
+        let log = pokes.clone();
+        let registry = Registry::new(Arc::new(move |key: &Key| log.lock().unwrap().push(key.clone())));
+        (registry, pokes)
+    }
+
+    fn opts(command: &[&str], pty: Option<(u16, u16)>) -> t::SpawnOptions {
+        t::SpawnOptions {
+            command: command.iter().map(|s| s.to_string()).collect(),
+            cwd: std::env::temp_dir().display().to_string(),
+            env: vec![("HAL_TEST_VAR".into(), "from-env".into())],
+            pty,
+        }
+    }
+
+    /// Wait for the process to exit; returns its info.
+    fn wait_exit(r: &Registry, plugin: &str, id: &str) -> t::ProcessInfo {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = r.info(plugin, id).expect("process exists");
+            if !info.running {
+                return info;
+            }
+            assert!(Instant::now() < deadline, "process {id} didn't exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn all_output(r: &Registry, plugin: &str, id: &str) -> String {
+        let chunk = r.read(plugin, id, 0, usize::MAX).unwrap();
+        String::from_utf8_lossy(&chunk.data).into_owned()
+    }
+
+    #[test]
+    fn piped_echo_merges_stderr_and_reports_exit() {
+        let (r, pokes) = registry();
+        r.spawn("p", "e", opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None))
+            .unwrap();
+        let info = wait_exit(&r, "p", "e");
+        assert_eq!(info.exit_code, Some(3));
+        assert!(!info.pty);
+        let out = all_output(&r, "p", "e");
+        assert!(out.contains("out from-env\n"), "{out:?}");
+        assert!(out.contains("err\n"), "{out:?}");
+        assert_eq!(info.output_len, out.len() as u64);
+        assert!(pokes.lock().unwrap().iter().any(|k| k == &("p".to_owned(), "e".to_owned())));
+        // The pump reads it and re-arms.
+        let status = r.take_status(&("p".into(), "e".into())).unwrap();
+        assert_eq!(status.exit, Some(Some(3)));
+        assert_eq!(status.end, out.len() as u64);
+    }
+
+    #[test]
+    fn piped_stdin_round_trip() {
+        let (r, _) = registry();
+        r.spawn("p", "cat", opts(&["cat"], None)).unwrap();
+        r.write("p", "cat", b"hello\n").unwrap();
+        r.close_stdin("p", "cat");
+        let info = wait_exit(&r, "p", "cat");
+        assert_eq!(info.exit_code, Some(0));
+        assert_eq!(all_output(&r, "p", "cat"), "hello\n");
+        assert!(r.write("p", "cat", b"more").is_err());
+    }
+
+    #[test]
+    fn pty_printf_sets_title_and_sees_a_terminal() {
+        let (r, _) = registry();
+        r.spawn(
+            "p",
+            "t",
+            opts(
+                &["sh", "-c", "printf '\\033]0;my title\\007'; [ -t 1 ] && echo tty; echo $TERM; stty size"],
+                Some((30, 100)),
+            ),
+        )
+        .unwrap();
+        assert_eq!(r.is_pty("p", "t"), Some(true));
+        let info = wait_exit(&r, "p", "t");
+        assert_eq!(info.exit_code, Some(0));
+        let out = all_output(&r, "p", "t");
+        assert!(out.contains("tty"), "{out:?}");
+        assert!(out.contains("xterm-256color"), "{out:?}");
+        assert!(out.contains("30 100"), "{out:?}");
+        let status = r.take_status(&("p".into(), "t".into())).unwrap();
+        assert_eq!(status.title, "my title");
+    }
+
+    #[test]
+    fn pty_resize_and_input() {
+        let (r, _) = registry();
+        r.spawn("p", "sh", opts(&["sh"], Some((24, 80)))).unwrap();
+        r.resize("p", "sh", 40, 120);
+        r.write("p", "sh", b"stty size; exit 7\n").unwrap();
+        let info = wait_exit(&r, "p", "sh");
+        assert_eq!(info.exit_code, Some(7));
+        assert!(all_output(&r, "p", "sh").contains("40 120"));
+    }
+
+    #[test]
+    fn ids_are_unique_until_forgotten() {
+        let (r, _) = registry();
+        r.spawn("p", "x", opts(&["true"], None)).unwrap();
+        assert!(r.spawn("p", "x", opts(&["true"], None)).is_err());
+        // Other plugins have their own ids.
+        r.spawn("q", "x", opts(&["true"], None)).unwrap();
+        wait_exit(&r, "p", "x");
+        assert!(r.spawn("p", "x", opts(&["true"], None)).is_err());
+        r.forget("p", "x");
+        assert!(r.info("p", "x").is_none());
+        r.spawn("p", "x", opts(&["true"], None)).unwrap();
+        assert_eq!(r.list("p").len(), 1);
+        assert_eq!(r.list("q").len(), 1);
+    }
+
+    #[test]
+    fn kill_terminates_the_group() {
+        let (r, _) = registry();
+        // The shell's child would be orphaned if only the shell were killed.
+        r.spawn("p", "s", opts(&["sh", "-c", "sleep 100 & echo $!; wait"], None)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let child_pid = loop {
+            let out = all_output(&r, "p", "s");
+            if let Ok(pid) = out.trim().parse::<i32>() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        r.kill("p", "s", None);
+        let info = wait_exit(&r, "p", "s");
+        assert_eq!(info.exit_code, None, "killed by a signal");
+        // The background sleep went with it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(child_pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "orphan {child_pid} survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn kill_plugin_drops_its_processes() {
+        let (r, _) = registry();
+        r.spawn("p", "a", opts(&["sleep", "100"], None)).unwrap();
+        r.spawn("q", "b", opts(&["sleep", "100"], None)).unwrap();
+        r.kill_plugin("p");
+        assert!(r.list("p").is_empty());
+        assert_eq!(r.list("q").len(), 1);
+        r.kill_all_blocking(Duration::from_millis(500));
+        assert!(r.list_all().is_empty());
+    }
+
+    #[test]
+    fn bad_spawns_fail_cleanly() {
+        let (r, _) = registry();
+        assert!(r.spawn("p", "n", opts(&["/no/such/program"], None)).is_err());
+        let mut o = opts(&["true"], None);
+        o.cwd = "/no/such/folder".into();
+        assert!(r.spawn("p", "n", o).is_err());
+        assert!(r.spawn("p", "", opts(&["true"], None)).is_err());
+        assert!(r.list("p").is_empty());
+    }
+}

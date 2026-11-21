@@ -13,7 +13,8 @@
 //!   slots that mount other panels, floating overlays);
 //! - **handles** events: clicks (as action strings you chose), input edits,
 //!   commands, timers;
-//! - reads app state and acts through the [`host`] module.
+//! - reads app state and acts through the [`host`] module;
+//! - with the user's approval, runs programs and terminals ([`process`]).
 //!
 //! ```ignore
 //! use hal_sdk::*;
@@ -62,6 +63,7 @@ pub mod rt;
 
 mod el;
 pub mod json;
+pub mod process;
 pub mod util;
 
 pub use bindings::hal::plugin::host;
@@ -217,6 +219,15 @@ impl ManifestBuilder {
     /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`.
     pub fn theme(mut self, token: &str, rgba: u32) -> Self {
         self.0.theme.push((token.into(), rgba));
+        self
+    }
+    /// Ask for a power beyond the sandbox. The user approves it once for
+    /// your plugin. Known: `"process"` (run programs and terminals, see
+    /// [`process`]).
+    pub fn capability(mut self, capability: &str) -> Self {
+        if !self.0.capabilities.iter().any(|c| c == capability) {
+            self.0.capabilities.push(capability.into());
+        }
         self
     }
     pub fn build(self) -> Manifest {
