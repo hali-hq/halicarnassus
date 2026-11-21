@@ -275,7 +275,18 @@ impl PluginView {
                 } else {
                     gpui::ObjectFit::Contain
                 };
-                el = el.child(img(std::path::PathBuf::from(path)).size_full().object_fit(fit));
+                // In a box with a height, the image covers the box exactly
+                // (absolutely positioned, so its size resolves against the
+                // box's). As a normal child its 100% height doesn't resolve
+                // in block layout, so the picture's own aspect ratio sets it:
+                // a square picture in a wide box came out square and was
+                // cropped rather than fitted.
+                let image = img(std::path::PathBuf::from(path)).object_fit(fit);
+                el = if node.style.iter().any(|s| matches!(s, t::Style::H(_))) {
+                    el.relative().child(image.absolute().top_0().left_0().size_full())
+                } else {
+                    el.child(image.size_full())
+                };
             }
             t::NodeKind::Spinner => {
                 el = el.child(spinner(("spin", ix)));

@@ -83,7 +83,13 @@ pub fn init(cx: &mut App) {
     // Inputs can claim keys (enter/up/down while a popup is open) before
     // key bindings see them.
     cx.intercept_keystrokes(|event, window, cx| {
-        if inputs::intercept(&event.keystroke.unparse(gpui::OperatingSystem::Mac), window, cx) {
+        let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
+        if inputs::intercept(&keys, window, cx) {
+            cx.stop_propagation();
+        } else if keys == "escape" && root::modal_open(cx) {
+            // Esc closes the modal (Plugins, ⌘K…) before any plugin's
+            // binding sees it: it shouldn't interrupt the thread behind.
+            root::close_modal(cx);
             cx.stop_propagation();
         }
     })
