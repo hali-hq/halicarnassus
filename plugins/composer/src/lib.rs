@@ -22,6 +22,12 @@ const COMPLETION_KEYS: &[&str] = &["up", "down", "enter", "tab", "escape", "ctrl
 /// Retries while a project's file index / command list is still loading.
 const MAX_RETRIES: u32 = 12;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+/// Threads offered in the `@` popup (ahead of files).
+const MAX_THREAD_ITEMS: usize = 4;
+/// Prefix of a thread mention: `@thread:<slug>`.
+const THREAD_MENTION: &str = "@thread:";
+/// Cap on one mentioned thread's transcript; the most recent part is kept.
+const MAX_TRANSCRIPT_CHARS: usize = 40_000;
 
 const MODES: [(PermissionMode, &str, &str); 5] = [
     (PermissionMode::Auto, "Auto", "Routine actions run; a safety check blocks risky ones"),
@@ -59,6 +65,11 @@ struct ThreadState {
     hovered_attachment: Option<usize>,
     /// The input has keyboard focus (the card border lights up).
     focused: bool,
+    /// A new thread: focus its input once it has been rendered.
+    focus_pending: bool,
+    /// Thread mentions picked from the popup: slug -> thread id. Hand-typed
+    /// (or forgotten after a reload) slugs are resolved by title on send.
+    mentions: HashMap<String, String>,
 }
 persist!(ThreadState { attachments, text, cursor });
 
@@ -107,6 +118,9 @@ enum CompletionKind {
 }
 
 struct CompletionItem {
+    icon: &'static str,
+    /// A thread mention's thread id.
+    thread: Option<String>,
     label: String,
     detail: String,
     /// Replaces the trigger + query.
@@ -164,6 +178,11 @@ impl Plugin for Composer {
     fn render(&mut self, view: &ViewInfo) -> El {
         let Some(thread) = view_thread(view) else { return div() };
         let Some(info) = host::thread(&thread) else { return div() };
+        if let Some(st) = self.threads.get_mut(&thread).filter(|st| st.focus_pending) {
+            // The input only exists once this render is mounted; focus it after.
+            st.focus_pending = false;
+            host::set_timer(50, &format!("focus:{thread}"));
+        }
         let running = info.status == ThreadStatus::Running;
         if running && !self.tick_pending {
             self.tick_pending = true;
@@ -237,6 +256,8 @@ impl Plugin for Composer {
             UiEvent::Timer(token) => {
                 if token == "tick" {
                     self.tick_pending = false;
+                } else if let Some(thread) = token.strip_prefix("focus:") {
+                    host::focus_input(&input_id(thread));
                 } else if let Some(thread) = token.strip_prefix("complete:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.retry_pending = false;
@@ -250,11 +271,15 @@ impl Plugin for Composer {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if let HostEvent::ThreadDeleted(id) = event {
-            self.threads.remove(&id);
-            if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
-                self.menu = None;
+        match event {
+            HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
+            HostEvent::ThreadDeleted(id) => {
+                self.threads.remove(&id);
+                if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
+                    self.menu = None;
+                }
             }
+            _ => {}
         }
     }
 }
@@ -364,7 +389,12 @@ impl Composer {
         if st.text.trim().is_empty() && st.attachments.is_empty() {
             return;
         }
-        let text = std::mem::take(&mut st.text);
+        let mut text = std::mem::take(&mut st.text);
+        let mentions = std::mem::take(&mut st.mentions);
+        for context in mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)) {
+            text.push_str("\n\n");
+            text.push_str(&context);
+        }
         let attachments: Vec<Attachment> = st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
         st.cursor = 0;
         st.completion = None;
@@ -417,7 +447,7 @@ impl Composer {
             return;
         }
         let Some(cwd) = host::thread(thread).map(|t| t.cwd) else { return };
-        let items = completion_items(kind, &query, &cwd);
+        let items = completion_items(kind, &query, &cwd, thread);
         if items.is_empty() {
             st.completion = None;
             // The project's file index or command list may still be loading.
@@ -442,6 +472,9 @@ impl Composer {
         let Some(st) = self.threads.get_mut(thread) else { return };
         let Some(c) = st.completion.take() else { return };
         let Some(item) = c.items.get(ix) else { return };
+        if let Some((token, mentioned)) = item.insert.trim_end().strip_prefix(THREAD_MENTION).zip(item.thread.clone()) {
+            st.mentions.insert(token.to_owned(), mentioned);
+        }
         let id = input_id(thread);
         host::replace_input_range(&id, c.start as u32, c.end as u32, &item.insert);
         host::focus_input(&id);
@@ -470,18 +503,24 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
     starts_word.then(|| (CompletionKind::File, at, cursor, query.to_owned()))
 }
 
-fn completion_items(kind: CompletionKind, query: &str, cwd: &str) -> Vec<CompletionItem> {
+fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) -> Vec<CompletionItem> {
     match kind {
-        CompletionKind::File => host::search_files(cwd, query, MAX_ITEMS as u32)
-            .into_iter()
-            .map(|path| {
-                let (dir, name) = match path.rsplit_once('/') {
-                    Some((dir, name)) => (dir.to_owned(), name.to_owned()),
-                    None => (String::new(), path.clone()),
-                };
-                CompletionItem { label: name, detail: dir, insert: mention(&path) }
-            })
-            .collect(),
+        CompletionKind::File => {
+            // `@thread:…` narrows to threads; otherwise threads come first, then files.
+            let thread_query = query.strip_prefix(&THREAD_MENTION[1..]);
+            let mut items = thread_items(thread_query.unwrap_or(query), thread);
+            if thread_query.is_none() {
+                let room = MAX_ITEMS.saturating_sub(items.len());
+                items.extend(host::search_files(cwd, query, room as u32).into_iter().map(|path| {
+                    let (dir, name) = match path.rsplit_once('/') {
+                        Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+                        None => (String::new(), path.clone()),
+                    };
+                    CompletionItem { icon: "file", thread: None, label: name, detail: dir, insert: mention(&path) }
+                }));
+            }
+            items
+        }
         CompletionKind::Command => {
             let commands = host::slash_commands(cwd);
             let mut scored: Vec<(i32, &SlashCommand)> = commands
@@ -504,6 +543,8 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str) -> Vec<Complet
                         format!("{}  {}", c.argument_hint, c.description)
                     };
                     CompletionItem {
+                        icon: "slash",
+                        thread: None,
                         label: format!("/{}", c.name),
                         detail,
                         insert: format!("/{} ", c.name),
@@ -512,6 +553,123 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str) -> Vec<Complet
                 .collect()
         }
     }
+}
+
+/// Other threads whose title matches `query` (most recently updated first).
+fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
+    let query = query.to_lowercase();
+    let mut threads: Vec<ThreadSummary> = host::threads()
+        .into_iter()
+        .filter(|t| t.id != current && t.title.is_some() && !host::thread_items(&t.id).is_empty())
+        .filter(|t| {
+            let title = t.title.as_deref().unwrap_or_default();
+            query.is_empty() || title.to_lowercase().contains(&query) || slug(title).contains(&query)
+        })
+        .collect();
+    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    threads
+        .into_iter()
+        .take(MAX_THREAD_ITEMS)
+        .map(|t| {
+            let title = t.title.unwrap_or_default();
+            let project = t.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
+            CompletionItem {
+                icon: "message",
+                thread: Some(t.id),
+                insert: format!("{THREAD_MENTION}{} ", slug(&title)),
+                label: title,
+                detail: format!("Thread · {project}"),
+            }
+        })
+        .collect()
+}
+
+/// A title as a mention-safe slug: "Fix the build!" -> "fix-the-build".
+fn slug(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "untitled".into() } else { out }
+}
+
+/// Thread ids mentioned in `text` as `@thread:<slug>`, in order, deduplicated.
+fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str) -> Vec<String> {
+    let mut threads: Vec<ThreadSummary> = host::threads();
+    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut ids: Vec<String> = Vec::new();
+    for (ix, _) in text.match_indices(THREAD_MENTION) {
+        if !text[..ix].chars().next_back().is_none_or(char::is_whitespace) {
+            continue;
+        }
+        let rest = &text[ix + THREAD_MENTION.len()..];
+        let token = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        let id = picked.get(token).cloned().or_else(|| {
+            threads
+                .iter()
+                .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
+                .map(|t| t.id.clone())
+        });
+        if let Some(id) = id.filter(|id| id != current && !ids.contains(id)) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// A mentioned thread's conversation, condensed for Claude: messages and
+/// one line per tool call; thinking and notices are left out.
+fn thread_context(id: &str) -> Option<String> {
+    let info = host::thread(id)?;
+    let mut lines: Vec<String> = Vec::new();
+    for key in host::thread_items(id) {
+        match host::thread_item(id, key.id) {
+            Some(Item::User((text, attachments))) => {
+                let mut line = format!("User: {}", text.trim());
+                if !attachments.is_empty() {
+                    line.push_str(&format!(" [{} image(s)]", attachments.len()));
+                }
+                lines.push(line);
+            }
+            Some(Item::Assistant((text, _))) if !text.trim().is_empty() => {
+                lines.push(format!("Claude: {}", text.trim()));
+            }
+            Some(Item::Tool(tool)) => {
+                let summary = tool.summary.lines().next().unwrap_or_default();
+                lines.push(format!("[{}] {summary}", tool.name));
+            }
+            _ => {}
+        }
+    }
+    // Keep the most recent part if it's long.
+    let mut body = String::new();
+    let mut len = 0;
+    let mut kept = 0;
+    for line in lines.iter().rev() {
+        if len + line.len() > MAX_TRANSCRIPT_CHARS && kept > 0 {
+            break;
+        }
+        len += line.len() + 1;
+        kept += 1;
+    }
+    if kept < lines.len() {
+        body.push_str(&format!("({} earlier entries omitted)\n", lines.len() - kept));
+    }
+    body.push_str(&lines[lines.len() - kept..].join("\n"));
+    let title = info.title.unwrap_or_else(|| "Untitled".into()).replace('"', "'");
+    let session = info.session_id.map(|s| format!(" session=\"{s}\"")).unwrap_or_default();
+    Some(format!(
+        "<thread-context title=\"{title}\" cwd=\"{}\"{session}>\n{body}\n</thread-context>",
+        info.cwd
+    ))
 }
 
 fn mention(path: &str) -> String {
@@ -869,9 +1027,10 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
 }
 
 fn completion_popup(thread: &str, c: &Completion) -> El {
-    let (title, icon_name) = match c.kind {
-        CompletionKind::File => ("Files", "file"),
-        CompletionKind::Command => ("Commands", "slash"),
+    let title = match c.kind {
+        CompletionKind::File if c.items.iter().any(|i| i.thread.is_some()) => "Threads & files",
+        CompletionKind::File => "Files",
+        CompletionKind::Command => "Commands",
     };
     let end = (c.top + VISIBLE_ITEMS).min(c.items.len());
     let above = c.top;
@@ -913,7 +1072,7 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
                 .when(selected, |d| d.bg("surface-hover"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(format!("pick:{i}:{thread}"))
-                .child(icon(icon_name).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+                .child(icon(item.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
                 .child(text(item.label.clone()).flex_none().text_sm().text_color("text").nowrap())
                 .child(text(item.detail.clone()).flex_1().min_w_0().truncate().text_xs().text_color("text-faint"))
         }))

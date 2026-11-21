@@ -446,7 +446,33 @@ impl Conversation {
 
 // ---- Rows ---------------------------------------------------------------------------
 
-fn user_message(text: String, attachments: &[Attachment]) -> El {
+/// Split the `<thread-context title="…">…</thread-context>` blocks the
+/// composer appends for `@thread:` mentions off a user message: (text, titles).
+fn split_thread_contexts(text: &str) -> (String, Vec<String>) {
+    const OPEN: &str = "<thread-context";
+    const CLOSE: &str = "</thread-context>";
+    let mut rest = text;
+    let mut kept = String::new();
+    let mut titles = Vec::new();
+    while let Some(start) = rest.find(OPEN) {
+        let Some(len) = rest[start..].find(CLOSE) else { break };
+        let block = &rest[start..start + len];
+        let header = &block[..block.find('>').unwrap_or(block.len())];
+        let title = header
+            .split_once("title=\"")
+            .and_then(|(_, t)| t.split_once('"'))
+            .map(|(t, _)| t.to_owned())
+            .unwrap_or_else(|| "Thread".into());
+        titles.push(title);
+        kept.push_str(&rest[..start]);
+        rest = &rest[start + len + CLOSE.len()..];
+    }
+    kept.push_str(rest);
+    (kept.trim_end().to_owned(), titles)
+}
+
+fn user_message(message: String, attachments: &[Attachment]) -> El {
+    let (body, threads) = split_thread_contexts(&message);
     div()
         .flex_col()
         .items_end()
@@ -468,7 +494,26 @@ fn user_message(text: String, attachments: &[Attachment]) -> El {
                 })),
             )
         })
-        .when(!text.is_empty(), |d| {
+        .when(!threads.is_empty(), |d| {
+            d.child(div().flex_row().flex_wrap().justify_end().gap(6.).children(threads.into_iter().map(|title| {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(10.)
+                    .py(4.)
+                    .rounded(8.)
+                    .border_1()
+                    .border_color("border")
+                    .bg("surface-raised")
+                    .text_xs()
+                    .text_color("text-muted")
+                    .tooltip("This thread's conversation was sent with the message")
+                    .child(icon("message").size(12.).text_color("text-faint"))
+                    .child(text(title).nowrap())
+            })))
+        })
+        .when(!body.is_empty(), |d| {
             d.child(
                 div()
                     .with(Style::MaxW(Length::Fraction(0.85)))
@@ -479,7 +524,7 @@ fn user_message(text: String, attachments: &[Attachment]) -> El {
                     .border_1()
                     .border_color("border")
                     .text_color("text")
-                    .child(sel_text(text)),
+                    .child(sel_text(body)),
             )
         })
 }
