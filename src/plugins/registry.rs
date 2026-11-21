@@ -326,7 +326,14 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
     let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
         s.views.iter().find(|v| v.slot == "layout" && v.parent.is_none() && v.plugin == plugin && v.surface == surface).map(|v| v.id)
     });
-    let info = t::ViewInfo { id: drawn.unwrap_or(0), surface, props: "{}".into(), reference: String::new() };
+    let info = t::ViewInfo {
+        id: drawn.unwrap_or(0),
+        surface,
+        props: "{}".into(),
+        reference: String::new(),
+        width: 0.,
+        height: 0.,
+    };
     dispatch(&plugin, Some(&info), event, cx);
     true
 }

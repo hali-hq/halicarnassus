@@ -66,8 +66,10 @@ pub struct PluginView {
     parent: Option<u64>,
     slot: String,
     nodes: Option<Rc<Vec<t::Node>>>,
-    /// (render epoch, plugin generation) of `nodes`.
-    rendered: Option<(u64, u64)>,
+    /// (render epoch, plugin generation, size) of `nodes`.
+    rendered: Option<(u64, u64, (f32, f32))>,
+    /// The root's size at the last layout, in whole px (`view-info.width`/`height`).
+    size: (f32, f32),
     error: Option<String>,
     lists: HashMap<String, ListEntry>,
     list_generation: u64,
@@ -130,6 +132,7 @@ impl PluginView {
             slot: mount.slot,
             nodes: None,
             rendered: None,
+            size: (0., 0.),
             error: None,
             lists: HashMap::new(),
             list_generation: 0,
@@ -156,6 +159,16 @@ impl PluginView {
             surface: self.surface.clone(),
             props: self.props.clone(),
             reference: self.reference.clone(),
+            width: self.size.0,
+            height: self.size.1,
+        }
+    }
+
+    /// Layout measured the root at `size`: render again if it changed.
+    fn set_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
+        if self.size != size {
+            self.size = size;
+            cx.notify();
         }
     }
 
@@ -163,13 +176,13 @@ impl PluginView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
         let generation = registry::generation(&self.plugin, cx);
-        if self.rendered == Some((epoch, generation)) {
+        if self.rendered == Some((epoch, generation, self.size)) {
             return;
         }
         if std::env::var_os("HAL_TRACE_VIEWS").is_some() {
             eprintln!("[view] {}/{} render epoch={epoch} gen={generation}", self.plugin, self.surface);
         }
-        if self.rendered.is_some_and(|(_, g)| g != generation) {
+        if self.rendered.is_some_and(|(_, g, _)| g != generation) {
             // A new build of the plugin: rows may render differently now.
             self.list_generation += 1;
             for entry in self.lists.values_mut() {
@@ -178,7 +191,7 @@ impl PluginView {
                 entry.state.splice(0..count, count);
             }
         }
-        self.rendered = Some((epoch, generation));
+        self.rendered = Some((epoch, generation, self.size));
         let info = self.info();
         match registry::call(&self.plugin, cx, |p, s| p.call_render(s, &info)) {
             Ok(nodes) if !nodes.is_empty() => {
@@ -1061,6 +1074,19 @@ impl Render for PluginView {
             (None, None) => div().into_any_element(),
         };
         let view_id = self.view_id;
+        // Measures the root after layout; a new size renders again (next frame).
+        let view = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let size = (f32::from(bounds.size.width).round(), f32::from(bounds.size.height).round());
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |this, cx| this.set_size(size, cx));
+                });
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .size_full();
         div()
             .key_context("PluginView")
             .track_focus(&self.focus_handle)
@@ -1077,6 +1103,7 @@ impl Render for PluginView {
             .size_full()
             .flex()
             .flex_col()
+            .child(measure)
             .child(content)
     }
 }
