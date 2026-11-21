@@ -45,6 +45,35 @@ pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// `backdrop-blur` requests: (plugin, node id) → the glass.
+#[derive(Default)]
+struct Backdrops(HashMap<(String, String), t::BackdropSpec>);
+
+impl Global for Backdrops {}
+
+/// `backdrop-blur`: frost (or stop frosting) what's behind the plugin's node
+/// `id`. Its views put the glass there when they draw the node.
+pub fn set_backdrop(plugin: &str, id: String, spec: Option<t::BackdropSpec>, cx: &mut App) {
+    let key = (plugin.to_owned(), id);
+    let backdrops = &mut cx.default_global::<Backdrops>().0;
+    match spec {
+        Some(spec) => {
+            backdrops.insert(key, spec);
+        }
+        None => {
+            backdrops.remove(&key);
+        }
+    }
+    // Views draw from cached nodes; a new epoch makes them render again, so
+    // the glass goes on (or comes off) even if the node was drawn already.
+    registry::bump_epoch(cx);
+}
+
+thread_local! {
+    /// Where each glass's cutout was laid out this frame (glass key → bounds).
+    static CUTOUTS: RefCell<HashMap<String, Bounds<Pixels>>> = RefCell::new(HashMap::new());
+}
+
 /// Rows of different lists get disjoint selection keys.
 const LIST_KEY_STRIDE: usize = 1_000_000;
 
@@ -86,6 +115,9 @@ pub struct PluginView {
     /// Scroll handles of the plugin's scrolling boxes that have ids, so
     /// `scroll-to-child` can move them.
     scrolls: HashMap<String, ScrollHandle>,
+    /// Keys of the `backdrop-blur` glass this view drew in its last render
+    /// (glass it no longer draws is taken away).
+    backdrops: std::collections::HashSet<String>,
     /// The `drop` target (its action) and edge under the pointer during a drag.
     drop_hover: Option<(String, t::DropEdge)>,
     selection: SharedSelection,
@@ -141,6 +173,7 @@ impl PluginView {
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
             scrolls: HashMap::new(),
+            backdrops: Default::default(),
             drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
@@ -422,6 +455,9 @@ impl PluginView {
                 handle.scroll_to_item(child as usize);
             }
         }
+        if let Some(id) = &node.id {
+            el = self.backdrop(el, id, cx);
+        }
         for style in &node.style {
             match style {
                 t::Style::ScrollY => el = el.overflow_y_scroll(),
@@ -575,6 +611,71 @@ impl PluginView {
                 let event = if drag.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
                 this.fire(event, cx);
             }))
+    }
+
+    /// Frosted glass behind node `id` if the plugin asked for it there
+    /// (`backdrop-blur`), and the bounds of a glass's cutout if `id` is one.
+    /// Both come from a canvas filling the node: GPUI lays everything out
+    /// before it paints, so when the glass's canvas paints, its cutout's bounds
+    /// are this frame's.
+    #[cfg(target_os = "macos")]
+    fn backdrop(&mut self, el: Stateful<Div>, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::ui::backdrop::{self, Card, Glass};
+        let glass_key = |id: &str| format!("{}/{}/{id}", self.plugin, self.view_id);
+        let backdrops = &cx.default_global::<Backdrops>().0;
+        if let Some(spec) = backdrops.get(&(self.plugin.clone(), id.to_owned())).cloned() {
+            let key = glass_key(id);
+            self.backdrops.insert(key.clone());
+            let cutout = spec.cutout.as_deref().map(glass_key);
+            let rim = spec.rim.as_ref().map(resolve_color);
+            let dark = theme::app_bg().l < 0.5;
+            let card = (spec.title.is_some() || !spec.hints.is_empty()).then(|| Card {
+                title: spec.title.clone(),
+                hints: spec.hints.clone(),
+                text: theme::text(),
+                muted: theme::text_muted(),
+                background: theme::surface_raised(),
+                border: theme::border_strong(),
+            });
+            let fill = canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let cutout = cutout.and_then(|c| CUTOUTS.with_borrow(|cutouts| cutouts.get(&c).copied()));
+                    backdrop::show(window, &key, Glass { bounds, cutout, radius: spec.radius, rim, dark, card });
+                },
+            );
+            return el.relative().child(fill.absolute().top_0().left_0().size_full());
+        }
+        let is_cutout = backdrops
+            .iter()
+            .any(|((plugin, _), spec)| *plugin == self.plugin && spec.cutout.as_deref() == Some(id));
+        if is_cutout {
+            // Keyed by the glass's key with the cutout's id in place of the glass's.
+            let key = glass_key(id);
+            let fill = canvas(
+                move |bounds, _, _| {
+                    CUTOUTS.with_borrow_mut(|cutouts| cutouts.insert(key, bounds));
+                },
+                |_, (), _, _| {},
+            );
+            return el.relative().child(fill.absolute().top_0().left_0().size_full());
+        }
+        el
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn backdrop(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
+        el
+    }
+
+    /// Take away the glass this view drew before but not in this render.
+    fn sweep_backdrops(&mut self, before: std::collections::HashSet<String>) {
+        #[cfg(target_os = "macos")]
+        for key in before.difference(&self.backdrops) {
+            crate::ui::backdrop::hide(key);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = before;
     }
 
     fn build_icon(
@@ -1044,6 +1145,14 @@ impl Focusable for PluginView {
     }
 }
 
+impl Drop for PluginView {
+    /// A view going away takes its glass with it.
+    fn drop(&mut self) {
+        let shown = std::mem::take(&mut self.backdrops);
+        self.sweep_backdrops(shown);
+    }
+}
+
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
@@ -1065,6 +1174,7 @@ impl Render for PluginView {
             self.drop_hover = None;
         }
         self.selection.borrow_mut().begin_frame();
+        let backdrops_before = std::mem::take(&mut self.backdrops);
         let content = match (&self.error, self.nodes.clone()) {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
             (None, Some(nodes)) => {
@@ -1073,6 +1183,7 @@ impl Render for PluginView {
             }
             (None, None) => div().into_any_element(),
         };
+        self.sweep_backdrops(backdrops_before);
         let view_id = self.view_id;
         // Measures the root after layout; a new size renders again (next frame).
         let view = cx.entity().downgrade();

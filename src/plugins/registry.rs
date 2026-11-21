@@ -669,6 +669,13 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
+            Effect::SetBlur(radius) => {
+                #[cfg(target_os = "macos")]
+                crate::ui::backdrop::set_blur(radius);
+                let _ = radius;
+                bump_epoch(cx);
+            }
+            Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::Close(reference) => {
