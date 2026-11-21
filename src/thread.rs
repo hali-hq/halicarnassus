@@ -738,6 +738,8 @@ impl Thread {
                 .then(crate::plugins::skill::plugin_dir)
                 .into_iter()
                 .collect(),
+            // The app's own `hal` commands that are safe to run unasked.
+            settings: Some(crate::plugins::skill::session_settings()),
             env: crate::instance::env(),
         };
         let (session, events) = ClaudeSession::spawn(&config)?;

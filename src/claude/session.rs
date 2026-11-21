@@ -83,6 +83,8 @@ pub struct SessionConfig {
     pub append_system_prompt: Option<String>,
     /// Session-only Claude Code plugins (`--plugin-dir`).
     pub plugin_dirs: Vec<PathBuf>,
+    /// Extra settings as JSON (`--settings`), e.g. permission rules.
+    pub settings: Option<String>,
     /// Extra environment for the CLI (and so for its tools).
     pub env: Vec<(String, String)>,
 }
@@ -206,6 +208,9 @@ impl ClaudeSession {
         }
         for dir in &config.plugin_dirs {
             cmd.arg("--plugin-dir").arg(dir);
+        }
+        if let Some(settings) = &config.settings {
+            cmd.args(["--settings", settings]);
         }
         super::config_dir::apply_env(&mut cmd);
         cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
