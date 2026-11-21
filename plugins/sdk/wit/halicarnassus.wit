@@ -486,6 +486,21 @@ interface types {
         plugin-source: option<string>,
     }
 
+    /// A thread put away with `archive-thread`: out of its project's list,
+    /// but kept on disk until `delete-thread`.
+    record archived-thread {
+        id: string,
+        title: option<string>,
+        /// The project's folder, where `unarchive-thread` puts it back.
+        project: string,
+        project-name: string,
+        /// The start of its first message.
+        preview: string,
+        /// Unix seconds.
+        updated-at: u64,
+        archived-at: u64,
+    }
+
     record context-slice {
         id: string,
         name: string,
@@ -765,7 +780,7 @@ interface types {
 
 interface host {
     use types.{
-        attachment, project, thread-summary, thread-info, item-key, item, model-info,
+        attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
         file-info, reference, placement, view-entry, catalog-entry, catalog-item,
@@ -799,7 +814,16 @@ interface host {
     /// thread that a view already shows. The thread becomes the active one
     /// (`host-event::active-thread-changed`).
     new-pane-thread: func(cwd: option<string>);
+    /// Delete a thread for good, live or archived (its transcript goes too).
     delete-thread: func(id: string);
+    /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
+    /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
+    archive-thread: func(id: string);
+    /// Put an archived thread back in its project and make it the active one
+    /// (plugins get `thread-created`).
+    unarchive-thread: func(id: string);
+    /// Archived threads, most recently archived first.
+    archived-threads: func() -> list<archived-thread>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
     /// Send a message. While a turn runs it steers: Claude reads it at its next

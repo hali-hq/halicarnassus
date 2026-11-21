@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::{
     claude::PermissionMode,
-    store::{self, Index, ProjectEntry, SaveBatch},
+    store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
     thread::{Thread, ThreadEvent, ThreadStatus},
 };
 
@@ -44,8 +44,13 @@ struct Revs {
 pub struct AppState {
     pub projects: Vec<Project>,
     pub active: Option<Entity<Thread>>,
+    /// Archived threads, most recently archived first (see [`ArchivedEntry`]).
+    pub archived: Vec<ArchivedEntry>,
     /// Thread files to remove on the next save.
     deleted: Vec<String>,
+    /// Threads archived since the last save, written out with it: they're no
+    /// longer in a project, so the save wouldn't see them otherwise.
+    archived_writes: Vec<(String, Vec<u8>)>,
     save_task: Option<Task<()>>,
     /// Permission mode new threads start in: the last one the user picked
     /// (never Plan), defaulting to Auto.
@@ -76,7 +81,9 @@ impl AppState {
         let mut this = AppState {
             projects: Vec::new(),
             active: None,
+            archived: Vec::new(),
             deleted: Vec::new(),
+            archived_writes: Vec::new(),
             save_task: None,
             last_mode: PermissionMode::Auto,
             revs: HashMap::new(),
@@ -97,6 +104,7 @@ impl AppState {
             this.last_mode = mode;
         }
         this.restore(&index, cx);
+        this.archived = index.archived;
         crate::handoff::discard_unclaimed_threads();
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
@@ -381,16 +389,91 @@ impl AppState {
         Ok(fork)
     }
 
+    /// Delete a thread for good, live or archived: its file goes too.
     pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread(id, cx) else {
+        if let Some(ix) = self.archived.iter().position(|a| a.id == id) {
+            self.archived.remove(ix);
+            self.archived_writes.retain(|(w, _)| w != id);
+            self.deleted.push(id.to_owned());
+            self.schedule_save(cx);
+            cx.notify();
             return;
+        }
+        if self.detach_thread(id, cx).is_some() {
+            self.deleted.push(id.to_owned());
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Put a thread away: it leaves its project's list (stopping its turn, if
+    /// one is running) but its file stays, so it can be found in the archive
+    /// and brought back with [`Self::unarchive_thread`]. Plugins see it go as
+    /// `thread-deleted`. An untouched thread has nothing to keep, so it's
+    /// just dropped.
+    pub fn archive_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
+        let entry = {
+            let t = thread.read(cx);
+            if t.items.is_empty() && t.plugin_source.is_none() {
+                None
+            } else {
+                let bytes = store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
+                Some((bytes, archived_entry(t, self.project_of(&thread))))
+            }
         };
-        let Some(pix) = self.projects.iter().position(|p| p.threads.contains(&thread)) else {
-            return;
+        self.detach_thread(id, cx);
+        if let Some((bytes, entry)) = entry {
+            self.archived_writes.push((id.to_owned(), bytes));
+            self.archived.insert(0, entry);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Bring an archived thread back into its project, and show it.
+    pub fn unarchive_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+        let ix = self
+            .archived
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| format!("No archived thread {id}."))?;
+        // Archived moments ago: the file may not be written yet.
+        let snapshot = match self.archived_writes.iter().position(|(w, _)| w == id) {
+            Some(w) => {
+                let (_, bytes) = self.archived_writes.remove(w);
+                serde_json::from_slice(&bytes).map_err(|err| err.to_string())?
+            }
+            None => store::load_thread(id).ok_or_else(|| format!("Couldn't read thread {id}'s file."))?,
         };
+        let entry = self.archived.remove(ix);
+        let thread = cx.new(|_| Thread::from_snapshot(snapshot));
+        self.register_thread(&thread, cx);
+        let pix = self.ensure_project(entry.project);
+        self.projects[pix].threads.insert(0, thread.clone());
+        // The index lists it again, but its file has to be there for that:
+        // rewrite it in case it was archived before the last save.
+        thread.update(cx, |t, _| t.mark_persist_dirty());
+        cx.emit(AppEvent::ThreadCreated(id.to_owned()));
+        self.activate(thread.clone(), cx);
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(thread)
+    }
+
+    /// The project path a live thread belongs to.
+    fn project_of(&self, thread: &Entity<Thread>) -> Option<PathBuf> {
+        self.projects.iter().find(|p| p.threads.contains(thread)).map(|p| p.path.clone())
+    }
+
+    /// Take a live thread out of its project and stop it, moving the active
+    /// thread on if it was this one. Returns the project's index.
+    fn detach_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Option<usize> {
+        let thread = self.thread(id, cx)?;
+        let pix = self.projects.iter().position(|p| p.threads.contains(&thread))?;
         self.projects[pix].threads.retain(|t| t != &thread);
         thread.update(cx, |t, cx| t.interrupt(cx));
-        self.deleted.push(id.to_owned());
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
         if self.active.as_ref() == Some(&thread) {
@@ -402,8 +485,7 @@ impl AppState {
                 }
             }
         }
-        self.schedule_save(cx);
-        cx.notify();
+        Some(pix)
     }
 
     /// Ask for a folder and start a thread there.
@@ -496,6 +578,7 @@ impl AppState {
     fn collect_save(&mut self, all: bool, cx: &mut App) -> SaveBatch {
         let mut batch = SaveBatch {
             deleted: std::mem::take(&mut self.deleted),
+            threads: std::mem::take(&mut self.archived_writes),
             ..Default::default()
         };
         let mut index = Index::default();
@@ -523,10 +606,33 @@ impl AppState {
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.last_mode = Some(self.last_mode);
+        index.archived = self.archived.clone();
         batch.index = store::encode_index(&index).ok();
         batch
     }
 }
+
+fn archived_entry(t: &Thread, project: Option<PathBuf>) -> ArchivedEntry {
+    let preview = t
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            crate::thread::ItemKind::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    ArchivedEntry {
+        id: t.id.clone(),
+        title: t.title.as_ref().map(ToString::to_string),
+        project: project.unwrap_or_else(|| t.cwd.clone()),
+        preview: preview.chars().take(PREVIEW_CHARS).collect(),
+        updated_at: t.updated_at,
+        archived_at: store::now_unix(),
+    }
+}
+
+/// How much of an archived thread's first message is kept for search.
+const PREVIEW_CHARS: usize = 400;
 
 pub fn project_name(path: &std::path::Path) -> SharedString {
     path.file_name()

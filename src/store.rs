@@ -1,7 +1,7 @@
 //! On-disk persistence for projects and threads.
 //!
 //! Layout (under `~/Library/Application Support/Halicarnassus`, or `$HAL_DATA_DIR`):
-//!   index.json            projects, thread order, active thread
+//!   index.json            projects, thread order, active thread, archived threads
 //!   threads/<id>.json     one file per thread (metadata + transcript)
 //!   attachments/<uuid>.*  images attached to messages
 
@@ -38,6 +38,25 @@ pub struct Index {
     /// Permission mode last picked by the user; new threads start in it.
     #[serde(default)]
     pub last_mode: Option<PermissionMode>,
+    /// Archived threads, most recently archived first. Their files stay in
+    /// `threads/`; they're only out of the projects' lists.
+    #[serde(default)]
+    pub archived: Vec<ArchivedEntry>,
+}
+
+/// An archived thread: enough to list and search it without loading its file.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ArchivedEntry {
+    pub id: String,
+    pub title: Option<String>,
+    /// The project it goes back to when unarchived.
+    pub project: PathBuf,
+    /// The start of its first message, for search.
+    #[serde(default)]
+    pub preview: String,
+    /// Unix seconds.
+    pub updated_at: u64,
+    pub archived_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
