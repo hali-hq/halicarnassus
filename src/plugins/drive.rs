@@ -322,6 +322,40 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// Draw a frame now, so plugins render what the last commands changed (and
 /// new inputs and slots get created). macOS rarely redraws a window that's
 /// behind others, and `hal ui` reads what was last drawn.
+/// Send the window a real pointer event at (`x`, `y`) in window points, as
+/// if the user did it: `down` or `up` with the left button, or `move` (with
+/// the left button held when `pressed`). Unlike `click`, this goes through
+/// hit testing, so it exercises what a real mouse does: focus, clicks that
+/// need the press and release on the same element, drags and drops.
+pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cx: &mut App) -> Result<String, String> {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
+    let window = any_window(cx).ok_or("There's no window to send it to.")?;
+    let position = point(px(x), px(y));
+    let modifiers = Modifiers::default();
+    let event = match kind {
+        "down" => PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        "up" => PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
+        "move" => PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: pressed.then_some(MouseButton::Left),
+            modifiers,
+        }),
+        other => return Err(format!("Unknown pointer event `{other}` (down, up or move).")),
+    };
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .map_err(|e| format!("The window is gone: {e}"))?;
+    Ok(format!("{kind} at {x},{y}"))
+}
+
 pub fn settle(cx: &mut App) {
     if let Some(window) = any_window(cx) {
         // A closed window just has nothing to draw.

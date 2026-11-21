@@ -194,10 +194,13 @@ impl PluginView {
 
     // ---- Building elements -------------------------------------------------------
 
+    /// Build node `ix`, the `pos`-th child of its parent (0 for a root).
+    #[expect(clippy::too_many_arguments, reason = "the build context is threaded through the recursion")]
     fn build(
         &mut self,
         nodes: &Rc<Vec<t::Node>>,
         ix: usize,
+        pos: usize,
         sel: &mut SelCtx,
         inherited: &Inherited,
         window: &mut Window,
@@ -213,18 +216,18 @@ impl PluginView {
         }
 
         match &node.kind {
-            t::NodeKind::Icon(name) => return self.build_icon(node, ix, name, &inherited, cx),
+            t::NodeKind::Icon(name) => return self.build_icon(node, ix, pos, name, &inherited, cx),
             t::NodeKind::Overlay(anchor) => {
-                return self.build_overlay(nodes, ix, *anchor, sel, &inherited, window, cx);
+                return self.build_overlay(nodes, ix, pos, *anchor, sel, &inherited, window, cx);
             }
             _ => {}
         }
 
-        let mut el = self.base(node, ix, &mut inherited, cx);
+        let mut el = self.base(node, ix, pos, &mut inherited, cx);
         match &node.kind {
             t::NodeKind::Container => {
-                for &child in &node.children {
-                    el = el.child(self.build(nodes, child as usize, sel, &inherited, window, cx));
+                for (pos, &child) in node.children.iter().enumerate() {
+                    el = el.child(self.build(nodes, child as usize, pos, sel, &inherited, window, cx));
                 }
             }
             t::NodeKind::Text(spec) => {
@@ -296,16 +299,24 @@ impl PluginView {
     }
 
     /// A box with the node's styles, hover styles and event handlers.
+    /// `ix` is the node's index in the view's list, `pos` its place among its
+    /// parent's children.
     fn base(
         &mut self,
         node: &t::Node,
         ix: usize,
+        pos: usize,
         inherited: &mut Inherited,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = match &node.id {
             Some(id) => ElementId::Name(id.clone().into()),
-            None => ElementId::Integer(ix as u64),
+            // Its place among its siblings, not its index in the list: GPUI scopes
+            // ids by their parents already, and the list index of every
+            // ancestor (the root is last) shifts whenever a node comes or goes
+            // anywhere in the view. A shifted id is a new element to GPUI, which
+            // drops its pending press: the click is lost and drags never start.
+            None => ElementId::Integer(pos as u64),
         };
         let mut el = div().id(id);
         // Slots, lists, terminals and splits fill the box they're put in (overridable by
@@ -467,6 +478,7 @@ impl PluginView {
         &mut self,
         node: &t::Node,
         ix: usize,
+        pos: usize,
         name: &str,
         inherited: &Inherited,
         cx: &mut Context<Self>,
@@ -493,7 +505,7 @@ impl PluginView {
             tooltip: node.tooltip.clone(),
         };
         let mut inherited = inherited.clone();
-        self.base(&bare, ix, &mut inherited, cx)
+        self.base(&bare, ix, pos, &mut inherited, cx)
             .child(svg)
             .into_any_element()
     }
@@ -503,6 +515,7 @@ impl PluginView {
         &mut self,
         nodes: &Rc<Vec<t::Node>>,
         ix: usize,
+        pos: usize,
         anchor: t::OverlayAnchor,
         sel: &mut SelCtx,
         inherited: &Inherited,
@@ -529,11 +542,11 @@ impl PluginView {
         };
         let mut inner_inherited = inherited.clone();
         let mut content = self
-            .base(&floating, ix, &mut inner_inherited, cx)
+            .base(&floating, ix, pos, &mut inner_inherited, cx)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for &child in &node.children {
-            content = content.child(self.build(nodes, child as usize, sel, &inner_inherited, window, cx));
+        for (pos, &child) in node.children.iter().enumerate() {
+            content = content.child(self.build(nodes, child as usize, pos, sel, &inner_inherited, window, cx));
         }
         let corner = match anchor {
             t::OverlayAnchor::BelowLeft => Anchor::TopLeft,
@@ -691,7 +704,7 @@ impl PluginView {
                 cell = if horizontal { cell.border_l_1() } else { cell.border_t_1() }
                     .border_color(theme::border());
             }
-            el = el.child(cell.child(self.build(nodes, child as usize, sel, inherited, window, cx)));
+            el = el.child(cell.child(self.build(nodes, child as usize, ix, sel, inherited, window, cx)));
         }
 
         let dragging = self.split_drag.contains_key(&spec.id);
@@ -842,7 +855,7 @@ impl PluginView {
         };
         let mut sel = SelCtx::new(self.selection.clone(), base + row + 1);
         let root = nodes.len() - 1;
-        self.build(&nodes, root, &mut sel, &Inherited::default(), window, cx)
+        self.build(&nodes, root, 0, &mut sel, &Inherited::default(), window, cx)
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -952,7 +965,7 @@ impl Render for PluginView {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
             (None, Some(nodes)) => {
                 let mut sel = SelCtx::new(self.selection.clone(), 0);
-                self.build(&nodes, nodes.len() - 1, &mut sel, &Inherited::default(), window, cx)
+                self.build(&nodes, nodes.len() - 1, 0, &mut sel, &Inherited::default(), window, cx)
             }
             (None, None) => div().into_any_element(),
         };
