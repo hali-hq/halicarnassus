@@ -197,6 +197,11 @@ Rules:
   scripts or derive/proc macros, serde included. `hal_sdk::json` and `persist!` cover JSON.
 - `render()` runs whenever app state changes, so keep it cheap. Keep state in the plugin
   struct and change it in `handle()`; the host re-renders.
+- Pick where state outlives the plugin by how long it must last. `save_state` → `init` hands
+  state over a clean hot reload only; a crashed plugin can't run it. `hal_sdk::session`
+  (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not
+  quitting, so write as you go and read it back in `init` (drafts, selections, open tabs).
+  `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
 - Panels appear where layouts mount them with `slot(region, fallback, props)`. Commands with
   keys get keybindings and appear in the ⌘K palette.
 - Never run the app (`cargo run`) and never kill or restart processes: it's the app you're

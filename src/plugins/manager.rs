@@ -954,21 +954,22 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
         return Err(format!("{id} isn't a customized built-in."));
     };
     let backup = upstream::retire(&key, &ours).map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
-    // The copy's processes go with it.
-    let ids: Vec<String> = cx
-        .global::<PluginRegistry>()
-        .entries
-        .iter()
-        .filter(|e| e.key == key)
-        .filter_map(|e| e.id().map(str::to_owned))
-        .collect();
-    for plugin_id in ids {
-        crate::processes::kill_plugin(&plugin_id);
-    }
-    cx.update_global::<PluginRegistry, _>(|r, _| {
+    let plugin_ids: Vec<String> = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let ids = r
+            .entries
+            .iter()
+            .filter(|e| e.key == key)
+            .filter_map(|e| e.id().map(str::to_owned))
+            .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
         r.updates.remove(&key);
+        ids
     });
+    // The copy's processes and session state go with it.
+    for plugin_id in plugin_ids {
+        crate::processes::kill_plugin(&plugin_id);
+        super::session_store::clear(&plugin_id);
+    }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
     eprintln!("[plugins] back to the built-in {key}; your copy is in {}", backup.display());

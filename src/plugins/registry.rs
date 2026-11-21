@@ -501,6 +501,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetPluginEnabled(id, enabled) => {
                 if !enabled {
                     crate::processes::kill_plugin(&id);
+                    // Disabling is a fresh start; hot reloads and crashes aren't.
+                    super::session_store::clear(&id);
                 }
                 config::update(cx, |c| {
                     if enabled {
