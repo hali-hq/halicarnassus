@@ -148,7 +148,9 @@ state, `build`, `restart` and the commands that drive the window run without ask
   reads it at its next step; `--queue` holds it until the turn ends). `{hal} thread fork <id>`
   starts a new thread from its conversation so far. `{hal} thread wait <id>` waits until it's done (or
   needs the user) and prints its reply. `{hal} thread show <id>` and `{hal} thread list` read
-  them. Start threads only when the user wants work handed off or run in parallel.
+  them. Start threads only when the user wants work handed off or run in parallel. Threads the
+  user archived are out of `thread list`: `{hal} thread list --archived [query…]` finds them, and
+  `{hal} thread unarchive <id>` brings one back.
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.

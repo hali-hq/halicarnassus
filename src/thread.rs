@@ -473,6 +473,11 @@ impl Thread {
         std::mem::take(&mut self.persist_dirty)
     }
 
+    /// Have the next save write this thread out in full.
+    pub fn mark_persist_dirty(&mut self) {
+        self.persist_dirty = true;
+    }
+
     pub fn is_running(&self) -> bool {
         self.status == ThreadStatus::Running
     }

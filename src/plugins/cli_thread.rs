@@ -20,6 +20,11 @@ use crate::{
 
 pub const HELP: &str = "\
   hal thread list                   threads, most recent first: id, status, age, project, title
+  hal thread list --archived [query…]  archived threads, most recently archived first; a query
+                                    matches their title, first message or project
+  hal thread archive <id>           put it away: out of the sidebar, kept on disk
+  hal thread unarchive <id>         bring an archived thread back (and show it)
+  hal thread delete <id>            delete an archived thread for good
   hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
                                     prints its id. Options: --cwd <dir> (default: here),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
@@ -42,7 +47,48 @@ pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         Err(err) => return fail(format!("{err}\n\n{HELP}")),
     };
     match args.first().map(String::as_str) {
+        Some("list" | "ls") if opts.archived => cx.update(|cx| list_archived(&opts.text(), cx)),
         Some("list" | "ls") => cx.update(list),
+        Some("archive") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread archive <id>`") };
+            cx.update(|cx| {
+                let id = match find(&id, cx) {
+                    Ok(thread) => thread.read(cx).id.clone(),
+                    Err(err) => return fail(err),
+                };
+                match app_state::get(cx).update(cx, |state, cx| state.archive_thread(&id, cx)) {
+                    Ok(()) => ok(format!("Archived {id}.")),
+                    Err(err) => fail(err),
+                }
+            })
+        }
+        Some("unarchive") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread unarchive <id>`") };
+            cx.update(|cx| {
+                let id = match find_archived(&id, cx) {
+                    Ok(id) => id,
+                    Err(err) => return fail(err),
+                };
+                match app_state::get(cx).update(cx, |state, cx| state.unarchive_thread(&id, cx)) {
+                    Ok(_) => ok(format!("Unarchived {id}.")),
+                    Err(err) => fail(err),
+                }
+            })
+        }
+        Some("delete" | "rm") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread delete <id>`") };
+            cx.update(|cx| {
+                let id = match find_archived(&id, cx) {
+                    Ok(id) => id,
+                    Err(err) if find(&id, cx).is_ok() => {
+                        return fail(format!("{err} Only archived threads can be deleted: `hal thread archive` it first."));
+                    }
+                    Err(err) => return fail(err),
+                };
+                app_state::get(cx).update(cx, |state, cx| state.delete_thread(&id, cx));
+                ok(format!("Deleted {id}."))
+            })
+        }
         Some("new") => new(&mut opts, cwd, cx).await,
         Some("send") => send(&mut opts, cx).await,
         Some("fork") => {
@@ -102,6 +148,7 @@ struct Options {
     mode: Option<PermissionMode>,
     focus: bool,
     wait: bool,
+    archived: bool,
     queue: bool,
     timeout: Option<u64>,
     last: Option<usize>,
@@ -135,6 +182,7 @@ impl Options {
                 "--focus" => opts.focus = true,
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
+                "--archived" => opts.archived = true,
                 "--timeout" => {
                     let v = value("--timeout")?;
                     opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
@@ -188,6 +236,22 @@ fn find(id: &str, cx: &App) -> Result<Entity<Thread>, String> {
     }
 }
 
+/// An archived thread's full id, by id or unique id prefix.
+fn find_archived(id: &str, cx: &App) -> Result<String, String> {
+    let id = id.trim();
+    if id.len() < 4 {
+        return Err(format!("“{id}” is too short to identify a thread (use 4+ characters of its id)."));
+    }
+    let state = app_state::get(cx);
+    let matches: Vec<&str> =
+        state.read(cx).archived.iter().map(|a| a.id.as_str()).filter(|a| a.starts_with(id)).collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        [] => Err(format!("No archived thread with id {id}. `hal thread list --archived` shows them.")),
+        _ => Err(format!("{} archived threads start with {id}; give more of the id.", matches.len())),
+    }
+}
+
 fn status(thread: &Thread) -> &'static str {
     if thread.has_pending_permission() {
         "needs you"
@@ -221,6 +285,41 @@ fn list(cx: &mut App) -> Reply {
         .collect();
     if rows.is_empty() {
         return ok("No threads.");
+    }
+    ok(rows.join("\n"))
+}
+
+fn list_archived(query: &str, cx: &mut App) -> Reply {
+    let now = store::now_unix();
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let state = app_state::get(cx);
+    let rows: Vec<String> = state
+        .read(cx)
+        .archived
+        .iter()
+        .filter(|a| {
+            let haystack = format!(
+                "{} {} {}",
+                a.title.as_deref().unwrap_or_default(),
+                a.preview,
+                a.project.display()
+            )
+            .to_lowercase();
+            words.iter().all(|w| haystack.contains(w.as_str()))
+        })
+        .map(|a| {
+            let project = app_state::project_name(&a.project);
+            format!(
+                "{}  archived  {:>4}  {:<20}  {}",
+                short(&a.id),
+                age(now.saturating_sub(a.archived_at)),
+                truncate(&project, 20),
+                a.title.as_deref().unwrap_or("New thread")
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return ok(if words.is_empty() { "No archived threads." } else { "No archived threads match." });
     }
     ok(rows.join("\n"))
 }

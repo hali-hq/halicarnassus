@@ -40,6 +40,8 @@ pub enum Effect {
     /// A new thread for a pane of its own (never one already on screen).
     NewPaneThread(Option<String>),
     DeleteThread(String),
+    ArchiveThread(String),
+    UnarchiveThread(String),
     OpenFolder,
     Send {
         thread: String,

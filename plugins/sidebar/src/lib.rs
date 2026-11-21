@@ -4,10 +4,12 @@ use hal_sdk::*;
 
 /// The title editor shown in place of a thread's title while renaming.
 const RENAME: &str = "rename";
+/// The archive's search field.
+const SEARCH: &str = "archive-search";
 
 #[derive(Default)]
 struct Sidebar {
-    /// Thread row under the pointer (shows its delete button).
+    /// Thread row under the pointer (shows its buttons).
     hovered: Option<String>,
     /// Projects the user folded away.
     collapsed: Vec<String>,
@@ -15,6 +17,16 @@ struct Sidebar {
     menu: Option<String>,
     /// The thread whose title is being edited.
     renaming: Option<Rename>,
+    /// Showing archived threads instead of the projects.
+    archive: Option<Archive>,
+}
+
+#[derive(Default)]
+struct Archive {
+    query: String,
+    /// The archived thread whose delete button was clicked once: it asks
+    /// before deleting for good.
+    confirm_delete: Option<String>,
 }
 
 struct Rename {
@@ -32,6 +44,7 @@ impl Plugin for Sidebar {
             .panel("threads", "Threads")
             .command("new-thread", "New thread", Some("cmd-n"))
             .command("open-folder", "Open folder…", Some("cmd-o"))
+            .command("archived", "Archived threads", None)
             .build()
     }
 
@@ -46,6 +59,9 @@ impl Plugin for Sidebar {
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
+        if let Some(archive) = &self.archive {
+            return self.render_archive(archive);
+        }
         let projects = host::projects();
         let threads = host::threads();
         let active = host::active_thread();
@@ -159,6 +175,7 @@ impl Plugin for Sidebar {
                     .flex_row()
                     .gap(4.)
                     .child(footer_button("puzzle", "Plugins", "plugins"))
+                    .child(footer_button("archive", "Archived", "archived"))
                     .child(div().flex_1())
                     .child(footer_button("command", "Commands  ⌘K", "palette")),
             )
@@ -172,6 +189,21 @@ impl Plugin for Sidebar {
                     host::set_input_text(RENAME, &rename.text);
                     host::focus_input(RENAME);
                 }
+                return;
+            }
+            UiEvent::Timer(t) if t == "focus-search" => {
+                host::focus_input(SEARCH);
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == SEARCH => {
+                if let Some(archive) = &mut self.archive {
+                    archive.query = state.text;
+                    archive.confirm_delete = None;
+                }
+                return;
+            }
+            UiEvent::InputKey((state, key)) if state.id == SEARCH && key == "escape" => {
+                self.archive = None;
                 return;
             }
             UiEvent::InputChanged(state) if state.id == RENAME => {
@@ -221,9 +253,43 @@ impl Plugin for Sidebar {
             }
             "row-menu" => self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) },
             "close-menu" => self.menu = None,
-            "delete" => {
+            "archive" => {
                 self.menu = None;
+                host::archive_thread(arg);
+            }
+            "archived" => {
+                if self.archive.take().is_none() {
+                    self.archive = Some(Archive::default());
+                    self.menu = None;
+                    self.renaming = None;
+                    // Once the field has rendered.
+                    host::set_timer(30, "focus-search");
+                }
+            }
+            "close-archive" => self.archive = None,
+            // Restore and show it, back in the thread list.
+            "restore-open" => {
+                self.archive = None;
+                host::unarchive_thread(arg);
+                host::open(&Ref::thread(arg).as_string(), Placement::Auto);
+            }
+            // Restore it, staying in the archive.
+            "restore" => host::unarchive_thread(arg),
+            "delete" => {
+                if let Some(archive) = &mut self.archive {
+                    archive.confirm_delete = Some(arg.to_owned());
+                }
+            }
+            "delete-confirmed" => {
+                if let Some(archive) = &mut self.archive {
+                    archive.confirm_delete = None;
+                }
                 host::delete_thread(arg);
+            }
+            "delete-cancel" => {
+                if let Some(archive) = &mut self.archive {
+                    archive.confirm_delete = None;
+                }
             }
             "fork" => {
                 self.menu = None;
@@ -348,10 +414,10 @@ impl Sidebar {
                         )
                     })
                     .child(
-                        icon_button("trash")
+                        icon_button("archive")
                             .size(18.)
-                            .tooltip("Delete thread")
-                            .on_click(action("delete", &thread.id)),
+                            .tooltip("Archive (find it again under Archived)")
+                            .on_click(action("archive", &thread.id)),
                     )
             } else {
                 text(util::short_age(now.saturating_sub(thread.updated_at)))
@@ -397,7 +463,159 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .child(div().h(1.).my(4.).bg("border"))
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
-        .child(item("Delete", "", action("delete", id)))
+        .child(item("Archive", "", action("archive", id)))
+}
+
+impl Sidebar {
+    /// Archived threads, searchable, each with restore and delete.
+    fn render_archive(&self, archive: &Archive) -> El {
+        let now = host::now();
+        let words: Vec<String> = archive.query.split_whitespace().map(str::to_lowercase).collect();
+        let all = host::archived_threads();
+        let total = all.len();
+        let matches: Vec<ArchivedThread> = all
+            .into_iter()
+            .filter(|a| {
+                let haystack = format!(
+                    "{} {} {}",
+                    a.title.as_deref().unwrap_or_default(),
+                    a.preview,
+                    a.project_name
+                )
+                .to_lowercase();
+                words.iter().all(|w| haystack.contains(w.as_str()))
+            })
+            .collect();
+
+        let mut list = div().id("archive-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(1.);
+        if matches.is_empty() {
+            let message = if total == 0 {
+                "Nothing archived yet. Archive a thread from its row or right-click menu; it stays here until you restore or delete it."
+            } else {
+                "No archived threads match."
+            };
+            list = list.child(div().px(8.).py(12.).text_sm().text_color("text-faint").child(message));
+        }
+        for thread in &matches {
+            list = list.child(self.archived_row(thread, archive, now));
+        }
+
+        div()
+            .size_full()
+            .flex_col()
+            .child(
+                div()
+                    .px(8.)
+                    .pb(8.)
+                    .flex_col()
+                    .gap(6.)
+                    .child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .gap(6.)
+                            .px(4.)
+                            .child(icon("archive").size(14.).text_color("text-muted"))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().medium().child(format!("Archived ({total})")))
+                            .child(icon_button("x").size(20.).tooltip("Back to threads (Esc)").on_click("close-archive")),
+                    )
+                    .child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .gap(6.)
+                            .px(8.)
+                            .py(4.)
+                            .rounded(8.)
+                            .bg("surface")
+                            .border_1()
+                            .border_color("border")
+                            .child(icon("search").size(13.).text_color("text-faint"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(text_input(SEARCH, "Search archived threads").max_lines(1).intercept(&["escape"])),
+                            ),
+                    ),
+            )
+            .child(list)
+    }
+
+    fn archived_row(&self, thread: &ArchivedThread, archive: &Archive, now: u64) -> El {
+        let hovered = self.hovered.as_deref() == Some(&thread.id);
+        let confirming = archive.confirm_delete.as_deref() == Some(&thread.id);
+        let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
+        let meta = format!("{} · archived {}", thread.project_name, util::short_age(now.saturating_sub(thread.archived_at)));
+        let mut row = div()
+            .id(format!("archived-{}", thread.id))
+            .flex_col()
+            .gap(2.)
+            .px(8.)
+            .py(6.)
+            .rounded(6.)
+            .text_sm()
+            .text_color("text-muted")
+            .hover(|s| s.bg("surface-hover").text_color("text"))
+            .on_hover(action("hover", &thread.id))
+            .when(!confirming, |d| d.on_click(action("restore-open", &thread.id)))
+            .tooltip(thread.project.clone())
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when(hovered && !confirming, |d| {
+                        d.child(
+                            icon_button("unarchive")
+                                .size(18.)
+                                .tooltip("Restore to its project")
+                                .on_click(action("restore", &thread.id)),
+                        )
+                        .child(
+                            icon_button("trash")
+                                .size(18.)
+                                .tooltip("Delete for good")
+                                .on_click(action("delete", &thread.id)),
+                        )
+                    }),
+            )
+            .child(div().truncate().text_xs().text_color("text-faint").child(meta));
+        // Untitled threads are titled with their first message; don't repeat it.
+        let preview: String = thread.preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        let stem = thread.title.as_deref().unwrap_or_default().trim_end_matches('…');
+        if !preview.is_empty() && (stem.is_empty() || !preview.starts_with(stem)) {
+            row = row.child(div().truncate().text_xs().text_color("text-faint").child(preview));
+        }
+        if confirming {
+            row = row.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .pt(4.)
+                    .child(div().flex_1().text_xs().text_color("text").child("Delete it for good?"))
+                    .child(small_button("Cancel", "text-muted", action("delete-cancel", &thread.id)))
+                    .child(small_button("Delete", "danger", action("delete-confirmed", &thread.id))),
+            );
+        }
+        row
+    }
+}
+
+fn small_button(label: &str, color: &str, act: String) -> El {
+    div()
+        .px(8.)
+        .py(2.)
+        .rounded(6.)
+        .text_xs()
+        .text_color(color)
+        .border_1()
+        .border_color("border")
+        .hover(|s| s.bg("surface-raised"))
+        .on_click(act)
+        .child(label.to_owned())
 }
 
 fn footer_button(icon_name: &str, label: &str, act: &str) -> El {

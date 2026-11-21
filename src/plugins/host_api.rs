@@ -186,6 +186,30 @@ impl Host for HostState {
     fn delete_thread(&mut self, id: String) {
         self.effects.push(Effect::DeleteThread(id));
     }
+    fn archive_thread(&mut self, id: String) {
+        self.effects.push(Effect::ArchiveThread(id));
+    }
+    fn unarchive_thread(&mut self, id: String) {
+        self.effects.push(Effect::UnarchiveThread(id));
+    }
+    fn archived_threads(&mut self) -> Vec<t::ArchivedThread> {
+        let cx = self.app();
+        let state = app_state::get(cx);
+        state
+            .read(cx)
+            .archived
+            .iter()
+            .map(|a| t::ArchivedThread {
+                id: a.id.clone(),
+                title: a.title.clone(),
+                project: a.project.display().to_string(),
+                project_name: app_state::project_name(&a.project).to_string(),
+                preview: a.preview.clone(),
+                updated_at: a.updated_at,
+                archived_at: a.archived_at,
+            })
+            .collect()
+    }
     fn open_folder(&mut self) {
         self.effects.push(Effect::OpenFolder);
     }

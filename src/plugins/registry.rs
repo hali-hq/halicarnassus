@@ -508,6 +508,16 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 state.update(cx, |s, cx| s.new_pane_thread(cwd.map(PathBuf::from), &on_screen, cx));
             }
             Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
+            Effect::ArchiveThread(id) => {
+                if let Err(err) = state.update(cx, |s, cx| s.archive_thread(&id, cx)) {
+                    eprintln!("[plugins] archive-thread: {err}");
+                }
+            }
+            Effect::UnarchiveThread(id) => {
+                if let Err(err) = state.update(cx, |s, cx| s.unarchive_thread(&id, cx)) {
+                    eprintln!("[plugins] unarchive-thread: {err}");
+                }
+            }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
             Effect::Send {
                 thread,

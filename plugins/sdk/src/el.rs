@@ -12,7 +12,7 @@
 //! Icons: plus, arrow-up, stop, folder, folder-open, chevron-right,
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
-//! help, puzzle, layout, refresh, command, sidebar, columns, rows, grip, fork, code.
+//! help, puzzle, layout, refresh, command, sidebar, columns, rows, grip, fork, code, archive, unarchive.
 
 use crate::{
     Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Handler, InputSpec, Justify, Length,
