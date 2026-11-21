@@ -15,7 +15,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, deferred, div, img, list,
     point, prelude::FluentBuilder, px, relative, Bounds, DispatchPhase, DragMoveEvent, Pixels, Point,
-    canvas,
+    canvas, Global, ScrollHandle,
 };
 
 use super::{
@@ -30,6 +30,20 @@ use crate::ui::{
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
     spinner, text_input, theme,
 };
+
+/// `scroll-to-child` requests waiting for their box to draw:
+/// (plugin, node id) → child index.
+#[derive(Default)]
+struct ScrollRequests(HashMap<(String, String), u32>);
+
+impl Global for ScrollRequests {}
+
+/// `scroll-to-child`: scroll the plugin's box `id` to show child `child`
+/// when it next draws (whichever of the plugin's views has it).
+pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
+    cx.default_global::<ScrollRequests>().0.insert((plugin.to_owned(), id), child);
+    cx.refresh_windows();
+}
 
 /// Rows of different lists get disjoint selection keys.
 const LIST_KEY_STRIDE: usize = 1_000_000;
@@ -67,6 +81,9 @@ pub struct PluginView {
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
+    /// Scroll handles of the plugin's scrolling boxes that have ids, so
+    /// `scroll-to-child` can move them.
+    scrolls: HashMap<String, ScrollHandle>,
     /// The `drop` target (its action) and edge under the pointer during a drag.
     drop_hover: Option<(String, t::DropEdge)>,
     selection: SharedSelection,
@@ -120,6 +137,7 @@ impl PluginView {
             slot_seen: HashMap::new(),
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
+            scrolls: HashMap::new(),
             drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
@@ -375,6 +393,15 @@ impl PluginView {
             el = el.relative();
         }
         let mut el = apply_styles(el, &node.style);
+        let scrolls = node.style.iter().any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX));
+        if scrolls && let Some(id) = &node.id {
+            let handle = self.scrolls.entry(id.clone()).or_default().clone();
+            el = el.track_scroll(&handle);
+            let key = (self.plugin.clone(), id.clone());
+            if let Some(child) = cx.default_global::<ScrollRequests>().0.remove(&key) {
+                handle.scroll_to_item(child as usize);
+            }
+        }
         for style in &node.style {
             match style {
                 t::Style::ScrollY => el = el.overflow_y_scroll(),

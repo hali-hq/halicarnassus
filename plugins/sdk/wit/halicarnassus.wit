@@ -987,6 +987,10 @@ interface host {
     /// Scroll every `file-view` of this file so `line` (0-based) is near the
     /// top, and highlight it.
     file-view-scroll: func(handle: u32, line: u64);
+    /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
+    /// takes to show its `child`-th child (0-based), when it next draws. For
+    /// lists navigated with the keyboard: call it when the highlight moves.
+    scroll-to-child: func(id: string, child: u32);
     file-close: func(handle: u32);
 }
 

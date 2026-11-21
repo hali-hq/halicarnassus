@@ -7,6 +7,10 @@
 use hal_sdk::*;
 
 const INPUT: &str = "palette";
+/// The box of rows (it scrolls).
+const ROWS: &str = "palette-rows";
+/// Rows shown at most.
+const MAX_ROWS: usize = 60;
 /// Where the recent list is saved (`host::kv_*`), so it survives restarts.
 const RECENT_KEY: &str = "recent";
 const MAX_RECENT: usize = 30;
@@ -271,7 +275,7 @@ impl Plugin for Palette {
         self.selected = self.selected.min(entries.len().saturating_sub(1));
         let mut rows = Vec::new();
         let mut in_recent = false;
-        for (ix, entry) in entries.into_iter().take(60).enumerate() {
+        for (ix, entry) in entries.into_iter().take(MAX_ROWS).enumerate() {
             if entry.recent && ix == 0 {
                 rows.push(section_label("Recent"));
                 in_recent = true;
@@ -309,7 +313,7 @@ impl Plugin for Palette {
                         ),
                     ),
             )
-            .child(div().id("palette-rows").flex_1().min_h_0().scroll_y().p(6.).flex_col().children(rows))
+            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().p(6.).flex_col().children(rows))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
@@ -320,11 +324,18 @@ impl Plugin for Palette {
                 if state.text != self.query {
                     self.query = state.text;
                     self.selected = 0;
+                    host::scroll_to_child(ROWS, 0);
                 }
             }
             UiEvent::InputKey((_, key)) => match key.as_str() {
-                "up" | "ctrl-p" => self.selected = self.selected.saturating_sub(1),
-                "down" | "ctrl-n" => self.selected += 1,
+                "up" | "ctrl-p" | "down" | "ctrl-n" => {
+                    let recent: Vec<bool> = self.entries().iter().take(MAX_ROWS).map(|e| e.recent).collect();
+                    self.selected = match key.as_str() {
+                        "up" | "ctrl-p" => self.selected.saturating_sub(1),
+                        _ => (self.selected + 1).min(recent.len().saturating_sub(1)),
+                    };
+                    host::scroll_to_child(ROWS, row_child(&recent, self.selected));
+                }
                 "escape" => host::close_modal(),
                 "enter" => {
                     if let Some(entry) = self.entries().into_iter().nth(self.selected) {
@@ -348,6 +359,18 @@ impl Plugin for Palette {
             _ => {}
         }
     }
+}
+
+/// Where row `ix` sits among the rows box's children, given which rows are
+/// recent: "Recent" heads the list when the first one is, and "Everything
+/// else" comes after the last recent one. The first row of a section gives
+/// its heading's place, so the heading scrolls into view too.
+fn row_child(recent: &[bool], ix: usize) -> u32 {
+    let first_recent = recent.first() == Some(&true);
+    let ends = recent.iter().position(|r| !r).filter(|_| first_recent);
+    let before = usize::from(first_recent) + usize::from(ends.is_some_and(|end| ix >= end));
+    let starts_section = (first_recent && ix == 0) || ends == Some(ix);
+    (ix + before - usize::from(starts_section)) as u32
 }
 
 fn row(ix: usize, entry: Entry, selected: bool) -> El {
@@ -415,3 +438,17 @@ fn pretty_keys(keys: &str) -> String {
 }
 
 export_plugin!(Palette);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_children_count_the_headings() {
+        // Recent: [heading, r0, r1], Everything else: [heading, e2, e3].
+        let recent = [true, true, false, false];
+        assert_eq!((0..4).map(|ix| row_child(&recent, ix)).collect::<Vec<_>>(), vec![0, 2, 3, 5]);
+        // Nothing recent: no headings.
+        assert_eq!(row_child(&[false, false], 1), 1);
+    }
+}
