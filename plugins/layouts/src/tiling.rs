@@ -5,6 +5,8 @@
 //! `terminal:`…). Drag a pane's grip onto another pane's edge to move it
 //! there, or onto its center to swap the two; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
+//! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
+//! manager (see `move_pane`); Enter puts it there and opens its picker.
 //!
 //! `open` requests land here: a pane that already shows the reference is
 //! focused; otherwise it replaces what the last used pane shows (never a
@@ -76,6 +78,10 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
+    /// The new pane ⌘P made while it's being placed: a ghost that only the
+    /// arrow keys move. Enter puts it there (and opens its picker), Escape
+    /// takes it away again.
+    placing: Option<u32>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
 }
@@ -98,6 +104,7 @@ impl Default for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
+            placing: None,
             sidebar_share: None,
         }
     }
@@ -214,6 +221,36 @@ impl Tile {
         }
     }
 
+    /// Where each pane sits, as (id, [x0, y0, x1, y1]) in a unit square.
+    fn rects(&self) -> Vec<(u32, [f32; 4])> {
+        let mut out = Vec::new();
+        self.rects_in([0., 0., 1., 1.], &mut out);
+        out
+    }
+
+    fn rects_in(&self, r: [f32; 4], out: &mut Vec<(u32, [f32; 4])>) {
+        match self {
+            Tile::Pane(p) => out.push((p.id, r)),
+            Tile::Split { axis, sizes, children, .. } => {
+                let mut at = 0.;
+                for (child, share) in children.iter().zip(sizes) {
+                    let part = match axis {
+                        Axis::Horizontal => {
+                            let w = r[2] - r[0];
+                            [r[0] + at * w, r[1], r[0] + (at + share) * w, r[3]]
+                        }
+                        Axis::Vertical => {
+                            let h = r[3] - r[1];
+                            [r[0], r[1] + at * h, r[2], r[1] + (at + share) * h]
+                        }
+                    };
+                    child.rects_in(part, out);
+                    at += share;
+                }
+            }
+        }
+    }
+
     /// Put `pane` beside `target`, along `axis`, before or after it.
     fn insert(&mut self, target: u32, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) -> bool {
         match self {
@@ -253,6 +290,37 @@ fn beside(old: Tile, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) ->
         axis,
         sizes: vec![0.5, 0.5],
         children: if before { vec![new, old] } else { vec![old, new] },
+    }
+}
+
+/// A direction the arrow keys move a pane in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Dir {
+    fn from_key(key: &str) -> Option<Dir> {
+        Some(match key {
+            "left" => Dir::Left,
+            "right" => Dir::Right,
+            "up" => Dir::Up,
+            "down" => Dir::Down,
+            _ => return None,
+        })
+    }
+
+    /// The split axis it moves along, and whether it moves towards the start.
+    fn axis(self) -> (Axis, bool) {
+        match self {
+            Dir::Left => (Axis::Horizontal, true),
+            Dir::Right => (Axis::Horizontal, false),
+            Dir::Up => (Axis::Vertical, true),
+            Dir::Down => (Axis::Vertical, false),
+        }
     }
 }
 
@@ -395,6 +463,10 @@ impl Tiling {
                 let Some(id) = pane.filter(|id| self.root.pane(*id).is_some()) else {
                     return false;
                 };
+                // Going to another pane gives up on placing a ghost.
+                if let Some(ghost) = self.placing.filter(|g| *g != id) {
+                    self.close(ghost);
+                }
                 let changed = self.focused != id || self.recent.first() != Some(&id);
                 self.focus(id);
                 // A click in a conversation's header lands outside its
@@ -533,7 +605,78 @@ impl Tiling {
         }
     }
 
+    /// ⌘P: a ghost pane right of the one used last, to be placed with the
+    /// arrow keys (Enter puts it there, Escape takes it away) and then filled
+    /// from its picker. Until Enter, the keys only move it.
+    pub fn new_pane(&mut self) {
+        if let Some(id) = self.placing.filter(|id| self.root.pane(*id).is_some()) {
+            self.focus(id);
+            focus_soon(id);
+            return;
+        }
+        let target = self.command_pane();
+        let pane = Pane::new(self.next_id, "");
+        self.next_id += 1;
+        let id = pane.id;
+        if self.root.insert(target, pane, Axis::Horizontal, false, &mut self.next_id) {
+            self.menu = None;
+            self.focus(id);
+            self.placing = Some(id);
+            // Its (hidden) field takes the keys.
+            host::set_input_text(&filter_id(id), "");
+            focus_soon(id);
+        }
+    }
+
+    /// Move `pane` one step in `dir`, like a tiling window manager: past the
+    /// pane next to it on that side (the one sharing most of that edge), or,
+    /// at the window's edge, out to span that whole edge. Returns whether it
+    /// moved.
+    fn move_pane(&mut self, pane: u32, dir: Dir) -> bool {
+        const EPS: f32 = 1e-3;
+        let rects = self.root.rects();
+        let Some(&(_, r)) = rects.iter().find(|(id, _)| *id == pane) else { return false };
+        let (axis, before) = dir.axis();
+        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        let mut neighbour: Option<(f32, u32)> = None;
+        for &(id, n) in &rects {
+            let touches = match dir {
+                Dir::Left => (n[2] - r[0]).abs() < EPS,
+                Dir::Right => (n[0] - r[2]).abs() < EPS,
+                Dir::Up => (n[3] - r[1]).abs() < EPS,
+                Dir::Down => (n[1] - r[3]).abs() < EPS,
+            };
+            let shared = match axis {
+                Axis::Horizontal => overlap(r[1], r[3], n[1], n[3]),
+                Axis::Vertical => overlap(r[0], r[2], n[0], n[2]),
+            };
+            // Ties go to the first (topmost or leftmost) pane.
+            if id != pane && touches && shared > EPS && neighbour.is_none_or(|(best, _)| shared > best + EPS) {
+                neighbour = Some((shared, id));
+            }
+        }
+        if let Some((_, target)) = neighbour {
+            let Some(taken) = self.root.take(pane) else { return false };
+            return self.root.insert(target, taken, axis, before, &mut self.next_id);
+        }
+        // At the window's edge: done if it already spans it, else it goes
+        // out to span it, keeping its width (or height) within reason.
+        let (span, extent) = match axis {
+            Axis::Horizontal => (r[3] - r[1], r[2] - r[0]),
+            Axis::Vertical => (r[2] - r[0], r[3] - r[1]),
+        };
+        if span > 1. - EPS {
+            return false;
+        }
+        let Some(taken) = self.root.take(pane) else { return false };
+        self.dock(taken, axis, before, extent.clamp(0.2, 0.5));
+        true
+    }
+
     fn close(&mut self, pane: u32) {
+        if self.placing == Some(pane) {
+            self.placing = None;
+        }
         let order = self.pane_ids();
         if self.root.take(pane).is_some() {
             self.recent.retain(|&id| id != pane);
@@ -608,14 +751,15 @@ impl Tiling {
         let pane = Pane::new(self.next_id, SIDEBAR);
         self.next_id += 1;
         let share = self.sidebar_share.filter(|s| *s > 0.05 && *s < 0.6).unwrap_or(SIDEBAR_SHARE);
-        self.dock(pane, true, share);
+        self.dock(pane, Axis::Horizontal, true, share);
     }
 
-    /// Add a pane along the window's left or right edge, taking `share` of
-    /// its width.
-    fn dock(&mut self, pane: Pane, left: bool, share: f32) {
+    /// Add a pane along one of the window's edges: the left or right one
+    /// (`Horizontal`), or the top or bottom one (`Vertical`), taking `share`
+    /// of the window's width or height.
+    fn dock(&mut self, pane: Pane, along: Axis, left: bool, share: f32) {
         match &mut self.root {
-            Tile::Split { axis: Axis::Horizontal, sizes, children, .. } => {
+            Tile::Split { axis, sizes, children, .. } if *axis == along => {
                 for s in sizes.iter_mut() {
                     *s *= 1. - share;
                 }
@@ -636,7 +780,7 @@ impl Tiling {
                 } else {
                     (vec![1. - share, share], vec![old, Tile::Pane(pane)])
                 };
-                self.root = Tile::Split { id, axis: Axis::Horizontal, sizes, children };
+                self.root = Tile::Split { id, axis: along, sizes, children };
             }
         }
     }
@@ -672,8 +816,15 @@ impl Tiling {
             UiEvent::Action(action) => self.action(action),
             UiEvent::InputChanged(state) => {
                 if let Some(id) = picker_input(&state.id) {
-                    self.query = Some((id, state.text.clone()));
-                    self.picked = 0;
+                    if self.placing == Some(id) {
+                        // A ghost only moves: what's typed goes nowhere.
+                        if !state.text.is_empty() {
+                            host::set_input_text(&state.id, "");
+                        }
+                    } else {
+                        self.query = Some((id, state.text.clone()));
+                        self.picked = 0;
+                    }
                 }
                 false
             }
@@ -682,7 +833,7 @@ impl Tiling {
                 None => false,
             },
             UiEvent::Timer(token) => {
-                if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.parse::<u32>().ok()) {
+                if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
                     host::focus_input(&filter_id(id));
                 }
                 false
@@ -699,7 +850,7 @@ impl Tiling {
         self.query = Some((pane, String::new()));
         self.picked = 0;
         host::set_input_text(&filter_id(pane), "");
-        host::set_timer(30, &format!("tile-focus:{pane}"));
+        focus_soon(pane);
     }
 
     fn query_for(&self, pane: u32) -> &str {
@@ -713,6 +864,7 @@ impl Tiling {
     fn show_in(&mut self, pane: u32, reference: &str) -> bool {
         self.menu = None;
         self.query = None;
+        self.placing = None;
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.show = reference.to_owned();
@@ -724,8 +876,20 @@ impl Tiling {
         true
     }
 
-    /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
+    /// ↑/↓ move the highlight, Enter shows it, Escape gives up. While a new
+    /// pane is being placed, the arrows move it, Enter keeps it there and
+    /// Escape takes it away.
     fn picker_key(&mut self, pane: u32, key: &str) -> bool {
+        if self.placing == Some(pane) {
+            let changed = self.placing_key(pane, key);
+            if Dir::from_key(key).is_some() {
+                // Moving the pane draws its field afresh, without the focus.
+                focus_soon(pane);
+            } else if key == "enter" {
+                self.start_picking(pane);
+            }
+            return changed;
+        }
         let catalog = host::catalog();
         let items = picker_items(&catalog, self.query_for(pane));
         match key {
@@ -744,6 +908,25 @@ impl Tiling {
             _ => {}
         }
         false
+    }
+
+    fn placing_key(&mut self, pane: u32, key: &str) -> bool {
+        if let Some(dir) = Dir::from_key(key) {
+            return self.move_pane(pane, dir);
+        }
+        match key {
+            "enter" => {
+                self.placing = None;
+                self.picked = 0;
+                false
+            }
+            "escape" => {
+                self.query = None;
+                self.close(pane);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Something dragged in from a plugin (a thread from the sidebar, a
@@ -874,14 +1057,18 @@ impl Tiling {
     fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let sidebarish = pane.show == SIDEBAR;
+        let ghost = self.placing == Some(id);
         div()
             .size_full()
             .flex_col()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
+            .when(ghost, |d| d.bg("accent-soft").border_1().border_color("accent"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
             .child(self.header(pane, top, left, cx))
-            .child(if pane.show.is_empty() {
+            .child(if ghost {
+                Self::ghost(id)
+            } else if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
                 div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}"))
@@ -906,6 +1093,52 @@ impl Tiling {
                     .gap(8.)
                     .child(text("What should this pane show?").text_sm().medium().text_color("text-muted"))
                     .child(self.picker(pane, cx)),
+            )
+    }
+
+    /// A pane being placed (⌘P): what the keys do, and a field nobody sees
+    /// that takes them.
+    fn ghost(id: u32) -> El {
+        let key = |k: &str, what: &str| {
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(
+                    div()
+                        .px(6.)
+                        .py(1.)
+                        .rounded(4.)
+                        .border_1()
+                        .border_color("border-strong")
+                        .text_xs()
+                        .text_color("text")
+                        .child(k.to_owned()),
+                )
+                .child(text(what.to_owned()).text_xs().text_color("text-muted"))
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(10.)
+            .child(text("New pane").text_sm().medium().text_color("text"))
+            .child(
+                div()
+                    .flex_col()
+                    .gap(6.)
+                    .child(key("← ↑ → ↓", "move it"))
+                    .child(key("Enter", "put it here"))
+                    .child(key("Esc", "cancel")),
+            )
+            .child(
+                div().size(0.).overflow_hidden().opacity(0.).child(
+                    text_input(filter_id(id), "")
+                        .max_lines(1)
+                        .intercept(&["up", "down", "left", "right", "enter", "escape"]),
+                ),
             )
     }
 
@@ -992,6 +1225,11 @@ impl Tiling {
 
     fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
+        let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
+        // A ghost (⌘P) has nothing to click until it's placed.
+        if self.placing == Some(id) {
+            return div().h(height).flex_none().border_b(1.).border_color("accent").when(top, |d| d.window_drag());
+        }
         let focused = cx.panes > 1 && cx.focused == id;
         let thread = pane.show.strip_prefix("thread:");
         let title = match thread {
@@ -1017,7 +1255,7 @@ impl Tiling {
                 .child(cx.title(&pane.show)),
         };
         div()
-            .h(if top { TITLEBAR_H } else { PANE_HEADER_H })
+            .h(height)
             .flex_none()
             .flex_row()
             .items_center()
@@ -1167,6 +1405,13 @@ impl Tiling {
     }
 }
 
+/// Focus pane `pane`'s field once it's drawn. A second try later covers a
+/// slow render (the field doesn't exist until then).
+fn focus_soon(pane: u32) {
+    host::set_timer(30, &format!("tile-focus:{pane}"));
+    host::set_timer(250, &format!("tile-focus:{pane}:again"));
+}
+
 /// The id of pane `pane`'s picker field.
 fn filter_id(pane: u32) -> String {
     format!("tile-filter-{pane}")
@@ -1311,6 +1556,7 @@ impl Persist for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
+            placing: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
@@ -1379,6 +1625,92 @@ mod tests {
         // Swap 3 and 2's contents.
         t.drop_pane(3, 2, DropEdge::Center);
         assert_eq!(t.root.pane(3).unwrap().show, SIDEBAR);
+    }
+
+    /// Pane `id`'s place as [x0, y0, x1, y1], rounded to hundredths.
+    fn rect(t: &Tiling, id: u32) -> [f32; 4] {
+        let (_, r) = t.root.rects().into_iter().find(|(p, _)| *p == id).unwrap();
+        r.map(|v| (v * 100.).round() / 100.)
+    }
+
+    #[test]
+    fn rects_follow_the_sizes() {
+        let t = Tiling::default();
+        assert_eq!(rect(&t, 2), [0., 0., 0.2, 1.]);
+        assert_eq!(rect(&t, 3), [0.2, 0., 1., 1.]);
+    }
+
+    #[test]
+    fn arrows_move_a_pane_past_its_neighbours() {
+        // Sidebar (2) · 3 · 10.
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        assert!(t.move_pane(10, Dir::Left));
+        assert_eq!(ids(&t), vec![2, 10, 3]);
+        assert!(t.move_pane(10, Dir::Left));
+        assert_eq!(ids(&t), vec![10, 2, 3]);
+        // At the left edge, spanning it already: nothing to do.
+        assert!(!t.move_pane(10, Dir::Left));
+        // Up: out to span the top, the rest below it.
+        assert!(t.move_pane(10, Dir::Up));
+        assert_eq!(ids(&t), vec![10, 2, 3]);
+        let r = rect(&t, 10);
+        assert_eq!((r[0], r[1], r[2]), (0., 0., 1.));
+        assert!(!t.move_pane(10, Dir::Up));
+        // And back down: past the pane below that shares most of its edge.
+        assert!(t.move_pane(10, Dir::Down));
+        assert_eq!(ids(&t), vec![2, 3, 10]);
+        assert_eq!(rect(&t, 10)[3], 1.);
+    }
+
+    #[test]
+    fn arrows_go_into_a_stack_then_out_to_the_edge() {
+        // Sidebar (2) · 3 · (11 over 12); 10 is new, right of 3.
+        let mut t = Tiling::default();
+        let mut next = 13;
+        t.root.insert(3, conv(11), Axis::Horizontal, false, &mut next);
+        t.root.insert(11, conv(12), Axis::Vertical, false, &mut next);
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        assert_eq!(ids(&t), vec![2, 3, 10, 11, 12]);
+        // Right: 11 and 12 share the edge equally, so it goes past the top one.
+        assert!(t.move_pane(10, Dir::Right));
+        assert_eq!(ids(&t), vec![2, 3, 11, 10, 12]);
+        let r = rect(&t, 10);
+        assert_eq!((r[1], r[3]), (0., 0.5));
+        // Down: past 12, into the stack's bottom.
+        assert!(t.move_pane(10, Dir::Down));
+        assert_eq!(rect(&t, 10)[3], 1.);
+        // Right again: nothing beside it, so out to span the window's right edge.
+        assert!(t.move_pane(10, Dir::Right));
+        let r = rect(&t, 10);
+        assert_eq!((r[1], r[2], r[3]), (0., 1., 1.));
+        assert!(!t.move_pane(10, Dir::Right));
+        // Down from there: out to span the bottom.
+        assert!(t.move_pane(10, Dir::Down));
+        let r = rect(&t, 10);
+        assert_eq!(r, [0., r[1], 1., 1.]);
+        assert!(r[1] >= 0.5 - 1e-3 && r[1] <= 0.8 + 1e-3);
+        assert_eq!(ids(&t).len(), 5);
+    }
+
+    #[test]
+    fn placing_keys_move_keep_or_remove_the_pane() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.placing = Some(10);
+        assert!(t.placing_key(10, "left"));
+        assert_eq!(ids(&t), vec![2, 10, 3]);
+        assert!(!t.placing_key(10, "enter"));
+        assert_eq!(t.placing, None);
+        t.placing = Some(10);
+        assert!(t.placing_key(10, "escape"));
+        assert_eq!(ids(&t), vec![2, 3]);
+        assert_eq!(t.placing, None);
     }
 
     #[test]
