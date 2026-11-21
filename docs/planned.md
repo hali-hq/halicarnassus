@@ -5,18 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Plugin processes, session store and native terminal
-Plugins get host-owned processes that keep running across hot reloads, with piped and PTY
-modes and a `process` capability. They also get an in-memory session store that survives
-crashes, and an `alacritty_terminal`-backed `terminal` node, which together make a
-`hal.terminal` plugin possible. The contract was committed in `a1f0d04`.
-- **Who:** thread "It seems like building a terminal plugin right now…". It runs three
-  subagent worktrees:
-  - session store: done in `bf92843`
-  - processes: in progress
-  - terminal: in progress
-- **After merging:** that thread runs UI tests and sends fixes back to the agents.
-
 ### Flexible layouts (tiling / infinite splits)
 Panels should be easy to move around and split in many ways, rather than only having the
 fixed side region.
@@ -24,8 +12,8 @@ fixed side region.
   `tiling-layouts`. It changes the WIT.
 
 ### `@`-mention threads in the composer
-Uncommitted on `main` in `plugins/composer` and `plugins/conversation`; builds but hasn't been
-tested in the app.
+Committed to `main` in `2ab3bce` (at the user's request to merge everything); builds but hasn't
+been tested in the app.
 - **Popup:** typing `@` lists other threads before files; `@thread:` shows threads only.
 - **Sending:** on send, the composer appends a `<thread-context>` block with the mentioned
   thread's transcript (messages plus one line per tool call, capped at about 40k characters).
@@ -34,7 +22,7 @@ tested in the app.
 - **Left to do:** test end to end once UI driving exists, then commit.
 
 ### Focus the composer when a new thread is created
-Uncommitted on `main` in `plugins/composer`. On `thread-created` it focuses the input after
+Committed to `main` in `2ab3bce`. On `thread-created` it focuses the input after
 the first render, with a 50 ms timer because the input doesn't exist before then. Not tested
 in the app yet.
 - **Who:** same thread as the `@`-mention work.
@@ -53,18 +41,32 @@ isolated instance (`HAL_DATA_DIR=…`) and check it with `hal screenshot`. The s
 in the ui-plugins skill.
 - **Overlap:** touches `src/plugins/cli.rs`, `view.rs`, `dev.rs` and `skill.rs`, the same
   files as the processes and terminal agents.
-- **Waiting on:** the terminal work merging into `main`. A worktree will be branched from
-  `main` once it has.
+- **Unblocked:** the terminal work merged into `main` in `432a9cc`. That merge also added
+  startup hooks to build on: `HAL_KEYS` (keystrokes), `HAL_CRASH` and `HAL_RELOAD`.
 - **Owner when it starts:** thread "I made changes in the conversation and composer…".
-
-### Rebuild and restart the app
-The running binary dates from before `a1f0d04`, so every plugin fails to load with
-`expected record of 8 fields, found 9 fields`. The user needs to rebuild and restart; agents
-must not.
 
 ### Move the pinned-effort change into its own commit (optional)
 The composer's "no Auto effort, pin `high`" change ended up inside `a1f0d04` (the plugin
 contract commit) by accident.
+
+### A user plugin can be mistaken for a customized built-in
+Plugins are matched to built-ins by crate folder name, not manifest id. The user's own
+`plugins/terminal` scaffold (`user.terminal`) was treated as a customized `hal.terminal` once
+that built-in shipped. It hid the built-in, and at launch the app set up merge state for it
+(`plugin-bases/terminal`). Match on manifest id, or treat a differing id as a separate plugin.
+
+### Typed capability errors
+`hal.terminal` tells "waiting for approval" from "declined" by matching the host's error text.
+A typed result (an error variant in the WIT) would be sturdier.
+
+### Capabilities in the Plugins panel
+`plugin-status` has no capabilities field, so the Plugins panel can't show or change approvals.
+Today it's only possible through `hal grant` / `hal revoke`. Needs a WIT field plus a
+`set-capability` host call.
+
+### Clean up when a plugin is removed
+There's no "plugin removed" path in the manager. Deleting a plugin's folder doesn't kill its
+processes or clear its session state; only disable, reset, revoke and quit do.
 
 ## Ideas
 
