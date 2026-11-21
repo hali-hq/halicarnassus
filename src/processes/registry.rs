@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     io::{Read as _, Write as _},
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
         unix::process::CommandExt as _,
     },
     path::PathBuf,
@@ -44,8 +44,10 @@ const DRAIN_WAIT: Duration = Duration::from_millis(300);
 const TIOCSCTTY: libc::c_ulong = 0x2000_7461;
 #[cfg(target_os = "macos")]
 const TIOCSWINSZ: libc::c_ulong = 0x8008_7467;
+#[cfg(target_os = "macos")]
+const TIOCGWINSZ: libc::c_ulong = 0x4008_7468;
 #[cfg(not(target_os = "macos"))]
-use libc::{TIOCSCTTY, TIOCSWINSZ};
+use libc::{TIOCGWINSZ, TIOCSCTTY, TIOCSWINSZ};
 
 pub struct Registry {
     procs: Mutex<HashMap<Key, Arc<Proc>>>,
@@ -60,6 +62,9 @@ struct Proc {
     pid: i32,
     /// The PTY master (for resizing and finding the foreground job), if any.
     master: Option<OwnedFd>,
+    /// The descriptors the reader and writer threads use (for a handoff).
+    out_fd: RawFd,
+    in_fd: RawFd,
     /// Feeds the writer thread; `None` once stdin is closed.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     shared: Arc<Shared>,
@@ -74,7 +79,34 @@ struct Shared {
     poked: AtomicBool,
     /// The process has been waited for: its pid may be reused, never signal it.
     reaped: AtomicBool,
+    /// Its exit code once reaped (`None` inside if killed by a signal).
+    reaped_code: Mutex<Option<Option<i32>>>,
+    /// A handoff asked the reader to stop between reads; it's stopped.
+    pause: AtomicBool,
+    parked: AtomicBool,
     notify: Notifier,
+}
+
+/// A process as handed to the next build of the app across an `exec` (see
+/// `crate::handoff`). Its output buffer is saved to `ring_file`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProcHandoff {
+    pub plugin: String,
+    pub id: String,
+    pub serial: u64,
+    pub pid: i32,
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub started_at: u64,
+    pub master_fd: Option<RawFd>,
+    pub out_fd: RawFd,
+    pub in_fd: RawFd,
+    pub ring_start: u64,
+    pub ring_file: PathBuf,
+    pub title: String,
+    pub exit: Option<Option<i32>>,
+    /// Reaped already, with this code.
+    pub reaped: Option<Option<i32>>,
 }
 
 struct Output {
@@ -215,6 +247,16 @@ impl Registry {
         }
     }
 
+    /// The PTY's size as last set (rows, cols), if it's on a PTY.
+    pub fn pty_size(&self, plugin: &str, id: &str) -> Option<(u16, u16)> {
+        let proc = self.get(plugin, id)?;
+        let master = proc.master.as_ref()?;
+        let mut size = winsize(0, 0);
+        // SAFETY: TIOCGWINSZ writes a winsize into a valid pointer.
+        let rc = unsafe { libc::ioctl(master.as_raw_fd(), TIOCGWINSZ as _, &mut size) };
+        (rc == 0 && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
+    }
+
     pub fn resize(&self, plugin: &str, id: &str, rows: u16, cols: u16) {
         let Some(proc) = self.get(plugin, id) else { return };
         if let Some(master) = &proc.master {
@@ -264,6 +306,81 @@ impl Registry {
         }
         for proc in &procs {
             proc.signal(libc::SIGKILL);
+        }
+    }
+
+    // ---- Restarting in place (see `crate::handoff`) -----------------------------
+
+    pub fn pause_readers(&self, pause: bool) {
+        for proc in self.procs.lock().unwrap().values() {
+            if pause {
+                proc.shared.parked.store(false, Ordering::Release);
+            }
+            proc.shared.pause.store(pause, Ordering::Release);
+        }
+    }
+
+    pub fn readers_parked(&self) -> bool {
+        self.procs
+            .lock()
+            .unwrap()
+            .values()
+            .all(|p| p.shared.parked.load(Ordering::Acquire))
+    }
+
+    /// Describe every process for the next build, saving output buffers in
+    /// `dir`, and keep their descriptors open across `exec`. Readers must be
+    /// paused and parked.
+    pub fn handoff(&self, dir: &std::path::Path) -> std::io::Result<Vec<ProcHandoff>> {
+        let procs = self.procs.lock().unwrap();
+        let mut out = Vec::new();
+        for (n, ((plugin, id), proc)) in procs.iter().enumerate() {
+            let ring_file = dir.join(format!("process-{n}.bin"));
+            let o = proc.shared.out.lock().unwrap();
+            let (data, start, _) = o.ring.read(0, BUFFER_BYTES);
+            std::fs::write(&ring_file, &data)?;
+            let mut fds = vec![proc.out_fd, proc.in_fd];
+            fds.extend(proc.master.as_ref().map(|m| m.as_raw_fd()));
+            for fd in fds {
+                crate::claude::session::set_cloexec(fd, false);
+            }
+            out.push(ProcHandoff {
+                plugin: plugin.clone(),
+                id: id.clone(),
+                serial: proc.shared.serial,
+                pid: proc.pid,
+                command: proc.command.clone(),
+                cwd: proc.cwd.clone(),
+                started_at: proc.started_at,
+                master_fd: proc.master.as_ref().map(|m| m.as_raw_fd()),
+                out_fd: proc.out_fd,
+                in_fd: proc.in_fd,
+                ring_start: start,
+                ring_file,
+                title: o.title.clone(),
+                exit: o.exit,
+                reaped: *proc.shared.reaped_code.lock().unwrap(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Take over processes an earlier build handed over.
+    pub fn adopt(&self, handed: Vec<ProcHandoff>) {
+        let mut procs = self.procs.lock().unwrap();
+        for h in handed {
+            let serial = h.serial;
+            self.serial.fetch_max(serial + 1, Ordering::Relaxed);
+            let data = std::fs::read(&h.ring_file).unwrap_or_default();
+            let _ = std::fs::remove_file(&h.ring_file);
+            let key: Key = (h.plugin.clone(), h.id.clone());
+            match adopt_one(key.clone(), h, data, self.notify.clone()) {
+                Ok(proc) => {
+                    proc.shared.poke();
+                    procs.insert(key, Arc::new(proc));
+                }
+                Err(err) => eprintln!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
+            }
         }
     }
 
@@ -388,11 +505,14 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         }),
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
+        reaped_code: Mutex::new(None),
+        pause: AtomicBool::new(false),
+        parked: AtomicBool::new(false),
         notify,
     });
 
     let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
-    let (child, output, input, master): (std::process::Child, Box<dyn std::io::Read + Send>, Box<dyn std::io::Write + Send>, Option<OwnedFd>) =
+    let (child, output, input, master): (std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>) =
         match opts.pty {
             Some((rows, cols)) => {
                 let (master, slave) = open_pty(rows, cols).map_err(describe)?;
@@ -418,7 +538,7 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
                 drop(cmd);
                 let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
                 let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
-                (child, Box::new(reader), Box::new(writer), Some(master))
+                (child, reader, writer, Some(master))
             }
             None => {
                 // stdout and stderr share one pipe: one stream, in order.
@@ -430,65 +550,180 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
                 let mut child = cmd.spawn().map_err(describe)?;
                 drop(cmd);
                 let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
-                (child, Box::new(reader), Box::new(stdin), None)
+                (
+                    child,
+                    std::fs::File::from(OwnedFd::from(reader)),
+                    std::fs::File::from(OwnedFd::from(stdin)),
+                    None,
+                )
             }
         };
     let pid = child.id() as i32;
-    let is_pty = master.is_some();
-
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let reader_shared = shared.clone();
-    std::thread::Builder::new()
-        .name("process-out".into())
-        .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))
-        .map_err(describe)?;
-
-    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
-    std::thread::Builder::new()
-        .name("process-in".into())
-        .spawn(move || {
-            let mut input = input;
-            for data in input_rx {
-                if input.write_all(&data).and_then(|()| input.flush()).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(describe)?;
-
-    let waiter_shared = shared.clone();
-    std::thread::Builder::new()
-        .name("process-wait".into())
-        .spawn(move || {
-            let mut child = child;
-            let status = child.wait();
-            waiter_shared.reaped.store(true, Ordering::Release);
-            // Let the reader catch the last output first, unless something
-            // (a background job) keeps the stream open.
-            let _ = done_rx.recv_timeout(DRAIN_WAIT);
-            let code = status.ok().and_then(|s| s.code());
-            waiter_shared.out.lock().unwrap().exit = Some(code);
-            waiter_shared.poke();
-        })
-        .map_err(describe)?;
-
+    // Tracked by pid from here on (so a later build can take it over).
+    drop(child);
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(Proc {
-        command,
-        cwd: cwd.display().to_string(),
-        started_at,
-        pid,
-        master,
-        input: Mutex::new(Some(input_tx)),
-        shared,
-    })
+    let program = command[0].clone();
+    run(
+        Proc {
+            command,
+            cwd: cwd.display().to_string(),
+            started_at,
+            pid,
+            out_fd: output.as_raw_fd(),
+            in_fd: input.as_raw_fd(),
+            master,
+            input: Mutex::new(None),
+            shared,
+        },
+        output,
+        input,
+        None,
+    )
+    .map_err(|err| format!("Couldn't start {program}: {err}"))
 }
 
-fn read_output(mut output: Box<dyn std::io::Read + Send>, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
+/// Take over a process an earlier build of the app handed over.
+fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::io::Result<Proc> {
+    // SAFETY: the handoff passed these descriptors to us, open, and nothing
+    // else in this process uses them.
+    let (output, input, master) = unsafe {
+        (
+            std::fs::File::from_raw_fd(h.out_fd),
+            std::fs::File::from_raw_fd(h.in_fd),
+            h.master_fd.map(|fd| OwnedFd::from_raw_fd(fd)),
+        )
+    };
+    let mut fds = vec![h.out_fd, h.in_fd];
+    fds.extend(h.master_fd);
+    for fd in fds {
+        crate::claude::session::set_cloexec(fd, true);
+    }
+    let mut ring = Ring::new(BUFFER_BYTES);
+    ring.restore(h.ring_start, &data);
+    let shared = Arc::new(Shared {
+        key,
+        serial: h.serial,
+        out: Mutex::new(Output {
+            ring,
+            titles: TitleScanner::default(),
+            title: h.title,
+            exit: h.exit,
+        }),
+        poked: AtomicBool::new(false),
+        reaped: AtomicBool::new(h.reaped.is_some()),
+        reaped_code: Mutex::new(h.reaped),
+        pause: AtomicBool::new(false),
+        parked: AtomicBool::new(false),
+        notify,
+    });
+    run(
+        Proc {
+            command: h.command,
+            cwd: h.cwd,
+            started_at: h.started_at,
+            pid: h.pid,
+            out_fd: h.out_fd,
+            in_fd: h.in_fd,
+            master,
+            input: Mutex::new(None),
+            shared,
+        },
+        output,
+        input,
+        h.reaped,
+    )
+}
+
+/// Start the reader, writer and waiter threads for a process. `reaped`: it
+/// was already waited for (by an earlier build), with this code.
+fn run(
+    mut proc: Proc,
+    output: std::fs::File,
+    input: std::fs::File,
+    reaped: Option<Option<i32>>,
+) -> std::io::Result<Proc> {
+    let is_pty = proc.master.is_some();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let reader_shared = proc.shared.clone();
+    std::thread::Builder::new()
+        .name("process-out".into())
+        .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))?;
+
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new().name("process-in".into()).spawn(move || {
+        let mut input = input;
+        for data in input_rx {
+            if input.write_all(&data).and_then(|()| input.flush()).is_err() {
+                break;
+            }
+        }
+    })?;
+    proc.input = Mutex::new(Some(input_tx));
+
+    let waiter_shared = proc.shared.clone();
+    let pid = proc.pid;
+    std::thread::Builder::new().name("process-wait".into()).spawn(move || {
+        let code = match reaped {
+            Some(code) => code,
+            None => {
+                let code = wait_pid(pid);
+                *waiter_shared.reaped_code.lock().unwrap() = Some(code);
+                waiter_shared.reaped.store(true, Ordering::Release);
+                code
+            }
+        };
+        // Let the reader catch the last output first, unless something
+        // (a background job) keeps the stream open.
+        let _ = done_rx.recv_timeout(DRAIN_WAIT);
+        let mut out = waiter_shared.out.lock().unwrap();
+        if out.exit.is_none() {
+            out.exit = Some(code);
+            drop(out);
+            waiter_shared.poke();
+        }
+    })?;
+    Ok(proc)
+}
+
+/// Wait for a child by pid: its exit code, `None` if killed by a signal.
+fn wait_pid(pid: i32) -> Option<i32> {
+    let mut status = 0;
+    loop {
+        // SAFETY: plain syscall; `status` is a valid out-pointer.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if rc == -1 {
+            return None;
+        }
+        return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+    }
+}
+
+fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
+    let fd = output.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        // A handoff stops the reader between reads (see `Registry::handoff`).
+        if shared.pause.load(Ordering::Acquire) {
+            shared.parked.store(true, Ordering::Release);
+            while shared.pause.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            shared.parked.store(false, Ordering::Release);
+        }
+        match crate::claude::session::readable(fd, 50) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        if shared.pause.load(Ordering::Acquire) {
+            continue;
+        }
         match output.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -506,6 +741,7 @@ fn read_output(mut output: Box<dyn std::io::Read + Send>, is_pty: bool, shared: 
             Err(_) => break,
         }
     }
+    shared.parked.store(true, Ordering::Release);
     let _ = done.send(());
 }
 
@@ -605,6 +841,45 @@ mod tests {
         let status = r.take_status(&("p".into(), "e".into())).unwrap();
         assert_eq!(status.exit, Some(Some(3)));
         assert_eq!(status.end, out.len() as u64);
+    }
+
+    /// A restart in place: one registry hands a live process to another (in
+    /// the app, the next build after `exec`), which keeps its pid, output and
+    /// input.
+    #[test]
+    fn handoff_and_adopt_keep_the_process() {
+        let (old, _) = registry();
+        old.spawn("p", "cat", opts(&["cat"], None)).unwrap();
+        old.write("p", "cat", b"before\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while all_output(&old, "p", "cat") != "before\n" {
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = old.list_all()[0].pid;
+
+        old.pause_readers(true);
+        while !old.readers_parked() {
+            assert!(Instant::now() < deadline, "reader didn't pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dir = std::env::temp_dir().join(format!("hal-handoff-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handed = old.handoff(&dir).unwrap();
+        // The old build is gone without closing anything (`exec` runs no destructors).
+        std::mem::forget(old);
+
+        let (new, _) = registry();
+        new.adopt(handed);
+        assert_eq!(new.list_all()[0].pid, pid);
+        assert_eq!(all_output(&new, "p", "cat"), "before\n");
+        new.write("p", "cat", b"after\n").unwrap();
+        new.close_stdin("p", "cat");
+        // Its exit is seen. (Not its code: unlike after a real `exec`, the old
+        // registry's waiter thread is still alive here and may reap it first.)
+        wait_exit(&new, "p", "cat");
+        assert_eq!(all_output(&new, "p", "cat"), "before\nafter\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

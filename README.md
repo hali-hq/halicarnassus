@@ -78,6 +78,7 @@ over a socket in its data folder. Claude uses it from the skill; it works from y
 
 ```
 hal whoami                         this instance: version, build, app path, data dir
+hal restart                        restart in place on the current binary (keeps conversations running)
 hal status [id]                    plugins: state, source folder, errors, pending updates
 hal panels                         layouts, panels, and which panel fills each region
 hal new <name> [idea…]             scaffold a plugin (shown in the side region)
@@ -226,11 +227,27 @@ src/
   locations.rs         data folder and socket path (shared with bin/hal.rs)
   ui/                  primitives: text_input, markdown, selection, icons, theme
   dev.rs               env-driven test hooks
+  handoff.rs           restarting in place (hal restart, ⌘⌥⇧R)
 plugins/
   sdk/                 hal-sdk crate (no dependencies) + wit/halicarnassus.wit;
                        gen/ regenerates src/bindings.rs after WIT changes
   layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/
 ```
+
+## Restarting in place
+
+Changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
+`hal restart` (or ⌘⌥⇧R) does that without stopping anything. The app `exec`s whatever binary is
+at its path now, in the same process. Conversations' `claude` processes and plugin terminals keep
+running, including turns in progress and pending permission prompts, and the window comes back
+where it was. So the loop for host work is `scripts/bundle.sh` and then `hal restart`.
+
+The pid stays the same, so the processes remain the app's children, and their pipes stay open
+across the `exec`. Everything that lived only in memory goes through a handoff file in the data
+dir (`src/handoff.rs`): each process's descriptors and unread output, mid-turn streaming state,
+plugins' `save_state` and session store, and the window bounds. Output readers are paused
+between reads first, so nothing is lost or seen twice. If the restart fails, the app carries on
+as it was.
 
 ## Scripted testing
 

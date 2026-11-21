@@ -8,6 +8,7 @@ mod app_state;
 mod attachments;
 mod claude;
 mod dev;
+mod handoff;
 mod instance;
 mod locations;
 mod plugins;
@@ -28,9 +29,12 @@ use gpui_platform::application;
 use ui::icons::Assets;
 
 fn main() {
+    // First: it unsets an environment variable, which needs a single thread.
+    handoff::take_from_env();
     install_panic_log();
     claude::session::inherit_login_shell_path();
-    let explicit = explicit_project();
+    // After a restart in place, carry on where we were (not in a new thread).
+    let explicit = if handoff::restarted() { None } else { explicit_project() };
     let fallback = default_project();
 
     application().with_assets(Assets).run(move |cx: &mut App| {
@@ -46,10 +50,12 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let bounds = handoff::window_bounds().unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx))
+        });
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Halicarnassus".into()),
                     appears_transparent: true,

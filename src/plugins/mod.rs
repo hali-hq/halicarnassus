@@ -37,7 +37,7 @@ use crate::{
     ui::text_input,
 };
 
-actions!(hal, [Quit, ReloadPlugins]);
+actions!(hal, [Quit, ReloadPlugins, RestartInPlace]);
 
 /// Run a plugin command ("<plugin-id>/<name>"); bound to commands' keys.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
@@ -51,6 +51,7 @@ pub fn bind_base_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-alt-r", ReloadPlugins, None),
+        KeyBinding::new("cmd-alt-shift-r", RestartInPlace, None),
         // Copies the selection of whichever plugin view has focus.
         KeyBinding::new("cmd-c", text_input::Copy, Some("PluginView")),
     ]);
@@ -59,6 +60,8 @@ pub fn bind_base_keys(cx: &mut App) {
 /// Set up the plugin host and start loading plugins. Call after the app
 /// state exists.
 pub fn init(cx: &mut App) {
+    // After a restart in place: what plugins kept, before any of them loads.
+    crate::handoff::restore_plugin_state();
     cx.set_global(config::load());
     cx.set_global(registry::RenderEpoch(0));
     cx.set_global(registry::PluginRegistry::default());
@@ -66,6 +69,11 @@ pub fn init(cx: &mut App) {
 
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
+    cx.on_action(|_: &RestartInPlace, cx| {
+        if let Err(err) = crate::handoff::restart(cx) {
+            eprintln!("[handoff] {err}");
+        }
+    });
     cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
     bind_base_keys(cx);
 

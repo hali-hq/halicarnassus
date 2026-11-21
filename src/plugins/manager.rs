@@ -26,6 +26,38 @@ use crate::{app_state, store};
 const WASM_TARGET: &str = "wasm32-wasip2";
 const WATCH_EVERY: Duration = Duration::from_millis(700);
 
+// ---- Restarting in place (see `crate::handoff`) ------------------------------------
+
+/// `save_state` of each plugin from before a restart in place, by manifest id.
+/// Each is given to the plugin's first build that loads.
+static HANDED_OVER_STATE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn set_handed_over_state(states: std::collections::HashMap<String, String>) {
+    *HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = states;
+}
+
+/// Every running plugin's `save_state`, by manifest id.
+pub fn collect_states(cx: &mut App) -> std::collections::HashMap<String, String> {
+    let instances: Vec<_> = cx
+        .global::<PluginRegistry>()
+        .entries
+        .iter()
+        .filter_map(|e| Some((e.manifest.as_ref()?.id.clone(), e.instance.clone()?)))
+        .collect();
+    let mut states = std::collections::HashMap::new();
+    for (id, instance) in instances {
+        let Ok(mut instance) = instance.try_borrow_mut() else { continue };
+        if instance.poisoned().is_some() {
+            continue;
+        }
+        if let Ok(Some(state)) = instance.call(cx, |p, s| p.call_save_state(s)) {
+            states.insert(id, state);
+        }
+    }
+    states
+}
+
 // ---- Locations -------------------------------------------------------------------
 
 /// The source tree's `plugins/` dir when running from it: built-ins are then
@@ -514,7 +546,7 @@ fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component
         .find(|e| e.key == key && e.origin == origin)
         .and_then(|e| e.instance.clone());
     // Ask the running build for its state (unless it crashed).
-    let previous = old.as_ref().and_then(|old| {
+    let mut previous = old.as_ref().and_then(|old| {
         let mut old = old.try_borrow_mut().ok()?;
         if old.poisoned().is_some() {
             return None;
@@ -530,6 +562,10 @@ fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component
         Err(err) => return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx),
     };
     instance.state().kv = config::load_kv(&manifest.id);
+    if old.is_none() {
+        // First load after a restart in place: what the plugin saved before it.
+        previous = HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&manifest.id);
+    }
     if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }

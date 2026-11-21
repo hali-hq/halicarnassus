@@ -50,9 +50,16 @@ The user usually has several threads working on this repo at once.
 ## Testing changes
 
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
-- **Host changes:** never restart the app you're running in. Build the worktree and launch a
-  separate instance with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own
-  `hal` socket. The other `HAL_*` test hooks are documented at the top of `src/dev.rs`.
+- **Host changes:** test them on a separate instance first. Build the worktree and launch it
+  with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own `hal` socket. Reach it
+  with `HAL_DATA_DIR=/tmp/<name> hal …`, which wins over the `HAL_SOCKET` your thread inherits
+  from the app you run in. The other `HAL_*` test hooks are documented at the top of
+  `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
+- **Updating the app you're running in:** never quit, kill or relaunch it; other threads run
+  in it. When the user asks for a host change to go live, rebuild with `scripts/bundle.sh`,
+  then run `hal restart`. The app restarts in place on the new build. Every conversation keeps
+  running, turns in progress included (yours too), and so do terminals. Run `hal whoami` first
+  to check which instance you're talking to.
 
 ## "Merge and install"
 

@@ -113,6 +113,9 @@ compiler errors in the app.
 
 `{hal}` talks to the running app (over {socket}). Use it rather than guessing:
 
+- `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
+  rebuild of the host), keeping conversations, turns in progress and terminals running. Only
+  when the user asks.
 - `{hal} whoami` says which instance this is: version, build, app path, data dir. Check it
   before quitting, rebuilding or installing the app.
 - `{hal} status` lists every plugin: id, state, source folder, errors, pending updates.

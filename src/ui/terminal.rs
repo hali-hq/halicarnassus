@@ -215,7 +215,14 @@ pub struct TerminalView {
 
 impl TerminalView {
     fn new(plugin: &str, id: &str, pty: bool, detached: bool, cx: &mut Context<Self>) -> Self {
-        let mut state = TermState::new(TermSize { rows: 24, cols: 80 });
+        // Replaying output a process already wrote (a view re-created, or a
+        // restart in place) at the size it was written for keeps lines from
+        // reflowing off the screen.
+        let (rows, cols) = (!detached)
+            .then(|| processes::pty_size(plugin, id, cx))
+            .flatten()
+            .unwrap_or((24, 80));
+        let mut state = TermState::new(TermSize { rows, cols });
         if !pty {
             // Piped output has bare newlines: make LF also return the carriage.
             state.feed(b"\x1b[20h");

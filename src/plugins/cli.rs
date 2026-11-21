@@ -140,6 +140,8 @@ const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
   hal whoami                        this instance: version, build, app path, data dir
+  hal restart                       restart in place on the current binary (e.g. a new build),
+                                    keeping conversations, turns in progress and terminals running
   hal status [id]                   plugins: state, source folder, errors, pending updates
   hal panels                        layouts, panels, and which panel fills each region
   hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
@@ -162,6 +164,10 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
+        (Some("restart"), _) => cx.update(|cx| match crate::handoff::restart(cx) {
+            Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
+            Err(err) => fail(err),
+        }),
         (Some("status"), id) => cx.update(|cx| status(id, cx)),
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {

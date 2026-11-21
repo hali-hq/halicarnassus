@@ -21,6 +21,14 @@ impl Ring {
         }
     }
 
+    /// Start over at absolute offset `start` with `data` (a ring saved by an
+    /// earlier build of the app; see `crate::handoff`).
+    pub fn restore(&mut self, start: u64, data: &[u8]) {
+        self.buf.clear();
+        self.start = start;
+        self.push(data);
+    }
+
     /// Absolute offset just past the newest byte.
     pub fn end(&self) -> u64 {
         self.start + self.buf.len() as u64
@@ -140,6 +148,16 @@ mod tests {
         assert_eq!(ring.read(2, 2), (b"ll".to_vec(), 2, 4));
         assert_eq!(ring.read(5, 10), (Vec::new(), 5, 5));
         assert_eq!(ring.read(99, 10), (Vec::new(), 5, 5));
+    }
+
+    #[test]
+    fn ring_restore_keeps_absolute_offsets() {
+        let mut ring = Ring::new(8);
+        ring.restore(100, b"abc");
+        assert_eq!(ring.end(), 103);
+        assert_eq!(ring.read(0, 100), (b"abc".to_vec(), 100, 103));
+        ring.push(b"de");
+        assert_eq!(ring.read(102, 100), (b"cde".to_vec(), 102, 105));
     }
 
     #[test]
