@@ -294,6 +294,14 @@ interface types {
         /// reference (`manifest.viewers`), the thing to show. Otherwise
         /// `panel:<plugin-id>/<surface>`, or empty for layouts and modals.
         reference: reference,
+        /// The view's size in px, as last laid out: the box its slot gives it.
+        /// 0 until the first layout. When it changes (by a whole px) the view
+        /// renders again, so `render` can adapt to the space it has (a
+        /// toolbar that collapses in a narrow pane). A view only learns its
+        /// size after a frame laid out at it, so the first frame at a new size
+        /// shows the old render.
+        width: f32,
+        height: f32,
     }
 
     /// Where `open` should put something. The layout decides what that means.
