@@ -148,6 +148,18 @@ impl El {
     pub fn drop_target(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Drop, action)
     }
+    /// Let the user drag this reference (see [`crate::Ref`]) onto any
+    /// plugin's [`El::reference_drop_target`], e.g. a thread onto a pane.
+    /// A [`El::tooltip`] labels the drag.
+    pub fn draggable_reference(self, reference: impl Into<String>) -> Self {
+        self.on(EventKind::DragReference, reference)
+    }
+    /// Accept references dragged from any plugin: you get
+    /// `UiEvent::ReferenceDropped(DropInfo)` with this `action`, the reference
+    /// as `payload`, and the edge it landed on.
+    pub fn reference_drop_target(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::DropReference, action)
+    }
 
     // ---- Input-only options ---------------------------------------------------
 
@@ -299,14 +311,23 @@ pub fn list(id: impl Into<String>, items: Vec<String>, follow_tail: bool) -> El 
     }))
 }
 
-/// Mount whatever panel the user assigned to `region`, else `fallback`
-/// ("<plugin-id>/<panel>"). `props` is JSON (see [`crate::props`]).
-pub fn slot(region: &str, fallback: Option<&str>, props: impl Into<String>) -> El {
+/// Mount what a reference names (see [`crate::Ref`]): `panel:<plugin>/<panel>`
+/// mounts that panel, any other kind the panel that shows it. `slot_id` names
+/// this slot within your view (keep it stable: it's how [`crate::host::views`]
+/// tells your slots apart). `props` is JSON (see [`crate::props`]).
+pub fn mount(reference: impl Into<String>, slot_id: impl Into<String>, props: impl Into<String>) -> El {
     El::new(NodeKind::Slot(SlotSpec {
-        region: region.into(),
-        fallback: fallback.map(Into::into),
+        show: reference.into(),
+        id: slot_id.into(),
         props: props.into(),
     }))
+}
+
+/// The old way to mount a panel, kept so older plugins build: `panel`
+/// ("<plugin-id>/<panel>") in a slot named `slot_id`. Regions are gone, so
+/// it's [`mount`] with `panel:<panel>`; use that.
+pub fn slot(slot_id: &str, panel: Option<&str>, props: impl Into<String>) -> El {
+    mount(panel.map(|p| format!("panel:{p}")).unwrap_or_default(), slot_id, props)
 }
 
 /// A live terminal on one of your processes spawned with a `pty` (needs the

@@ -13,7 +13,7 @@ use gpui::{
 use super::{
     manager,
     registry::{self, PluginRegistry, RenderEpoch},
-    view::PluginView,
+    view::{Mount, PluginView},
 };
 use crate::{
     processes::grants::{PendingApprovals, Question},
@@ -70,7 +70,7 @@ impl Root {
             self.layout = wanted.and_then(|name| {
                 let (plugin, surface) = registry::split_qualified(&name)?;
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
-                let view = cx.new(|cx| PluginView::new(plugin, surface, "{}".into(), cx));
+                let view = cx.new(|cx| PluginView::new(plugin, surface, Mount::top("layout", "{}".into()), cx));
                 Some((name, view))
             });
         }
@@ -85,7 +85,7 @@ impl Root {
                 let (plugin, surface) = registry::split_qualified(&panel)?;
                 let (plugin, surface, view_props) =
                     (plugin.to_owned(), surface.to_owned(), props.clone());
-                let view = cx.new(|cx| PluginView::new(plugin, surface, view_props, cx));
+                let view = cx.new(|cx| PluginView::new(plugin, surface, Mount::top("modal", view_props), cx));
                 Some((panel, props, view))
             });
         }
@@ -405,6 +405,7 @@ fn native_button(
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::screen::begin_frame(window, cx);
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
         let native = !ready || self.layout.is_none();

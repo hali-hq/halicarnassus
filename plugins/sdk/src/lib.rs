@@ -76,6 +76,7 @@ pub mod rt;
 
 mod el;
 pub mod json;
+mod reference;
 pub mod process;
 pub mod session;
 pub mod util;
@@ -83,6 +84,7 @@ pub mod util;
 pub use bindings::hal::plugin::host;
 pub use bindings::hal::plugin::types::*;
 pub use el::*;
+pub use reference::Ref;
 
 /// Implement this for your plugin type (which must also be `Default`) and
 /// register it with [`export_plugin!`].
@@ -189,6 +191,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         commands: Vec::new(),
         theme: Vec::new(),
         capabilities: Vec::new(),
+        viewers: Vec::new(),
     })
 }
 
@@ -209,6 +212,17 @@ impl ManifestBuilder {
             name: name.into(),
             title: title.into(),
             description: String::new(),
+        });
+        self
+    }
+    /// Your panel `panel` shows references of `kind` (e.g. "thread", "file",
+    /// or your own `"<plugin-id>"` kind). Wherever one is opened or mounted,
+    /// that panel is mounted with `view.reference` set (read it with
+    /// [`Ref::of`]).
+    pub fn viewer(mut self, kind: &str, panel: &str) -> Self {
+        self.0.viewers.push(ViewerInfo {
+            kind: kind.into(),
+            panel: panel.into(),
         });
         self
     }
@@ -278,10 +292,18 @@ pub fn action(name: &str, arg: impl std::fmt::Display) -> String {
     format!("{name}:{arg}")
 }
 
-/// The thread a conversation-style panel shows: its `thread` prop, or the
-/// active thread.
+/// Whether any view on screen shows this reference (see [`host::views`]),
+/// e.g. to make a "toggle" command `open` or `close` it.
+pub fn shown(reference: &str) -> bool {
+    host::views().iter().any(|v| v.reference == reference)
+}
+
+/// The thread a conversation-style panel shows: the `thread:` reference it
+/// was mounted for, else its `thread` prop, else the active thread.
 pub fn view_thread(view: &ViewInfo) -> Option<String> {
-    prop(view, "thread")
+    Ref::of(view)
+        .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+        .or_else(|| prop(view, "thread"))
         .filter(|t| !t.is_empty())
         .or_else(host::active_thread)
 }

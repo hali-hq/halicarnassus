@@ -87,7 +87,13 @@ fn on_input_event(
         TextInputEvent::Submit => t::UiEvent::InputSubmit(state),
         TextInputEvent::Changed => t::UiEvent::InputChanged(state),
         TextInputEvent::Focused => {
-            cx.default_global::<Inputs>().last_focused = Some((plugin.to_owned(), input_id.to_owned()));
+            let inputs = cx.default_global::<Inputs>();
+            inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
+            // Keyboard focus (⌘L, a click) moves view focus to the input's view.
+            let view = inputs.map.get(&(plugin.to_owned(), input_id.to_owned())).and_then(|e| e.view.as_ref()).map(|v| v.id);
+            if let Some(view) = view {
+                cx.defer(move |cx| super::screen::focus(Some(view), cx));
+            }
             t::UiEvent::InputFocus((input_id.to_owned(), true))
         }
         TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),

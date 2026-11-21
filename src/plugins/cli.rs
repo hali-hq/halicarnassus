@@ -144,12 +144,14 @@ hal: drive the running Halicarnassus app.
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
   hal status [id]                   plugins: state, source folder, errors, pending updates
-  hal panels                        layouts, panels, and which panel fills each region
-  hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
+  hal panels                        layouts, panels, and the kinds of reference plugins show
+  hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
-  hal place <region> <panel|default>  put a panel in a region (default: the layout's choice)
   hal layout <layout>               switch layout
+  hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+                                    (the layout picks the pane)
+  hal views                         every view on screen: what it shows, where; * = focused
   hal commands                      plugin commands
   hal run <command>                 run a plugin command
   hal screenshot <file.png>         capture the window
@@ -184,7 +186,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
                     let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let built = manager::rebuild_now(&key, cx).await;
                     let header = format!(
-                        "Created {id} in {}\nIts panel {id}/main is showing in the side region.",
+                        "Created {id} in {}\nIts panel {id}/main is open in a pane.",
                         dir.display()
                     );
                     match built {
@@ -207,24 +209,6 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             Ok(()) => ok(format!("{id} built and loaded.")),
             Err(err) => fail(err),
         },
-        (Some("place"), Some(region)) => {
-            let Some(panel) = arg(2) else {
-                return fail("Usage: hal place <region> <panel|default>");
-            };
-            let panel = (!matches!(panel, "default" | "none")).then(|| panel.to_owned());
-            cx.update(|cx| {
-                if let Some(p) = &panel
-                    && !registry::has_surface(p, cx)
-                {
-                    return fail(format!("There's no panel {p}. `hal panels` lists them."));
-                }
-                registry::apply_effects("hal", vec![Effect::SetRegionPanel(region.to_owned(), panel.clone())], cx);
-                ok(match panel {
-                    Some(p) => format!("{p} is in the {region} region."),
-                    None => format!("The {region} region shows the layout's default."),
-                })
-            })
-        }
         (Some("layout"), Some(layout)) => cx.update(|cx| {
             if !registry::has_surface(layout, cx) {
                 return fail(format!("There's no layout {layout}. `hal panels` lists them."));
@@ -232,6 +216,28 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             registry::apply_effects("hal", vec![Effect::SetLayout(layout.to_owned())], cx);
             ok(format!("Switched to {layout}."))
         }),
+        (Some("open"), Some(reference)) => {
+            let placement = if args.iter().any(|a| a == "--beside") {
+                t::Placement::Beside
+            } else if args.iter().any(|a| a == "--replace") {
+                t::Placement::Replace
+            } else {
+                t::Placement::Auto
+            };
+            let reference = reference.to_owned();
+            let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
+                Ok(_) => {
+                    registry::apply_effects("hal", vec![Effect::Open(reference.clone(), placement)], cx);
+                    Ok(format!("Asked the layout to open {reference}."))
+                }
+                Err(why) => Err(why),
+            });
+            settled(reply, cx).await
+        }
+        (Some("views"), _) => {
+            settled(Ok(String::new()), cx).await;
+            cx.update(|cx| ok(views(cx)))
+        }
         (Some("commands"), _) => cx.update(|cx| {
             let commands = cx.global::<PluginRegistry>().commands_with(cx.global::<UiConfig>());
             ok(commands
@@ -315,8 +321,8 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         }
         (
             Some(
-                command @ ("new" | "customize" | "build" | "place" | "layout" | "run" | "screenshot" | "merge"
-                | "reset" | "grant" | "revoke"),
+                command @ ("new" | "customize" | "build" | "layout" | "run" | "screenshot" | "merge"
+                | "reset" | "grant" | "revoke" | "open"),
             ),
             None,
         ) => {
@@ -324,6 +330,28 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
     }
+}
+
+/// The view tree as of the last frame, indented by depth.
+fn views(cx: &App) -> String {
+    let Some(screen) = cx.try_global::<super::screen::Screen>() else {
+        return "Nothing has been drawn yet.".into();
+    };
+    fn walk(views: &[super::screen::ViewRecord], parent: Option<u64>, depth: usize, focused: Option<u64>, out: &mut Vec<String>) {
+        for v in views.iter().filter(|v| v.parent == parent) {
+            let mark = if focused == Some(v.id) { "*" } else { " " };
+            let shows = if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
+            let props = if v.props.is_empty() || v.props == "{}" { String::new() } else { format!("  {}", v.props) };
+            out.push(format!("{mark}{}{} {}/{}  [{}]{shows}{props}", "  ".repeat(depth), v.id, v.plugin, v.surface, v.slot));
+            walk(views, Some(v.id), depth + 1, focused, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&screen.views, None, 0, screen.focused, &mut out);
+    if out.is_empty() {
+        return "No views on screen.".into();
+    }
+    out.join("\n")
 }
 
 fn processes(plugin: Option<&str>) -> String {
@@ -482,14 +510,16 @@ fn panels(cx: &mut App) -> Reply {
     for s in surfaces.iter().filter(|s| !s.is_layout) {
         out.push_str(&format!("   {}  {}\n", s.id, s.title));
     }
-    out.push_str(
-        "\nRegions (the built-in layouts use sidebar, header, conversation, composer, aside):\n",
-    );
-    if config.regions.is_empty() {
-        out.push_str("   all show the layout's defaults\n");
-    }
-    for (region, panel) in &config.regions {
-        out.push_str(&format!("   {region} → {panel}\n"));
+    out.push_str("\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n");
+    let mut viewers: Vec<(String, String)> = registry
+        .loaded_ids(config)
+        .iter()
+        .filter_map(|id| registry.active(id, config)?.manifest.clone())
+        .flat_map(|m| m.viewers.iter().map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel))).collect::<Vec<_>>())
+        .collect();
+    viewers.sort();
+    for (kind, panel) in viewers {
+        out.push_str(&format!("   {kind}:…  shown by {panel}\n"));
     }
     ok(out)
 }

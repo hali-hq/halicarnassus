@@ -9,7 +9,7 @@
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, native fallbacks)
 //! - `session_store`: per-plugin state that survives reloads and crashes
-//! - `config`: the user's layout/region/disabled choices
+//! - `config`: the user's layout and disabled-plugin choices
 //! - `upstream`: merging app updates into the user's copies of built-ins
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to
@@ -24,6 +24,7 @@ pub mod manager;
 pub mod registry;
 pub mod root;
 pub mod runtime;
+pub mod screen;
 pub mod session_store;
 pub mod skill;
 pub mod toolchain;
@@ -99,8 +100,15 @@ pub fn init(cx: &mut App) {
             AppEvent::ThreadCreated(id) => H::ThreadCreated(id),
             AppEvent::ThreadDeleted(id) => H::ThreadDeleted(id),
         };
+        // Threads are in the catalog.
+        let catalog = matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
         // Not mid-update of the app state: plugins may read it.
-        cx.defer(move |cx| registry::broadcast(event, cx));
+        cx.defer(move |cx| {
+            registry::broadcast(event, cx);
+            if catalog {
+                registry::broadcast(H::CatalogChanged, cx);
+            }
+        });
     })
     .detach();
 

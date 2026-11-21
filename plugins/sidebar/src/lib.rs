@@ -34,6 +34,11 @@ impl Plugin for Sidebar {
         let projects = host::projects();
         let threads = host::threads();
         let active = host::active_thread();
+        // Threads showing in a pane (the active one is highlighted more strongly).
+        let open: Vec<String> = host::views()
+            .iter()
+            .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::THREAD)?.to_owned()))
+            .collect();
         let now = host::now();
 
         let mut list = div().id("sidebar-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
@@ -70,7 +75,8 @@ impl Plugin for Sidebar {
             );
             if !collapsed {
                 for thread in rows {
-                    group = group.child(self.thread_row(thread, active.as_deref() == Some(&thread.id), now));
+                    let active = active.as_deref() == Some(&thread.id);
+                    group = group.child(self.thread_row(thread, active, open.contains(&thread.id), now));
                 }
             }
             list = list.child(group);
@@ -148,7 +154,7 @@ impl Plugin for Sidebar {
             "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
             "new-in" => host::new_thread(Some(arg)),
-            "select" => host::select_thread(arg),
+            "select" => host::open(&Ref::thread(arg).as_string(), Placement::Auto),
             "delete" => host::delete_thread(arg),
             "fork" => host::fork_thread(arg),
             "toggle-project" => {
@@ -176,12 +182,14 @@ impl Plugin for Sidebar {
 }
 
 impl Sidebar {
-    fn thread_row(&self, thread: &ThreadSummary, active: bool, now: u64) -> El {
+    /// `active`: the thread you're in; `open`: showing in a pane.
+    fn thread_row(&self, thread: &ThreadSummary, active: bool, open: bool, now: u64) -> El {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
         div()
             .id(format!("thread-{}", thread.id))
+            .relative()
             .flex_row()
             .items_center()
             .gap(8.)
@@ -191,10 +199,25 @@ impl Sidebar {
             .rounded(6.)
             .text_sm()
             .when(active, |d| d.bg("surface-raised").text_color("text"))
-            .when(!active, |d| d.text_color("text-muted"))
+            .when(!active && open, |d| d.text_color("text"))
+            .when(!active && !open, |d| d.text_color("text-muted"))
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(15.)
+                        .top(12.)
+                        .size(5.)
+                        .rounded_full()
+                        .bg(if active { "accent" } else { "text-faint" })
+                        .tooltip("Open in a pane"),
+                )
+            })
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_hover(action("hover", &thread.id))
+            // Drag onto a pane: its center shows the thread there, an edge splits.
+            .draggable_reference(Ref::thread(thread.id.clone()))
             .when(thread.plugin_source.is_some(), |d| {
                 d.child(icon("puzzle").size(12.).text_color("accent"))
             })

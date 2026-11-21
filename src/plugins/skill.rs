@@ -71,7 +71,7 @@ fn manifest() -> String {
 /// `thread new`/`thread send` (start work that runs, and costs, on its own).
 const PREAPPROVED: &[&str] = &[
     "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
-    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait",
+    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views",
 ];
 
 /// Permission rules for this install's `hal`, written exactly as the skill
@@ -156,13 +156,17 @@ state, `build`, `restart` and the commands that drive the window run without ask
   before quitting, rebuilding or installing the app.
 - `{hal} status` lists every plugin: id, state, source folder, errors, pending updates.
   `{hal} status <id>` shows one in full.
-- `{hal} panels` lists layouts and panels, and which panel fills each region.
+- `{hal} panels` lists layouts, panels, and which kinds of reference plugins show.
 - `{hal} new <name> [idea…]` scaffolds a plugin in the user's plugin folder. It already
-  builds and shows in the layout's side region. Prints its id and folder.
+  builds and opens in a pane. Prints its id and folder.
 - `{hal} customize <id>` prints the folder to edit for an existing plugin.
 - `{hal} build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
   fails. Run it after every round of edits, and fix what it reports.
-- `{hal} place <region> <panel|default>` and `{hal} layout <layout>` arrange the window.
+- `{hal} layout <layout>` switches layout (tiling is the built-in one).
+- `{hal} open <ref> [--beside|--replace]` shows something: `thread:<id>`, `file:<path>`,
+  `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane.
+  `{hal} views` lists every view on screen: what it shows, which slot holds it, and which has
+  focus (`*`).
 - `{hal} commands` and `{hal} run <command>` list and run plugin commands.
 - `{hal} screenshot <file.png>` captures the window, to check your work visually.
 - `{hal} merge <id>` hands a pending update of a customized built-in to a new Claude thread.
@@ -199,8 +203,8 @@ launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name>
 
 Prefer, in this order:
 
-1. Rearranging what exists: `place` a panel in a region, switch `layout`.
-2. A new plugin: a panel placed in a region, a command with a keybinding, theme colors in its
+1. Rearranging what exists: `open` a panel in a pane (`panel:<plugin-id>/<panel>`).
+2. A new plugin: a panel opened in a pane, a command with a keybinding, theme colors in its
    manifest. New plugins never conflict with app updates.
 3. Customizing a built-in. {in_place} Only do this when the change needs the built-in's own
    code, and keep the diff small and local: every app update to that built-in has to be merged
@@ -225,8 +229,8 @@ Read these before writing code:
   hot reloads. Processes outlive reloads too: pick them back up with `host::processes()`, and
   watch `HostEvent::ProcessExited`/`ProcessTitle`. `hal.terminal` (in the built-ins) is the example.
 - `{sdk}/wit/halicarnassus.wit`: the contract. Every node kind and style, and every host
-  function: threads, items, sending messages, permissions, layouts, regions, commands,
-  plugins, storage, processes.
+  function: threads, items, sending messages, permissions, what's shown (`open`, `views`,
+  the catalog), commands, plugins, storage, processes.
 - Examples of every feature: the built-in plugins in `{builtins}` (layouts, sidebar,
   conversation, composer, palette, plugin-manager, terminal).
 
@@ -283,8 +287,16 @@ Rules:
   (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not
   quitting, so write as you go and read it back in `init` (drafts, selections, open tabs).
   `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
-- Panels appear where layouts mount them with `slot(region, fallback, props)`. Commands with
-  keys get keybindings and appear in the ⌘K palette.
+- Things on screen are named by references: `thread:<id>`, `file:<path>`, `terminal:<id>`,
+  `panel:<plugin-id>/<panel>`, or your own kind (`<plugin-id>:…`); `hal_sdk::Ref` builds them.
+  `host::open(ref, placement)` asks the layout to show one; `host::close(ref)` takes it away;
+  `hal_sdk::shown(ref)` says whether it's on screen. A panel that shows a kind of reference
+  declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
+  `host::publish_catalog` lists things a pane can show (one entry per open item).
+  `host::views()`/`focused_view()` say what's on screen and where focus is (with
+  `HostEvent::ViewsChanged`/`FocusChanged`). Mount another panel inside yours with
+  `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
+  palette.
 - Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
   running in.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.
@@ -316,10 +328,10 @@ mod tests {
     fn permission_rules_cover_routine_commands_only() {
         let rules = hal_permission_rules();
         let has = |command: &str| rules.iter().any(|r| r.ends_with(&format!(" {command}:*)")));
-        for command in ["restart", "build", "ui", "click", "keys", "status"] {
+        for command in ["restart", "build", "ui", "click", "keys", "status", "views"] {
             assert!(has(command), "{command} should be pre-approved");
         }
-        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize"] {
+        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"] {
             assert!(!has(command), "{command} must still ask");
         }
         assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));

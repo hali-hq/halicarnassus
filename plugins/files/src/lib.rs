@@ -24,10 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::*;
 
-const PANEL: &str = "hal.files/files";
-/// Where the panel goes when the toggle command opens it.
-const REGION: &str = "aside";
+const ID: &str = "hal.files";
+/// The panel, as a reference.
+const PANEL: &str = "panel:hal.files/files";
 const STATE_KEY: &str = "view";
+/// Session-state key for the files shown in their own panes.
+const PANES_KEY: &str = "panes";
 const FILTER: &str = "filter";
 const LIST: &str = "files";
 const GOTO: &str = "goto";
@@ -105,13 +107,22 @@ struct Files {
     /// Focus the filter once the panel has drawn it (it may not exist yet
     /// when the toggle command runs).
     focus_filter: bool,
+    /// Files shown in their own panes (`file:` references): absolute path →
+    /// handle. Closed once no pane shows them.
+    panes: BTreeMap<String, u32>,
+    /// Opening a pane's file failed, by path.
+    pane_errors: BTreeMap<String, String>,
+    /// What we last put in the catalog.
+    published: Vec<String>,
 }
 
 impl Plugin for Files {
     fn manifest(&self) -> Manifest {
-        manifest("hal.files", "Files")
+        manifest(ID, "Files")
             .description("The project's files as a folder tree, with a viewer for files of any size")
             .panel("files", "Files")
+            .panel("file", "File")
+            .viewer(Ref::FILE, "file")
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
             .command("go-to-line", "Files: Go to line…", Some("ctrl-g"))
@@ -124,6 +135,7 @@ impl Plugin for Files {
         if let Some(view) = session::load::<View>(STATE_KEY).or_else(|| util::restore(previous)) {
             self.view = view;
         }
+        self.panes = session::load(PANES_KEY).unwrap_or_default();
         // Tell this instance's timers apart from any a previous build left armed.
         self.timer_seq = host::now() * 1000;
     }
@@ -132,7 +144,10 @@ impl Plugin for Files {
         util::save(&self.view)
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == "file" {
+            return self.file_pane(view);
+        }
         self.sync();
         self.sync_file();
         self.arm_timer();
@@ -173,6 +188,12 @@ impl Plugin for Files {
             .on_click(action(if row.dir { "toggle-dir" } else { "open-file" }, row.path))
             .on_right_click(action("menu", row.path))
             .tooltip(row.path.to_owned());
+        // Drag a file onto a pane to open it there.
+        if !row.dir
+            && let Some(path) = self.absolute(row.path)
+        {
+            el = el.draggable_reference(Ref::file(path));
+        }
 
         if row.flat {
             // A filter match: the file name, then its folder.
@@ -204,7 +225,26 @@ impl Plugin for Files {
         el.when(row.menu, |d| d.child(self.context_menu(row.path, row.dir)))
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        self.handle_event(view, event);
+        self.publish();
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            // Claude just finished changing things: look again soon.
+            HostEvent::TurnFinished(_) => self.fetched_at = 0,
+            // Maybe the user answered the "read files" question: try again.
+            HostEvent::PluginsChanged => self.waiting = false,
+            HostEvent::ViewsChanged => self.close_unshown(),
+            _ => {}
+        }
+        self.publish();
+    }
+}
+
+impl Files {
+    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::Timer(token) => {
@@ -256,10 +296,10 @@ impl Plugin for Files {
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
             "toggle" => {
-                if host::region_panel(REGION).as_deref() == Some(PANEL) {
-                    host::set_region_panel(REGION, None);
+                if shown(PANEL) {
+                    host::close(PANEL);
                 } else {
-                    host::set_region_panel(REGION, Some(PANEL));
+                    host::open(PANEL, Placement::Beside);
                     self.focus_filter = true;
                 }
             }
@@ -289,8 +329,16 @@ impl Plugin for Files {
             }
             "retry-open" => {
                 self.open_error = None;
+                self.pane_errors.clear();
                 self.declined = false;
             }
+            "open-in-pane" => {
+                self.close_menu();
+                if let Some(path) = self.absolute(arg) {
+                    host::open(&Ref::file(path).as_string(), Placement::Beside);
+                }
+            }
+            "open-path" => host::open_url(&file_url(arg)),
             "menu" => {
                 self.menu = Some(arg.to_owned());
                 self.select(Some(arg.to_owned()));
@@ -355,18 +403,6 @@ impl Plugin for Files {
         }
     }
 
-    fn on_host_event(&mut self, event: HostEvent) {
-        match event {
-            // Claude just finished changing things: look again soon.
-            HostEvent::TurnFinished(_) => self.fetched_at = 0,
-            // Maybe the user answered the "read files" question: try again.
-            HostEvent::PluginsChanged => self.waiting = false,
-            _ => {}
-        }
-    }
-}
-
-impl Files {
     // ---- Data ---------------------------------------------------------------
 
     /// Follow the pinned folder or the active thread's, and fetch the file
@@ -723,7 +759,15 @@ impl Files {
             })
             .child(icon_button("x").tooltip("Close file").on_click("close-file"));
 
-        let body = match (&self.info, &self.open_error) {
+        let path = self.view.open.as_deref().and_then(|rel| self.absolute(rel)).unwrap_or_default();
+        let body = self.file_body(&rel, &path, self.view.handle, self.info.as_ref(), self.open_error.as_deref());
+        div().size_full().flex_col().text_sm().child(header).child(body)
+    }
+
+    /// What a viewer shows under its header: the file, or why it can't.
+    /// `name` is how it's referred to in messages, `path` its absolute path.
+    fn file_body(&self, name: &str, path: &str, handle: Option<u32>, info: Option<&FileInfo>, error: Option<&str>) -> El {
+        match (info, error) {
             (_, Some(err)) => notice(err, Some(("Try again", "retry-open"))),
             (None, None) if self.declined => notice(
                 "Files isn't allowed to read files. Allow it with `hal grant hal.files read-files`, then try again.",
@@ -732,14 +776,11 @@ impl Files {
             (None, None) if self.waiting => notice("Waiting for you to allow reading files…", None),
             (None, None) => notice("Opening…", None),
             (Some(info), None) if info.binary => notice(
-                &format!("{} looks like a binary file ({}), so it isn't shown.", rel, format_bytes(info.size)),
-                Some(("Open with default app", "open-current")),
+                &format!("{} looks like a binary file ({}), so it isn't shown.", name, format_bytes(info.size)),
+                Some(("Open with default app", &action("open-path", path))),
             ),
             (Some(info), None) => {
-                let view = div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(file_view(self.view.handle.unwrap_or_default()));
+                let view = div().flex_1().min_h_0().child(file_view(handle.unwrap_or_default()));
                 match &info.error {
                     Some(err) => div()
                         .flex_1()
@@ -750,8 +791,125 @@ impl Files {
                     None => view,
                 }
             }
+        }
+    }
+
+    // ---- Files in their own panes ----------------------------------------------
+
+    /// A `file:` reference, in a pane of its own.
+    fn file_pane(&mut self, view: &ViewInfo) -> El {
+        let Some(path) = Ref::of(view).and_then(|r| r.id_of(Ref::FILE).map(str::to_owned)) else {
+            return notice("No file to show.", None);
         };
-        div().size_full().flex_col().text_sm().child(header).child(body)
+        let handle = self.pane_handle(&path);
+        let info = handle.and_then(host::file);
+        let status = match &info {
+            Some(info) if !info.done => format!("{} · indexing · {} lines so far", format_bytes(info.size), group(info.lines)),
+            Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
+            None => String::new(),
+        };
+        let header = div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(10.)
+            .py(4.)
+            .border_b(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .child(div().flex_1().min_w_0().truncate().child(path.clone()).tooltip(path.clone()))
+            .child(div().flex_none().child(status));
+        let error = self.pane_errors.get(&path).cloned();
+        div()
+            .size_full()
+            .flex_col()
+            .text_sm()
+            .child(header)
+            .child(self.file_body(&path, &path, handle, info.as_ref(), error.as_deref()))
+    }
+
+    /// The handle a pane shows `path` with, opening it the first time.
+    fn pane_handle(&mut self, path: &str) -> Option<u32> {
+        if let Some(&handle) = self.panes.get(path) {
+            if host::file(handle).is_some_and(|i| i.path == path) {
+                return Some(handle);
+            }
+            // Lost (a crash) or reused: open it again.
+            self.panes.remove(path);
+        }
+        if self.waiting || self.declined || self.pane_errors.contains_key(path) {
+            return None;
+        }
+        match host::file_open(path) {
+            Ok(handle) => {
+                self.panes.insert(path.to_owned(), handle);
+                session::save(PANES_KEY, &self.panes);
+                Some(handle)
+            }
+            Err(err) if err.contains("Waiting for the user") => {
+                self.waiting = true;
+                None
+            }
+            Err(err) if err.contains("declined") => {
+                self.declined = true;
+                None
+            }
+            Err(err) => {
+                self.pane_errors.insert(path.to_owned(), err);
+                None
+            }
+        }
+    }
+
+    /// Close the files no pane shows any more.
+    fn close_unshown(&mut self) {
+        let shown: Vec<String> = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID && v.surface == "file")
+            .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::FILE)?.to_owned()))
+            .collect();
+        let before = self.panes.len();
+        self.panes.retain(|path, handle| {
+            let keep = shown.contains(path);
+            if !keep {
+                host::file_close(*handle);
+            }
+            keep
+        });
+        self.pane_errors.retain(|path, _| shown.contains(path));
+        if self.panes.len() != before {
+            session::save(PANES_KEY, &self.panes);
+        }
+    }
+
+    /// Put the open files in the catalog: the viewer's, and those in panes.
+    /// Only when they changed (never from `render`: publishing re-renders).
+    fn publish(&mut self) {
+        let mut paths: Vec<String> = self.view.open.as_deref().and_then(|rel| self.absolute(rel)).into_iter().collect();
+        for path in self.panes.keys() {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        if paths == self.published {
+            return;
+        }
+        let entries: Vec<CatalogEntry> = paths
+            .iter()
+            .map(|path| {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                CatalogEntry {
+                    reference: Ref::file(path.clone()).as_string(),
+                    title: name.to_owned(),
+                    icon: Some("file".into()),
+                    detail: Some(dir.to_owned()),
+                }
+            })
+            .collect();
+        host::publish_catalog(&entries);
+        self.published = paths;
     }
 
     fn header(&self) -> El {
@@ -826,6 +984,7 @@ impl Files {
         ));
         if !dir {
             menu = menu.child(menu_item("Open containing folder", false, action("open-folder-of", path)));
+            menu = menu.child(menu_item("Open in a pane", false, action("open-in-pane", path)));
         }
         if !self.filter.is_empty() {
             menu = menu.child(menu_item("Show in tree", false, action("reveal", path)));

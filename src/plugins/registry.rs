@@ -142,6 +142,34 @@ impl PluginRegistry {
         out
     }
 
+    /// Ids of the plugins with a loaded instance.
+    pub fn loaded_ids(&self, config: &UiConfig) -> Vec<String> {
+        self.active_entries(config).filter_map(|e| e.id().map(str::to_owned)).collect()
+    }
+
+    /// The panel ("<plugin-id>/<panel>") that shows references of `kind`:
+    /// a plugin of the user's wins over a built-in, else the first loaded.
+    pub fn viewer_for(&self, kind: &str, config: &UiConfig) -> Option<String> {
+        let mut found: Option<(&PluginEntry, String)> = None;
+        for entry in self.active_entries(config) {
+            let Some(m) = &entry.manifest else { continue };
+            let Some(viewer) = m.viewers.iter().find(|v| v.kind == kind) else { continue };
+            if found.as_ref().is_none_or(|(f, _)| f.origin == Origin::Builtin && entry.origin == Origin::User) {
+                found = Some((entry, format!("{}/{}", m.id, viewer.panel)));
+            }
+        }
+        found.map(|(_, panel)| panel)
+    }
+
+    /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
+    /// need one, so they're not worth listing as panels on their own.
+    pub fn viewer_panels(&self, config: &UiConfig) -> Vec<String> {
+        self.active_entries(config)
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| m.viewers.iter().map(move |v| format!("{}/{}", m.id, v.panel)))
+            .collect()
+    }
+
     pub fn surfaces(&self) -> Vec<t::SurfaceRef> {
         self.surfaces_with(&UiConfig::default())
     }
@@ -243,7 +271,7 @@ pub fn current_layout(cx: &App) -> Option<String> {
         .layout
         .clone()
         .filter(|l| layouts.contains(l))
-        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/classic").cloned())
+        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/tiling").cloned())
         .or_else(|| layouts.into_iter().next())
 }
 
@@ -254,6 +282,46 @@ pub fn has_surface(qualified: &str, cx: &App) -> bool {
         .surfaces_with(cx.global::<UiConfig>())
         .iter()
         .any(|s| s.id == qualified)
+}
+
+/// The panel ("<plugin-id>/<panel>") that shows a reference: the panel
+/// itself for `panel:`, else the one that declared the kind. Errs with a line
+/// to show in its place.
+pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
+    let Some((kind, id)) = reference.split_once(':').filter(|(k, _)| !k.is_empty()) else {
+        return Err(format!("“{reference}” isn't a reference (kind:id)."));
+    };
+    if kind == "panel" {
+        return if has_surface(id, cx) { Ok(id.to_owned()) } else { Err(format!("No panel “{id}”.")) };
+    }
+    cx.global::<PluginRegistry>()
+        .viewer_for(kind, cx.global::<UiConfig>())
+        .filter(|panel| has_surface(panel, cx))
+        .ok_or_else(|| format!("No plugin shows “{kind}:” references."))
+}
+
+/// Hand an `open` request to the current layout, which decides where it goes.
+pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App) {
+    let request = t::OpenRequest { reference, placement, from: from.to_owned() };
+    to_layout(t::UiEvent::OpenRequested(request), cx);
+}
+
+/// Deliver a request to the current layout, with its view. Returns false if
+/// there's no layout to take it.
+fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
+    // The layout chosen now, which may not have been drawn yet (just switched).
+    let Some(layout) = current_layout(cx) else {
+        eprintln!("[plugins] no layout to take {event:?}");
+        return false;
+    };
+    let Some((plugin, surface)) = split_qualified(&layout) else { return false };
+    let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
+    let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
+        s.views.iter().find(|v| v.slot == "layout" && v.parent.is_none() && v.plugin == plugin && v.surface == surface).map(|v| v.id)
+    });
+    let info = t::ViewInfo { id: drawn.unwrap_or(0), surface, props: "{}".into(), reference: String::new() };
+    dispatch(&plugin, Some(&info), event, cx);
+    true
 }
 
 /// (plugin id, surface name) from "<id>/<name>".
@@ -522,18 +590,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
-            Effect::SetRegionPanel(region, panel) => config::update(cx, |c| match panel {
-                Some(panel) => {
-                    c.regions.insert(region, panel);
-                }
-                None => {
-                    c.regions.remove(&region);
-                }
-            }),
             Effect::RunCommand(id) => run_command(&id, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetPluginEnabled(id, enabled) => {
                 if !enabled {
+                    super::screen::forget_plugin(&id, cx);
                     crate::processes::kill_plugin(&id);
                     crate::textfiles::close_plugin(&id);
                     // Disabling is a fresh start; hot reloads and crashes aren't.
@@ -564,6 +625,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
+            Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
+            Effect::Close(reference) => {
+                to_layout(t::UiEvent::CloseRequested(reference), cx);
+            }
+            Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     eprintln!("[plugins] {err}");

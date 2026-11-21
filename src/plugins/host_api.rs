@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use super::{
-    config::UiConfig,
     registry::{self, PluginRegistry},
     runtime::{Effect, HostState, t, wit::hal::plugin::host::Host},
 };
@@ -285,6 +284,35 @@ impl Host for HostState {
         self.effects.push(Effect::CloseModal);
     }
 
+    // ---- What's shown ------------------------------------------------------------
+
+    fn open(&mut self, reference: String, placement: t::Placement) {
+        self.effects.push(Effect::Open(reference, placement));
+    }
+
+    fn close(&mut self, reference: String) {
+        self.effects.push(Effect::Close(reference));
+    }
+
+    fn views(&mut self) -> Vec<t::ViewEntry> {
+        let cx = self.app();
+        cx.try_global::<super::screen::Screen>()
+            .map(|s| s.views.iter().map(super::screen::ViewRecord::to_wit).collect())
+            .unwrap_or_default()
+    }
+
+    fn focused_view(&mut self) -> Option<u64> {
+        self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
+    }
+
+    fn publish_catalog(&mut self, entries: Vec<t::CatalogEntry>) {
+        self.effects.push(Effect::PublishCatalog(entries));
+    }
+
+    fn catalog(&mut self) -> Vec<t::CatalogItem> {
+        super::screen::catalog(self.app())
+    }
+
     // ---- Layout & plugins --------------------------------------------------------
 
     fn current_layout(&mut self) -> String {
@@ -297,13 +325,6 @@ impl Host for HostState {
     fn surfaces(&mut self) -> Vec<t::SurfaceRef> {
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
-    }
-    fn region_panel(&mut self, region: String) -> Option<String> {
-        let cx = self.app();
-        cx.global::<UiConfig>().regions.get(&region).cloned()
-    }
-    fn set_region_panel(&mut self, region: String, panel: Option<String>) {
-        self.effects.push(Effect::SetRegionPanel(region, panel));
     }
     fn commands(&mut self) -> Vec<t::CommandRef> {
         let cx = self.app();

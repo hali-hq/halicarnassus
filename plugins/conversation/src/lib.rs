@@ -47,6 +47,8 @@ impl Plugin for Conversation {
             .description("Thread header and transcript")
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
+            .panel("thread", "Conversation")
+            .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
             .build()
@@ -66,6 +68,24 @@ impl Plugin for Conversation {
         let thread = view_thread(view);
         match view.surface.as_str() {
             "header" => self.header(thread.as_deref()),
+            // A whole conversation (what `thread:` references show): the
+            // transcript, with the composer under it.
+            "thread" => {
+                let composer_props = thread.as_deref().map_or_else(|| "{}".to_owned(), |t| props(&[("thread", t)]));
+                let body = match &thread {
+                    Some(thread) => self.transcript(thread),
+                    None => empty_state(None),
+                };
+                div()
+                    .size_full()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(body))
+                    .child(div().flex_none().child(mount(
+                        Ref::panel("hal.composer/composer"),
+                        "composer",
+                        composer_props,
+                    )))
+            }
             _ => match thread {
                 Some(thread) => self.transcript(&thread),
                 None => empty_state(None),

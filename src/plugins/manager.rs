@@ -1015,8 +1015,8 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
 // ---- Creating plugins -------------------------------------------------------------------
 
 /// Scaffold a new plugin in the user's plugin folder and start building it.
-/// With `show`, its panel goes in the layout's side region. Returns its id
-/// and folder.
+/// With `show`, its panel opens in a pane (showing a placeholder until the
+/// first build loads). Returns its id and folder.
 pub fn create_files(name: &str, idea: &str, show: bool, cx: &mut App) -> Result<(String, PathBuf), String> {
     let name = if name.trim().is_empty() { "My plugin" } else { name.trim() };
     let slug = {
@@ -1043,15 +1043,12 @@ pub fn create_files(name: &str, idea: &str, show: bool, cx: &mut App) -> Result<
     });
     reload(crate_name, Origin::User, cx);
     if show {
-        config::update(cx, |c| {
-            c.regions.insert("aside".into(), format!("{id}/main"));
-        });
+        registry::open(format!("panel:{id}/main"), super::runtime::t::Placement::Beside, "hal", cx);
     }
     Ok((id, dir))
 }
 
-/// Scaffold a new plugin, show it in the layout's side region, and ask Claude
-/// to build it.
+/// Scaffold a new plugin, open its panel in a pane, and ask Claude to build it.
 pub fn create(name: &str, idea: &str, cx: &mut App) {
     let (id, dir) = match create_files(name, idea, true, cx) {
         Ok(created) => created,
@@ -1062,7 +1059,7 @@ pub fn create(name: &str, idea: &str, cx: &mut App) {
     };
     let message = format!(
         "Build this plugin: {idea}\n\n(This folder has a skeleton that already builds and is \
-         showing in the app as the panel “{id}/main”, in the side region of the layout.)"
+         showing in the app as the panel “{id}/main”, in a pane of its own.)"
     );
     let title = if name.trim().is_empty() { "My plugin" } else { name.trim() };
     let state = app_state::get(cx);

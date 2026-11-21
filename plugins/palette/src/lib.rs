@@ -15,6 +15,8 @@ struct Palette {
 enum Target {
     Command(String),
     Thread(String),
+    /// Something from the catalog: a panel, a terminal, an open file…
+    Open(String),
     Layout(String),
     Plugins,
 }
@@ -23,7 +25,7 @@ struct Entry {
     title: String,
     detail: String,
     keys: Option<String>,
-    icon: &'static str,
+    icon: String,
     target: Target,
 }
 
@@ -38,7 +40,7 @@ impl Palette {
                 title: command.title,
                 detail: command.plugin_name,
                 keys: command.keys,
-                icon: "command",
+                icon: "command".into(),
                 target: Target::Command(command.id),
             });
         }
@@ -46,7 +48,7 @@ impl Palette {
             title: "Plugins…".into(),
             detail: "Manage, customize and create plugins".into(),
             keys: None,
-            icon: "puzzle",
+            icon: "puzzle".into(),
             target: Target::Plugins,
         });
         let current = host::current_layout();
@@ -60,7 +62,7 @@ impl Palette {
                 title,
                 detail: if surface.id == current { "current".into() } else { surface.description },
                 keys: None,
-                icon: "layout",
+                icon: "layout".into(),
                 target: Target::Layout(surface.id),
             });
         }
@@ -72,8 +74,25 @@ impl Palette {
                 title: thread.title.unwrap_or_else(|| "New thread".into()),
                 detail: project,
                 keys: None,
-                icon: "message",
+                icon: "message".into(),
                 target: Target::Thread(thread.id),
+            });
+        }
+        // Everything else a pane can show (threads are above). Parts of a
+        // conversation pane aren't worth opening on their own.
+        for item in host::catalog() {
+            let Some(r) = Ref::parse(&item.entry.reference) else { continue };
+            if r.kind == Ref::THREAD
+                || (r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer"))
+            {
+                continue;
+            }
+            all.push(Entry {
+                title: format!("Open: {}", item.entry.title),
+                detail: item.entry.detail.clone().unwrap_or_default(),
+                keys: None,
+                icon: item.entry.icon.clone().unwrap_or_else(|| "layout".into()),
+                target: Target::Open(item.entry.reference),
             });
         }
         if self.query.trim().is_empty() {
@@ -103,7 +122,8 @@ impl Palette {
         host::close_modal();
         match target {
             Target::Command(id) => host::run_command(&id),
-            Target::Thread(id) => host::select_thread(&id),
+            Target::Thread(id) => host::open(&Ref::thread(id).as_string(), Placement::Auto),
+            Target::Open(reference) => host::open(&reference, Placement::Auto),
             Target::Layout(id) => host::set_layout(&id),
             Target::Plugins => host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}"),
         }
@@ -135,7 +155,7 @@ impl Plugin for Palette {
                 .when(selected, |d| d.bg("accent-soft"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(action("run", ix))
-                .child(icon(entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+                .child(icon(&entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
                 .child(div().flex_none().text_color("text").child(entry.title))
                 .child(
                     div()

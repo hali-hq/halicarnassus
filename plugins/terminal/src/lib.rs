@@ -9,9 +9,8 @@
 use hal_sdk::*;
 
 const ID: &str = "hal.terminal";
-const PANEL: &str = "hal.terminal/terminal";
-/// Where the panel goes when a command opens it and no layout shows it.
-const REGION: &str = "aside";
+/// The tabbed panel, as a reference.
+const PANEL: &str = "panel:hal.terminal/terminal";
 /// Session-state key for the tab list.
 const STATE_KEY: &str = "tabs";
 
@@ -44,6 +43,8 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
+    /// What we last put in the catalog.
+    published: Vec<(String, String)>,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -52,6 +53,8 @@ impl Plugin for Terminal {
         let mut manifest = manifest(ID, "Terminal")
             .description("Terminals in tabs, in the folder of the thread you're in")
             .panel("terminal", "Terminal")
+            .panel("single", "Terminal (one)")
+            .viewer(Ref::TERMINAL, "single")
             .command("new-terminal", "New terminal", Some("ctrl-`"))
             .command("toggle", "Toggle terminal", None)
             .build();
@@ -69,8 +72,11 @@ impl Plugin for Terminal {
         util::save(self)
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
         self.attach();
+        if view.surface == "single" {
+            return self.single(view);
+        }
         div()
             .size_full()
             .flex_col()
@@ -81,7 +87,19 @@ impl Plugin for Terminal {
             .child(self.body())
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        self.handle_event(view, event);
+        self.publish();
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        self.host_event(event);
+        self.publish();
+    }
+}
+
+impl Terminal {
+    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.attach();
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
@@ -90,15 +108,22 @@ impl Plugin for Terminal {
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
             "new" => self.new_tab(),
+            // A new shell in a pane of its own.
             "new-terminal" => {
+                let before = self.tabs.len();
                 self.new_tab();
-                show_panel();
+                match self.active.clone() {
+                    Some(id) if self.tabs.len() > before => host::open(&Ref::terminal(id).as_string(), Placement::Beside),
+                    // Waiting for permission, or it failed: the tabbed panel says so.
+                    _ => host::open(PANEL, Placement::Beside),
+                }
             }
+            // The tabbed panel.
             "toggle" => {
-                if host::region_panel(REGION).as_deref() == Some(PANEL) {
-                    host::set_region_panel(REGION, None);
+                if shown(PANEL) {
+                    host::close(PANEL);
                 } else {
-                    show_panel();
+                    host::open(PANEL, Placement::Beside);
                     if self.tabs.is_empty() {
                         self.new_tab();
                     }
@@ -107,6 +132,19 @@ impl Plugin for Terminal {
             "select" => {
                 self.active = Some(arg.to_owned());
                 self.save_session();
+            }
+            // Show the tab in a pane of its own.
+            "pop-out" => {
+                if let Some(id) = self.active.clone() {
+                    host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                }
+            }
+            // A pane whose terminal was closed: a new one, in that pane.
+            "new-here" => {
+                self.new_tab();
+                if let Some(id) = self.active.clone() {
+                    host::open(&Ref::terminal(id).as_string(), Placement::Replace);
+                }
             }
             "close" => self.close(arg),
             "restart" => self.restart(arg),
@@ -124,7 +162,7 @@ impl Plugin for Terminal {
         }
     }
 
-    fn on_host_event(&mut self, event: HostEvent) {
+    fn host_event(&mut self, event: HostEvent) {
         self.attach();
         match event {
             HostEvent::ProcessExited((id, code)) => {
@@ -153,9 +191,69 @@ impl Plugin for Terminal {
             _ => {}
         }
     }
-}
 
-impl Terminal {
+    /// Put each terminal in the catalog, so a pane can show it. Only when
+    /// they changed (never from `render`: publishing re-renders).
+    fn publish(&mut self) {
+        let now: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let title = match self.tab_number(t) {
+                    Some(n) => format!("{} {n}", tab_title(t)),
+                    None => tab_title(t),
+                };
+                (t.id.clone(), title)
+            })
+            .collect();
+        if now == self.published {
+            return;
+        }
+        let entries: Vec<CatalogEntry> = now
+            .iter()
+            .zip(&self.tabs)
+            .map(|((id, title), tab)| CatalogEntry {
+                reference: Ref::terminal(id.clone()).as_string(),
+                title: title.clone(),
+                icon: Some("terminal".into()),
+                detail: Some(tab.cwd.clone()),
+            })
+            .collect();
+        host::publish_catalog(&entries);
+        self.published = now;
+    }
+
+    /// Whether a pane of its own shows this terminal.
+    fn in_own_pane(id: &str) -> bool {
+        let reference = Ref::terminal(id).as_string();
+        host::views().iter().any(|v| v.plugin == ID && v.surface == "single" && v.reference == reference)
+    }
+
+    /// One terminal (a `terminal:` reference), in a pane of its own.
+    fn single(&self, view: &ViewInfo) -> El {
+        let id = Ref::of(view).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned)).unwrap_or_default();
+        let body = match self.tabs.iter().find(|t| t.id == id) {
+            Some(tab) => Self::terminal_body(tab),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(10.)
+                .text_sm()
+                .text_color("text-faint")
+                .child("This terminal was closed")
+                .child(primary_button("New terminal").on_click("new-here")),
+        };
+        div()
+            .size_full()
+            .flex_col()
+            .bg("code-bg")
+            .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
+            .child(body)
+    }
+
     /// Pick up our processes (after a load, reload or crash). Runs once, on
     /// the first call after `init`.
     fn attach(&mut self) {
@@ -333,6 +431,15 @@ impl Terminal {
                 .tooltip("New terminal (ctrl-`)")
                 .on_click("new"),
         )
+        .child(div().flex_1())
+        .when(self.active.is_some(), |d| {
+            d.child(
+                icon_button("columns")
+                    .flex_none()
+                    .tooltip("Open this terminal in its own pane")
+                    .on_click("pop-out"),
+            )
+        })
     }
 
     fn tab(&self, tab: &Tab) -> El {
@@ -354,6 +461,8 @@ impl Terminal {
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &tab.id))
             .tooltip(tab.cwd.clone())
+            // Drag a tab onto a pane to show it there.
+            .draggable_reference(Ref::terminal(tab.id.clone()))
             .child(
                 icon("terminal")
                     .size(12.)
@@ -445,6 +554,22 @@ impl Terminal {
                 .child(primary_button("New terminal").on_click("new"))
                 .child(text("ctrl-`").text_xs());
         };
+        if Self::in_own_pane(&tab.id) {
+            // Drawing it twice would fight over one screen.
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color("text-faint")
+                .child("Showing in its own pane");
+        }
+        Self::terminal_body(tab)
+    }
+
+    fn terminal_body(tab: &Tab) -> El {
         div()
             .flex_1()
             .min_h_0()
@@ -510,13 +635,6 @@ fn error_bar(err: &str) -> El {
         .text_color("danger")
         .child(div().flex_1().min_w_0().child(sel_text(err)))
         .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
-}
-
-/// Make sure a region shows the panel.
-fn show_panel() {
-    if host::region_panel(REGION).as_deref() != Some(PANEL) {
-        host::set_region_panel(REGION, Some(PANEL));
-    }
 }
 
 /// The active thread's folder, else the home folder.

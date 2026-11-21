@@ -17,6 +17,7 @@ use super::{
     inputs,
     registry::{self, RenderEpoch},
     runtime::t,
+    screen::{self, ViewRecord},
 };
 use crate::ui::{
     icons::Icon,
@@ -39,7 +40,12 @@ pub struct PluginView {
     pub plugin: String,
     pub surface: String,
     pub props: String,
+    /// What the slot that mounted it asked to show (empty for top-level views).
+    pub reference: String,
     view_id: u64,
+    /// Where it's mounted: the view whose slot holds it, and that slot's id.
+    parent: Option<u64>,
+    slot: String,
     nodes: Option<Rc<Vec<t::Node>>>,
     /// (render epoch, plugin generation) of `nodes`.
     rendered: Option<(u64, u64)>,
@@ -67,8 +73,23 @@ struct Inherited {
     hover: Option<(SharedString, Hsla)>,
 }
 
+/// Where a view is mounted, and for what.
+pub struct Mount {
+    pub props: String,
+    pub reference: String,
+    pub parent: Option<u64>,
+    pub slot: String,
+}
+
+impl Mount {
+    /// A top-level view: the layout, or the modal.
+    pub fn top(slot: &str, props: String) -> Self {
+        Mount { props, reference: String::new(), parent: None, slot: slot.into() }
+    }
+}
+
 impl PluginView {
-    pub fn new(plugin: String, surface: String, props: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(plugin: String, surface: String, mount: Mount, cx: &mut Context<Self>) -> Self {
         let view_id = {
             let registry = cx.default_global::<registry::PluginRegistry>();
             registry.next_view_id += 1;
@@ -77,8 +98,11 @@ impl PluginView {
         PluginView {
             plugin,
             surface,
-            props,
+            props: mount.props,
+            reference: mount.reference,
             view_id,
+            parent: mount.parent,
+            slot: mount.slot,
             nodes: None,
             rendered: None,
             error: None,
@@ -94,11 +118,17 @@ impl PluginView {
         }
     }
 
+    /// Unique per mounted view (`view-info.id`).
+    pub fn id(&self) -> u64 {
+        self.view_id
+    }
+
     fn info(&self) -> t::ViewInfo {
         t::ViewInfo {
             id: self.view_id,
             surface: self.surface.clone(),
             props: self.props.clone(),
+            reference: self.reference.clone(),
         }
     }
 
@@ -363,7 +393,7 @@ impl PluginView {
                     let edge = if *hovered { "in" } else { "out" };
                     this.fire(t::UiEvent::Action(format!("{action}:{edge}")), cx)
                 })),
-                t::EventKind::Drag => {
+                t::EventKind::Drag | t::EventKind::DragReference => {
                     if dragging {
                         continue; // one drag source per node
                     }
@@ -371,56 +401,66 @@ impl PluginView {
                     let drag = NodeDrag {
                         plugin: self.plugin.clone(),
                         payload: action,
-                        label: node.tooltip.clone().unwrap_or_else(|| "Move".into()).into(),
+                        reference: handler.event == t::EventKind::DragReference,
+                        label: node
+                            .tooltip
+                            .clone()
+                            .unwrap_or_else(|| if handler.event == t::EventKind::DragReference { "Open" } else { "Move" }.into())
+                            .into(),
                     };
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragGhost(Some(drag.label.clone()))))
                 }
-                t::EventKind::Drop => {
-                    let plugin = self.plugin.clone();
-                    let hover_action = action.clone();
-                    el.can_drop(move |value, _, _| {
-                        value.downcast_ref::<NodeDrag>().is_some_and(|d| d.plugin == plugin)
-                    })
-                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
-                        if event.drag(cx).plugin != this.plugin {
-                            return;
-                        }
-                        let next = if event.bounds.contains(&event.event.position) {
-                            Some((hover_action.clone(), drop_edge(event.bounds, event.event.position)))
-                        } else if this.drop_hover.as_ref().is_some_and(|(a, _)| *a == hover_action) {
-                            None
-                        } else {
-                            return;
-                        };
-                        if this.drop_hover != next {
-                            this.drop_hover = next;
-                            cx.notify();
-                        }
-                    }))
-                    .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
-                        if drag.plugin != this.plugin {
-                            return;
-                        }
-                        let edge = match this.drop_hover.take() {
-                            Some((a, edge)) if a == action => edge,
-                            _ => t::DropEdge::Center,
-                        };
-                        this.fire(
-                            t::UiEvent::Dropped(t::DropInfo {
-                                action: action.clone(),
-                                payload: drag.payload.clone(),
-                                edge,
-                            }),
-                            cx,
-                        );
-                    }))
-                }
+                // Handled together below: one node can take both kinds.
+                t::EventKind::Drop | t::EventKind::DropReference => el,
             };
         }
+        let targets = DropTargets {
+            plugin: self.plugin.clone(),
+            own: node.on.iter().find(|h| h.event == t::EventKind::Drop).map(|h| h.action.clone()),
+            reference: node.on.iter().find(|h| h.event == t::EventKind::DropReference).map(|h| h.action.clone()),
+        };
+        if targets.own.is_some() || targets.reference.is_some() {
+            el = Self::drop_target(el, Rc::new(targets), cx);
+        }
         el
+    }
+
+    /// Accept drags: the plugin's own on its `drop` action, references from
+    /// any plugin on its `drop-reference` action.
+    fn drop_target(el: Stateful<Div>, targets: Rc<DropTargets>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (can, moving) = (targets.clone(), targets.clone());
+        el.can_drop(move |value, _, _| value.downcast_ref::<NodeDrag>().is_some_and(|d| can.action_for(d).is_some()))
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
+                let Some(action) = moving.action_for(event.drag(cx)) else {
+                    return;
+                };
+                let next = if event.bounds.contains(&event.event.position) {
+                    Some((action.to_owned(), drop_edge(event.bounds, event.event.position)))
+                } else if this.drop_hover.as_ref().is_some_and(|(a, _)| a == action) {
+                    None
+                } else {
+                    return;
+                };
+                if this.drop_hover != next {
+                    this.drop_hover = next;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
+                let Some(action) = targets.action_for(drag) else {
+                    return;
+                };
+                let edge = match this.drop_hover.take() {
+                    Some((a, edge)) if a == action => edge,
+                    _ => t::DropEdge::Center,
+                };
+                let info = t::DropInfo { action: action.to_owned(), payload: drag.payload.clone(), edge };
+                let event = if drag.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
+                this.fire(event, cx);
+            }))
     }
 
     fn build_icon(
@@ -547,30 +587,27 @@ impl PluginView {
     }
 
     fn build_slot(&mut self, spec: &t::SlotSpec, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = cx
-            .global::<super::config::UiConfig>()
-            .regions
-            .get(&spec.region)
-            .cloned()
-            .filter(|p| registry::has_surface(p, cx));
-        let Some(panel) = chosen.or_else(|| spec.fallback.clone()) else {
+        let reference = spec.show.clone();
+        if reference.is_empty() {
             return div().into_any_element();
-        };
-        if !registry::has_surface(&panel, cx) {
-            return missing_panel(&panel);
         }
-        let Some((plugin, surface)) = registry::split_qualified(&panel) else {
-            return missing_panel(&panel);
+        let panel = match registry::resolve_reference(&reference, cx) {
+            Ok(panel) => panel,
+            Err(why) => return unavailable(&why),
         };
-        let key = format!("{}|{panel}|{}", spec.region, spec.props);
+        let Some((plugin, surface)) = registry::split_qualified(&panel) else {
+            return unavailable(&format!("No panel “{panel}”."));
+        };
+        let key = format!("{}|{panel}|{reference}|{}", spec.id, spec.props);
         self.mounted_slots.push(key.clone());
+        let parent = self.view_id;
         let view = self
             .slots
             .entry(key)
             .or_insert_with(|| {
-                let (plugin, surface, props) =
-                    (plugin.to_owned(), surface.to_owned(), spec.props.clone());
-                cx.new(|cx| PluginView::new(plugin, surface, props, cx))
+                let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
+                let mount = Mount { props: spec.props.clone(), reference, parent: Some(parent), slot: spec.id.clone() };
+                cx.new(|cx| PluginView::new(plugin, surface, mount, cx))
             })
             .clone();
         div().size_full().child(view).into_any_element()
@@ -709,7 +746,9 @@ impl PluginView {
     fn drop_highlight(&self, node: &t::Node, cx: &App) -> Option<Div> {
         let (action, edge) = self.drop_hover.as_ref()?;
         if !cx.has_active_drag()
-            || !node.on.iter().any(|h| h.event == t::EventKind::Drop && h.action == *action)
+            || !node.on.iter().any(|h| {
+                matches!(h.event, t::EventKind::Drop | t::EventKind::DropReference) && h.action == *action
+            })
         {
             return None;
         }
@@ -892,6 +931,18 @@ impl Focusable for PluginView {
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
+        screen::record(
+            ViewRecord {
+                id: self.view_id,
+                plugin: self.plugin.clone(),
+                surface: self.surface.clone(),
+                reference: self.reference.clone(),
+                props: self.props.clone(),
+                parent: self.parent,
+                slot: self.slot.clone(),
+            },
+            cx,
+        );
         self.mounted_slots.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
@@ -905,9 +956,13 @@ impl Render for PluginView {
             }
             (None, None) => div().into_any_element(),
         };
+        let view_id = self.view_id;
         div()
             .key_context("PluginView")
             .track_focus(&self.focus_handle)
+            // Capture phase: outer views first, so the innermost one ends up focused,
+            // even when an element inside stops the press from bubbling.
+            .capture_any_mouse_down(move |_, _, cx| screen::press(view_id, cx))
             .on_action(cx.listener(Self::copy_selection))
             .on_key_down(cx.listener(Self::redirect_typing))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
@@ -1084,12 +1139,33 @@ struct DividerDrag {
     index: usize,
 }
 
-/// A plugin's `drag` node being dragged; only that plugin's `drop` targets accept it.
+/// A `drag` node being dragged: only its plugin's `drop` targets accept it.
+/// A `drag-reference` (`reference`) goes to any plugin's `drop-reference`.
 #[derive(Clone)]
 struct NodeDrag {
     plugin: String,
     payload: String,
+    reference: bool,
     label: SharedString,
+}
+
+/// A node's drop actions: for its plugin's own drags, and for references.
+struct DropTargets {
+    plugin: String,
+    own: Option<String>,
+    reference: Option<String>,
+}
+
+impl DropTargets {
+    fn action_for(&self, drag: &NodeDrag) -> Option<&str> {
+        if drag.reference {
+            self.reference.as_deref()
+        } else if drag.plugin == self.plugin {
+            self.own.as_deref()
+        } else {
+            None
+        }
+    }
 }
 
 /// What follows the pointer during a drag (nothing for dividers).
@@ -1171,12 +1247,13 @@ impl Render for Tooltip {
     }
 }
 
-fn missing_panel(panel: &str) -> AnyElement {
+/// In place of a slot whose reference nothing can show.
+fn unavailable(why: &str) -> AnyElement {
     div()
         .p_3()
         .text_xs()
         .text_color(theme::text_faint())
-        .child(format!("“{panel}” isn't available"))
+        .child(why.to_owned())
         .into_any_element()
 }
 
