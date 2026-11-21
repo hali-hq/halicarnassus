@@ -5,89 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Panes hold references: plugins open, list and drag what they show
-- **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
-  `.claude/worktrees/panes-refs`, branch `panes-refs`. Direction settled with the user in the
-  thread "How flexible are layouts?…".
-- **Status:** all five stages built on the branch (not merged). Dragging between plugins
-  (stage 4) still needs a check by hand: `hal` can't drive a mouse drag. Once merged, this item
-  goes and the history says what landed.
-- **Principle:** what's on screen is *state* the host keeps and exposes, not fire-and-forget
-  events between plugins. A plugin that reloads, crashes or comes back after `hal restart` reads
-  the current picture. The layout plugin keeps owning the arrangement; the host only indexes
-  what's shown and where focus is.
-- **Folds in** (removed from this file): "Panes are boxes for plugins; plugins talk to each
-  other with events", "Show where each thread is open in the thread list", "Drag a thread from
-  the sidebar into a pane", "Remove the legacy layouts and regions", "The active thread is
-  confusing…", and the tiling follow-up "No focused tile in practice".
-- **Related, kept separate:** "Clickable @-mentions in the composer" (a click becomes
-  `open("file:…")` / `open("thread:…")`), "Files panel: mention a file in the composer", the
-  rest of "Tiling layout follow-ups" (⌘W needs stage 2's focused pane).
-
-**Contract sketch** (`plugins/sdk/wit/halicarnassus.wit`). One WIT change declares stages 1–4,
-with later parts stubbed on the host until built, so every plugin is rebuilt once. Stage 5 is
-the removal.
-- **References:** `type reference = string`, `"<kind>:<id>"`, split at the first `:`. Built-in
-  kinds: `thread:<id>`, `file:<absolute path>`, `terminal:<id>`, and `panel:<plugin-id>/<panel>`
-  for a fixed panel. A plugin's own kinds are prefixed with its id (`me.todo:42`). The SDK gets
-  a `Ref` type (parse/format, `Ref::thread(id)`…) so plugins don't build strings by hand.
-- **Plugins declare what they show:** `manifest.viewers: list<viewer-info { kind, panel }>`.
-  Conversation: `thread` → a new `hal.conversation/thread` panel (transcript plus the composer
-  in a nested slot). Files: `file`. Terminal: `terminal` (one terminal per view). The host
-  resolves `panel:` itself.
-- **Slots mount references:** `slot-spec { show: reference, id: string, props, region:
-  option<string> }`. `id` names the slot within its view (tiling uses `pane-<n>`); `region` is
-  legacy and goes in stage 5. The SDK keeps `slot(region, fallback, props)` working and adds
-  `mount(reference)`. `view-info` gains `reference`; `hal_sdk::view_thread` reads it.
-- **`open(reference, placement)`**, `enum placement { auto, replace, beside }`: a request. The
-  host passes it to the current layout as `ui-event::open-requested(open-request)`, and the
-  layout decides where it goes (rules under Decisions). `hal open <ref> [--beside]`.
-- **What's shown (stage 2):** `views() -> list<view-entry { id, plugin, surface, reference,
-  props, parent: option<u64>, slot: string }>` as of the last frame, `focused-view() ->
-  option<u64>`, and `host-event::views-changed` / `host-event::focus-changed`. Focus is the
-  innermost view the user last pressed the mouse in, or whose input got keyboard focus. A
-  layout maps the focused view to a pane by walking `parent` up to its own slot.
-- **Active thread follows focus (stage 2):** the first `thread:` reference on the focused view
-  or its ancestors becomes the app's active thread. `select-thread` stays for now.
-- **Catalog (stage 3):** `publish-catalog(list<catalog-entry { reference, title, icon,
-  detail }>)` replaces the caller's list; `catalog()` returns everyone's (with plugin id);
-  `host-event::catalog-changed`. The host lists `thread:` and `panel:` entries itself, since it
-  owns them. Terminal publishes its terminals, files its open files.
-- **Dragging references (stage 4):** `event-kind::drag-reference` (the action is the reference)
-  and `event-kind::drop-reference`, which accepts references from any plugin and delivers
-  `ui-event::reference-dropped(drop-info)`. Plugin-private `drag`/`drop` stay as they are (tiling
-  still uses them to move panes).
-- **Plugin-to-plugin events:** `emit(topic, payload)` plus subscriptions only once a concrete
-  need appears that the above doesn't cover. Not in this contract.
-
-**Stages**
-1. References, viewer declarations, slots that mount references, `open()` and `hal open`.
-   Tiling panes hold a reference (saved `conversation`/`panel` tiles migrate). Palette and
-   sidebar call `open`.
-2. View index and focus: clicking in a pane focuses it; ⌘K, sidebar and `hal open` land in
-   the focused pane; the active thread follows focus; the sidebar marks threads that are open,
-   and the focused one more strongly; the focused pane is marked.
-3. The catalog: the pane menu and ⌘K list catalog entries; one plugin can fill several panes.
-4. Drag references: a sidebar thread dropped on a pane's center replaces what it shows; on an
-   edge it splits. Cross-plugin drags need `NodeDrag` in `src/plugins/view.rs` to stop checking
-   the plugin for reference drags.
-5. Off regions: the terminal opens `terminal:<n>` instead of claiming `aside`; `hal new`
-   scaffolds open `panel:<id>/main`; `hal place`/`hal layout` give way to `hal open`;
-   `region-panel`, `set-region-panel`, `slot-spec.region` and the Plugins panel's Regions go;
-   Classic, Focus and Split are removed and tiling is the only built-in layout (presets if
-   useful). Layouts stay plugins, so someone can still write their own.
-
-**Decisions** (confirmed by the user, 2026-11-21)
-- References are plain `kind:id` strings, not a WIT record: they go through props, drag
-  payloads, persistence and the CLI unchanged.
-- `open` with `auto`: if a pane already shows the reference, focus it. Otherwise replace what
-  the most recently focused pane shows, skipping panes that show a fixed panel (`panel:`, such
-  as the sidebar), so opening a thread never replaces the sidebar. If there's no such pane,
-  split beside the focused one. `replace` skips the "already shown" check; `beside` always
-  splits.
-- No "follow the active thread" panes: every pane shows something specific. Saved follow
-  panes are pinned to the active thread when the layout loads.
-
 ## Next
 
 ### Fork from any message
@@ -124,6 +41,19 @@ Drag projects, and threads within a project, into the order you want.
   and other plugins (⌘K) see it too. The second is the more consistent choice.
 - **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).
 
+### Panes and references: follow-ups
+Left over from the merge of `panes-refs` (2026-11-21).
+- **Check drag and drop by hand:** sidebar threads, terminal tabs and file rows onto a pane's
+  center or edge. `hal` can't drive a mouse drag, so only the plugin side is unit-tested.
+- **Fixed panels take focus:** `open` never replaces the sidebar, but ⌘D splits whichever
+  pane was clicked last, the sidebar included.
+- **Pane titles fall back to raw ids:** a terminal pane whose terminal is gone is titled
+  "term-2". Show the kind and a friendlier name.
+- **Unshown views are never freed:** `PluginView.slots` (`src/plugins/view.rs`) keeps every
+  view a slot has mounted. Prune what a frame didn't show (older than this work).
+- **One terminal can be drawn twice for a frame** right after it moves into its own pane,
+  before the tabbed panel sees the new view index. Harmless so far.
+
 ### Clickable @-mentions in the composer
 An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the
 file (or switches to the thread). The composer's text is the native `text-input`, which only
@@ -136,9 +66,6 @@ outside the text. The conversation view could render mentions in sent messages a
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
 - **Who:** thread "How flexible are layouts?…" (not started).
-- **"Toggle sidebar" (⌘B):** done on branch `panes-refs` (hides the sidebar pane and brings it
-  back on the left at its old width).
-- **No focused tile in practice:** moved into "Panes hold references…" (stage 2).
 - **Every tile can show anything, but it's hidden and busy.** The only way is the small
   chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make
   it searchable (recent threads first, then panels), and show the picker in a newly split
@@ -147,8 +74,8 @@ next for this thread, once the Rust review skills work lands.
   key, and nothing binds ⌘W. Use the app's in-app confirm card (like the capability prompt),
   not a native sheet: sheets block quitting and don't show in test screenshots. Closing only
   takes the pane away; the thread or terminal it showed keeps running. On the last pane ⌘W
-  does nothing, or maybe offers to close the window. Use the focused pane, so it depends on
-  the focused-tile fix above.
+  does nothing, or maybe offers to close the window. Tiling now tracks the focused pane
+  (`focused` in `tiling.rs`), so this is ready to build.
 - **Small layout issues** (screenshot: the top-left of the tiling layout). The grip and the
   pane title sit tight against the traffic lights. The sidebar pane's header repeats
   "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
@@ -157,9 +84,9 @@ next for this thread, once the Rust review skills work lands.
 
 ### Settings panel: sections, and customizable shortcuts
 The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
-plugins and layouts (Claude config folder, Layout, Regions, new plugin…), which is confusing as
+plugins and layouts (Claude config folder, Layout, Panels, new plugin…), which is confusing as
 the app's settings. Rework it into **Settings** with sections: **Plugins**, **Layouts** (pick a
-layout, place panels), **Claude** (config folder, models, defaults), and **Keybindings**.
+layout, open panels), **Claude** (config folder, models, defaults), and **Keybindings**.
 - **Keybindings:** every shortcut should be customizable there: plugin commands, the host's
   base keys, and the composer's (send, steer, queue). Today plugin keys are only the
   manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
@@ -225,8 +152,8 @@ read-only and minimal. Gaps, roughly in order of value:
 - **Follow a growing file:** the size is fixed when the file opens, so a log being written isn't
   followed until it's reopened. Watch for growth, extend the index, and offer a "follow the end"
   mode (like `tail -f`). If the file shrinks or is replaced, reopen it.
-- **Room:** the viewer is a split inside the Files panel, which is cramped in the classic
-  layout's side region. Let it be its own pane in tiling (see "Panes hold references…").
+- **Room:** a file can now open in a pane of its own (`hal.files/file`, "Open in a pane"). That
+  viewer has no "Go to line" yet: the input id is plugin-wide, so two viewers would share it.
 - **`hal ui` can't see it:** `src/plugins/drive.rs` lists text from plugin nodes, but a
   `file-view`'s lines are drawn natively, so tests can't read them.
 - **Keys right after ⌘⇧E:** in scripted runs, keys typed within about 2 s of the toggle were
