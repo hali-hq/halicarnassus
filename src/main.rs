@@ -55,6 +55,11 @@ fn main() {
                     traffic_light_position: Some(point(px(14.), px(15.))),
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),
+                // Layouts draw their own title bars and move the window with the
+                // `window-drag` style. Without this, AppKit turns any drag in the
+                // top ~28px into a window move, so things in a title bar (pane
+                // grips, split dividers) can't be dragged.
+                app_owns_titlebar_drag: true,
                 focus: true,
                 ..Default::default()
             },

@@ -395,6 +395,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
+        let native = !ready || self.layout.is_none();
         let body = if !ready {
             self.render_splash(cx)
         } else if let Some((_, view)) = &self.layout {
@@ -402,6 +403,24 @@ impl Render for Root {
         } else {
             self.render_rescue(cx)
         };
+        // The app owns title bar dragging (see main.rs); layouts draw their own
+        // drag areas, the native screens get this strip.
+        let drag_strip = native.then(|| {
+            div()
+                .id("native-titlebar")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(38.))
+                .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+        });
         let viewport = window.viewport_size();
         div()
             .relative()
@@ -411,6 +430,7 @@ impl Render for Root {
             .text_size(px(14.))
             .font_family(theme::UI_FONT)
             .child(body)
+            .children(drag_strip)
             .children(self.modal.as_ref().map(|(_, _, view)| {
                 deferred(
                     div()

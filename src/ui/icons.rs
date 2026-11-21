@@ -39,6 +39,8 @@ pub enum Icon {
     Command,
     Sidebar,
     Columns,
+    Rows,
+    Grip,
     Code,
 }
 
@@ -77,6 +79,8 @@ impl Icon {
             Icon::Command => "command",
             Icon::Sidebar => "sidebar",
             Icon::Columns => "columns",
+            Icon::Rows => "rows",
+            Icon::Grip => "grip",
             Icon::Code => "code",
         }
     }
@@ -151,6 +155,12 @@ impl Icon {
             Icon::Columns => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#
             }
+            Icon::Rows => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>"#
+            }
+            Icon::Grip => {
+                r#"<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/>"#
+            }
             Icon::Code => {
                 r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"#
             }
@@ -170,7 +180,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 33] = [
+    const ALL: [Icon; 35] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -203,6 +213,8 @@ impl Icon {
         Icon::Command,
         Icon::Sidebar,
         Icon::Columns,
+        Icon::Rows,
+        Icon::Grip,
         Icon::Code,
     ];
 }

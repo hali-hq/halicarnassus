@@ -112,6 +112,12 @@ interface types {
         drop-files,
         /// The pointer entered or left the node (`action` gets `:in`/`:out`).
         hover,
+        /// The node can be dragged onto your `drop` targets; `action` is the
+        /// payload they receive. A `tooltip` labels the drag preview.
+        drag,
+        /// Accepts your `drag`s: you get `ui-event::dropped`. The host
+        /// highlights the edge (or center) under the pointer while hovering.
+        drop,
     }
 
     record handler {
@@ -159,6 +165,30 @@ interface types {
 
     enum overlay-anchor { below-left, below-right, above-left, above-right }
 
+    enum axis { horizontal, vertical }
+
+    record split-spec {
+        /// Identity of the split within the view (keep it stable).
+        id: string,
+        /// `horizontal`: children side by side; `vertical`: stacked.
+        axis: axis,
+        /// One share per child (normalized by the host; missing = equal).
+        sizes: list<f32>,
+        /// No child is dragged smaller than this (px).
+        min-size: f32,
+    }
+
+    /// Where on a `drop` target something was dropped.
+    enum drop-edge { center, left, right, top, bottom }
+
+    record drop-info {
+        /// The target's `drop` action.
+        action: string,
+        /// The dragged node's `drag` action.
+        payload: string,
+        edge: drop-edge,
+    }
+
     record terminal-spec {
         /// The id of one of your processes spawned with a `pty`. The host
         /// emulates the terminal (VT parsing, grid, scrollback, selection),
@@ -192,6 +222,11 @@ interface types {
         overlay(overlay-anchor),
         /// A live terminal on one of your PTY processes (needs the `process` capability).
         terminal(terminal-spec),
+        /// Children laid out along an axis with draggable dividers between
+        /// them. The host resizes live while dragging and sends
+        /// `ui-event::split-resized` on release: store the sizes and render
+        /// them back (it's a controlled component).
+        split(split-spec),
     }
 
     record node {
@@ -252,6 +287,10 @@ interface types {
         command(string),
         /// A `set-timer` fired.
         timer(string),
+        /// One of your `drag` nodes was dropped on one of your `drop` nodes.
+        dropped(drop-info),
+        /// The user finished dragging a split's divider: (split id, sizes).
+        split-resized(tuple<string, list<f32>>),
     }
 
     variant host-event {

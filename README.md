@@ -19,7 +19,7 @@ and watch the window update while you keep working.
 └──────────────▲──────────────────────────────────────────▲─────────────────┘
                │ host API (read state, act)               │ nodes to draw
 ┌──────────────┴──────────────── plugins (wasm32-wasip2) ─┴─────────────────┐
-│  hal.layouts   classic · focus · split          (arrange regions)         │
+│  hal.layouts   classic · focus · split · tiling (arrange regions)         │
 │  hal.sidebar   projects and threads             (panel)                   │
 │  hal.conversation  header + transcript          (panels, Esc)             │
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
@@ -38,7 +38,11 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** A layout arranges *regions* with `slot(region, fallback, props)`.
   Any panel can go in any region — pick it in **Plugins → Layout**. The classic layout has a
   sidebar, title bar, conversation, composer and an optional side panel; *split* shows two
-  conversations side by side; *focus* is just the conversation.
+  conversations side by side; *focus* is just the conversation. *Tiling* splits panes any way
+  you like (⌘D right, ⇧⌘D down, or the pane's buttons), each showing a conversation or any
+  panel: drag a pane's grip onto another pane's edge to move it, or its center to swap, and
+  drag dividers to resize. Plugins get the same pieces: `split()` nodes with draggable
+  dividers, and `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
   --target wasm32-wasip2` (well under a second for a small change), then swaps the new build in,
   carrying state over (`save_state` → `init`). A failed build leaves the previous version

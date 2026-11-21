@@ -11,11 +11,11 @@
 //! Icons: plus, arrow-up, stop, folder, folder-open, chevron-right,
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
-//! help, puzzle, layout, refresh, command, sidebar, columns, code.
+//! help, puzzle, layout, refresh, command, sidebar, columns, rows, grip, code.
 
 use crate::{
-    Align, Color, CursorStyle, EventKind, Handler, InputSpec, Justify, Length, ListSpec, Node,
-    NodeKind, OverlayAnchor, SlotSpec, Style, TerminalSpec, TextSpec, Weight,
+    Align, Axis, Color, CursorStyle, EventKind, Handler, InputSpec, Justify, Length, ListSpec, Node,
+    NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style, TerminalSpec, TextSpec, Weight,
 };
 
 /// An element: one node of a view, with its children.
@@ -136,12 +136,32 @@ impl El {
         self.on(EventKind::Hover, action)
     }
 
+    /// Let the user drag this element onto your [`El::drop_target`]s; they get
+    /// `payload`. A [`El::tooltip`] labels the drag preview.
+    pub fn draggable(self, payload: impl Into<String>) -> Self {
+        self.on(EventKind::Drag, payload)
+    }
+    /// Accept your [`El::draggable`]s: you get `UiEvent::Dropped(DropInfo)`
+    /// with this `action`, the payload, and the edge it landed on. The host
+    /// highlights that edge (or the center) while hovering.
+    pub fn drop_target(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::Drop, action)
+    }
+
     // ---- Input-only options ---------------------------------------------------
 
     /// For [`text_input`]: keystrokes to receive as `UiEvent::InputKey`.
     pub fn intercept(mut self, keys: &[&str]) -> Self {
         if let NodeKind::TextInput(spec) = &mut self.kind {
             spec.intercept = keys.iter().map(|k| (*k).to_owned()).collect();
+        }
+        self
+    }
+
+    /// For [`split`]: the smallest a child can be dragged to (px).
+    pub fn min_size(mut self, px: f32) -> Self {
+        if let NodeKind::Split(spec) = &mut self.kind {
+            spec.min_size = px;
         }
         self
     }
@@ -284,6 +304,20 @@ pub fn terminal(process_id: impl Into<String>) -> El {
     El::new(NodeKind::Terminal(TerminalSpec {
         process: process_id.into(),
         font_size: None,
+    }))
+}
+
+/// Children side by side (`Axis::Horizontal`) or stacked (`Axis::Vertical`)
+/// with draggable dividers between them. `sizes` are shares per child.
+/// While the user drags, the host resizes live; on release you get
+/// `UiEvent::SplitResized((id, sizes))`: store them and pass them back here.
+/// Nest splits for any arrangement. Fills its box by default.
+pub fn split(id: impl Into<String>, axis: Axis, sizes: Vec<f32>) -> El {
+    El::new(NodeKind::Split(SplitSpec {
+        id: id.into(),
+        axis,
+        sizes,
+        min_size: 80.,
     }))
 }
 
