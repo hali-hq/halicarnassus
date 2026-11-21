@@ -36,6 +36,50 @@ in the ui-plugins skill.
 - **Who:** thread "I made changes in the conversation and composer…", worktree
   `../halicarnassus-ui-driving`, branch `ui-driving`.
 
+## Next
+
+### `hal thread` commands: start, message and read threads
+A thread can't start or message other threads in the app. `hal run hal.sidebar/new-thread`
+only does what ⌘N does: an empty thread, with the window switched to it. The plugin interface
+already has `new-thread`, `send` and `select-thread`; `hal` just doesn't expose them. Wanted:
+- `hal thread new [--cwd DIR] [--model M] "prompt"`: create it in the background (without
+  switching the window), send the prompt, and print the thread id.
+- `hal thread send <id> "text"`: goes through the app like a typed message, so the transcript
+  shows it.
+- `hal thread show <id>`: status (running, idle, waiting on the user) and the latest messages.
+- `hal thread list`.
+- **Why not Claude Code's own messaging between sessions:** it found no app threads when tried,
+  and it would bypass the app, so the transcript wouldn't match what Claude saw.
+- **Code:** `src/plugins/cli.rs`, plus the ui-plugins skill docs.
+
+### The active thread is confusing, and selecting a thread doesn't switch
+The user reports that the "active thread" behaves oddly: picking a thread doesn't switch to it.
+To pin down with the user. Likely the tiling layout: panes follow the global active thread
+only when set to "Active thread", while panes pinned to a thread don't change. So selecting a
+thread in the sidebar or ⌘K can look like nothing happened. Related to "No focused tile in
+practice" in the tiling follow-ups: an opened thread should land in the focused pane.
+
+### Remove the legacy layouts and regions
+Now that tiling exists, the user finds Classic, Focus and Split irrelevant, and regions
+outdated. Make tiling the only layout, with presets if useful. Remove regions from the layouts
+and from the Plugins panel (`REGIONS` in `plugins/plugin-manager`).
+- **Needs a replacement:** plugins show themselves by putting their panel in the `aside` region
+  (`hal.terminal`, and `hal new` scaffolds "show in the side region"). Tiling docks that as a
+  pane today. Replace it with an explicit "show this panel" host call and a `hal` equivalent
+  (`hal place` / `hal layout` go too).
+- **WIT:** `region-panel` / `set-region-panel` and slots' `region` would go or change meaning;
+  that's a contract change for every plugin.
+- **Overlaps:** the Settings rework (its Layouts section) and the tiling follow-ups.
+
+### Conversation forking
+Branch a thread into a new one that shares its history up to that point, so you can try
+another direction without losing the original.
+- **The CLI supports it:** `--resume <session> --fork-session` starts a new session id from an
+  existing session's transcript.
+- **Open:** fork from the end only, or from any message (that needs the transcript cut at that
+  point)? Where the action lives: thread menu, message hover, ⌘K. How a fork shows in the
+  sidebar (nested under its parent?).
+
 ### Tiling layout follow-ups
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
