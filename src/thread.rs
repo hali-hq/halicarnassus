@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures::StreamExt;
-use gpui::{App, Context, EventEmitter, Global, SharedString, Task};
+use gpui::{App, AppContext as _, Context, EventEmitter, Global, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,6 +21,7 @@ use crate::{
         CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
         PermissionRequest, SessionConfig, SessionHandoff,
         protocol::{self, BlockKind, ContentBlock, Delta, TurnResult},
+        session,
     },
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
@@ -513,6 +514,32 @@ impl Thread {
 
     // ---- User actions -----------------------------------------------------
 
+    /// Swap the first-line placeholder title for one a small model writes,
+    /// unless the title has changed in the meantime. On failure the
+    /// placeholder stays.
+    fn name_with_haiku(&mut self, text: String, cx: &mut Context<Self>) {
+        let placeholder = self.title.clone();
+        let task = cx.background_spawn(async move { session::suggest_title(&text) });
+        cx.spawn(async move |this, cx| {
+            let title = match task.await {
+                Ok(title) => title,
+                Err(err) => {
+                    eprintln!("thread title: {err:#}");
+                    return;
+                }
+            };
+            let _ = this.update(cx, |thread, cx| {
+                if thread.title == placeholder {
+                    thread.title = Some(title.into());
+                    thread.persist_dirty = true;
+                    cx.emit(ThreadEvent::MetadataChanged);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Send a message. While a turn runs it steers instead: Claude reads it at
     /// its next step (see [`Thread::steer`]).
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
@@ -527,6 +554,9 @@ impl Thread {
         if self.title.is_none() {
             let title = if text.is_empty() { "Image" } else { &text };
             self.title = Some(make_title(title).into());
+            if !text.is_empty() {
+                self.name_with_haiku(text.clone(), cx);
+            }
         }
         self.updated_at = store::now_unix();
 
