@@ -80,7 +80,6 @@ pub enum Effect {
     OpenModal(String, String),
     CloseModal,
     SetLayout(String),
-    SetRegionPanel(String, Option<String>),
     RunCommand(String),
     ReloadPlugin(String),
     SetPluginEnabled(String, bool),
@@ -95,6 +94,8 @@ pub enum Effect {
     FileViewScroll(u32, u64),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
+    /// Stop showing a reference.
+    Close(String),
     /// Replace the plugin's catalog entries.
     PublishCatalog(Vec<t::CatalogEntry>),
 }

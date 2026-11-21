@@ -271,7 +271,7 @@ pub fn current_layout(cx: &App) -> Option<String> {
         .layout
         .clone()
         .filter(|l| layouts.contains(l))
-        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/classic").cloned())
+        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/tiling").cloned())
         .or_else(|| layouts.into_iter().next())
 }
 
@@ -302,19 +302,26 @@ pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
 
 /// Hand an `open` request to the current layout, which decides where it goes.
 pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App) {
+    let request = t::OpenRequest { reference, placement, from: from.to_owned() };
+    to_layout(t::UiEvent::OpenRequested(request), cx);
+}
+
+/// Deliver a request to the current layout, with its view. Returns false if
+/// there's no layout to take it.
+fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
     // The layout chosen now, which may not have been drawn yet (just switched).
     let Some(layout) = current_layout(cx) else {
-        eprintln!("[plugins] nothing to open {reference} in: there's no layout");
-        return;
+        eprintln!("[plugins] no layout to take {event:?}");
+        return false;
     };
-    let Some((plugin, surface)) = split_qualified(&layout) else { return };
+    let Some((plugin, surface)) = split_qualified(&layout) else { return false };
     let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
     let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
         s.views.iter().find(|v| v.slot == "layout" && v.parent.is_none() && v.plugin == plugin && v.surface == surface).map(|v| v.id)
     });
     let info = t::ViewInfo { id: drawn.unwrap_or(0), surface, props: "{}".into(), reference: String::new() };
-    let request = t::OpenRequest { reference, placement, from: from.to_owned() };
-    dispatch(&plugin, Some(&info), t::UiEvent::OpenRequested(request), cx);
+    dispatch(&plugin, Some(&info), event, cx);
+    true
 }
 
 /// (plugin id, surface name) from "<id>/<name>".
@@ -583,14 +590,6 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
-            Effect::SetRegionPanel(region, panel) => config::update(cx, |c| match panel {
-                Some(panel) => {
-                    c.regions.insert(region, panel);
-                }
-                None => {
-                    c.regions.remove(&region);
-                }
-            }),
             Effect::RunCommand(id) => run_command(&id, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetPluginEnabled(id, enabled) => {
@@ -627,6 +626,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
+            Effect::Close(reference) => {
+                to_layout(t::UiEvent::CloseRequested(reference), cx);
+            }
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {

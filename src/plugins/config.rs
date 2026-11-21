@@ -1,5 +1,6 @@
-//! User choices about the plugin UI: the active layout, which panel goes in
-//! which region, disabled plugins, and capabilities the user allowed or declined. Saved to `ui.json` in the data dir.
+//! User choices about the plugin UI: the active layout, disabled plugins, and
+//! capabilities the user allowed or declined. Saved to `ui.json` in the data dir.
+//! (Older files also have `regions`; they're ignored now.)
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,12 +11,9 @@ use crate::store;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct UiConfig {
-    /// Qualified layout name ("hal.layouts/classic").
+    /// Qualified layout name ("hal.layouts/tiling").
     #[serde(default)]
     pub layout: Option<String>,
-    /// Region → qualified panel name.
-    #[serde(default)]
-    pub regions: BTreeMap<String, String>,
     /// Plugin ids the user switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,

@@ -9,7 +9,7 @@
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, native fallbacks)
 //! - `session_store`: per-plugin state that survives reloads and crashes
-//! - `config`: the user's layout/region/disabled choices
+//! - `config`: the user's layout and disabled-plugin choices
 //! - `upstream`: merging app updates into the user's copies of built-ins
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to

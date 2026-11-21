@@ -144,11 +144,10 @@ hal: drive the running Halicarnassus app.
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
   hal status [id]                   plugins: state, source folder, errors, pending updates
-  hal panels                        layouts, panels, and which panel fills each region
-  hal new <name> [idea…]            scaffold a plugin (shown in the side region); prints its folder
+  hal panels                        layouts, panels, and the kinds of reference plugins show
+  hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
-  hal place <region> <panel|default>  put a panel in a region (default: the layout's choice)
   hal layout <layout>               switch layout
   hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
                                     (the layout picks the pane)
@@ -187,7 +186,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
                     let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let built = manager::rebuild_now(&key, cx).await;
                     let header = format!(
-                        "Created {id} in {}\nIts panel {id}/main is showing in the side region.",
+                        "Created {id} in {}\nIts panel {id}/main is open in a pane.",
                         dir.display()
                     );
                     match built {
@@ -210,24 +209,6 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             Ok(()) => ok(format!("{id} built and loaded.")),
             Err(err) => fail(err),
         },
-        (Some("place"), Some(region)) => {
-            let Some(panel) = arg(2) else {
-                return fail("Usage: hal place <region> <panel|default>");
-            };
-            let panel = (!matches!(panel, "default" | "none")).then(|| panel.to_owned());
-            cx.update(|cx| {
-                if let Some(p) = &panel
-                    && !registry::has_surface(p, cx)
-                {
-                    return fail(format!("There's no panel {p}. `hal panels` lists them."));
-                }
-                registry::apply_effects("hal", vec![Effect::SetRegionPanel(region.to_owned(), panel.clone())], cx);
-                ok(match panel {
-                    Some(p) => format!("{p} is in the {region} region."),
-                    None => format!("The {region} region shows the layout's default."),
-                })
-            })
-        }
         (Some("layout"), Some(layout)) => cx.update(|cx| {
             if !registry::has_surface(layout, cx) {
                 return fail(format!("There's no layout {layout}. `hal panels` lists them."));
@@ -340,7 +321,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         }
         (
             Some(
-                command @ ("new" | "customize" | "build" | "place" | "layout" | "run" | "screenshot" | "merge"
+                command @ ("new" | "customize" | "build" | "layout" | "run" | "screenshot" | "merge"
                 | "reset" | "grant" | "revoke" | "open"),
             ),
             None,
@@ -529,14 +510,16 @@ fn panels(cx: &mut App) -> Reply {
     for s in surfaces.iter().filter(|s| !s.is_layout) {
         out.push_str(&format!("   {}  {}\n", s.id, s.title));
     }
-    out.push_str(
-        "\nRegions (the built-in layouts use sidebar, header, conversation, composer, aside):\n",
-    );
-    if config.regions.is_empty() {
-        out.push_str("   all show the layout's defaults\n");
-    }
-    for (region, panel) in &config.regions {
-        out.push_str(&format!("   {region} → {panel}\n"));
+    out.push_str("\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n");
+    let mut viewers: Vec<(String, String)> = registry
+        .loaded_ids(config)
+        .iter()
+        .filter_map(|id| registry.active(id, config)?.manifest.clone())
+        .flat_map(|m| m.viewers.iter().map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel))).collect::<Vec<_>>())
+        .collect();
+    viewers.sort();
+    for (kind, panel) in viewers {
+        out.push_str(&format!("   {kind}:…  shown by {panel}\n"));
     }
     ok(out)
 }

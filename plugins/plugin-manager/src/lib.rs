@@ -1,22 +1,13 @@
 //! The Plugins panel: see what's running, customize any plugin with Claude
-//! (edits hot-reload), create new ones from an idea, and rearrange the window:
-//! pick a layout and choose which panel fills each region. Also the app's
-//! settings (which Claude config folder sessions use).
+//! (edits hot-reload), create new ones from an idea, and arrange the window:
+//! pick a layout and open any panel in a pane. Also the app's settings (which
+//! Claude config folder sessions use).
 
 use hal_sdk::*;
 
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
-
-/// Regions the built-in layouts use, with what goes there by default.
-const REGIONS: &[(&str, &str, &str)] = &[
-    ("sidebar", "Sidebar", "hal.sidebar/threads"),
-    ("header", "Title bar", "hal.conversation/header"),
-    ("conversation", "Conversation", "hal.conversation/transcript"),
-    ("composer", "Composer", "hal.composer/composer"),
-    ("aside", "Side panel", ""),
-];
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Tab {
@@ -32,7 +23,6 @@ persist_enum!(Tab { Plugins, Layout, Create, Settings });
 struct Manager {
     tab: Tab,
     expanded_error: Option<String>,
-    region_menu: Option<String>,
     /// The customized plugin whose "Reset" was clicked once.
     confirm_reset: Option<String>,
     name: String,
@@ -198,7 +188,6 @@ impl Plugin for Manager {
                     "settings" => Tab::Settings,
                     _ => Tab::Plugins,
                 };
-                self.region_menu = None;
             }
             "customize" => {
                 host::close_modal();
@@ -228,20 +217,9 @@ impl Plugin for Manager {
                 };
             }
             "layout" => host::set_layout(arg),
-            "region-menu" => {
-                self.region_menu = if self.region_menu.as_deref() == Some(arg) {
-                    None
-                } else {
-                    Some(arg.to_owned())
-                };
-            }
-            "close-menu" => self.region_menu = None,
-            "assign" => {
-                // "assign:<region>=<panel or empty>"
-                if let Some((region, panel)) = arg.split_once('=') {
-                    host::set_region_panel(region, (!panel.is_empty()).then_some(panel));
-                }
-                self.region_menu = None;
+            "open-panel" => {
+                host::close_modal();
+                host::open(&Ref::panel(arg).as_string(), Placement::Auto);
             }
             "create" => self.create(),
             // "claude-dir:<path>"; an empty path is the default.
@@ -501,85 +479,48 @@ impl Manager {
                         .child(text(s.description.clone()).text_xs().text_color("text-muted")),
                 )
         });
-        let panels: Vec<&SurfaceRef> = surfaces.iter().filter(|s| !s.is_layout).collect();
-        let regions = REGIONS.iter().map(|(region, label, default)| {
-            let assigned = host::region_panel(region);
-            let shown = assigned.clone().unwrap_or_else(|| {
-                if default.is_empty() { "empty".into() } else { format!("default ({default})") }
+        let panels = host::catalog()
+            .into_iter()
+            .filter(|i| i.entry.reference.starts_with("panel:"))
+            // Parts of a conversation pane, not worth a pane of their own.
+            .filter(|i| {
+                !i.entry.reference.starts_with("panel:hal.conversation/")
+                    && i.entry.reference != "panel:hal.composer/composer"
+            })
+            .map(|item| {
+                let id = item.entry.reference.trim_start_matches("panel:").to_owned();
+                let on = shown(&item.entry.reference);
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(10.)
+                    .py(4.)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .child(text(item.entry.title).text_sm())
+                            .child(text(id.clone()).text_xs().mono().text_color("text-faint")),
+                    )
+                    .child(if on {
+                        text("Open").text_xs().text_color("text-faint")
+                    } else {
+                        ghost_button("Open in a pane").on_click(action("open-panel", &id))
+                    })
             });
-            let open = self.region_menu.as_deref() == Some(*region);
-            div()
-                .flex_row()
-                .items_center()
-                .gap(10.)
-                .py(4.)
-                .child(text(*label).w(110.).flex_none().text_sm().text_color("text-muted"))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_row()
-                                .items_center()
-                                .gap(6.)
-                                .px(10.)
-                                .py(5.)
-                                .rounded(6.)
-                                .bg("surface")
-                                .border_1()
-                                .border_color("border")
-                                .hover(|s| s.bg("surface-hover"))
-                                .on_click(action("region-menu", region))
-                                .child(text(shown).flex_1().min_w_0().truncate().text_sm().mono())
-                                .child(icon("chevron-down").size(12.).text_color("text-faint")),
-                        )
-                        .when(open, |d| {
-                            let mut menu = overlay(OverlayAnchor::BelowLeft)
-                                .on_click_outside("close-menu")
-                                .mt(4.)
-                                .w(380.)
-                                .max_h(300.)
-                                .id(format!("region-menu-{region}"))
-                                .scroll_y()
-                                .p(4.)
-                                .rounded(10.)
-                                .bg("surface-raised")
-                                .border_1()
-                                .border_color("border-strong")
-                                .shadow()
-                                .flex_col()
-                                .child(menu_item(
-                                    if default.is_empty() { "Empty" } else { "Default" },
-                                    default,
-                                    assigned.is_none(),
-                                    format!("assign:{region}="),
-                                ));
-                            for panel in &panels {
-                                menu = menu.child(menu_item(
-                                    &panel.title,
-                                    &panel.id,
-                                    assigned.as_deref() == Some(panel.id.as_str()),
-                                    format!("assign:{region}={}", panel.id),
-                                ));
-                            }
-                            d.child(menu)
-                        }),
-                )
-        });
         div()
             .flex_col()
             .gap(14.)
             .child(section("Layout"))
             .child(div().flex_col().gap(6.).children(layouts))
-            .child(section("Regions"))
+            .child(section("Panels"))
             .child(
-                text("Layouts are made of regions. Put any plugin's panel in any region.")
+                text("Any plugin's panel can go in a pane. You can also pick one from a pane's menu or ⌘K.")
                     .text_xs()
                     .text_color("text-muted"),
             )
-            .child(div().flex_col().children(regions))
+            .child(div().flex_col().children(panels))
     }
 
     fn create_tab(&self) -> El {
@@ -589,8 +530,8 @@ impl Manager {
             .child(toolchain_card(false))
             .child(
                 text(
-                    "Describe what you want. Halicarnassus scaffolds a plugin, shows it in the side \
-                     panel, and opens a Claude thread that builds it. Every save updates the window.",
+                    "Describe what you want. Halicarnassus scaffolds a plugin, opens it in a pane, \
+                     and opens a Claude thread that builds it. Every save updates the window.",
                 )
                 .text_sm()
                 .text_color("text-muted"),
@@ -784,30 +725,6 @@ fn field(input: El) -> El {
         .border_color("border-strong")
         .text_sm()
         .child(input)
-}
-
-fn menu_item(title: &str, detail: &str, selected: bool, act: String) -> El {
-    div()
-        .flex_row()
-        .items_center()
-        .gap(8.)
-        .px(10.)
-        .py(6.)
-        .rounded(6.)
-        .text_sm()
-        .when(selected, |d| d.bg("accent-soft"))
-        .hover(|s| s.bg("surface-hover"))
-        .on_click(act)
-        .child(text(title.to_owned()).flex_none())
-        .child(
-            text(detail.to_owned())
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .mono()
-                .text_color("text-faint"),
-        )
 }
 
 export_plugin!(Manager);

@@ -2,7 +2,7 @@
 //!
 //! - `HAL_MODEL="haiku"`, `HAL_EFFORT="high"`, `HAL_MODE="full"` (auto|ask|edits|plan|full)
 //!   settings for the active thread at startup
-//! - `HAL_LAYOUT="hal.layouts/focus"`  switch layout at startup
+//! - `HAL_LAYOUT="hal.layouts/tiling"`  switch layout at startup
 //! - `HAL_AUTOSEND="prompt"`           send a prompt to the active thread
 //! - `HAL_SCREENSHOTS="3:/tmp/a.png,12:/tmp/b.png"` save the window at those
 //!   second marks (needs `--features dev-screenshot`)

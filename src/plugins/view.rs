@@ -587,13 +587,7 @@ impl PluginView {
     }
 
     fn build_slot(&mut self, spec: &t::SlotSpec, cx: &mut Context<Self>) -> AnyElement {
-        // Legacy regions: the panel the user assigned to the region wins.
-        let chosen = spec
-            .region
-            .as_ref()
-            .and_then(|region| cx.global::<super::config::UiConfig>().regions.get(region).cloned())
-            .filter(|p| registry::has_surface(p, cx));
-        let reference = chosen.map_or_else(|| spec.show.clone(), |panel| format!("panel:{panel}"));
+        let reference = spec.show.clone();
         if reference.is_empty() {
             return div().into_any_element();
         }

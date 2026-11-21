@@ -184,9 +184,6 @@ interface types {
         id: string,
         /// Passed to the panel as `view-info.props`.
         props: string,
-        /// Legacy: a region name. If the user assigned a panel to it, that
-        /// panel is shown instead of `show`. Regions are going away.
-        region: option<string>,
     }
 
     enum overlay-anchor { below-left, below-right, above-left, above-right }
@@ -385,6 +382,8 @@ interface types {
         /// Layouts: someone called `open`. Show the reference somewhere
         /// (`view` is the layout's view).
         open-requested(open-request),
+        /// Layouts: someone called `close`. Stop showing the reference.
+        close-requested(reference),
         /// A `drag-reference` landed on one of your `drop-reference` targets;
         /// `payload` is the reference.
         reference-dropped(drop-info),
@@ -837,6 +836,10 @@ interface host {
     /// (`ui-event::open-requested`); the tiling layout reveals a pane that
     /// already shows it, else uses the pane you last used.
     open: func(reference: reference, placement: placement);
+    /// Ask for something to stop being shown: the layout closes the panes
+    /// that show it (`ui-event::close-requested`). What they showed keeps
+    /// running (a thread, a terminal…).
+    close: func(reference: reference);
     /// Every view on screen as of the last frame: layout, modal, and every
     /// panel mounted in a slot, with what it shows and where. Changes arrive
     /// as `host-event::views-changed`.
@@ -854,9 +857,6 @@ interface host {
     current-layout: func() -> string;
     set-layout: func(layout: string);
     surfaces: func() -> list<surface-ref>;
-    /// Which panel the user put in a region (none = the layout's fallback).
-    region-panel: func(region: string) -> option<string>;
-    set-region-panel: func(region: string, panel: option<string>);
     commands: func() -> list<command-ref>;
     run-command: func(id: string);
     plugins: func() -> list<plugin-status>;

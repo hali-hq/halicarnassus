@@ -25,9 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hal_sdk::*;
 
 const ID: &str = "hal.files";
-const PANEL: &str = "hal.files/files";
-/// Where the panel goes when the toggle command opens it.
-const REGION: &str = "aside";
+/// The panel, as a reference.
+const PANEL: &str = "panel:hal.files/files";
 const STATE_KEY: &str = "view";
 /// Session-state key for the files shown in their own panes.
 const PANES_KEY: &str = "panes";
@@ -297,10 +296,10 @@ impl Files {
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
             "toggle" => {
-                if host::region_panel(REGION).as_deref() == Some(PANEL) {
-                    host::set_region_panel(REGION, None);
+                if shown(PANEL) {
+                    host::close(PANEL);
                 } else {
-                    host::set_region_panel(REGION, Some(PANEL));
+                    host::open(PANEL, Placement::Beside);
                     self.focus_filter = true;
                 }
             }

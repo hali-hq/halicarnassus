@@ -292,6 +292,12 @@ pub fn action(name: &str, arg: impl std::fmt::Display) -> String {
     format!("{name}:{arg}")
 }
 
+/// Whether any view on screen shows this reference (see [`host::views`]),
+/// e.g. to make a "toggle" command `open` or `close` it.
+pub fn shown(reference: &str) -> bool {
+    host::views().iter().any(|v| v.reference == reference)
+}
+
 /// The thread a conversation-style panel shows: the `thread:` reference it
 /// was mounted for, else its `thread` prop, else the active thread.
 pub fn view_thread(view: &ViewInfo) -> Option<String> {

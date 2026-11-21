@@ -19,7 +19,7 @@ and watch the window update while you keep working.
 └──────────────▲──────────────────────────────────────────▲─────────────────┘
                │ host API (read state, act)               │ nodes to draw
 ┌──────────────┴──────────────── plugins (wasm32-wasip2) ─┴─────────────────┐
-│  hal.layouts   classic · focus · split · tiling (arrange regions)         │
+│  hal.layouts   tiling: panes that show any reference                      │
 │  hal.sidebar   projects and threads             (panel)                   │
 │  hal.conversation  header + transcript          (panels, Esc)             │
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
@@ -34,16 +34,21 @@ and watch the window update while you keep working.
   colors), returns a tree of *nodes* to render (boxes with Tailwind-like styles, text, markdown,
   icons, images, inputs, virtualized lists, overlays, **slots**), and handles events (clicks
   arrive as action strings it chose, input edits, commands, timers). It reads app state and acts
-  through the host API: threads and their items, sending messages, permissions, models, layouts,
-  regions, other plugins' commands, per-plugin storage.
-- **Layouts are plugins too.** A layout arranges *regions* with `slot(region, fallback, props)`.
-  Any panel can go in any region — pick it in **Plugins → Layout**. The classic layout has a
-  sidebar, title bar, conversation, composer and an optional side panel; *split* shows two
-  conversations side by side; *focus* is just the conversation. *Tiling* splits panes any way
-  you like (⌘D right, ⇧⌘D down, or the pane's buttons), each showing a conversation or any
-  panel: drag a pane's grip onto another pane's edge to move it, or its center to swap, and
-  drag dividers to resize. Plugins get the same pieces: `split()` nodes with draggable
-  dividers, and `draggable()`/`drop_target()` for moving things around.
+  through the host API: threads and their items, sending messages, permissions, models, what's
+  on screen, other plugins' commands, per-plugin storage.
+- **Panes show references.** Things are named `thread:<id>`, `file:<path>`, `terminal:<id>` or
+  `panel:<plugin>/<panel>`, and plugins declare which kinds they can show. Any plugin can ask
+  for something to be shown with `open(ref)`. The layout decides where: a pane that already
+  shows it, else the pane you used last, else a new one. The host keeps the picture of what's
+  shown where and which view has focus (`views()`, `focused-view()`), so the sidebar marks the
+  threads that are open and the active thread follows the pane you're in. Plugins publish a
+  *catalog* of what they can show (each terminal, each open file), which the pane menu and ⌘K
+  list, and anything carrying a reference can be dragged onto a pane.
+- **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
+  right, ⇧⌘D down, or the pane's buttons): drag a pane's grip onto another pane's edge to move
+  it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  Plugins get the same pieces: `split()` nodes with draggable dividers, and
+  `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
   --target wasm32-wasip2` (well under a second for a small change), then swaps the new build in,
   carrying state over (`save_state` → `init`). A failed build leaves the previous version
@@ -68,7 +73,7 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
   copied to your plugin folder, where your copy replaces the built-in.
 - **New plugin** takes a name and an idea, scaffolds a crate in
-  `~/Library/Application Support/Halicarnassus/plugins/`, puts its panel in the side region, and
+  `~/Library/Application Support/Halicarnassus/plugins/`, opens its panel in a pane, and
   starts a Claude thread that builds it.
 - Any crate dropped into that folder (or a prebuilt `.wasm`) is picked up automatically.
 
@@ -82,12 +87,13 @@ hal whoami                         this instance: version, build, app path, data
 hal restart                        restart in place on the current binary (keeps conversations running)
 hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source folder, errors, pending updates
-hal panels                         layouts, panels, and which panel fills each region
-hal new <name> [idea…]             scaffold a plugin (shown in the side region)
+hal panels                         layouts, panels, and the kinds of reference plugins show
+hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
 hal build <id>                     build now and wait; prints compiler errors, fails if it fails
-hal place <region> <panel|default> put a panel in a region
 hal layout <layout>                switch layout
+hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+hal views                          what's on screen, where, and which view has focus
 hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
 hal merge <id>                     hand a pending update to a new Claude thread
@@ -159,7 +165,8 @@ export_plugin!(Counter);
 
 The built-in plugins in [`plugins/`](plugins) cover every feature: virtual lists with
 key-based row caching (`conversation`), inputs with intercepted keys and popups (`composer`),
-overlays and regions (`layouts`), modals (`palette`), plugin management (`plugin-manager`).
+overlays, splits and drops (`layouts`), modals (`palette`), plugin management
+(`plugin-manager`), viewers and the catalog (`terminal`, `files`).
 
 ## Features
 
@@ -199,7 +206,7 @@ included) in `target/release/`:
 ./scripts/bundle.sh && open target/release/Halicarnassus.app
 ```
 
-Keys: `⌘K` palette · `⌘,` plugins · `⌘B` sidebar · `⌘⇧F` focus layout · `⌘\` split layout ·
+Keys: `⌘K` palette · `⌘,` plugins · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
 `⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Plugins can rebind or add any of these.
 
@@ -221,7 +228,8 @@ src/
     view.rs            plugin nodes → GPUI elements (lists, slots, overlays, selection)
     inputs.rs          native text inputs owned by plugins
     root.rs            window root: layout, modal, build splash, rescue screen
-    config.rs          layout / region / disabled choices (ui.json), plugin storage
+    config.rs          layout / disabled choices (ui.json), plugin storage
+    screen.rs          what's shown where, focus, the catalog
     toolchain.rs       finding, installing and removing the Rust used to build plugins
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load

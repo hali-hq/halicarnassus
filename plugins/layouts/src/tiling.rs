@@ -25,8 +25,8 @@ const CONVERSATION_PARTS: [&str; 4] =
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
 const MIN_PANE: f32 = 160.;
-/// The region plugins put their panel in to be shown beside the conversation.
-const ASIDE: &str = "aside";
+/// The sidebar's share of the window when it comes back and we don't know better.
+const SIDEBAR_SHARE: f32 = 0.2;
 
 #[derive(Clone, Debug)]
 pub struct Pane {
@@ -69,14 +69,13 @@ pub struct Tiling {
     menu: Option<u32>,
     /// The pane whose header is under the pointer (its buttons show).
     hovered: Option<u32>,
-    /// The side panel (`aside` region) last docked as a pane. Plugins such as
-    /// the terminal show themselves by putting their panel in that region.
-    aside: Option<String>,
+    /// The sidebar's width share when ⌘B hid it, to put it back the same.
+    sidebar_share: Option<f32>,
 }
 
 impl Default for Tiling {
     fn default() -> Self {
-        // Sidebar · conversation, like the classic layout.
+        // Sidebar · conversation.
         Tiling {
             root: Tile::Split {
                 id: 1,
@@ -89,7 +88,7 @@ impl Default for Tiling {
             recent: vec![3],
             menu: None,
             hovered: None,
-            aside: None,
+            sidebar_share: None,
         }
     }
 }
@@ -495,79 +494,67 @@ impl Tiling {
         }
     }
 
-    /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
-    pub fn handle(&mut self, event: &UiEvent) -> bool {
-        let changed = self.handle_inner(event);
-        // Closing or replacing the docked side panel hands the region back, so
-        // the plugin that asked for it (e.g. "Toggle terminal") can show it again.
-        if self.aside.as_ref().is_some_and(|p| !self.shows(p)) {
-            self.aside = None;
-            host::set_region_panel(ASIDE, None);
-        }
-        changed
-    }
-
-    /// Follow the `aside` region: dock a newly requested panel as a pane on
-    /// the right; take it away again when the region is cleared. Returns
-    /// whether the tree changed.
-    pub fn sync_aside(&mut self) -> bool {
-        self.apply_aside(host::region_panel(ASIDE))
-    }
-
-    fn apply_aside(&mut self, wanted: Option<String>) -> bool {
-        if wanted == self.aside {
-            return false;
-        }
-        if let Some(old) = self.aside.take() {
-            for id in self.pane_ids() {
-                if self.root.pane(id).is_some_and(|p| p.show == format!("panel:{old}")) {
-                    self.root.take(id);
-                }
+    /// Stop showing `reference` (a `close` request): close the panes that
+    /// show it, but never the last one. Returns whether any closed.
+    pub fn close_reference(&mut self, reference: &str) -> bool {
+        let mut closed = false;
+        for id in self.pane_ids() {
+            if self.root.pane(id).is_some_and(|p| p.show == reference) && self.pane_count() > 1 {
+                self.close(id);
+                closed = true;
             }
         }
-        if let Some(panel) = &wanted
-            && !self.shows(panel)
-        {
-            let pane = Pane::new(self.next_id, format!("panel:{panel}"));
-            self.next_id += 1;
-            self.focus(pane.id);
-            self.dock_right(pane);
+        closed
+    }
+
+    /// ⌘B: hide the sidebar pane, or bring it back on the left at the width
+    /// it had.
+    pub fn toggle_sidebar(&mut self) {
+        if let Some(id) = self.showing(SIDEBAR) {
+            if self.pane_count() > 1 {
+                self.sidebar_share = self.root.extent(id).map(|(w, _)| w);
+                self.close(id);
+            }
+            return;
         }
-        self.aside = wanted;
-        true
+        let pane = Pane::new(self.next_id, SIDEBAR);
+        self.next_id += 1;
+        let share = self.sidebar_share.filter(|s| *s > 0.05 && *s < 0.6).unwrap_or(SIDEBAR_SHARE);
+        self.dock(pane, true, share);
     }
 
-    /// Whether a pane shows this panel ("<plugin-id>/<panel>").
-    fn shows(&self, panel: &str) -> bool {
-        self.showing(&format!("panel:{panel}")).is_some()
-    }
-
-    /// Add a pane along the window's right edge, a bit under a third wide.
-    fn dock_right(&mut self, pane: Pane) {
-        const SHARE: f32 = 0.3;
+    /// Add a pane along the window's left or right edge, taking `share` of
+    /// its width.
+    fn dock(&mut self, pane: Pane, left: bool, share: f32) {
         match &mut self.root {
             Tile::Split { axis: Axis::Horizontal, sizes, children, .. } => {
                 for s in sizes.iter_mut() {
-                    *s *= 1. - SHARE;
+                    *s *= 1. - share;
                 }
-                sizes.push(SHARE);
-                children.push(Tile::Pane(pane));
+                if left {
+                    sizes.insert(0, share);
+                    children.insert(0, Tile::Pane(pane));
+                } else {
+                    sizes.push(share);
+                    children.push(Tile::Pane(pane));
+                }
             }
             root => {
                 let old = std::mem::replace(root, Tile::Pane(Pane::new(0, "")));
                 let id = self.next_id;
                 self.next_id += 1;
-                self.root = Tile::Split {
-                    id,
-                    axis: Axis::Horizontal,
-                    sizes: vec![1. - SHARE, SHARE],
-                    children: vec![old, Tile::Pane(pane)],
+                let (sizes, children) = if left {
+                    (vec![share, 1. - share], vec![Tile::Pane(pane), old])
+                } else {
+                    (vec![1. - share, share], vec![old, Tile::Pane(pane)])
                 };
+                self.root = Tile::Split { id, axis: Axis::Horizontal, sizes, children };
             }
         }
     }
 
-    fn handle_inner(&mut self, event: &UiEvent) -> bool {
+    /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
+    pub fn handle(&mut self, event: &UiEvent) -> bool {
         match event {
             UiEvent::SplitResized((id, sizes)) => {
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
@@ -973,7 +960,7 @@ impl Persist for Tiling {
         map.insert("root".into(), self.root.to_json());
         map.insert("focused".into(), self.focused.to_json());
         map.insert("recent".into(), self.recent.to_json());
-        map.insert("aside".into(), self.aside.to_json());
+        map.insert("sidebar_share".into(), self.sidebar_share.to_json());
         Value::Object(map)
     }
 
@@ -996,7 +983,7 @@ impl Persist for Tiling {
             root,
             menu: None,
             hovered: None,
-            aside: value.get("aside").and_then(String::from_json),
+            sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
 }
@@ -1067,20 +1054,29 @@ mod tests {
     }
 
     #[test]
-    fn aside_docks_and_undocks() {
+    fn sidebar_hides_and_comes_back_at_its_width() {
         let mut t = Tiling::default();
-        assert!(t.apply_aside(Some("hal.terminal/terminal".into())));
-        assert_eq!(t.pane_count(), 3);
-        assert!(t.shows("hal.terminal/terminal"));
-        let Tile::Split { sizes, children, .. } = &t.root else { panic!() };
-        assert_eq!(children.len(), 3);
-        assert!((sizes[2] - 0.3).abs() < 1e-5 && (sizes.iter().sum::<f32>() - 1.).abs() < 1e-5);
-        // Same request again: nothing to do.
-        assert!(!t.apply_aside(Some("hal.terminal/terminal".into())));
-        // Region cleared: the pane goes.
-        assert!(t.apply_aside(None));
-        assert_eq!(t.pane_count(), 2);
-        assert!(!t.shows("hal.terminal/terminal"));
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.root.set_sizes(1, &[0.3, 0.35, 0.35]);
+        t.toggle_sidebar();
+        assert_eq!(ids(&t), vec![3, 10]);
+        t.toggle_sidebar();
+        assert_eq!(ids(&t)[1..], [3, 10]);
+        assert_eq!(t.root.pane(ids(&t)[0]).unwrap().show, SIDEBAR);
+        let (w, _) = t.root.extent(ids(&t)[0]).unwrap();
+        assert!((w - 0.3).abs() < 1e-5, "{w}");
+    }
+
+    #[test]
+    fn close_reference_keeps_the_last_pane() {
+        let mut t = Tiling::default();
+        assert!(t.close_reference(SIDEBAR));
+        assert_eq!(ids(&t), vec![3]);
+        let only = t.root.pane(3).unwrap().show.clone();
+        assert!(!t.close_reference(&only));
+        assert_eq!(ids(&t), vec![3]);
     }
 
     #[test]

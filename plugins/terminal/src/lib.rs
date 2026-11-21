@@ -9,9 +9,8 @@
 use hal_sdk::*;
 
 const ID: &str = "hal.terminal";
-const PANEL: &str = "hal.terminal/terminal";
-/// Where the panel goes when a command opens it and no layout shows it.
-const REGION: &str = "aside";
+/// The tabbed panel, as a reference.
+const PANEL: &str = "panel:hal.terminal/terminal";
 /// Session-state key for the tab list.
 const STATE_KEY: &str = "tabs";
 
@@ -109,15 +108,22 @@ impl Terminal {
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
             "new" => self.new_tab(),
+            // A new shell in a pane of its own.
             "new-terminal" => {
+                let before = self.tabs.len();
                 self.new_tab();
-                show_panel();
+                match self.active.clone() {
+                    Some(id) if self.tabs.len() > before => host::open(&Ref::terminal(id).as_string(), Placement::Beside),
+                    // Waiting for permission, or it failed: the tabbed panel says so.
+                    _ => host::open(PANEL, Placement::Beside),
+                }
             }
+            // The tabbed panel.
             "toggle" => {
-                if host::region_panel(REGION).as_deref() == Some(PANEL) {
-                    host::set_region_panel(REGION, None);
+                if shown(PANEL) {
+                    host::close(PANEL);
                 } else {
-                    show_panel();
+                    host::open(PANEL, Placement::Beside);
                     if self.tabs.is_empty() {
                         self.new_tab();
                     }
@@ -629,13 +635,6 @@ fn error_bar(err: &str) -> El {
         .text_color("danger")
         .child(div().flex_1().min_w_0().child(sel_text(err)))
         .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
-}
-
-/// Make sure a region shows the panel.
-fn show_panel() {
-    if host::region_panel(REGION).as_deref() != Some(PANEL) {
-        host::set_region_panel(REGION, Some(PANEL));
-    }
 }
 
 /// The active thread's folder, else the home folder.

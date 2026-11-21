@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use super::{
-    config::UiConfig,
     registry::{self, PluginRegistry},
     runtime::{Effect, HostState, t, wit::hal::plugin::host::Host},
 };
@@ -291,6 +290,10 @@ impl Host for HostState {
         self.effects.push(Effect::Open(reference, placement));
     }
 
+    fn close(&mut self, reference: String) {
+        self.effects.push(Effect::Close(reference));
+    }
+
     fn views(&mut self) -> Vec<t::ViewEntry> {
         let cx = self.app();
         cx.try_global::<super::screen::Screen>()
@@ -322,13 +325,6 @@ impl Host for HostState {
     fn surfaces(&mut self) -> Vec<t::SurfaceRef> {
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
-    }
-    fn region_panel(&mut self, region: String) -> Option<String> {
-        let cx = self.app();
-        cx.global::<UiConfig>().regions.get(&region).cloned()
-    }
-    fn set_region_panel(&mut self, region: String, panel: Option<String>) {
-        self.effects.push(Effect::SetRegionPanel(region, panel));
     }
     fn commands(&mut self) -> Vec<t::CommandRef> {
         let cx = self.app();

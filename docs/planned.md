@@ -9,11 +9,9 @@ logged in `docs/history/`.
 - **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
   `.claude/worktrees/panes-refs`, branch `panes-refs`. Direction settled with the user in the
   thread "How flexible are layouts?…".
-- **Status:** stages 1–4 built on the branch (not merged). Dragging between plugins (stage 4)
-  still needs a check by hand: `hal` can't drive a mouse drag. Stage 5 is next.
-- **Known gap:** after switching from a legacy layout back to tiling, the active thread may
-  not be in any pane until something is opened. This goes away with the legacy layouts in
-  stage 5.
+- **Status:** all five stages built on the branch (not merged). Dragging between plugins
+  (stage 4) still needs a check by hand: `hal` can't drive a mouse drag. Once merged, this item
+  goes and the history says what landed.
 - **Principle:** what's on screen is *state* the host keeps and exposes, not fire-and-forget
   events between plugins. A plugin that reloads, crashes or comes back after `hal restart` reads
   the current picture. The layout plugin keeps owning the arrangement; the host only indexes
@@ -138,9 +136,8 @@ outside the text. The conversation view could render mentions in sent messages a
 The user tried the tiling layout (`plugins/layouts/src/tiling.rs`) and reported these. They're
 next for this thread, once the Rust review skills work lands.
 - **Who:** thread "How flexible are layouts?…" (not started).
-- **"Toggle sidebar" (⌘B) does nothing in tiling.** The command only flips `sidebar_hidden`,
-  which only Classic and Split read. In tiling it should hide or show the pane holding
-  `hal.sidebar/threads`, and put it back on the left with its old width.
+- **"Toggle sidebar" (⌘B):** done on branch `panes-refs` (hides the sidebar pane and brings it
+  back on the left at its old width).
 - **No focused tile in practice:** moved into "Panes hold references…" (stage 2).
 - **Every tile can show anything, but it's hidden and busy.** The only way is the small
   chevron menu, which lists every thread. Ideas: open the switcher from the pane title, make

@@ -320,19 +320,14 @@ pub fn mount(reference: impl Into<String>, slot_id: impl Into<String>, props: im
         show: reference.into(),
         id: slot_id.into(),
         props: props.into(),
-        region: None,
     }))
 }
 
-/// Legacy: mount whatever panel the user assigned to `region`, else
-/// `fallback` ("<plugin-id>/<panel>"). Prefer [`mount`]; regions are going away.
-pub fn slot(region: &str, fallback: Option<&str>, props: impl Into<String>) -> El {
-    El::new(NodeKind::Slot(SlotSpec {
-        show: fallback.map(|p| format!("panel:{p}")).unwrap_or_default(),
-        id: region.into(),
-        props: props.into(),
-        region: Some(region.into()),
-    }))
+/// The old way to mount a panel, kept so older plugins build: `panel`
+/// ("<plugin-id>/<panel>") in a slot named `slot_id`. Regions are gone, so
+/// it's [`mount`] with `panel:<panel>`; use that.
+pub fn slot(slot_id: &str, panel: Option<&str>, props: impl Into<String>) -> El {
+    mount(panel.map(|p| format!("panel:{p}")).unwrap_or_default(), slot_id, props)
 }
 
 /// A live terminal on one of your processes spawned with a `pty` (needs the

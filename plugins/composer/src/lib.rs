@@ -2,7 +2,7 @@
 //! and `/command` completion, image attachments, and the toolbar (model and
 //! effort, permission mode, context-window meter, send/stop).
 //!
-//! Several composers can be mounted at once (split layout); everything that
+//! Several composers can be mounted at once (one per conversation pane); everything that
 //! isn't the draft text itself (which lives in the host's input) is kept per
 //! thread. The input id is `composer:<thread-id>` — other plugins rely on it.
 //!
