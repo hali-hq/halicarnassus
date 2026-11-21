@@ -150,11 +150,17 @@ Read these before writing code:
   `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
   (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
   Theme tokens and icon names are listed at the top.
+- Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
+  `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
+  the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,
+  paste, selection, scrollback and PTY resizing; the node fills its box and its screen survives
+  hot reloads. Processes outlive reloads too: pick them back up with `host::processes()`, and
+  watch `HostEvent::ProcessExited`/`ProcessTitle`. `hal.terminal` (in the built-ins) is the example.
 - `{sdk}/wit/halicarnassus.wit`: the contract. Every node kind and style, and every host
   function: threads, items, sending messages, permissions, layouts, regions, commands,
   plugins, storage.
 - Examples of every feature: the built-in plugins in `{builtins}` (layouts, sidebar,
-  conversation, composer, palette, plugin-manager).
+  conversation, composer, palette, plugin-manager, terminal).
 
 Rules:
 
