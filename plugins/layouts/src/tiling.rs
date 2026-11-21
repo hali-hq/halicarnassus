@@ -679,53 +679,109 @@ impl Tiling {
         self.ghost?.apply(&mut tree, Pane::new(GHOST, ""), &mut next).then_some(tree)
     }
 
-    /// Move the ghost one step in `dir`, like a tiling window manager: past
-    /// the pane next to it on that side (the one sharing most of that edge),
-    /// or, at the window's edge, out to span that whole edge. Each spot is
-    /// worked out against the panes as they are, so moving about never
-    /// changes them. Returns whether it moved.
+    /// Where `spot` would put a pane, as [x0, y0, x1, y1] in a unit square,
+    /// given where the panes are (`rects`): half of the pane it's beside, or
+    /// a strip along the window's edge.
+    fn spot_rect(rects: &[(u32, [f32; 4])], spot: Spot) -> Option<[f32; 4]> {
+        Some(match spot {
+            Spot::Beside { target, axis, before } => {
+                let r = rects.iter().find(|(id, _)| *id == target)?.1;
+                match (axis, before) {
+                    (Axis::Horizontal, true) => [r[0], r[1], (r[0] + r[2]) / 2., r[3]],
+                    (Axis::Horizontal, false) => [(r[0] + r[2]) / 2., r[1], r[2], r[3]],
+                    (Axis::Vertical, true) => [r[0], r[1], r[2], (r[1] + r[3]) / 2.],
+                    (Axis::Vertical, false) => [r[0], (r[1] + r[3]) / 2., r[2], r[3]],
+                }
+            }
+            Spot::Edge { axis, before, share } => match (axis, before) {
+                (Axis::Horizontal, true) => [0., 0., share, 1.],
+                (Axis::Horizontal, false) => [1. - share, 0., 1., 1.],
+                (Axis::Vertical, true) => [0., 0., 1., share],
+                (Axis::Vertical, false) => [0., 1. - share, 1., 1.],
+            },
+        })
+    }
+
+    /// Move the ghost one step in `dir`. It can go to either half of any
+    /// pane (where splitting it would put the new one) or out along the
+    /// window's edges; it goes to the nearest of those in `dir`, preferring
+    /// ones in line with it. ← → go to left and right halves, ↑ ↓ to top and
+    /// bottom ones: so from right of a pane, ↓ goes to its bottom half, and
+    /// ↓ again out to span the bottom. At an edge with nothing further, it
+    /// spans that edge. The panes never change on the way. Returns whether
+    /// it moved.
     fn move_ghost(&mut self, dir: Dir) -> bool {
         const EPS: f32 = 1e-3;
-        let Some(tree) = self.preview() else { return false };
-        let rects = tree.rects();
-        let Some(&(_, r)) = rects.iter().find(|(id, _)| *id == GHOST) else { return false };
+        let Some(spot) = self.ghost else { return false };
+        let rects = self.root.rects();
+        let Some(r) = Self::spot_rect(&rects, spot) else { return false };
         let (axis, before) = dir.axis();
-        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
-        let mut neighbour: Option<(f32, u32)> = None;
-        for &(id, n) in &rects {
-            let touches = match dir {
-                Dir::Left => (n[2] - r[0]).abs() < EPS,
-                Dir::Right => (n[0] - r[2]).abs() < EPS,
-                Dir::Up => (n[3] - r[1]).abs() < EPS,
-                Dir::Down => (n[1] - r[3]).abs() < EPS,
-            };
-            let shared = match axis {
-                Axis::Horizontal => overlap(r[1], r[3], n[1], n[3]),
-                Axis::Vertical => overlap(r[0], r[2], n[0], n[2]),
-            };
-            // Ties go to the first (topmost or leftmost) pane.
-            if id != GHOST && touches && shared > EPS && neighbour.is_none_or(|(best, _)| shared > best + EPS) {
-                neighbour = Some((shared, id));
+        // Along an edge already: nowhere further to go that way.
+        if let Spot::Edge { axis: a, before: b, .. } = spot
+            && (a, b) == (axis, before)
+        {
+            return false;
+        }
+        let centre = |r: [f32; 4]| ((r[0] + r[2]) / 2., (r[1] + r[3]) / 2.);
+        let (mut cx, mut cy) = centre(r);
+        // Coming back in from an edge, start from the edge itself, so the
+        // halves next to it count as ahead.
+        if let Spot::Edge { axis: a, before: b, .. } = spot
+            && a == axis
+            && b != before
+        {
+            match dir {
+                Dir::Left => cx = 1.,
+                Dir::Right => cx = 0.,
+                Dir::Up => cy = 1.,
+                Dir::Down => cy = 0.,
             }
         }
-        let spot = match neighbour {
-            Some((_, target)) => Spot::Beside { target, axis, before },
-            None => {
-                // At the window's edge: done if it already spans it, else out
-                // to span it, keeping its width (or height) within reason.
-                let (span, extent) = match axis {
-                    Axis::Horizontal => (r[3] - r[1], r[2] - r[0]),
-                    Axis::Vertical => (r[2] - r[0], r[3] - r[1]),
+        let mut best: Option<(f32, Spot)> = None;
+        for &(id, _) in &rects {
+            for side in [true, false] {
+                let candidate = Spot::Beside { target: id, axis, before: side };
+                let Some(c) = Self::spot_rect(&rects, candidate) else { continue };
+                let (x, y) = centre(c);
+                let (ahead, aside) = match dir {
+                    Dir::Left => (cx - x, (y - cy).abs()),
+                    Dir::Right => (x - cx, (y - cy).abs()),
+                    Dir::Up => (cy - y, (x - cx).abs()),
+                    Dir::Down => (y - cy, (x - cx).abs()),
                 };
-                if span > 1. - EPS {
+                let score = ahead + 2. * aside;
+                // Ties go to the first (topmost or leftmost) pane.
+                if candidate != spot && ahead > EPS && best.is_none_or(|(b, _)| score < b - EPS) {
+                    best = Some((score, candidate));
+                }
+            }
+        }
+        let next = match best {
+            Some((_, next)) => next,
+            None => {
+                // Nothing further: out to span the window's edge, if it
+                // touches it and doesn't span it already.
+                let touches = match dir {
+                    Dir::Left => r[0] < EPS,
+                    Dir::Right => r[2] > 1. - EPS,
+                    Dir::Up => r[1] < EPS,
+                    Dir::Down => r[3] > 1. - EPS,
+                };
+                let extent = match axis {
+                    Axis::Horizontal => r[2] - r[0],
+                    Axis::Vertical => r[3] - r[1],
+                };
+                let edge = Spot::Edge { axis, before, share: extent.clamp(0.2, 0.5) };
+                let same = Self::spot_rect(&rects, edge)
+                    .is_some_and(|e| e.iter().zip(r).all(|(a, b)| (a - b).abs() < EPS));
+                if !touches || same || edge == spot {
                     return false;
                 }
-                Spot::Edge { axis, before, share: extent.clamp(0.2, 0.5) }
+                edge
             }
         };
-        let moved = self.ghost != Some(spot);
-        self.ghost = Some(spot);
-        moved
+        self.ghost = Some(next);
+        true
     }
 
     /// Enter: a new, empty pane where the ghost is, with its picker open.
@@ -1740,25 +1796,47 @@ mod tests {
         assert_eq!(t.pane_count(), 3);
     }
 
+    fn beside(target: u32, axis: Axis, before: bool) -> Option<Spot> {
+        Some(Spot::Beside { target, axis, before })
+    }
+
     #[test]
-    fn arrows_move_the_ghost_past_panes_and_out_to_the_edges() {
+    fn down_from_beside_a_pane_goes_under_it_then_out_to_the_edge() {
+        // Sidebar · 3 · 10, ghost right of 10.
         let mut t = two_panes_and_a_ghost();
-        // Left past 10, then past 3, then past the sidebar to the window's edge.
-        assert!(t.move_ghost(Dir::Left));
-        assert_eq!(t.ghost, Some(Spot::Beside { target: 10, axis: Axis::Horizontal, before: true }));
-        assert!(t.move_ghost(Dir::Left));
-        assert!(t.move_ghost(Dir::Left));
-        assert_eq!(ghost_rect(&t)[0], 0.);
-        // Spanning the left edge already: nothing to do.
-        assert!(!t.move_ghost(Dir::Left));
-        // Up: out to span the top.
-        assert!(t.move_ghost(Dir::Up));
-        let r = ghost_rect(&t);
-        assert_eq!((r[0], r[1], r[2]), (0., 0., 1.));
-        assert!(!t.move_ghost(Dir::Up));
-        // Down: under the pane below that shares most of its edge (3).
         assert!(t.move_ghost(Dir::Down));
-        assert_eq!(t.ghost, Some(Spot::Beside { target: 3, axis: Axis::Vertical, before: false }));
+        assert_eq!(t.ghost, beside(10, Axis::Vertical, false));
+        assert_eq!(ghost_rect(&t), [0.6, 0.5, 1., 1.]);
+        assert!(t.move_ghost(Dir::Down));
+        assert_eq!(ghost_rect(&t), [0., 0.5, 1., 1.]);
+        assert!(!t.move_ghost(Dir::Down));
+        // Back up from the edge: the bottom half of the pane most in line.
+        assert!(t.move_ghost(Dir::Up));
+        assert_eq!(t.ghost, beside(3, Axis::Vertical, false));
+        assert!(t.move_ghost(Dir::Up));
+        assert_eq!(t.ghost, beside(3, Axis::Vertical, true));
+        assert!(t.move_ghost(Dir::Up));
+        assert_eq!(ghost_rect(&t), [0., 0., 1., 0.5]);
+        assert!(!t.move_ghost(Dir::Up));
+    }
+
+    #[test]
+    fn left_and_right_step_through_each_panes_halves() {
+        let mut t = two_panes_and_a_ghost();
+        for spot in [beside(10, Axis::Horizontal, true), beside(3, Axis::Horizontal, false), beside(3, Axis::Horizontal, true)] {
+            assert!(t.move_ghost(Dir::Left));
+            assert_eq!(t.ghost, spot);
+        }
+        assert!(t.move_ghost(Dir::Left));
+        assert!(t.move_ghost(Dir::Left));
+        assert_eq!(t.ghost, beside(2, Axis::Horizontal, true));
+        // Out to span the left edge, and no further.
+        assert!(t.move_ghost(Dir::Left));
+        assert_eq!(ghost_rect(&t), [0., 0., 0.2, 1.]);
+        assert!(!t.move_ghost(Dir::Left));
+        // Right of the rightmost pane spans the right edge already.
+        let mut t = two_panes_and_a_ghost();
+        assert!(!t.move_ghost(Dir::Right));
     }
 
     #[test]
@@ -1769,13 +1847,15 @@ mod tests {
         t.root.insert(3, conv(11), Axis::Horizontal, false, &mut next);
         t.root.insert(11, conv(12), Axis::Vertical, false, &mut next);
         t.next_id = next;
-        t.ghost = Some(Spot::Beside { target: 3, axis: Axis::Horizontal, before: false });
-        // Right: 11 and 12 share the edge equally, so past the top one.
+        t.ghost = beside(3, Axis::Horizontal, false);
+        // Right: 11 and 12 are as near, so the top one's left half.
         assert!(t.move_ghost(Dir::Right));
-        assert_eq!(t.ghost, Some(Spot::Beside { target: 11, axis: Axis::Horizontal, before: false }));
-        let r = ghost_rect(&t);
-        assert_eq!((r[1], r[3]), (0., 0.5));
-        // Right again: nothing beside it, so out to span the right edge.
+        assert_eq!(t.ghost, beside(11, Axis::Horizontal, true));
+        assert!(t.move_ghost(Dir::Down));
+        assert_eq!(t.ghost, beside(11, Axis::Vertical, false));
+        assert!(t.move_ghost(Dir::Right));
+        assert_eq!(t.ghost, beside(11, Axis::Horizontal, false));
+        // Right again: out to span the right edge.
         assert!(t.move_ghost(Dir::Right));
         let r = ghost_rect(&t);
         assert_eq!((r[1], r[2], r[3]), (0., 1., 1.));
