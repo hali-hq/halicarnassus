@@ -1,7 +1,11 @@
 //! Native text inputs owned by plugins, keyed by (plugin id, input id). The
 //! text lives here, so it survives re-renders and plugin hot reloads.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{LazyLock, Mutex},
+};
 
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
 
@@ -31,6 +35,49 @@ pub struct Inputs {
 
 impl Global for Inputs {}
 
+/// What a plugin input held when the app restarted in place: its text, and
+/// the cursor's byte offset.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputHandoff {
+    pub plugin: String,
+    pub id: String,
+    pub text: String,
+    pub cursor: usize,
+}
+
+/// (plugin id, input id) -> (text, cursor).
+type Restored = HashMap<(String, String), (String, usize)>;
+
+/// Texts handed over by the previous build, put back as each input is created.
+static RESTORED: LazyLock<Mutex<Restored>> = LazyLock::new(Default::default);
+
+/// Every input with text in it, for the restart handoff.
+pub fn export(cx: &App) -> Vec<InputHandoff> {
+    let Some(inputs) = cx.try_global::<Inputs>() else { return Vec::new() };
+    inputs
+        .map
+        .iter()
+        .filter_map(|((plugin, id), entry)| {
+            let input = entry.entity.read(cx);
+            (!input.text().is_empty()).then(|| InputHandoff {
+                plugin: plugin.clone(),
+                id: id.clone(),
+                text: input.text().to_owned(),
+                cursor: input.cursor(),
+            })
+        })
+        .collect()
+}
+
+/// Texts from the previous build (`hal restart`): each goes back into its
+/// input when the plugin first draws it.
+pub fn import(handed_over: Vec<InputHandoff>) {
+    let mut restored = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for h in handed_over {
+        restored.insert((h.plugin, h.id), (h.text, h.cursor));
+    }
+}
+
 /// The input for `spec`, created on first use and kept in sync with it.
 pub fn get_or_create(
     plugin_id: &str,
@@ -47,9 +94,13 @@ pub fn get_or_create(
         });
         return entity;
     }
+    let handed_over = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
         input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
+        if let Some((text, cursor)) = handed_over {
+            input.restore(text, cursor);
+        }
         input
     });
     let plugin = plugin_id.to_owned();

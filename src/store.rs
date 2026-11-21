@@ -27,7 +27,7 @@ fn threads_dir() -> PathBuf {
     data_dir().join("threads")
 }
 
-fn thread_path(id: &str) -> PathBuf {
+pub fn thread_path(id: &str) -> PathBuf {
     threads_dir().join(format!("{id}.json"))
 }
 

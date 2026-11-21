@@ -92,7 +92,7 @@ impl AppState {
         };
         let quit = cx.on_app_quit(|this, cx| {
             // Flush synchronously; the app is about to exit.
-            if let Err(err) = this.collect_save(true, cx).write() {
+            if let Err(err) = this.collect_save(true, &[], cx).write() {
                 eprintln!("[store] save on quit failed: {err:#}");
             }
             async {}
@@ -555,7 +555,7 @@ impl AppState {
             cx.background_executor().timer(Duration::from_millis(750)).await;
             this.update(cx, |this, cx| {
                 this.save_task = None;
-                let batch = this.collect_save(false, cx);
+                let batch = this.collect_save(false, &[], cx);
                 if !batch.is_empty() {
                     cx.background_spawn(async move {
                         if let Err(err) = batch.write() {
@@ -569,13 +569,16 @@ impl AppState {
         }));
     }
 
-    /// Save everything now, synchronously (before a restart in place).
-    pub fn save_now(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        self.collect_save(true, cx).write()
+    /// Save everything now, synchronously, before a restart in place. Empty
+    /// threads in `keep` (on screen, or active) are saved too, so the new
+    /// build has them, under the same ids, for the drafts it hands back.
+    pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.collect_save(true, keep, cx).write()
     }
 
     /// Serialize the index and every changed thread (all threads if `all`).
-    fn collect_save(&mut self, all: bool, cx: &mut App) -> SaveBatch {
+    /// Empty threads are left out, except plugin threads and those in `keep`.
+    fn collect_save(&mut self, all: bool, keep: &[String], cx: &mut App) -> SaveBatch {
         let mut batch = SaveBatch {
             deleted: std::mem::take(&mut self.deleted),
             threads: std::mem::take(&mut self.archived_writes),
@@ -584,11 +587,15 @@ impl AppState {
         let mut index = Index::default();
         for project in &self.projects {
             let mut ids = Vec::new();
+            let mut orphans = Vec::new();
             for thread in &project.threads {
+                let mut orphan = None;
                 thread.update(cx, |thread, _| {
                     // Untouched threads aren't worth keeping, except plugin
                     // threads (they're how you get back to a plugin's source).
-                    if thread.items.is_empty() && thread.plugin_source.is_none() {
+                    if thread.items.is_empty() && thread.plugin_source.is_none() && !keep.contains(&thread.id) {
+                        // Saved over a restart (see `save_now`): drop the file now.
+                        orphan = store::thread_path(&thread.id).exists().then(|| thread.id.clone());
                         return;
                     }
                     ids.push(thread.id.clone());
@@ -598,7 +605,9 @@ impl AppState {
                         batch.threads.push((thread.id.clone(), bytes));
                     }
                 });
+                orphans.extend(orphan);
             }
+            batch.deleted.extend(orphans);
             index.projects.push(ProjectEntry {
                 path: project.path.clone(),
                 threads: ids,

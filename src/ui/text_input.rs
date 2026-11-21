@@ -205,6 +205,19 @@ impl TextInput {
         self.cursor_offset()
     }
 
+    /// Start with `text` and the cursor at `cursor` (clamped to a char
+    /// boundary), quietly: for text carried over a restart, which its owner
+    /// already knows about.
+    pub fn restore(&mut self, text: String, cursor: usize) {
+        let mut at = cursor.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.content = text;
+        self.selected_range = at..at;
+        self.selection_reversed = false;
+    }
+
     /// If `key` is intercepted, report it to the owner instead of handling it.
     /// (Called from an app-wide keystroke interceptor, which runs before key
     /// bindings: a plain key-down listener would be too late for e.g. enter.)

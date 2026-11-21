@@ -11,7 +11,8 @@
 //! - each thread's process (pid, descriptors, output read past the last full
 //!   line) and mid-turn state (streaming items, a running turn's timer);
 //! - each plugin process (descriptors, output buffer, title, exit);
-//! - plugins' `save_state` and session store;
+//! - plugins' `save_state` and session store, and the text in their inputs
+//!   (a draft in the composer…);
 //! - the window's position.
 //!
 //! Before writing it, every output reader is paused between reads and every
@@ -71,6 +72,9 @@ pub struct Handoff {
     processes: Vec<processes::ProcHandoff>,
     plugin_states: HashMap<String, String>,
     session_store: HashMap<String, BTreeMap<String, String>>,
+    /// Older builds didn't hand these over.
+    #[serde(default)]
+    inputs: Vec<plugins::inputs::InputHandoff>,
     window: Option<SavedWindow>,
     /// When the old build called `exec` (unix ms), to log how long the window was gone.
     #[serde(default)]
@@ -246,9 +250,12 @@ pub fn take_processes() -> Vec<processes::ProcHandoff> {
 
 /// Plugins' `save_state` and session store; call before plugins load.
 pub fn restore_plugin_state() {
-    if let Some((states, store)) = take(|h| (std::mem::take(&mut h.plugin_states), std::mem::take(&mut h.session_store))) {
+    if let Some((states, store, inputs)) = take(|h| {
+        (std::mem::take(&mut h.plugin_states), std::mem::take(&mut h.session_store), std::mem::take(&mut h.inputs))
+    }) {
         plugins::manager::set_handed_over_state(states);
         plugins::session_store::import(store);
+        plugins::inputs::import(inputs);
     }
 }
 
@@ -351,8 +358,14 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
 
+    // Empty threads on screen or active survive the restart (with their drafts).
+    let mut keep: Vec<String> = cx
+        .try_global::<plugins::screen::Screen>()
+        .map(|s| s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect())
+        .unwrap_or_default();
+    keep.extend(app_state::get(cx).read(cx).active_id(cx));
     app_state::get(cx)
-        .update(cx, |state, cx| state.save_now(cx))
+        .update(cx, |state, cx| state.save_now(&keep, cx))
         .map_err(|err| format!("Couldn't save conversations: {err:#}"))?;
     let threads: Vec<ThreadHandoff> = threads(cx).iter().filter_map(|t| t.read(cx).handoff()).collect();
     let processes = processes::global()
@@ -385,6 +398,7 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
         processes,
         plugin_states: plugins::manager::collect_states(cx),
         session_store: plugins::session_store::export(),
+        inputs: plugins::inputs::export(cx),
         window,
         exec_at_ms: now_ms(),
     };
@@ -393,9 +407,10 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
     std::fs::write(&path, json).map_err(|err| format!("Can't write {}: {err}", path.display()))?;
 
     eprintln!(
-        "[handoff] restarting in place: {} conversation(s), {} process(es)",
+        "[handoff] restarting in place: {} conversation(s), {} process(es), {} input(s) with text",
         handoff.threads.len(),
-        handoff.processes.len()
+        handoff.processes.len(),
+        handoff.inputs.len()
     );
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1)).env(ENV, &path);
