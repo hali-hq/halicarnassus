@@ -9,8 +9,8 @@ logged in `docs/history/`.
 - **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
   `.claude/worktrees/panes-refs`, branch `panes-refs`. Direction settled with the user in the
   thread "How flexible are layouts?…".
-- **Status:** stages 1–2 built on the branch (not merged). The host side of stages 3–4 (the
-  catalog store, reference drags) is in too; no plugin publishes or drags references yet.
+- **Status:** stages 1–4 built on the branch (not merged). Dragging between plugins (stage 4)
+  still needs a check by hand: `hal` can't drive a mouse drag. Stage 5 is next.
 - **Known gap:** after switching from a legacy layout back to tiling, the active thread may
   not be in any pane until something is opened. This goes away with the legacy layouts in
   stage 5.

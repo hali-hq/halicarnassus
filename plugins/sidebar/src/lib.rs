@@ -216,6 +216,8 @@ impl Sidebar {
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_hover(action("hover", &thread.id))
+            // Drag onto a pane: its center shows the thread there, an edge splits.
+            .draggable_reference(Ref::thread(thread.id.clone()))
             .when(thread.plugin_source.is_some(), |d| {
                 d.child(icon("puzzle").size(12.).text_color("accent"))
             })

@@ -171,8 +171,9 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     }
     let registry = cx.global::<PluginRegistry>();
     let config = cx.global::<super::config::UiConfig>();
+    let viewers = registry.viewer_panels(config);
     for surface in registry.surfaces_with(config) {
-        if !surface.is_layout {
+        if !surface.is_layout && !viewers.contains(&surface.id) {
             out.push(host(t::CatalogEntry {
                 reference: format!("panel:{}", surface.id),
                 title: surface.title,

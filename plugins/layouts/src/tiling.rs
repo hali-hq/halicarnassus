@@ -127,6 +127,20 @@ impl Tile {
         }
     }
 
+    /// The share of this tile's width and height that `pane` takes.
+    fn extent(&self, pane: u32) -> Option<(f32, f32)> {
+        match self {
+            Tile::Pane(p) => (p.id == pane).then_some((1., 1.)),
+            Tile::Split { axis, sizes, children, .. } => children.iter().zip(sizes).find_map(|(child, share)| {
+                let (w, h) = child.extent(pane)?;
+                Some(match axis {
+                    Axis::Horizontal => (w * share, h),
+                    Axis::Vertical => (w, h * share),
+                })
+            }),
+        }
+    }
+
     fn set_sizes(&mut self, split: u32, new: &[f32]) -> bool {
         match self {
             Tile::Pane(_) => false,
@@ -323,12 +337,22 @@ impl Tiling {
                 let pane = Pane::new(self.next_id, reference);
                 self.next_id += 1;
                 let id = pane.id;
-                if self.root.insert(beside, pane, Axis::Horizontal, false, &mut self.next_id) {
+                if self.root.insert(beside, pane, self.longer_side(beside), false, &mut self.next_id) {
                     self.focus(id);
                 }
             }
         }
         true
+    }
+
+    /// Which way to split a pane so both halves stay usable: across its
+    /// longer side, taking the window as a typical 16:10.
+    fn longer_side(&self, pane: u32) -> Axis {
+        const WINDOW_ASPECT: f32 = 1.6;
+        match self.root.extent(pane) {
+            Some((w, h)) if w * WINDOW_ASPECT < h => Axis::Vertical,
+            _ => Axis::Horizontal,
+        }
     }
 
     /// The user focused view `view` (`host::focused_view`): focus the pane
@@ -559,9 +583,49 @@ impl Tiling {
                     _ => false,
                 }
             }
+            UiEvent::ReferenceDropped(drop) => {
+                let target = drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse::<u32>().ok());
+                let changed = target.is_some_and(|target| self.drop_reference(&drop.payload, target, drop.edge));
+                if changed
+                    && let Some(thread) = drop.payload.strip_prefix("thread:")
+                    && host::active_thread().as_deref() != Some(thread)
+                {
+                    host::select_thread(thread);
+                }
+                changed
+            }
             UiEvent::Action(action) => self.action(action),
             _ => false,
         }
+    }
+
+    /// Something dragged in from a plugin (a thread from the sidebar, a
+    /// terminal tab, a file): on a pane's center it replaces what the pane
+    /// shows, on an edge it gets a new pane there.
+    fn drop_reference(&mut self, reference: &str, target: u32, edge: DropEdge) -> bool {
+        if Ref::parse(reference).is_none() || self.root.pane(target).is_none() {
+            return false;
+        }
+        let (axis, before) = match edge {
+            DropEdge::Center => {
+                if let Some(pane) = self.root.pane_mut(target) {
+                    pane.show = reference.to_owned();
+                }
+                self.focus(target);
+                return true;
+            }
+            DropEdge::Left => (Axis::Horizontal, true),
+            DropEdge::Right => (Axis::Horizontal, false),
+            DropEdge::Top => (Axis::Vertical, true),
+            DropEdge::Bottom => (Axis::Vertical, false),
+        };
+        let pane = Pane::new(self.next_id, reference);
+        self.next_id += 1;
+        let id = pane.id;
+        if self.root.insert(target, pane, axis, before, &mut self.next_id) {
+            self.focus(id);
+        }
+        true
     }
 
     fn action(&mut self, action: &str) -> bool {
@@ -669,6 +733,7 @@ impl Tiling {
             .flex_col()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
+            .reference_drop_target(action("tile-drop", id))
             .child(self.header(pane, top, left, cx))
             .child(div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}")))
     }
@@ -1064,6 +1129,33 @@ mod tests {
         t.place("thread:y", Placement::Beside);
         assert_eq!(ids(&t).len(), 4);
         assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:y");
+    }
+
+    #[test]
+    fn beside_splits_across_the_longer_side() {
+        let mut t = Tiling::default();
+        // Pane 3 is 80% wide: split right.
+        t.focus(3);
+        t.place("thread:a", Placement::Beside);
+        let a = t.focused;
+        assert!(matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3));
+        // Now 40% wide and full height (0.64 vs 1 at 16:10): split down.
+        t.place("thread:b", Placement::Beside);
+        let (w, h) = t.root.extent(t.focused).unwrap();
+        assert!((w - 0.4).abs() < 1e-5 && (h - 0.5).abs() < 1e-5, "{w} {h}");
+        assert_eq!(t.root.extent(a).unwrap().1, 0.5);
+    }
+
+    #[test]
+    fn dropped_references_replace_or_split() {
+        let mut t = Tiling::default();
+        assert!(t.drop_reference("thread:x", 3, DropEdge::Center));
+        assert_eq!(t.root.pane(3).unwrap().show, "thread:x");
+        assert!(t.drop_reference("terminal:term-1", 3, DropEdge::Bottom));
+        assert_eq!(ids(&t), vec![2, 3, t.focused]);
+        assert_eq!(t.root.pane(t.focused).unwrap().show, "terminal:term-1");
+        assert!(!t.drop_reference("not a reference", 3, DropEdge::Center));
+        assert!(!t.drop_reference("thread:y", 99, DropEdge::Center));
     }
 
     #[test]

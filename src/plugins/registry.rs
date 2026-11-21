@@ -161,6 +161,15 @@ impl PluginRegistry {
         found.map(|(_, panel)| panel)
     }
 
+    /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
+    /// need one, so they're not worth listing as panels on their own.
+    pub fn viewer_panels(&self, config: &UiConfig) -> Vec<String> {
+        self.active_entries(config)
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| m.viewers.iter().map(move |v| format!("{}/{}", m.id, v.panel)))
+            .collect()
+    }
+
     pub fn surfaces(&self) -> Vec<t::SurfaceRef> {
         self.surfaces_with(&UiConfig::default())
     }

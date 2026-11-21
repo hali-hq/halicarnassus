@@ -142,7 +142,7 @@ impl Plugin for Layouts {
                 }
                 return;
             }
-            UiEvent::Dropped(_) | UiEvent::SplitResized(_) => {
+            UiEvent::Dropped(_) | UiEvent::ReferenceDropped(_) | UiEvent::SplitResized(_) => {
                 if self.tiling.handle(&event) {
                     self.save();
                 }
