@@ -1208,60 +1208,91 @@ impl Tiling {
             )
     }
 
-    /// ⌘P's ghost: what the keys do, and a field nobody sees that takes them.
+    /// ⌘P's ghost: a pane of glass where the new pane would go (a faint
+    /// tint, a rim catching the light along the top), with what the keys do
+    /// on a frosted card, and a field nobody sees that takes them. There's
+    /// no backdrop blur to draw with, so the glass is tint and highlights.
     fn ghost() -> El {
+        const RADIUS: f32 = 14.;
         let key = |k: &str, what: &str| {
             div()
                 .flex_row()
                 .items_center()
-                .gap(8.)
+                .gap(10.)
                 .child(
                     div()
-                        .px(6.)
-                        .py(1.)
-                        .rounded(4.)
+                        .min_w(30.)
+                        .flex_row()
+                        .justify_center()
+                        .px(7.)
+                        .py(2.)
+                        .rounded(6.)
+                        .bg(faded("text", 0.07))
                         .border_1()
-                        .border_color("border-strong")
+                        .border_color(faded("text", 0.16))
                         .text_xs()
+                        .medium()
                         .text_color("text")
                         .child(k.to_owned()),
                 )
                 .child(text(what.to_owned()).text_xs().text_color("text-muted"))
         };
-        div()
+        let card = div()
+            .relative()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .bg("accent-soft")
+            .gap(12.)
+            .px(18.)
+            .py(16.)
+            .rounded(12.)
+            .bg(faded("surface-raised", 0.95))
             .border_1()
-            .border_color("accent")
+            .border_color(faded("text", 0.12))
+            .shadow()
+            // The card's own rim of light.
+            .child(div().absolute().top(0.).left(12.).right(12.).h(1.).bg(faded("text", 0.18)))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("layout").size(14.).text_color("accent"))
+                    .child(text("New pane").text_sm().medium().text_color("text")),
+            )
             .child(
                 div()
                     .flex_col()
-                    .gap(10.)
-                    .p(14.)
-                    .rounded(10.)
-                    .bg("surface-raised")
-                    .border_1()
-                    .border_color("border-strong")
-                    .shadow()
-                    .child(text("New pane").text_sm().medium().text_color("text"))
-                    .child(
-                        div()
-                            .flex_col()
-                            .gap(6.)
-                            .child(key("← ↑ → ↓", "move it"))
-                            .child(key("Enter", "put it here"))
-                            .child(key("Esc", "cancel")),
+                    .gap(7.)
+                    .child(key("← ↑ → ↓", "move it"))
+                    .child(key("Enter", "put it here"))
+                    .child(key("Esc", "cancel")),
+            );
+        // Inset a little, so it floats over the panes rather than replacing them.
+        div().p(6.).child(
+            div()
+                .relative()
+                .size_full()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS)
+                .bg(faded("accent", 0.09))
+                .border_1()
+                .border_color(faded("accent", 0.55))
+                // No shadow: GPUI draws it under the box, so it would show
+                // through the glass as a dark wash.
+                // Light along the top edge, clear of the rounded corners.
+                .child(div().absolute().top(0.).left(RADIUS).right(RADIUS).h(1.).bg(faded("text", 0.35)))
+                // And a fainter sheen just under it.
+                .child(div().absolute().top(1.).left(RADIUS * 2.).right(RADIUS * 2.).h(1.).bg(faded("text", 0.08)))
+                .child(card)
+                .child(
+                    div().size(0.).overflow_hidden().opacity(0.).child(
+                        text_input(GHOST_INPUT, "")
+                            .max_lines(1)
+                            .intercept(&["up", "down", "left", "right", "enter", "escape"]),
                     ),
-            )
-            .child(
-                div().size(0.).overflow_hidden().opacity(0.).child(
-                    text_input(GHOST_INPUT, "")
-                        .max_lines(1)
-                        .intercept(&["up", "down", "left", "right", "enter", "escape"]),
                 ),
-            )
+        )
     }
 
     /// The searchable list of everything a pane can show: a filter field,
