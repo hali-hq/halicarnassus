@@ -69,6 +69,10 @@ pub struct Tiling {
     menu: Option<u32>,
     /// The pane whose close is waiting for a confirmation (something runs in it).
     confirm_close: Option<u32>,
+    /// The pane whose picker is being typed in, and what's typed there.
+    query: Option<(u32, String)>,
+    /// The highlighted entry in that picker.
+    picked: usize,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
 }
@@ -88,6 +92,8 @@ impl Default for Tiling {
             recent: vec![3],
             menu: None,
             confirm_close: None,
+            query: None,
+            picked: 0,
             sidebar_share: None,
         }
     }
@@ -459,21 +465,15 @@ impl Tiling {
         *self = Tiling::default();
     }
 
+    /// A new, empty pane beside `target`: it shows the picker until you choose
+    /// (or `open` something, which lands there since it was used last).
     fn split(&mut self, target: u32, axis: Axis) {
-        // A new pane shows the most recent thread not already on screen.
-        let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
-        let mut threads = host::threads();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let thread = threads
-            .into_iter()
-            .map(|t| format!("thread:{}", t.id))
-            .find(|r| !shown.contains(r))
-            .unwrap_or_else(|| "thread:".into());
-        let pane = Pane::new(self.next_id, thread);
+        let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
         let new_id = pane.id;
         if self.root.insert(target, pane, axis, false, &mut self.next_id) {
             self.focus(new_id);
+            self.start_picking(new_id);
         }
     }
 
@@ -609,8 +609,80 @@ impl Tiling {
                 changed
             }
             UiEvent::Action(action) => self.action(action),
+            UiEvent::InputChanged(state) => {
+                if let Some(id) = picker_input(&state.id) {
+                    self.query = Some((id, state.text.clone()));
+                    self.picked = 0;
+                }
+                false
+            }
+            UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
+                Some(id) => self.picker_key(id, key),
+                None => false,
+            },
+            UiEvent::Timer(token) => {
+                if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.parse::<u32>().ok()) {
+                    host::focus_input(&filter_id(id));
+                }
+                false
+            }
             _ => false,
         }
+    }
+
+    // ---- The picker ---------------------------------------------------------------------
+
+    /// Open pane `pane`'s picker with an empty query and its field focused
+    /// (once it's drawn).
+    fn start_picking(&mut self, pane: u32) {
+        self.query = Some((pane, String::new()));
+        self.picked = 0;
+        host::set_input_text(&filter_id(pane), "");
+        host::set_timer(30, &format!("tile-focus:{pane}"));
+    }
+
+    fn query_for(&self, pane: u32) -> &str {
+        match &self.query {
+            Some((id, q)) if *id == pane => q,
+            _ => "",
+        }
+    }
+
+    /// Show `reference` in `pane` (picked from its menu or picker).
+    fn show_in(&mut self, pane: u32, reference: &str) -> bool {
+        self.menu = None;
+        self.query = None;
+        self.focus(pane);
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        p.show = reference.to_owned();
+        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        true
+    }
+
+    /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
+    fn picker_key(&mut self, pane: u32, key: &str) -> bool {
+        let catalog = host::catalog();
+        let items = picker_items(&catalog, self.query_for(pane));
+        match key {
+            "up" => self.picked = self.picked.saturating_sub(1),
+            "down" => self.picked = (self.picked + 1).min(items.len().saturating_sub(1)),
+            "enter" => {
+                if let Some(item) = items.get(self.picked) {
+                    let reference = item.entry.reference.clone();
+                    return self.show_in(pane, &reference);
+                }
+            }
+            "escape" => {
+                self.menu = None;
+                self.query = None;
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Something dragged in from a plugin (a thread from the sidebar, a
@@ -648,12 +720,19 @@ impl Tiling {
         let pane: Option<u32> = pane.parse().ok();
         match (name, pane) {
             ("tile-close-menu", _) => {
-                self.menu = None;
+                if let Some(menu) = self.menu.take()
+                    && self.query.as_ref().is_some_and(|(id, _)| *id == menu)
+                {
+                    self.query = None;
+                }
                 false
             }
             ("tile-menu", Some(id)) => {
                 self.menu = if self.menu == Some(id) { None } else { Some(id) };
                 self.focus(id);
+                if self.menu.is_some() {
+                    self.start_picking(id);
+                }
                 false
             }
             ("tile-split-right", Some(id)) => {
@@ -671,17 +750,7 @@ impl Tiling {
                 self.confirm_close = None;
                 false
             }
-            ("tile-show", Some(id)) if !rest.is_empty() => {
-                self.menu = None;
-                self.focus(id);
-                match self.root.pane_mut(id) {
-                    Some(pane) => {
-                        pane.show = rest.to_owned();
-                        true
-                    }
-                    None => false,
-                }
-            }
+            ("tile-show", Some(id)) if !rest.is_empty() => self.show_in(id, rest),
             _ => false,
         }
     }
@@ -700,6 +769,9 @@ impl Ctx {
     /// What a pane is called: its catalog title, else something readable
     /// from the reference (never a bare id like "term-2").
     fn title(&self, reference: &str) -> String {
+        if reference.is_empty() {
+            return "New pane".into();
+        }
         if let Some(item) = self.catalog.iter().find(|i| i.entry.reference == reference) {
             return item.entry.title.clone();
         }
@@ -748,7 +820,113 @@ impl Tiling {
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
             .child(self.header(pane, top, left, cx))
-            .child(div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}")))
+            .child(if pane.show.is_empty() {
+                self.empty_pane(pane, cx)
+            } else {
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}"))
+            })
+    }
+
+    /// A pane that shows nothing yet: the picker, in place.
+    fn empty_pane(&self, pane: &Pane, cx: &Ctx) -> El {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .pt(48.)
+            .px(16.)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(440.)
+                    .min_h_0()
+                    .flex_col()
+                    .gap(8.)
+                    .child(text("What should this pane show?").text_sm().medium().text_color("text-muted"))
+                    .child(self.picker(pane, cx)),
+            )
+    }
+
+    /// The searchable list of everything a pane can show: a filter field,
+    /// then recent conversations, panels and what plugins list (or the best
+    /// matches for what's typed).
+    fn picker(&self, pane: &Pane, cx: &Ctx) -> El {
+        let id = pane.id;
+        let query = self.query_for(id);
+        let items = picker_items(&cx.catalog, query);
+        let searching = !query.trim().is_empty();
+        let mut list = div().id(format!("tile-picker-{id}")).flex_col().max_h(360.).scroll_y();
+        let mut section = None;
+        for (ix, item) in items.iter().enumerate() {
+            let this = section_of(item);
+            if !searching && section != Some(this) {
+                section = Some(this);
+                list = list.child(
+                    div()
+                        .px(10.)
+                        .pt(8.)
+                        .pb(2.)
+                        .text_xs()
+                        .medium()
+                        .text_color("text-faint")
+                        .child(["Conversations", "Panels", "Open"][this]),
+                );
+            }
+            let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
+            let current = pane.show == item.entry.reference;
+            list = list.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .px(10.)
+                    .py(5.)
+                    .rounded(6.)
+                    .text_sm()
+                    .when(picked, |d| d.bg("surface-hover"))
+                    .hover(|s| s.bg("surface-hover"))
+                    .on_click(format!("tile-show:{id}:{}", item.entry.reference))
+                    .child(
+                        icon(item.entry.icon.as_deref().unwrap_or("layout"))
+                            .size(13.)
+                            .flex_none()
+                            .text_color(if current { "accent" } else { "text-faint" }),
+                    )
+                    .child(div().flex_none().max_w(220.).truncate().text_color("text").child(item.entry.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child(item.entry.detail.clone().unwrap_or_default()),
+                    ),
+            );
+        }
+        if items.is_empty() {
+            list = list.child(div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"));
+        }
+        div()
+            .flex_col()
+            .gap(4.)
+            .child(
+                div()
+                    .px(8.)
+                    .py(5.)
+                    .rounded(6.)
+                    .bg("surface")
+                    .border_1()
+                    .border_color("border")
+                    .text_sm()
+                    .child(
+                        text_input(filter_id(id), "Search conversations, panels, terminals, files…")
+                            .max_lines(1)
+                            .intercept(&["up", "down", "enter", "escape"]),
+                    ),
+            )
+            .child(list)
     }
 
     fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
@@ -764,6 +942,7 @@ impl Tiling {
             )),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
+            // Click the title to change what the pane shows.
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -771,6 +950,9 @@ impl Tiling {
                 .medium()
                 .text_color("text-muted")
                 .truncate()
+                .cursor(CursorStyle::Pointer)
+                .hover(|s| s.text_color("text"))
+                .on_click(action("tile-menu", id))
                 .child(cx.title(&pane.show)),
         };
         div()
@@ -896,57 +1078,25 @@ impl Tiling {
                 .child(div().w(14.).flex_none().when(selected, |d| d.child(icon("check").size(12.).text_color("accent"))))
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
-        let heading = |label: &str| {
-            div()
-                .px(10.)
-                .pt(8.)
-                .pb(2.)
-                .text_xs()
-                .medium()
-                .text_color("text-faint")
-                .child(label.to_owned())
-        };
         let mut menu = overlay(OverlayAnchor::BelowRight)
             .on_click_outside("tile-close-menu")
             .id(format!("tile-menu-{id}"))
             .mt(4.)
-            .w(300.)
-            .max_h(440.)
-            .scroll_y()
+            .w(360.)
             .p(4.)
             .rounded(10.)
             .bg("surface-raised")
             .border_1()
             .border_color("border-strong")
             .shadow()
-            .flex_col()
+            .flex_col();
+        // An empty pane already shows the picker (one field per pane).
+        if !pane.show.is_empty() {
+            menu = menu.child(self.picker(pane, cx)).child(div().h(1.).my(4.).bg("border"));
+        }
+        menu = menu
             .child(item("Split right".into(), false, action("tile-split-right", id)))
             .child(item("Split down".into(), false, action("tile-split-down", id)));
-        // Threads (the 15 most recent), then panels, then what plugins published.
-        let section = |i: &CatalogItem| match Ref::parse(&i.entry.reference).map(|r| r.kind).as_deref() {
-            Some(Ref::THREAD) => 0,
-            Some(Ref::PANEL) => 1,
-            _ => 2,
-        };
-        let shown = |i: &CatalogItem| {
-            !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
-        };
-        for (ix, (title, limit)) in [("Conversations", 15), ("Panels", usize::MAX), ("Open", usize::MAX)].into_iter().enumerate() {
-            let items: Vec<&CatalogItem> =
-                cx.catalog.iter().filter(|i| section(i) == ix && shown(i)).take(limit).collect();
-            if items.is_empty() {
-                continue;
-            }
-            menu = menu.child(heading(title));
-            for i in items {
-                let reference = &i.entry.reference;
-                menu = menu.child(item(
-                    i.entry.title.clone(),
-                    pane.show == *reference,
-                    format!("tile-show:{id}:{reference}"),
-                ));
-            }
-        }
         if cx.panes > 1 {
             menu = menu
                 .child(div().h(1.).my(4.).bg("border"))
@@ -954,6 +1104,49 @@ impl Tiling {
         }
         menu
     }
+}
+
+/// The id of pane `pane`'s picker field.
+fn filter_id(pane: u32) -> String {
+    format!("tile-filter-{pane}")
+}
+
+/// The pane a picker field belongs to.
+fn picker_input(input: &str) -> Option<u32> {
+    input.strip_prefix("tile-filter-")?.parse().ok()
+}
+
+/// 0: conversations, 1: panels, 2: everything plugins list.
+fn section_of(item: &CatalogItem) -> usize {
+    match Ref::parse(&item.entry.reference).map(|r| r.kind).as_deref() {
+        Some(Ref::THREAD) => 0,
+        Some(Ref::PANEL) => 1,
+        _ => 2,
+    }
+}
+
+/// What a picker lists: with no query, the 15 most recent conversations,
+/// then panels, then what plugins list; else the best matches.
+fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str) -> Vec<&'a CatalogItem> {
+    let usable = catalog.iter().filter(|i| {
+        !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
+    });
+    let query = query.trim();
+    if query.is_empty() {
+        let mut out: Vec<&CatalogItem> = Vec::new();
+        for (section, limit) in [(0, 15), (1, usize::MAX), (2, usize::MAX)] {
+            out.extend(usable.clone().filter(|i| section_of(i) == section).take(limit));
+        }
+        return out;
+    }
+    let mut scored: Vec<(i32, &CatalogItem)> = usable
+        .filter_map(|i| {
+            let haystack = format!("{} {}", i.entry.title, i.entry.detail.as_deref().unwrap_or(""));
+            util::fuzzy_score(query, &haystack).map(|score| (score, i))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().take(30).map(|(_, i)| i).collect()
 }
 
 /// Why closing a pane needs a second look, by what it shows.
@@ -1054,6 +1247,8 @@ impl Persist for Tiling {
             root,
             menu: None,
             confirm_close: None,
+            query: None,
+            picked: 0,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
@@ -1230,6 +1425,36 @@ mod tests {
         only.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
         only.focus(2);
         assert_eq!(only.command_pane(), 2);
+    }
+
+    fn item(reference: &str, title: &str) -> CatalogItem {
+        CatalogItem {
+            plugin: "hal".into(),
+            entry: CatalogEntry { reference: reference.into(), title: title.into(), icon: None, detail: None, busy: false },
+        }
+    }
+
+    #[test]
+    fn picker_lists_recent_threads_then_panels_then_the_rest() {
+        let mut catalog: Vec<CatalogItem> = (0..20).map(|n| item(&format!("thread:t{n}"), &format!("Thread {n}"))).collect();
+        catalog.push(item("panel:hal.composer/composer", "Composer"));
+        catalog.push(item("panel:hal.files/files", "Files"));
+        catalog.push(item("terminal:term-1", "zsh"));
+        let all = picker_items(&catalog, "");
+        let refs: Vec<&str> = all.iter().map(|i| i.entry.reference.as_str()).collect();
+        assert_eq!(refs.len(), 15 + 2);
+        assert_eq!(refs[14], "thread:t14");
+        assert_eq!(&refs[15..], ["panel:hal.files/files", "terminal:term-1"]);
+        // Searching looks through everything, threads past the first 15 too.
+        let found = picker_items(&catalog, "thread 19");
+        assert_eq!(found[0].entry.reference, "thread:t19");
+        assert!(picker_items(&catalog, "composer").is_empty());
+    }
+
+    #[test]
+    fn picker_fields_name_their_pane() {
+        assert_eq!(picker_input(&filter_id(7)), Some(7));
+        assert_eq!(picker_input("composer:abc"), None);
     }
 
     #[test]
