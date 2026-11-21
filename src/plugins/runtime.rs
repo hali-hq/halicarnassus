@@ -99,6 +99,8 @@ pub enum Effect {
     RequestCapability(String),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
+    /// `scroll-to-child`: (node id, child index).
+    ScrollToChild(String, u32),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
     /// Stop showing a reference.

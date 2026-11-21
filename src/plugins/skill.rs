@@ -236,6 +236,9 @@ Read these before writing code:
   `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
   (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
   Theme tokens and icon names are listed at the top.
+- Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
+  `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
+  palette and the tiling picker do this).
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

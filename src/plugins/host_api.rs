@@ -522,6 +522,9 @@ impl Host for HostState {
     fn file_view_scroll(&mut self, handle: u32, line: u64) {
         crate::textfiles::scroll(self, handle, line)
     }
+    fn scroll_to_child(&mut self, id: String, child: u32) {
+        self.effects.push(Effect::ScrollToChild(id, child));
+    }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)
     }

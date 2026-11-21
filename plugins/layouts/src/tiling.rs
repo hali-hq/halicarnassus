@@ -935,6 +935,7 @@ impl Tiling {
                 } else if let Some(id) = picker_input(&state.id) {
                     self.query = Some((id, state.text.clone()));
                     self.picked = 0;
+                    host::scroll_to_child(&picker_list_id(id), 0);
                 }
                 false
             }
@@ -993,8 +994,14 @@ impl Tiling {
         let catalog = host::catalog();
         let items = picker_items(&catalog, self.query_for(pane));
         match key {
-            "up" => self.picked = self.picked.saturating_sub(1),
-            "down" => self.picked = (self.picked + 1).min(items.len().saturating_sub(1)),
+            "up" | "down" => {
+                self.picked = match key {
+                    "up" => self.picked.saturating_sub(1),
+                    _ => (self.picked + 1).min(items.len().saturating_sub(1)),
+                };
+                let searching = !self.query_for(pane).trim().is_empty();
+                host::scroll_to_child(&picker_list_id(pane), picker_row(&items, self.picked, searching));
+            }
             "enter" => {
                 if let Some(item) = items.get(self.picked) {
                     let reference = item.entry.reference.clone();
@@ -1265,7 +1272,7 @@ impl Tiling {
         let query = self.query_for(id);
         let items = picker_items(&cx.catalog, query);
         let searching = !query.trim().is_empty();
-        let mut list = div().id(format!("tile-picker-{id}")).flex_col().max_h(360.).scroll_y();
+        let mut list = div().id(picker_list_id(id)).flex_col().max_h(360.).scroll_y();
         let mut section = None;
         for (ix, item) in items.iter().enumerate() {
             let this = section_of(item);
@@ -1529,6 +1536,33 @@ const GHOST_INPUT: &str = "tile-ghost";
 /// The id of pane `pane`'s picker field.
 fn filter_id(pane: u32) -> String {
     format!("tile-filter-{pane}")
+}
+
+/// The id of pane `pane`'s picker list (the box that scrolls).
+fn picker_list_id(pane: u32) -> String {
+    format!("tile-picker-{pane}")
+}
+
+/// Where entry `ix` of `items` sits among the picker list's children: when
+/// not searching, each section starts with a heading. The first entry of a
+/// section gives its heading's place, so the heading scrolls into view too.
+fn picker_row(items: &[&CatalogItem], ix: usize, searching: bool) -> u32 {
+    if searching || items.is_empty() {
+        return ix as u32;
+    }
+    let ix = ix.min(items.len() - 1);
+    let mut headings = 0;
+    let mut section = None;
+    let mut starts_section = false;
+    for item in &items[..=ix] {
+        let this = section_of(item);
+        starts_section = section != Some(this);
+        if starts_section {
+            section = Some(this);
+            headings += 1;
+        }
+    }
+    (ix + headings - usize::from(starts_section)) as u32
 }
 
 /// The pane a picker field belongs to.
@@ -2008,6 +2042,20 @@ mod tests {
         let found = picker_items(&catalog, "thread 19");
         assert_eq!(found[0].entry.reference, "thread:t19");
         assert!(picker_items(&catalog, "composer").is_empty());
+    }
+
+    #[test]
+    fn picker_rows_count_the_section_headings() {
+        let catalog = vec![
+            item("thread:a", "A"),
+            item("thread:b", "B"),
+            item("panel:hal.files/files", "Files"),
+            item("terminal:t1", "zsh"),
+        ];
+        let items = picker_items(&catalog, "");
+        // Conversations: [heading, A, B], Panels: [heading, Files], Open: [heading, zsh].
+        assert_eq!((0..4).map(|ix| picker_row(&items, ix, false)).collect::<Vec<_>>(), vec![0, 2, 3, 5]);
+        assert_eq!(picker_row(&items, 3, true), 3);
     }
 
     #[test]
