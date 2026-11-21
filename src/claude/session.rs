@@ -174,6 +174,9 @@ pub struct SessionHandoff {
 /// How often a paused-able reader checks in (the longest a pause waits).
 const READER_TICK_MS: i32 = 50;
 
+/// Makes the CLI write prompt cache entries that last an hour, not 5 minutes.
+const PROMPT_CACHE_1H_ENV: &str = "ENABLE_PROMPT_CACHING_1H";
+
 impl ClaudeSession {
     /// Spawn the CLI and return the session plus the stream of parsed events.
     pub fn spawn(config: &SessionConfig) -> Result<(Self, UnboundedReceiver<ClaudeEvent>)> {
@@ -230,6 +233,12 @@ impl ClaudeSession {
             cmd.args(["--settings", settings]);
         }
         super::config_dir::apply_env(&mut cmd);
+        // The setting decides either way, over whatever the app inherited.
+        if crate::settings::get(|s| s.prompt_cache_1h) {
+            cmd.env(PROMPT_CACHE_1H_ENV, "1");
+        } else {
+            cmd.env_remove(PROMPT_CACHE_1H_ENV);
+        }
         cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
         cmd.current_dir(&config.cwd)
             .stdin(Stdio::piped())

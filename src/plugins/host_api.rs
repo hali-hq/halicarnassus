@@ -455,6 +455,13 @@ impl Host for HostState {
         Ok(())
     }
 
+    fn prompt_cache_1h(&mut self) -> bool {
+        crate::settings::get(|s| s.prompt_cache_1h)
+    }
+    fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
+        crate::settings::update(|s| s.prompt_cache_1h = on)
+    }
+
     // ---- Storage -----------------------------------------------------------------
 
     fn kv_get(&mut self, key: String) -> Option<String> {

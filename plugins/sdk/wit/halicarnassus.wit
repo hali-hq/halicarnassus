@@ -933,6 +933,13 @@ interface host {
     /// copied into the new folder when it next resumes. Running turns finish
     /// in the old one.
     set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
+    /// Whether sessions write the prompt cache with the 1-hour lifetime
+    /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
+    /// instead of 1.25x, but an idle thread stays cheap to come back to.
+    prompt-cache-1h: func() -> bool;
+    /// Turn the 1-hour prompt cache on or off. Applies to sessions started
+    /// afterwards; running ones keep what they started with.
+    set-prompt-cache-1h: func(on: bool) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;
