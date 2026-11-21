@@ -38,6 +38,23 @@ in the ui-plugins skill.
 
 ## Next
 
+### Tell threads which Halicarnassus instance they run in
+A thread didn't know it was running inside the dev bundle (`target/release/Halicarnassus.app`).
+It checked only `/Applications`, decided "no installed copy is running", and ran
+`scripts/install.sh`, which rebuilt the bundle the app was running from. The user wants each
+thread told where its app is running from: bundle path, data dir, version, build (git commit)
+and `hal` path.
+- **Open question:** a short `--append-system-prompt` note conflicts with the earlier decision
+  to keep app knowledge out of always-on prompts (the ui-plugins skill and `hal` instead).
+  Alternatives: `HAL_*` env vars on the CLI (threads already get `HAL_SOCKET`) plus a
+  `hal whoami`.
+
+### `install.sh` deletes the bundle the dev app runs from
+`scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
+everyday app runs from there, so installing swaps the running app's bundle out from under it.
+`install.sh` only refuses while the `/Applications` copy runs. Either refuse while any instance
+runs from `target/release` too, or build into a staging folder that the running app doesn't use.
+
 ### Click through a live Claude folder switch
 Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been
 clicked through. In that path, idle threads drop their process, running turns finish first,
