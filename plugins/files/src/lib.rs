@@ -11,8 +11,14 @@
 //! panel is off screen nothing renders, so nothing re-arms the timer and the
 //! polling stops by itself.
 //!
-//! Expanded folders, the selection and a pinned project are written to
-//! session state as they change, so they survive reloads and crashes.
+//! Clicking a file opens it in a viewer beside the tree: a host `file-view`
+//! node, which reads and draws only the lines on screen, so files of any
+//! size open instantly and scroll smoothly. Opening needs the "read-files"
+//! capability; the user is asked the first time.
+//!
+//! Expanded folders, the selection, a pinned project and the open file are
+//! written to session state as they change, so they survive reloads and
+//! crashes. File handles belong to the plugin id, so they survive too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,12 +30,16 @@ const REGION: &str = "aside";
 const STATE_KEY: &str = "view";
 const FILTER: &str = "filter";
 const LIST: &str = "files";
+const GOTO: &str = "goto";
+const SPLIT: &str = "files-split";
 /// The most files the host indexes per project.
 const MAX_FILES: u32 = 30_000;
 const MAX_MATCHES: u32 = 300;
 /// Fetch the file list again once it's this old (seconds).
 const REFRESH_SECS: u64 = 3;
 const TICK_MS: u32 = 2_000;
+/// While an open file or the project is still being indexed.
+const FAST_TICK_MS: u32 = 250;
 const ROW_H: f32 = 24.;
 const INDENT: f32 = 14.;
 
@@ -42,8 +52,13 @@ struct View {
     expanded: BTreeMap<String, BTreeSet<String>>,
     /// The selected row (relative path) in the current project.
     selected: Option<String>,
+    /// The file shown in the viewer (relative path) and its handle.
+    open: Option<String>,
+    handle: Option<u32>,
+    /// Tree and viewer shares.
+    split: Vec<f32>,
 }
-persist!(View { pinned, expanded, selected });
+persist!(View { pinned, expanded, selected, open, handle, split });
 
 /// A folder built from the index: subfolders and file names, each sorted
 /// case-insensitively.
@@ -79,15 +94,29 @@ struct Files {
     /// Token of the pending refresh timer, if one is armed.
     timer: Option<String>,
     timer_seq: u64,
+    /// The open file, as of this render.
+    info: Option<FileInfo>,
+    /// Opening the file failed (not a permission problem).
+    open_error: Option<String>,
+    /// Waiting for the user to allow reading files; retried on `plugins-changed`.
+    waiting: bool,
+    /// The user declined to let this plugin read files.
+    declined: bool,
+    /// Focus the filter once the panel has drawn it (it may not exist yet
+    /// when the toggle command runs).
+    focus_filter: bool,
 }
 
 impl Plugin for Files {
     fn manifest(&self) -> Manifest {
         manifest("hal.files", "Files")
-            .description("The project's files as a folder tree")
+            .description("The project's files as a folder tree, with a viewer for files of any size")
             .panel("files", "Files")
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
+            .command("go-to-line", "Files: Go to line…", Some("ctrl-g"))
+            .command("close-file", "Files: Close the open file", None)
+            .capability("read-files")
             .build()
     }
 
@@ -105,66 +134,23 @@ impl Plugin for Files {
 
     fn render(&mut self, _view: &ViewInfo) -> El {
         self.sync();
+        self.sync_file();
         self.arm_timer();
         if self.rows_dirty {
             self.rebuild_rows();
         }
-
-        let body = match &self.root {
-            None => empty_state("Open a thread to see its project's files.", true),
-            Some(_) if self.files.is_empty() => {
-                let indexing = self.fetches < 3;
-                empty_state(if indexing { "Indexing…" } else { "No files here." }, false)
-            }
-            Some(_) if !self.filter.is_empty() && self.matches.is_empty() => {
-                empty_state("No matching files.", false)
-            }
-            Some(_) => div()
-                .flex_1()
-                .min_h_0()
-                .px(4.)
-                .child(list(LIST, self.rows.clone(), false)),
-        };
-
-        div()
-            .size_full()
-            .flex_col()
-            .text_sm()
-            .child(self.header())
-            .child(
-                div().px(8.).pb(6.).child(
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .gap(6.)
-                        .px(8.)
-                        .py(4.)
-                        .rounded(6.)
-                        .bg("surface")
-                        .border_1()
-                        .border_color("border")
-                        .child(icon("search").size(12.).text_color("text-faint"))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                text_input(FILTER, "Filter files")
-                                    .max_lines(1)
-                                    .intercept(&["escape", "up", "down", "enter"]),
-                            ),
-                        ),
-                ),
-            )
-            .child(body)
-            .when(self.files.len() >= MAX_FILES as usize, |d| {
-                d.child(
-                    div()
-                        .px(12.)
-                        .py(4.)
-                        .text_xs()
-                        .text_color("warning")
-                        .child("Showing the first 30,000 files"),
-                )
-            })
-            .when_some(self.view.selected.clone(), |d, sel| d.child(self.footer(&sel)))
+        if std::mem::take(&mut self.focus_filter) {
+            host::focus_input(FILTER);
+        }
+        let tree = self.tree_column();
+        if self.view.open.is_none() {
+            return tree;
+        }
+        let sizes = if self.view.split.len() == 2 { self.view.split.clone() } else { vec![0.32, 0.68] };
+        split(SPLIT, Axis::Horizontal, sizes)
+            .min_size(140.)
+            .child(tree)
+            .child(self.viewer())
     }
 
     fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
@@ -184,7 +170,7 @@ impl Plugin for Files {
             .when(row.selected, |d| d.bg("surface-raised").text_color("text"))
             .when(!row.selected, |d| d.text_color("text-muted"))
             .hover(|s| s.bg("surface-hover").text_color("text"))
-            .on_click(action(if row.dir { "toggle-dir" } else { "select" }, row.path))
+            .on_click(action(if row.dir { "toggle-dir" } else { "open-file" }, row.path))
             .on_right_click(action("menu", row.path))
             .tooltip(row.path.to_owned());
 
@@ -228,6 +214,19 @@ impl Plugin for Files {
                 }
                 return;
             }
+            UiEvent::SplitResized((id, sizes)) if id == SPLIT => {
+                self.view.split = sizes;
+                self.save_view();
+                return;
+            }
+            UiEvent::InputKey((state, key)) if state.id == GOTO => {
+                match key.as_str() {
+                    "enter" => self.go_to(&state.text),
+                    "escape" => host::set_input_text(GOTO, ""),
+                    _ => {}
+                }
+                return;
+            }
             UiEvent::InputChanged(state) if state.id == FILTER => {
                 self.set_filter(state.text);
                 return;
@@ -242,6 +241,9 @@ impl Plugin for Files {
                     "down" => self.move_selection(1),
                     "enter" => {
                         if let Some(path) = self.view.selected.clone() {
+                            if self.files.binary_search(&path).is_ok() {
+                                self.open_file(&path);
+                            }
                             self.reveal(&path);
                         }
                     }
@@ -258,7 +260,7 @@ impl Plugin for Files {
                     host::set_region_panel(REGION, None);
                 } else {
                     host::set_region_panel(REGION, Some(PANEL));
-                    host::focus_input(FILTER);
+                    self.focus_filter = true;
                 }
             }
             "toggle-dir" => {
@@ -273,6 +275,21 @@ impl Plugin for Files {
             "select" => {
                 self.menu = None;
                 self.select(Some(arg.to_owned()));
+            }
+            "open-file" => {
+                self.menu = None;
+                self.select(Some(arg.to_owned()));
+                self.open_file(arg);
+            }
+            "close-file" => self.close_file(),
+            "go-to-line" => {
+                if self.view.handle.is_some() {
+                    host::focus_input(GOTO);
+                }
+            }
+            "retry-open" => {
+                self.open_error = None;
+                self.declined = false;
             }
             "menu" => {
                 self.menu = Some(arg.to_owned());
@@ -316,6 +333,11 @@ impl Plugin for Files {
                 self.save_view();
             }
             "refresh" => self.fetch(),
+            "open-current" => {
+                if let Some(path) = self.view.open.clone().and_then(|rel| self.absolute(&rel)) {
+                    host::open_url(&file_url(&path));
+                }
+            }
             "projects-menu" => self.projects_menu = !self.projects_menu,
             "close-projects-menu" => self.projects_menu = false,
             "follow" => {
@@ -334,9 +356,12 @@ impl Plugin for Files {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        // Claude just finished changing things: look again soon.
-        if let HostEvent::TurnFinished(_) = event {
-            self.fetched_at = 0;
+        match event {
+            // Claude just finished changing things: look again soon.
+            HostEvent::TurnFinished(_) => self.fetched_at = 0,
+            // Maybe the user answered the "read files" question: try again.
+            HostEvent::PluginsChanged => self.waiting = false,
+            _ => {}
         }
     }
 }
@@ -357,14 +382,16 @@ impl Files {
             self.matches.clear();
             self.fetches = 0;
             self.menu = None;
-            // A selection restored after a reload belongs to this root.
+            // A selection and file restored after a reload belong to this root.
             if !first {
                 self.view.selected = None;
+                self.close_file();
             }
             self.rows_dirty = true;
         }
+        // An empty list usually means the host is still indexing: ask every tick.
         if self.root.is_some()
-            && (self.fetches == 0 || host::now().saturating_sub(self.fetched_at) >= REFRESH_SECS)
+            && (self.files.is_empty() || host::now().saturating_sub(self.fetched_at) >= REFRESH_SECS)
         {
             self.fetch();
         }
@@ -430,6 +457,71 @@ impl Files {
     fn absolute(&self, rel: &str) -> Option<String> {
         let root = self.root.as_deref()?.trim_end_matches('/');
         Some(if rel.is_empty() { root.to_owned() } else { format!("{root}/{rel}") })
+    }
+
+    // ---- The open file -----------------------------------------------------------
+
+    fn open_file(&mut self, rel: &str) {
+        if self.view.open.as_deref() == Some(rel) && self.view.handle.is_some() {
+            return;
+        }
+        self.close_file();
+        self.view.open = Some(rel.to_owned());
+        self.save_view();
+        self.sync_file();
+    }
+
+    fn close_file(&mut self) {
+        if let Some(handle) = self.view.handle.take() {
+            host::file_close(handle);
+        }
+        self.view.open = None;
+        self.info = None;
+        self.open_error = None;
+        self.save_view();
+    }
+
+    /// Open the file the view wants if it isn't open (first time, or after
+    /// a crash lost the handle), and refresh its info.
+    fn sync_file(&mut self) {
+        let Some(rel) = self.view.open.clone() else {
+            self.info = None;
+            return;
+        };
+        let Some(path) = self.absolute(&rel) else { return };
+        if let Some(handle) = self.view.handle {
+            match host::file(handle) {
+                Some(info) if info.path == path => {
+                    self.info = Some(info);
+                    return;
+                }
+                Some(_) => host::file_close(handle),
+                None => {}
+            }
+            self.view.handle = None;
+        }
+        self.info = None;
+        if self.waiting || self.declined || self.open_error.is_some() {
+            return;
+        }
+        match host::file_open(&path) {
+            Ok(handle) => {
+                self.view.handle = Some(handle);
+                self.info = host::file(handle);
+                self.save_view();
+            }
+            Err(err) if err.contains("Waiting for the user") => self.waiting = true,
+            Err(err) if err.contains("declined") => self.declined = true,
+            Err(err) => self.open_error = Some(err),
+        }
+    }
+
+    /// "Go to line" (1-based, as shown).
+    fn go_to(&mut self, text: &str) {
+        let Some(handle) = self.view.handle else { return };
+        if let Ok(line) = text.trim().replace([',', '_'], "").parse::<u64>() {
+            host::file_view_scroll(handle, line.saturating_sub(1));
+        }
     }
 
     // ---- Selection ------------------------------------------------------------
@@ -525,6 +617,142 @@ impl Files {
     }
 
     // ---- Pieces ---------------------------------------------------------------
+
+    /// The filter box, the tree (or filter matches) and the selection footer.
+    fn tree_column(&self) -> El {
+        let body = match &self.root {
+            None => empty_state("Open a thread to see its project's files.", true),
+            Some(_) if self.files.is_empty() => {
+                let indexing = self.fetches < 40;
+                empty_state(if indexing { "Indexing…" } else { "No files here." }, false)
+            }
+            Some(_) if !self.filter.is_empty() && self.matches.is_empty() => {
+                empty_state("No matching files.", false)
+            }
+            Some(_) => div()
+                .flex_1()
+                .min_h_0()
+                .px(4.)
+                .child(list(LIST, self.rows.clone(), false)),
+        };
+
+        div()
+            .size_full()
+            .flex_col()
+            .text_sm()
+            .child(self.header())
+            .child(
+                div().px(8.).pb(6.).child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(8.)
+                        .py(4.)
+                        .rounded(6.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .child(icon("search").size(12.).text_color("text-faint"))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                text_input(FILTER, "Filter files")
+                                    .max_lines(1)
+                                    .intercept(&["escape", "up", "down", "enter"]),
+                            ),
+                        ),
+                ),
+            )
+            .child(body)
+            .when(self.files.len() >= MAX_FILES as usize, |d| {
+                d.child(
+                    div()
+                        .px(12.)
+                        .py(4.)
+                        .text_xs()
+                        .text_color("warning")
+                        .child("Showing the first 30,000 files"),
+                )
+            })
+            .when_some(self.view.selected.clone(), |d, sel| d.child(self.footer(&sel)))
+    }
+
+    fn viewer(&self) -> El {
+        let rel = self.view.open.clone().unwrap_or_default();
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
+        let status = match &self.info {
+            Some(info) if !info.done => {
+                let pct = (info.indexed * 100).checked_div(info.size).unwrap_or(100);
+                format!("{} · indexing {pct}% · {} lines so far", format_bytes(info.size), group(info.lines))
+            }
+            Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
+            None => String::new(),
+        };
+        let header = div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(8.)
+            .py(6.)
+            .border_b(1.)
+            .border_color("border")
+            .child(icon("file").size(13.).text_color("text-faint"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .child(div().truncate().medium().text_color("text").child(name).tooltip(rel.clone()))
+                    .child(div().truncate().text_xs().text_color("text-faint").child(status)),
+            )
+            .when(self.info.as_ref().is_some_and(|i| !i.binary), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(90.)
+                        .px(6.)
+                        .py(2.)
+                        .rounded(5.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .text_xs()
+                        .child(text_input(GOTO, "Go to line").max_lines(1).intercept(&["enter", "escape"])),
+                )
+            })
+            .child(icon_button("x").tooltip("Close file").on_click("close-file"));
+
+        let body = match (&self.info, &self.open_error) {
+            (_, Some(err)) => notice(err, Some(("Try again", "retry-open"))),
+            (None, None) if self.declined => notice(
+                "Files isn't allowed to read files. Allow it with `hal grant hal.files read-files`, then try again.",
+                Some(("Try again", "retry-open")),
+            ),
+            (None, None) if self.waiting => notice("Waiting for you to allow reading files…", None),
+            (None, None) => notice("Opening…", None),
+            (Some(info), None) if info.binary => notice(
+                &format!("{} looks like a binary file ({}), so it isn't shown.", rel, format_bytes(info.size)),
+                Some(("Open with default app", "open-current")),
+            ),
+            (Some(info), None) => {
+                let view = div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(file_view(self.view.handle.unwrap_or_default()));
+                match &info.error {
+                    Some(err) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex_col()
+                        .child(div().px(10.).py(4.).text_xs().text_color("warning").child(err.clone()))
+                        .child(view),
+                    None => view,
+                }
+            }
+        };
+        div().size_full().flex_col().text_sm().child(header).child(body)
+    }
 
     fn header(&self) -> El {
         let name = self
@@ -632,7 +860,8 @@ impl Files {
         }
         self.timer_seq += 1;
         let token = format!("refresh:{}", self.timer_seq);
-        host::set_timer(TICK_MS, &token);
+        let indexing = self.info.as_ref().is_some_and(|i| !i.done) || (self.files.is_empty() && self.fetches < 40);
+        host::set_timer(if indexing { FAST_TICK_MS } else { TICK_MS }, &token);
         self.timer = Some(token);
     }
 }
@@ -798,6 +1027,44 @@ fn file_url(path: &str) -> String {
 
 // ---- Small pieces ---------------------------------------------------------------
 
+fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
+    div()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .gap(10.)
+        .pt(32.)
+        .px(16.)
+        .text_color("text-faint")
+        .child(sel_text(message.to_owned()).text_center())
+        .when_some(button_action, |d, (label, act)| d.child(button(label).on_click(act)))
+}
+
+/// "1.4 MB", in powers of 1000 like Finder.
+fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1000. && unit + 1 < UNITS.len() {
+        value /= 1000.;
+        unit += 1;
+    }
+    if unit == 0 { format!("{n} bytes") } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+/// "12,345,678".
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn empty_state(message: &str, offer_folder: bool) -> El {
     div()
         .flex_1()
@@ -908,6 +1175,15 @@ mod tests {
         assert!(back.flat && !back.dir && !back.expanded && back.selected && back.menu);
         assert_eq!((back.depth, back.path), (3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
+    }
+
+    #[test]
+    fn formats_sizes_and_counts() {
+        assert_eq!(format_bytes(512), "512 bytes");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1_929_090_000), "1.9 GB");
+        assert_eq!(group(12345678), "12,345,678");
+        assert_eq!(group(999), "999");
     }
 
     #[test]

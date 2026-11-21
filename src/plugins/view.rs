@@ -248,6 +248,9 @@ impl PluginView {
             t::NodeKind::Slot(spec) => {
                 el = el.child(self.build_slot(spec, cx));
             }
+            t::NodeKind::FileView(spec) => {
+                el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
+            }
             t::NodeKind::Terminal(spec) => {
                 el = el.child(crate::ui::terminal::element(&self.plugin, spec, window, cx));
             }
@@ -279,7 +282,11 @@ impl PluginView {
         // styles): none of them has a natural size of its own.
         if matches!(
             node.kind,
-            t::NodeKind::Slot(_) | t::NodeKind::List(_) | t::NodeKind::Terminal(_) | t::NodeKind::Split(_)
+            t::NodeKind::Slot(_)
+            | t::NodeKind::List(_)
+            | t::NodeKind::Terminal(_)
+            | t::NodeKind::FileView(_)
+            | t::NodeKind::Split(_)
         ) {
             el = el.size_full().flex().flex_col();
         }

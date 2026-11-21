@@ -1,6 +1,6 @@
-//! Capability approval: a plugin's manifest asks for "process", the user
-//! allows or declines it once per plugin id, and the answer is saved in
-//! `ui.json` (`UiConfig::capabilities`).
+//! Capability approval: a plugin's manifest asks for a capability ("process",
+//! "read-files"), the user allows or declines it once per plugin id, and the
+//! answer is saved in `ui.json` (`UiConfig::capabilities`).
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -13,7 +13,7 @@ use gpui::{App, Global};
 use crate::plugins::{
     config::{self, UiConfig},
     registry::{self as plugins, PluginRegistry},
-    runtime::t,
+    runtime::{Effect, HostState, t},
 };
 
 /// The capability processes need.
@@ -21,6 +21,35 @@ pub const CAPABILITY: &str = "process";
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
+}
+
+/// Check `capability` for the calling plugin: its manifest must ask for it
+/// and the user must have allowed it. `doing` finishes "allow this plugin
+/// to …" in the errors. With `ask`, the first use puts the question to the
+/// user. Plugins match "Waiting for the user" in the error, so keep it.
+pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
+    if !host.capabilities.iter().any(|c| c == capability) {
+        return Err(format!(
+            "This needs the \"{capability}\" capability: add `.capability(\"{capability}\")` to your manifest."
+        ));
+    }
+    match is_allowed(&host.plugin_id, capability, host.app()) {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "The user declined to let this plugin {doing}. They can allow it with `hal grant {} {capability}`.",
+            host.plugin_id
+        )),
+        None => {
+            if ask {
+                host.effects.push(Effect::RequestCapability(capability.into()));
+            }
+            Err(format!(
+                "Waiting for the user to allow this plugin to {doing}. Try again after the next \
+                 `plugins-changed` event (or `hal grant {} {capability}`).",
+                host.plugin_id
+            ))
+        }
+    }
 }
 
 /// A question waiting for the user.
@@ -69,6 +98,9 @@ pub fn grant(plugin: &str, capability: &str, allow: bool, cx: &mut App) {
     eprintln!("[processes] {plugin}: “{capability}” {}", if allow { "allowed" } else { "declined" });
     if !allow && capability == CAPABILITY {
         super::kill_plugin(plugin);
+    }
+    if !allow && capability == crate::textfiles::CAPABILITY {
+        crate::textfiles::close_plugin(plugin);
     }
     if is_pending(plugin, capability, cx) {
         cx.global_mut::<PendingApprovals>()

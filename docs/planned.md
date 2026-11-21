@@ -216,6 +216,24 @@ its own inputs (`inputs::set_text` is keyed by plugin id), so this needs a host 
 a host call to insert text into the active composer, or a cross-plugin message that the composer
 handles.
 
+### File viewer follow-ups
+The huge-file viewer (`src/textfiles.rs`, `src/ui/file_view.rs`, used by `hal.files`) shipped
+read-only and minimal. Gaps, roughly in order of value:
+- **Search:** find text and jump between matches. Do it on the host, scanning in chunks off the
+  main thread with `memchr::memmem`, and report matches as line numbers. A multi-GB file can't be
+  scanned in one plugin call.
+- **Selection:** only a single clicked line can be copied (⌘C). Select ranges by dragging, and
+  copy them.
+- **Follow a growing file:** the size is fixed when the file opens, so a log being written isn't
+  followed until it's reopened. Watch for growth, extend the index, and offer a "follow the end"
+  mode (like `tail -f`). If the file shrinks or is replaced, reopen it.
+- **Room:** the viewer is a split inside the Files panel, which is cramped in the classic
+  layout's side region. Let it be its own pane in tiling (see "Panes are boxes for plugins").
+- **`hal ui` can't see it:** `src/plugins/drive.rs` lists text from plugin nodes, but a
+  `file-view`'s lines are drawn natively, so tests can't read them.
+- **Keys right after ⌘⇧E:** in scripted runs, keys typed within about 2 s of the toggle were
+  sometimes lost, even though the filter showed focus. Check whether that also happens by hand.
+
 ## Ideas
 
 ### Adopt rustfmt and a clippy lint policy

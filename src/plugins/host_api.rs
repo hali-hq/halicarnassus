@@ -430,6 +430,22 @@ impl Host for HostState {
     fn process_forget(&mut self, id: String) {
         crate::processes::forget(self, &id)
     }
+
+    fn file_open(&mut self, path: String) -> Result<u32, String> {
+        crate::textfiles::open(self, &path)
+    }
+    fn file(&mut self, handle: u32) -> Option<t::FileInfo> {
+        crate::textfiles::info(self, handle)
+    }
+    fn file_lines(&mut self, handle: u32, start: u64, count: u32, max_line_bytes: u32) -> Vec<String> {
+        crate::textfiles::lines(self, handle, start, count, max_line_bytes)
+    }
+    fn file_view_scroll(&mut self, handle: u32, line: u64) {
+        crate::textfiles::scroll(self, handle, line)
+    }
+    fn file_close(&mut self, handle: u32) {
+        crate::textfiles::close(self, handle)
+    }
 }
 
 // ---- Conversions ---------------------------------------------------------------------

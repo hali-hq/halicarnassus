@@ -246,6 +246,21 @@ A plugin can run programs as the user, which the host owns for it. This is a cap
 - To show an interactive terminal, spawn with a PTY and render a `terminal` node on that id: the
   host emulates the terminal, sends keys and paste, and resizes the PTY to fit.
 
+## Reading files
+
+Plugins can't touch the disk on their own. With the "read-files" capability
+(`manifest(...).capability("read-files")`, approved by the user the same way as "process") they
+can open text files of any size:
+
+- `host::file_open(path)` returns a handle and indexes line breaks on a background thread;
+  `host::file(handle)` reports size, lines so far, progress, `binary` and errors.
+- `host::file_lines(handle, start, count, max_line_bytes)` reads a range of lines from disk.
+  Files are never loaded whole, so a multi-GB log costs a few MB.
+- To show one, render `file_view(handle)`: the host draws only the visible lines and handles
+  scrolling, the scrollbar and keys. `host::file_view_scroll(handle, line)` jumps to a line.
+- Handles belong to the plugin id (they survive hot reloads); `host::file_close` when done.
+  `hal.files` (the Files panel) is the example.
+
 Rules:
 
 - Don't modify the SDK or the WIT file: the app is compiled against them.

@@ -302,10 +302,19 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
         let (plugin, capability) = (question.plugin.clone(), question.capability.clone());
         move |cx: &mut App| crate::processes::grant(&plugin, &capability, allow, cx)
     };
-    let what = if question.capability == crate::processes::CAPABILITY {
-        "run programs".to_owned()
+    let (what, detail) = if question.capability == crate::processes::CAPABILITY {
+        (
+            "run programs".to_owned(),
+            "wants to start processes and terminals on this Mac, as you. \
+             They can read and change your files like anything you run in a terminal.",
+        )
+    } else if question.capability == crate::textfiles::CAPABILITY {
+        (
+            "read files".to_owned(),
+            "wants to read files on this Mac that you can read, to show them.",
+        )
     } else {
-        format!("use “{}”", question.capability)
+        (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
     };
     div()
         .id("approval-layer")
@@ -341,9 +350,7 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                         .child(format!("Allow “{}” to {what}?", question.name)),
                 )
                 .child(div().text_sm().text_color(theme::text_muted()).child(format!(
-                    "The plugin {} wants to start processes and terminals on this Mac, as you. \
-                     They can read and change your files like anything you run in a terminal. \
-                     Only allow plugins you trust.",
+                    "The plugin {} {detail} Only allow plugins you trust.",
                     question.plugin
                 )))
                 .child(

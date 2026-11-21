@@ -25,7 +25,7 @@ and watch the window update while you keep working.
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
 │  hal.palette   ⌘K over every plugin's commands  (panel, modal)            │
 │  hal.plugins   manage · customize · create · arrange (panel, ⌘,)          │
-│  hal.files     the project's files as a tree    (panel, ⌘⇧E)              │
+│  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -92,7 +92,7 @@ hal screenshot <file.png>          capture the window (macOS asks for Screen Rec
 hal merge <id>                     hand a pending update to a new Claude thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
 hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
-hal grant|revoke <id> [process]    allow or decline a plugin's capability
+hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files)
 ```
 
 ### When the app updates a plugin you customized
@@ -211,6 +211,7 @@ src/
   thread.rs            conversation model: transcript items, streaming, permissions
   claude/              stream-json protocol and the CLI child process
   store.rs, project.rs, attachments.rs
+  textfiles.rs         files plugins open: background line index, reads by line range
   plugins/
     runtime.rs         wasmtime, WIT bindings, time-limited calls
     host_api.rs        the functions plugins import
@@ -226,7 +227,8 @@ src/
     cli.rs             the socket `hal` talks to, and its commands
   bin/hal.rs           the `hal` CLI (a thin client of cli.rs)
   locations.rs         data folder and socket path (shared with bin/hal.rs)
-  ui/                  primitives: text_input, markdown, selection, icons, theme
+  ui/                  primitives: text_input, markdown, selection, icons, theme,
+                       terminal, file_view (the huge-file viewer)
   dev.rs               env-driven test hooks
   handoff.rs           restarting in place (hal restart, ⌘⌥⇧R)
 plugins/
