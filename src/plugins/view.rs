@@ -600,7 +600,7 @@ impl PluginView {
     /// are this frame's.
     #[cfg(target_os = "macos")]
     fn backdrop(&mut self, el: Stateful<Div>, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
-        use crate::ui::backdrop::{self, Glass};
+        use crate::ui::backdrop::{self, Card, Glass};
         let glass_key = |id: &str| format!("{}/{}/{id}", self.plugin, self.view_id);
         let backdrops = &cx.default_global::<Backdrops>().0;
         if let Some(spec) = backdrops.get(&(self.plugin.clone(), id.to_owned())).cloned() {
@@ -609,11 +609,19 @@ impl PluginView {
             let cutout = spec.cutout.as_deref().map(glass_key);
             let rim = spec.rim.as_ref().map(resolve_color);
             let dark = theme::app_bg().l < 0.5;
+            let card = (spec.title.is_some() || !spec.hints.is_empty()).then(|| Card {
+                title: spec.title.clone(),
+                hints: spec.hints.clone(),
+                text: theme::text(),
+                muted: theme::text_muted(),
+                background: theme::surface_raised(),
+                border: theme::border_strong(),
+            });
             let fill = canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     let cutout = cutout.and_then(|c| CUTOUTS.with_borrow(|cutouts| cutouts.get(&c).copied()));
-                    backdrop::show(window, &key, Glass { bounds, cutout, radius: spec.radius, rim, dark });
+                    backdrop::show(window, &key, Glass { bounds, cutout, radius: spec.radius, rim, dark, card });
                 },
             );
             return el.relative().child(fill.absolute().top_0().left_0().size_full());

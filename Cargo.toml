@@ -61,9 +61,10 @@ alacritty_terminal = { version = "0.26", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSImage", "NSResponder", "NSWindow", "NSView", "NSVisualEffectView",
-    "NSAppearance", "NSColor", "NSGraphics", "objc2-quartz-core", "objc2-core-graphics",
+    "NSAppearance", "NSColor", "NSGraphics", "NSStackView", "NSTextField", "NSControl", "NSFont", "NSFontDescriptor",
+    "NSLayoutConstraint", "NSUserInterfaceLayout", "NSText", "objc2-quartz-core", "objc2-core-graphics",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
 raw-window-handle = "0.6"
 

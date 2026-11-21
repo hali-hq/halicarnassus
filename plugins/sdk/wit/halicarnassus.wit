@@ -713,9 +713,13 @@ interface types {
         radius: f32,
         /// A 1px rim around it, drawn above the blur.
         rim: option<color>,
-        /// The id of a node inside it to leave sharp (text, a card): the blur
-        /// goes around it.
+        /// The id of a node inside it to leave sharp: the blur goes around it,
+        /// in strips (which can show seams; for text, prefer `title`/`hints`).
         cutout: option<string>,
+        /// A small card drawn natively in the middle of the glass, so it
+        /// stays sharp above the blur: a title, then (keys, what they do) rows.
+        title: option<string>,
+        hints: list<tuple<string, string>>,
     }
 
     // ---- Processes -------------------------------------------------------------

@@ -16,11 +16,12 @@ use std::{cell::RefCell, collections::HashMap};
 use gpui::{Bounds, Hsla, Pixels, Window};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSResponder, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowOrderingMode,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor,
+    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSLayoutAttribute, NSResponder, NSStackView, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CACornerMask;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -56,7 +57,7 @@ define_class!(
 
 /// What a pane of glass looks like and where it is, in window points (top-left
 /// origin, as GPUI has them).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Glass {
     pub bounds: Bounds<Pixels>,
     pub cutout: Option<Bounds<Pixels>>,
@@ -64,6 +65,19 @@ pub struct Glass {
     pub rim: Option<Hsla>,
     /// Dark glass (for dark themes) rather than light.
     pub dark: bool,
+    /// A card drawn natively in the middle, above the blur.
+    pub card: Option<Card>,
+}
+
+/// A small native card on the glass: a title, then (keys, what they do) rows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Card {
+    pub title: Option<String>,
+    pub hints: Vec<(String, String)>,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub background: Hsla,
+    pub border: Hsla,
 }
 
 struct Shown {
@@ -116,6 +130,17 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
         container.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, Some(&gpui_view));
         strips.push(view);
     }
+    // The card goes on the first piece: the whole glass when there's no cutout.
+    if let (Some(card), Some(glass_view)) = (&glass.card, strips.first()) {
+        let card = card_view(mtm, card);
+        let size = card.fittingSize();
+        let area = glass_view.bounds().size;
+        card.setFrame(NSRect::new(
+            NSPoint::new(((area.width - size.width) / 2.).round(), ((area.height - size.height) / 2.).round()),
+            size,
+        ));
+        glass_view.addSubview(&card);
+    }
     let rim = glass.rim.map(|color| {
         let b = glass.bounds;
         let (x, y, w, h) = (b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32());
@@ -135,6 +160,66 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
     SHOWN.with_borrow_mut(|shown| {
         shown.insert(key.to_owned(), Shown { glass, strips, rim });
     });
+}
+
+fn ns_color(color: Hsla) -> Retained<NSColor> {
+    let c = gpui::Rgba::from(color);
+    NSColor::colorWithSRGBRed_green_blue_alpha(c.r as f64, c.g as f64, c.b as f64, c.a as f64)
+}
+
+fn label(mtm: MainThreadMarker, text: &str, size: f64, weight: f64, color: Hsla) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+    label.setTextColor(Some(&ns_color(color)));
+    label
+}
+
+fn stack(mtm: MainThreadMarker, vertical: bool, spacing: f64, insets: NSEdgeInsets) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(if vertical {
+        NSUserInterfaceLayoutOrientation::Vertical
+    } else {
+        NSUserInterfaceLayoutOrientation::Horizontal
+    });
+    stack.setAlignment(if vertical { NSLayoutAttribute::Leading } else { NSLayoutAttribute::CenterY });
+    stack.setSpacing(spacing);
+    stack.setEdgeInsets(insets);
+    stack
+}
+
+/// A rounded box behind `view`: background, border and corner radius.
+fn boxed(view: &NSView, background: Hsla, border: Hsla, radius: f64) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setBackgroundColor(Some(&ns_color(background).CGColor()));
+        layer.setBorderColor(Some(&ns_color(border).CGColor()));
+        layer.setBorderWidth(1.);
+        layer.setCornerRadius(radius);
+    }
+}
+
+/// The card: title, then a row per hint with the keys in a keycap.
+fn card_view(mtm: MainThreadMarker, card: &Card) -> Retained<NSStackView> {
+    let insets = |v: f64, h: f64| NSEdgeInsets { top: v, left: h, bottom: v, right: h };
+    // SAFETY: AppKit's font weight constants, always initialized.
+    let (medium, regular) = unsafe { (NSFontWeightMedium, NSFontWeightRegular) };
+    let view = stack(mtm, true, 9., insets(14., 18.));
+    if let Some(title) = &card.title {
+        view.addArrangedSubview(&label(mtm, title, 13., medium, card.text));
+    }
+    let key_bg = Hsla { a: 0.08, ..card.text };
+    let key_border = Hsla { a: 0.2, ..card.text };
+    for (keys, what) in &card.hints {
+        let row = stack(mtm, false, 10., insets(0., 0.));
+        let key = stack(mtm, false, 0., insets(2., 7.));
+        key.addArrangedSubview(&label(mtm, keys, 11.5, medium, card.text));
+        boxed(&key, key_bg, key_border, 6.);
+        row.addArrangedSubview(&key);
+        row.addArrangedSubview(&label(mtm, what, 11.5, regular, card.muted));
+        view.addArrangedSubview(&row);
+    }
+    boxed(&view, card.background, card.border, 12.);
+    view
 }
 
 /// Take the glass called `key` away, if it's there.
@@ -199,6 +284,7 @@ mod tests {
             radius: 10.,
             rim: None,
             dark: true,
+            card: None,
         };
         let rects: Vec<_> = pieces(&glass).into_iter().map(|(x, y, w, h, _)| (x, y, w, h)).collect();
         assert_eq!(rects, vec![(0., 0., 100., 40.), (0., 60., 100., 40.), (0., 40., 30., 20.), (70., 40., 30., 20.)]);
