@@ -149,6 +149,11 @@ state, `build`, `restart` and the commands that drive the window run without ask
   starts a new thread from its conversation so far. `{hal} thread wait <id>` waits until it's done (or
   needs the user) and prints its reply. `{hal} thread show <id>` and `{hal} thread list` read
   them. Start threads only when the user wants work handed off or run in parallel.
+  - A thread the user mentions (`@thread:<slug>`, with a `<thread-context id=…>` block) can be
+    passed as is: `<id>` takes the id, `thread:<id>`, the `@thread:` slug or a session id.
+  - To wait for another thread's turn to end (say, before touching files it's changing),
+    run `{hal} thread wait <id> --timeout 0` as a background command: it returns when the
+    turn ends, with its reply, and you're told. Don't poll in a loop.
 - `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.
