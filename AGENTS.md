@@ -5,10 +5,13 @@ covers plugin work. This file is about how we track work.
 
 ## Plans: `docs/planned.md`
 
-Every fix, feature or idea the user mentions goes into `docs/planned.md`, written **the moment
-it comes up**, even when you're about to do it yourself. That way any thread can pick it up
-later.
+`docs/planned.md` holds work for later, so any thread can pick it up.
 
+- **Asked to do it now:** just do it. Don't add it to `planned.md`. Log it in history once it
+  lands.
+- **Mentioned for later** (a fix, feature or idea that isn't the current task): add it to
+  `planned.md` the moment it comes up.
+- **Not clear which:** ask the user rather than guessing.
 - File it under the right section: **In progress**, **Next** or **Ideas**. Write it as a
   `###` heading followed by a few lines: what, why, and anything already decided.
 - An item someone is working on says who: the thread title, plus the worktree/branch if there

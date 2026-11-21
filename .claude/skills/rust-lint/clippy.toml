@@ -1,0 +1,7 @@
+# Used by scripts/lint.py (via CLIPPY_CONF_DIR) while the repo has no clippy.toml of its own:
+# tests may unwrap, expect, panic and index freely.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true

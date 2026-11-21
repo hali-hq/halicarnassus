@@ -1,0 +1,116 @@
+# How Halicarnassus does things
+
+Read this before judging code here. Where it disagrees with general Rust advice, it wins. Some
+of it is deliberate design, some is just the codebase's habit. If you think a convention itself
+is wrong, raise that as its own point rather than as a finding against the code that follows it.
+
+Layout (details in `README.md`):
+
+- **`src/`:** the native host: GPUI, Claude sessions, threads, the store, wasmtime, processes.
+- **`plugins/sdk`:** the plugin SDK and the WIT contract (`plugins/sdk/wit/halicarnassus.wit`).
+- **`plugins/*`:** the built-in plugins, built for `wasm32-wasip2`.
+
+## The host is an app, the SDK is a library
+
+- **Host and built-in plugins:** application code. `anyhow` errors (no `thiserror`),
+  `pub`/`pub(crate)` used loosely, and no doc requirement on every item.
+- **`plugins/sdk` and the WIT:** a public API. User plugins in `<data>/plugins/` build against a
+  copy of the SDK, and customized built-ins are merged three-way when the app updates. Hold
+  changes here to library standards:
+  - **Naming and docs:** C-* naming, docs on public items.
+  - **Additive changes:** add functions, fields and variants rather than changing them.
+  - **Call out breakage:** a change to the contract pauses every user plugin until it's fixed.
+    The review should say so explicitly.
+
+## GPUI and the main thread
+
+- **UI state lives in GPUI entities** and is updated through `cx`. Functions take
+  `cx: &mut Context<Self>` or `&mut App` even when they only read; that's the convention, so
+  don't flag it.
+- **The main thread draws the window.** Anything slow on it freezes the app: directory walks,
+  large file reads, process spawning, parsing a big transcript, blocking `recv`.
+  - **Where slow work goes:** the background executor, or a thread, as the session and process
+    code do.
+  - **What's fine:** small config writes on the main thread are tolerated today.
+- **Tasks are owned.** A `Task` that's dropped is cancelled. Long-lived ones are kept in a field
+  (`_events: Option<Task<()>>` in `thread.rs`, `save_task` in `app_state.rs`); fire-and-forget
+  ones call `.detach()`. A `Task` stored in a local that goes out of scope is a bug.
+- **After an `.await` the entity may be gone.** Updates through `AsyncApp` or `WeakEntity`
+  return a `Result` that must be handled, not unwrapped.
+- **Render code runs every frame that changes.** Keep allocation and cloning out of it where
+  it's easy. Use `SharedString` for text that's cloned into elements.
+
+## The plugin runtime
+
+- **Plugins run on the main thread inside wasmtime,** with a time limit per call (epoch
+  interruption in `src/plugins/runtime.rs`). So:
+  - **Host API functions** (`src/plugins/host_api.rs`) run synchronously during a plugin call.
+    They must be quick and must not block.
+  - **Plugin code must not loop unboundedly** in `render` or event handlers. Long work goes in
+    timers or host-owned processes.
+- **Errors from plugins are expected.** Plugin input is untrusted: ids, sizes, JSON and
+  actions. The host validates it and returns errors; it never panics on it. A plugin panic or
+  timeout shows an error box for that panel only, and the host must keep that isolation.
+- **Hot reload carries state:** `save_state` hands it to `init(previous)`. `init` must accept an
+  older state shape, or none, and start fresh if parsing fails. Never `unwrap` the previous
+  state.
+- **Plugin release builds use `panic = "abort"`** and `opt-level = "s"`, so a panic can't be
+  caught inside the plugin.
+
+## Persisted state and outside formats
+
+- **Data on disk outlives the code.** Threads (`src/store.rs`), plugin config, the session
+  store and plugin `save_state` are all JSON written by older versions.
+  - **New fields:** `#[serde(default)]`.
+  - **Renames:** `#[serde(alias = "…")]`.
+  - **Old data:** stays readable. A parse failure on one item doesn't lose the others.
+- **The Claude CLI's stream-json protocol** (`src/claude/protocol.rs`) changes under us. Parse
+  it leniently: unknown events and fields are ignored, mostly by returning `None` from a `_` arm.
+  The `_` arms there are correct; don't flag them. Inside our own enums, name every variant.
+
+## Processes and the OS
+
+- **`src/processes`** spawns plugin processes with PTYs. Between `fork` and `exec` (`pre_exec`)
+  only async-signal-safe calls are allowed: no allocation, no locks, no `println!`. Every fd is
+  `CLOEXEC`. Processes run in their own process group, killed with `killpg`.
+- **The registry lock is shared with reader threads.** Hold it briefly; never across I/O.
+- **`std::env::set_var` is `unsafe`** in edition 2024. It's only sound before other threads
+  exist, and the comment has to show that they don't.
+- **The app targets macOS, but the code is Unix-portable.** `libc` is used directly. Code
+  that is only for macOS (`objc2`, macOS-specific ioctls and paths) sits behind
+  `cfg(target_os = "macos")` with a `not(...)` fallback; keep that pattern.
+
+## Logging and errors
+
+- **Diagnostics use `eprintln!("[tag] what happened: {err}")`,** where the tag names the module
+  (`[store]`, `[skill]`, `[dev]`). Print anyhow chains with `{err:#}`. There's no `log` or
+  `tracing` in the host, so don't suggest adding one in a review.
+- **The user sees nothing from `eprintln!`.** A failure the user needs to know about (a save
+  failed, a plugin didn't build) has to reach the UI as well, through the plugin manager's
+  error state or the thread.
+
+## Comments and docs
+
+- **Module docs (`//!`) explain what the module is for and why it's shaped that way,** in plain
+  prose; see `src/plugins/skill.rs` or `src/thread.rs`. New modules should have one.
+- **Comments explain why:** a constraint, a GPUI or macOS quirk, an ordering. History and
+  rejected approaches go in `docs/history/`, not in comments.
+- **Comments and docs follow the repo's writing style:** short, plain sentences, no
+  marketing words.
+
+## Dev hooks and features
+
+- **Test hooks live in `src/dev.rs`:** `HAL_DATA_DIR`, `HAL_SCREENSHOTS`, `HAL_KEYS` and others,
+  documented at the top of the file. New ones go there too, and are inert unless their variable
+  is set.
+- **`dev-screenshot` and `hot-reload` are dev-only features.** Code behind them must not leak
+  into release behavior.
+
+## Things that are fine here
+
+- **`anyhow::Result` everywhere in the host.**
+- **`lock().unwrap()`.**
+- **Long `match` blocks over protocol events,** when each arm is simple.
+- **`let _ = tx.send(..)`** where the receiver may be gone, and best-effort cleanup that
+  ignores errors.
+- **`u32` ↔ `usize` casts of values that come from our own small collections.**
