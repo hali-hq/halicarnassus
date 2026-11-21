@@ -43,6 +43,9 @@ struct Terminal {
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
     attached: bool,
+    /// A tab just moved into its own pane: shown as such here until the
+    /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
+    moving_out: Option<String>,
     /// What we last put in the catalog: (id, title, running).
     published: Vec<(String, String, bool)>,
 }
@@ -136,7 +139,8 @@ impl Terminal {
             // Show the tab in a pane of its own.
             "pop-out" => {
                 if let Some(id) = self.active.clone() {
-                    host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                    host::open(&Ref::terminal(&id).as_string(), Placement::Beside);
+                    self.moving_out = Some(id);
                 }
             }
             // A pane whose terminal was closed: a new one, in that pane.
@@ -165,6 +169,8 @@ impl Terminal {
     fn host_event(&mut self, event: HostEvent) {
         self.attach();
         match event {
+            // The view index now says where the moved tab is.
+            HostEvent::ViewsChanged => self.moving_out = None,
             HostEvent::ProcessExited((id, code)) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.exited = Some(code);
@@ -555,7 +561,7 @@ impl Terminal {
                 .child(primary_button("New terminal").on_click("new"))
                 .child(text("ctrl-`").text_xs());
         };
-        if Self::in_own_pane(&tab.id) {
+        if self.moving_out.as_deref() == Some(tab.id.as_str()) || Self::in_own_pane(&tab.id) {
             // Drawing it twice would fight over one screen.
             return div()
                 .flex_1()
