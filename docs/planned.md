@@ -5,17 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Drag and drop between plugins doesn't work; clicks sometimes need a second try
-Reported by the user after the `panes-refs` merge (2026-11-21).
-- **Who:** thread "Rework Halicarnassus's plugin interface so panes…", worktree
-  `.claude/worktrees/pointer-fixes`, branch `pointer-fixes`.
-- **Suspect:** elements without an explicit id are keyed by their index in the view's flat
-  node list, which puts the root last. Any change in node count shifts the ids of every
-  ancestor, so GPUI loses the pending press between mouse down and up. That loses the click
-  and stops a drag from starting.
-- **Status:** reproduced and fixed on the branch (sibling-position ids), verified with
-  `hal mouse`; waiting for the user to try it and say merge.
-
 ## Next
 
 ### Use the 1-hour prompt cache for sessions
@@ -72,8 +61,6 @@ Drag projects, and threads within a project, into the order you want.
 
 ### Panes and references: follow-ups
 Left over from the merge of `panes-refs` (2026-11-21).
-- **Check drag and drop by hand:** sidebar threads, terminal tabs and file rows onto a pane's
-  center or edge. `hal` can't drive a mouse drag, so only the plugin side is unit-tested.
 - **Fixed panels take focus:** `open` never replaces the sidebar, but ⌘D splits whichever
   pane was clicked last, the sidebar included.
 - **Pane titles fall back to raw ids:** a terminal pane whose terminal is gone is titled
