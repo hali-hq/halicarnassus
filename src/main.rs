@@ -33,16 +33,24 @@ fn main() {
     // First: it unsets an environment variable, which needs a single thread.
     handoff::take_from_env();
     install_panic_log();
-    claude::session::inherit_login_shell_path();
+    // After a restart in place the environment is already right (and asking a
+    // login shell can take a second, which the user would see as a blank gap).
+    if !handoff::restarted() {
+        claude::session::inherit_login_shell_path();
+    }
     // After a restart in place, carry on where we were (not in a new thread).
     let explicit = if handoff::restarted() { None } else { explicit_project() };
     let fallback = default_project();
 
+    handoff::mark("main");
     application().with_assets(Assets).run(move |cx: &mut App| {
+        handoff::mark("app running");
         set_dock_icon();
         let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
+        handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state));
         plugins::init(cx);
+        handoff::mark("plugins started");
         cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::Quit)])]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -51,12 +59,17 @@ fn main() {
         })
         .detach();
 
-        let bounds = handoff::window_bounds().unwrap_or_else(|| {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx))
-        });
+        // After a restart in place: where it was, on the same display, and only
+        // in front if it was before.
+        let restored = handoff::window();
+        let (bounds, display_id, focus) = match restored {
+            Some(w) => (w.bounds, w.display, w.active),
+            None => (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx)), None, true),
+        };
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
+                display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Halicarnassus".into()),
                     appears_transparent: true,
@@ -68,13 +81,16 @@ fn main() {
                 // top ~28px into a window move, so things in a title bar (pane
                 // grips, split dividers) can't be dragged.
                 app_owns_titlebar_drag: true,
-                focus: true,
+                focus,
                 ..Default::default()
             },
             |_, cx| cx.new(plugins::root::Root::new),
         )
         .expect("failed to open window");
-        cx.activate(true);
+        handoff::mark("window open");
+        if focus {
+            cx.activate(true);
+        }
         dev::install(window, cx);
     });
 }

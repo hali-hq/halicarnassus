@@ -403,12 +403,35 @@ fn native_button(
         .on_click(move |_, _, cx| on_click(cx))
 }
 
+/// Shown while the app restarts in place: just before the switch, and in the
+/// new build until it's ready. Same look on both sides, so the switch is calm.
+fn restart_screen() -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_muted()).child("Restarting…"))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::text_faint())
+                .child("Conversations and terminals keep running."),
+        )
+        .into_any_element()
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
-        let native = !ready || self.layout.is_none();
-        let body = if !ready {
+        let curtain = crate::handoff::curtain(ready);
+        let native = curtain || !ready || self.layout.is_none();
+        let body = if curtain {
+            restart_screen()
+        } else if !ready {
             self.render_splash(cx)
         } else if let Some((_, view)) = &self.layout {
             view.clone().into_any_element()

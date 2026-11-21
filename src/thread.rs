@@ -637,6 +637,11 @@ impl Thread {
         }
     }
 
+    /// The process echoes user messages as it reads them.
+    fn echoes(&self) -> bool {
+        self.session.as_ref().is_some_and(ClaudeSession::replays_user_messages)
+    }
+
     /// Move a steered message from the outbox into the transcript.
     fn deliver(&mut self, id: u64) {
         if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
@@ -1138,6 +1143,12 @@ impl Thread {
                 self.current_message = message_id;
                 self.block_items.clear();
                 self.request_started = Some(store::now_unix());
+                // Claude replying while we thought it was idle: the CLI started
+                // a turn on its own, for a steered message it read after the
+                // last one ended (processes that echo say so earlier).
+                if !self.is_running() {
+                    self.set_running(true, cx);
+                }
             }
             ClaudeEvent::UserEcho { text } => self.user_echo(&text, cx),
             ClaudeEvent::BlockStart { index, kind } => self.block_start(index, kind),
@@ -1180,6 +1191,15 @@ impl Thread {
                         });
                         self.mark_dirty(ix);
                     }
+                }
+                // A process that doesn't echo what it reads (started before
+                // `--replay-user-messages`): it folds steered messages in with
+                // the next tool results, so they're read now.
+                if !self.echoes() {
+                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                        self.deliver(id);
+                    }
+                    self.persist_dirty = true;
                 }
             }
             ClaudeEvent::ToolResults {
@@ -1240,7 +1260,7 @@ impl Thread {
                 let succeeded = !result_failed;
                 self.set_running(false, cx);
                 // Without echoes, take steered messages as read during the turn.
-                if !self.session.as_ref().is_some_and(ClaudeSession::replays_user_messages) {
+                if !self.echoes() {
                     for id in std::mem::take(&mut self.written).into_iter().flatten() {
                         self.deliver(id);
                     }
