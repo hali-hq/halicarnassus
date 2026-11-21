@@ -5,16 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-## Next
-
-### Model menu shows family aliases again ("Opus", not "Opus 5.5")
-Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
-name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
-description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
-display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
-sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
-Parse the version from the description too.
-
 ### `hal thread` commands: start, message and read threads
 A thread can't start or message other threads in the app. `hal run hal.sidebar/new-thread`
 only does what ⌘N does: an empty thread, with the window switched to it. The plugin interface
@@ -28,6 +18,18 @@ already has `new-thread`, `send` and `select-thread`; `hal` just doesn't expose 
 - **Why not Claude Code's own messaging between sessions:** it found no app threads when tried,
   and it would bypass the app, so the transcript wouldn't match what Claude saw.
 - **Code:** `src/plugins/cli.rs`, plus the ui-plugins skill docs.
+- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-hal-thread`, branch
+  `hal-thread`.
+
+## Next
+
+### Model menu shows family aliases again ("Opus", not "Opus 5.5")
+Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
+name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
+description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
+display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
+sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
+Parse the version from the description too.
 
 ### The active thread is confusing, and selecting a thread doesn't switch
 The user reports that the "active thread" behaves oddly: picking a thread doesn't switch to it.
