@@ -43,6 +43,11 @@ pub struct Root {
 }
 
 impl Root {
+    /// The layout's view and the open modal's, for `hal ui` / `hal click`.
+    pub fn top_views(&self) -> Vec<Entity<PluginView>> {
+        self.layout.iter().map(|(_, v)| v.clone()).chain(self.modal.iter().map(|(_, _, v)| v.clone())).collect()
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();

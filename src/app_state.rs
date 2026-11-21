@@ -274,6 +274,11 @@ impl AppState {
             })
             .cloned()
         {
+            if self.active.as_ref() == Some(&existing) {
+                // Already showing it: still tell plugins a "new" thread is up
+                // (the composer focuses its input).
+                cx.emit(AppEvent::ActiveThreadChanged(Some(existing.read(cx).id.clone())));
+            }
             self.activate(existing.clone(), cx);
             return existing;
         }

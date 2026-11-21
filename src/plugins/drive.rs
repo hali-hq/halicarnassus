@@ -1,0 +1,332 @@
+//! Driving the UI from `hal`, the way a user would: see what's on screen
+//! (`hal ui`), click elements (`hal click`), type (`hal keys`), and set or focus
+//! inputs (`hal input`, `hal focus`). Everything goes through the same paths
+//! as real input, so plugins can't tell the difference.
+
+use std::rc::Rc;
+
+use gpui::{AnyWindowHandle, App, Entity, Focusable as _, WindowHandle};
+
+use super::{inputs, root::Root, runtime::t, view::PluginView};
+
+/// Labels and texts in `hal ui` are cut to this many characters.
+const LABEL_MAX: usize = 70;
+
+fn root_window(cx: &App) -> Option<WindowHandle<Root>> {
+    cx.windows().into_iter().find_map(|w| w.downcast::<Root>())
+}
+
+/// The window without leasing `Root`: input handlers may update it.
+fn any_window(cx: &App) -> Option<AnyWindowHandle> {
+    root_window(cx).map(Into::into)
+}
+
+/// Every mounted plugin view, depth first: the layout, the panels in its
+/// slots (and theirs), then the modal.
+fn all_views(cx: &mut App) -> Vec<Entity<PluginView>> {
+    let Some(window) = root_window(cx) else {
+        return Vec::new();
+    };
+    let Ok(top) = window.read(cx).map(|root| root.top_views()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut stack: Vec<Entity<PluginView>> = top.into_iter().rev().collect();
+    while let Some(view) = stack.pop() {
+        stack.extend(view.read(cx).child_views().into_iter().rev());
+        out.push(view);
+    }
+    out
+}
+
+/// One thing a user could interact with.
+enum Target {
+    Click {
+        action: String,
+        label: String,
+    },
+    /// A `click-outside` handler (closes menus and popovers).
+    Outside {
+        action: String,
+    },
+    Input {
+        id: String,
+    },
+    Text(String),
+}
+
+fn targets(trees: &[Rc<Vec<t::Node>>], with_text: bool) -> Vec<Target> {
+    let mut out = Vec::new();
+    for nodes in trees {
+        let Some(root) = nodes.len().checked_sub(1) else {
+            continue;
+        };
+        walk(nodes, root, with_text, &mut out);
+    }
+    out
+}
+
+/// In document order (trees list children by index; the root is last).
+fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
+    let Some(node) = nodes.get(ix) else { return };
+    match &node.kind {
+        t::NodeKind::TextInput(spec) => out.push(Target::Input {
+            id: spec.id.clone(),
+        }),
+        t::NodeKind::Text(spec) if with_text => out.push(Target::Text(spec.content.clone())),
+        t::NodeKind::Markdown(md) if with_text => out.push(Target::Text(md.clone())),
+        _ => {}
+    }
+    for handler in &node.on {
+        match handler.event {
+            t::EventKind::Click => out.push(Target::Click {
+                action: handler.action.clone(),
+                label: label(nodes, ix),
+            }),
+            t::EventKind::ClickOutside => out.push(Target::Outside {
+                action: handler.action.clone(),
+            }),
+            _ => {}
+        }
+    }
+    for &child in &node.children {
+        walk(nodes, child as usize, with_text, out);
+    }
+}
+
+/// What a clickable element shows: its text, else its tooltip, else its icon.
+fn label(nodes: &[t::Node], ix: usize) -> String {
+    let mut texts = Vec::new();
+    let mut icon = None;
+    collect_text(nodes, ix, &mut texts, &mut icon);
+    let text = texts.join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let node = &nodes[ix];
+    let label = if !text.is_empty() {
+        text
+    } else if let Some(tooltip) = &node.tooltip {
+        tooltip.clone()
+    } else if let Some(icon) = icon {
+        format!("[{icon} icon]")
+    } else {
+        String::new()
+    };
+    truncate(&label)
+}
+
+fn collect_text(nodes: &[t::Node], ix: usize, texts: &mut Vec<String>, icon: &mut Option<String>) {
+    let Some(node) = nodes.get(ix) else { return };
+    match &node.kind {
+        t::NodeKind::Text(spec) => texts.push(spec.content.clone()),
+        t::NodeKind::Markdown(md) => texts.push(md.clone()),
+        t::NodeKind::Icon(name) if icon.is_none() => *icon = Some(name.clone()),
+        _ => {}
+    }
+    for &child in &node.children {
+        collect_text(nodes, child as usize, texts, icon);
+    }
+}
+
+fn truncate(s: &str) -> String {
+    if s.chars().count() <= LABEL_MAX {
+        s.to_owned()
+    } else {
+        let cut: String = s.chars().take(LABEL_MAX - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+fn view_name(view: &PluginView) -> String {
+    format!("{}/{}", view.plugin, view.surface)
+}
+
+/// `hal ui [plugin] [--text]`: what's on screen that can be clicked or typed
+/// into (and with `with_text`, the text shown too).
+pub fn describe(plugin: Option<&str>, with_text: bool, cx: &mut App) -> String {
+    let window = any_window(cx);
+    let mut lines: Vec<String> = Vec::new();
+    for view in all_views(cx) {
+        let (name, owner, trees) = {
+            let v = view.read(cx);
+            (view_name(v), v.plugin.clone(), v.rendered_trees())
+        };
+        if plugin.is_some_and(|p| p != owner) {
+            continue;
+        }
+        let found = targets(&trees, with_text);
+        lines.push(name);
+        if found.is_empty() {
+            lines.push("  (nothing to click or type into)".into());
+        }
+        for target in found {
+            match target {
+                Target::Click { action, label } => {
+                    lines.push(format!("  click  {action:<36} {label}"));
+                }
+                Target::Outside { action } => {
+                    lines.push(format!("  click  {action:<36} (click outside)"));
+                }
+                Target::Text(text) => {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !text.is_empty() {
+                        lines.push(format!("  text   {}", truncate(&text)));
+                    }
+                }
+                Target::Input { id } => {
+                    let (text, focused) = input_state(&owner, &id, window, cx);
+                    let focused = if focused { "  [focused]" } else { "" };
+                    lines.push(format!("  input  {id:<36} {:?}{focused}", truncate(&text)));
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return match plugin {
+            Some(p) => format!("No view of {p} is on screen."),
+            None => "Nothing is on screen yet.".into(),
+        };
+    }
+    lines.join("\n")
+}
+
+fn input_state(
+    plugin: &str,
+    id: &str,
+    window: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> (String, bool) {
+    let Some(input) = inputs::entity(plugin, id, cx) else {
+        return (String::new(), false);
+    };
+    let text = input.read(cx).text().to_owned();
+    let handle = input.read(cx).focus_handle(cx);
+    let focused = window
+        .and_then(|w| w.update(cx, |_, window, _| handle.is_focused(window)).ok())
+        .unwrap_or(false);
+    (text, focused)
+}
+
+/// `hal click <action> [plugin]`: an exact action, or else the one action
+/// containing it.
+pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String, String> {
+    // Best match wins: the exact action, else actions it starts (up to a `:`),
+    // else actions containing it.
+    let mut exact: Vec<(Entity<PluginView>, String, String)> = Vec::new();
+    let mut prefix: Vec<(Entity<PluginView>, String, String)> = Vec::new();
+    let mut partial: Vec<(Entity<PluginView>, String, String)> = Vec::new();
+    for view in all_views(cx) {
+        let (owner, trees) = {
+            let v = view.read(cx);
+            (v.plugin.clone(), v.rendered_trees())
+        };
+        if plugin.is_some_and(|p| p != owner) {
+            continue;
+        }
+        for target in targets(&trees, false) {
+            let (a, label) = match target {
+                Target::Click { action, label } => (action, label),
+                Target::Outside { action } => (action, "click outside".to_owned()),
+                _ => continue,
+            };
+            if a == action {
+                exact.push((view.clone(), a, label));
+            } else if a
+                .strip_prefix(action)
+                .is_some_and(|rest| rest.starts_with(':'))
+            {
+                prefix.push((view.clone(), a, label));
+            } else if a.contains(action) {
+                partial.push((view.clone(), a, label));
+            }
+        }
+    }
+    // The same action can appear more than once (e.g. a row and its button); one
+    // fire is what a click does.
+    let candidates = [exact, prefix, partial]
+        .into_iter()
+        .find(|c| !c.is_empty())
+        .unwrap_or_default();
+    let mut distinct: Vec<&(Entity<PluginView>, String, String)> = Vec::new();
+    for c in &candidates {
+        if !distinct.iter().any(|d| d.0 == c.0 && d.1 == c.1) {
+            distinct.push(c);
+        }
+    }
+    match distinct.as_slice() {
+        [] => Err(format!(
+            "Nothing on screen has the action `{action}`. `hal ui` lists what can be clicked."
+        )),
+        [(view, a, label)] => {
+            let (view, a, label) = (view.clone(), a.clone(), label.clone());
+            let name = view_name(view.read(cx));
+            view.update(cx, |v, cx| v.fire_action(a.clone(), cx));
+            Ok(format!("Clicked {a} ({label}) in {name}."))
+        }
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|(v, a, label)| format!("  {a:<36} {label}  ({})", view_name(v.read(cx))))
+                .collect();
+            Err(format!(
+                "`{action}` matches several actions; pick one:\n{}",
+                list.join("\n")
+            ))
+        }
+    }
+}
+
+/// `hal keys <spec>`: type into whatever has focus. Same syntax as `HAL_KEYS`:
+/// characters as typed, `{cmd-k}`-style keystrokes for anything else.
+pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
+    let keystrokes = crate::dev::parse_keys(spec);
+    if keystrokes.is_empty() {
+        return Err("No keys given.".into());
+    }
+    let window = any_window(cx).ok_or("There's no window to type into.")?;
+    let count = keystrokes.len();
+    window
+        .update(cx, |_, window, cx| {
+            for keystroke in keystrokes {
+                window.dispatch_keystroke(keystroke, cx);
+            }
+        })
+        .map_err(|e| format!("The window is gone: {e}"))?;
+    Ok(format!(
+        "Sent {count} keystroke{}.",
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
+/// `hal input <plugin> <input-id> <text>`: replace an input's text (the plugin
+/// gets `input-changed`, as if it had been typed).
+pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<String, String> {
+    inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
+    inputs::set_text(plugin, id, text, cx);
+    Ok(format!("Set {plugin} input {id}."))
+}
+
+/// `hal focus <plugin> <input-id>`.
+pub fn focus(plugin: &str, id: &str, cx: &mut App) -> Result<String, String> {
+    inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
+    inputs::focus(plugin, id, cx);
+    Ok(format!("Focused {plugin} input {id}."))
+}
+
+fn no_input(plugin: &str, id: &str) -> String {
+    format!("{plugin} has no input `{id}` on screen. `hal ui {plugin}` lists its inputs.")
+}
+
+/// Draw a frame now, so plugins render what the last commands changed (and
+/// new inputs and slots get created). macOS rarely redraws a window that's
+/// behind others, and `hal ui` reads what was last drawn.
+pub fn settle(cx: &mut App) {
+    if let Some(window) = any_window(cx) {
+        // A closed window just has nothing to draw.
+        window
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .ok();
+    }
+}

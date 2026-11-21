@@ -219,6 +219,10 @@ impl Plugin for Composer {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
+            // "New thread" reuses an empty thread instead of creating one: focus it too.
+            HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
+                self.threads.entry(id).or_default().focus_pending = true;
+            }
             HostEvent::ThreadDeleted(id) => {
                 self.threads.remove(&id);
                 if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
@@ -1375,7 +1379,14 @@ fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, Strin
         let name = models
             .iter()
             .find(|m| m.value == "default")
-            .and_then(|m| m.description.split(" · ").next())
+            .and_then(|m| {
+                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
+                let d = &m.description;
+                match d.split_once("currently ") {
+                    Some((_, rest)) => rest.split([')', '·']).next(),
+                    None => d.split(" · ").next(),
+                }
+            })
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .unwrap_or("Claude");
