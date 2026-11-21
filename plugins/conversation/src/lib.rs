@@ -1153,7 +1153,14 @@ fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, Strin
         let name = models
             .iter()
             .find(|m| m.value == "default")
-            .and_then(|m| m.description.split(" · ").next())
+            .and_then(|m| {
+                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
+                let d = &m.description;
+                match d.split_once("currently ") {
+                    Some((_, rest)) => rest.split([')', '·']).next(),
+                    None => d.split(" · ").next(),
+                }
+            })
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .unwrap_or("Claude");

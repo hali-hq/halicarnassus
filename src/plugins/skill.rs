@@ -134,6 +134,31 @@ compiler errors in the app.
 - `{hal} processes [id]` lists the processes plugins have started: pid, pty or pipe, running
   or exit code, output size, command.
 
+## Trying a change like a user would
+
+`hal` can drive the window, so check your work by using it, not just by building it. These go
+through the same paths as real clicks and typing, and each one waits for the window to catch
+up before it returns.
+
+- `{hal} ui [plugin] [--text]` lists what's on screen, view by view:
+  - every clickable element: its action and the text it shows
+  - every input: its id, its text, and whether it has focus
+  - with `--text`, every text shown as well
+- `{hal} click <action> [plugin]` clicks the element with that action. It takes the exact
+  action, else an action it starts up to a `:` (`menu:model` for `menu:model:<thread>`), else
+  the one action containing it. It also covers click-outside actions such as `close-menu`.
+- `{hal} keys <keys…>` types into whatever has focus. Characters are typed as given; anything
+  else goes in braces: `{{enter}}`, `{{escape}}`, `{{backspace}}`, `{{up}}`, `{{cmd-k}}`.
+- `{hal} input <plugin> <input-id> [text…]` sets an input's text as if it had been typed.
+  `{hal} focus <plugin> <input-id>` focuses an input.
+
+A typical check: `{hal} click new-thread`, then `{hal} ui hal.composer` (is the input
+focused?), then `{hal} keys "@rea"` and `{hal} ui hal.composer` (did the popup open?).
+
+Driving the user's own window works, but it clicks and types in front of them, so it's best for
+small checks. For anything longer, or anything that sends messages, use a separate instance:
+launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> {hal} …`.
+
 ## Choosing how to make a change
 
 Prefer, in this order:

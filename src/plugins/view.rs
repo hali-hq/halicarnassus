@@ -47,6 +47,9 @@ pub struct PluginView {
     lists: HashMap<String, ListEntry>,
     list_generation: u64,
     slots: HashMap<String, Entity<PluginView>>,
+    /// Keys of the slots the last frame showed, in document order (`slots`
+    /// also keeps panels a layout has stopped showing).
+    mounted_slots: Vec<String>,
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
@@ -82,6 +85,7 @@ impl PluginView {
             lists: HashMap::new(),
             list_generation: 0,
             slots: HashMap::new(),
+            mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
             drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
@@ -132,6 +136,30 @@ impl PluginView {
     fn fire(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
         let info = self.info();
         registry::dispatch(&self.plugin, Some(&info), event, cx);
+    }
+
+    // ---- Driving from `hal` (see `super::drive`) -----------------------------------
+
+    /// The node trees this view has rendered: its own, then each list row it has
+    /// rendered so far (rows scrolled out of view included), in list order.
+    pub fn rendered_trees(&self) -> Vec<Rc<Vec<t::Node>>> {
+        let mut trees: Vec<Rc<Vec<t::Node>>> = self.nodes.iter().cloned().collect();
+        let mut lists: Vec<&ListEntry> = self.lists.values().collect();
+        lists.sort_by_key(|l| l.base);
+        for list in lists {
+            trees.extend(list.keys.iter().filter_map(|k| list.cache.get(k).cloned()));
+        }
+        trees
+    }
+
+    /// Panels this view's slots showed in the last frame, in document order.
+    pub fn child_views(&self) -> Vec<Entity<PluginView>> {
+        self.mounted_slots.iter().filter_map(|key| self.slots.get(key).cloned()).collect()
+    }
+
+    /// Deliver an action as if the user had clicked the element carrying it.
+    pub fn fire_action(&mut self, action: String, cx: &mut Context<Self>) {
+        self.fire(t::UiEvent::Action(action), cx);
     }
 
     // ---- Building elements -------------------------------------------------------
@@ -528,6 +556,7 @@ impl PluginView {
             return missing_panel(&panel);
         };
         let key = format!("{}|{panel}|{}", spec.region, spec.props);
+        self.mounted_slots.push(key.clone());
         let view = self
             .slots
             .entry(key)
@@ -856,6 +885,7 @@ impl Focusable for PluginView {
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
+        self.mounted_slots.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
         }

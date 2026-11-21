@@ -150,7 +150,7 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
     }
 }
 
-fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
+pub fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
     cx.default_global::<Inputs>()
         .map
         .get(&(plugin.to_owned(), id.to_owned()))
