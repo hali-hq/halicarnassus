@@ -85,15 +85,22 @@ the removal.
 - No "follow the active thread" panes: every pane shows something specific. Saved follow
   panes are pinned to the active thread when the layout loads.
 
-## Next
-
-### Model menu shows family aliases again ("Opus", not "Opus 5.5")
-Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
-name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
-description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
-display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
-sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
-Parse the version from the description too.
+### Send while a turn runs: steer or queue
+Today you can't send while a turn is running. The composer's `submit` returns early, and
+`Thread::send` refuses while `is_running()`. The user wants two ways to send mid-turn, each
+with a shortcut:
+- **Steer:** send now; Claude Code's stream-json input takes the message during the turn.
+  Check how the CLI applies a mid-turn message before building on it.
+- **Queue:** hold the message and send it when the turn ends. Show queued messages in the
+  composer so they can be edited or cancelled.
+- **Open:** the default for Enter while running (steer or queue), and the other shortcut
+  (e.g. ⌘Enter). Both should be rebindable (next item).
+- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-convo`, branch
+  `convo-features`, together with the cache expiry display.
+- **CLI behaviour (tested 2026-11-21):** a message written to stdin mid-turn is read at the
+  next tool boundary and folded into the running turn. If no tool call is left, the turn
+  finishes and the message runs as a new turn right after (a second `result`).
+  `--replay-user-messages` echoes each message when the CLI reads it.
 
 ### Conversation forking
 Branch a thread into a new one that shares its history up to that point, so you can try
@@ -103,6 +110,26 @@ another direction without losing the original.
 - **Open:** fork from the end only, or from any message (that needs the transcript cut at that
   point)? Where the action lives: thread menu, message hover, ⌘K. How a fork shows in the
   sidebar (nested under its parent?).
+- **Who:** thread "How flexible are layouts?…", worktree `../halicarnassus-convo`, branch
+  `convo-features`, together with the cache expiry display.
+
+## Next
+
+### Compact before the prompt cache expires (setting)
+Claude's prompt cache expires 5 minutes after the last request (1 hour when the CLI uses the
+long TTL). The next message after that pays to write the whole context again. A per-thread or
+app setting could run `/compact` shortly before the cache expires on an idle thread, so a long
+conversation stays cheap to come back to. Builds on the cache expiry the app now tracks (see
+today's history). Open: whether compacting is worth it (a compact also costs a request), and
+how close to expiry to do it.
+
+### Model menu shows family aliases again ("Opus", not "Opus 5.5")
+Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
+name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
+description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
+display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
+sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
+Parse the version from the description too.
 
 ### Reorder projects and threads in the thread list
 Drag projects, and threads within a project, into the order you want.
@@ -152,17 +179,6 @@ next for this thread, once the Rust review skills work lands.
   "Threads" above the sidebar's own content. In narrow sidebar panes the folder button
   touches the pane edge. Give the top-left header more room, and consider hiding the title
   for panels that have their own.
-
-### Send while a turn runs: steer or queue
-Today you can't send while a turn is running. The composer's `submit` returns early, and
-`Thread::send` refuses while `is_running()`. The user wants two ways to send mid-turn, each
-with a shortcut:
-- **Steer:** send now; Claude Code's stream-json input takes the message during the turn.
-  Check how the CLI applies a mid-turn message before building on it.
-- **Queue:** hold the message and send it when the turn ends. Show queued messages in the
-  composer so they can be edited or cancelled.
-- **Open:** the default for Enter while running (steer or queue), and the other shortcut
-  (e.g. ⌘Enter). Both should be rebindable (next item).
 
 ### Settings panel: sections, and customizable shortcuts
 The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
