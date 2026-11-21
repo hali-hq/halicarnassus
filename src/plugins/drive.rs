@@ -79,7 +79,8 @@ fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     }
     for handler in &node.on {
         match handler.event {
-            t::EventKind::Click => out.push(Target::Click {
+            // `hal click` fires the action itself, so a ⌘-click is one more target.
+            t::EventKind::Click | t::EventKind::CmdClick => out.push(Target::Click {
                 action: handler.action.clone(),
                 label: label(nodes, ix),
             }),
@@ -327,20 +328,21 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// the left button held when `pressed`). Unlike `click`, this goes through
 /// hit testing, so it exercises what a real mouse does: focus, clicks that
 /// need the press and release on the same element, drags and drops.
-pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cx: &mut App) -> Result<String, String> {
+pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, cx: &mut App) -> Result<String, String> {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
-    let modifiers = Modifiers::default();
+    let modifiers = Modifiers { platform: cmd, ..Modifiers::default() };
+    let button = if right { MouseButton::Right } else { MouseButton::Left };
     let event = match kind {
         "down" => PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,
             first_mouse: false,
         }),
-        "up" => PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
+        "up" => PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }),
         "move" => PlatformInput::MouseMove(MouseMoveEvent {
             position,
             pressed_button: pressed.then_some(MouseButton::Left),

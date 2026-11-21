@@ -137,6 +137,9 @@ interface types {
         /// Accepts `drag-reference`s from any plugin (yours included): you
         /// get `ui-event::reference-dropped`, with the reference as `payload`.
         drop-reference,
+        /// A click with ⌘ held: you get `ui-event::action` with this action
+        /// instead of the node's `click` action.
+        cmd-click,
     }
 
     record handler {

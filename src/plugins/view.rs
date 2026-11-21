@@ -400,11 +400,27 @@ impl PluginView {
         for handler in &node.on {
             let action = handler.action.clone();
             el = match handler.event {
-                t::EventKind::Click => el
-                    // Keep the press from starting a window drag or a text selection.
+                t::EventKind::Click => {
+                    // With ⌘ held, the node's `cmd-click` action instead.
+                    let with_cmd = node.on.iter().find(|h| h.event == t::EventKind::CmdClick).map(|h| h.action.clone());
+                    el
+                        // Keep the press from starting a window drag or a text selection.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            let action = match &with_cmd {
+                                Some(cmd) if event.modifiers().platform => cmd.clone(),
+                                _ => action.clone(),
+                            };
+                            this.fire(t::UiEvent::Action(action), cx)
+                        }))
+                }
+                // A node with only a ⌘-click: plain clicks do nothing.
+                t::EventKind::CmdClick if !node.on.iter().any(|h| h.event == t::EventKind::Click) => el
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.fire(t::UiEvent::Action(action.clone()), cx)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.modifiers().platform {
+                            this.fire(t::UiEvent::Action(action.clone()), cx)
+                        }
                     })),
                 t::EventKind::RightClick => el.on_mouse_down(
                     MouseButton::Right,
@@ -452,8 +468,9 @@ impl PluginView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragGhost(Some(drag.label.clone()))))
                 }
-                // Handled together below: one node can take both kinds.
-                t::EventKind::Drop | t::EventKind::DropReference => el,
+                // Drops: handled together below, as one node can take both kinds.
+                // A ⌘-click next to a click: part of the click's handler above.
+                t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick => el,
             };
         }
         let targets = DropTargets {
