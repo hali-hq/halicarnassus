@@ -46,6 +46,9 @@ struct Terminal {
     /// A tab just moved into its own pane: shown as such here until the
     /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
     moving_out: Option<String>,
+    /// Whether the tabbed panel was on screen at the last `views-changed`,
+    /// so opening it (by any route) can start a shell when it has none.
+    panel_open: bool,
     /// What we last put in the catalog: (id, title, running).
     published: Vec<(String, String, bool)>,
 }
@@ -170,7 +173,17 @@ impl Terminal {
         self.attach();
         match event {
             // The view index now says where the moved tab is.
-            HostEvent::ViewsChanged => self.moving_out = None,
+            HostEvent::ViewsChanged => {
+                self.moving_out = None;
+                let open = shown(PANEL);
+                // Just opened with nothing in it: start a shell rather than
+                // showing an empty panel. Not after closing the last tab
+                // (it stays open), nor while waiting on permission or an error.
+                if open && !self.panel_open && self.tabs.is_empty() && self.pending.is_none() && self.error.is_none() {
+                    self.new_tab();
+                }
+                self.panel_open = open;
+            }
             HostEvent::ProcessExited((id, code)) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.exited = Some(code);

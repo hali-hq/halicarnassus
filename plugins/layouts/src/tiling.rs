@@ -607,29 +607,39 @@ impl Tiling {
         self.open(&reference, Placement::Auto)
     }
 
-    /// The pane ⌘D, ⇧⌘D and ⌘W act on: the last content pane used, so a
-    /// click in the sidebar doesn't make it the target; else the focused one.
+    /// The pane ⌘D, ⇧⌘D and ⌘W act on, and the one the accent marks: the
+    /// focused pane (a terminal or Files panel included), unless that's the
+    /// sidebar, so a click there doesn't make it the target; then the pane
+    /// used last, else the first, else the sidebar itself.
     fn command_pane(&self) -> u32 {
-        self.target_pane().unwrap_or_else(|| self.focused())
+        let focused = self.focused();
+        let usable = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show != SIDEBAR);
+        if usable(&focused) {
+            return focused;
+        }
+        let ids = self.pane_ids();
+        self.recent
+            .iter()
+            .copied()
+            .find(|id| ids.contains(id) && usable(id))
+            .or_else(|| ids.iter().copied().find(usable))
+            .unwrap_or(focused)
     }
 
     pub fn split_focused(&mut self, axis: Axis) {
         self.split(self.command_pane(), axis);
     }
 
-    /// ⌥⌘ + arrow: focus the content pane next to the one commands act on,
-    /// and give it the keyboard (`host::focus_view`: its composer, terminal,
-    /// file…; an empty pane's picker field is ours). Returns whether that
-    /// changed anything.
+    /// ⌥⌘ + arrow: focus the pane next to the focused one (or, from the
+    /// sidebar, the one commands act on), and give it the keyboard
+    /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
+    /// picker field is ours). Every pane but the sidebar is a stop, panels
+    /// such as the terminal included. Returns whether that changed anything.
     pub fn focus_dir(&mut self, dir: Dir) -> bool {
         self.ghost = None;
+        let stop = |id: u32| self.root.pane(id).is_some_and(|p| p.show != SIDEBAR);
         let from = self.command_pane();
-        let rects: Vec<_> = self
-            .root
-            .rects()
-            .into_iter()
-            .filter(|(id, _)| *id == from || self.root.pane(*id).is_some_and(|p| !p.is_fixed()))
-            .collect();
+        let rects: Vec<_> = self.root.rects().into_iter().filter(|(id, _)| *id == from || stop(*id)).collect();
         let Some(to) = neighbor(&rects, from, dir, &self.recent) else {
             return false;
         };
@@ -1552,29 +1562,37 @@ fn pane_view(pane: u32) -> Option<u64> {
 }
 
 /// The pane in `rects` next to `from` in direction `dir`: of those wholly on
-/// that side and lined up with it, the nearest, then the most overlapping,
-/// then the one used most recently (`recent`, most recent first).
+/// that side and lined up with it, the nearest, then the most overlapping.
+/// A tie goes to the pane we just came from (`recent`, most recent first:
+/// right then left comes back), else the top one (the left one going up or
+/// down), not to whichever was used last some time ago: from the middle of
+/// `A C D / B C D`, ⌥⌘← lands on A unless we came from B.
 fn neighbor(rects: &[(u32, [f32; 4])], from: u32, dir: Dir, recent: &[u32]) -> Option<u32> {
     const EPS: f32 = 1e-3;
     let r = rects.iter().find(|(id, _)| *id == from)?.1;
-    let rank = |id: u32| recent.iter().position(|&p| p == id).unwrap_or(usize::MAX);
+    let came_from = match recent {
+        [now, before, ..] if *now == from => Some(*before),
+        [before, ..] if *before != from => Some(*before),
+        _ => None,
+    };
     rects
         .iter()
         .filter(|(id, _)| *id != from)
         .filter_map(|&(id, c)| {
-            let (gap, overlap) = match dir {
-                Dir::Left => (r[0] - c[2], c[3].min(r[3]) - c[1].max(r[1])),
-                Dir::Right => (c[0] - r[2], c[3].min(r[3]) - c[1].max(r[1])),
-                Dir::Up => (r[1] - c[3], c[2].min(r[2]) - c[0].max(r[0])),
-                Dir::Down => (c[1] - r[3], c[2].min(r[2]) - c[0].max(r[0])),
+            let (gap, overlap, start) = match dir {
+                Dir::Left => (r[0] - c[2], c[3].min(r[3]) - c[1].max(r[1]), c[1]),
+                Dir::Right => (c[0] - r[2], c[3].min(r[3]) - c[1].max(r[1]), c[1]),
+                Dir::Up => (r[1] - c[3], c[2].min(r[2]) - c[0].max(r[0]), c[0]),
+                Dir::Down => (c[1] - r[3], c[2].min(r[2]) - c[0].max(r[0]), c[0]),
             };
-            (gap > -EPS && overlap > EPS).then_some((id, gap, overlap))
+            (gap > -EPS && overlap > EPS).then_some((id, gap, overlap, start))
         })
         .min_by(|a, b| {
             let close = |x: f32, y: f32| (x - y).abs() <= EPS;
             let gap = if close(a.1, b.1) { std::cmp::Ordering::Equal } else { a.1.total_cmp(&b.1) };
             let overlap = if close(a.2, b.2) { std::cmp::Ordering::Equal } else { b.2.total_cmp(&a.2) };
-            gap.then(overlap).then(rank(a.0).cmp(&rank(b.0)))
+            let back = (Some(b.0) == came_from).cmp(&(Some(a.0) == came_from));
+            gap.then(overlap).then(back).then(a.3.total_cmp(&b.3))
         })
         .map(|(id, ..)| id)
 }
@@ -1835,7 +1853,9 @@ mod tests {
         t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
         let rects = t.root.rects();
         assert_eq!(neighbor(&rects, 3, Dir::Right, &[]), Some(10));
-        // Both 10 and 11 touch 3; the one used last wins.
+        // Both 10 and 11 touch 3: the top one, unless we just came from 11.
+        assert_eq!(neighbor(&rects, 3, Dir::Right, &[3, 11, 10]), Some(11));
+        assert_eq!(neighbor(&rects, 3, Dir::Right, &[3, 2, 11, 10]), Some(10));
         assert_eq!(neighbor(&rects, 3, Dir::Right, &[11, 10]), Some(11));
         assert_eq!(neighbor(&rects, 11, Dir::Left, &[]), Some(3));
         assert_eq!(neighbor(&rects, 11, Dir::Up, &[]), Some(10));
@@ -1843,6 +1863,23 @@ mod tests {
         assert_eq!(neighbor(&rects, 10, Dir::Up, &[]), None);
         assert_eq!(neighbor(&rects, 3, Dir::Left, &[]), Some(2));
         assert_eq!(neighbor(&rects, 10, Dir::Right, &[]), None);
+    }
+
+    #[test]
+    fn ties_go_back_or_to_the_top() {
+        // A C D
+        // B C D   (A=1, B=2, C=3, D=4)
+        let rects = [
+            (1, [0.0, 0.0, 0.3, 0.5]),
+            (2, [0.0, 0.5, 0.3, 1.0]),
+            (3, [0.3, 0.0, 0.6, 1.0]),
+            (4, [0.6, 0.0, 1.0, 1.0]),
+        ];
+        // D, ← C, ←: A, though B was used before.
+        assert_eq!(neighbor(&rects, 4, Dir::Left, &[4, 2]), Some(3));
+        assert_eq!(neighbor(&rects, 3, Dir::Left, &[3, 4, 2]), Some(1));
+        // B, → C, ←: back to B.
+        assert_eq!(neighbor(&rects, 3, Dir::Left, &[3, 2, 1]), Some(2));
     }
 
     #[test]
@@ -2066,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn pane_commands_skip_fixed_panels() {
+    fn pane_commands_skip_the_sidebar() {
         let mut t = Tiling::default();
         let mut next = t.next_id;
         t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
@@ -2077,9 +2114,15 @@ mod tests {
         assert_eq!(t.command_pane(), 10);
         t.focus(3);
         assert_eq!(t.command_pane(), 3);
-        // Only fixed panels left: the focused one.
+        // Other panels (a terminal, Files) are targets like any pane.
+        t.root.pane_mut(10).unwrap().show = "panel:hal.terminal/terminal".into();
+        t.focus(10);
+        assert_eq!(t.command_pane(), 10);
+        t.focus(2);
+        assert_eq!(t.command_pane(), 10);
+        // Only the sidebar left: the sidebar.
         let mut only = Tiling::default();
-        only.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+        only.root.take(3);
         only.focus(2);
         assert_eq!(only.command_pane(), 2);
     }
