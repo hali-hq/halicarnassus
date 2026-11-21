@@ -158,7 +158,32 @@ read-only and minimal. Gaps, roughly in order of value:
 - **Keys right after ⌘⇧E:** in scripted runs, keys typed within about 2 s of the toggle were
   sometimes lost, even though the filter showed focus. Check whether that also happens by hand.
 
+### Full-text search over archived threads
+Archive search (sidebar and `hal thread list --archived`) only matches the title, the first
+400 characters of the first message and the project, so a thread that drifted from its opening
+message is hard to find. Scan the archived thread files in the background instead (a few
+hundred files, tens of MB: well under a second, no index needed). Host function for plugins,
+`--full` (or default) in `hal thread list --archived`, and a matching snippet in the results.
+Decided: plain scanning, no index, until there are thousands of threads.
+
+### Thread summaries by Haiku, on idle
+A short summary per thread (what was done, decisions, files and branches touched), made by
+Haiku like titles are. Generate when a thread has been idle ~10 min and changed since its last
+summary; archiving makes sure it's current. Record how far into the transcript the summary goes
+and summarize only what's new. Stored in the thread file, copied into the archive index so
+search never loads transcripts. A setting turns it off (background model calls cost money);
+on by default. Also useful for archive and sidebar previews, `@thread` mentions and handoffs
+(pass the summary, not the transcript), and cheap context via `hal`.
+
 ## Ideas
+
+### Semantic thread search: Haiku ranks the summaries
+Once threads have summaries (see *Thread summaries by Haiku, on idle*), search by meaning by
+sending the query and every summary to Haiku and having it rank them (500 threads ≈ 40k
+tokens, a fraction of a cent). Decided against embeddings for now: Anthropic has no embeddings
+API, a local model is a heavy native dependency (against keeping the host minimal), and a third-party
+service means sending transcripts out. Revisit embeddings, of the summaries, at thousands of
+threads or frequent searches.
 
 ### Layout presets
 With tiling the only layout, a few starting arrangements could help: one conversation, two
