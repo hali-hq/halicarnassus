@@ -169,7 +169,7 @@ Read these before writing code:
 A plugin can run programs as the user, which the host owns for it. This is a capability:
 
 - Ask for it in the manifest: `manifest(...).capability("process")`. The first time the plugin
-  spawns, the user gets a dialog asking whether it may run programs; the answer is saved per
+  spawns, the app asks the user whether it may run programs; the answer is saved per
   plugin id. Until they answer, spawning fails with "Waiting for the user…", and every plugin
   gets `HostEvent::PluginsChanged` when they do: retry then. If they declined, spawning keeps
   failing; tell the user they can run `{hal} grant <id>` (`{hal} revoke <id>` takes it back).

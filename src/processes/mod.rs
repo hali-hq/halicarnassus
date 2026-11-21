@@ -15,9 +15,9 @@
 //!   only, and to native [`on_output`] listeners (the terminal element).
 //! - Every host function checks the "process" capability: the plugin's
 //!   manifest must ask for it and the user must have allowed it (asked once
-//!   per plugin id, saved in `ui.json`; see `grants.rs`).
+//!   per plugin id with an in-app card, saved in `ui.json`; see `grants.rs`).
 
-mod grants;
+pub mod grants;
 mod registry;
 mod ring;
 
