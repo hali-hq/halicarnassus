@@ -81,6 +81,8 @@ pub enum Effect {
     CreatePlugin(String, String),
     MergePluginUpdate(String),
     ResetPlugin(String),
+    /// Ask the user to allow a capability for the calling plugin.
+    RequestCapability(String),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.
@@ -99,6 +101,8 @@ pub struct HostState {
     pub effects: Vec<Effect>,
     pub kv: BTreeMap<String, String>,
     pub kv_dirty: bool,
+    /// From the manifest (e.g. "process"); the user must also allow them.
+    pub capabilities: Vec<String>,
 }
 
 impl WasiView for HostState {
@@ -201,6 +205,7 @@ impl Runtime {
                 effects: Vec::new(),
                 kv,
                 kv_dirty: false,
+                capabilities: Vec::new(),
             },
         );
         store.epoch_deadline_trap();
@@ -215,6 +220,7 @@ impl Runtime {
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
             .map_err(anyhow::Error::msg)?;
         instance.store.data_mut().plugin_id = manifest.id.clone();
+        instance.store.data_mut().capabilities = manifest.capabilities.clone();
         Ok((instance, manifest))
     }
 }
@@ -233,6 +239,11 @@ impl Instance {
 
     pub fn poisoned(&self) -> Option<&str> {
         self.poisoned.as_deref()
+    }
+
+    /// Scripted tests (`HAL_CRASH`): act as if the plugin had trapped.
+    pub fn dev_poison(&mut self) {
+        self.poisoned = Some("Simulated crash (HAL_CRASH)".into());
     }
 
     /// Call into the plugin. Effects it requested are left in `state().effects`.

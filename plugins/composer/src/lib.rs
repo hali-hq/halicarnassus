@@ -5,12 +5,18 @@
 //! Several composers can be mounted at once (split layout); everything that
 //! isn't the draft text itself (which lives in the host's input) is kept per
 //! thread. The input id is `composer:<thread-id>` — other plugins rely on it.
+//!
+//! The persisted part (attachments, and the mirror of the draft) is also
+//! written to session state as it changes, so it survives a crash and Reload,
+//! not just a clean hot reload.
 
 use std::collections::HashMap;
 
 use hal_sdk::*;
 
 const ID: &str = "hal.composer";
+/// Session-state key holding the persisted part of [`Composer`].
+const SESSION_KEY: &str = "composer";
 const CONTENT_MAX_W: f32 = 780.;
 const PLACEHOLDER: &str = "Ask Claude anything — @ to mention files, / for commands";
 /// Completion candidates fetched per query.
@@ -166,7 +172,9 @@ impl Plugin for Composer {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        if let Some(saved) = util::restore::<Composer>(previous) {
+        // A clean hot reload hands over `previous`; after a crash only the
+        // session copy is left.
+        if let Some(saved) = util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY)) {
             *self = saved;
         }
     }
@@ -199,6 +207,34 @@ impl Plugin for Composer {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        // Timers only touch transient state; everything else may change what
+        // we persist.
+        let persist = !matches!(event, UiEvent::Timer(_));
+        self.on_event(event);
+        if persist {
+            session::save(SESSION_KEY, self);
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
+            HostEvent::ThreadDeleted(id) => {
+                self.threads.remove(&id);
+                if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
+                    self.menu = None;
+                }
+                session::save(SESSION_KEY, self);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- Events ------------------------------------------------------------------------
+
+impl Composer {
+    fn on_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
@@ -270,23 +306,6 @@ impl Plugin for Composer {
         }
     }
 
-    fn on_host_event(&mut self, event: HostEvent) {
-        match event {
-            HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
-            HostEvent::ThreadDeleted(id) => {
-                self.threads.remove(&id);
-                if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
-                    self.menu = None;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// ---- Events ------------------------------------------------------------------------
-
-impl Composer {
     fn on_action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {

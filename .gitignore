@@ -2,3 +2,4 @@
 .DS_Store
 /plugins/target
 /plugins/sdk/gen/target
+/.claude/worktrees

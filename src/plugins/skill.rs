@@ -126,6 +126,8 @@ compiler errors in the app.
 - `{hal} screenshot <file.png>` captures the window, to check your work visually.
 - `{hal} merge <id>` hands a pending update of a customized built-in to a new Claude thread.
 - `{hal} reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
+- `{hal} processes [id]` lists the processes plugins have started: pid, pty or pipe, running
+  or exit code, output size, command.
 
 ## Choosing how to make a change
 
@@ -150,11 +152,43 @@ Read these before writing code:
   `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
   (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
   Theme tokens and icon names are listed at the top.
+- Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
+  `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
+  the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,
+  paste, selection, scrollback and PTY resizing; the node fills its box and its screen survives
+  hot reloads. Processes outlive reloads too: pick them back up with `host::processes()`, and
+  watch `HostEvent::ProcessExited`/`ProcessTitle`. `hal.terminal` (in the built-ins) is the example.
 - `{sdk}/wit/halicarnassus.wit`: the contract. Every node kind and style, and every host
   function: threads, items, sending messages, permissions, layouts, regions, commands,
-  plugins, storage.
+  plugins, storage, processes.
 - Examples of every feature: the built-in plugins in `{builtins}` (layouts, sidebar,
-  conversation, composer, palette, plugin-manager).
+  conversation, composer, palette, plugin-manager, terminal).
+
+## Running programs and terminals
+
+A plugin can run programs as the user, which the host owns for it. This is a capability:
+
+- Ask for it in the manifest: `manifest(...).capability("process")`. The first time the plugin
+  spawns, the app asks the user whether it may run programs; the answer is saved per
+  plugin id. Until they answer, spawning fails with "Waiting for the user…", and every plugin
+  gets `HostEvent::PluginsChanged` when they do: retry then. If they declined, spawning keeps
+  failing; tell the user they can run `{hal} grant <id>` (`{hal} revoke <id>` takes it back).
+  Don't ask for it unless the plugin really runs programs.
+- `{sdk}/src/process.rs` has the helpers: `Spawn::new(["git", "status"]).cwd(dir).start("id")`,
+  `Spawn::shell().pty(rows, cols)` for the login shell on a pseudo-terminal, `write`, `kill`,
+  `forget`, `list`, and `Output`, which reads new output incrementally by absolute offset.
+- Programs see the user's login-shell PATH. On a PTY, TERM is xterm-256color. Piped processes
+  get stderr merged into stdout.
+- Events go only to the plugin that owns the process: `ProcessOutput((id, end))` (at most about
+  once per frame; pull the bytes with `Output::read`), `ProcessTitle((id, title))` from a PTY,
+  `ProcessExited((id, code))` (code `None` if killed by a signal).
+- Processes belong to the plugin id, not the build: they survive hot reloads and crashes. In
+  `init`, call `process::list()` to pick them back up (keep read offsets in `save_state` or
+  session state). They're stopped when the plugin is disabled or reset, and when the app quits.
+- Ids are yours to choose; an id stays taken until you `forget` the exited process. The host
+  keeps the last 4 MB of each process's output.
+- To show an interactive terminal, spawn with a PTY and render a `terminal` node on that id: the
+  host emulates the terminal, sends keys and paste, and resizes the PTY to fit.
 
 Rules:
 
@@ -163,6 +197,11 @@ Rules:
   scripts or derive/proc macros, serde included. `hal_sdk::json` and `persist!` cover JSON.
 - `render()` runs whenever app state changes, so keep it cheap. Keep state in the plugin
   struct and change it in `handle()`; the host re-renders.
+- Pick where state outlives the plugin by how long it must last. `save_state` → `init` hands
+  state over a clean hot reload only; a crashed plugin can't run it. `hal_sdk::session`
+  (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not
+  quitting, so write as you go and read it back in `init` (drafts, selections, open tabs).
+  `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
 - Panels appear where layouts mount them with `slot(region, fallback, props)`. Commands with
   keys get keybindings and appear in the ⌘K palette.
 - Never run the app (`cargo run`) and never kill or restart processes: it's the app you're

@@ -15,7 +15,7 @@
 
 use crate::{
     Align, Color, CursorStyle, EventKind, Handler, InputSpec, Justify, Length, ListSpec, Node,
-    NodeKind, OverlayAnchor, SlotSpec, Style, TextSpec, Weight,
+    NodeKind, OverlayAnchor, SlotSpec, Style, TerminalSpec, TextSpec, Weight,
 };
 
 /// An element: one node of a view, with its children.
@@ -153,6 +153,16 @@ impl El {
         }
         self
     }
+
+    // ---- Terminal-only options ------------------------------------------------
+
+    /// For [`terminal`]: font size in px (default: the app's mono size).
+    pub fn terminal_font_size(mut self, px: f32) -> Self {
+        if let NodeKind::Terminal(spec) = &mut self.kind {
+            spec.font_size = Some(px);
+        }
+        self
+    }
 }
 
 impl Styled for El {
@@ -262,6 +272,18 @@ pub fn slot(region: &str, fallback: Option<&str>, props: impl Into<String>) -> E
         region: region.into(),
         fallback: fallback.map(Into::into),
         props: props.into(),
+    }))
+}
+
+/// A live terminal on one of your processes spawned with a `pty` (needs the
+/// "process" capability). The host emulates it (colors, cursor, scrollback,
+/// selection), sends it keystrokes and paste once the user clicks it, and
+/// resizes the PTY to fit. It fills the box it's put in, and its screen
+/// survives hot reloads.
+pub fn terminal(process_id: impl Into<String>) -> El {
+    El::new(NodeKind::Terminal(TerminalSpec {
+        process: process_id.into(),
+        font_size: None,
     }))
 }
 

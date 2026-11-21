@@ -84,6 +84,8 @@ hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
 hal merge <id>                     hand a pending update to a new Claude thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
+hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
+hal grant|revoke <id> [process]    allow or decline a plugin's capability
 ```
 
 ### When the app updates a plugin you customized

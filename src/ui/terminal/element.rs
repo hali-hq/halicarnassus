@@ -1,0 +1,502 @@
+//! Painting a terminal grid with GPUI, after Zed's `terminal_element.rs`:
+//! one shaped text run per row segment of same-styled cells (forced to the
+//! cell width), merged background rectangles, selection, and the cursor.
+
+use alacritty_terminal::{
+    Term,
+    index::Point as GridPoint,
+    term::cell::{Cell, Flags},
+    vte::ansi::CursorShape,
+};
+use gpui::{
+    App, Bounds, ElementId, ElementInputHandler, Entity, Font, FontFeatures, FontStyle, FontWeight,
+    GlobalElementId, Hsla, LayoutId, Pixels, Point, SharedString, Size, StrikethroughStyle, Style,
+    TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, prelude::*, px, relative, size,
+};
+
+use super::{
+    TerminalView, colors,
+    state::{Listener, TermSize},
+};
+use crate::ui::theme;
+
+/// Line height as a multiple of the font size.
+const LINE_HEIGHT: f32 = 1.3;
+
+/// Where the grid was last painted, for mapping mouse positions to cells.
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub origin: Point<Pixels>,
+    pub cell_width: Pixels,
+    pub line_height: Pixels,
+}
+
+impl Metrics {
+    /// The viewport cell under `position` (clamped to the grid), and whether
+    /// it's in the right half of the cell.
+    pub fn cell_at(&self, position: Point<Pixels>, size: TermSize) -> (usize, usize, bool) {
+        let local = position - self.origin;
+        let x = (local.x / self.cell_width).max(0.);
+        let y = (local.y / self.line_height).max(0.);
+        let col = (x as usize).min(size.cols.saturating_sub(1) as usize);
+        let row = (y as usize).min(size.rows.saturating_sub(1) as usize);
+        (row, col, x.fract() > 0.5)
+    }
+}
+
+pub fn font() -> Font {
+    Font {
+        family: theme::MONO_FONT.into(),
+        features: FontFeatures::disable_ligatures(),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    }
+}
+
+/// Cell width and line height for the mono font at `font_size`.
+pub fn cell_size(font_size: Pixels, window: &Window) -> (Pixels, Pixels) {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&font());
+    let width = text_system
+        .advance(font_id, font_size, 'm')
+        .map(|s| s.width)
+        .unwrap_or(font_size * 0.6);
+    // Whole pixels, so rows don't drift.
+    (width, (font_size * LINE_HEIGHT).round())
+}
+
+/// A run of same-styled cells on one row.
+struct Run {
+    row: usize,
+    col: usize,
+    cells: usize,
+    text: String,
+    style: TextRun,
+}
+
+struct Rect {
+    row: usize,
+    col: usize,
+    cells: usize,
+    color: Hsla,
+}
+
+enum CursorPaint {
+    /// Filled block; the glyph under it is drawn in the background color.
+    Block,
+    Hollow,
+    Beam,
+    Underline,
+}
+
+struct Cursor {
+    row: usize,
+    col: usize,
+    cells: usize,
+    shape: CursorPaint,
+}
+
+pub struct GridLayout {
+    backgrounds: Vec<Rect>,
+    selections: Vec<Rect>,
+    runs: Vec<Run>,
+    cursor: Option<Cursor>,
+}
+
+fn push_rect(rects: &mut Vec<Rect>, row: usize, col: usize, cells: usize, color: Hsla) {
+    if let Some(last) = rects.last_mut()
+        && last.row == row
+        && last.col + last.cells == col
+        && last.color == color
+    {
+        last.cells += cells;
+        return;
+    }
+    rects.push(Rect { row, col, cells, color });
+}
+
+fn same_style(a: &TextRun, b: &TextRun) -> bool {
+    a.font == b.font && a.color == b.color && a.underline == b.underline && a.strikethrough == b.strikethrough
+}
+
+fn cell_style(cell: &Cell, fg: Hsla, base: &Font) -> TextRun {
+    let mut font = base.clone();
+    if cell.flags.contains(Flags::BOLD) {
+        font.weight = FontWeight::BOLD;
+    }
+    if cell.flags.contains(Flags::ITALIC) {
+        font.style = FontStyle::Italic;
+    }
+    let underline = cell.flags.intersects(Flags::ALL_UNDERLINES).then(|| UnderlineStyle {
+        color: Some(fg),
+        thickness: if cell.flags.contains(Flags::DOUBLE_UNDERLINE) { px(2.) } else { px(1.) },
+        wavy: cell.flags.contains(Flags::UNDERCURL),
+    });
+    let strikethrough = cell.flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
+        color: Some(fg),
+        thickness: px(1.),
+    });
+    TextRun {
+        len: 0,
+        font,
+        color: fg,
+        background_color: None,
+        underline,
+        strikethrough,
+    }
+}
+
+/// Lay out the visible screen.
+pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
+    let content = term.renderable_content();
+    let overrides = content.colors;
+    let offset = content.display_offset as i32;
+    let base_font = font();
+
+    let cursor_point = content.cursor.point;
+    let cursor_row = cursor_point.line.0 + offset;
+    let cursor = (content.cursor.shape != CursorShape::Hidden && cursor_row >= 0).then(|| {
+        let shape = match content.cursor.shape {
+            _ if !focused => CursorPaint::Hollow,
+            CursorShape::Block => CursorPaint::Block,
+            CursorShape::Underline => CursorPaint::Underline,
+            CursorShape::Beam => CursorPaint::Beam,
+            _ => CursorPaint::Hollow,
+        };
+        let wide = term.grid()[cursor_point].flags.contains(Flags::WIDE_CHAR);
+        Cursor {
+            row: cursor_row as usize,
+            col: cursor_point.column.0,
+            cells: if wide { 2 } else { 1 },
+            shape,
+        }
+    });
+    let block_at = cursor
+        .as_ref()
+        .filter(|c| matches!(c.shape, CursorPaint::Block))
+        .map(|c| (c.row, c.col));
+
+    let mut layout = GridLayout {
+        backgrounds: Vec::new(),
+        selections: Vec::new(),
+        runs: Vec::new(),
+        cursor,
+    };
+    let mut current: Option<Run> = None;
+    let flush = |current: &mut Option<Run>, runs: &mut Vec<Run>| {
+        if let Some(run) = current.take() {
+            runs.push(run);
+        }
+    };
+
+    for indexed in content.display_iter {
+        let GridPoint { line, column } = indexed.point;
+        let row = (line.0 + offset) as usize;
+        let col = column.0;
+        let cell = indexed.cell;
+
+        if current.as_ref().is_some_and(|r| r.row != row) {
+            flush(&mut current, &mut layout.runs);
+        }
+
+        let mut fg = colors::resolve(&cell.fg, overrides);
+        let mut bg = (!colors::is_default_bg(&cell.bg)).then(|| colors::resolve(&cell.bg, overrides));
+        if cell.flags.contains(Flags::INVERSE) {
+            let old_fg = fg;
+            fg = bg.unwrap_or_else(colors::background);
+            bg = Some(old_fg);
+        }
+        if cell.flags.contains(Flags::DIM) {
+            fg = fg.opacity(0.66);
+        }
+        let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+
+        if let Some(bg) = bg
+            && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+        {
+            push_rect(&mut layout.backgrounds, row, col, width, bg);
+        }
+        if content.selection.is_some_and(|s| s.contains(indexed.point)) {
+            push_rect(&mut layout.selections, row, col, 1, colors::selection());
+        }
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+
+        let blank = (cell.c == ' ' || cell.c == '\t')
+            && cell.zerowidth().is_none_or(|z| z.is_empty())
+            && !cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+        if cell.flags.contains(Flags::HIDDEN) || (blank && current.is_none()) {
+            flush(&mut current, &mut layout.runs);
+            continue;
+        }
+        if block_at == Some((row, col)) {
+            fg = colors::background();
+        }
+        let style = cell_style(cell, fg, &base_font);
+
+        let continues = current.as_ref().is_some_and(|r| {
+            r.col + r.cells == col && same_style(&r.style, &style) && width == 1
+        });
+        if !continues {
+            if blank {
+                flush(&mut current, &mut layout.runs);
+                continue;
+            }
+            flush(&mut current, &mut layout.runs);
+            current = Some(Run {
+                row,
+                col,
+                cells: 0,
+                text: String::new(),
+                style,
+            });
+        }
+        let run = current.as_mut().unwrap();
+        let c = if cell.c == '\t' { ' ' } else { cell.c };
+        run.text.push(c);
+        if let Some(extra) = cell.zerowidth() {
+            run.text.extend(extra.iter());
+        }
+        run.cells += 1;
+        // A wide glyph spans two cells, but a forced-width line advances one
+        // cell per glyph: end the run after it.
+        if width == 2 {
+            flush(&mut current, &mut layout.runs);
+        }
+    }
+    flush(&mut current, &mut layout.runs);
+
+    // Trailing blanks that joined a run add nothing.
+    for run in &mut layout.runs {
+        let trimmed = run.text.trim_end_matches(' ').len();
+        let dropped = run.text.len() - trimmed;
+        if dropped > 0 && run.style.underline.is_none() && run.style.strikethrough.is_none() {
+            run.text.truncate(trimmed);
+            run.cells -= dropped;
+        }
+        run.style.len = run.text.len();
+    }
+    layout.runs.retain(|r| !r.text.is_empty());
+    layout
+}
+
+// ---- The element ----------------------------------------------------------------
+
+pub struct TerminalElement {
+    pub view: Entity<TerminalView>,
+}
+
+pub struct Prepainted {
+    metrics: Metrics,
+    font_size: Pixels,
+    layout: GridLayout,
+    marked: Option<String>,
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Prepainted;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Prepainted {
+        let font_size = px(self.view.read(cx).font_size);
+        let (cell_width, line_height) = cell_size(font_size, window);
+        let cols = (bounds.size.width / cell_width).floor().clamp(2., u16::MAX as f32) as u16;
+        let rows = (bounds.size.height / line_height).floor().clamp(1., u16::MAX as f32) as u16;
+        // Snap to device pixels so glyphs don't shimmer between frames.
+        let scale = window.scale_factor();
+        let snap = |v: Pixels| px((f32::from(v) * scale).floor() / scale);
+        let metrics = Metrics {
+            origin: point(snap(bounds.origin.x), snap(bounds.origin.y)),
+            cell_width,
+            line_height,
+        };
+        let focused = self.view.read(cx).focus.is_focused(window);
+        self.view.update(cx, |view, cx| {
+            view.metrics = Some(metrics);
+            view.state.cell_px = (f32::from(cell_width).round() as u16, f32::from(line_height) as u16);
+            view.set_size(TermSize { rows, cols }, cx);
+        });
+        let view = self.view.read(cx);
+        Prepainted {
+            metrics,
+            font_size,
+            layout: layout_grid(&view.state.term, focused),
+            marked: view.marked.clone().filter(|m| !m.is_empty()),
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        state: &mut Prepainted,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus = self.view.read(cx).focus.clone();
+        window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
+
+        let Metrics { origin, cell_width, line_height } = state.metrics;
+        let cell_bounds = |row: usize, col: usize, cells: usize| {
+            Bounds::new(
+                point(
+                    (origin.x + cell_width * col as f32).floor(),
+                    origin.y + line_height * row as f32,
+                ),
+                size((cell_width * cells as f32).ceil(), line_height),
+            )
+        };
+
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            window.paint_quad(fill(bounds, colors::background()));
+            for rect in &state.layout.backgrounds {
+                window.paint_quad(fill(cell_bounds(rect.row, rect.col, rect.cells), rect.color));
+            }
+            for rect in &state.layout.selections {
+                window.paint_quad(fill(cell_bounds(rect.row, rect.col, rect.cells), rect.color));
+            }
+            if let Some(cursor) = &state.layout.cursor
+                && matches!(cursor.shape, CursorPaint::Block)
+                && state.marked.is_none()
+            {
+                window.paint_quad(fill(cell_bounds(cursor.row, cursor.col, cursor.cells), colors::cursor()));
+            }
+
+            for run in &state.layout.runs {
+                let line = window.text_system().shape_line(
+                    SharedString::from(run.text.clone()),
+                    state.font_size,
+                    std::slice::from_ref(&run.style),
+                    Some(cell_width),
+                );
+                let at = point(origin.x + cell_width * run.col as f32, origin.y + line_height * run.row as f32);
+                let _ = line.paint(at, line_height, TextAlign::Left, None, window, cx);
+            }
+
+            if let Some(cursor) = &state.layout.cursor {
+                let b = cell_bounds(cursor.row, cursor.col, cursor.cells);
+                match cursor.shape {
+                    CursorPaint::Block => {}
+                    CursorPaint::Hollow => window.paint_quad(outline(b, colors::cursor(), gpui::BorderStyle::Solid)),
+                    CursorPaint::Beam => window.paint_quad(fill(
+                        Bounds::new(b.origin, size(px(2.), b.size.height)),
+                        colors::cursor(),
+                    )),
+                    CursorPaint::Underline => window.paint_quad(fill(
+                        Bounds::new(point(b.origin.x, b.bottom() - px(2.)), size(b.size.width, px(2.))),
+                        colors::cursor(),
+                    )),
+                }
+                // IME composition, drawn over the cursor.
+                if let Some(marked) = &state.marked {
+                    let style = TextRun {
+                        len: marked.len(),
+                        font: font(),
+                        color: colors::foreground(),
+                        background_color: Some(colors::background()),
+                        underline: Some(UnderlineStyle {
+                            color: Some(colors::foreground()),
+                            thickness: px(1.),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        SharedString::from(marked.clone()),
+                        state.font_size,
+                        &[style],
+                        None,
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(b.origin, Size { width: line.width, height: line_height }),
+                        colors::background(),
+                    ));
+                    let _ = line.paint(b.origin, line_height, TextAlign::Left, None, window, cx);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::terminal::state::TermState;
+
+    fn grid(bytes: &[u8]) -> GridLayout {
+        let mut state = TermState::new(TermSize { rows: 3, cols: 20 });
+        state.feed(bytes);
+        layout_grid(&state.term, true)
+    }
+
+    #[test]
+    fn runs_batch_same_style_cells() {
+        let layout = grid(b"ab cd\x1b[31mef\x1b[0m  g");
+        let texts: Vec<(&str, usize, usize)> =
+            layout.runs.iter().map(|r| (r.text.as_str(), r.col, r.cells)).collect();
+        assert_eq!(texts, [("ab cd", 0, 5), ("ef", 5, 2), ("g", 9, 1)]);
+        assert_eq!(layout.runs[1].style.color, colors::indexed(1));
+    }
+
+    #[test]
+    fn wide_chars_get_their_own_run() {
+        let layout = grid("a漢b".as_bytes());
+        let texts: Vec<(&str, usize)> = layout.runs.iter().map(|r| (r.text.as_str(), r.col)).collect();
+        assert_eq!(texts, [("a", 0), ("漢", 1), ("b", 3)]);
+    }
+
+    #[test]
+    fn backgrounds_merge_and_inverse_swaps() {
+        let layout = grid(b"\x1b[44mabc\x1b[0m \x1b[7mx");
+        assert_eq!(layout.backgrounds.len(), 2);
+        assert_eq!((layout.backgrounds[0].col, layout.backgrounds[0].cells), (0, 3));
+        assert_eq!(layout.backgrounds[0].color, colors::indexed(4));
+        // Inverse: the default foreground becomes the background.
+        assert_eq!(layout.backgrounds[1].color, colors::foreground());
+        assert_eq!(layout.runs.last().unwrap().style.color, colors::background());
+    }
+
+    #[test]
+    fn block_cursor_inverts_its_glyph() {
+        let layout = grid(b"abc\x1b[1G");
+        let cursor = layout.cursor.as_ref().unwrap();
+        assert_eq!((cursor.row, cursor.col), (0, 0));
+        assert!(matches!(cursor.shape, CursorPaint::Block));
+        assert_eq!(layout.runs[0].text, "a");
+        assert_eq!(layout.runs[0].style.color, colors::background());
+        assert_eq!(layout.runs[1].text, "bc");
+    }
+}

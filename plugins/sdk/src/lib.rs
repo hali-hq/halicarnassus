@@ -13,7 +13,8 @@
 //!   slots that mount other panels, floating overlays);
 //! - **handles** events: clicks (as action strings you chose), input edits,
 //!   commands, timers;
-//! - reads app state and acts through the [`host`] module.
+//! - reads app state and acts through the [`host`] module;
+//! - with the user's approval, runs programs and terminals ([`process`]).
 //!
 //! ```ignore
 //! use hal_sdk::*;
@@ -49,6 +50,19 @@
 //! scripts or derive macros (serde included). Use [`json`] and
 //! [`persist!`] for state instead.
 
+//! ## Keeping state
+//!
+//! Three places, from shortest-lived to longest:
+//! - [`Plugin::save_state`] → [`Plugin::init`]: handed over on a clean hot
+//!   reload. A plugin that crashed can't run it, so its state is lost.
+//! - [`session`]: kept by the host in memory per plugin. Survives hot reloads
+//!   **and crashes** (write as you go, read back in `init`), but not quitting
+//!   the app. Use it for drafts, selections, open tabs, scroll positions.
+//!   `session::get`/`set` for strings, `session::load`/`save` for any
+//!   [`json::Persist`] type.
+//! - [`host::kv_get`]/[`host::kv_set`]: written to disk; survives restarts.
+//!   Use it for settings.
+
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
@@ -62,6 +76,8 @@ pub mod rt;
 
 mod el;
 pub mod json;
+pub mod process;
+pub mod session;
 pub mod util;
 
 pub use bindings::hal::plugin::host;
@@ -217,6 +233,15 @@ impl ManifestBuilder {
     /// Override a theme token, e.g. `.theme("accent", 0x7dd3fcff)`.
     pub fn theme(mut self, token: &str, rgba: u32) -> Self {
         self.0.theme.push((token.into(), rgba));
+        self
+    }
+    /// Ask for a power beyond the sandbox. The user approves it once for
+    /// your plugin. Known: `"process"` (run programs and terminals, see
+    /// [`process`]).
+    pub fn capability(mut self, capability: &str) -> Self {
+        if !self.0.capabilities.iter().any(|c| c == capability) {
+            self.0.capabilities.push(capability.into());
+        }
         self
     }
     pub fn build(self) -> Manifest {

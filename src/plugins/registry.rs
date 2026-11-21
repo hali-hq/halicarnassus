@@ -261,7 +261,7 @@ pub fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
     qualified.rsplit_once('/')
 }
 
-fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
+pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     let registry = cx.try_global::<PluginRegistry>()?;
     registry
         .active(plugin_id, cx.global::<UiConfig>())?
@@ -499,6 +499,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::RunCommand(id) => run_command(&id, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetPluginEnabled(id, enabled) => {
+                if !enabled {
+                    crate::processes::kill_plugin(&id);
+                    // Disabling is a fresh start; hot reloads and crashes aren't.
+                    super::session_store::clear(&id);
+                }
                 config::update(cx, |c| {
                     if enabled {
                         c.disabled.remove(&id);
@@ -514,6 +519,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 if let Err(err) = manager::merge_update(&id, cx) {
                     eprintln!("[plugins] {err}");
                 }
+            }
+            Effect::RequestCapability(capability) => {
+                let id = plugin_id.to_owned();
+                // Not while a plugin call or render is on the stack.
+                cx.defer(move |cx| crate::processes::request_approval(&id, &capability, cx));
             }
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {

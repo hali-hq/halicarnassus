@@ -3,54 +3,234 @@
 //! crashes. Output is kept in a per-process ring buffer addressed by absolute
 //! byte offsets.
 //!
-//! CONTRACT STUB: the signatures below are fixed (the host API and the native
-//! terminal element call them); the bodies are to be implemented.
+//! How it fits together:
+//!
+//! - [`Registry`] (in `registry.rs`) owns the processes, keyed by (plugin id,
+//!   process id). It doesn't need GPUI: reader threads append output to each
+//!   process's buffer and "poke" a notifier. The app has one global registry.
+//! - [`init`] installs a pump on the main thread. Pokes are coalesced (a
+//!   process pokes at most once until the pump looks at it, and the pump
+//!   waits a frame between rounds), then delivered as `process-output`,
+//!   `process-title` and `process-exited` host events to the owning plugin
+//!   only, and to native [`on_output`] listeners (the terminal element).
+//! - Every host function checks the "process" capability: the plugin's
+//!   manifest must ask for it and the user must have allowed it (asked once
+//!   per plugin id with an in-app card, saved in `ui.json`; see `grants.rs`).
 
-use gpui::App;
+pub mod grants;
+mod registry;
+mod ring;
 
-use crate::plugins::runtime::{HostState, t};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use futures::{StreamExt as _, channel::mpsc};
+use gpui::{App, Global};
+
+pub use grants::{CAPABILITY, grant, is_allowed, request_approval};
+pub use registry::{Key, Registry};
+
+use crate::plugins::{
+    registry as plugins,
+    runtime::{HostState, t},
+};
+
+/// The app's registry. Its notifier forwards to the pump [`init`] starts.
+pub fn global() -> &'static Registry {
+    static GLOBAL: OnceLock<Registry> = OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        Registry::new(std::sync::Arc::new(|key: &Key| {
+            if let Some(tx) = PUMP.lock().unwrap().as_ref() {
+                let _ = tx.unbounded_send(key.clone());
+            }
+        }))
+    })
+}
+
+static PUMP: Mutex<Option<mpsc::UnboundedSender<Key>>> = Mutex::new(None);
+
+/// About one frame: the most often a process's events are delivered.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// Start delivering process events on the main thread, and stop every
+/// process when the app quits. Call once at startup.
+pub fn init(cx: &mut App) {
+    if !cx.has_global::<Listeners>() {
+        cx.set_global(Listeners::default());
+    }
+    let (tx, mut rx) = mpsc::unbounded::<Key>();
+    *PUMP.lock().unwrap() = Some(tx);
+    cx.spawn(async move |cx| {
+        let mut delivered: HashMap<Key, Delivered> = HashMap::new();
+        while let Some(first) = rx.next().await {
+            let mut dirty: HashSet<Key> = HashSet::from([first]);
+            while let Ok(key) = rx.try_recv() {
+                dirty.insert(key);
+            }
+            cx.update(|cx| deliver(dirty, &mut delivered, cx));
+            cx.background_executor().timer(FRAME).await;
+        }
+    })
+    .detach();
+    cx.on_app_quit(|_| {
+        global().kill_all_blocking(Duration::from_millis(500));
+        async {}
+    })
+    .detach();
+}
+
+/// What the pump last told everyone about a process.
+#[derive(Default)]
+struct Delivered {
+    serial: u64,
+    end: u64,
+    title: String,
+    exited: bool,
+}
+
+fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mut App) {
+    let listeners: Vec<Rc<Listener>> = cx
+        .try_global::<Listeners>()
+        .map(|l| l.0.clone())
+        .unwrap_or_default();
+    let mut any = false;
+    for key in dirty {
+        // Read the state with no locks held while plugins run.
+        let Some(now) = global().take_status(&key) else {
+            delivered.remove(&key);
+            continue;
+        };
+        let last = delivered.entry(key.clone()).or_default();
+        if last.serial != now.serial {
+            *last = Delivered {
+                serial: now.serial,
+                ..Default::default()
+            };
+        }
+        let (plugin, id) = (&key.0, &key.1);
+        let mut events = Vec::new();
+        let grew = now.end > last.end;
+        let exited_now = now.exit.is_some() && !last.exited;
+        if grew {
+            events.push(t::HostEvent::ProcessOutput((id.clone(), now.end)));
+        }
+        if now.title != last.title {
+            events.push(t::HostEvent::ProcessTitle((id.clone(), now.title.clone())));
+        }
+        if let Some(code) = now.exit
+            && exited_now
+        {
+            events.push(t::HostEvent::ProcessExited((id.clone(), code)));
+        }
+        last.end = now.end;
+        last.title = now.title;
+        last.exited = now.exit.is_some();
+        if grew || exited_now {
+            for listener in &listeners {
+                listener(plugin, id, now.end, cx);
+            }
+        }
+        for event in events {
+            any = true;
+            // Only the owner hears about its processes. A crashed or unloaded
+            // plugin misses them; it re-reads with `processes()` after `init`.
+            let _ = plugins::call(plugin, cx, |p, s| p.call_on_host_event(s, &event));
+        }
+    }
+    if any {
+        plugins::bump_epoch(cx);
+    }
+}
+
+/// Stop every process `plugin` owns (it was disabled, reset or removed).
+pub fn kill_plugin(plugin: &str) {
+    global().kill_plugin(plugin);
+}
 
 // ---- Host API (called from src/plugins/host_api.rs) ---------------------------
 
+/// Whether this plugin may use processes. Asks the user the first time.
+fn gate(host: &mut HostState, ask: bool) -> Result<(), String> {
+    if !host.capabilities.iter().any(|c| c == CAPABILITY) {
+        return Err(format!(
+            "Processes need the \"{CAPABILITY}\" capability: add `.capability(\"{CAPABILITY}\")` to your manifest."
+        ));
+    }
+    match is_allowed(&host.plugin_id, CAPABILITY, host.app()) {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "The user declined to let this plugin run processes. They can allow it with `hal grant {} {CAPABILITY}`.",
+            host.plugin_id
+        )),
+        None => {
+            if ask {
+                host.effects
+                    .push(crate::plugins::runtime::Effect::RequestCapability(CAPABILITY.into()));
+            }
+            Err(format!(
+                "Waiting for the user to allow this plugin to run processes. Try again after the next \
+                 `plugins-changed` event (or `hal grant {} {CAPABILITY}`).",
+                host.plugin_id
+            ))
+        }
+    }
+}
+
 pub fn spawn(host: &mut HostState, id: String, opts: t::SpawnOptions) -> Result<(), String> {
-    let _ = (host, id, opts);
-    Err("processes are not implemented yet".into())
+    gate(host, true)?;
+    global().spawn(&host.plugin_id, &id, opts)
 }
 
 pub fn list(host: &mut HostState) -> Vec<t::ProcessInfo> {
-    let _ = host;
-    Vec::new()
+    if gate(host, false).is_err() {
+        return Vec::new();
+    }
+    global().list(&host.plugin_id)
 }
 
 pub fn info(host: &mut HostState, id: &str) -> Option<t::ProcessInfo> {
-    let _ = (host, id);
-    None
+    gate(host, false).ok()?;
+    global().info(&host.plugin_id, id)
 }
 
 pub fn read(host: &mut HostState, id: &str, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
-    let _ = (host, id, offset, max_bytes);
-    None
+    gate(host, false).ok()?;
+    let chunk = global().read(&host.plugin_id, id, offset, max_bytes as usize)?;
+    Some(t::ProcessReadResult {
+        data: chunk.data,
+        start: chunk.start,
+        end: chunk.end,
+    })
 }
 
 pub fn write(host: &mut HostState, id: &str, data: Vec<u8>) -> Result<(), String> {
-    let _ = (host, id, data);
-    Err("processes are not implemented yet".into())
+    gate(host, false)?;
+    global().write(&host.plugin_id, id, &data)
 }
 
 pub fn close_stdin(host: &mut HostState, id: &str) {
-    let _ = (host, id);
+    if gate(host, false).is_ok() {
+        global().close_stdin(&host.plugin_id, id);
+    }
 }
 
 pub fn resize(host: &mut HostState, id: &str, rows: u16, cols: u16) {
-    let _ = (host, id, rows, cols);
+    if gate(host, false).is_ok() {
+        global().resize(&host.plugin_id, id, rows, cols);
+    }
 }
 
 pub fn kill(host: &mut HostState, id: &str, signal: Option<i32>) {
-    let _ = (host, id, signal);
+    // No gate: stopping your own processes is always allowed.
+    global().kill(&host.plugin_id, id, signal);
 }
 
 pub fn forget(host: &mut HostState, id: &str) {
-    let _ = (host, id);
+    global().forget(&host.plugin_id, id);
 }
 
 // ---- Native seam (used by the terminal element, src/ui/terminal.rs) -----------
@@ -66,27 +246,34 @@ pub struct Chunk {
 }
 
 /// Whether `plugin` owns a process `id`, and whether it runs on a PTY.
-pub fn is_pty(plugin: &str, id: &str, cx: &App) -> Option<bool> {
-    let _ = (plugin, id, cx);
-    None
+pub fn is_pty(plugin: &str, id: &str, _cx: &App) -> Option<bool> {
+    global().is_pty(plugin, id)
 }
 
-pub fn read_native(plugin: &str, id: &str, offset: u64, max_bytes: usize, cx: &App) -> Option<Chunk> {
-    let _ = (plugin, id, offset, max_bytes, cx);
-    None
+pub fn read_native(plugin: &str, id: &str, offset: u64, max_bytes: usize, _cx: &App) -> Option<Chunk> {
+    global().read(plugin, id, offset, max_bytes)
 }
 
-pub fn write_native(plugin: &str, id: &str, data: &[u8], cx: &App) -> Result<(), String> {
-    let _ = (plugin, id, data, cx);
-    Err("processes are not implemented yet".into())
+pub fn write_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<(), String> {
+    global().write(plugin, id, data)
 }
 
-pub fn resize_native(plugin: &str, id: &str, rows: u16, cols: u16, cx: &App) {
-    let _ = (plugin, id, rows, cols, cx);
+pub fn resize_native(plugin: &str, id: &str, rows: u16, cols: u16, _cx: &App) {
+    global().resize(plugin, id, rows, cols);
 }
+
+type Listener = dyn Fn(&str, &str, u64, &mut App);
+
+#[derive(Default)]
+struct Listeners(Vec<Rc<Listener>>);
+
+impl Global for Listeners {}
 
 /// Called on the main thread whenever a process has new output, with
 /// (plugin, id, new end offset). Also fired (with the final offset) on exit.
 pub fn on_output(cx: &mut App, listener: impl Fn(&str, &str, u64, &mut App) + 'static) {
-    let _ = (cx, listener);
+    if !cx.has_global::<Listeners>() {
+        cx.set_global(Listeners::default());
+    }
+    cx.global_mut::<Listeners>().0.push(Rc::new(listener));
 }

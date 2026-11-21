@@ -1,6 +1,7 @@
 //! The window's root: the active layout plugin, a modal layer, and native
 //! fallbacks (a build splash, and a rescue screen when no layout runs) so
-//! the window is never blank, whatever state the plugins are in.
+//! the window is never blank, whatever state the plugins are in. Also the
+//! capability approval card (see src/processes/grants.rs).
 
 use std::collections::HashSet;
 
@@ -14,7 +15,10 @@ use super::{
     registry::{self, PluginRegistry, RenderEpoch},
     view::PluginView,
 };
-use crate::ui::{spinner, theme};
+use crate::{
+    processes::grants::{PendingApprovals, Question},
+    ui::{spinner, theme},
+};
 
 /// A panel shown over everything (`open-modal`).
 #[derive(Default)]
@@ -41,6 +45,7 @@ pub struct Root {
 impl Root {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.default_global::<Modal>();
+        cx.default_global::<PendingApprovals>();
         Root {
             layout: None,
             modal: None,
@@ -49,6 +54,7 @@ impl Root {
                 cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
+                cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
             ],
         }
     }
@@ -283,6 +289,76 @@ impl Root {
     }
 }
 
+/// "May this plugin run programs?" over everything, until answered (here or
+/// with `hal grant`/`hal revoke`). In-app rather than a native sheet, so the
+/// app can always quit and screenshots show it.
+fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
+    let answer = |allow: bool| {
+        let (plugin, capability) = (question.plugin.clone(), question.capability.clone());
+        move |cx: &mut App| crate::processes::grant(&plugin, &capability, allow, cx)
+    };
+    let what = if question.capability == crate::processes::CAPABILITY {
+        "run programs".to_owned()
+    } else {
+        format!("use “{}”", question.capability)
+    };
+    div()
+        .id("approval-layer")
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(viewport.width)
+        .h(viewport.height)
+        .occlude()
+        .bg(gpui::rgba(0x00000066))
+        .flex()
+        .justify_center()
+        .pt(viewport.height * 0.2)
+        .child(
+            div()
+                .id("approval")
+                .w(px(460.))
+                .h_auto()
+                .self_start()
+                .p_5()
+                .rounded_xl()
+                .bg(theme::surface_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("Allow “{}” to {what}?", question.name)),
+                )
+                .child(div().text_sm().text_color(theme::text_muted()).child(format!(
+                    "The plugin {} wants to start processes and terminals on this Mac, as you. \
+                     They can read and change your files like anything you run in a terminal. \
+                     Only allow plugins you trust.",
+                    question.plugin
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_faint())
+                        .child("You can change this later with `hal grant` or `hal revoke`."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(native_button("approval-deny", "Don't Allow", answer(false)))
+                        .child(native_button("approval-allow", "Allow", answer(true))),
+                ),
+        )
+        .into_any_element()
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -365,5 +441,11 @@ impl Render for Root {
             }))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
+            .children(
+                cx.global::<PendingApprovals>()
+                    .0
+                    .first()
+                    .map(|q| deferred(render_approval(q, viewport)).priority(5)),
+            )
     }
 }

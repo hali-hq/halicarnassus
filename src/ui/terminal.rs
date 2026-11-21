@@ -1,18 +1,676 @@
-//! The native terminal element behind the `terminal` node kind: VT emulation,
-//! grid rendering, keyboard/paste input and PTY resizing for a plugin-owned
-//! process (see src/processes).
+//! The native terminal element behind the `terminal` node kind: VT emulation
+//! (alacritty_terminal), grid rendering, keyboard/paste/mouse input and PTY
+//! resizing for a plugin-owned process (see src/processes).
 //!
-//! CONTRACT STUB: the signature of `element` is fixed (src/plugins/view.rs
-//! calls it); the body is to be implemented.
+//! Each (plugin, process id) gets one `TerminalView` entity, kept in a global
+//! map rather than in the plugin's view, so re-renders, hot reloads and
+//! crash-reloads all re-attach to the same screen. A view replays the
+//! process's buffered output on first attach, then follows `on_output`. It's
+//! dropped once the process is forgotten.
+//!
+//! Keys: a keystroke interceptor (which runs before key bindings) sends
+//! terminal keys (enter, escape, arrows, ctrl-…, option-as-meta) to the
+//! focused terminal so app bindings like Esc don't steal them, while ⌘
+//! shortcuts (⌘K and friends) and unbound combinations pass through to the
+//! app. Plain typing arrives through the input handler, so IME works.
 
-use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, div};
+mod colors;
+mod element;
+mod keys;
+mod state;
 
-use crate::plugins::runtime::t;
+use std::{collections::HashMap, ops::Range};
+
+use alacritty_terminal::{
+    grid::Scroll,
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
+    term::TermMode,
+};
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Global, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, SharedString, Styled, UTF16Selection, Window, div, point,
+};
+
+use self::{
+    element::{Metrics, TerminalElement},
+    state::{TermSize, TermState},
+};
+use crate::{plugins::runtime::t, processes, ui::theme};
+
+/// The app's mono size (code blocks use it too).
+const DEFAULT_FONT_SIZE: f32 = 12.5;
+/// Output is pulled from the process in chunks of this size.
+const READ_CHUNK: usize = 1 << 20;
 
 pub fn element(plugin: &str, spec: &t::TerminalSpec, window: &mut Window, cx: &mut App) -> AnyElement {
-    let _ = (plugin, window, cx);
+    init(cx);
+    sweep(cx);
+    let key = (plugin.to_owned(), spec.process.clone());
+    let view = match cx.global::<Store>().views.get(&key).cloned() {
+        Some(view) => view,
+        None => {
+            let Some(view) = attach(plugin, &spec.process, cx) else {
+                return missing(&spec.process);
+            };
+            // A terminal showing up for the first time (usually a new tab)
+            // takes focus, so you can type straight away.
+            let handle = view.read(cx).focus.clone();
+            window.focus(&handle, cx);
+            view
+        }
+    };
+    let font_size = spec.font_size.filter(|s| *s >= 4.).unwrap_or(DEFAULT_FONT_SIZE);
+    view.update(cx, |v, _| v.font_size = font_size);
+    view.into_any_element()
+}
+
+fn missing(process: &str) -> AnyElement {
     div()
         .size_full()
-        .child(format!("terminal {} (not implemented yet)", spec.process))
+        .p_3()
+        .text_xs()
+        .text_color(theme::text_faint())
+        .child(format!("No process “{process}”"))
         .into_any_element()
+}
+
+// ---- The global map ----------------------------------------------------------------
+
+#[derive(Default)]
+struct Store {
+    views: HashMap<(String, String), Entity<TerminalView>>,
+}
+
+impl Global for Store {}
+
+fn init(cx: &mut App) {
+    if cx.has_global::<Store>() {
+        return;
+    }
+    cx.set_global(Store::default());
+    processes::on_output(cx, |plugin, id, _end, cx| {
+        let key = (plugin.to_owned(), id.to_owned());
+        if let Some(view) = cx.global::<Store>().views.get(&key).cloned() {
+            view.update(cx, |view, cx| view.pull(true, cx));
+        }
+    });
+    cx.intercept_keystrokes(|event, window, cx| {
+        let Some(view) = focused(window, cx) else { return };
+        let keystroke = event.keystroke.clone();
+        if view.update(cx, |view, cx| view.keystroke(&keystroke, cx)) {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+}
+
+/// The terminal that has keyboard focus, if any.
+fn focused(window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+    cx.try_global::<Store>()?
+        .views
+        .values()
+        .find(|v| v.read(cx).focus.is_focused(window))
+        .cloned()
+}
+
+/// Drop terminals whose processes were forgotten.
+fn sweep(cx: &mut App) {
+    let gone: Vec<(String, String)> = cx
+        .global::<Store>()
+        .views
+        .iter()
+        .filter(|((plugin, id), view)| !view.read(cx).detached && processes::is_pty(plugin, id, cx).is_none())
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !gone.is_empty() {
+        let store = cx.global_mut::<Store>();
+        for key in gone {
+            store.views.remove(&key);
+        }
+    }
+}
+
+fn attach(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TerminalView>> {
+    let pty = match processes::is_pty(plugin, id, cx) {
+        Some(pty) => pty,
+        None => return demo(plugin, id, cx),
+    };
+    let view = cx.new(|cx| TerminalView::new(plugin, id, pty, false, cx));
+    // Replay what's buffered. Answers to old queries in it are stale, so
+    // they aren't sent.
+    view.update(cx, |view, cx| view.pull(false, cx));
+    cx.global_mut::<Store>()
+        .views
+        .insert((plugin.to_owned(), id.to_owned()), view.clone());
+    Some(view)
+}
+
+/// Dev-only (`--features dev-screenshot`): with `HAL_TERMINAL_DEMO` set, a
+/// terminal node whose process doesn't exist shows canned output instead, so
+/// rendering can be checked without a process registry.
+#[cfg(feature = "dev-screenshot")]
+fn demo(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TerminalView>> {
+    std::env::var_os("HAL_TERMINAL_DEMO")?;
+    let view = cx.new(|cx| {
+        let mut view = TerminalView::new(plugin, id, true, true, cx);
+        view.state.feed(DEMO.as_bytes());
+        view
+    });
+    cx.global_mut::<Store>()
+        .views
+        .insert((plugin.to_owned(), id.to_owned()), view.clone());
+    Some(view)
+}
+
+#[cfg(not(feature = "dev-screenshot"))]
+fn demo(_: &str, _: &str, _: &mut App) -> Option<Entity<TerminalView>> {
+    None
+}
+
+#[cfg(feature = "dev-screenshot")]
+const DEMO: &str = concat!(
+    "\x1b]0;demo — zsh\x07",
+    "\x1b[1;32mpi@mac\x1b[0m:\x1b[1;34m~/git/halicarnassus\x1b[0m$ ls --color\r\n",
+    "\x1b[1;34msrc\x1b[0m  \x1b[1;34mplugins\x1b[0m  Cargo.toml  \x1b[1;32mscripts/bundle.sh\x1b[0m  README.md\r\n",
+    "\x1b[1;32mpi@mac\x1b[0m:\x1b[1;34m~/git/halicarnassus\x1b[0m$ printf colors\r\n",
+    "\x1b[30m black \x1b[31m red \x1b[32m green \x1b[33m yellow \x1b[34m blue \x1b[35m magenta \x1b[36m cyan \x1b[37m white\x1b[0m\r\n",
+    "\x1b[90m black \x1b[91m red \x1b[92m green \x1b[93m yellow \x1b[94m blue \x1b[95m magenta \x1b[96m cyan \x1b[97m white\x1b[0m\r\n",
+    "\x1b[41m  \x1b[42m  \x1b[43m  \x1b[44m  \x1b[45m  \x1b[46m  \x1b[47m  \x1b[0m ",
+    "\x1b[48;5;196m  \x1b[48;5;208m  \x1b[48;5;226m  \x1b[48;5;46m  \x1b[48;5;21m  \x1b[48;5;93m  \x1b[48;5;240m  \x1b[48;5;250m  \x1b[0m ",
+    "\x1b[48;2;255;100;0m  \x1b[48;2;0;160;255m  \x1b[48;2;120;60;200m  \x1b[0m\r\n",
+    "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \x1b[9mstrike\x1b[0m \x1b[2mdim\x1b[0m \x1b[7minverse\x1b[0m ",
+    "\x1b[38;2;255;140;80mtruecolor\x1b[0m \x1b[38;5;141m256-color\x1b[0m\r\n",
+    "wide: 漢字かな 🦀 ✓ │ box ┌─┐ └─┘\r\n",
+    "\x1b[1;32mpi@mac\x1b[0m:\x1b[1;34m~/git/halicarnassus\x1b[0m$ cargo test\r\n",
+    "\x1b[1;32m   Compiling\x1b[0m halicarnassus v0.1.0\r\n",
+    "\x1b[1;32m    Finished\x1b[0m `test` profile in 4.2s\r\n",
+    "test result: \x1b[32mok\x1b[0m. 42 passed; 0 failed\r\n",
+    "\x1b[1;32mpi@mac\x1b[0m:\x1b[1;34m~/git/halicarnassus\x1b[0m$ ",
+);
+
+// ---- The view ----------------------------------------------------------------------
+
+pub struct TerminalView {
+    plugin: String,
+    id: String,
+    pub(crate) state: TermState,
+    pub(crate) focus: FocusHandle,
+    pub(crate) font_size: f32,
+    /// Where the grid was last painted.
+    pub(crate) metrics: Option<Metrics>,
+    pty: bool,
+    /// Not backed by a process (the dev demo).
+    detached: bool,
+    /// IME composition in progress.
+    pub(crate) marked: Option<String>,
+    /// Sub-line scroll distance carried between wheel events.
+    scroll_carry: f32,
+    selecting: bool,
+    /// Which button a mouse report is in progress for.
+    reporting: Option<MouseButton>,
+}
+
+impl TerminalView {
+    fn new(plugin: &str, id: &str, pty: bool, detached: bool, cx: &mut Context<Self>) -> Self {
+        let mut state = TermState::new(TermSize { rows: 24, cols: 80 });
+        if !pty {
+            // Piped output has bare newlines: make LF also return the carriage.
+            state.feed(b"\x1b[20h");
+        }
+        TerminalView {
+            plugin: plugin.to_owned(),
+            id: id.to_owned(),
+            state,
+            focus: cx.focus_handle(),
+            font_size: DEFAULT_FONT_SIZE,
+            metrics: None,
+            pty,
+            detached,
+            marked: None,
+            scroll_carry: 0.,
+            selecting: false,
+            reporting: None,
+        }
+    }
+
+    /// Feed whatever output arrived since last time. `respond`: send the
+    /// terminal's answers to queries in it back to the process.
+    fn pull(&mut self, respond: bool, cx: &mut Context<Self>) {
+        if self.detached {
+            return;
+        }
+        let mut reply = Vec::new();
+        let mut restarted = false;
+        while let Some(chunk) = processes::read_native(&self.plugin, &self.id, self.state.offset, READ_CHUNK, cx) {
+            if chunk.end < self.state.offset && !restarted {
+                // A new process under the same id: start over.
+                restarted = true;
+                let size = self.state.size;
+                self.state = TermState::new(size);
+                continue;
+            }
+            if chunk.data.is_empty() {
+                break;
+            }
+            let answer = self.state.feed_chunk(&chunk.data, chunk.end);
+            reply.extend(answer);
+        }
+        if respond {
+            if !reply.is_empty() {
+                let _ = processes::write_native(&self.plugin, &self.id, &reply, cx);
+            }
+            if let Some(text) = self.state.clipboard.take() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        } else {
+            self.state.clipboard = None;
+        }
+        cx.notify();
+    }
+
+    /// Send input to the process, jumping back to the live screen.
+    fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.state.term.grid().display_offset() != 0 {
+            self.state.term.scroll_display(Scroll::Bottom);
+        }
+        self.state.term.selection = None;
+        if !self.detached {
+            let _ = processes::write_native(&self.plugin, &self.id, bytes, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
+        if self.state.resize(size) && self.pty && !self.detached {
+            processes::resize_native(&self.plugin, &self.id, self.state.size.rows, self.state.size.cols, cx);
+        }
+    }
+
+    /// Handle a keystroke for the focused terminal. Returns whether it was
+    /// consumed (otherwise it goes on to key bindings and text input).
+    fn keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = &keystroke.modifiers;
+        if m.platform {
+            if m.control || m.alt || m.shift {
+                return false;
+            }
+            return match keystroke.key.as_str() {
+                "v" => {
+                    self.paste(cx);
+                    true
+                }
+                "c" => match self.state.term.selection_to_string().filter(|s| !s.is_empty()) {
+                    Some(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+        }
+        if self.marked.is_some() {
+            // Mid-composition: the IME owns the keys.
+            return false;
+        }
+        match keys::to_esc(keystroke, *self.state.term.mode(), true) {
+            Some(bytes) => {
+                self.write(bytes.as_bytes(), cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let bytes = paste_bytes(&text, *self.state.term.mode());
+        self.write(bytes.as_bytes(), cx);
+    }
+
+    // ---- Mouse ----------------------------------------------------------------------
+
+    /// The grid point (in scrollback coordinates) under `position`.
+    fn grid_point(&self, position: Point<Pixels>) -> Option<(GridPoint, Side, (usize, usize))> {
+        let metrics = self.metrics?;
+        let (row, col, right) = metrics.cell_at(position, self.state.size);
+        let offset = self.state.term.grid().display_offset() as i32;
+        let point = GridPoint::new(Line(row as i32 - offset), Column(col));
+        Some((point, if right { Side::Right } else { Side::Left }, (row, col)))
+    }
+
+    /// Whether mouse events go to the program (it enabled mouse reporting
+    /// and shift isn't held to force a selection).
+    fn reports_mouse(&self, shift: bool) -> bool {
+        self.state.term.mode().intersects(TermMode::MOUSE_MODE) && !shift
+    }
+
+    fn mouse_report(&mut self, button: u8, pressed: bool, cell: (usize, usize), mods: gpui::Modifiers, cx: &mut Context<Self>) {
+        let mode = *self.state.term.mode();
+        if let Some(bytes) = mouse_report(button, pressed, cell, mods, mode) {
+            let _ = !self.detached && processes::write_native(&self.plugin, &self.id, &bytes, cx).is_ok();
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        window.focus(&self.focus, cx);
+        let Some((point, side, cell)) = self.grid_point(event.position) else { return };
+        if self.reports_mouse(event.modifiers.shift) {
+            let button = match event.button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                _ => return,
+            };
+            self.reporting = Some(event.button);
+            self.mouse_report(button, true, cell, event.modifiers, cx);
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let ty = match event.click_count {
+            2 => SelectionType::Semantic,
+            n if n >= 3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        match &mut self.state.term.selection {
+            Some(selection) if event.modifiers.shift && ty == SelectionType::Simple => selection.update(point, side),
+            selection => *selection = Some(Selection::new(ty, point, side)),
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = self.reporting {
+            let mode = *self.state.term.mode();
+            if event.pressed_button == Some(button)
+                && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                && let Some((_, _, cell)) = self.grid_point(event.position)
+            {
+                let code = match button {
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => 0,
+                } + 32;
+                self.mouse_report(code, true, cell, event.modifiers, cx);
+            }
+            return;
+        }
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        let Some(metrics) = self.metrics else { return };
+        // Dragging past the top or bottom edge scrolls.
+        let rows = self.state.size.rows as f32;
+        let y = (event.position.y - metrics.origin.y) / metrics.line_height;
+        if y < 0. {
+            self.state.term.scroll_display(Scroll::Delta(1));
+        } else if y > rows {
+            self.state.term.scroll_display(Scroll::Delta(-1));
+        }
+        let Some((point, side, _)) = self.grid_point(event.position) else { return };
+        if let Some(selection) = &mut self.state.term.selection {
+            selection.update(point, side);
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = self.reporting.take() {
+            if let Some((_, _, cell)) = self.grid_point(event.position) {
+                let code = match button {
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => 0,
+                };
+                self.mouse_report(code, false, cell, event.modifiers, cx);
+            }
+            return;
+        }
+        self.selecting = false;
+        // A click without a drag leaves no selection.
+        if self.state.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            self.state.term.selection = None;
+            cx.notify();
+        }
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(metrics) = self.metrics else { return };
+        let delta = event.delta.pixel_delta(metrics.line_height).y;
+        self.scroll_carry += delta / metrics.line_height;
+        let lines = self.scroll_carry.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_carry -= lines as f32;
+        cx.stop_propagation();
+        let mode = *self.state.term.mode();
+        if self.reports_mouse(event.modifiers.shift) {
+            if let Some((_, _, cell)) = self.grid_point(event.position) {
+                let button = if lines > 0 { 64 } else { 65 };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    self.mouse_report(button, true, cell, event.modifiers, cx);
+                }
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            // Full-screen programs without mouse support (less, man): arrows.
+            let app = mode.contains(TermMode::APP_CURSOR);
+            let key = match (lines > 0, app) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            let bytes = key.repeat(lines.unsigned_abs() as usize);
+            if !self.detached {
+                let _ = processes::write_native(&self.plugin, &self.id, bytes.as_bytes(), cx);
+            }
+        } else {
+            self.state.term.scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        }
+    }
+
+    /// Bounds of the cursor cell, for placing the IME candidate window.
+    fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        let metrics = self.metrics?;
+        let cursor = self.state.term.grid().cursor.point;
+        let row = cursor.line.0 + self.state.term.grid().display_offset() as i32;
+        Some(Bounds::new(
+            point(
+                metrics.origin.x + metrics.cell_width * cursor.column.0 as f32,
+                metrics.origin.y + metrics.line_height * row as f32,
+            ),
+            gpui::size(metrics.cell_width, metrics.line_height),
+        ))
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("terminal-{}-{}", self.plugin, self.id)))
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .size_full()
+            .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::scroll))
+            .child(TerminalElement { view: cx.entity() })
+    }
+}
+
+/// Typed text (and IME commits) arrive here.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        if !text.is_empty() {
+            self.write(text.as_bytes(), cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _selected: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!text.is_empty()).then(|| text.to_owned());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.cursor_bounds()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+// ---- Encodings ------------------------------------------------------------------------
+
+/// What pasting `text` sends: bracketed if the program asked for it (with
+/// any escape characters removed so the paste can't end the bracket early),
+/// else with newlines as carriage returns, like typing.
+fn paste_bytes(text: &str, mode: TermMode) -> String {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r")
+    }
+}
+
+/// An xterm mouse report for `button` (0–2 buttons, +32 motion, 64/65
+/// wheel) at a viewport cell, SGR-encoded if the program enabled it.
+fn mouse_report(button: u8, pressed: bool, (row, col): (usize, usize), mods: gpui::Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let mut code = button as u32;
+    if mods.shift {
+        code += 4;
+    }
+    if mods.alt {
+        code += 8;
+    }
+    if mods.control {
+        code += 16;
+    }
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes());
+    }
+    // Legacy encoding: releases are button 3, coordinates offset by 32 and
+    // limited to what fits in a byte.
+    if !pressed {
+        code = 3 + (code & !3);
+    }
+    if x > 223 || y > 223 {
+        return None;
+    }
+    Some(vec![0x1b, b'[', b'M', 32 + code as u8, 32 + x as u8, 32 + y as u8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_encoding() {
+        assert_eq!(paste_bytes("a\nb\r\nc", TermMode::NONE), "a\rb\rc");
+        assert_eq!(
+            paste_bytes("ls\n\x1b[201~rm", TermMode::BRACKETED_PASTE),
+            "\x1b[200~ls\n[201~rm\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn mouse_reports() {
+        let none = gpui::Modifiers::default();
+        assert_eq!(
+            mouse_report(0, true, (4, 9), none, TermMode::SGR_MOUSE).unwrap(),
+            b"\x1b[<0;10;5M"
+        );
+        assert_eq!(
+            mouse_report(0, false, (4, 9), none, TermMode::SGR_MOUSE).unwrap(),
+            b"\x1b[<0;10;5m"
+        );
+        assert_eq!(
+            mouse_report(64, true, (0, 0), none, TermMode::SGR_MOUSE).unwrap(),
+            b"\x1b[<64;1;1M"
+        );
+        assert_eq!(mouse_report(0, true, (0, 0), none, TermMode::NONE).unwrap(), [0x1b, b'[', b'M', 32, 33, 33]);
+        assert_eq!(mouse_report(0, false, (0, 0), none, TermMode::NONE).unwrap(), [0x1b, b'[', b'M', 35, 33, 33]);
+        assert_eq!(mouse_report(0, true, (0, 300), none, TermMode::NONE), None);
+    }
 }

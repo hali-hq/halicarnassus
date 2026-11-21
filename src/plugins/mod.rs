@@ -94,6 +94,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
+    crate::processes::init(cx);
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);

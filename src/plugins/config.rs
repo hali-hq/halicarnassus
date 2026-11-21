@@ -1,5 +1,5 @@
 //! User choices about the plugin UI: the active layout, which panel goes in
-//! which region, and disabled plugins. Saved to `ui.json` in the data dir.
+//! which region, disabled plugins, and capabilities the user allowed or declined. Saved to `ui.json` in the data dir.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +19,10 @@ pub struct UiConfig {
     /// Plugin ids the user switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Plugin id → capability ("process") → whether the user allowed it.
+    /// Missing: not asked yet.
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
 impl Global for UiConfig {}

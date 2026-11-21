@@ -18,6 +18,13 @@
 //! - `HAL_APPROVE_AT="8"`, `HAL_INTERRUPT_AT="6"`, `HAL_EXPAND_TOOLS_AT="10"`
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
+//!   characters as typed, `{keystroke}` in GPUI notation for special keys
+//!   (no commas, they separate steps)
+//! - `HAL_CRASH="8:hal.terminal"`    make a plugin behave as if it had trapped
+//! - `HAL_RELOAD="10:hal.terminal"`  reload a plugin (the error box's Reload button)
+//! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process")
+//!   without the approval card (see src/processes/grants.rs)
 
 use std::time::Duration;
 
@@ -79,6 +86,9 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
     };
     timed("HAL_SCREENSHOTS", &|path| Some(Step::Screenshot(path)));
     timed("HAL_RUN", &|command| Some(Step::Command(command)));
+    timed("HAL_KEYS", &|keys| Some(Step::Keys(keys)));
+    timed("HAL_CRASH", &|id| Some(Step::Crash(id)));
+    timed("HAL_RELOAD", &|id| Some(Step::Reload(id)));
     timed("HAL_CUSTOMIZE", &|id| Some(Step::Customize(id)));
     timed("HAL_CREATE", &|spec| {
         let (name, idea) = spec.split_once('|')?;
@@ -131,6 +141,9 @@ enum Step {
     Screenshot(String),
     Command(String),
     Input(String, String, String),
+    Keys(String),
+    Crash(String),
+    Reload(String),
     Customize(String),
     InstallToolchain,
     Create(String, String),
@@ -147,6 +160,21 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Input(plugin, input, text) => {
             cx.update(|cx| plugins::inputs::set_text(&plugin, &input, &text, cx))
         }
+        Step::Keys(spec) => {
+            let any: gpui::AnyWindowHandle = window.into();
+            let _ = any.update(cx, |_, window, cx| {
+                for keystroke in parse_keys(&spec) {
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+            });
+        }
+        Step::Crash(id) => cx.update(|cx| {
+            if let Some(instance) = plugins::registry::instance(&id, cx) {
+                instance.borrow_mut().dev_poison();
+                plugins::registry::bump_epoch(cx);
+            }
+        }),
+        Step::Reload(id) => cx.update(|cx| plugins::manager::reload_by_id(&id, cx)),
         Step::InstallToolchain => cx.update(plugins::toolchain::install),
         Step::Customize(id) => cx.update(|cx| plugins::manager::customize(&id, cx)),
         Step::Create(name, idea) => cx.update(|cx| plugins::manager::create(&name, &idea, cx)),
@@ -161,6 +189,31 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Interrupt => cx.update(|cx| with_active(cx, |t, cx| t.interrupt(cx))),
         Step::Exit => cx.update(|cx| cx.quit()),
     }
+}
+
+/// `HAL_KEYS` syntax: plain characters, or `{cmd-k}`-style keystrokes.
+fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
+    let mut out = Vec::new();
+    let mut chars = spec.chars();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
+            let name: &'static str = name.leak(); // dev-only; parse wants 'static
+            let parsed = gpui::Keystroke::parse(name).map_err(|e| e.to_string());
+            match parsed {
+                Ok(k) => out.push(k),
+                Err(err) => eprintln!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),
+            }
+            continue;
+        }
+        let key = if c == ' ' { "space".to_owned() } else { c.to_lowercase().collect() };
+        out.push(gpui::Keystroke {
+            modifiers: gpui::Modifiers { shift: c.is_uppercase(), ..Default::default() },
+            key,
+            key_char: Some(c.to_string()),
+        });
+    }
+    out
 }
 
 #[cfg(feature = "dev-screenshot")]
