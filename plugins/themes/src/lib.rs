@@ -9,6 +9,11 @@
 use hal_sdk::*;
 
 const THEME_KEY: &str = "theme";
+const GLASS_KEY: &str = "glass-level";
+
+/// How see-through Glass is: (name, `app-bg` opacity), from frosted to clear.
+const GLASS_LEVELS: [(&str, u8); 4] = [("Frosted", 0xe0), ("Smoky", 0xbe), ("Clear", 0x96), ("Crystal", 0x6c)];
+const GLASS_DEFAULT: usize = 1;
 
 struct Theme {
     id: &'static str,
@@ -148,13 +153,60 @@ fn find(id: &str) -> Option<&'static Theme> {
 #[derive(Default)]
 struct Themes {
     current: String,
+    /// Index into `GLASS_LEVELS`.
+    glass_level: usize,
 }
 
 impl Themes {
     fn apply(&mut self, id: &str) {
         let Some(theme) = find(id) else { return };
         self.current = theme.id.to_owned();
-        host::set_theme(&theme.tokens.iter().map(|&(token, rgba)| (token.to_owned(), rgba)).collect::<Vec<_>>());
+        let alpha = GLASS_LEVELS[self.glass_level.min(GLASS_LEVELS.len() - 1)].1;
+        let tokens: Vec<(String, u32)> = theme
+            .tokens
+            .iter()
+            .map(|&(token, rgba)| match (theme.id, token) {
+                // Glass: the background's opacity is the see-through setting.
+                ("glass", "app-bg") => (token.to_owned(), (rgba & 0xffff_ff00) | alpha as u32),
+                _ => (token.to_owned(), rgba),
+            })
+            .collect();
+        host::set_theme(&tokens);
+    }
+
+    /// Set Glass's see-through level (and switch to Glass, if it isn't on).
+    fn set_glass_level(&mut self, level: usize) {
+        self.glass_level = level.min(GLASS_LEVELS.len() - 1);
+        host::kv_set(GLASS_KEY, Some(&self.glass_level.to_string()));
+        self.pick("glass");
+    }
+
+    /// "See-through" under the Glass card: one button per level.
+    fn glass_levels(&self) -> El {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .pl(8.)
+            .child(text("See-through").text_xs().text_color("text-muted"))
+            .child(
+                div().flex_row().p(2.).gap(2.).rounded(8.).bg("surface").border(1.).border_color("border").children(
+                    GLASS_LEVELS.iter().enumerate().map(|(ix, (name, _))| {
+                        let on = ix == self.glass_level;
+                        div()
+                            .px(10.)
+                            .py(3.)
+                            .rounded(6.)
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(if on { "text" } else { "text-muted" })
+                            .when(on, |d| d.bg("surface-raised").medium())
+                            .when(!on, |d| d.hover(|s| s.bg("surface-hover")))
+                            .on_click(action("glass-level", ix))
+                            .child(name.to_string())
+                    }),
+                ),
+            )
     }
 
     fn pick(&mut self, id: &str) {
@@ -238,15 +290,21 @@ impl Themes {
 impl Plugin for Themes {
     fn manifest(&self) -> Manifest {
         let mut m = manifest("hal.themes", "Themes")
-            .description("Color themes: Dark, Light and OLED Black. ⌘K → Theme")
+            .description("Color themes: Dark, Light, OLED Black and Glass. ⌘K → Theme")
             .panel("themes", "Themes");
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
         }
-        m.build()
+        m.command("glass-clearer", "Glass: more see-through", None)
+            .command("glass-frostier", "Glass: less see-through", None)
+            .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        self.glass_level = host::kv_get(GLASS_KEY)
+            .and_then(|s| s.parse().ok())
+            .filter(|l| *l < GLASS_LEVELS.len())
+            .unwrap_or(GLASS_DEFAULT);
         let saved = host::kv_get(THEME_KEY).unwrap_or_default();
         self.apply(if find(&saved).is_some() { &saved } else { "dark" });
     }
@@ -259,15 +317,22 @@ impl Plugin for Themes {
             .gap(8.)
             .scroll_y()
             .child(text("Theme").text_xs().semibold().text_color("text-faint"))
-            .children(THEMES.iter().map(|t| self.card(t)))
+            .children(THEMES.iter().flat_map(|t| {
+                let levels = (t.id == "glass" && self.current == "glass").then(|| self.glass_levels());
+                std::iter::once(self.card(t)).chain(levels)
+            }))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Command(id) if id == "glass-clearer" => self.set_glass_level(self.glass_level + 1),
+            UiEvent::Command(id) if id == "glass-frostier" => self.set_glass_level(self.glass_level.saturating_sub(1)),
             UiEvent::Command(id) => self.pick(&id),
             UiEvent::Action(a) => {
                 if let Some(id) = a.strip_prefix("pick:") {
                     self.pick(id);
+                } else if let Some(level) = a.strip_prefix("glass-level:").and_then(|l| l.parse().ok()) {
+                    self.set_glass_level(level);
                 }
             }
             _ => {}

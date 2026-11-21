@@ -667,6 +667,15 @@ impl Tiling {
             self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
             self.menu = None;
         }
+        // Frosted: the app behind it blurs, all but the card.
+        host::backdrop_blur(
+            GHOST_GLASS,
+            Some(&BackdropSpec {
+                radius: GHOST_RADIUS,
+                rim: Some(faded("accent", 0.7)),
+                cutout: Some(GHOST_CARD.to_owned()),
+            }),
+        );
         host::set_input_text(GHOST_INPUT, "");
         host::set_timer(30, "tile-focus-ghost");
         host::set_timer(250, "tile-focus-ghost:again");
@@ -1208,12 +1217,10 @@ impl Tiling {
             )
     }
 
-    /// ⌘P's ghost: a pane of glass where the new pane would go (a faint
-    /// tint, a rim catching the light along the top), with what the keys do
-    /// on a frosted card, and a field nobody sees that takes them. There's
-    /// no backdrop blur to draw with, so the glass is tint and highlights.
+    /// ⌘P's ghost: a pane of frosted glass where the new pane would go (the
+    /// host blurs the app behind it), with what the keys do on a card that
+    /// stays sharp, and a field nobody sees that takes them.
     fn ghost() -> El {
-        const RADIUS: f32 = 14.;
         let key = |k: &str, what: &str| {
             div()
                 .flex_row()
@@ -1238,6 +1245,7 @@ impl Tiling {
                 .child(text(what.to_owned()).text_xs().text_color("text-muted"))
         };
         let card = div()
+            .id(GHOST_CARD)
             .relative()
             .flex_col()
             .gap(12.)
@@ -1269,21 +1277,16 @@ impl Tiling {
         // Inset a little, so it floats over the panes rather than replacing them.
         div().p(6.).child(
             div()
+                .id(GHOST_GLASS)
                 .relative()
                 .size_full()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .rounded(RADIUS)
-                .bg(faded("accent", 0.09))
-                .border_1()
-                .border_color(faded("accent", 0.55))
-                // No shadow: GPUI draws it under the box, so it would show
-                // through the glass as a dark wash.
-                // Light along the top edge, clear of the rounded corners.
-                .child(div().absolute().top(0.).left(RADIUS).right(RADIUS).h(1.).bg(faded("text", 0.35)))
-                // And a fainter sheen just under it.
-                .child(div().absolute().top(1.).left(RADIUS * 2.).right(RADIUS * 2.).h(1.).bg(faded("text", 0.08)))
+                .rounded(GHOST_RADIUS)
+                // The host frosts this box (`backdrop-blur` in `new_pane`) and
+                // draws its rim; the tint shows through the frost as a hue.
+                .bg(faded("accent", 0.16))
                 .child(card)
                 .child(
                     div().size(0.).overflow_hidden().opacity(0.).child(
@@ -1563,6 +1566,11 @@ fn focus_soon(pane: u32) {
 
 /// The field that takes the keys while ⌘P's ghost is about.
 const GHOST_INPUT: &str = "tile-ghost";
+/// The ghost's glass (the host blurs what's behind it), and its card, which
+/// stays sharp.
+const GHOST_GLASS: &str = "tile-ghost-glass";
+const GHOST_CARD: &str = "tile-ghost-card";
+const GHOST_RADIUS: f32 = 14.;
 
 /// The id of pane `pane`'s picker field.
 fn filter_id(pane: u32) -> String {

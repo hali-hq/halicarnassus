@@ -1,6 +1,8 @@
 //! Native UI primitives the plugin host renders with. Everything above this
 //! level (layouts, panels) is drawn by plugins.
 
+#[cfg(target_os = "macos")]
+pub mod backdrop;
 pub mod file_view;
 pub mod icons;
 pub mod markdown;

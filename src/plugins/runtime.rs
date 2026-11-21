@@ -101,6 +101,8 @@ pub enum Effect {
     FileViewScroll(u32, u64),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
+    /// `backdrop-blur`: (node id, the glass, or none to stop).
+    BackdropBlur(String, Option<t::BackdropSpec>),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
     /// Stop showing a reference.

@@ -705,6 +705,19 @@ interface types {
         found: list<string>,
     }
 
+    // ---- Glass -----------------------------------------------------------------
+
+    /// Frosted glass behind one of your nodes (`backdrop-blur`).
+    record backdrop-spec {
+        /// Corner radius, in px.
+        radius: f32,
+        /// A 1px rim around it, drawn above the blur.
+        rim: option<color>,
+        /// The id of a node inside it to leave sharp (text, a card): the blur
+        /// goes around it.
+        cutout: option<string>,
+    }
+
     // ---- Processes -------------------------------------------------------------
 
     record spawn-options {
@@ -783,7 +796,7 @@ interface host {
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
-        file-info, reference, placement, view-entry, catalog-entry, catalog-item,
+        file-info, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
     };
 
     log: func(message: string);
@@ -998,6 +1011,11 @@ interface host {
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.
     scroll-to-child: func(id: string, child: u32);
+    /// Blur what the window shows behind your node `id` (a box with that id),
+    /// like frosted glass, whenever it's on screen; `none` stops. Anything
+    /// drawn inside the node is blurred too, except the `cutout`. The glass
+    /// takes no clicks: they go to what's under it.
+    backdrop-blur: func(id: string, spec: option<backdrop-spec>);
     file-close: func(handle: u32);
 }
 

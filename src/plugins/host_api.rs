@@ -529,6 +529,9 @@ impl Host for HostState {
     fn file_view_scroll(&mut self, handle: u32, line: u64) {
         crate::textfiles::scroll(self, handle, line)
     }
+    fn backdrop_blur(&mut self, id: String, spec: Option<t::BackdropSpec>) {
+        self.effects.push(Effect::BackdropBlur(id, spec));
+    }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
     }
