@@ -241,6 +241,11 @@ impl Instance {
         self.poisoned.as_deref()
     }
 
+    /// Scripted tests (`HAL_CRASH`): act as if the plugin had trapped.
+    pub fn dev_poison(&mut self) {
+        self.poisoned = Some("Simulated crash (HAL_CRASH)".into());
+    }
+
     /// Call into the plugin. Effects it requested are left in `state().effects`.
     pub fn call<R>(
         &mut self,

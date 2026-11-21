@@ -261,7 +261,7 @@ pub fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
     qualified.rsplit_once('/')
 }
 
-fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
+pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     let registry = cx.try_global::<PluginRegistry>()?;
     registry
         .active(plugin_id, cx.global::<UiConfig>())?
