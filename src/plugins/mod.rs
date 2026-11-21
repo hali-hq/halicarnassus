@@ -8,6 +8,7 @@
 //! - `view`: turning a plugin's nodes into GPUI elements
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, native fallbacks)
+//! - `session_store`: per-plugin state that survives reloads and crashes
 //! - `config`: the user's layout/region/disabled choices
 //! - `upstream`: merging app updates into the user's copies of built-ins
 //! - `skill`: the Claude Code skill that teaches threads to change the app
@@ -21,6 +22,7 @@ pub mod manager;
 pub mod registry;
 pub mod root;
 pub mod runtime;
+pub mod session_store;
 pub mod skill;
 pub mod toolchain;
 pub mod upstream;

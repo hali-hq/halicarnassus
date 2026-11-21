@@ -369,6 +369,48 @@ impl Host for HostState {
         };
         self.kv_dirty = true;
     }
+
+    // ---- Session state (src/plugins/session_store.rs) ----------------------------
+
+    fn state_get(&mut self, key: String) -> Option<String> {
+        super::session_store::get(&self.plugin_id, &key)
+    }
+    fn state_set(&mut self, key: String, value: Option<String>) {
+        super::session_store::set(&self.plugin_id, key, value);
+    }
+    fn state_keys(&mut self) -> Vec<String> {
+        super::session_store::keys(&self.plugin_id)
+    }
+
+    // ---- Processes (src/processes) -------------------------------------------------
+
+    fn process_spawn(&mut self, id: String, opts: t::SpawnOptions) -> Result<(), String> {
+        crate::processes::spawn(self, id, opts)
+    }
+    fn processes(&mut self) -> Vec<t::ProcessInfo> {
+        crate::processes::list(self)
+    }
+    fn process(&mut self, id: String) -> Option<t::ProcessInfo> {
+        crate::processes::info(self, &id)
+    }
+    fn process_read(&mut self, id: String, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
+        crate::processes::read(self, &id, offset, max_bytes)
+    }
+    fn process_write(&mut self, id: String, data: Vec<u8>) -> Result<(), String> {
+        crate::processes::write(self, &id, data)
+    }
+    fn process_close_stdin(&mut self, id: String) {
+        crate::processes::close_stdin(self, &id)
+    }
+    fn process_resize(&mut self, id: String, rows: u16, cols: u16) {
+        crate::processes::resize(self, &id, rows, cols)
+    }
+    fn process_kill(&mut self, id: String, signal: Option<i32>) {
+        crate::processes::kill(self, &id, signal)
+    }
+    fn process_forget(&mut self, id: String) {
+        crate::processes::forget(self, &id)
+    }
 }
 
 // ---- Conversions ---------------------------------------------------------------------

@@ -172,6 +172,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         layouts: Vec::new(),
         commands: Vec::new(),
         theme: Vec::new(),
+        capabilities: Vec::new(),
     })
 }
 

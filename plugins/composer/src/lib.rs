@@ -281,6 +281,7 @@ impl Composer {
                 if let Some((thread, _)) = self.menu.take() {
                     let model = (!arg.is_empty() && arg != "default").then_some(arg);
                     host::set_model(&thread, model);
+                    pin_effort(&thread);
                 }
             }
             "effort" => {
@@ -369,6 +370,7 @@ impl Composer {
         st.completion = None;
         st.dismissed = None;
         st.hovered_attachment = None;
+        pin_effort(thread);
         host::send(thread, &text, &attachments);
         host::set_input_text(&input_id(thread), "");
     }
@@ -547,8 +549,9 @@ impl Composer {
             &[]
         };
 
-        let (_, model_label) = model_name(info, &host::models());
-        let model = match &info.effort {
+        let models = host::models();
+        let (_, model_label) = model_name(info, &models);
+        let model = match &pinned_effort(info, &models) {
             Some(effort) => format!("{model_label} · {}", effort_label(effort)),
             None => model_label,
         };
@@ -670,20 +673,8 @@ impl Composer {
             })
             .collect();
 
-        // Effort levels the selected model accepts; `None` = the catalog
-        // doesn't know it (offer the usual levels).
-        const FALLBACK: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-        let levels: Vec<String> = models
-            .iter()
-            .find(|m| m.value != "default" && Some(model_id(m).as_str()) == current)
-            .map(|m| m.effort_levels.clone())
-            .unwrap_or_else(|| {
-                if info.effort_levels.is_empty() {
-                    FALLBACK.iter().map(|l| (*l).to_owned()).collect()
-                } else {
-                    info.effort_levels.clone()
-                }
-            });
+        let levels = effort_levels(info, &models);
+        let effort = pinned_effort(info, &models);
 
         let effort_body = if levels.is_empty() {
             div()
@@ -693,10 +684,9 @@ impl Composer {
                 .text_color("text-muted")
                 .child("This model doesn't support effort levels")
         } else {
-            let options = std::iter::once(None).chain(levels.iter().map(|l| Some(l.as_str())));
-            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(options.map(|level| {
-                let selected = info.effort.as_deref() == level;
-                let label = level.map(effort_label).unwrap_or_else(|| "Auto".into());
+            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(levels.iter().map(|level| {
+                let selected = effort.as_deref() == Some(level.as_str());
+                let label = effort_label(level);
                 div()
                     .px(8.)
                     .py(4.)
@@ -707,7 +697,7 @@ impl Composer {
                     .when(!selected, |d| {
                         d.border_color("border").text_color("text-muted").hover(|s| s.bg("surface-hover"))
                     })
-                    .on_click(action("effort", level.unwrap_or("")))
+                    .on_click(action("effort", level))
                     .child(label)
             }))
         };
@@ -1112,6 +1102,51 @@ fn context_popover(usage: &ContextUsage) -> El {
         )
         .child(text(subtitle).text_xs().text_color("text-faint"))
         .child(div().flex_col().pt(4.).border_t(1.).border_color("border").children(rows))
+}
+
+/// Effort a thread uses when none is chosen. Effort is always pinned
+/// explicitly rather than left to the CLI ("Auto").
+const DEFAULT_EFFORT: &str = "high";
+
+/// Effort levels the thread's model accepts (empty = no effort support).
+fn effort_levels(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<String> {
+    // Used when the catalog doesn't know the model.
+    const FALLBACK: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    let (current, _) = model_name(info, models);
+    models
+        .iter()
+        .find(|m| m.value != "default" && current.as_deref() == Some(model_id(m).as_str()))
+        .map(|m| m.effort_levels.clone())
+        .unwrap_or_else(|| {
+            if info.effort_levels.is_empty() {
+                FALLBACK.iter().map(|l| (*l).to_owned()).collect()
+            } else {
+                info.effort_levels.clone()
+            }
+        })
+}
+
+/// The effort the thread runs at: its chosen level if the model accepts it,
+/// else `DEFAULT_EFFORT` (or the model's top level below it). `None` only for
+/// models without effort support.
+fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
+    let levels = effort_levels(info, models);
+    if let Some(effort) = info.effort.as_ref().filter(|e| levels.contains(e)) {
+        return Some(effort.clone());
+    }
+    if levels.iter().any(|l| l == DEFAULT_EFFORT) {
+        return Some(DEFAULT_EFFORT.to_owned());
+    }
+    levels.last().cloned()
+}
+
+/// Store the pinned effort on the thread, so the CLI never picks its own.
+fn pin_effort(thread: &str) {
+    let Some(info) = host::thread(thread) else { return };
+    let effort = pinned_effort(&info, &host::models());
+    if effort != info.effort {
+        host::set_effort(thread, effort.as_deref());
+    }
 }
 
 fn effort_label(effort: &str) -> String {

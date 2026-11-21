@@ -212,6 +212,9 @@ impl PluginView {
             t::NodeKind::Slot(spec) => {
                 el = el.child(self.build_slot(spec, cx));
             }
+            t::NodeKind::Terminal(spec) => {
+                el = el.child(crate::ui::terminal::element(&self.plugin, spec, window, cx));
+            }
             t::NodeKind::Icon(_) | t::NodeKind::Overlay(_) => unreachable!(),
         }
         el.into_any_element()

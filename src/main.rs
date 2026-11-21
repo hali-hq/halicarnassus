@@ -10,6 +10,7 @@ mod claude;
 mod dev;
 mod locations;
 mod plugins;
+mod processes;
 mod project;
 mod store;
 mod thread;

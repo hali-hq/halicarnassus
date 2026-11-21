@@ -159,6 +159,16 @@ interface types {
 
     enum overlay-anchor { below-left, below-right, above-left, above-right }
 
+    record terminal-spec {
+        /// The id of one of your processes spawned with a `pty`. The host
+        /// emulates the terminal (VT parsing, grid, scrollback, selection),
+        /// sends keystrokes and paste to the process, and resizes the PTY to
+        /// fit the node. Its screen survives hot reloads.
+        process: string,
+        /// Font size in px (default: the app's mono size).
+        font-size: option<f32>,
+    }
+
     variant node-kind {
         /// A box. Use styles for layout.
         container,
@@ -180,6 +190,8 @@ interface types {
         slot(slot-spec),
         /// Children float above everything, anchored to this node.
         overlay(overlay-anchor),
+        /// A live terminal on one of your PTY processes (needs the `process` capability).
+        terminal(terminal-spec),
     }
 
     record node {
@@ -250,6 +262,13 @@ interface types {
         thread-deleted(string),
         /// The set of loaded plugins (and so panels/commands) changed.
         plugins-changed,
+        /// One of YOUR processes produced output: (id, new end offset). Pull
+        /// the bytes with `process-read`. Coalesced: at most about one per frame.
+        process-output(tuple<string, u64>),
+        /// One of your processes exited: (id, exit code; none if killed by a signal).
+        process-exited(tuple<string, option<s32>>),
+        /// A PTY process set its window title (OSC 0/2): (id, title).
+        process-title(tuple<string, string>),
     }
 
     // ---- Manifest ------------------------------------------------------------
@@ -279,6 +298,9 @@ interface types {
         commands: list<command-info>,
         /// Theme token overrides: (token, 0xRRGGBBAA). Later plugins win.
         theme: list<tuple<string, u32>>,
+        /// Powers beyond the sandbox, which the user approves once per plugin.
+        /// Known: "process" (spawn processes and terminals, as the user).
+        capabilities: list<string>,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -474,12 +496,50 @@ interface types {
         detail: string,
     }
 
+    // ---- Processes -------------------------------------------------------------
+
+    record spawn-options {
+        /// Program and arguments, e.g. ["git", "status"]. Empty = the user's login shell.
+        command: list<string>,
+        cwd: string,
+        /// Added to (and overriding) the app's environment.
+        env: list<tuple<string, string>>,
+        /// Some((rows, cols)): run on a pseudo-terminal (show it with a
+        /// `terminal` node, which resizes it). None: piped stdin/stdout/stderr,
+        /// with stderr merged into the output stream.
+        pty: option<tuple<u16, u16>>,
+    }
+
+    record process-info {
+        /// Your id for it (unique among your processes).
+        id: string,
+        command: list<string>,
+        cwd: string,
+        pty: bool,
+        running: bool,
+        /// Once exited: the code (none if killed by a signal).
+        exit-code: option<s32>,
+        /// Total bytes of output so far (the end offset for `process-read`).
+        output-len: u64,
+        /// Unix seconds.
+        started-at: u64,
+    }
+
     record surface-ref {
         /// Qualified: "<plugin-id>/<name>".
         id: string,
         title: string,
         description: string,
         is-layout: bool,
+    }
+
+    record process-read-result {
+        data: list<u8>,
+        /// Offset of `data[0]`: larger than requested if older output was
+        /// dropped from the host's buffer (it keeps the last few MB).
+        start: u64,
+        /// Pass this as `offset` next time.
+        end: u64,
     }
 
     record command-ref {
@@ -495,7 +555,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
-        toolchain-info,
+        toolchain-info, spawn-options, process-info, process-read-result,
     };
 
     log: func(message: string);
@@ -591,6 +651,35 @@ interface host {
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;
     kv-set: func(key: string, value: option<string>);
+
+    // ---- Session state (per plugin, in memory) --------------------------------
+    // Survives hot reloads AND crashes (unlike `save-state`, which a crashed
+    // plugin can't run), but not quitting the app. Write as you go.
+    state-get: func(key: string) -> option<string>;
+    state-set: func(key: string, value: option<string>);
+    state-keys: func() -> list<string>;
+
+    // ---- Processes (needs the "process" capability) -----------------------------
+    // Processes belong to your plugin, not to the running build: they keep
+    // running across hot reloads and crashes. After `init`, call `processes`
+    // to pick them back up. They're stopped when your plugin is disabled,
+    // reset or removed, and when the app quits.
+
+    /// Start a process under your id. Fails if the id is in use (by a running
+    /// or not-yet-forgotten process) or the capability isn't granted.
+    process-spawn: func(id: string, opts: spawn-options) -> result<_, string>;
+    processes: func() -> list<process-info>;
+    process: func(id: string) -> option<process-info>;
+    /// Output from byte offset `offset` (0 = everything still buffered).
+    process-read: func(id: string, offset: u64, max-bytes: u32) -> option<process-read-result>;
+    process-write: func(id: string, data: list<u8>) -> result<_, string>;
+    process-close-stdin: func(id: string);
+    /// Resize a PTY process (a `terminal` node does this for you).
+    process-resize: func(id: string, rows: u16, cols: u16);
+    /// Send a signal (default SIGTERM; SIGKILL after a grace period if ignored).
+    process-kill: func(id: string, signal: option<s32>);
+    /// Drop an exited process and its buffered output, freeing the id.
+    process-forget: func(id: string);
 }
 
 world plugin {
