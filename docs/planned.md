@@ -90,6 +90,13 @@ into a pane, showing which thread is open where, and the focused tile.
 - **Where am I:** a mounted panel learns its pane (an id, and whether it has focus), e.g. the
   layout passes it in slot props or the host tracks it per view. The layout publishes what each
   pane shows, so others can ask "where is thread X open?".
+- **Plugins announce what they can show:** besides the fixed panels in its manifest, a plugin
+  publishes a live list of things a pane can display, each with a title, an icon and props.
+  For example, one entry per terminal tab, per open file, or per thread. Panes pick from this
+  catalog (the pane menu, ⌘K, drag and drop), and the plugin re-announces as things come and
+  go. One plugin can then fill several panes with different things.
+  - Views of the same plugin already share state, since one instance renders all of them.
+  - Views of different plugins use the events above.
 - **Contract change:** new WIT host calls and events, so every plugin is rebuilt.
 - **Related:** "Remove the legacy layouts and regions" (an explicit "show this panel" call),
   "Drag a thread from the sidebar into a pane" (cross-plugin drags), and "The active thread is
