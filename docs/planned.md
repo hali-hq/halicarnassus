@@ -74,7 +74,7 @@ the removal.
    Classic, Focus and Split are removed and tiling is the only built-in layout (presets if
    useful). Layouts stay plugins, so someone can still write their own.
 
-**Decisions** (proposed; confirming with the user)
+**Decisions** (confirmed by the user, 2026-11-21)
 - References are plain `kind:id` strings, not a WIT record: they go through props, drag
   payloads, persistence and the CLI unchanged.
 - `open` with `auto`: if a pane already shows the reference, focus it. Otherwise replace what
@@ -82,6 +82,8 @@ the removal.
   as the sidebar), so opening a thread never replaces the sidebar. If there's no such pane,
   split beside the focused one. `replace` skips the "already shown" check; `beside` always
   splits.
+- No "follow the active thread" panes: every pane shows something specific. Saved follow
+  panes are pinned to the active thread when the layout loads.
 
 ## Next
 
