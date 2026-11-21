@@ -5,38 +5,15 @@ logged in `docs/history/`.
 
 ## In progress
 
-### `@`-mention threads in the composer
-Committed to `main` in `2ab3bce` (at the user's request to merge everything); builds but hasn't
-been tested in the app.
-- **Popup:** typing `@` lists other threads before files; `@thread:` shows threads only.
-- **Sending:** on send, the composer appends a `<thread-context>` block with the mentioned
-  thread's transcript (messages plus one line per tool call, capped at about 40k characters).
-- **Display:** the conversation view shows that block as a chip.
-- **Who:** thread "I made changes in the conversation and composer…".
-- **Left to do:** test end to end once UI driving exists, then commit.
-
-### Focus the composer when a new thread is created
-Committed to `main` in `2ab3bce`. On `thread-created` it focuses the input after
-the first render, with a 50 ms timer because the input doesn't exist before then. Not tested
-in the app yet.
-- **Who:** same thread as the `@`-mention work.
-
-### Let agents drive the UI through `hal`
-Add live `hal` commands that send synthetic input to plugins:
-- `hal input <plugin> <input-id> <text>`
-- key presses
-- `hal click <plugin> <action>`
-
-They go through the existing `UiEvent` paths, so an agent can run a flow end to end on an
-isolated instance (`HAL_DATA_DIR=…`) and check it with `hal screenshot`. The startup-only
-`HAL_INPUT` / `HAL_RUN` hooks in `src/dev.rs` are the starting point. Document the commands
-in the ui-plugins skill.
-- **Builds on:** the startup hooks `HAL_KEYS` (keystrokes), `HAL_CRASH` and `HAL_RELOAD`
-  from `432a9cc`.
-- **Who:** thread "I made changes in the conversation and composer…", worktree
-  `../halicarnassus-ui-driving`, branch `ui-driving`.
-
 ## Next
+
+### Model menu shows family aliases again ("Opus", not "Opus 5.5")
+Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
+name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
+description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
+display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
+sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
+Parse the version from the description too.
 
 ### `hal thread` commands: start, message and read threads
 A thread can't start or message other threads in the app. `hal run hal.sidebar/new-thread`
