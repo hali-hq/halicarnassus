@@ -174,19 +174,37 @@ impl Tile {
 
     /// Remove a pane (never the last one), letting its neighbours take the room.
     fn take(&mut self, pane: u32) -> Option<Pane> {
+        self.take_giving(pane, None)
+    }
+
+    /// Remove a pane (never the last one). Its room goes to all its
+    /// neighbours (`None`), or to one: the one before it (`Some(true)`) or
+    /// after it (`Some(false)`), whichever there is.
+    fn take_giving(&mut self, pane: u32, to_before: Option<bool>) -> Option<Pane> {
         let Tile::Split { sizes, children, .. } = self else {
             return None;
         };
         let taken = match children.iter().position(|c| matches!(c, Tile::Pane(p) if p.id == pane)) {
             Some(ix) => {
-                sizes.remove(ix);
-                *sizes = normalized(sizes);
+                let share = sizes.remove(ix);
+                match to_before {
+                    Some(before) if !sizes.is_empty() => {
+                        // Before it is ix - 1; after it is now ix.
+                        let heir = match (before, ix) {
+                            (true, 0) => 0,
+                            (true, ix) => ix - 1,
+                            (false, ix) => ix.min(sizes.len() - 1),
+                        };
+                        sizes[heir] += share;
+                    }
+                    _ => *sizes = normalized(sizes),
+                }
                 match children.remove(ix) {
                     Tile::Pane(p) => Some(p),
                     Tile::Split { .. } => unreachable!(),
                 }
             }
-            None => children.iter_mut().find_map(|c| c.take(pane)),
+            None => children.iter_mut().find_map(|c| c.take_giving(pane, to_before)),
         };
         if taken.is_some() {
             self.simplify();
@@ -249,6 +267,24 @@ impl Tile {
                 }
             }
         }
+    }
+
+    /// Swap panes `a` and `b` if they sit side by side in one split along
+    /// `axis`; each keeps its size. Returns whether they did.
+    fn swap_adjacent(&mut self, a: u32, b: u32, along: Axis) -> bool {
+        let Tile::Split { axis, sizes, children, .. } = self else {
+            return false;
+        };
+        let at = |id: u32| children.iter().position(|c| matches!(c, Tile::Pane(p) if p.id == id));
+        if *axis == along
+            && let (Some(i), Some(j)) = (at(a), at(b))
+            && i.abs_diff(j) == 1
+        {
+            children.swap(i, j);
+            sizes.swap(i, j);
+            return true;
+        }
+        children.iter_mut().any(|c| c.swap_adjacent(a, b, along))
     }
 
     /// Put `pane` beside `target`, along `axis`, before or after it.
@@ -656,7 +692,14 @@ impl Tiling {
             }
         }
         if let Some((_, target)) = neighbour {
-            let Some(taken) = self.root.take(pane) else { return false };
+            // Side by side in one split: swap places, keeping both sizes (taking
+            // it out and putting it back would shrink them a little each time).
+            if self.root.swap_adjacent(pane, target, axis) {
+                return true;
+            }
+            // Its room goes to the pane it leaves behind, so moving back and
+            // forth doesn't shrink everything else.
+            let Some(taken) = self.root.take_giving(pane, Some(!before)) else { return false };
             return self.root.insert(target, taken, axis, before, &mut self.next_id);
         }
         // At the window's edge: done if it already spans it, else it goes
@@ -1638,6 +1681,51 @@ mod tests {
         let t = Tiling::default();
         assert_eq!(rect(&t, 2), [0., 0., 0.2, 1.]);
         assert_eq!(rect(&t, 3), [0.2, 0., 1., 1.]);
+    }
+
+    #[test]
+    fn moving_back_and_forth_keeps_the_sizes() {
+        // Sidebar (2) · 3 · 10, then a new pane (11) right of 10.
+        let mut t = Tiling::default();
+        let mut next = 12;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.root.insert(10, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        let before: Vec<[f32; 4]> = [2, 3, 10, 11].map(|id| rect(&t, id)).to_vec();
+        for _ in 0..4 {
+            assert!(t.move_pane(11, Dir::Left));
+            assert!(t.move_pane(11, Dir::Right));
+        }
+        assert_eq!(ids(&t), vec![2, 3, 10, 11]);
+        assert_eq!([2, 3, 10, 11].map(|id| rect(&t, id)).to_vec(), before);
+    }
+
+    #[test]
+    fn moving_in_and_out_of_a_stack_keeps_the_sizes() {
+        // 3 · (11 over 12), and a new pane (10) left of 3, no sidebar.
+        let mut t = Tiling::default();
+        t.close(2);
+        let mut next = 13;
+        t.root.insert(3, conv(11), Axis::Horizontal, false, &mut next);
+        t.root.insert(11, conv(12), Axis::Vertical, false, &mut next);
+        t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, true, &mut next);
+        t.next_id = next;
+        let width = |t: &Tiling, id| {
+            let r = rect(t, id);
+            r[2] - r[0]
+        };
+        let column = width(&t, 11);
+        for _ in 0..4 {
+            // Right past 3, right into the stack, left within it, left past 3.
+            assert!(t.move_pane(10, Dir::Right));
+            assert!(t.move_pane(10, Dir::Right));
+            assert!(t.move_pane(10, Dir::Left));
+            assert!(t.move_pane(10, Dir::Left));
+        }
+        assert_eq!(ids(&t), vec![10, 3, 11, 12]);
+        assert!(width(&t, 3) >= 0.2, "{}", width(&t, 3));
+        assert!(width(&t, 10) >= 0.2, "{}", width(&t, 10));
+        assert!((width(&t, 11) - column).abs() < 0.02, "{} vs {column}", width(&t, 11));
     }
 
     #[test]
