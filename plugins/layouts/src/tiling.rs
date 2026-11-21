@@ -617,6 +617,30 @@ impl Tiling {
         self.split(self.command_pane(), axis);
     }
 
+    /// ⌥⌘ + arrow: focus the content pane next to the one commands act on,
+    /// and give it the keyboard (`host::focus_view`: its composer, terminal,
+    /// file…; an empty pane's picker field is ours). Returns whether that
+    /// changed anything.
+    pub fn focus_dir(&mut self, dir: Dir) -> bool {
+        self.ghost = None;
+        let from = self.command_pane();
+        let rects: Vec<_> = self
+            .root
+            .rects()
+            .into_iter()
+            .filter(|(id, _)| *id == from || self.root.pane(*id).is_some_and(|p| !p.is_fixed()))
+            .collect();
+        let Some(to) = neighbor(&rects, from, dir, &self.recent) else {
+            return false;
+        };
+        self.focus(to);
+        match pane_view(to) {
+            Some(view) => host::focus_view(view),
+            None => focus_soon(to),
+        }
+        true
+    }
+
     /// ⌘W. Returns whether the tree changed.
     pub fn close_focused(&mut self) -> bool {
         self.request_close(self.command_pane())
@@ -1565,6 +1589,43 @@ fn focus_soon(pane: u32) {
 const GHOST_INPUT: &str = "tile-ghost";
 
 /// The id of pane `pane`'s picker field.
+/// The view mounted in pane `pane`'s slot, if it shows one (an empty pane
+/// shows our picker instead).
+fn pane_view(pane: u32) -> Option<u64> {
+    let views = host::views();
+    let layout = views.iter().find(|v| v.slot == "layout" && v.plugin == crate::ID)?.id;
+    let slot = format!("pane-{pane}");
+    views.iter().find(|v| v.parent == Some(layout) && v.slot == slot).map(|v| v.id)
+}
+
+/// The pane in `rects` next to `from` in direction `dir`: of those wholly on
+/// that side and lined up with it, the nearest, then the most overlapping,
+/// then the one used most recently (`recent`, most recent first).
+fn neighbor(rects: &[(u32, [f32; 4])], from: u32, dir: Dir, recent: &[u32]) -> Option<u32> {
+    const EPS: f32 = 1e-3;
+    let r = rects.iter().find(|(id, _)| *id == from)?.1;
+    let rank = |id: u32| recent.iter().position(|&p| p == id).unwrap_or(usize::MAX);
+    rects
+        .iter()
+        .filter(|(id, _)| *id != from)
+        .filter_map(|&(id, c)| {
+            let (gap, overlap) = match dir {
+                Dir::Left => (r[0] - c[2], c[3].min(r[3]) - c[1].max(r[1])),
+                Dir::Right => (c[0] - r[2], c[3].min(r[3]) - c[1].max(r[1])),
+                Dir::Up => (r[1] - c[3], c[2].min(r[2]) - c[0].max(r[0])),
+                Dir::Down => (c[1] - r[3], c[2].min(r[2]) - c[0].max(r[0])),
+            };
+            (gap > -EPS && overlap > EPS).then_some((id, gap, overlap))
+        })
+        .min_by(|a, b| {
+            let close = |x: f32, y: f32| (x - y).abs() <= EPS;
+            let gap = if close(a.1, b.1) { std::cmp::Ordering::Equal } else { a.1.total_cmp(&b.1) };
+            let overlap = if close(a.2, b.2) { std::cmp::Ordering::Equal } else { b.2.total_cmp(&a.2) };
+            gap.then(overlap).then(rank(a.0).cmp(&rank(b.0)))
+        })
+        .map(|(id, ..)| id)
+}
+
 fn filter_id(pane: u32) -> String {
     format!("tile-filter-{pane}")
 }
@@ -1810,6 +1871,25 @@ mod tests {
     fn rect(t: &Tiling, id: u32) -> [f32; 4] {
         let (_, r) = t.root.rects().into_iter().find(|(p, _)| *p == id).unwrap();
         r.map(|v| (v * 100.).round() / 100.)
+    }
+
+    #[test]
+    fn neighbors_by_direction() {
+        // Sidebar (2) · 3 · [10 over 11].
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
+        let rects = t.root.rects();
+        assert_eq!(neighbor(&rects, 3, Dir::Right, &[]), Some(10));
+        // Both 10 and 11 touch 3; the one used last wins.
+        assert_eq!(neighbor(&rects, 3, Dir::Right, &[11, 10]), Some(11));
+        assert_eq!(neighbor(&rects, 11, Dir::Left, &[]), Some(3));
+        assert_eq!(neighbor(&rects, 11, Dir::Up, &[]), Some(10));
+        assert_eq!(neighbor(&rects, 10, Dir::Down, &[]), Some(11));
+        assert_eq!(neighbor(&rects, 10, Dir::Up, &[]), None);
+        assert_eq!(neighbor(&rects, 3, Dir::Left, &[]), Some(2));
+        assert_eq!(neighbor(&rects, 10, Dir::Right, &[]), None);
     }
 
     #[test]

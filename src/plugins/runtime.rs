@@ -76,6 +76,7 @@ pub enum Effect {
     InstallToolchain,
     RemoveToolchain,
     FocusInput(String),
+    FocusView(u64),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     Copy(String),

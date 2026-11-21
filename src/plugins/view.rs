@@ -312,6 +312,7 @@ impl PluginView {
             t::NodeKind::TextInput(spec) => {
                 let info = self.info();
                 let input = inputs::get_or_create(&self.plugin, spec, &info, cx);
+                screen::focusable(self.view_id, input.focus_handle(cx), cx);
                 let max_h = spec.max_lines.max(1) as f32 * 21. + 4.;
                 el = el.child(
                     div()
@@ -340,9 +341,15 @@ impl PluginView {
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
+                if let Some(handle) = crate::ui::file_view::focus_handle(&self.plugin, spec.file, cx) {
+                    screen::focusable(self.view_id, handle, cx);
+                }
             }
             t::NodeKind::Terminal(spec) => {
                 el = el.child(crate::ui::terminal::element(&self.plugin, spec, window, cx));
+                if let Some(handle) = crate::ui::terminal::focus_handle(&self.plugin, &spec.process, cx) {
+                    screen::focusable(self.view_id, handle, cx);
+                }
             }
             t::NodeKind::Split(spec) => {
                 el = self.build_split(el, nodes, node, spec, sel, &inherited, window, cx);

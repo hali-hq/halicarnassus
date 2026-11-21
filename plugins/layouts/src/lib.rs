@@ -71,6 +71,10 @@ impl Plugin for Layouts {
             .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close", Some("cmd-w"))
+            .command("focus-left", "Pane: Focus the one to the left", Some("cmd-alt-left"))
+            .command("focus-right", "Pane: Focus the one to the right", Some("cmd-alt-right"))
+            .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
+            .command("focus-down", "Pane: Focus the one below", Some("cmd-alt-down"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .build()
     }
@@ -135,6 +139,18 @@ impl Plugin for Layouts {
                         t.close_focused();
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
+                    "focus-left" => self.command(|t| {
+                        t.focus_dir(tiling::Dir::Left);
+                    }),
+                    "focus-right" => self.command(|t| {
+                        t.focus_dir(tiling::Dir::Right);
+                    }),
+                    "focus-up" => self.command(|t| {
+                        t.focus_dir(tiling::Dir::Up);
+                    }),
+                    "focus-down" => self.command(|t| {
+                        t.focus_dir(tiling::Dir::Down);
+                    }),
                     _ => {}
                 }
                 return;

@@ -462,3 +462,9 @@ impl Render for FileView {
 fn expand_tabs(text: &str) -> String {
     if text.contains('\t') { text.replace('\t', "    ") } else { text.to_owned() }
 }
+
+/// The focus handle of `plugin`'s view of file `handle`, once it's drawn.
+pub fn focus_handle(plugin: &str, handle: u32, cx: &App) -> Option<FocusHandle> {
+    let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?;
+    Some(view.read(cx).focus.clone())
+}

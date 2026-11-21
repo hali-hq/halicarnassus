@@ -214,7 +214,7 @@ pub fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>>
         .map(|e| e.entity.clone())
 }
 
-fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
+pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
     if let Some(window) = cx.windows().into_iter().next() {
         window.update(cx, |_, window, cx| f(window, cx)).ok();
     }
