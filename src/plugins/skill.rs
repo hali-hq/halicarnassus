@@ -113,6 +113,8 @@ compiler errors in the app.
 
 `{hal}` talks to the running app (over {socket}). Use it rather than guessing:
 
+- `{hal} whoami` says which instance this is: version, build, app path, data dir. Check it
+  before quitting, rebuilding or installing the app.
 - `{hal} status` lists every plugin: id, state, source folder, errors, pending updates.
   `{hal} status <id>` shows one in full.
 - `{hal} panels` lists layouts and panels, and which panel fills each region.

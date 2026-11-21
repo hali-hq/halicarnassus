@@ -77,6 +77,7 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 over a socket in its data folder. Claude uses it from the skill; it works from your terminal too.
 
 ```
+hal whoami                         this instance: version, build, app path, data dir
 hal status [id]                    plugins: state, source folder, errors, pending updates
 hal panels                         layouts, panels, and which panel fills each region
 hal new <name> [idea…]             scaffold a plugin (shown in the side region)

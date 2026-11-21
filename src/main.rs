@@ -8,6 +8,7 @@ mod app_state;
 mod attachments;
 mod claude;
 mod dev;
+mod instance;
 mod locations;
 mod plugins;
 mod processes;

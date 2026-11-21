@@ -16,9 +16,12 @@ use std::{
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let socket = std::env::var_os("HAL_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| locations::socket_path(&locations::data_dir()));
+    // An explicit data dir names an instance (a test one, usually), so it wins
+    // over the `HAL_SOCKET` a thread inherits from the app it runs in.
+    let socket = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
+        (None, Some(socket)) => PathBuf::from(socket),
+        _ => locations::socket_path(&locations::data_dir()),
+    };
     let mut stream = match UnixStream::connect(&socket) {
         Ok(stream) => stream,
         Err(err) => {
