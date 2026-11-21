@@ -581,6 +581,8 @@ fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component
             entry.manifest = Some(manifest);
             entry.generation += 1;
             entry.error = None;
+            // The new build sets its own (in `init`, applied below).
+            entry.runtime_theme.clear();
         }
     });
     eprintln!("[plugins] loaded {plugin_id} ({key})");

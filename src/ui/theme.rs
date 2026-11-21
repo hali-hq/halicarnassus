@@ -1,20 +1,32 @@
 //! Dark palette loosely modeled on T3 Code: neutral zinc surfaces, quiet
 //! borders, and a single warm accent (Claude's coral) for primary actions.
+//! Other themes (light, OLED black) are plugins (`hal.themes`) that override
+//! these tokens.
 
 //!
 //! Plugins can override any color by token name (`accent`, `text-muted`, …);
 //! the overrides apply to native widgets (markdown, inputs) too.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use gpui::{Hsla, rgb, rgba};
 
 thread_local! {
     static OVERRIDES: RefCell<HashMap<String, Hsla>> = RefCell::new(HashMap::new());
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Bumped whenever the overrides change, for caches of resolved colors.
+pub fn generation() -> u64 {
+    GENERATION.with(Cell::get)
 }
 
 /// Replace the plugin color overrides: (token, 0xRRGGBBAA), later wins.
 pub fn set_overrides(overrides: Vec<(String, u32)>) {
+    GENERATION.with(|g| g.set(g.get() + 1));
     OVERRIDES.with(|o| {
         let mut o = o.borrow_mut();
         o.clear();
@@ -89,6 +101,25 @@ colors! {
 
     diff_add_bg = rgba(0x4ade8018);
     diff_del_bg = rgba(0xf8717118);
+
+    // Terminal ANSI colors: black, red, green, yellow, blue, magenta, cyan,
+    // white, then the bright eight.
+    ansi_0 = rgb(0x1f1f23);
+    ansi_1 = rgb(0xf87171);
+    ansi_2 = rgb(0x4ade80);
+    ansi_3 = rgb(0xfbbf24);
+    ansi_4 = rgb(0x60a5fa);
+    ansi_5 = rgb(0xc084fc);
+    ansi_6 = rgb(0x2dd4bf);
+    ansi_7 = rgb(0xd4d4d8);
+    ansi_8 = rgb(0x6b6b76);
+    ansi_9 = rgb(0xfca5a5);
+    ansi_10 = rgb(0x86efac);
+    ansi_11 = rgb(0xfde68a);
+    ansi_12 = rgb(0x93c5fd);
+    ansi_13 = rgb(0xd8b4fe);
+    ansi_14 = rgb(0x5eead4);
+    ansi_15 = rgb(0xfafafa);
 }
 
 pub const UI_FONT: &str = ".SystemUIFont";

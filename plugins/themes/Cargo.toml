@@ -1,0 +1,12 @@
+[package]
+name = "themes"
+description = "Color themes: Dark, Light and OLED Black"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

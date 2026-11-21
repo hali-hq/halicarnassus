@@ -12259,6 +12259,53 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// ---- Theme ------------------------------------------------------------------
+            /// Replace this plugin's theme overrides while it runs: (token,
+            /// 0xRRGGBBAA). They go on top of its manifest's `theme` and follow the
+            /// same order (later plugins win). They last until the plugin reloads, so
+            /// set them again in `init`. An empty list drops them.
+            #[allow(async_fn_in_trait)]
+            pub fn set_theme(overrides: &[(_rt::String, u32)]) -> () {
+                unsafe {
+                    let vec2 = overrides;
+                    let len2 = vec2.len();
+                    let layout2 = _rt::alloc::Layout::from_size_align(
+                            vec2.len() * (3 * ::core::mem::size_of::<*const u8>()),
+                            ::core::mem::size_of::<*const u8>(),
+                        )
+                        .unwrap();
+                    let (result2, _cleanup2) = crate::rt::Cleanup::new(layout2);
+                    for (i, e) in vec2.into_iter().enumerate() {
+                        let base = result2
+                            .add(i * (3 * ::core::mem::size_of::<*const u8>()));
+                        {
+                            let (t0_0, t0_1) = e;
+                            let vec1 = t0_0;
+                            let ptr1 = vec1.as_ptr().cast::<u8>();
+                            let len1 = vec1.len();
+                            *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len1;
+                            *base.add(0).cast::<*mut u8>() = ptr1.cast_mut();
+                            *base
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<i32>() = _rt::as_i32(t0_1);
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-theme"]
+                        fn wit_import3(_: *mut u8, _: usize);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import3(_: *mut u8, _: usize) {
+                        unreachable!()
+                    }
+                    wit_import3(result2, len2);
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// ---- Settings ---------------------------------------------------------------
             #[allow(async_fn_in_trait)]
             pub fn claude_config() -> ClaudeConfigInfo {
@@ -13877,9 +13924,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 9046] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 9087] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd9E\x01A\x02\x01A7\x01\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x82F\x01A\x02\x01A7\x01\
 B\xb1\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -13997,7 +14044,7 @@ surface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0
 \x0dspawn-options\x02\x03\0\0\x0cprocess-info\x02\x03\0\0\x13process-read-result\
 \x02\x03\0\0\x12claude-config-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09refer\
 ence\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-e\
-ntry\x02\x03\0\0\x0ccatalog-item\x01B\xdf\x01\x02\x03\x02\x01\x01\x04\0\x0aattac\
+ntry\x02\x03\0\0\x0ccatalog-item\x01B\xe3\x01\x02\x03\x02\x01\x01\x04\0\x0aattac\
 hment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0bthread-info\x03\0\
 \x06\x02\x03\x02\x01\x05\x04\0\x08item-key\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x04\
@@ -14050,32 +14097,33 @@ reload-plugin\x01E\x01@\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enab
 led\x01q\x04\0\x10customize-plugin\x01E\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0d\
 create-plugin\x01r\x04\0\x13merge-plugin-update\x01E\x04\0\x0creset-plugin\x01E\x01\
 @\0\0\x1b\x04\0\x09toolchain\x01s\x04\0\x11install-toolchain\x01G\x04\0\x10remov\
-e-toolchain\x01G\x01@\0\0#\x04\0\x0dclaude-config\x01t\x01j\0\x01s\x01@\x01\x03d\
-ir5\0\xf5\0\x04\0\x15set-claude-config-dir\x01v\x01@\x01\x03keys\05\x04\0\x06kv-\
-get\x01w\x01@\x02\x03keys\x05value5\x01\0\x04\0\x06kv-set\x01x\x04\0\x09state-ge\
-t\x01w\x04\0\x09state-set\x01x\x01@\0\0\xc1\0\x04\0\x0astate-keys\x01y\x01@\x02\x02\
-ids\x04opts\x1d\0\xf5\0\x04\0\x0dprocess-spawn\x01z\x01p\x1f\x01@\0\0\xfb\0\x04\0\
-\x09processes\x01|\x01k\x1f\x01@\x01\x02ids\0\xfd\0\x04\0\x07process\x01~\x01k!\x01\
-@\x03\x02ids\x06offsetw\x09max-bytesy\0\xff\0\x04\0\x0cprocess-read\x01\x80\x01\x01\
-p}\x01@\x02\x02ids\x04data\x81\x01\0\xf5\0\x04\0\x0dprocess-write\x01\x82\x01\x04\
-\0\x13process-close-stdin\x01E\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0e\
-process-resize\x01\x83\x01\x01kz\x01@\x02\x02ids\x06signal\x84\x01\x01\0\x04\0\x0c\
-process-kill\x01\x85\x01\x04\0\x0eprocess-forget\x01E\x01j\x01y\x01s\x01@\x01\x04\
-paths\0\x86\x01\x04\0\x09file-open\x01\x87\x01\x01k%\x01@\x01\x06handley\0\x88\x01\
-\x04\0\x04file\x01\x89\x01\x01@\x04\x06handley\x05startw\x05county\x0emax-line-b\
-ytesy\0\xc1\0\x04\0\x0afile-lines\x01\x8a\x01\x01@\x02\x06handley\x04linew\x01\0\
-\x04\0\x10file-view-scroll\x01\x8b\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-c\
-lose\x01\x8c\x01\x03\0\x15hal:plugin/host@0.1.0\x05\x19\x02\x03\0\0\x08manifest\x03\
-\0\x08manifest\x03\0\x1a\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1c\x02\x03\0\0\
-\x09view-info\x03\0\x09view-info\x03\0\x1e\x02\x03\0\0\x08ui-event\x03\0\x08ui-e\
-vent\x03\0\x20\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0\"\x01@\0\0\x1b\
-\x04\0\x08manifest\x01$\x01ks\x01@\x01\x08previous%\x01\0\x04\0\x04init\x01&\x01\
-p\x1d\x01@\x01\x04view\x1f\0'\x04\0\x06render\x01(\x01@\x03\x04view\x1f\x04lists\
-\x03keys\0'\x04\0\x0brender-item\x01)\x01k\x1f\x01@\x02\x04view*\x05event!\x01\0\
-\x04\0\x06handle\x01+\x01@\x01\x05event#\x01\0\x04\0\x0don-host-event\x01,\x01@\0\
-\0%\x04\0\x0asave-state\x01-\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\
-\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070\
-.262.0\x10wit-bindgen-rust\x060.63.0";
+e-toolchain\x01G\x01o\x02sy\x01p\xf4\0\x01@\x01\x09overrides\xf5\0\x01\0\x04\0\x09\
+set-theme\x01v\x01@\0\0#\x04\0\x0dclaude-config\x01w\x01j\0\x01s\x01@\x01\x03dir\
+5\0\xf8\0\x04\0\x15set-claude-config-dir\x01y\x01@\x01\x03keys\05\x04\0\x06kv-ge\
+t\x01z\x01@\x02\x03keys\x05value5\x01\0\x04\0\x06kv-set\x01{\x04\0\x09state-get\x01\
+z\x04\0\x09state-set\x01{\x01@\0\0\xc1\0\x04\0\x0astate-keys\x01|\x01@\x02\x02id\
+s\x04opts\x1d\0\xf8\0\x04\0\x0dprocess-spawn\x01}\x01p\x1f\x01@\0\0\xfe\0\x04\0\x09\
+processes\x01\x7f\x01k\x1f\x01@\x01\x02ids\0\x80\x01\x04\0\x07process\x01\x81\x01\
+\x01k!\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\x82\x01\x04\0\x0cprocess-read\x01\
+\x83\x01\x01p}\x01@\x02\x02ids\x04data\x84\x01\0\xf8\0\x04\0\x0dprocess-write\x01\
+\x85\x01\x04\0\x13process-close-stdin\x01E\x01@\x03\x02ids\x04rows{\x04cols{\x01\
+\0\x04\0\x0eprocess-resize\x01\x86\x01\x01kz\x01@\x02\x02ids\x06signal\x87\x01\x01\
+\0\x04\0\x0cprocess-kill\x01\x88\x01\x04\0\x0eprocess-forget\x01E\x01j\x01y\x01s\
+\x01@\x01\x04paths\0\x89\x01\x04\0\x09file-open\x01\x8a\x01\x01k%\x01@\x01\x06ha\
+ndley\0\x8b\x01\x04\0\x04file\x01\x8c\x01\x01@\x04\x06handley\x05startw\x05count\
+y\x0emax-line-bytesy\0\xc1\0\x04\0\x0afile-lines\x01\x8d\x01\x01@\x02\x06handley\
+\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x8e\x01\x01@\x01\x06handley\x01\0\x04\
+\0\x0afile-close\x01\x8f\x01\x03\0\x15hal:plugin/host@0.1.0\x05\x19\x02\x03\0\0\x08\
+manifest\x03\0\x08manifest\x03\0\x1a\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1c\
+\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0\x1e\x02\x03\0\0\x08ui-event\x03\
+\0\x08ui-event\x03\0\x20\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0\"\x01\
+@\0\0\x1b\x04\0\x08manifest\x01$\x01ks\x01@\x01\x08previous%\x01\0\x04\0\x04init\
+\x01&\x01p\x1d\x01@\x01\x04view\x1f\0'\x04\0\x06render\x01(\x01@\x03\x04view\x1f\
+\x04lists\x03keys\0'\x04\0\x0brender-item\x01)\x01k\x1f\x01@\x02\x04view*\x05eve\
+nt!\x01\0\x04\0\x06handle\x01+\x01@\x01\x05event#\x01\0\x04\0\x0don-host-event\x01\
+,\x01@\0\0%\x04\0\x0asave-state\x01-\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\
+\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-componen\
+t\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -14088,8 +14136,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 8920] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xbbD\x01A\x02\x01A&\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 8961] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe4D\x01A\x02\x01A&\x01\
 B\xb1\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -14207,7 +14255,7 @@ surface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0
 \x0dspawn-options\x02\x03\0\0\x0cprocess-info\x02\x03\0\0\x13process-read-result\
 \x02\x03\0\0\x12claude-config-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09refer\
 ence\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-e\
-ntry\x02\x03\0\0\x0ccatalog-item\x01B\xdf\x01\x02\x03\x02\x01\x01\x04\0\x0aattac\
+ntry\x02\x03\0\0\x0ccatalog-item\x01B\xe3\x01\x02\x03\x02\x01\x01\x04\0\x0aattac\
 hment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
 \x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0bthread-info\x03\0\
 \x06\x02\x03\x02\x01\x05\x04\0\x08item-key\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x04\
@@ -14260,28 +14308,29 @@ reload-plugin\x01E\x01@\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enab
 led\x01q\x04\0\x10customize-plugin\x01E\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0d\
 create-plugin\x01r\x04\0\x13merge-plugin-update\x01E\x04\0\x0creset-plugin\x01E\x01\
 @\0\0\x1b\x04\0\x09toolchain\x01s\x04\0\x11install-toolchain\x01G\x04\0\x10remov\
-e-toolchain\x01G\x01@\0\0#\x04\0\x0dclaude-config\x01t\x01j\0\x01s\x01@\x01\x03d\
-ir5\0\xf5\0\x04\0\x15set-claude-config-dir\x01v\x01@\x01\x03keys\05\x04\0\x06kv-\
-get\x01w\x01@\x02\x03keys\x05value5\x01\0\x04\0\x06kv-set\x01x\x04\0\x09state-ge\
-t\x01w\x04\0\x09state-set\x01x\x01@\0\0\xc1\0\x04\0\x0astate-keys\x01y\x01@\x02\x02\
-ids\x04opts\x1d\0\xf5\0\x04\0\x0dprocess-spawn\x01z\x01p\x1f\x01@\0\0\xfb\0\x04\0\
-\x09processes\x01|\x01k\x1f\x01@\x01\x02ids\0\xfd\0\x04\0\x07process\x01~\x01k!\x01\
-@\x03\x02ids\x06offsetw\x09max-bytesy\0\xff\0\x04\0\x0cprocess-read\x01\x80\x01\x01\
-p}\x01@\x02\x02ids\x04data\x81\x01\0\xf5\0\x04\0\x0dprocess-write\x01\x82\x01\x04\
-\0\x13process-close-stdin\x01E\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0e\
-process-resize\x01\x83\x01\x01kz\x01@\x02\x02ids\x06signal\x84\x01\x01\0\x04\0\x0c\
-process-kill\x01\x85\x01\x04\0\x0eprocess-forget\x01E\x01j\x01y\x01s\x01@\x01\x04\
-paths\0\x86\x01\x04\0\x09file-open\x01\x87\x01\x01k%\x01@\x01\x06handley\0\x88\x01\
-\x04\0\x04file\x01\x89\x01\x01@\x04\x06handley\x05startw\x05county\x0emax-line-b\
-ytesy\0\xc1\0\x04\0\x0afile-lines\x01\x8a\x01\x01@\x02\x06handley\x04linew\x01\0\
-\x04\0\x10file-view-scroll\x01\x8b\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-c\
-lose\x01\x8c\x01\x03\0\x15hal:plugin/host@0.1.0\x05\x19\x02\x03\0\0\x08manifest\x03\
-\0\x08manifest\x03\0\x1a\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1c\x02\x03\0\0\
-\x09view-info\x03\0\x09view-info\x03\0\x1e\x02\x03\0\0\x08ui-event\x03\0\x08ui-e\
-vent\x03\0\x20\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0\"\x04\07hal:p\
-lugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-\
-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwi\
-t-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+e-toolchain\x01G\x01o\x02sy\x01p\xf4\0\x01@\x01\x09overrides\xf5\0\x01\0\x04\0\x09\
+set-theme\x01v\x01@\0\0#\x04\0\x0dclaude-config\x01w\x01j\0\x01s\x01@\x01\x03dir\
+5\0\xf8\0\x04\0\x15set-claude-config-dir\x01y\x01@\x01\x03keys\05\x04\0\x06kv-ge\
+t\x01z\x01@\x02\x03keys\x05value5\x01\0\x04\0\x06kv-set\x01{\x04\0\x09state-get\x01\
+z\x04\0\x09state-set\x01{\x01@\0\0\xc1\0\x04\0\x0astate-keys\x01|\x01@\x02\x02id\
+s\x04opts\x1d\0\xf8\0\x04\0\x0dprocess-spawn\x01}\x01p\x1f\x01@\0\0\xfe\0\x04\0\x09\
+processes\x01\x7f\x01k\x1f\x01@\x01\x02ids\0\x80\x01\x04\0\x07process\x01\x81\x01\
+\x01k!\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\x82\x01\x04\0\x0cprocess-read\x01\
+\x83\x01\x01p}\x01@\x02\x02ids\x04data\x84\x01\0\xf8\0\x04\0\x0dprocess-write\x01\
+\x85\x01\x04\0\x13process-close-stdin\x01E\x01@\x03\x02ids\x04rows{\x04cols{\x01\
+\0\x04\0\x0eprocess-resize\x01\x86\x01\x01kz\x01@\x02\x02ids\x06signal\x87\x01\x01\
+\0\x04\0\x0cprocess-kill\x01\x88\x01\x04\0\x0eprocess-forget\x01E\x01j\x01y\x01s\
+\x01@\x01\x04paths\0\x89\x01\x04\0\x09file-open\x01\x8a\x01\x01k%\x01@\x01\x06ha\
+ndley\0\x8b\x01\x04\0\x04file\x01\x8c\x01\x01@\x04\x06handley\x05startw\x05count\
+y\x0emax-line-bytesy\0\xc1\0\x04\0\x0afile-lines\x01\x8d\x01\x01@\x02\x06handley\
+\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x8e\x01\x01@\x01\x06handley\x01\0\x04\
+\0\x0afile-close\x01\x8f\x01\x03\0\x15hal:plugin/host@0.1.0\x05\x19\x02\x03\0\0\x08\
+manifest\x03\0\x08manifest\x03\0\x1a\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1c\
+\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0\x1e\x02\x03\0\0\x08ui-event\x03\
+\0\x08ui-event\x03\0\x20\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0\"\x04\
+\07hal:plugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plug\
+in-with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\
+\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

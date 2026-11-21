@@ -893,6 +893,13 @@ interface host {
     /// Remove the private toolchain.
     remove-toolchain: func();
 
+    // ---- Theme ------------------------------------------------------------------
+    /// Replace this plugin's theme overrides while it runs: (token,
+    /// 0xRRGGBBAA). They go on top of its manifest's `theme` and follow the
+    /// same order (later plugins win). They last until the plugin reloads, so
+    /// set them again in `init`. An empty list drops them.
+    set-theme: func(overrides: list<tuple<string, u32>>);
+
     // ---- Settings ---------------------------------------------------------------
     claude-config: func() -> claude-config-info;
     /// Choose the Claude config folder (none or "": the default; `~` is

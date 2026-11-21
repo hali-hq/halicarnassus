@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
-use gpui::{App, ClipboardItem, Global, KeyBinding, Keystroke};
+use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
 
 use super::{
     RunPluginCommand,
@@ -39,6 +39,9 @@ pub struct PluginEntry {
     pub built_mtime: Option<std::time::SystemTime>,
     /// Modification time of the `.wasm` the running instance came from.
     pub loaded_mtime: Option<std::time::SystemTime>,
+    /// Theme overrides the running instance set with `set-theme`, on top of
+    /// its manifest's. Cleared when it reloads.
+    pub runtime_theme: Vec<(String, u32)>,
 }
 
 impl PluginEntry {
@@ -55,6 +58,7 @@ impl PluginEntry {
             generation: 0,
             built_mtime: None,
             loaded_mtime: None,
+            runtime_theme: Vec::new(),
         }
     }
 
@@ -248,11 +252,14 @@ impl PluginRegistry {
         out
     }
 
-    /// Theme overrides from every active plugin, in load order.
+    /// Theme overrides from every active plugin, in load order: each one's
+    /// manifest, then what it set while running.
     pub fn theme(&self, config: &UiConfig) -> Vec<(String, u32)> {
         self.active_entries(config)
-            .filter_map(|e| e.manifest.as_ref())
-            .flat_map(|m| m.theme.iter().cloned())
+            .flat_map(|e| {
+                let manifest = e.manifest.iter().flat_map(|m| m.theme.iter());
+                manifest.chain(e.runtime_theme.iter()).cloned()
+            })
             .collect()
     }
 }
@@ -601,6 +608,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
             Effect::RunCommand(id) => run_command(&id, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
+            Effect::SetTheme(overrides) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.runtime_theme.clone_from(&overrides);
+                    }
+                });
+                apply_theme(cx);
+                cx.refresh_windows();
+            }
             Effect::SetPluginEnabled(id, enabled) => {
                 if !enabled {
                     super::screen::forget_plugin(&id, cx);
