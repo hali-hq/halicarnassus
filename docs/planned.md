@@ -159,6 +159,13 @@ on by default. Also useful for archive and sidebar previews, `@thread` mentions 
 
 ## Ideas
 
+### Real glass behind the ⌘K palette and menus
+`backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native
+glass, so a palette or menu on it would be blurred too. That's why ⌘P's legend is drawn
+natively. Options: draw small surfaces like menus natively, or give GPUI a backdrop-blur
+primitive (a renderer change in the vendored GPUI). With see-through on, they already float
+over the blurred desktop, just not over a blurred app.
+
 ### Semantic thread search: Haiku ranks the summaries
 Once threads have summaries (see *Thread summaries by Haiku, on idle*), search by meaning by
 sending the query and every summary to Haiku and having it rank them (500 threads ≈ 40k
