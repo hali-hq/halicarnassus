@@ -325,6 +325,22 @@ impl Tiling {
     }
 
     fn place(&mut self, reference: &str, placement: Placement) -> bool {
+        // Fixed panels (the sidebar, Files…) never take a content pane's place:
+        // shown already, they're focused; the sidebar docks back on the left;
+        // anything else gets a pane of its own beside. Picking one from a
+        // pane's menu or dropping it on a pane still puts it right there.
+        if reference.starts_with("panel:") && placement != Placement::Beside {
+            if let Some(id) = self.showing(reference) {
+                let changed = self.focused != id;
+                self.focus(id);
+                return changed;
+            }
+            if reference == SIDEBAR {
+                self.dock_sidebar();
+                return true;
+            }
+            return self.place(reference, Placement::Beside);
+        }
         if placement == Placement::Auto
             && let Some(id) = self.showing(reference)
         {
@@ -584,6 +600,11 @@ impl Tiling {
             }
             return;
         }
+        self.dock_sidebar();
+    }
+
+    /// Put the sidebar back on the left, at the width it had.
+    fn dock_sidebar(&mut self) {
         let pane = Pane::new(self.next_id, SIDEBAR);
         self.next_id += 1;
         let share = self.sidebar_share.filter(|s| *s > 0.05 && *s < 0.6).unwrap_or(SIDEBAR_SHARE);
@@ -1510,6 +1531,27 @@ mod tests {
         assert!(t.thread_activated("x"));
         assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
         assert_eq!((t.focused, t.awaiting_thread), (10, None));
+    }
+
+    #[test]
+    fn panels_never_replace_content() {
+        let mut t = Tiling::default();
+        t.focus(3);
+        // A panel gets a pane of its own; the conversation stays.
+        t.place("panel:hal.files/files", Placement::Auto);
+        assert_eq!(ids(&t).len(), 3);
+        assert_eq!(t.root.pane(3).unwrap().show, "thread:");
+        // Asked for again: it's focused, nothing moves.
+        let files = t.focused;
+        t.focus(3);
+        assert!(t.place("panel:hal.files/files", Placement::Replace));
+        assert_eq!((t.focused, ids(&t).len()), (files, 3));
+        // The sidebar, once hidden, docks back on the left.
+        t.toggle_sidebar();
+        assert!(t.showing(SIDEBAR).is_none());
+        t.place(SIDEBAR, Placement::Auto);
+        assert_eq!(t.root.pane(ids(&t)[0]).unwrap().show, SIDEBAR);
+        assert_eq!(t.root.pane(3).unwrap().show, "thread:");
     }
 
     #[test]
