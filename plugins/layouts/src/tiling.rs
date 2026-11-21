@@ -20,6 +20,8 @@ const COMPOSER: &str = "hal.composer/composer";
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
 const MIN_PANE: f32 = 160.;
+/// The region plugins put their panel in to be shown beside the conversation.
+const ASIDE: &str = "aside";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -55,6 +57,9 @@ pub struct Tiling {
     menu: Option<u32>,
     /// The pane whose header is under the pointer (its buttons show).
     hovered: Option<u32>,
+    /// The side panel (`aside` region) last docked as a pane. Plugins such as
+    /// the terminal show themselves by putting their panel in that region.
+    aside: Option<String>,
 }
 
 impl Default for Tiling {
@@ -74,6 +79,7 @@ impl Default for Tiling {
             focused: 3,
             menu: None,
             hovered: None,
+            aside: None,
         }
     }
 }
@@ -316,6 +322,81 @@ impl Tiling {
 
     /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
     pub fn handle(&mut self, event: &UiEvent) -> bool {
+        let changed = self.handle_inner(event);
+        // Closing or replacing the docked side panel hands the region back, so
+        // the plugin that asked for it (e.g. "Toggle terminal") can show it again.
+        if self.aside.as_ref().is_some_and(|p| !self.shows(p)) {
+            self.aside = None;
+            host::set_region_panel(ASIDE, None);
+        }
+        changed
+    }
+
+    /// Follow the `aside` region: dock a newly requested panel as a pane on
+    /// the right; take it away again when the region is cleared. Returns
+    /// whether the tree changed.
+    pub fn sync_aside(&mut self) -> bool {
+        self.apply_aside(host::region_panel(ASIDE))
+    }
+
+    fn apply_aside(&mut self, wanted: Option<String>) -> bool {
+        if wanted == self.aside {
+            return false;
+        }
+        if let Some(old) = self.aside.take() {
+            let mut ids = Vec::new();
+            self.root.pane_ids(&mut ids);
+            for id in ids {
+                if self.root.pane(id).is_some_and(|p| p.content == Content::Panel(old.clone())) {
+                    self.root.take(id);
+                }
+            }
+        }
+        if let Some(panel) = &wanted
+            && !self.shows(panel)
+        {
+            let pane = Pane { id: self.next_id, content: Content::Panel(panel.clone()) };
+            self.next_id += 1;
+            self.focused = pane.id;
+            self.dock_right(pane);
+        }
+        self.aside = wanted;
+        true
+    }
+
+    fn shows(&self, panel: &str) -> bool {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        ids.iter()
+            .any(|id| self.root.pane(*id).is_some_and(|p| p.content == Content::Panel(panel.to_owned())))
+    }
+
+    /// Add a pane along the window's right edge, a bit under a third wide.
+    fn dock_right(&mut self, pane: Pane) {
+        const SHARE: f32 = 0.3;
+        match &mut self.root {
+            Tile::Split { axis: Axis::Horizontal, sizes, children, .. } => {
+                for s in sizes.iter_mut() {
+                    *s *= 1. - SHARE;
+                }
+                sizes.push(SHARE);
+                children.push(Tile::Pane(pane));
+            }
+            root => {
+                let old = std::mem::replace(root, Tile::Pane(Pane { id: 0, content: Content::Conversation(None) }));
+                let id = self.next_id;
+                self.next_id += 1;
+                self.root = Tile::Split {
+                    id,
+                    axis: Axis::Horizontal,
+                    sizes: vec![1. - SHARE, SHARE],
+                    children: vec![old, Tile::Pane(pane)],
+                };
+            }
+        }
+    }
+
+    fn handle_inner(&mut self, event: &UiEvent) -> bool {
         match event {
             UiEvent::SplitResized((id, sizes)) => {
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
@@ -702,6 +783,7 @@ impl Persist for Tiling {
         let mut map = std::collections::BTreeMap::new();
         map.insert("root".into(), self.root.to_json());
         map.insert("focused".into(), self.focused.to_json());
+        map.insert("aside".into(), self.aside.to_json());
         Value::Object(map)
     }
 
@@ -722,6 +804,7 @@ impl Persist for Tiling {
             root,
             menu: None,
             hovered: None,
+            aside: value.get("aside").and_then(String::from_json),
         })
     }
 }
@@ -789,6 +872,23 @@ mod tests {
         // Swap 3 and 2's contents.
         t.drop_pane(3, 2, DropEdge::Center);
         assert_eq!(t.root.pane(3).unwrap().content, Content::Panel(SIDEBAR.into()));
+    }
+
+    #[test]
+    fn aside_docks_and_undocks() {
+        let mut t = Tiling::default();
+        assert!(t.apply_aside(Some("hal.terminal/terminal".into())));
+        assert_eq!(t.pane_count(), 3);
+        assert!(t.shows("hal.terminal/terminal"));
+        let Tile::Split { sizes, children, .. } = &t.root else { panic!() };
+        assert_eq!(children.len(), 3);
+        assert!((sizes[2] - 0.3).abs() < 1e-5 && (sizes.iter().sum::<f32>() - 1.).abs() < 1e-5);
+        // Same request again: nothing to do.
+        assert!(!t.apply_aside(Some("hal.terminal/terminal".into())));
+        // Region cleared: the pane goes.
+        assert!(t.apply_aside(None));
+        assert_eq!(t.pane_count(), 2);
+        assert!(!t.shows("hal.terminal/terminal"));
     }
 
     #[test]

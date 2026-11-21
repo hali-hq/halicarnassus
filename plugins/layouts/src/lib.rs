@@ -101,7 +101,12 @@ impl Plugin for Layouts {
         match view.surface.as_str() {
             "focus" => self.focus(),
             "split" => self.split(),
-            "tiling" => self.tiling.render(),
+            "tiling" => {
+                if self.tiling.sync_aside() {
+                    self.save();
+                }
+                self.tiling.render()
+            }
             _ => self.classic(),
         }
     }
