@@ -31,6 +31,8 @@ struct Manager {
     claude_dir: String,
     /// Why the last folder change was refused.
     claude_dir_error: Option<String>,
+    /// Why the last prompt cache change wasn't saved.
+    cache_error: Option<String>,
 }
 persist!(Manager { tab, name, idea });
 
@@ -189,6 +191,9 @@ impl Plugin for Manager {
                     _ => Tab::Plugins,
                 };
             }
+            "prompt-cache" => {
+                self.cache_error = host::set_prompt_cache_1h(arg == "1h").err();
+            }
             "customize" => {
                 host::close_modal();
                 host::customize_plugin(arg);
@@ -329,6 +334,22 @@ impl Manager {
                     ),
             )
             .when_some(self.claude_dir_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
+            .child(div().h(6.))
+            .child(section("Prompt cache"))
+            .child(
+                text(
+                    "How long Claude keeps a conversation cached between messages. Coming back after \
+                     it expires means paying to write the whole conversation again. An hour costs a \
+                     little more per message (cache writes 2x input instead of 1.25x) but covers \
+                     breaks. Applies to sessions started after the change.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(cache_options(host::prompt_cache_1h()))
+            .when_some(self.cache_error.clone(), |d, err| {
                 d.child(text(err).text_xs().text_color("danger"))
             })
     }
@@ -728,3 +749,29 @@ fn field(input: El) -> El {
 }
 
 export_plugin!(Manager);
+
+/// The two prompt cache lifetimes, as a pair of choice rows.
+fn cache_options(one_hour: bool) -> El {
+    let row = |label: &str, value: &str, on: bool| {
+        div()
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(10.)
+            .py(8.)
+            .rounded(8.)
+            .border_1()
+            .border_color(if on { "accent" } else { "border" })
+            .when(on, |d| d.bg("accent-soft"))
+            .hover(|s| s.bg("surface-hover"))
+            .on_click(action("prompt-cache", value))
+            .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+            .child(text(label.to_owned()).text_sm())
+    };
+    div()
+        .flex_row()
+        .gap(6.)
+        .child(row("1 hour", "1h", one_hour))
+        .child(row("5 minutes", "5m", !one_hour))
+}

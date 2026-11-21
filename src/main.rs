@@ -14,6 +14,7 @@ mod locations;
 mod plugins;
 mod processes;
 mod project;
+mod settings;
 mod store;
 mod textfiles;
 mod thread;

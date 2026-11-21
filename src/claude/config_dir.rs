@@ -14,35 +14,11 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, OnceLock},
 };
 
 use anyhow::{Context as _, Result};
-use serde::{Deserialize, Serialize};
 
 const ENV: &str = "CLAUDE_CONFIG_DIR";
-
-#[derive(Default, Serialize, Deserialize)]
-struct Settings {
-    /// `None`: the default folder (see the module docs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    claude_config_dir: Option<PathBuf>,
-}
-
-fn settings_path() -> PathBuf {
-    crate::store::data_dir().join("settings.json")
-}
-
-fn settings() -> &'static Mutex<Settings> {
-    static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
-        let settings = std::fs::read(settings_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Mutex::new(settings)
-    })
-}
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -64,7 +40,7 @@ pub fn default_dir() -> PathBuf {
 
 /// The folder chosen in settings, if any.
 pub fn chosen() -> Option<PathBuf> {
-    settings().lock().ok()?.claude_config_dir.clone()
+    crate::settings::get(|s| s.claude_config_dir.clone())
 }
 
 /// The folder new and resumed sessions use.
@@ -112,17 +88,7 @@ pub fn set(dir: Option<&str>) -> Result<bool, String> {
         }
     };
     let before = current();
-    {
-        let mut settings = settings().lock().map_err(|_| "settings lock poisoned".to_owned())?;
-        settings.claude_config_dir = dir;
-        let bytes = serde_json::to_vec_pretty(&*settings).map_err(|e| e.to_string())?;
-        let path = settings_path();
-        let tmp = path.with_extension("json.tmp");
-        std::fs::create_dir_all(crate::store::data_dir())
-            .and_then(|()| std::fs::write(&tmp, bytes))
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
-    }
+    crate::settings::update(|s| s.claude_config_dir = dir)?;
     Ok(current() != before)
 }
 
