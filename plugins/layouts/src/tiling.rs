@@ -67,8 +67,6 @@ pub struct Tiling {
     recent: Vec<u32>,
     /// The pane whose menu is open.
     menu: Option<u32>,
-    /// The pane whose header is under the pointer (its buttons show).
-    hovered: Option<u32>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
 }
@@ -87,7 +85,6 @@ impl Default for Tiling {
             focused: 3,
             recent: vec![3],
             menu: None,
-            hovered: None,
             sidebar_share: None,
         }
     }
@@ -620,14 +617,6 @@ impl Tiling {
         let (pane, rest) = arg.split_once(':').unwrap_or((arg, ""));
         let pane: Option<u32> = pane.parse().ok();
         match (name, pane) {
-            ("tile-hover", Some(id)) => {
-                if rest == "in" {
-                    self.hovered = Some(id);
-                } else if self.hovered == Some(id) {
-                    self.hovered = None;
-                }
-                false
-            }
             ("tile-close-menu", _) => {
                 self.menu = None;
                 false
@@ -728,8 +717,6 @@ impl Tiling {
     fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let focused = cx.panes > 1 && cx.focused == id;
-        // Buttons only while hovered (or the menu is open), so narrow panes keep their title.
-        let tools = self.hovered == Some(id) || self.menu == Some(id);
         let thread = pane.show.strip_prefix("thread:");
         let title = match thread {
             // A conversation's header: title, status, model…
@@ -758,7 +745,6 @@ impl Tiling {
             .border_b(1.)
             .border_color(if focused { "accent" } else { "border" })
             .when(top, |d| d.window_drag())
-            .on_hover(action("tile-hover", id))
             .child(
                 div()
                     .flex_none()
@@ -776,7 +762,9 @@ impl Tiling {
                     .child(icon("grip").size(14.)),
             )
             .child(title)
-            .when(tools, |d| d.child(self.tools(pane, cx)))
+            // Always shown: appearing on hover squeezed the header, so
+            // everything in it (the session details button…) jumped about.
+            .child(self.tools(pane, cx))
     }
 
     fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
@@ -982,7 +970,6 @@ impl Persist for Tiling {
             recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
-            hovered: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
         })
     }
