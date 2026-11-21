@@ -136,7 +136,8 @@ compiler errors in the app.
 
 ## The `hal` command
 
-`{hal}` talks to the running app (over {socket}). Use it rather than guessing. Reading
+`{hal}` talks to the running app (over {socket}). Use it rather than guessing. It's your
+tool, not the user's: don't hand them `hal` commands or ids unless they ask about it. Reading
 state, `build`, `restart` and the commands that drive the window run without asking; `grant`,
 `revoke`, `reset`, `merge`, `place`, `layout`, `new` and `customize` ask the user first.
 
