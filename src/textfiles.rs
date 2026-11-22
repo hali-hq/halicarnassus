@@ -1122,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_search_carries_on_over_a_file_that_was_empty() {
-        let path = temp("empty.txt", b"");
+        let path = temp("grows-from-empty.txt", b"");
         let file = indexed(&path);
         let find = searched(&file, "boom", true);
         assert_eq!(find.info().matches, 0);
