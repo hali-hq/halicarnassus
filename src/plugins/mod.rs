@@ -18,6 +18,7 @@ pub mod cli;
 mod cli_thread;
 pub mod config;
 pub mod drive;
+pub mod fs;
 mod host_api;
 pub mod inputs;
 pub mod manager;
@@ -106,10 +107,15 @@ pub fn init(cx: &mut App) {
             AppEvent::ThreadCreated(id) => H::ThreadCreated(id),
             AppEvent::ThreadDeleted(id) => H::ThreadDeleted(id),
         };
-        // Threads are in the catalog.
-        let catalog = matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
+        // Threads are in the catalog, and the active thread's project
+        // decides which project plugins are in scope.
+        let scope_changed = matches!(event, H::ActiveThreadChanged(_)) && registry::update_active_cwd(cx);
+        let catalog = scope_changed || matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
         // Not mid-update of the app state: plugins may read it.
         cx.defer(move |cx| {
+            if scope_changed {
+                registry::rebind_keys(cx);
+            }
             registry::broadcast(event, cx);
             if catalog {
                 registry::broadcast(H::CatalogChanged, cx);
@@ -119,6 +125,7 @@ pub fn init(cx: &mut App) {
     .detach();
 
     crate::processes::init(cx);
+    fs::init(cx);
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);

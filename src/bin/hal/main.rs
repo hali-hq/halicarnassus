@@ -57,7 +57,9 @@ pub fn ask(args: &[String]) -> Result<(bool, String), String> {
         )
     })?;
     let cwd = std::env::current_dir().unwrap_or_default();
-    let request = serde_json::json!({ "args": args, "cwd": cwd });
+    // Set in each thread's Claude session, so plugins know who's calling.
+    let thread = std::env::var("HAL_THREAD").ok();
+    let request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread });
     writeln!(stream, "{request}")
         .and_then(|()| stream.flush())
         .map_err(|err| format!("Couldn't talk to Halicarnassus: {err}"))?;

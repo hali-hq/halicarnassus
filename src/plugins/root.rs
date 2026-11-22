@@ -332,8 +332,31 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
             "read files".to_owned(),
             "wants to read files on this Mac that you can read, to show them.",
         )
+    } else if question.capability == super::fs::WRITE {
+        (
+            "write files".to_owned(),
+            "wants to create, change and delete files on this Mac that you can change.",
+        )
     } else {
         (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
+    };
+    let (title, body) = if question.capability == super::manager::TRUST {
+        let folder = std::path::Path::new(&question.plugin)
+            .file_name()
+            .map_or_else(|| question.plugin.clone(), |n| n.to_string_lossy().into_owned());
+        (
+            format!("Load plugins from “{folder}”?"),
+            format!(
+                "{} has plugins in .halicarnassus/plugins. They're built from the project's code and \
+                 run inside the app. Only load plugins from projects you trust.",
+                question.plugin
+            ),
+        )
+    } else {
+        (
+            format!("Allow “{}” to {what}?", question.name),
+            format!("The plugin {} {detail} Only allow plugins you trust.", question.plugin),
+        )
     };
     div()
         .id("approval-layer")
@@ -366,12 +389,9 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Allow “{}” to {what}?", question.name)),
+                        .child(title),
                 )
-                .child(div().text_sm().text_color(theme::text_muted()).child(format!(
-                    "The plugin {} {detail} Only allow plugins you trust.",
-                    question.plugin
-                )))
+                .child(div().text_sm().text_color(theme::text_muted()).child(body))
                 .child(
                     div()
                         .text_xs()

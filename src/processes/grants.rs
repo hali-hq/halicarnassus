@@ -101,6 +101,7 @@ pub fn grant(plugin: &str, capability: &str, allow: bool, cx: &mut App) {
     }
     if !allow && capability == crate::textfiles::CAPABILITY {
         crate::textfiles::close_plugin(plugin);
+        crate::plugins::fs::unwatch_plugin(plugin);
     }
     if is_pending(plugin, capability, cx) {
         cx.global_mut::<PendingApprovals>()

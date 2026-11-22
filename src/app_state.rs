@@ -327,6 +327,12 @@ impl AppState {
     /// background: the window stays where it is, and an untouched thread is
     /// never reused (the user may be about to type into it). For `hal thread new`.
     pub fn start_thread(&mut self, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<Thread> {
+        self.start_thread_as(cwd, None, cx)
+    }
+
+    /// `start_thread`, with the id chosen up front (a plugin's
+    /// `start-thread` returns it before the thread exists).
+    pub fn start_thread_as(&mut self, cwd: PathBuf, id: Option<String>, cx: &mut Context<Self>) -> Entity<Thread> {
         let ix = self.ensure_project(cwd.clone());
         let (model, effort) = self
             .active
@@ -336,7 +342,11 @@ impl AppState {
                 (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        let thread = cx.new(|_| Thread::new(cwd, model, effort, self.last_mode));
+        let mut new = Thread::new(cwd, model, effort, self.last_mode);
+        if let Some(id) = id {
+            new.id = id;
+        }
+        let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
         self.projects[ix].threads.insert(0, thread.clone());
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));

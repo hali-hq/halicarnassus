@@ -1,6 +1,11 @@
 //! Loaded plugins, calling into them, and applying what they ask for.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
 
@@ -19,6 +24,8 @@ pub enum Origin {
     Builtin,
     /// In the user's plugin folder (created, customized or installed).
     User,
+    /// In a project's `.halicarnassus/plugins/` (see `manager::project_plugins`).
+    Project,
 }
 
 pub struct PluginEntry {
@@ -66,6 +73,27 @@ impl PluginEntry {
         self.manifest.as_ref().map(|m| m.id.as_str())
     }
 
+    /// For a project plugin: the project it came from (the folder holding
+    /// `.halicarnassus/plugins/<crate>`).
+    pub fn project_root(&self) -> Option<&Path> {
+        if self.origin != Origin::Project {
+            return None;
+        }
+        self.source_dir.as_deref()?.parent()?.parent()?.parent()
+    }
+
+    /// A project plugin that works only in its own project (it didn't ask
+    /// to be app-wide).
+    pub fn scoped(&self) -> bool {
+        self.origin == Origin::Project && !self.manifest.as_ref().is_some_and(|m| m.app_wide)
+    }
+
+    /// Whether this plugin works for something in `cwd`: everything does,
+    /// except a scoped project plugin outside its project.
+    pub fn serves(&self, cwd: &Path) -> bool {
+        !self.scoped() || self.project_root().is_some_and(|root| cwd.starts_with(root))
+    }
+
     pub fn running(&self) -> bool {
         self.instance
             .as_ref()
@@ -84,6 +112,9 @@ pub struct PluginRegistry {
     /// Newer built-ins that couldn't be merged into the user's copies of them
     /// automatically, by crate key.
     pub updates: std::collections::BTreeMap<String, super::upstream::PendingUpdate>,
+    /// The active thread's folder: scoped project plugins offer their
+    /// panels and commands only inside their project.
+    pub active_cwd: Option<PathBuf>,
 }
 
 impl Global for PluginRegistry {}
@@ -128,9 +159,14 @@ impl PluginRegistry {
         })
     }
 
+    /// Whether `entry` is in scope for the active thread (see `PluginEntry::serves`).
+    fn in_scope(&self, entry: &PluginEntry) -> bool {
+        !entry.scoped() || self.active_cwd.as_deref().is_some_and(|cwd| entry.serves(cwd))
+    }
+
     pub fn surfaces_with(&self, config: &UiConfig) -> Vec<t::SurfaceRef> {
         let mut out = Vec::new();
-        for entry in self.active_entries(config) {
+        for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
             let Some(m) = &entry.manifest else { continue };
             for (list, is_layout) in [(&m.layouts, true), (&m.panels, false)] {
                 for s in list {
@@ -202,7 +238,7 @@ impl PluginRegistry {
 
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
         let mut out = Vec::new();
-        for entry in self.active_entries(config) {
+        for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
             let Some(m) = &entry.manifest else { continue };
             for c in &m.commands {
                 out.push(t::CommandRef {
@@ -441,6 +477,48 @@ pub fn call<R>(
     result
 }
 
+/// The loaded plugin `name` refers to: its id, else the one id whose last
+/// dot-separated part it is (`tasks` for `halicarnassus.tasks`).
+pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
+    let registry = cx.global::<PluginRegistry>();
+    let ids: Vec<&str> = registry.entries.iter().filter_map(PluginEntry::id).collect();
+    if ids.contains(&name) {
+        return Ok(name.to_owned());
+    }
+    let matches: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| id.rsplit('.').next() == Some(name))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        [] => Err(format!("There's no plugin “{name}”. `hal status` lists them.")),
+        many => Err(format!("“{name}” could be any of {}; use the full id.", many.join(", "))),
+    }
+}
+
+/// `hal call <plugin> <method> [args…]`: the plugin's `call` export.
+pub fn call_method(
+    name: &str,
+    method: &str,
+    args: Vec<String>,
+    caller: t::Caller,
+    cx: &mut App,
+) -> Result<String, String> {
+    let id = resolve_id(name, cx)?;
+    if let Some(entry) = cx.global::<PluginRegistry>().entries.iter().find(|e| e.id() == Some(id.as_str()))
+        && !entry.serves(Path::new(&caller.cwd))
+    {
+        return Err(format!(
+            "{id} only works in its own project ({}).",
+            entry.project_root().map_or_else(String::new, |p| p.display().to_string())
+        ));
+    }
+    let result = call(&id, cx, |p, s| p.call_call(s, method, &args, &caller))?;
+    bump_epoch(cx);
+    result
+}
+
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
     if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
@@ -506,6 +584,27 @@ pub fn rebind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// Note the active thread's folder; true if that changes which project
+/// plugins are in scope.
+pub fn update_active_cwd(cx: &mut App) -> bool {
+    let state = app_state::get(cx);
+    let cwd = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
+    let registry = cx.global::<PluginRegistry>();
+    if registry.active_cwd == cwd {
+        return false;
+    }
+    let scope = |cwd: &Option<PathBuf>| -> Vec<bool> {
+        registry
+            .entries
+            .iter()
+            .map(|e| !e.scoped() || cwd.as_deref().is_some_and(|c| e.serves(c)))
+            .collect()
+    };
+    let changed = scope(&registry.active_cwd) != scope(&cwd);
+    cx.global_mut::<PluginRegistry>().active_cwd = cwd;
+    changed
+}
+
 /// Push plugin theme overrides into the native theme.
 pub fn apply_theme(cx: &mut App) {
     let overrides = cx
@@ -514,8 +613,22 @@ pub fn apply_theme(cx: &mut App) {
     crate::ui::theme::set_overrides(overrides);
 }
 
+/// Manifests of the loaded plugins, each with its project if it's a scoped
+/// project plugin.
+pub fn loaded_manifests(cx: &App) -> Vec<(t::Manifest, Option<PathBuf>)> {
+    let registry = cx.global::<PluginRegistry>();
+    registry
+        .active_entries(cx.global::<UiConfig>())
+        .filter_map(|e| {
+            let root = e.scoped().then(|| e.project_root().map(Path::to_path_buf)).flatten();
+            Some((e.manifest.clone()?, root))
+        })
+        .collect()
+}
+
 /// Something about the set of loaded plugins changed.
 pub fn plugins_changed(cx: &mut App) {
+    super::skill::write(cx);
     rebind_keys(cx);
     apply_theme(cx);
     broadcast(t::HostEvent::PluginsChanged, cx);
@@ -732,6 +845,28 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
+            Effect::Screenshot(path, max_width) => {
+                let Some(window) = cx.windows().first().copied() else {
+                    eprintln!("[plugins] {plugin_id}: no window to capture");
+                    continue;
+                };
+                let plugin = plugin_id.to_owned();
+                // Next frame: what the plugin just changed is on screen, and
+                // no window is borrowed.
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    if let Err(err) = crate::dev::capture(window, &path, max_width, cx) {
+                        eprintln!("[plugins] {plugin}: screenshot {}: {err}", path.display());
+                    }
+                })
+                .detach();
+            }
+            Effect::StartThread { id, cwd, prompt } => {
+                let thread = state.update(cx, |s, cx| s.start_thread_as(cwd, Some(id), cx));
+                if !prompt.trim().is_empty() {
+                    thread.update(cx, |t, cx| t.send(prompt, Vec::new(), cx));
+                }
+            }
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     eprintln!("[plugins] {err}");

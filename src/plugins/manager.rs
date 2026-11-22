@@ -130,14 +130,16 @@ fn crate_name(manifest: &Path) -> Option<String> {
 /// (key, origin, source dir, wasm path) of every plugin on disk.
 type Found = (String, Origin, Option<PathBuf>, PathBuf);
 
-fn discover() -> Vec<PluginEntry> {
-    find_plugins()
+fn discover(projects: &[PathBuf]) -> Vec<PluginEntry> {
+    find_plugins(projects)
         .into_iter()
         .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
         .collect()
 }
 
-fn find_plugins() -> Vec<Found> {
+/// Every plugin there is: built-ins, the user's, and those of `projects`
+/// (trusted projects only; see [`project_plugins`]).
+fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
     let mut entries = Vec::new();
     if let Some(root) = builtin_root() {
         for dir in sorted_dirs(&root) {
@@ -171,7 +173,112 @@ fn find_plugins() -> Vec<Found> {
             entries.push((key, Origin::User, None, wasm));
         }
     }
+    for root in projects {
+        for dir in project_plugin_dirs(root) {
+            let Some(crate_name) = crate_name(&dir.join("Cargo.toml")) else { continue };
+            // Two projects with a crate of the same name: the first wins.
+            if entries.iter().any(|(k, o, ..)| *k == crate_name && *o == Origin::Project) {
+                // Discovery runs every tick: say it once.
+                static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !said.contains(&dir) {
+                    eprintln!("[plugins] skipping {}: a project plugin named {crate_name} is loaded", dir.display());
+                    said.push(dir);
+                }
+                continue;
+            }
+            link_project_sdk(root);
+            let wasm = wasm_path(&project_target_dir(root), &crate_name);
+            entries.push((crate_name, Origin::Project, Some(dir), wasm));
+        }
+    }
     entries
+}
+
+// ---- Project plugins -----------------------------------------------------------------
+//
+// A project can carry plugins in `<project>/.halicarnassus/plugins/<crate>/`,
+// checked into its repository. They load once the user trusts the project
+// (asked once per folder, the answer kept with capability approvals under
+// the project's path), and work only for threads inside that project
+// unless their manifest says `app-wide`. They build against the app's SDK
+// through `.halicarnassus/sdk`, a link the app makes (and gitignores), so
+// the crate's `Cargo.toml` can say `hal-sdk = { path = "../../sdk" }` on
+// every machine.
+
+/// What the user is asked to allow for a project's plugins.
+pub const TRUST: &str = "project-plugins";
+
+/// Crate folders in a project's `.halicarnassus/plugins/`.
+pub fn project_plugin_dirs(root: &Path) -> Vec<PathBuf> {
+    sorted_dirs(&root.join(".halicarnassus/plugins"))
+        .into_iter()
+        .filter(|dir| dir.join("Cargo.toml").exists())
+        .collect()
+}
+
+/// Each project's plugins build into their own folder, so crates with the
+/// same name in different projects don't overwrite each other.
+fn project_target_dir(root: &Path) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(root, &mut hasher);
+    store::data_dir()
+        .join("project-plugin-target")
+        .join(format!("{:016x}", std::hash::Hasher::finish(&hasher)))
+}
+
+/// Point `<project>/.halicarnassus/sdk` at the app's SDK copy, and keep the
+/// link out of git.
+fn link_project_sdk(root: &Path) {
+    let sdk = upstream::standalone_sdk_dir();
+    let dir = root.join(".halicarnassus");
+    let link = dir.join("sdk");
+    if std::fs::read_link(&link).is_ok_and(|target| target == sdk) {
+        return;
+    }
+    let _ = std::fs::remove_file(&link);
+    if let Err(err) = std::os::unix::fs::symlink(&sdk, &link) {
+        eprintln!("[plugins] couldn't link {}: {err}", link.display());
+    }
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(&ignore, "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n");
+    }
+}
+
+/// Projects the user has trusted to load plugins, and those that have
+/// plugins and haven't been asked about yet.
+fn project_folders(cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let state = crate::app_state::get(cx);
+    let paths: Vec<PathBuf> = state.read(cx).projects.iter().map(|p| p.path.clone()).collect();
+    let mut trusted = Vec::new();
+    let mut unasked = Vec::new();
+    for path in paths {
+        match crate::processes::grants::is_allowed(&path.to_string_lossy(), TRUST, cx) {
+            Some(true) => trusted.push(path),
+            Some(false) => {}
+            None => unasked.push(path),
+        }
+    }
+    (trusted, unasked)
+}
+
+/// Ask about untrusted projects that have plugins (off the main thread:
+/// it looks at each project's folder).
+async fn ask_about_projects(unasked: Vec<PathBuf>, cx: &mut AsyncApp) {
+    if unasked.is_empty() {
+        return;
+    }
+    let with_plugins: Vec<PathBuf> = cx
+        .background_spawn(async move {
+            unasked.into_iter().filter(|root| !project_plugin_dirs(root).is_empty()).collect()
+        })
+        .await;
+    cx.update(|cx| {
+        for root in with_plugins {
+            crate::processes::grants::request_approval(&root.to_string_lossy(), TRUST, cx);
+        }
+    });
 }
 
 fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
@@ -315,8 +422,16 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<()
             }
         }
     }
-    for job in jobs.iter().filter(|j| j.origin == Origin::User) {
-        let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &user_target_dir(), &[]);
+    for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
+        let target = match job.origin {
+            Origin::Project => job
+                .dir
+                .ancestors()
+                .nth(3)
+                .map_or_else(user_target_dir, project_target_dir),
+            _ => user_target_dir(),
+        };
+        let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &target, &[]);
         results.push((job.key.clone(), result));
     }
     results
@@ -334,7 +449,8 @@ pub fn start(cx: &mut App) {
         return;
     }
     prepare_user_plugins();
-    let entries = discover();
+    let (projects, unasked) = project_folders(cx);
+    let entries = discover(&projects);
     if entries.is_empty() {
         cx.update_global::<PluginRegistry, _>(|r, _| {
             r.fatal = Some("No plugins were found (looked in the app's plugins folder and your plugin folder).".into());
@@ -343,7 +459,9 @@ pub fn start(cx: &mut App) {
         return;
     }
     cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
+    registry::update_active_cwd(cx);
     cx.spawn(async move |cx| {
+        ask_about_projects(unasked, cx).await;
         let keys: Vec<(String, Origin)> = cx.update(|cx| {
             cx.global::<PluginRegistry>()
                 .entries
@@ -380,6 +498,7 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
             .collect()
     });
     let (builtin_sdk, user_sdk) = (sdk_dir(), upstream::user_sdk_dir());
+    let project_sdk = Some(upstream::standalone_sdk_dir());
     let stale: Vec<(BuildJob, Option<SystemTime>)> = cx
         .background_spawn(async move {
             candidates
@@ -388,6 +507,7 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
                     let sdk = match origin {
                         Origin::Builtin => builtin_sdk.as_deref(),
                         Origin::User => user_sdk.as_deref(),
+                        Origin::Project => project_sdk.as_deref(),
                     };
                     let newest = newest_source_mtime(&dir, sdk);
                     let wasm_time = mtime(&wasm);
@@ -619,9 +739,11 @@ async fn watch(cx: &mut AsyncApp) {
                 .map(|e| (e.key.clone(), e.origin))
                 .collect()
         });
+        let (projects, unasked) = cx.update(|cx| project_folders(cx));
+        ask_about_projects(unasked, cx).await;
         let fresh: Vec<Found> = cx
             .background_spawn(async move {
-                find_plugins()
+                find_plugins(&projects)
                     .into_iter()
                     .filter(|(key, origin, ..)| !known.iter().any(|(k, o)| k == key && o == origin))
                     .collect()

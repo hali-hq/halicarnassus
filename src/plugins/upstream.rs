@@ -236,16 +236,20 @@ fn as_user_copy(mut files: Files, sdk: &Path) -> Files {
     files
 }
 
-/// Refresh `<data>/sdk` from the app's SDK when they differ (installed app
-/// only). Unchanged files keep their mtimes, so plugins only rebuild when the
-/// SDK really changed.
+/// A copy of the SDK that builds on its own (no workspace fields): what user
+/// plugins build against in the installed app, and project plugins always
+/// (through their `.halicarnassus/sdk` link).
+pub fn standalone_sdk_dir() -> PathBuf {
+    store::data_dir().join("sdk")
+}
+
+/// Refresh `<data>/sdk` from the app's SDK when they differ. Unchanged files
+/// keep their mtimes, so plugins only rebuild when the SDK really changed.
 pub fn sync_sdk() -> anyhow::Result<()> {
-    if manager::running_from_source() {
-        return Ok(());
-    }
-    let (Some(from), Some(to)) = (manager::sdk_dir(), user_sdk_dir()) else {
+    let Some(from) = manager::sdk_dir() else {
         return Ok(());
     };
+    let to = standalone_sdk_dir();
     let mut files = read_files(&from);
     // The bindings generator is a dev tool for changing the contract.
     files.retain(|rel, _| !rel.starts_with("gen"));
