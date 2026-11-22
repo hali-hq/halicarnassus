@@ -139,6 +139,9 @@ impl AppState {
             if let Err(err) = this.collect_save(true, &[], cx).write() {
                 eprintln!("[store] save on quit failed: {err:#}");
             }
+            // Nothing drops the threads on the way out, so end their `claude`
+            // processes here, or they'd carry on without the app.
+            crate::claude::live::stop_all(std::time::Duration::from_millis(500));
             async {}
         });
         this._subscriptions.push(quit);
