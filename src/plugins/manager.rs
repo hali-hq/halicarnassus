@@ -755,6 +755,16 @@ fn swap_in(
         Ok(pair) => pair,
         Err(err) => return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx),
     };
+    // Before it gets anything kept under its id (storage, grants, saved state).
+    if let Some(holder) = cx.global::<PluginRegistry>().id_holder(&manifest.id, origin, key) {
+        let error = format!(
+            "Another plugin already uses the id {}: {}. Give this one an id of its own in its \
+             manifest (`manifest(\"<id>\", …)` in its lib.rs).",
+            manifest.id,
+            describe_entry(holder)
+        );
+        return set_error(key, origin, Some(error), cx);
+    }
     instance.state().kv = config::load_kv(&manifest.id);
     instance.state().source = Some((origin, key.to_owned()));
     // Grants kept by id in older `ui.json`s, before `init` may need them.
@@ -789,6 +799,19 @@ fn swap_in(
     }
     if cx.global::<PluginRegistry>().ready {
         registry::plugins_changed(cx);
+    }
+}
+
+/// "the built-in files", "notes in your plugin folder", "tasks from the
+/// project “x”": which plugin an entry is, for messages.
+fn describe_entry(entry: &PluginEntry) -> String {
+    match entry.origin {
+        Origin::Builtin => format!("the built-in {}", entry.key),
+        Origin::User => format!("{} in your plugin folder", entry.key),
+        Origin::Project => match entry.project_root().and_then(Path::file_name) {
+            Some(name) => format!("{} from the project “{}”", entry.key, name.to_string_lossy()),
+            None => format!("the project plugin {}", entry.key),
+        },
     }
 }
 
