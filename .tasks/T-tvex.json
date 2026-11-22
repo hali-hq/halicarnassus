@@ -7,7 +7,8 @@
     "tooling"
   ],
   "priority": 0,
+  "size": "m",
   "status": "backlog",
   "title": "Adopt rustfmt and a clippy lint policy",
-  "updated": 1795311135
+  "updated": 1795318980
 }

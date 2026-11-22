@@ -8,7 +8,8 @@
     "composer"
   ],
   "priority": 0,
+  "size": "s",
   "status": "todo",
   "title": "Files panel: mention a file in the composer",
-  "updated": 1795311135
+  "updated": 1795318980
 }

@@ -7,7 +7,8 @@
     "host"
   ],
   "priority": 4,
+  "size": "s",
   "status": "todo",
   "title": "Gate interrupt, archive and delete behind the threads capability",
-  "updated": 1795311062
+  "updated": 1795318979
 }

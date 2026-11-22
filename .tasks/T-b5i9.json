@@ -8,7 +8,8 @@
     "settings"
   ],
   "priority": 0,
+  "size": "m",
   "status": "todo",
   "title": "Compact before the prompt cache expires (setting)",
-  "updated": 1795311135
+  "updated": 1795318980
 }

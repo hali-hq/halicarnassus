@@ -7,7 +7,8 @@
     "plugins"
   ],
   "priority": 0,
+  "size": "xs",
   "status": "backlog",
   "title": "Remove the `slot()` alias from the SDK",
-  "updated": 1795311135
+  "updated": 1795318980
 }

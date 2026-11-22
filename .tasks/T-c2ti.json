@@ -8,7 +8,8 @@
     "plugins"
   ],
   "priority": 4,
+  "size": "m",
   "status": "todo",
   "title": "Deferred replies to hal call",
-  "updated": 1795311062
+  "updated": 1795318980
 }

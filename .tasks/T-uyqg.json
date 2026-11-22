@@ -1,5 +1,11 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795318963,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "Canceled: it would mean rewriting history that's already pushed to main, which isn't worth it for a misplaced composer change. Agreed in the thread \"Visualising Hal task tool calls\"."
+    }
+  ],
   "created": 1795311135,
   "description": "The composer's \"no Auto effort, pin `high`\" change ended up inside `a1f0d04` (the plugin\ncontract commit) by accident.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-uyqg",
@@ -7,7 +13,7 @@
     "git"
   ],
   "priority": 0,
-  "status": "todo",
+  "status": "canceled",
   "title": "Move the pinned-effort change into its own commit (optional)",
-  "updated": 1795311135
+  "updated": 1795318963
 }

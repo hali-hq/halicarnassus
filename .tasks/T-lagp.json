@@ -7,7 +7,8 @@
     "orchestrator"
   ],
   "priority": 3,
+  "size": "l",
   "status": "todo",
   "title": "Orchestrator: panel with a graph of agents and tasks",
-  "updated": 1795311062
+  "updated": 1795318979
 }

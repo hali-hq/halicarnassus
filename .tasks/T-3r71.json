@@ -8,7 +8,8 @@
     "host"
   ],
   "priority": 0,
+  "size": "l",
   "status": "backlog",
   "title": "Cost and token tracking over time (a usage plugin)",
-  "updated": 1795311135
+  "updated": 1795318980
 }

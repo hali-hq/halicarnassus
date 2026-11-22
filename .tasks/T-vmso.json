@@ -7,7 +7,8 @@
     "composer"
   ],
   "priority": 0,
+  "size": "s",
   "status": "todo",
   "title": "Use $ to mention skills in the composer",
-  "updated": 1795310496
+  "updated": 1795318980
 }

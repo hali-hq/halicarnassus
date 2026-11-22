@@ -8,7 +8,8 @@
     "plugins"
   ],
   "priority": 3,
+  "size": "m",
   "status": "todo",
   "title": "Plugin-to-plugin calls",
-  "updated": 1795311062
+  "updated": 1795318979
 }

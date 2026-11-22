@@ -8,7 +8,8 @@
     "testing"
   ],
   "priority": 0,
+  "size": "s",
   "status": "todo",
   "title": "Thread-to-thread messages: confirm a hook \"allow\" beats an auto-mode denial",
-  "updated": 1795311135
+  "updated": 1795318980
 }

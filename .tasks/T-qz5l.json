@@ -7,7 +7,8 @@
     "threads"
   ],
   "priority": 0,
+  "size": "m",
   "status": "backlog",
   "title": "Semantic thread search: Haiku ranks the summaries",
-  "updated": 1795311135
+  "updated": 1795318980
 }

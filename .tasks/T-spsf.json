@@ -8,7 +8,8 @@
     "host"
   ],
   "priority": 3,
+  "size": "m",
   "status": "todo",
   "title": "Mark messages sent by another thread or a plugin",
-  "updated": 1795311392
+  "updated": 1795318979
 }

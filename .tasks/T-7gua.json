@@ -8,7 +8,8 @@
     "sidebar"
   ],
   "priority": 0,
+  "size": "m",
   "status": "todo",
   "title": "Full-text search over archived threads",
-  "updated": 1795311135
+  "updated": 1795318980
 }

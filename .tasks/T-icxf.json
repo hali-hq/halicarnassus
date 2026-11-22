@@ -7,7 +7,8 @@
     "orchestrator"
   ],
   "priority": 2,
+  "size": "m",
   "status": "todo",
   "title": "Orchestrator: merge queue",
-  "updated": 1795311062
+  "updated": 1795318979
 }

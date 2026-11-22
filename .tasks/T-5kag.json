@@ -7,7 +7,8 @@
     "plugins"
   ],
   "priority": 0,
+  "size": "m",
   "status": "todo",
   "title": "Project plugins ask for all their permissions up front",
-  "updated": 1795310496
+  "updated": 1795318980
 }

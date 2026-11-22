@@ -7,7 +7,8 @@
     "threads"
   ],
   "priority": 4,
+  "size": "m",
   "status": "backlog",
   "title": "Thread permission rules are guardrails, not a boundary",
-  "updated": 1795311345
+  "updated": 1795318980
 }

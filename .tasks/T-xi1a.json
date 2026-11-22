@@ -7,7 +7,8 @@
     "settings"
   ],
   "priority": 0,
+  "size": "xs",
   "status": "todo",
   "title": "Settings: search field isn't aligned with its icon",
-  "updated": 1795310496
+  "updated": 1795318980
 }

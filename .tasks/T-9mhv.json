@@ -8,7 +8,8 @@
     "orchestrator"
   ],
   "priority": 2,
+  "size": "l",
   "status": "todo",
   "title": "Vector node and pan/zoom canvas for graphs",
-  "updated": 1795311062
+  "updated": 1795318979
 }

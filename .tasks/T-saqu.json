@@ -7,7 +7,8 @@
     "composer"
   ],
   "priority": 0,
+  "size": "xs",
   "status": "todo",
   "title": "Simpler composer placeholder",
-  "updated": 1795310496
+  "updated": 1795318980
 }
