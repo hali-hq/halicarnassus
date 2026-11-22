@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320326,
+      "by": "Paulius Imbrasas",
+      "text": "Composer placeholder is now just \"@ for files, / for commands\" (PLACEHOLDER in plugins/composer/src/lib.rs).",
+      "thread": "Small UI tasks: composer, settings, palette"
+    }
+  ],
   "created": 1795310496,
   "description": "No need to say \"Ask Claude anything\".",
   "id": "T-saqu",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "Simpler composer placeholder",
-  "updated": 1795318980
+  "updated": 1795320326
 }

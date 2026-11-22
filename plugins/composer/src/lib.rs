@@ -30,7 +30,7 @@ const ICONS_ONLY_BELOW: f32 = 270.;
 fn side_padding(width: f32) -> f32 {
     if width > 0. && width < 400. { 12. } else { 24. }
 }
-const PLACEHOLDER: &str = "Ask Claude anything — @ to mention files, / for commands";
+const PLACEHOLDER: &str = "@ for files, / for commands";
 /// Completion candidates fetched per query.
 const MAX_ITEMS: usize = 50;
 /// Completion rows shown at once (the window follows the selection).
