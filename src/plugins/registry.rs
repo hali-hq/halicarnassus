@@ -1187,6 +1187,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
+            Effect::FileViewReveal(handle, line) => crate::ui::file_view::reveal(plugin_id, handle, line, cx),
+            Effect::FileViewKeys(keys) => crate::ui::file_view::set_keys(plugin_id, keys, cx),
             Effect::SetKeybinding(id, keys) => {
                 if let Err(err) = super::keys::set(&id, keys, cx) {
                     eprintln!("[plugins] {plugin_id}: {err}");
