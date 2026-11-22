@@ -341,6 +341,9 @@ impl Host for HostState {
     fn close_modal(&mut self) {
         self.effects.push(Effect::CloseModal);
     }
+    fn set_modifier_hint(&mut self, panel: Option<String>, delay_ms: u32) {
+        self.effects.push(Effect::SetModifierHint(panel, delay_ms));
+    }
 
     // ---- What's shown ------------------------------------------------------------
 

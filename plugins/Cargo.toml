@@ -7,7 +7,7 @@
 [workspace]
 resolver = "3"
 exclude = ["sdk/gen"]
-members = ["sdk", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "themes", "settings"]
+members = ["sdk", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "themes", "settings", "key-helper"]
 
 [workspace.package]
 edition = "2024"

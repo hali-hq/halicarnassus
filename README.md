@@ -28,6 +28,7 @@ and watch the window update while you keep working.
 │  hal.plugins   Settings → Plugins (customize, create) and Layout          │
 │  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
+│  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```

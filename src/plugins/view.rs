@@ -92,6 +92,9 @@ pub struct PluginView {
     pub reference: String,
     /// As tall as its content rather than filling its box (a compact window).
     pub fit_height: bool,
+    /// Never takes the keyboard or becomes the focused view, even when
+    /// pressed (the modifier hint, which goes away on any press).
+    pub passive: bool,
     view_id: u64,
     /// Where it's mounted: the view whose slot holds it, and that slot's id.
     parent: Option<u64>,
@@ -165,6 +168,7 @@ impl PluginView {
             props: mount.props,
             reference: mount.reference,
             fit_height: false,
+            passive: false,
             view_id,
             parent: mount.parent,
             slot: mount.slot,
@@ -1253,13 +1257,19 @@ impl Render for PluginView {
         .size_full();
         div()
             .key_context("PluginView")
-            .track_focus(&self.focus_handle)
-            // Capture phase: outer views first, so the innermost one ends up focused,
-            // even when an element inside stops the press from bubbling.
-            .capture_any_mouse_down(move |_, _, cx| screen::press(view_id, cx))
+            // A passive view (the modifier hint) never takes the keyboard: a
+            // press on it goes on to what's under it. Tracking its focus
+            // handle would focus it on any click (GPUI does that for every
+            // tracked handle), and selecting text in it would too.
+            .when(!self.passive, |d| {
+                d.track_focus(&self.focus_handle)
+                    // Capture phase: outer views first, so the innermost one ends up
+                    // focused, even when an element inside stops the press from bubbling.
+                    .capture_any_mouse_down(move |_, _, cx| screen::press(view_id, cx))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
+            })
             .on_action(cx.listener(Self::copy_selection))
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
             .on_mouse_move(cx.listener(Self::selection_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::selection_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::selection_mouse_up))

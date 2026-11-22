@@ -29,6 +29,9 @@
 //!   (no commas, they separate steps)
 //! - `HAL_CRASH="8:hal.terminal"`    make a plugin behave as if it had trapped
 //! - `HAL_RELOAD="10:hal.terminal"`  reload a plugin (the error box's Reload button)
+//! - `HAL_ASSUME_FOCUSED=1`           count the window as focused for the modifier hint
+//!   (`set-modifier-hint`), so a test instance in the background shows it; hold
+//!   modifiers with `hal modifiers cmd-shift`
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
 //!   without the approval card (see src/processes/grants.rs)
 
@@ -41,6 +44,12 @@ use crate::{
     claude::PermissionMode,
     plugins::{self, root::Root},
 };
+
+/// `HAL_ASSUME_FOCUSED`: the window counts as focused for the modifier hint.
+pub fn assume_focused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HAL_ASSUME_FOCUSED").is_some_and(|v| v == "1"))
+}
 
 fn env_secs(key: &str) -> Option<f32> {
     std::env::var(key).ok()?.parse().ok()

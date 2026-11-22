@@ -227,6 +227,8 @@ hal: drive the running Halicarnassus app.
   hal ui [plugin] [--text]          what's on screen to click or type into (and its text)
   hal click <action> [plugin]       click the element with that action (or the one containing it)
   hal keys <keys…>                  type into whatever has focus; {enter}, {cmd-k}, {escape}…
+  hal modifiers [cmd-shift…]        hold modifier keys (ctrl, alt, shift, cmd, fn), as a real
+                                    modifiers-changed event; none given releases them all
   hal input <plugin> <id> [text…]   set an input's text, as if typed (empty text clears it)
   hal focus <plugin> <id>           focus an input
   hal mouse click <x> <y> [--fast] [--cmd]  a real press and release at window point x,y
@@ -441,6 +443,11 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
         (Some("keys"), Some(_)) => {
             let spec = rest(1);
             let reply = cx.update(|cx| super::drive::keys(&spec, cx));
+            settled(reply, cx).await
+        }
+        (Some("modifiers"), _) => {
+            let spec = rest(1);
+            let reply = cx.update(|cx| super::drive::modifiers(&spec, cx));
             settled(reply, cx).await
         }
         (Some("input"), Some(plugin)) if arg(2).is_some() => {
