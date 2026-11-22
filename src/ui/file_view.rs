@@ -18,6 +18,11 @@
 //! Scrolled to the end, the view stays at the end as lines arrive, like
 //! `tail -f`; scrolled anywhere else, it stays put.
 //!
+//! Lines are coloured by language (`crate::highlight`): guessed from the
+//! file's name and first line, or set by the plugin (`file-view-language`).
+//! Blocks are highlighted on a background thread; until one is ready its
+//! lines are drawn plain.
+//!
 //! Like terminals, each (plugin, file handle) gets one `FileView` entity in a
 //! global map, so the position survives re-renders and hot reloads. It's
 //! dropped once the plugin closes the file.
@@ -33,6 +38,7 @@ use gpui::{
 };
 
 use crate::{
+    highlight::{FileHighlights, Language, Spans, expand_tabs},
     plugins::{keys, runtime::t},
     textfiles::{self, Find, STRIDE, TextFile},
     ui::{text_input, theme},
@@ -150,10 +156,14 @@ pub fn element(plugin: &str, spec: &t::FileViewSpec, cx: &mut App) -> AnyElement
                     .into_any_element();
             };
             let pending = cx.global_mut::<Store>().pending.remove(&key);
+            let choice = cx.global_mut::<Store>().languages.remove(&key);
             let view = cx.new(|cx| {
                 let mut view = FileView::new(plugin, spec.file, file, cx);
                 if let Some(line) = pending {
                     view.go_to(line);
+                }
+                if let Some(choice) = choice {
+                    view.choice = choice;
                 }
                 view
             });
@@ -222,6 +232,35 @@ pub fn set_keys(plugin: &str, bindings: Vec<(String, String)>, cx: &mut App) {
     cx.default_global::<Store>().keys.insert(plugin.to_owned(), parsed);
 }
 
+/// `set-file-view-language`: highlight `plugin`'s view of file `handle` as
+/// `language` (a name or an extension; "Plain Text" for none), or guess
+/// again (`None`). An unknown language is plain text.
+pub fn set_language(plugin: &str, handle: u32, language: Option<&str>, cx: &mut App) {
+    let choice = match language {
+        None => Choice::Auto,
+        Some(name) => Language::named(name).map_or(Choice::Off, Choice::Set),
+    };
+    let key = (plugin.to_owned(), handle);
+    match cx.default_global::<Store>().views.get(&key).cloned() {
+        Some(view) => view.update(cx, |v, cx| {
+            v.choice = choice;
+            v.highlights = None;
+            v.guessed = false;
+            cx.notify();
+        }),
+        None => {
+            cx.global_mut::<Store>().languages.insert(key, choice);
+        }
+    }
+}
+
+/// `file-view-language`: what `plugin`'s view of file `handle` is
+/// highlighted as; none for plain text or before it's drawn.
+pub fn language(plugin: &str, handle: u32, cx: &App) -> Option<String> {
+    let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?.read(cx);
+    view.highlights.as_ref().map(|h| h.language().name().to_owned())
+}
+
 /// `file-view-state`: where `plugin`'s view of file `handle` is.
 pub fn state(plugin: &str, handle: u32, cx: &App) -> Option<t::FileViewInfo> {
     let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?.read(cx);
@@ -240,6 +279,18 @@ struct Store {
     pending: HashMap<(String, u32), u64>,
     /// Each plugin's keys (`file-view-keys`), normalized.
     keys: HashMap<String, Vec<(String, Verb)>>,
+    /// Languages set before the view existed (`file-view-language`).
+    languages: HashMap<(String, u32), Choice>,
+}
+
+/// Which language a view highlights as.
+#[derive(Clone, Copy)]
+enum Choice {
+    /// Guessed from the file's name and first line.
+    Auto,
+    /// Plain text.
+    Off,
+    Set(Language),
 }
 
 impl Global for Store {}
@@ -248,10 +299,11 @@ impl Global for Store {}
 fn sweep(cx: &mut App) {
     let store = cx.global::<Store>();
     let gone = |(plugin, handle): &(String, u32)| textfiles::get(plugin, *handle).is_none();
-    if store.views.keys().any(gone) || store.pending.keys().any(gone) {
+    if store.views.keys().any(gone) || store.pending.keys().any(gone) || store.languages.keys().any(gone) {
         let store = cx.global_mut::<Store>();
         store.views.retain(|key, _| !gone(key));
         store.pending.retain(|key, _| !gone(key));
+        store.languages.retain(|key, _| !gone(key));
     }
 }
 
@@ -313,6 +365,13 @@ pub struct FileView {
     /// The last render showed the end of the file, with `top` here: if
     /// nothing has moved it since, it follows the end as the file grows.
     following: Option<u64>,
+    choice: Choice,
+    /// The highlighter for the language in use, if any.
+    highlights: Option<FileHighlights>,
+    /// `Auto` has guessed (from the first line too, once there is one).
+    guessed: bool,
+    /// Redraws once the blocks asked for are highlighted.
+    highlight_wait: Option<gpui::Task<()>>,
 }
 
 impl FileView {
@@ -336,6 +395,10 @@ impl FileView {
             drag: Drag::None,
             polling: false,
             following: None,
+            choice: Choice::Auto,
+            highlights: None,
+            guessed: false,
+            highlight_wait: None,
         }
     }
 
@@ -564,6 +627,53 @@ impl FileView {
         (thumb, (height - thumb) * at as f32)
     }
 
+    /// Set up highlighting for the chosen language; for `Auto`, guess from
+    /// the name and, once the file has a line, its first line.
+    fn pick_language(&mut self, total: u64) {
+        let language = match self.choice {
+            Choice::Off => None,
+            Choice::Set(language) => Some(language),
+            Choice::Auto if self.guessed => return,
+            Choice::Auto => {
+                let first = if total > 0 { self.file.lines(0, 1, 256).pop().unwrap_or_default() } else { String::new() };
+                self.guessed = total > 0;
+                Language::detect(self.file.path(), &first)
+            }
+        };
+        let same = match (&self.highlights, language) {
+            (Some(h), Some(l)) => h.language().name() == l.name(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.highlights = language.map(|l| FileHighlights::new(l, self.file.clone()));
+        }
+    }
+
+    /// Blocks on screen are being highlighted: redraw once they're done.
+    fn wait_for_highlights(&mut self, cx: &mut Context<Self>) {
+        let Some(highlights) = &self.highlights else { return };
+        if self.highlight_wait.is_some() || !highlights.pending() {
+            return;
+        }
+        self.highlight_wait = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INDEX_POLL).await;
+                let done = this.update(cx, |view, _| !view.highlights.as_ref().is_some_and(FileHighlights::pending));
+                match done {
+                    Ok(false) => {}
+                    // Done, or the view is gone.
+                    Ok(true) | Err(_) => break,
+                }
+            }
+            this.update(cx, |view, cx| {
+                view.highlight_wait = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Re-render while the file is being indexed or searched, so the line
     /// count, scrollbar and matches keep up; after that, whenever the file
     /// grows (checked every [`GROWTH_POLL`] for as long as the view lives).
@@ -596,20 +706,28 @@ impl FileView {
 
     // ---- Drawing ---------------------------------------------------------------------
 
-    fn row(&self, line: u64, text: &str, find: Option<&Find>) -> impl IntoElement {
+    fn row(&self, line: u64, text: &str, find: Option<&Find>, spans: Option<&Spans>) -> impl IntoElement {
         let selected = self.selection().is_some_and(|(a, b)| (a..=b).contains(&line));
         let cursor = self.cursor == Some(line);
         let text = expand_tabs(text);
         let matches = find.map(|f| matches_in(&text, &f.query, f.case_sensitive)).unwrap_or_default();
+        let colours: Vec<(Range<usize>, HighlightStyle)> = spans
+            .into_iter()
+            .flatten()
+            // Spans come from another thread; never split a character.
+            .filter(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+            .map(|(r, kind)| (r.clone(), HighlightStyle { color: Some(kind.color()), ..HighlightStyle::default() }))
+            .collect();
         let text = SharedString::from(text);
-        let content: AnyElement = if matches.is_empty() {
+        let content: AnyElement = if matches.is_empty() && colours.is_empty() {
             text.into_any_element()
         } else {
-            let style = HighlightStyle {
+            let found = HighlightStyle {
                 background_color: Some(theme::warning().opacity(0.35)),
                 ..HighlightStyle::default()
             };
-            StyledText::new(text).with_highlights(matches.into_iter().map(|r| (r, style))).into_any_element()
+            let highlights = gpui::combine_highlights(colours, matches.into_iter().map(|r| (r, found)));
+            StyledText::new(text).with_highlights(highlights).into_any_element()
         };
         div()
             .h(px(self.line_h))
@@ -672,23 +790,26 @@ impl Render for FileView {
         self.gutter_w = (digits + 2.5) * self.char_w;
 
         let find = self.file.current_find();
+        self.pick_language(total);
         // One more than fits, for the partly visible row at the bottom.
         let rows = self.page() + 1;
         let end = self.top.saturating_add(rows).min(total);
         let mut lines = Vec::with_capacity(usize::try_from(end.saturating_sub(self.top)).unwrap_or(0));
-        let mut block: Option<(u64, Arc<Vec<String>>)> = None;
+        type Block = (u64, Arc<Vec<String>>, Option<Arc<Vec<Spans>>>);
+        let mut block: Option<Block> = None;
         for line in self.top..end {
             let n = line / STRIDE;
-            if block.as_ref().is_none_or(|(b, _)| *b != n) {
-                block = Some((n, self.file.block(n)));
+            if block.as_ref().is_none_or(|(b, _, _)| *b != n) {
+                let spans = self.highlights.as_ref().and_then(|h| h.block(n));
+                block = Some((n, self.file.block(n), spans));
             }
-            let text = block
-                .as_ref()
-                .and_then(|(_, b)| b.get((line % STRIDE) as usize))
-                .map_or("", String::as_str);
-            lines.push(self.row(line, text, find.as_deref()).into_any_element());
+            let ix = (line % STRIDE) as usize;
+            let text = block.as_ref().and_then(|(_, b, _)| b.get(ix)).map_or("", String::as_str);
+            let spans = block.as_ref().and_then(|(_, _, s)| s.as_ref()?.get(ix));
+            lines.push(self.row(line, text, find.as_deref(), spans).into_any_element());
         }
         self.poll(find.as_deref(), cx);
+        self.wait_for_highlights(cx);
 
         let this = cx.entity();
         let height = self.bounds.map_or(0., |b| f32::from(b.size.height));
@@ -779,11 +900,6 @@ fn matches_in(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>
     memchr::memmem::find_iter(&hay, &needle).map(|at| at..at + needle.len()).collect()
 }
 
-/// Tabs as 4 spaces (text runs don't lay out tab stops).
-fn expand_tabs(text: &str) -> String {
-    if text.contains('\t') { text.replace('\t', "    ") } else { text.to_owned() }
-}
-
 /// What a file view shows, for `hal ui`.
 pub struct Shown {
     /// "lines 1–40 of 200000 · cursor 12", numbered from 1 as shown.
@@ -808,7 +924,8 @@ pub fn describe(plugin: &str, handle: u32, cx: &App) -> Option<Shown> {
         format!(" · {} matching lines for {:?}{state}", info.matches, info.query)
     });
     let find = find.unwrap_or_default();
-    let summary = format!("lines {first}–{end} of {total}{indexing}{cursor}{selection}{find}");
+    let language = view.highlights.as_ref().map(|h| format!(" · {}", h.language().name())).unwrap_or_default();
+    let summary = format!("lines {first}–{end} of {total}{indexing}{language}{cursor}{selection}{find}");
     let count = usize::try_from(end - view.top.min(end)).unwrap_or(0);
     let texts = view.file.lines(view.top, count, textfiles::VIEW_LINE_BYTES);
     let lines = (view.top..).zip(texts).collect();

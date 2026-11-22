@@ -1775,6 +1775,16 @@ interface host {
     /// the file's views. Without `case-sensitive`, ASCII letters match
     /// either case. Ask how it's going with `file-find-state`.
     file-find: func(handle: u32, query: string, case-sensitive: bool);
+    /// The language your view of file `handle` is highlighted as (a name
+    /// from `languages`); none for plain text, or before it's drawn.
+    file-view-language: func(handle: u32) -> option<string>;
+    /// Highlight your view of file `handle` as `language`: a name from
+    /// `languages` or a file extension ("rs"). "Plain Text" (or anything
+    /// unknown) turns highlighting off; none goes back to guessing from the
+    /// file's name and first line, which is what views start with.
+    set-file-view-language: func(handle: u32, language: option<string>);
+    /// Every language the host can highlight, by name, sorted.
+    languages: func() -> list<string>;
     /// File `handle`'s search as it stands, and which match your view's
     /// cursor is on; none without a search.
     file-find-state: func(handle: u32) -> option<file-find-info>;

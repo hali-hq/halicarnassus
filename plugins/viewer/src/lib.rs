@@ -40,6 +40,11 @@ const REFOCUS: &str = "refocus:";
 const REFOCUS_MS: u32 = 50;
 /// A pane's Find input is `find:<view id>`.
 const FIND: &str = "find:";
+/// A pane's language menu filter is `lang:<view id>`.
+const LANG: &str = "lang:";
+/// The language menu's first two entries.
+const AUTO: &str = "Detect automatically";
+const PLAIN: &str = "Plain Text";
 /// Timer token while a search runs: the count is redrawn, and a pane that
 /// asked for the first match goes there once there is one.
 const FIND_POLL: &str = "find-poll";
@@ -120,6 +125,12 @@ struct Viewer {
     refreshing: bool,
     /// The file view's keys went to the host since this build loaded.
     keys_sent: bool,
+    /// The open language menu: its view, filter and highlighted entry.
+    lang_menu: Option<(u64, String, usize)>,
+    /// Focus the language menu's filter once it's drawn.
+    lang_focus: bool,
+    /// Every language the host highlights (fetched when first needed).
+    languages: Vec<String>,
     /// What we last put in the catalog.
     published: Vec<String>,
 }
@@ -132,6 +143,7 @@ impl Plugin for Viewer {
             .viewer(Ref::FILE, "file")
             .command("go-to-line", "Viewer: Go to line…", Some("ctrl-g"))
             .command("find", "Viewer: Find…", Some("cmd-f"))
+            .command("language", "Viewer: Set the language…", None)
             .command("find-next", "Viewer: Next match", Some("cmd-g"))
             .command(
                 "find-previous",
@@ -185,12 +197,26 @@ impl Plugin for Viewer {
             self.refreshing = true;
             host::set_timer(REFRESH_MS, REFRESH);
         }
+        if self
+            .lang_menu
+            .as_ref()
+            .is_some_and(|(v, _, _)| *v == view.id)
+            && std::mem::take(&mut self.lang_focus)
+        {
+            host::focus_input(&input_id(LANG, view.id));
+        }
         let error = self.errors.get(&path).cloned();
         div()
             .size_full()
             .flex_col()
             .text_sm()
-            .child(header(view.id, &path, info.as_ref()))
+            .child(header(
+                view.id,
+                &path,
+                info.as_ref(),
+                handle.and_then(host::file_view_language),
+                self.language_menu(view.id),
+            ))
             .when(goto, |d| d.child(goto_bar(view.id)))
             .when(find, |d| {
                 d.child(find_bar(view.id, found.as_ref(), self.case_sensitive))
@@ -229,6 +255,8 @@ impl Viewer {
                         "escape" => self.close_goto(id),
                         _ => {}
                     }
+                } else if let Some(id) = parse_view(&state.id, LANG) {
+                    self.language_key(id, &key);
                 } else if let Some(id) = parse_view(&state.id, FIND) {
                     match key.as_str() {
                         "enter" => self.find_next(id, true),
@@ -242,6 +270,11 @@ impl Viewer {
             UiEvent::InputChanged(state) => {
                 if let Some(id) = parse_view(&state.id, FIND) {
                     self.search(id, &state.text);
+                } else if parse_view(&state.id, LANG).is_some()
+                    && let Some((_, filter, at)) = &mut self.lang_menu
+                {
+                    filter.clone_from(&state.text);
+                    *at = 0;
                 }
                 return;
             }
@@ -290,6 +323,20 @@ impl Viewer {
                     self.find_open.insert(id);
                     self.find_focus.insert(id);
                 }
+            }
+            ("language", Some(id), Some(_)) => {
+                if self.lang_menu.as_ref().is_some_and(|(v, _, _)| *v == id) {
+                    self.lang_menu = None;
+                } else {
+                    self.lang_menu = Some((id, String::new(), 0));
+                    self.lang_focus = true;
+                    host::set_input_text(&input_id(LANG, id), "");
+                }
+            }
+            ("close-language", _, _) => self.lang_menu = None,
+            ("set-language", Some(id), Some(_)) => {
+                let name = action.splitn(3, ':').nth(2).unwrap_or_default().to_owned();
+                self.set_language(id, &name);
             }
             ("find-next", Some(id), Some(_)) => self.find_next(id, true),
             ("find-previous", Some(id), Some(_)) => self.find_next(id, false),
@@ -377,6 +424,126 @@ impl Viewer {
         if self.keys_sent {
             host::file_view_keys(&keys);
         }
+    }
+
+    /// The language menu's entries for its filter: "Detect automatically"
+    /// and "Plain Text" first, then the languages.
+    fn language_entries(&mut self, filter: &str) -> Vec<String> {
+        if self.languages.is_empty() {
+            self.languages = host::languages();
+        }
+        let filter = filter.trim().to_lowercase();
+        let wanted = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
+        [AUTO, PLAIN]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.languages.iter().cloned())
+            .filter(|name| wanted(name))
+            .collect()
+    }
+
+    /// View `id`'s language menu, if it's open there.
+    fn language_menu(&mut self, id: u64) -> Option<El> {
+        let (view, filter, at) = self.lang_menu.clone().filter(|(v, _, _)| *v == id)?;
+        let entries = self.language_entries(&filter);
+        let mut list = div()
+            .id(format!("lang-list:{view}"))
+            .max_h(320.)
+            .scroll_y()
+            .flex_col();
+        for (ix, name) in entries.iter().enumerate() {
+            list = list.child(
+                div()
+                    .px(8.)
+                    .py(4.)
+                    .rounded(5.)
+                    .truncate()
+                    .text_color("text")
+                    .when(ix == at, |d| d.bg("surface-hover"))
+                    .hover(|s| s.bg("surface-hover"))
+                    .on_click(format!("set-language:{view}:{name}"))
+                    .child(name.clone()),
+            );
+        }
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .px(8.)
+                    .py(4.)
+                    .text_color("text-faint")
+                    .child("No such language"),
+            );
+        }
+        Some(
+            overlay(OverlayAnchor::BelowRight)
+                .on_click_outside("close-language")
+                .id(format!("lang-menu:{view}"))
+                .mt(4.)
+                .w(240.)
+                .p(4.)
+                .rounded(8.)
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .shadow()
+                .flex_col()
+                .gap(4.)
+                .text_sm()
+                .child(
+                    div()
+                        .px(6.)
+                        .py(3.)
+                        .rounded(5.)
+                        .bg("app-bg")
+                        .border_1()
+                        .border_color("border")
+                        .child(
+                            text_input(input_id(LANG, view), "Filter languages")
+                                .max_lines(1)
+                                .intercept(&["up", "down", "enter", "escape"]),
+                        ),
+                )
+                .child(list),
+        )
+    }
+
+    /// Up / down / Enter / Escape in the language menu's filter.
+    fn language_key(&mut self, id: u64, key: &str) {
+        let Some((_, filter, at)) = self.lang_menu.clone() else {
+            return;
+        };
+        let entries = self.language_entries(&filter);
+        let last = entries.len().saturating_sub(1);
+        let at = match key {
+            "up" => at.saturating_sub(1),
+            "down" => (at + 1).min(last),
+            "enter" => {
+                if let Some(name) = entries.get(at) {
+                    self.set_language(id, &name.clone());
+                }
+                return;
+            }
+            "escape" => {
+                self.lang_menu = None;
+                host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
+                return;
+            }
+            _ => return,
+        };
+        if let Some((_, _, highlighted)) = &mut self.lang_menu {
+            *highlighted = at;
+        }
+        host::scroll_to_child(&format!("lang-list:{id}"), u32::try_from(at).unwrap_or(0));
+    }
+
+    /// Highlight view `id`'s file as `name` (or guess, or plain), close the
+    /// menu and give the keyboard back to the file.
+    fn set_language(&mut self, id: u64, name: &str) {
+        self.lang_menu = None;
+        if let Some(handle) = self.handle_of(id) {
+            host::set_file_view_language(handle, (name != AUTO).then_some(name));
+        }
+        host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
     }
 
     /// Search view `id`'s file for `query` as it's typed, and go to the
@@ -599,7 +766,14 @@ impl Viewer {
 // ---- Pieces ---------------------------------------------------------------------
 
 /// The file's name and folder, its size and line count, and buttons.
-fn header(view: u64, path: &str, info: Option<&FileInfo>) -> El {
+/// The path, size and lines, the language (a menu), and buttons.
+fn header(
+    view: u64,
+    path: &str,
+    info: Option<&FileInfo>,
+    language: Option<String>,
+    menu: Option<El>,
+) -> El {
     let status = match info {
         Some(info) if !info.done => {
             let pct = (info.indexed * 100).checked_div(info.size).unwrap_or(100);
@@ -634,6 +808,24 @@ fn header(view: u64, path: &str, info: Option<&FileInfo>) -> El {
                 .tooltip(path.to_owned()),
         )
         .child(div().flex_none().child(status))
+        .when(text_file, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap(2.)
+                    .px(5.)
+                    .py(1.)
+                    .rounded(4.)
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .tooltip("Language")
+                    .on_click(format!("language:{view}"))
+                    .child(language.unwrap_or_else(|| "Plain text".into()))
+                    .child(icon("chevron-down").size(10.))
+                    .when_some(menu, |d, menu| d.child(menu)),
+            )
+        })
         .when(text_file, |d| {
             d.child(
                 icon_button("search")

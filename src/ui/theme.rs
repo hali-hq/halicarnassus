@@ -101,6 +101,19 @@ colors! {
     series_7 = rgb(0x2dd4bf);
     series_8 = rgb(0x94a3b8);
 
+    // Code (`crate::highlight`).
+    syntax_comment = rgb(0x6f7280);
+    syntax_keyword = rgb(0xc099ff);
+    syntax_operator = rgb(0x89ddff);
+    syntax_string = rgb(0x9ece6a);
+    syntax_number = rgb(0xff9e64);
+    syntax_constant = rgb(0xff9e64);
+    syntax_function = rgb(0x82aaff);
+    syntax_type = rgb(0x4fd6be);
+    syntax_tag = rgb(0xff757f);
+    syntax_attribute = rgb(0xffc777);
+    syntax_variable = rgb(0xe0af68);
+
     diff_add_bg = rgba(0x4ade8018);
     diff_del_bg = rgba(0xf8717118);
 

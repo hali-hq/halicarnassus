@@ -251,7 +251,8 @@ src/
   thread.rs            conversation model: transcript items, streaming, permissions
   claude/              stream-json protocol and the CLI child process
   store.rs, project.rs, attachments.rs
-  textfiles.rs         files plugins open: background line index, reads by line range
+  textfiles.rs         files plugins open: background line index, reads by line range, search, follows growth
+  highlight.rs         syntax highlighting (syntect grammars) for file views and code blocks
   plugins/
     runtime.rs         wasmtime, WIT bindings, time-limited calls
     host_api.rs        the functions plugins import

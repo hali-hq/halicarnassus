@@ -819,6 +819,15 @@ impl Host for HostState {
     fn file_view_state(&mut self, handle: u32) -> Option<t::FileViewInfo> {
         crate::ui::file_view::state(&self.plugin_id, handle, self.app())
     }
+    fn file_view_language(&mut self, handle: u32) -> Option<String> {
+        crate::ui::file_view::language(&self.plugin_id, handle, self.app())
+    }
+    fn set_file_view_language(&mut self, handle: u32, language: Option<String>) {
+        self.effects.push(Effect::FileViewLanguage(handle, language));
+    }
+    fn languages(&mut self) -> Vec<String> {
+        crate::highlight::Language::all().into_iter().map(str::to_owned).collect()
+    }
     fn file_view_keys(&mut self, keys: Vec<(String, String)>) {
         self.effects.push(Effect::FileViewKeys(keys));
     }

@@ -7,7 +7,9 @@
 //! code-bg, user-bubble, border, border-strong, text, text-muted, text-faint,
 //! accent, accent-hover, accent-soft, selection, success, danger, danger-soft,
 //! warning, warning-soft, info, series-1 … series-8, diff-add-bg, diff-del-bg,
-//! ansi-0 … ansi-15 (terminal colors: black … white, then bright).
+//! ansi-0 … ansi-15 (terminal colors: black … white, then bright), syntax-comment,
+//! syntax-keyword, syntax-operator, syntax-string, syntax-number, syntax-constant,
+//! syntax-function, syntax-type, syntax-tag, syntax-attribute, syntax-variable (code).
 //!
 //! Icons: plus, arrow-up, stop, folder, folder-open, chevron-right,
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,

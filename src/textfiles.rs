@@ -84,6 +84,8 @@ pub struct TextFile {
     /// the file grew or was reopened, so a block read before that isn't
     /// cached after it.
     generation: AtomicU64,
+    /// Times the file was opened again (replaced or truncated).
+    reopens: AtomicU64,
     /// A line `file-find-next` moved the views' cursor to, until they've
     /// moved it (effects apply after the plugin call, so a second call in
     /// the same frame would otherwise start from the old cursor).
@@ -200,6 +202,7 @@ impl TextFile {
             cache: Mutex::new(BlockCache::default()),
             find: Mutex::new(None),
             generation: AtomicU64::new(0),
+            reopens: AtomicU64::new(0),
             pending_cursor: Mutex::new(None),
         });
         let worker = text.clone();
@@ -220,6 +223,10 @@ impl TextFile {
             binary: self.binary,
             error: index.error.clone(),
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn size(&self) -> u64 {
@@ -423,6 +430,12 @@ impl TextFile {
         }
     }
 
+    /// (reopens, generation): changes when the file is reopened, and when
+    /// it grows, so whatever was worked out from its lines can be redone.
+    pub fn changes(&self) -> (u64, u64) {
+        (self.reopens.load(Ordering::Relaxed), self.generation.load(Ordering::Relaxed))
+    }
+
     fn clear_cache(&self) {
         let mut cache = self.cache.lock().unwrap();
         cache.blocks.clear();
@@ -455,6 +468,7 @@ impl TextFile {
             }
         };
         *self.file.write().unwrap() = Arc::new(file.0);
+        self.reopens.fetch_add(1, Ordering::Relaxed);
         self.size.store(file.1, Ordering::Relaxed);
         *self.index.lock().unwrap() = Index {
             checkpoints: vec![0],
