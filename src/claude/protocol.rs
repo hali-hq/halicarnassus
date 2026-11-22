@@ -183,11 +183,112 @@ pub enum ClaudeEvent {
     },
     /// Response to `get_context_usage`.
     ContextUsage(ContextUsage),
+    /// Work the session runs on its own: background commands, monitors,
+    /// subagents (the `task_*` and `background_tasks_changed` messages).
+    Task(TaskEvent),
     Result(TurnResult),
     Stderr(String),
     Exited {
         code: Option<i32>,
     },
+}
+
+/// A task the CLI runs beside the conversation: a background shell command
+/// or monitor (`local_bash`), a subagent (`local_agent`), a workflow, ….
+#[derive(Clone, Debug, PartialEq)]
+pub enum TaskEvent {
+    /// `task_started`.
+    Started {
+        id: String,
+        /// The tool call that started it.
+        tool_use_id: Option<String>,
+        description: String,
+        /// The CLI's `task_type`, e.g. `local_bash`.
+        kind: String,
+        /// Started in the background (`false`: the turn waits for it).
+        background: bool,
+    },
+    /// `background_tasks_changed`: every task running in the background now.
+    Background(Vec<TaskBrief>),
+    /// `task_updated` with a new status (the CLI's word, e.g. `killed`).
+    Status { id: String, status: String },
+    /// `task_notification`: it ended.
+    Ended {
+        id: String,
+        tool_use_id: Option<String>,
+        /// `completed`, `failed`, `stopped`, ….
+        status: String,
+        output_file: Option<String>,
+        summary: Option<String>,
+    },
+    /// `task_progress` (subagents): how far along it is.
+    Progress {
+        id: String,
+        tool_use_id: Option<String>,
+        tokens: Option<u64>,
+        tool_uses: Option<u64>,
+        last_tool: Option<String>,
+    },
+}
+
+/// One entry of `background_tasks_changed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskBrief {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+}
+
+impl TaskEvent {
+    fn parse(subtype: &str, msg: &Value) -> Option<Self> {
+        let id = || str_field(msg, "task_id");
+        let tool_use_id = str_field(msg, "tool_use_id");
+        Some(match subtype {
+            "task_started" => TaskEvent::Started {
+                id: id()?,
+                tool_use_id,
+                description: str_field(msg, "description").unwrap_or_default(),
+                kind: str_field(msg, "task_type").unwrap_or_default(),
+                background: msg.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "background_tasks_changed" => TaskEvent::Background(
+                msg.get("tasks")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|task| {
+                        Some(TaskBrief {
+                            id: str_field(task, "task_id")?,
+                            kind: str_field(task, "task_type").unwrap_or_default(),
+                            description: str_field(task, "description").unwrap_or_default(),
+                        })
+                    })
+                    .collect(),
+            ),
+            "task_updated" => TaskEvent::Status {
+                id: id()?,
+                status: str_field(msg.get("patch")?, "status")?,
+            },
+            "task_notification" => TaskEvent::Ended {
+                id: id()?,
+                tool_use_id,
+                status: str_field(msg, "status").unwrap_or_default(),
+                output_file: str_field(msg, "output_file").filter(|f| !f.is_empty()),
+                summary: str_field(msg, "summary").filter(|s| !s.is_empty()),
+            },
+            "task_progress" => {
+                let usage = msg.get("usage");
+                let count = |key| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+                TaskEvent::Progress {
+                    id: id()?,
+                    tool_use_id,
+                    tokens: count("total_tokens"),
+                    tool_uses: count("tool_uses"),
+                    last_tool: str_field(msg, "last_tool_name"),
+                }
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// How one API request used the prompt cache (from its `usage`).
@@ -303,7 +404,8 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                 permission_mode: str_field(&msg, "permissionMode"),
                 skills: names(msg.get("skills")),
             }),
-            _ => None,
+            Some(subtype) => TaskEvent::parse(subtype, &msg).map(ClaudeEvent::Task),
+            None => None,
         },
 
         // Partial streaming events. Subagent streams are skipped; their
@@ -792,4 +894,45 @@ mod tests {
         assert_eq!(cache.written_5m, 10);
     }
 
+    /// Lines as CLI 2.1.330 writes them for a background command that was stopped.
+    #[test]
+    fn parses_task_messages() {
+        let task = |line| match parse_line(line) {
+            Some(ClaudeEvent::Task(task)) => Some(task),
+            _ => None,
+        };
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"toolu_1","description":"Sleep then echo","is_backgrounded":true,"task_type":"local_bash","session_id":"s"}"#;
+        assert_eq!(
+            task(started),
+            Some(TaskEvent::Started {
+                id: "b1".into(),
+                tool_use_id: Some("toolu_1".into()),
+                description: "Sleep then echo".into(),
+                kind: "local_bash".into(),
+                background: true,
+            })
+        );
+        let running = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Sleep then echo"}]}"#;
+        let Some(TaskEvent::Background(tasks)) = task(running) else { panic!() };
+        assert_eq!(tasks, [TaskBrief { id: "b1".into(), kind: "local_bash".into(), description: "Sleep then echo".into() }]);
+        let updated = r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"killed","end_time":1795387245059}}"#;
+        assert_eq!(
+            task(updated),
+            Some(TaskEvent::Status { id: "b1".into(), status: "killed".into() })
+        );
+        // A patch without a status (say, a new description) isn't news.
+        assert_eq!(task(r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"end_time":1}}"#), None);
+        let ended = r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_1","status":"stopped","output_file":"/tmp/b1.output","summary":"Sleep then echo"}"#;
+        assert_eq!(
+            task(ended),
+            Some(TaskEvent::Ended {
+                id: "b1".into(),
+                tool_use_id: Some("toolu_1".into()),
+                status: "stopped".into(),
+                output_file: Some("/tmp/b1.output".into()),
+                summary: Some("Sleep then echo".into()),
+            })
+        );
+        assert_eq!(task(r#"{"type":"system","subtype":"status","status":"requesting"}"#), None);
+    }
 }

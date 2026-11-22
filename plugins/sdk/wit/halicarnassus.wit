@@ -814,6 +814,72 @@ interface types {
         name: string,
     }
 
+    /// Work a thread's session runs beside the conversation: a background
+    /// shell command, a Monitor, a subagent, a workflow (see `thread-tasks`).
+    record background-task {
+        /// Claude Code's task id (what `stop-task` takes).
+        id: string,
+        /// Claude Code's task type: `local_bash` (a background command or a
+        /// Monitor), `local_agent` (a subagent), others for workflows and
+        /// remote work.
+        kind: string,
+        /// The tool that started it (`Bash`, `Monitor`, `Agent`, …), if known.
+        tool: option<string>,
+        /// That tool call's transcript item, if it's still there.
+        item: option<u64>,
+        description: string,
+        /// It runs in the background. False: the turn is waiting for it (a
+        /// subagent in the foreground).
+        background: bool,
+        /// `running`, `completed`, `failed` or `stopped` (also when its
+        /// session ended, taking it with it).
+        status: string,
+        /// Unix seconds.
+        started-at: u64,
+        ended-at: option<u64>,
+        /// The file its output goes to, once known.
+        output-file: option<string>,
+        /// Claude Code's line about how it ended, e.g. "… (exit code 0)".
+        summary: option<string>,
+        /// Subagents: tokens used and tools run so far, and the last tool.
+        tokens: option<u64>,
+        tool-uses: option<u64>,
+        last-tool: option<string>,
+    }
+
+    /// One of your panels mounted in another plugin's view, at a point that
+    /// plugin names (see `host.extend`).
+    record extension {
+        /// Where, e.g. `hal.conversation/drawer`: a section of the
+        /// conversation's drawer, mounted with the props `{"thread": "<id>"}`.
+        point: string,
+        /// One of your panels, unqualified.
+        panel: string,
+        title: string,
+        /// An icon name, e.g. "terminal".
+        icon: string,
+        /// Another of your panels, unqualified, for a short summary the point
+        /// shows apart (the drawer: in the conversation's header, while the
+        /// drawer is closed too). Empty: none. Render nothing when there's
+        /// nothing to say.
+        summary: string,
+        /// Lower comes first.
+        order: s32,
+    }
+
+    /// An extension at some point, from some plugin (see `host.extensions`).
+    record extension-ref {
+        plugin: string,
+        plugin-name: string,
+        /// Qualified: "<plugin-id>/<panel>".
+        panel: string,
+        title: string,
+        icon: string,
+        /// Qualified, or empty.
+        summary: string,
+        order: s32,
+    }
+
     record thread-info {
         id: string,
         title: option<string>,
@@ -1212,6 +1278,7 @@ interface host {
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source,
+        background-task, extension, extension-ref,
     };
 
     log: func(message: string);
@@ -1223,6 +1290,10 @@ interface host {
     thread: func(id: string) -> option<thread-info>;
     /// Where a thread is working now: its folder and git branch.
     thread-location: func(id: string) -> option<work-location>;
+    /// What a thread's sessions ran beside the conversation, oldest first:
+    /// running ones and the last 50 that ended. Background ones are the
+    /// ones with `background`.
+    thread-tasks: func(thread: string) -> list<background-task>;
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
@@ -1311,6 +1382,9 @@ interface host {
     /// and switch to it.
     fork-thread: func(thread: string);
     interrupt: func(thread: string);
+    /// Stop one of a thread's running tasks (`background-task.id`), as
+    /// Claude's TaskStop does. Claude is told it was stopped.
+    stop-task: func(thread: string, task: string);
     set-model: func(thread: string, model: option<string>);
     set-effort: func(thread: string, effort: option<string>);
     /// Retitle a thread. A blank title is ignored.
@@ -1354,6 +1428,13 @@ interface host {
     /// What plugins offer to `@`-mention in a thread working in `cwd`, each
     /// item's `context` left empty.
     mentionables: func(cwd: string) -> list<mention-source>;
+    /// Mount your panels in other plugins' views (see `extension`),
+    /// replacing what you added before; an empty list takes them away. Kept
+    /// until your plugin reloads, so call it in `init`. Extensions naming a
+    /// panel you don't declare are ignored.
+    extend: func(extensions: list<extension>);
+    /// What active plugins add at `point`, by `order`, then plugin id.
+    extensions: func(point: string) -> list<extension-ref>;
     /// The `context` of what `plugin` offers as `@<kind>:<token>`, if it
     /// still offers it.
     mention-context: func(plugin: string, kind: string, token: string) -> option<string>;

@@ -92,6 +92,43 @@ impl Host for HostState {
         })
     }
 
+    fn thread_tasks(&mut self, thread: String) -> Vec<t::BackgroundTask> {
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return Vec::new();
+        };
+        let thread = entity.read(cx);
+        thread
+            .tasks
+            .all()
+            .iter()
+            .map(|task| {
+                let call = task.tool_use_id.as_deref().and_then(|id| thread.find_tool(id));
+                let tool = call.and_then(|ix| match &thread.items[ix].kind {
+                    ItemKind::Tool(tool) => Some((thread.items[ix].id, tool.name.clone())),
+                    _ => None,
+                });
+                let progress = task.progress.as_ref();
+                t::BackgroundTask {
+                    id: task.id.clone(),
+                    kind: task.kind.clone(),
+                    tool: tool.as_ref().map(|(_, name)| name.clone()),
+                    item: tool.map(|(item, _)| item),
+                    description: task.description.clone(),
+                    background: task.background,
+                    status: task.status.as_str().to_owned(),
+                    started_at: task.started_at,
+                    ended_at: task.ended_at,
+                    output_file: task.output_file.as_ref().map(|f| f.display().to_string()),
+                    summary: task.summary.clone(),
+                    tokens: progress.and_then(|p| p.tokens),
+                    tool_uses: progress.and_then(|p| p.tool_uses),
+                    last_tool: progress.and_then(|p| p.last_tool.clone()),
+                }
+            })
+            .collect()
+    }
+
     fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
         let cx = self.app();
         let state = app_state::get(cx);
@@ -334,6 +371,9 @@ impl Host for HostState {
     fn interrupt(&mut self, thread: String) {
         self.effects.push(Effect::Interrupt(thread));
     }
+    fn stop_task(&mut self, thread: String, task: String) {
+        self.effects.push(Effect::StopTask(thread, task));
+    }
     fn set_model(&mut self, thread: String, model: Option<String>) {
         self.effects.push(Effect::SetModel(thread, model));
     }
@@ -407,6 +447,13 @@ impl Host for HostState {
     }
     fn set_mentionables(&mut self, source: t::MentionSource) {
         self.effects.push(Effect::SetMentionables(source));
+    }
+    fn extend(&mut self, extensions: Vec<t::Extension>) {
+        self.effects.push(Effect::Extend(extensions));
+    }
+    fn extensions(&mut self, point: String) -> Vec<t::ExtensionRef> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().extensions(&point, cx.global::<super::config::UiConfig>())
     }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
         let cx = self.app();

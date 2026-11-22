@@ -55,6 +55,9 @@ pub struct PluginEntry {
     /// What the running instance offers to `@`-mention (`set-mentionables`),
     /// one source per kind. Cleared when it reloads.
     pub mentions: Vec<t::MentionSource>,
+    /// Its panels mounted in other plugins' views (`extend`). Cleared when
+    /// it reloads.
+    pub extensions: Vec<t::Extension>,
     /// Modification time of the `.wasm` this app last built from source.
     pub fresh_mtime: Option<std::time::SystemTime>,
     /// The build the running instance came from.
@@ -91,6 +94,7 @@ impl PluginEntry {
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
             mentions: Vec::new(),
+            extensions: Vec::new(),
             fresh_mtime: None,
             loaded: None,
             source_info: None,
@@ -368,6 +372,28 @@ impl PluginRegistry {
                 })
             })
             .collect()
+    }
+
+    /// What the active plugins add at `point` (see `extend`), by order, then
+    /// plugin id.
+    pub fn extensions(&self, point: &str, config: &UiConfig) -> Vec<t::ExtensionRef> {
+        let mut out: Vec<t::ExtensionRef> = self
+            .active_entries(config)
+            .filter_map(|e| Some((e.manifest.as_ref()?, &e.extensions)))
+            .flat_map(|(m, extensions)| {
+                extensions.iter().filter(|x| x.point == point).map(move |x| t::ExtensionRef {
+                    plugin: m.id.clone(),
+                    plugin_name: m.name.clone(),
+                    panel: format!("{}/{}", m.id, x.panel),
+                    title: x.title.clone(),
+                    icon: x.icon.clone(),
+                    summary: if x.summary.is_empty() { String::new() } else { format!("{}/{}", m.id, x.summary) },
+                    order: x.order,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.plugin.cmp(&b.plugin)));
+        out
     }
 
     /// The loaded plugins' manifests, in load order.
@@ -881,6 +907,28 @@ pub fn rebind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// Keep the panels `plugin_id` mounts in other plugins' views, replacing
+/// what it added before. Ones naming a panel it doesn't declare are dropped.
+fn extend(plugin_id: &str, mut extensions: Vec<t::Extension>, cx: &mut App) {
+    cx.update_global::<PluginRegistry, _>(|registry, _| {
+        for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+            let declared = |name: &str| {
+                entry.manifest.as_ref().is_some_and(|m| m.panels.iter().any(|p| p.name == name))
+            };
+            extensions.retain(|x| {
+                let ok = !x.point.is_empty()
+                    && declared(&x.panel)
+                    && (x.summary.is_empty() || declared(&x.summary));
+                if !ok {
+                    eprintln!("[plugin {plugin_id}] extend: ignoring {:?} at {:?}: not a panel it declares", x.panel, x.point);
+                }
+                ok
+            });
+            entry.extensions.clone_from(&extensions);
+        }
+    });
+}
+
 /// Keep what `plugin_id` offers to `@`-mention of `source.kind`, replacing
 /// what it offered of that kind before (none: withdraw them).
 fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App) {
@@ -1037,6 +1085,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 with_thread(&thread, cx, |t, cx| t.send_from(text, attachments, sender, cx));
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
+            Effect::StopTask(id, task) => with_thread(&id, cx, |t, cx| t.stop_task(&task, cx)),
             Effect::QueueMessage {
                 thread,
                 text,
@@ -1113,6 +1162,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 inputs::with_window(cx, |window, cx| super::screen::focus_view_itself(view, window, cx));
             }
             Effect::SetMentionables(source) => set_mentionables(plugin_id, source, cx),
+            Effect::Extend(extensions) => extend(plugin_id, extensions, cx),
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);

@@ -51,6 +51,8 @@ pub enum Effect {
         sender: Option<crate::thread::Sender>,
     },
     Interrupt(String),
+    /// `stop-task`: thread, task.
+    StopTask(String, String),
     QueueMessage {
         thread: String,
         text: String,
@@ -89,6 +91,7 @@ pub enum Effect {
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
     SetInputChips(String, Vec<t::InputChip>),
     SetMentionables(t::MentionSource),
+    Extend(Vec<t::Extension>),
     Copy(String),
     OpenUrl(String),
     RequestRender,
