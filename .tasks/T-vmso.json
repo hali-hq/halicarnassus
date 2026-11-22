@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795321007,
+      "by": "Paulius Imbrasas",
+      "text": "Skipped (needs a host + WIT change, and a small product decision). The composer's / list is host::slash_commands(cwd), which comes from the CLI's initialize response (src/claude/protocol.rs parses its `commands`); each entry keeps only name, description and argumentHint, so skills, which the CLI lists among those commands, can't be told apart from other commands in a plugin. Needed: (1) host: keep a kind per command, or read the skills list the CLI reports, and carry it into ProjectInfo (src/project.rs); (2) WIT: a `kind` on slash-command, or a `skills(cwd)` function; (3) decide what `$name` sends. Claude Code runs a skill as /name, so either insert /name from the $ popup (simplest) or keep $name in the text and rewrite it on send. Once (1) and (2) exist, the composer side is small: a third CompletionKind triggered by $ at a word start, like @.",
+      "thread": "Small UI tasks: composer, settings, palette"
+    }
+  ],
   "created": 1795310496,
   "description": "Also use $ for skills (as / is for commands).",
   "id": "T-vmso",
@@ -10,5 +17,5 @@
   "size": "s",
   "status": "todo",
   "title": "Use $ to mention skills in the composer",
-  "updated": 1795318980
+  "updated": 1795321007
 }
