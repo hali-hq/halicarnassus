@@ -247,6 +247,46 @@ impl Tile {
     }
 
 
+    /// Grow (or, with a negative `by`, shrink) `pane` along `axis` by `by` of
+    /// the window, in the innermost split along that axis that holds it:
+    /// the room comes from the next tile in that split (the previous one for
+    /// the last), and neither goes below `MIN_SHARE` of the window. `span` is
+    /// this tile's length along `axis`, as a share of the window's.
+    fn grow(&mut self, pane: u32, axis: Axis, by: f32, span: f32) -> Grown {
+        let Tile::Split { axis: a, sizes, children, .. } = self else {
+            return if matches!(self, Tile::Pane(p) if p.id == pane) { Grown::NoSplit } else { Grown::NotHere };
+        };
+        let along = *a == axis;
+        let mut found = None;
+        for (ix, (child, share)) in children.iter_mut().zip(sizes.iter()).enumerate() {
+            match child.grow(pane, axis, by, if along { span * share } else { span }) {
+                Grown::NotHere => {}
+                Grown::NoSplit => {
+                    found = Some(ix);
+                    break;
+                }
+                done @ Grown::Done(_) => return done,
+            }
+        }
+        let Some(ix) = found else {
+            return Grown::NotHere;
+        };
+        if !along || sizes.len() < 2 || span <= 0. {
+            return Grown::NoSplit;
+        }
+        let other = if ix + 1 < sizes.len() { ix + 1 } else { ix - 1 };
+        let (by, min) = (by / span, MIN_SHARE / span);
+        let pair = sizes[ix] + sizes[other];
+        // Never past the minimum, nor further past it if it's there already.
+        let mine = (sizes[ix] + by).clamp(min.min(sizes[ix]), (pair - min).max(sizes[ix]));
+        if (mine - sizes[ix]).abs() < 1e-6 {
+            return Grown::Done(false);
+        }
+        sizes[ix] = mine;
+        sizes[other] = pair - mine;
+        Grown::Done(true)
+    }
+
     /// Remove a pane (never the last one), letting its neighbours take the room.
     fn take(&mut self, pane: u32) -> Option<Pane> {
         let Tile::Split { sizes, children, .. } = self else {
@@ -367,6 +407,21 @@ fn beside(old: Tile, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) ->
         children: if before { vec![new, old] } else { vec![old, new] },
     }
 }
+
+/// What [`Tile::grow`] found.
+enum Grown {
+    /// The pane isn't in this tile.
+    NotHere,
+    /// It is, but no split along the axis holds it (yet).
+    NoSplit,
+    /// The innermost split along the axis took it: whether a size changed.
+    Done(bool),
+}
+
+/// How much of the window a resize key moves a pane's edge by.
+pub const RESIZE_STEP: f32 = 0.04;
+/// The smallest share of the window a resize key leaves a tile.
+const MIN_SHARE: f32 = 0.06;
 
 /// The id ⌘P's ghost has in a preview of the tree (never a real pane's).
 const GHOST: u32 = u32::MAX;
@@ -754,6 +809,13 @@ impl Tiling {
     /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
     /// picker field is ours). Every pane but the sidebar is a stop, panels
     /// such as the terminal included. Returns whether that changed anything.
+    /// Grow the focused pane along `axis` by `by` of the window (shrink it
+    /// when negative). Returns whether a size changed.
+    pub fn grow_focused(&mut self, axis: Axis, by: f32) -> bool {
+        let pane = self.focused();
+        matches!(self.root.grow(pane, axis, by, 1.), Grown::Done(true))
+    }
+
     pub fn focus_dir(&mut self, dir: Dir) -> bool {
         self.ghost = None;
         let stop = |id: u32| self.root.pane(id).is_some_and(|p| p.show != SIDEBAR);
@@ -2218,6 +2280,30 @@ mod tests {
         t.add_beside(3, conv(21), Axis::Horizontal, false);
         t.close(20);
         assert_ne!(sizes(&t), sizes(&Tiling::default()));
+    }
+
+    #[test]
+    fn resize_keys_move_the_focused_panes_edge() {
+        // Sidebar 2 · (3 over 10).
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
+        t.focus(3);
+        assert!(t.grow_focused(Axis::Horizontal, RESIZE_STEP));
+        assert!((rect(&t, 3)[0] - (0.2 - RESIZE_STEP)).abs() < 1e-5, "the last tile grows into the one before");
+        assert!(t.grow_focused(Axis::Vertical, -0.1));
+        assert!((rect(&t, 3)[3] - 0.4).abs() < 1e-5);
+        assert!((rect(&t, 10)[1] - 0.4).abs() < 1e-5);
+        // It stops at the minimum, then does nothing.
+        for _ in 0..20 {
+            t.grow_focused(Axis::Vertical, -RESIZE_STEP);
+        }
+        assert!((rect(&t, 3)[3] - MIN_SHARE).abs() < 1e-5);
+        assert!(!t.grow_focused(Axis::Vertical, -RESIZE_STEP));
+        // A pane alone along an axis can't grow along it.
+        let mut t = Tiling::default();
+        t.focus(3);
+        assert!(!t.grow_focused(Axis::Vertical, RESIZE_STEP));
     }
 
     #[test]
