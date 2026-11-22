@@ -1,0 +1,27 @@
+{
+  "comments": [
+    {
+      "at": 1795354175,
+      "by": "Paulius Imbrasas",
+      "text": "Cause: the host text input (src/ui/text_input.rs) measured its height inside request_measured_layout's closure, reading window.text_style() at layout time, when the composer's line_height(1.5) is no longer on the style stack. It measured ~25.7pt per line (16px × 1.618) but painted 21pt (14px × 1.5), so the gap grew ~4.7pt per line. Fix: capture font size and line height (TextMetrics) before measuring, as GPUI's own text element does. On branch composer-height in .claude/worktrees/composer-height, uncommitted; tested on a separate instance (10 lines: 46pt shorter than main), 119 host tests pass, lint clean.",
+      "thread": "Chat input padding bug"
+    },
+    {
+      "at": 1795354275,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed in src/ui/text_input.rs (041d157, merged in aee3b11): the input captures its font size and line height (TextMetrics) before request_measured_layout instead of reading the window's text style at layout time, so measured and painted line heights match (21pt in the composer).",
+      "thread": "Chat input padding bug"
+    }
+  ],
+  "created": 1795353480,
+  "description": "As you type more lines into the chat input, it grows taller than its text needs: an empty band appears below the last line, and it gets bigger the more lines there are. Looks like padding (or a per-line height) is being added for each line instead of once.\n\nRepro: type several lines in the composer (shift+enter) and watch the space under the last line grow.\n\nCause not investigated yet. Likely places: how the composer computes its height from the line count (line height vs. actual text layout height, padding counted per line, or a max-height/scroll calculation).",
+  "id": "T-4ikz",
+  "labels": [
+    "composer"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "done",
+  "title": "Composer grows extra empty space at the bottom as lines are added",
+  "updated": 1795354275
+}
