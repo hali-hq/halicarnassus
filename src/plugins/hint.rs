@@ -140,6 +140,11 @@ pub fn interrupted(modifiers: Modifiers, cx: &mut App) {
     let hint = cx.global_mut::<ModifierHint>();
     hint.generation += 1;
     hint.spent = modifiers.modified();
+    // What the press says is held is the truth, even if no modifier change
+    // told us (held through ⌘-Tab into the window, or a synthetic key):
+    // otherwise their release would look like no change, `spent` would
+    // stay set, and the next hold would show nothing.
+    hint.held = modifiers;
     hide(cx);
 }
 
