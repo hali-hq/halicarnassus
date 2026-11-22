@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Working on it in worktree let-s-build-task-t-2 (branch let-s-build-task-t-2). Plan: a built-in plugin, hal.idle-compact, that sends /compact to idle threads 1-2 minutes before their cache expires. Off by default; its own Settings section picks a minimum context size (50k/100k/200k). Checked that /compact over stream-json reads the cache with Sonnet (22k read, about 650 output tokens).",
       "thread": "Compact Before Cache Expiry Setting"
+    },
+    {
+      "at": 1795382715,
+      "by": "Paulius Imbrasas",
+      "text": "Done: a new built-in plugin, hal.idle-compact (plugins/idle-compact), sends /compact to an idle thread 2 minutes before a 1-hour cache expires (1 minute for 5-minute caches), never later than 20 s before. Off by default. Settings › Compact when idle picks the minimum context: over 50k, 100k or 200k tokens. Skips running threads, threads waiting on the user, threads with an outbox, and threads whose last message was already /compact. No host or WIT changes. Tested on a separate instance: one compact at expiry minus 60 s, none after it. Merged from let-s-build-task-t-2 (4f5b42c).",
+      "thread": "Compact Before Cache Expiry Setting"
     }
   ],
   "created": 1795311135,
@@ -16,7 +22,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Compact before the prompt cache expires (setting)",
-  "updated": 1795382265
+  "updated": 1795382715
 }
