@@ -360,6 +360,10 @@ impl Host for HostState {
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
     }
+    fn settings_sections(&mut self) -> Vec<t::SettingsSection> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().settings_sections_with(cx.global::<super::config::UiConfig>())
+    }
     fn commands(&mut self) -> Vec<t::CommandRef> {
         let cx = self.app();
         cx.global::<PluginRegistry>().commands()

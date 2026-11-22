@@ -4,7 +4,7 @@ A native desktop harness for [Claude Code](https://claude.com/claude-code), buil
 [GPUI](https://gpui.rs) (Zed's GPU-accelerated UI framework). Inspired by T3 Code.
 
 **Everything you see in the window is a plugin.** The layout, the sidebar, the conversation,
-the composer, the ⌘K palette and the plugin manager are WebAssembly components that the app
+the composer, the ⌘K palette and Settings are WebAssembly components that the app
 loads at runtime, rebuilds when their source changes, and hot-swaps into the open window with
 their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
 and watch the window update while you keep working.
@@ -23,10 +23,11 @@ and watch the window update while you keep working.
 │  hal.sidebar   projects and threads             (panel)                   │
 │  hal.conversation  header + transcript          (panels, Esc)             │
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │
-│  hal.palette   ⌘K over every plugin's commands  (panel, modal)            │
-│  hal.plugins   manage · customize · create · arrange (panel, ⌘,)          │
+│  hal.palette   ⌘K over every plugin's commands  (window, compact)         │
+│  hal.settings  ⌘, Settings: sections any plugin adds; Claude section      │
+│  hal.plugins   Settings → Plugins (customize, create) and Layout          │
 │  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
-│  hal.themes    Dark, Light, OLED Black          (panel, ⌘K → Theme)       │
+│  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -37,6 +38,10 @@ and watch the window update while you keep working.
   arrive as action strings it chose, input edits, commands, timers). It reads app state and acts
   through the host API: threads and their items, sending messages, permissions, models, what's
   on screen, other plugins' commands, per-plugin storage.
+- **Windows.** A panel can be declared as a window (`.window(name, title, size)`) instead of
+  living in a pane: opening it shows it over the app in a frame the host draws, *compact*
+  (near the top and as tall as its content, like ⌘K) or *dialog* (large, with a title bar and
+  ✕, like Settings). ⌘K lists windows, and pane pickers leave them out.
 - **Panes show references.** Things are named `thread:<id>`, `file:<path>`, `terminal:<id>` or
   `panel:<plugin>/<panel>`, and plugins declare which kinds they can show. Any plugin can ask
   for something to be shown with `open(ref)`. The layout decides where: a pane that already
@@ -71,7 +76,10 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   in your other projects don't pay for it. Ask "add a panel that shows today's cost" in any
   project and Claude loads the skill, which explains the SDK, the reload loop, and the `hal`
   command. The app writes the skill at launch with this install's real paths.
-- **Plugins** (sidebar footer, ⌘, or the palette) lists every plugin with its status and errors.
+- **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
+  `.settings(panel, title, icon)` puts that panel in Settings. Built in: **Appearance** (themes,
+  see-through, blur), **Claude**, **Plugins** and **Layout**.
+- **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors.
   **Customize** opens a Claude thread on that plugin's source. When running from this repo,
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
   copied to your plugin folder, where your copy replaces the built-in.
@@ -169,7 +177,7 @@ export_plugin!(Counter);
 The built-in plugins in [`plugins/`](plugins) cover every feature: virtual lists with
 key-based row caching (`conversation`), inputs with intercepted keys and popups (`composer`),
 overlays, splits and drops (`layouts`), modals (`palette`), plugin management
-(`plugin-manager`), viewers and the catalog (`terminal`, `files`), switching the theme at
+(`plugin-manager`), Settings sections from other plugins (`settings`), viewers and the catalog (`terminal`, `files`), switching the theme at
 runtime (`themes`).
 
 ## Features
@@ -181,7 +189,7 @@ runtime (`themes`).
   model / effort / permission-mode pickers and a context-window meter
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
   session (`--resume`)
-- **Settings → Claude config folder** (in the Plugins panel, or *Settings…* in ⌘K) picks the
+- **Settings → Claude → Claude config folder** picks the
   `CLAUDE_CONFIG_DIR` sessions run against, e.g. `~/.claude-work` for another account. It's
   saved in `settings.json` in the data folder. With none chosen, the app's own
   `$CLAUDE_CONFIG_DIR` is used, else `~/.claude`. Threads survive a switch: each one records the
@@ -210,7 +218,7 @@ included) in `target/release/`:
 ./scripts/bundle.sh && open target/release/Halicarnassus.app
 ```
 
-Keys: `⌘K` palette · `⌘,` plugins · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
+Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
 `⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Plugins can rebind or add any of these.
 
@@ -248,6 +256,7 @@ plugins/
   sdk/                 hal-sdk crate (no dependencies) + wit/halicarnassus.wit;
                        gen/ regenerates src/bindings.rs after WIT changes
   layouts/ sidebar/ conversation/ composer/ palette/ plugin-manager/ terminal/ files/ themes/
+  settings/
 ```
 
 ## Restarting in place

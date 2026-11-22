@@ -5,7 +5,28 @@ logged in `docs/history/`.
 
 ## In progress
 
+### Settings: a window with sections plugins contribute, and window panels
+Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings`
+(branch `settings`). The ⌘, panel was the plugin manager, organised around plugins and layouts,
+which was confusing as the app's settings. Decided (2026-11-21):
+- **Plugins contribute sections.** A manifest declares `.settings(panel, title, icon)`; the
+  panel is kept out of the pane catalog and listed by `settings-sections()`.
+- **`hal.settings`** draws the frame (section list, the chosen section mounted beside it) and
+  owns ⌘, and a **Claude** section (config folder, prompt cache).
+- `hal.plugins` contributes **Plugins** (with New plugin, toolchain) and **Layout**;
+  `hal.themes` contributes **Appearance** (its standalone panel goes).
+- Keybindings are a follow-up (see Next).
+- Then **windows** (same branch): a manifest says a panel opens as a window, as an in-app
+  overlay (not a macOS window), with a size hint (compact like ⌘K, or a dialog). The host
+  draws the frame; ⌘K and Settings move onto it.
+
 ## Next
+
+### Settings: customizable keybindings
+A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
+the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
+manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
+overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
 
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
@@ -62,16 +83,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 `plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
-
-### Settings panel: sections, and customizable shortcuts
-The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
-plugins and layouts (Claude config folder, Layout, Panels, new plugin…), which is confusing as
-the app's settings. Rework it into **Settings** with sections: **Plugins**, **Layouts** (pick a
-layout, open panels), **Claude** (config folder, models, defaults), and **Keybindings**.
-- **Keybindings:** every shortcut should be customizable there: plugin commands, the host's
-  base keys, and the composer's (send, steer, queue). Today plugin keys are only the
-  manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
-  overrides in `ui.json` and apply them in `rebind_keys`.
 
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's

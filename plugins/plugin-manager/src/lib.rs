@@ -1,49 +1,34 @@
-//! The Plugins panel: see what's running, customize any plugin with Claude
-//! (edits hot-reload), create new ones from an idea, and arrange the window:
-//! pick a layout and open any panel in a pane. Also the app's settings (which
-//! Claude config folder sessions use).
+//! The Plugins and Layout sections of Settings: see what's running,
+//! customize any plugin with Claude (edits hot-reload), create new ones from
+//! an idea, and arrange the window: pick a layout and open any panel in a
+//! pane.
 
 use hal_sdk::*;
 
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
-const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum Tab {
-    #[default]
-    Plugins,
-    Layout,
-    Create,
-    Settings,
-}
-persist_enum!(Tab { Plugins, Layout, Create, Settings });
+const PLUGINS: &str = "hal.plugins/plugins";
 
 #[derive(Default)]
 struct Manager {
-    tab: Tab,
+    /// The Plugins section shows the new plugin form instead of the list.
+    creating: bool,
     expanded_error: Option<String>,
     /// The customized plugin whose "Reset" was clicked once.
     confirm_reset: Option<String>,
     name: String,
     idea: String,
-    /// What's typed in the Claude folder field.
-    claude_dir: String,
-    /// Why the last folder change was refused.
-    claude_dir_error: Option<String>,
-    /// Why the last prompt cache change wasn't saved.
-    cache_error: Option<String>,
 }
-persist!(Manager { tab, name, idea });
+persist!(Manager { creating, name, idea });
 
 impl Plugin for Manager {
     fn manifest(&self) -> Manifest {
         manifest("hal.plugins", "Plugins")
             .description("Manage, customize and create plugins; arrange the window")
-            .panel("plugins", "Plugins")
-            .command("open", "Plugins…", Some("cmd-,"))
+            .settings("plugins", "Plugins", "puzzle")
+            .settings("layout", "Layout", "layout")
+            .command("open", "Plugins…", None)
             .command("new", "New plugin…", None)
-            .command("settings", "Settings…", None)
             .build()
     }
 
@@ -58,77 +43,12 @@ impl Plugin for Manager {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let in_modal = prop(view, "modal").is_some();
-        let body = match self.tab {
-            Tab::Plugins => self.plugins_tab(),
-            Tab::Layout => self.layout_tab(),
-            Tab::Create => self.create_tab(),
-            Tab::Settings => self.settings_tab(),
+        let body = match view.surface.as_str() {
+            "layout" => self.layout_tab(),
+            _ if self.creating => self.create_tab(),
+            _ => self.plugins_tab(),
         };
-        div()
-            .w_full()
-            .when(in_modal, |d| {
-                d.max_h(620.)
-                    .rounded(14.)
-                    .bg("surface-raised")
-                    .border_1()
-                    .border_color("border-strong")
-                    .shadow()
-            })
-            .when(!in_modal, |d| d.h_full())
-            .flex_col()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex_none()
-                    .px(18.)
-                    .pt(16.)
-                    .pb(10.)
-                    .flex_col()
-                    .gap(10.)
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .gap(8.)
-                            .child(icon("puzzle").size(16.).text_color("accent"))
-                            .child(text("Plugins").text_base().semibold())
-                            .child(div().flex_1())
-                            .when(in_modal, |d| {
-                                d.child(icon_button("x").tooltip("Close").on_click("close"))
-                            }),
-                    )
-                    .child(
-                        text(
-                            "Everything in this window is a plugin. Customize one and Claude edits its \
-                             source; the window updates as soon as it rebuilds.",
-                        )
-                        .text_xs()
-                        .text_color("text-muted"),
-                    )
-                    .child(
-                        div()
-                            .flex_row()
-                            .gap(4.)
-                            .child(tab_button("Installed", Tab::Plugins, self.tab, "tab:plugins"))
-                            .child(tab_button("Layout", Tab::Layout, self.tab, "tab:layout"))
-                            .child(tab_button("New plugin", Tab::Create, self.tab, "tab:create"))
-                            .child(tab_button("Settings", Tab::Settings, self.tab, "tab:settings")),
-                    ),
-            )
-            .child(
-                div()
-                    .id("plugins-body")
-                    .flex_1()
-                    .min_h_0()
-                    .scroll_y()
-                    .px(18.)
-                    .pb(18.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .pt(12.)
-                    .child(body),
-            )
+        div().size_full().scroll_y().p(18.).child(body)
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
@@ -136,18 +56,14 @@ impl Plugin for Manager {
             UiEvent::Action(a) => a,
             UiEvent::Command(c) => match c.as_str() {
                 "open" => {
-                    host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}");
+                    self.creating = false;
+                    open_settings(Some(PLUGINS));
                     return;
                 }
                 "new" => {
-                    self.tab = Tab::Create;
-                    host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}");
+                    self.creating = true;
+                    open_settings(Some(PLUGINS));
                     host::set_timer(30, "focus-name");
-                    return;
-                }
-                "settings" => {
-                    self.tab = Tab::Settings;
-                    host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}");
                     return;
                 }
                 _ => return,
@@ -160,10 +76,6 @@ impl Plugin for Manager {
                 match state.id.as_str() {
                     NAME_INPUT => self.name = state.text,
                     IDEA_INPUT => self.idea = state.text,
-                    CLAUDE_DIR_INPUT => {
-                        self.claude_dir = state.text;
-                        self.claude_dir_error = None;
-                    }
                     _ => {}
                 }
                 return;
@@ -171,8 +83,6 @@ impl Plugin for Manager {
             UiEvent::InputSubmit(state) => {
                 if state.id == NAME_INPUT {
                     host::focus_input(IDEA_INPUT);
-                } else if state.id == CLAUDE_DIR_INPUT {
-                    self.use_typed_claude_dir();
                 } else {
                     self.create();
                 }
@@ -182,18 +92,11 @@ impl Plugin for Manager {
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
-            "close" => host::close_modal(),
-            "tab" => {
-                self.tab = match arg {
-                    "layout" => Tab::Layout,
-                    "create" => Tab::Create,
-                    "settings" => Tab::Settings,
-                    _ => Tab::Plugins,
-                };
+            "new-plugin" => {
+                self.creating = true;
+                host::set_timer(30, "focus-name");
             }
-            "prompt-cache" => {
-                self.cache_error = host::set_prompt_cache_1h(arg == "1h").err();
-            }
+            "back" => self.creating = false,
             "customize" => {
                 host::close_modal();
                 host::customize_plugin(arg);
@@ -227,9 +130,6 @@ impl Plugin for Manager {
                 host::open(&Ref::panel(arg).as_string(), Placement::Auto);
             }
             "create" => self.create(),
-            // "claude-dir:<path>"; an empty path is the default.
-            "claude-dir" => self.set_claude_dir(arg),
-            "use-claude-dir" => self.use_typed_claude_dir(),
             "install-toolchain" => host::install_toolchain(),
             "remove-toolchain" => host::remove_toolchain(),
             _ => {}
@@ -248,117 +148,36 @@ impl Manager {
         host::set_input_text(IDEA_INPUT, "");
         self.name.clear();
         self.idea.clear();
-        self.tab = Tab::Plugins;
+        self.creating = false;
         host::close_modal();
-    }
-
-    /// The typed folder (empty does nothing; the default has its own row).
-    fn use_typed_claude_dir(&mut self) {
-        let dir = self.claude_dir.trim().to_owned();
-        if !dir.is_empty() {
-            self.set_claude_dir(&dir);
-        }
-    }
-
-    fn set_claude_dir(&mut self, dir: &str) {
-        match host::set_claude_config_dir(Some(dir)) {
-            Ok(()) => {
-                self.claude_dir_error = None;
-                self.claude_dir.clear();
-                host::set_input_text(CLAUDE_DIR_INPUT, "");
-            }
-            Err(err) => self.claude_dir_error = Some(err),
-        }
-    }
-
-    fn settings_tab(&self) -> El {
-        let config = host::claude_config();
-        let mut choices = config.found.clone();
-        if !choices.contains(&config.default_dir) {
-            choices.insert(0, config.default_dir.clone());
-        }
-        let options = choices.into_iter().map(|dir| {
-            let on = dir == config.current;
-            let is_default = dir == config.default_dir;
-            div()
-                .flex_row()
-                .items_center()
-                .gap(10.)
-                .px(10.)
-                .py(8.)
-                .rounded(8.)
-                .border_1()
-                .border_color(if on { "accent" } else { "border" })
-                .when(on, |d| d.bg("accent-soft"))
-                .hover(|s| s.bg("surface-hover"))
-                // The default is stored as "nothing chosen", so it keeps following
-                // the environment the app was started in.
-                .on_click(action("claude-dir", if is_default { "" } else { &dir }))
-                .child(icon(if on { "check" } else { "folder" }).size(14.).text_color(if on {
-                    "accent"
-                } else {
-                    "text-faint"
-                }))
-                .child(text(dir.clone()).flex_1().min_w_0().truncate().text_sm().mono())
-                .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
-        });
-        div()
-            .flex_col()
-            .gap(10.)
-            .child(section("Claude config folder"))
-            .child(
-                text(
-                    "The folder Claude Code keeps its login, settings, skills and sessions in \
-                     (CLAUDE_CONFIG_DIR). Pick another to use a different account or setup. Threads \
-                     carry over: when one continues, its session is copied into the new folder. \
-                     Turns already running finish in the old one.",
-                )
-                .text_xs()
-                .text_color("text-muted"),
-            )
-            .child(div().flex_col().gap(6.).children(options))
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(
-                        div().flex_1().min_w_0().child(field(
-                            text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work").max_lines(1),
-                        )),
-                    )
-                    .child(
-                        primary_button("Use")
-                            .when(self.claude_dir.trim().is_empty(), |d| d.opacity(0.5))
-                            .on_click("use-claude-dir"),
-                    ),
-            )
-            .when_some(self.claude_dir_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
-            .child(div().h(6.))
-            .child(section("Prompt cache"))
-            .child(
-                text(
-                    "How long Claude keeps a conversation cached between messages. Coming back after \
-                     it expires means paying to write the whole conversation again. An hour costs a \
-                     little more per message (cache writes 2x input instead of 1.25x) but covers \
-                     breaks. Applies to sessions started after the change.",
-                )
-                .text_xs()
-                .text_color("text-muted"),
-            )
-            .child(cache_options(host::prompt_cache_1h()))
-            .when_some(self.cache_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
     }
 
     fn plugins_tab(&self) -> El {
         let mut statuses = host::plugins();
         // Anything that needs attention first.
         statuses.sort_by_key(|p| (p.update.is_none() && !p.paused, !p.builtin, p.name.to_lowercase()));
-        let mut col = div().flex_col().gap(8.).child(toolchain_card(true));
+        let mut col = div()
+            .flex_col()
+            .gap(8.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(12.)
+                    .pb(4.)
+                    .child(
+                        text(
+                            "Everything in this window is a plugin. Customize one and Claude edits its \
+                             source; the window updates as soon as it rebuilds.",
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color("text-muted"),
+                    )
+                    .child(primary_button("New plugin").flex_none().on_click("new-plugin")),
+            )
+            .child(toolchain_card(true));
         for p in statuses {
             let (badge, color) = match p.state {
                 PluginState::Loaded if p.paused => ("paused", "warning"),
@@ -383,24 +202,35 @@ impl Manager {
                             .flex_row()
                             .items_center()
                             .gap(8.)
-                            .child(text(p.name.clone()).text_sm().medium())
-                            .child(text(p.id.clone()).text_xs().mono().text_color("text-faint"))
                             .child(
                                 div()
-                                    .px(6.)
-                                    .rounded(4.)
-                                    .text_xs()
-                                    .text_color(color)
-                                    .bg("surface-raised")
-                                    .child(badge),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(8.)
+                                            .child(text(p.name.clone()).text_sm().medium().truncate())
+                                            .child(
+                                                div()
+                                                    .px(6.)
+                                                    .rounded(4.)
+                                                    .text_xs()
+                                                    .text_color(color)
+                                                    .bg("surface-raised")
+                                                    .child(badge),
+                                            )
+                                            .when(!p.builtin, |d| {
+                                                d.child(text("yours").text_xs().text_color("accent"))
+                                            })
+                                            .when(p.customized, |d| {
+                                                d.child(text("customized").text_xs().text_color("accent"))
+                                            }),
+                                    )
+                                    .child(text(p.id.clone()).text_xs().mono().text_color("text-faint").truncate()),
                             )
-                            .when(!p.builtin, |d| {
-                                d.child(text("yours").text_xs().text_color("accent"))
-                            })
-                            .when(p.customized, |d| {
-                                d.child(text("customized").text_xs().text_color("accent"))
-                            })
-                            .child(div().flex_1())
                             .when(p.customized, |d| {
                                 let armed = self.confirm_reset.as_deref() == Some(p.id.as_str());
                                 d.child(
@@ -548,6 +378,9 @@ impl Manager {
         div()
             .flex_col()
             .gap(10.)
+            .child(
+                div().flex_row().child(ghost_button("‹ All plugins").on_click("back")),
+            )
             .child(toolchain_card(false))
             .child(
                 text(
@@ -718,20 +551,6 @@ fn toolchain_card(full: bool) -> El {
     }
 }
 
-fn tab_button(label: &str, tab: Tab, current: Tab, act: &str) -> El {
-    let on = tab == current;
-    div()
-        .px(10.)
-        .py(4.)
-        .rounded(6.)
-        .text_sm()
-        .when(on, |d| d.bg("surface-hover").text_color("text"))
-        .when(!on, |d| d.text_color("text-muted"))
-        .hover(|s| s.text_color("text"))
-        .on_click(act)
-        .child(label)
-}
-
 fn section(label: &str) -> El {
     text(label).text_xs().semibold().text_color("text-faint")
 }
@@ -749,29 +568,3 @@ fn field(input: El) -> El {
 }
 
 export_plugin!(Manager);
-
-/// The two prompt cache lifetimes, as a pair of choice rows.
-fn cache_options(one_hour: bool) -> El {
-    let row = |label: &str, value: &str, on: bool| {
-        div()
-            .flex_1()
-            .flex_row()
-            .items_center()
-            .gap(10.)
-            .px(10.)
-            .py(8.)
-            .rounded(8.)
-            .border_1()
-            .border_color(if on { "accent" } else { "border" })
-            .when(on, |d| d.bg("accent-soft"))
-            .hover(|s| s.bg("surface-hover"))
-            .on_click(action("prompt-cache", value))
-            .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
-            .child(text(label.to_owned()).text_sm())
-    };
-    div()
-        .flex_row()
-        .gap(6.)
-        .child(row("1 hour", "1h", one_hour))
-        .child(row("5 minutes", "5m", !one_hour))
-}

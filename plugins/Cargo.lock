@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "sidebar"
 version = "0.1.0"
 dependencies = [

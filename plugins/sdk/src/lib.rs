@@ -192,6 +192,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         theme: Vec::new(),
         capabilities: Vec::new(),
         viewers: Vec::new(),
+        settings: Vec::new(),
     })
 }
 
@@ -212,6 +213,21 @@ impl ManifestBuilder {
             name: name.into(),
             title: title.into(),
             description: String::new(),
+            window: None,
+        });
+        self
+    }
+    /// A panel that opens as a window over the app instead of in a pane:
+    /// `host::open(panel:<plugin-id>/<name>)` (and ⌘K, which lists it)
+    /// shows it in a frame the host draws, sized by `size`; Esc, a click
+    /// outside or `host::close_modal` closes it. Pass props with
+    /// `host::open_modal`.
+    pub fn window(mut self, name: &str, title: &str, size: WindowSize) -> Self {
+        self.0.panels.push(SurfaceInfo {
+            name: name.into(),
+            title: title.into(),
+            description: String::new(),
+            window: Some(size),
         });
         self
     }
@@ -226,12 +242,28 @@ impl ManifestBuilder {
         });
         self
     }
+    /// A section of Settings: your panel `panel` (declared by this call if
+    /// it isn't yet), listed as `title` with `icon`. It's mounted beside the
+    /// section list when picked, and isn't offered to panes. Open Settings
+    /// at it with [`open_settings`].
+    pub fn settings(mut self, panel: &str, title: &str, icon: &str) -> Self {
+        if !self.0.panels.iter().any(|p| p.name == panel) {
+            self = self.panel(panel, title);
+        }
+        self.0.settings.push(SettingsInfo {
+            panel: panel.into(),
+            title: title.into(),
+            icon: icon.into(),
+        });
+        self
+    }
     /// A whole-window layout the user can switch to.
     pub fn layout(mut self, name: &str, title: &str, description: &str) -> Self {
         self.0.layouts.push(SurfaceInfo {
             name: name.into(),
             title: title.into(),
             description: description.into(),
+            window: None,
         });
         self
     }
@@ -291,6 +323,16 @@ pub fn props(pairs: &[(&str, &str)]) -> String {
 /// Decode with `str::split_once(':')`.
 pub fn action(name: &str, arg: impl std::fmt::Display) -> String {
     format!("{name}:{arg}")
+}
+
+/// The panel that draws Settings (`hal.settings`).
+pub const SETTINGS: &str = "hal.settings/settings";
+
+/// Open Settings over the window, at `section` (a qualified panel such as
+/// `"hal.themes/themes"`, see [`ManifestBuilder::settings`]) or else where
+/// it was last.
+pub fn open_settings(section: Option<&str>) {
+    host::open_modal(SETTINGS, &props(&[("section", section.unwrap_or_default())]));
 }
 
 /// Whether any view on screen shows this reference (see [`host::views`]),

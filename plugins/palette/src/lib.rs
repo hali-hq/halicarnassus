@@ -35,7 +35,6 @@ enum Target {
     /// Something from the catalog: a panel, a terminal, an open file…
     Open(String),
     Layout(String),
-    Plugins,
 }
 
 impl Target {
@@ -47,7 +46,6 @@ impl Target {
             Target::Thread(id) => Ref::thread(id).as_string(),
             Target::Open(reference) => reference.clone(),
             Target::Layout(id) => format!("layout:{id}"),
-            Target::Plugins => "plugins".into(),
         }
     }
 }
@@ -117,14 +115,6 @@ impl Palette {
                 recent: false,
             });
         }
-        all.push(Entry {
-            title: "Plugins…".into(),
-            detail: "Manage, customize and create plugins".into(),
-            keys: None,
-            icon: "puzzle".into(),
-            target: Target::Plugins,
-            recent: false,
-        });
         let current = host::current_layout();
         for surface in host::surfaces().into_iter().filter(|s| s.is_layout) {
             let title = format!("Layout: {}", surface.title);
@@ -169,6 +159,24 @@ impl Palette {
                 keys: None,
                 icon: item.entry.icon.clone().unwrap_or_else(|| "layout".into()),
                 target: Target::Open(item.entry.reference),
+                recent: false,
+            });
+        }
+        // Panels that open as windows. One with a "<Title>…" command
+        // already has its row.
+        for surface in host::surfaces() {
+            if surface.window.is_none()
+                || surface.id.starts_with("hal.palette/")
+                || all.iter().any(|e| matches!(e.target, Target::Command(_)) && e.title == format!("{}…", surface.title))
+            {
+                continue;
+            }
+            all.push(Entry {
+                title: surface.title,
+                detail: if surface.description.is_empty() { "Window".into() } else { surface.description },
+                keys: None,
+                icon: "layout".into(),
+                target: Target::Open(Ref::panel(surface.id).as_string()),
                 recent: false,
             });
         }
@@ -239,7 +247,6 @@ impl Palette {
             Target::Thread(id) => host::open(&Ref::thread(id).as_string(), Placement::Auto),
             Target::Open(reference) => host::open(&reference, Placement::Auto),
             Target::Layout(id) => host::set_layout(&id),
-            Target::Plugins => host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}"),
         }
     }
 }
@@ -248,7 +255,7 @@ impl Plugin for Palette {
     fn manifest(&self) -> Manifest {
         manifest("hal.palette", "Command palette")
             .description("⌘K: run any plugin's commands, jump to threads, switch layouts")
-            .panel("palette", "Command palette")
+            .window("palette", "Command palette", WindowSize::Compact)
             .command("open", "Command palette", Some("cmd-k"))
             .build()
     }
@@ -285,16 +292,11 @@ impl Plugin for Palette {
             }
             rows.push(row(ix, entry, ix == self.selected));
         }
+        // The host draws the card (a compact window); this caps its height.
         div()
             .w_full()
             .max_h(480.)
             .flex_col()
-            .rounded(14.)
-            .bg("surface-raised")
-            .border_1()
-            .border_color("border-strong")
-            .shadow()
-            .overflow_hidden()
             .child(
                 div()
                     .flex_row()

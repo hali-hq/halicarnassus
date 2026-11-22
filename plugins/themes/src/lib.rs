@@ -324,8 +324,9 @@ impl Themes {
 impl Plugin for Themes {
     fn manifest(&self) -> Manifest {
         let mut m = manifest("hal.themes", "Themes")
-            .description("Color themes: Dark, Light, OLED Black and Glass. ⌘K → Theme")
-            .panel("themes", "Themes");
+            .description("Color themes: Dark, Light, OLED Black and Glass. Settings → Appearance")
+            .settings("themes", "Appearance", "palette")
+            .command("settings", "Appearance…", None);
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
         }
@@ -348,8 +349,7 @@ impl Plugin for Themes {
     fn render(&mut self, _view: &ViewInfo) -> El {
         div()
             .size_full()
-            .bg("app-bg")
-            .p(12.)
+            .p(18.)
             .gap(8.)
             .scroll_y()
             .child(text("Theme").text_xs().semibold().text_color("text-faint"))
@@ -375,6 +375,7 @@ impl Plugin for Themes {
             UiEvent::Command(id) if id == "frostier" => self.set_see_through(self.see_through.saturating_sub(1)),
             UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
             UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
+            UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
             UiEvent::Command(id) => self.pick(&id),
             UiEvent::Action(a) => {
                 if let Some(id) = a.strip_prefix("pick:") {
