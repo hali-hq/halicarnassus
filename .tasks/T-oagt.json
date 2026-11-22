@@ -1,7 +1,14 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795387719,
+      "by": "Paulius Imbrasas",
+      "text": "Keyboard shortcuts done with T-zphi in hal.viewer: arrows move a cursor line, shift/⌘⇧ select, page/top/bottom, ⌘A, ⌘C, Esc, all declared keys (Settings → Keybindings) handed to the host with `file-view-keys`; ctrl-G Go to line in every pane; ⌘F/⌘G/⌘⇧G find. Retitled to what's left: syntax highlighting.",
+      "thread": "File viewer follow-ups"
+    }
+  ],
   "created": 1795315132,
-  "description": "Two improvements to the file viewer (`src/ui/file_view.rs` + `src/textfiles.rs`, used by `hal.files`).\n\n**Syntax highlighting.** The viewer draws plain text today. Colour it by language, picked from the file extension (fall back to a first-line/shebang check). It must stay fast on the huge files the viewer is built for: highlight only the visible lines plus a margin, off the main thread, and cache by line range. Never parse the whole file up front. Multi-line constructs (block comments, strings) need parser state from somewhere above the viewport, so consider checkpointing state every N lines, or accept slightly wrong colours far into a huge file. Candidates: tree-sitter (accurate, incremental, but needs grammars per language) or syntect (TextMate grammars, simpler, line-by-line state). Colours come from the theme (`plugins/themes`), so syntax colours become theme tokens. Turn it off above some size, or for minified one-line files, if it costs too much.\n\n**Keyboard shortcuts**, bound when a file viewer has focus:\n- **Go to line** on a keybind in **every** viewer. The side panel has \"Files: Go to line…\" (`ctrl-g`, `plugins/files/src/lib.rs`), but a file opened in its own pane (`hal.files/file`) has none, because the input id is plugin-wide and two viewers would share it (see T-zphi). Make it per-viewer, and consider ⌘L as well as ctrl-g. Support `line:col` and jump-and-highlight the target line.\n- Top/bottom of file (⌘↑ / ⌘↓), page up/down, and arrow keys to move the highlighted line.\n- ⌘F find once search lands (T-zphi), ⌘C copy (exists for a single line; ranges are in T-zphi).\n- Shortcuts go through the keybinding system so users can rebind them, and they appear in ⌘K.\n\nRelated: T-zphi (file viewer follow-ups: search, selection, follow, per-pane go-to-line).",
+  "description": "Two improvements to the file viewer (`src/ui/file_view.rs` + `src/textfiles.rs`, used by `hal.viewer`).\n\n**Syntax highlighting.** The viewer draws plain text today. Colour it by language, picked from the file extension (fall back to a first-line/shebang check). It must stay fast on the huge files the viewer is built for: highlight only the visible lines plus a margin, off the main thread, and cache by line range. Never parse the whole file up front. Multi-line constructs (block comments, strings) need parser state from somewhere above the viewport, so consider checkpointing state every N lines, or accept slightly wrong colours far into a huge file. Candidates: tree-sitter (accurate, incremental, but needs grammars per language) or syntect (TextMate grammars, simpler, line-by-line state). Colours come from the theme (`plugins/themes`), so syntax colours become theme tokens. Turn it off above some size, or for minified one-line files, if it costs too much.\n\nThe keyboard half landed with T-zphi (cursor, selection, rebindable `file-view-keys`, per-pane Go to line, ⌘F). Left from it: `line:col` in Go to line (the column is parsed and ignored) and maybe ⌘L as a second Go to line key (⌘L focuses the composer today).\n\nRelated: T-zphi (done).\n",
   "id": "T-oagt",
   "labels": [
     "files"
@@ -9,6 +16,6 @@
   "priority": 0,
   "size": "l",
   "status": "todo",
-  "title": "File viewer: syntax highlighting and keyboard shortcuts",
-  "updated": 1795316021
+  "title": "File viewer: syntax highlighting",
+  "updated": 1795387719
 }

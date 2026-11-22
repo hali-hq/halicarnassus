@@ -705,7 +705,7 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
 /// One transcript item as text, or `None` for ones not worth showing.
 fn entry(item: &Item) -> Option<String> {
     Some(match &item.kind {
-        ItemKind::User { text, attachments, sender } => {
+        ItemKind::User { text, attachments, sender, .. } => {
             let from = sender.as_ref().map(|s| format!("from {}: ", s.name())).unwrap_or_default();
             let mut s = format!("› {from}{}", truncate(text.trim(), 2000));
             if !attachments.is_empty() {

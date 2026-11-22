@@ -12,9 +12,16 @@
 //! another. Handles belong to the plugin id and the map of them is kept in
 //! session state, so they survive reloads and crashes.
 //!
-//! Go to line is per pane: its input id carries the view id, so two panes
-//! never share it. It shows on ctrl-G and hides again on Enter or Escape,
-//! handing the keyboard back to the file.
+//! Go to line and Find are per pane: their input ids carry the view id, so
+//! two panes never share them. Go to line shows on ctrl-G and hides again
+//! on Enter or Escape; Find (⌘F) stays until Escape, and Enter / ⇧Enter (or
+//! ⌘G / ⌘⇧G anywhere) go to the next and previous matching line. Either way
+//! Escape hands the keyboard back to the file. The search itself runs on the
+//! host (`file-find`), which highlights the matches.
+//!
+//! The keys inside the file (cursor, selection, copy…) are the host's
+//! `file-view` actions; they're declared here as keys, so the user can
+//! rebind them in Settings, and handed to the host with `file-view-keys`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +38,57 @@ const REFOCUS: &str = "refocus:";
 /// Long enough for a frame without the box to be drawn, so the host picks
 /// the file view as the pane's focusable rather than the gone input.
 const REFOCUS_MS: u32 = 50;
+/// A pane's Find input is `find:<view id>`.
+const FIND: &str = "find:";
+/// Timer token while a search runs: the count is redrawn, and a pane that
+/// asked for the first match goes there once there is one.
+const FIND_POLL: &str = "find-poll";
+const FIND_POLL_MS: u32 = 150;
+/// Timer token while a viewer is on screen: the header's size and line
+/// count are redrawn, for files that grow.
+const REFRESH: &str = "refresh";
+const REFRESH_MS: u32 = 1000;
+
+/// The keys inside a file, as (`file-view-keys` action, title, defaults).
+const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
+    ("cursor-up", "Viewer: Cursor up a line", &["up"]),
+    ("cursor-down", "Viewer: Cursor down a line", &["down"]),
+    ("page-up", "Viewer: Page up", &["pageup"]),
+    ("page-down", "Viewer: Page down", &["pagedown", "space"]),
+    ("top", "Viewer: First line", &["cmd-up", "home"]),
+    ("bottom", "Viewer: Last line", &["cmd-down", "end"]),
+    ("select-up", "Viewer: Select up a line", &["shift-up"]),
+    ("select-down", "Viewer: Select down a line", &["shift-down"]),
+    (
+        "select-page-up",
+        "Viewer: Select a page up",
+        &["shift-pageup"],
+    ),
+    (
+        "select-page-down",
+        "Viewer: Select a page down",
+        &["shift-pagedown"],
+    ),
+    (
+        "select-top",
+        "Viewer: Select to the first line",
+        &["cmd-shift-up", "shift-home"],
+    ),
+    (
+        "select-bottom",
+        "Viewer: Select to the last line",
+        &["cmd-shift-down", "shift-end"],
+    ),
+    ("select-all", "Viewer: Select all lines", &["cmd-a"]),
+    ("copy", "Viewer: Copy the selected lines", &["cmd-c"]),
+    (
+        "clear-selection",
+        "Viewer: Clear the selection",
+        &["escape"],
+    ),
+    ("scroll-left", "Viewer: Scroll left", &["left"]),
+    ("scroll-right", "Viewer: Scroll right", &["right"]),
+];
 
 #[derive(Default)]
 struct Viewer {
@@ -48,17 +106,38 @@ struct Viewer {
     goto_open: BTreeSet<u64>,
     /// Views whose Go to line box should get the keyboard once drawn.
     goto_focus: BTreeSet<u64>,
+    /// Views showing their Find bar, and those whose bar should get the
+    /// keyboard once drawn.
+    find_open: BTreeSet<u64>,
+    find_focus: BTreeSet<u64>,
+    /// Views to take to their file's first match once the search finds one.
+    find_jump: BTreeSet<u64>,
+    /// Match case in searches.
+    case_sensitive: bool,
+    /// A `find-poll` timer is armed.
+    polling: bool,
+    /// A `refresh` timer is armed.
+    refreshing: bool,
+    /// The file view's keys went to the host since this build loaded.
+    keys_sent: bool,
     /// What we last put in the catalog.
     published: Vec<String>,
 }
 
 impl Plugin for Viewer {
     fn manifest(&self) -> Manifest {
-        manifest(ID, "Viewer")
+        let manifest = manifest(ID, "Viewer")
             .description("Shows text files of any size, read-only: sources, logs, data")
             .panel("file", "File")
             .viewer(Ref::FILE, "file")
             .command("go-to-line", "Viewer: Go to line…", Some("ctrl-g"))
+            .command("find", "Viewer: Find…", Some("cmd-f"))
+            .command("find-next", "Viewer: Next match", Some("cmd-g"))
+            .command(
+                "find-previous",
+                "Viewer: Previous match",
+                Some("cmd-shift-g"),
+            )
             .command("mention", "Viewer: Mention the file in the composer", None)
             .command("copy-path", "Viewer: Copy the file's path", None)
             .command(
@@ -66,7 +145,12 @@ impl Plugin for Viewer {
                 "Viewer: Open the file with its default app",
                 None,
             )
-            .capability("read-files")
+            .capability("read-files");
+        VIEW_KEYS
+            .iter()
+            .fold(manifest, |m, (name, title, defaults)| {
+                m.key(name, title, defaults)
+            })
             .build()
     }
 
@@ -79,11 +163,27 @@ impl Plugin for Viewer {
             return notice("No file to show.", None);
         };
         self.views.insert(view.id, path.clone());
+        if !self.keys_sent {
+            self.send_keys();
+        }
         let handle = self.handle(&path);
         let info = handle.and_then(host::file);
-        let goto = self.goto_open.contains(&view.id) && info.as_ref().is_some_and(|i| !i.binary);
+        let text_file = info.as_ref().is_some_and(|i| !i.binary);
+        let goto = self.goto_open.contains(&view.id) && text_file;
         if goto && self.goto_focus.remove(&view.id) {
-            host::focus_input(&goto_id(view.id));
+            host::focus_input(&input_id(GOTO, view.id));
+        }
+        let find = self.find_open.contains(&view.id) && text_file;
+        if find && self.find_focus.remove(&view.id) {
+            host::focus_input(&input_id(FIND, view.id));
+        }
+        let found = handle.filter(|_| find).and_then(host::file_find_state);
+        if found.as_ref().is_some_and(|f| !f.done) || !self.find_jump.is_empty() {
+            self.arm_poll();
+        }
+        if !self.refreshing {
+            self.refreshing = true;
+            host::set_timer(REFRESH_MS, REFRESH);
         }
         let error = self.errors.get(&path).cloned();
         div()
@@ -92,6 +192,9 @@ impl Plugin for Viewer {
             .text_sm()
             .child(header(view.id, &path, info.as_ref()))
             .when(goto, |d| d.child(goto_bar(view.id)))
+            .when(find, |d| {
+                d.child(find_bar(view.id, found.as_ref(), self.case_sensitive))
+            })
             .child(self.body(&path, handle, info.as_ref(), error.as_deref()))
     }
 
@@ -105,6 +208,7 @@ impl Plugin for Viewer {
             HostEvent::ViewsChanged => self.close_unshown(),
             // Maybe the user answered the "read files" question: try again.
             HostEvent::PluginsChanged => self.waiting = false,
+            HostEvent::KeybindingsChanged => self.send_keys(),
             _ => {}
         }
         self.publish();
@@ -125,6 +229,19 @@ impl Viewer {
                         "escape" => self.close_goto(id),
                         _ => {}
                     }
+                } else if let Some(id) = parse_view(&state.id, FIND) {
+                    match key.as_str() {
+                        "enter" => self.find_next(id, true),
+                        "shift-enter" => self.find_next(id, false),
+                        "escape" => self.close_find(id),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            UiEvent::InputChanged(state) => {
+                if let Some(id) = parse_view(&state.id, FIND) {
+                    self.search(id, &state.text);
                 }
                 return;
             }
@@ -136,7 +253,13 @@ impl Viewer {
                 return;
             }
             UiEvent::Timer(token) => {
-                if let Some(id) = parse_view(&token, REFOCUS)
+                if token == FIND_POLL {
+                    self.polling = false;
+                    self.jump_to_first_matches();
+                } else if token == REFRESH {
+                    // Handling it redraws our views, which arm it again.
+                    self.refreshing = false;
+                } else if let Some(id) = parse_view(&token, REFOCUS)
                     && self.views.contains_key(&id)
                 {
                     host::focus_view(id);
@@ -148,16 +271,35 @@ impl Viewer {
         // Header buttons carry their view ("go-to-line:<id>"); commands act
         // on the viewer with the keyboard, else the only one on screen.
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-        let ours = view.map(|v| v.id).filter(|id| self.views.contains_key(id));
+        let ours = view.filter(|v| v.surface == "file").map(|v| v.id);
         let target = arg.parse().ok().or(ours).or_else(|| self.command_target());
-        let path = target.and_then(|id| self.views.get(&id).cloned());
+        let path = target.and_then(|id| self.path_of(id));
         match (name, target, path) {
             ("go-to-line", Some(id), Some(_)) => {
                 if self.goto_open.contains(&id) {
-                    host::focus_input(&goto_id(id));
+                    host::focus_input(&input_id(GOTO, id));
                 } else {
                     self.goto_open.insert(id);
                     self.goto_focus.insert(id);
+                }
+            }
+            ("find", Some(id), Some(_)) => {
+                if self.find_open.contains(&id) {
+                    host::focus_input(&input_id(FIND, id));
+                } else {
+                    self.find_open.insert(id);
+                    self.find_focus.insert(id);
+                }
+            }
+            ("find-next", Some(id), Some(_)) => self.find_next(id, true),
+            ("find-previous", Some(id), Some(_)) => self.find_next(id, false),
+            ("close-find", Some(id), Some(_)) => self.close_find(id),
+            ("match-case", Some(id), Some(_)) => {
+                self.case_sensitive = !self.case_sensitive;
+                if let Some(handle) = self.handle_of(id)
+                    && let Some(found) = host::file_find_state(handle)
+                {
+                    host::file_find(handle, &found.query, self.case_sensitive);
                 }
             }
             ("mention", _, Some(path)) => host::call_plugin("hal.composer", "mention", &[path]),
@@ -174,14 +316,14 @@ impl Viewer {
     /// The viewer a command acts on: the focused view if it's one of ours,
     /// else the only one of ours on screen.
     fn command_target(&self) -> Option<u64> {
-        if let Some(id) = host::focused_view().filter(|id| self.views.contains_key(id)) {
-            return Some(id);
-        }
         let ours: Vec<u64> = host::views()
             .into_iter()
             .filter(|v| v.plugin == ID)
             .map(|v| v.id)
             .collect();
+        if let Some(id) = host::focused_view().filter(|id| ours.contains(id)) {
+            return Some(id);
+        }
         match ours.as_slice() {
             [only] => Some(*only),
             _ => None,
@@ -199,12 +341,113 @@ impl Viewer {
         }
     }
 
+    /// The file view `id` shows: as of its last render, else as the host
+    /// lists it (just after a reload, before it has drawn).
+    fn path_of(&mut self, id: u64) -> Option<String> {
+        if let Some(path) = self.views.get(&id) {
+            return Some(path.clone());
+        }
+        let view = host::views()
+            .into_iter()
+            .find(|v| v.id == id && v.plugin == ID)?;
+        let path = Ref::parse(&view.reference)?.id_of(Ref::FILE)?.to_owned();
+        self.views.insert(id, path.clone());
+        Some(path)
+    }
+
+    fn handle_of(&self, view: u64) -> Option<u32> {
+        self.views
+            .get(&view)
+            .and_then(|path| self.files.get(path))
+            .copied()
+    }
+
+    /// Hand the file view's keys, as the user has them bound, to the host.
+    fn send_keys(&mut self) {
+        let mut keys = Vec::new();
+        for (name, _, _) in VIEW_KEYS {
+            keys.extend(
+                host::keys_for(name)
+                    .into_iter()
+                    .map(|key| (key, name.to_owned())),
+            );
+        }
+        // Before the first render `keys-for` has nothing: try again then.
+        self.keys_sent = !keys.is_empty();
+        if self.keys_sent {
+            host::file_view_keys(&keys);
+        }
+    }
+
+    /// Search view `id`'s file for `query` as it's typed, and go to the
+    /// first match after the cursor once there is one.
+    fn search(&mut self, id: u64, query: &str) {
+        let Some(handle) = self.handle_of(id) else {
+            return;
+        };
+        host::file_find(handle, query, self.case_sensitive);
+        if query.is_empty() {
+            self.find_jump.remove(&id);
+        } else {
+            self.find_jump.insert(id);
+            self.arm_poll();
+        }
+    }
+
+    fn find_next(&mut self, id: u64, forward: bool) {
+        self.find_jump.remove(&id);
+        if let Some(handle) = self.handle_of(id) {
+            host::file_find_next(handle, forward);
+        }
+    }
+
+    /// Put view `id`'s Find bar away, stop its search (and the highlights),
+    /// and give the keyboard back to the file.
+    fn close_find(&mut self, id: u64) {
+        self.find_open.remove(&id);
+        self.find_focus.remove(&id);
+        self.find_jump.remove(&id);
+        if let Some(handle) = self.handle_of(id) {
+            host::file_find(handle, "", false);
+        }
+        host::set_input_text(&input_id(FIND, id), "");
+        host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
+    }
+
+    /// Take the views waiting for a first match to it, once their search
+    /// has one (or give up once it's done without).
+    fn jump_to_first_matches(&mut self) {
+        let waiting: Vec<u64> = self.find_jump.iter().copied().collect();
+        for id in waiting {
+            let found = self
+                .handle_of(id)
+                .and_then(|h| Some((h, host::file_find_state(h)?)));
+            match found {
+                Some((handle, found)) if found.matches > 0 => {
+                    host::file_find_next(handle, true);
+                    self.find_jump.remove(&id);
+                }
+                Some((_, found)) if !found.done => {}
+                _ => {
+                    self.find_jump.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn arm_poll(&mut self) {
+        if !self.polling {
+            self.polling = true;
+            host::set_timer(FIND_POLL_MS, FIND_POLL);
+        }
+    }
+
     /// Put view `id`'s Go to line box away and give the keyboard back to
     /// its file once a frame without the box is drawn.
     fn close_goto(&mut self, id: u64) {
         self.goto_open.remove(&id);
         self.goto_focus.remove(&id);
-        host::set_input_text(&goto_id(id), "");
+        host::set_input_text(&input_id(GOTO, id), "");
         host::set_timer(REFOCUS_MS, &format!("{REFOCUS}{id}"));
     }
 
@@ -302,6 +545,9 @@ impl Viewer {
         self.views.retain(|id, _| ours.contains(id));
         self.goto_open.retain(|id| ours.contains(id));
         self.goto_focus.retain(|id| ours.contains(id));
+        self.find_open.retain(|id| ours.contains(id));
+        self.find_focus.retain(|id| ours.contains(id));
+        self.find_jump.retain(|id| ours.contains(id));
         let shown: BTreeSet<String> = views
             .into_iter()
             .filter(|v| v.plugin == ID)
@@ -390,6 +636,12 @@ fn header(view: u64, path: &str, info: Option<&FileInfo>) -> El {
         .child(div().flex_none().child(status))
         .when(text_file, |d| {
             d.child(
+                icon_button("search")
+                    .size(20.)
+                    .tooltip("Find")
+                    .on_click(format!("find:{view}")),
+            )
+            .child(
                 icon_button("list")
                     .size(20.)
                     .tooltip("Go to line")
@@ -434,7 +686,7 @@ fn goto_bar(view: u64) -> El {
                 .border_1()
                 .border_color("border")
                 .child(
-                    text_input(goto_id(view), "Line number")
+                    text_input(input_id(GOTO, view), "Line number")
                         .max_lines(1)
                         .intercept(&["enter", "escape"]),
                 ),
@@ -457,8 +709,93 @@ fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
         })
 }
 
-fn goto_id(view: u64) -> String {
-    format!("{GOTO}{view}")
+/// The Find bar, under the header: the query, how many lines match and
+/// which one the cursor is on, Match case, previous / next and close.
+fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El {
+    let status = match found {
+        None => String::new(),
+        Some(f) if f.matches == 0 && !f.done => "Searching…".into(),
+        Some(f) if f.matches == 0 => "No matches".into(),
+        Some(f) => {
+            let more = if f.done { "" } else { "+" };
+            let capped = if f.capped { " (stopped there)" } else { "" };
+            match f.current {
+                Some(ix) => format!("{} of {}{more}{capped}", group(ix + 1), group(f.matches)),
+                None => format!("{}{more} matching lines{capped}", group(f.matches)),
+            }
+        }
+    };
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(10.)
+        .py(4.)
+        .border_b(1.)
+        .border_color("border")
+        .bg("surface")
+        .text_xs()
+        .child(icon("search").size(12.).text_color("text-faint"))
+        .child(
+            div()
+                .w(220.)
+                .px(6.)
+                .py(2.)
+                .rounded(5.)
+                .bg("app-bg")
+                .border_1()
+                .border_color("border")
+                .child(
+                    text_input(input_id(FIND, view), "Find")
+                        .max_lines(1)
+                        .intercept(&["enter", "shift-enter", "escape"]),
+                ),
+        )
+        .child(
+            div()
+                .px(5.)
+                .py(1.)
+                .rounded(4.)
+                .medium()
+                .when(case_sensitive, |d| d.bg("accent-soft").text_color("accent"))
+                .when(!case_sensitive, |d| d.text_color("text-faint"))
+                .hover(|s| s.bg("surface-hover"))
+                .tooltip("Match case")
+                .on_click(format!("match-case:{view}"))
+                .child("Aa"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color("text-faint")
+                .child(status),
+        )
+        .child(
+            icon_button("arrow-up")
+                .size(20.)
+                .tooltip("Previous match (⇧Enter)")
+                .on_click(format!("find-previous:{view}")),
+        )
+        .child(
+            icon_button("chevron-down")
+                .size(20.)
+                .tooltip("Next match (Enter)")
+                .on_click(format!("find-next:{view}")),
+        )
+        .child(
+            icon_button("x")
+                .size(20.)
+                .tooltip("Close (Esc)")
+                .on_click(format!("close-find:{view}")),
+        )
+}
+
+/// A pane's input: `<prefix><view id>`.
+fn input_id(prefix: &str, view: u64) -> String {
+    format!("{prefix}{view}")
 }
 
 /// The view id in `<prefix><id>`.

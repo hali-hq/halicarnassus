@@ -30,9 +30,9 @@ struct Conversation {
     drafts: HashMap<String, Draft>,
     /// Source of fresh draft revisions (so row keys never repeat).
     counter: u64,
-    /// Per "<thread>|<item>": (rev, whether the row depends on the thread
-    /// running). Saves refetching unchanged items on every render.
-    live: HashMap<String, (u64, bool)>,
+    /// Per "<thread>|<item>": (rev, what else the row depends on). Saves
+    /// refetching unchanged items on every render.
+    live: HashMap<String, (u64, Follows)>,
     /// The thread whose session details popover is open (not persisted).
     details: Option<String>,
     /// Threads whose drawer is open → the section picked there (a
@@ -43,6 +43,29 @@ struct Conversation {
     docked: HashMap<String, bool>,
 }
 persist!(Conversation { drafts, counter, drawers });
+
+/// What a transcript row shows besides its own item, so its key has to
+/// change with it too.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Follows {
+    #[default]
+    Nothing,
+    /// Whether the thread is running (a tool call waiting for its output).
+    Running,
+    /// The item after it (an automatic compact shows how its turn ended).
+    Next,
+}
+
+/// `send-options.meta` key the "Compact when idle" plugin tags its
+/// `/compact` with.
+const AUTO_COMPACT: &str = "auto-compact";
+
+/// A plugin sent this `/compact` on its own, to compact the thread before
+/// its prompt cache expired: drawn as a divider, not a message.
+fn is_auto_compact(thread: &str, item: u64) -> bool {
+    host::item_meta(thread, item).iter().any(|(key, _)| key == AUTO_COMPACT)
+        && host::item_sender(thread, item).is_some_and(|s| s.reference.starts_with("plugin:"))
+}
 
 /// Answers being put together for one AskUserQuestion card.
 #[derive(Default, Clone)]
@@ -159,6 +182,7 @@ impl Plugin for Conversation {
             return div();
         };
         let content = match item {
+            Item::User(_) if is_auto_compact(thread, id) => auto_compact(thread, id),
             Item::User((text, attachments)) => {
                 user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref())
             }
@@ -172,6 +196,10 @@ impl Plugin for Conversation {
             Item::Tool(tool) => {
                 let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
                 tool_call(thread, id, &tool, running)
+            }
+            // An automatic compact's divider says how its turn went.
+            Item::TurnEnd(_) if previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) => {
+                return div();
             }
             Item::TurnEnd(end) => turn_end(&end),
             Item::Notice((text, error)) => notice(text, error),
@@ -237,30 +265,40 @@ impl Conversation {
             return empty_state(host::thread(thread));
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let mut keys: Vec<String> = items.iter().map(|k| self.row_key(thread, k, running)).collect();
+        let mut keys: Vec<String> =
+            items.iter().enumerate().map(|(ix, k)| self.row_key(thread, k, items.get(ix + 1), running)).collect();
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
         div().size_full().child(list(transcript_list(thread), keys, true))
     }
 
-    fn row_key(&mut self, thread: &str, key: &ItemKey, running: bool) -> String {
+    fn row_key(&mut self, thread: &str, key: &ItemKey, next: Option<&ItemKey>, running: bool) -> String {
         let slot = format!("{thread}|{}", key.id);
-        let live = match self.live.get(&slot) {
-            Some(&(rev, live)) if rev == key.rev => live,
+        let follows = match self.live.get(&slot) {
+            Some(&(rev, follows)) if rev == key.rev => follows,
             _ => {
-                // A tool call without output spins while the thread runs and
-                // goes quiet when it stops, without its own revision changing.
-                let live = matches!(
-                    host::thread_item(thread, key.id),
-                    Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied
-                );
-                self.live.insert(slot.clone(), (key.rev, live));
-                live
+                let follows = match host::thread_item(thread, key.id) {
+                    // A tool call without output spins while the thread runs and
+                    // goes quiet when it stops, without its own revision changing.
+                    Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied => {
+                        Follows::Running
+                    }
+                    Some(Item::User(_)) if is_auto_compact(thread, key.id) => Follows::Next,
+                    _ => Follows::Nothing,
+                };
+                self.live.insert(slot.clone(), (key.rev, follows));
+                follows
             }
         };
         let mut out = format!("{slot}@{}", key.rev);
-        if live {
-            out.push_str(if running { "~r" } else { "~i" });
+        match follows {
+            Follows::Nothing => {}
+            Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
+            // "Compacting…" until its turn ends, then how it went.
+            Follows::Next => match next {
+                Some(next) => out.push_str(&format!("~n{}.{}", next.id, next.rev)),
+                None => out.push_str(if running { "~r" } else { "~i" }),
+            },
         }
         if let Some(draft) = self.drafts.get(&slot) {
             out.push_str(&format!("#q{}", draft.rev));
@@ -1175,6 +1213,66 @@ fn turn_end(end: &TurnEnd) -> El {
         .child(div().flex_1().h(1.).bg("border"))
 }
 
+/// The item before `item` in the thread, if any.
+fn previous_item(thread: &str, item: u64) -> Option<u64> {
+    let items = host::thread_items(thread);
+    let ix = items.iter().position(|k| k.id == item)?;
+    Some(items.get(ix.checked_sub(1)?)?.id)
+}
+
+/// The item after `item` in the thread, if any.
+fn next_item(thread: &str, item: u64) -> Option<Item> {
+    let items = host::thread_items(thread);
+    let ix = items.iter().position(|k| k.id == item)?;
+    host::thread_item(thread, items.get(ix + 1)?.id)
+}
+
+/// A `/compact` a plugin sent before the prompt cache expired, as a divider
+/// in place of the message and its turn's end: what it did to the context's
+/// size and what it cost.
+fn auto_compact(thread: &str, item: u64) -> El {
+    let meta = host::item_meta(thread, item);
+    let tokens = |key: &str| meta.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
+    let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+    let end = match next_item(thread, item) {
+        Some(Item::TurnEnd(end)) => Some(end),
+        _ => None,
+    };
+    let failed = end.as_ref().is_some_and(|e| e.is_error);
+    let mut parts = vec![
+        match (&end, failed) {
+            (None, _) if running => "Compacting before the prompt cache expires…",
+            (_, true) => "Couldn't compact before the prompt cache expired",
+            _ => "Compacted before the prompt cache expired",
+        }
+        .to_owned(),
+    ];
+    if let (Some(before), Some(after)) = (tokens("hal.compact.pre-tokens"), tokens("hal.compact.post-tokens")) {
+        parts.push(format!("{} → {} tokens", util::format_tokens(before), util::format_tokens(after)));
+    }
+    if let Some(cost) = end.as_ref().and_then(|e| e.cost).filter(|c| *c > 0.) {
+        parts.push(format!("${cost:.4}"));
+    }
+    let by = host::item_sender(thread, item).map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
+    let tip = format!(
+        "{by} sent /compact while the thread was idle, so coming back to it only pays to cache the summary. \
+         Settings › Compact when idle."
+    );
+    let color = if failed { "danger" } else { "text-faint" };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .py(8.)
+        .text_xs()
+        .text_color(color)
+        .tooltip(tip)
+        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        .child(icon("refresh").size(12.).flex_none().text_color(color))
+        .child(div().flex_none().child(parts.join("  ·  ")))
+        .child(div().flex_1().h(1.).bg("border"))
+}
+
 fn notice(text: String, error: bool) -> El {
     let color = if error { "danger" } else { "text-muted" };
     div()
@@ -1195,7 +1293,8 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
     div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
 }
 
-/// "Let's build", and where.
+/// The app icon, "Let's build", and where. (The icon has a transparent
+/// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
         Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
@@ -1205,17 +1304,8 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
         .flex_col()
         .items_center()
         .gap(8.)
-        .child(
-            div()
-                .size(40.)
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(12.)
-                .bg("accent-soft")
-                .child(icon("sparkle").size(20.).text_color("accent")),
-        )
-        .child(div().mt(8.).text_xl().semibold().text_color("text").child("Let's build"))
+        .child(icon("halicarnassus").size(88.))
+        .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(div().text_sm().text_color("text-muted").child(subtitle))
 }
 

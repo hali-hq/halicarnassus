@@ -424,7 +424,14 @@ can open text files of any size and list folders:
 - `host::file_lines(handle, start, count, max_line_bytes)` reads a range of lines from disk.
   Files are never loaded whole, so a multi-GB log costs a few MB.
 - To show one, render `file_view(handle)`: the host draws only the visible lines and handles
-  scrolling, the scrollbar and keys. `host::file_view_scroll(handle, line)` jumps to a line.
+  scrolling, the scrollbar, a cursor line, selecting lines (drag, shift) and copying them.
+  `host::file_view_scroll(handle, line)` jumps to a line; `host::file_view_state(handle)` says
+  where the view is and what's selected. Its keys are actions you bind with
+  `host::file_view_keys(&[(key, action)])` (declare them with `.key(…)` so they can be rebound).
+  A file being written grows on screen; a view at the end follows it.
+- Search with `host::file_find(handle, query, case_sensitive)`: the host scans on a thread and
+  highlights matches; `host::file_find_state(handle)` counts them, and
+  `host::file_find_next(handle, forward)` moves the cursor to the next one.
 - Handles belong to the plugin id (they survive hot reloads); `host::file_close` when done.
   `hal.viewer` (the app's viewer for `file:` references) is the example; `hal.files` lists
   folders.
@@ -456,6 +463,14 @@ user's copies of them have it without asking.
   id to show it). `ThreadOptions::default()` sets nothing. `host::start_thread(cwd, prompt)` is
   the short form. A `cwd` in a git worktree of a known project joins that project.
 - `thread-summary.parent`/`thread-info.parent` say who started a thread.
+- `host::send_with(thread, text, &[], &SendOptions {{ as_plugin, quiet, meta }})`: `as_plugin`
+  sends on your own behalf even as a built-in (the transcript names you; a built-in's lone slash
+  command such as `/compact` goes without the sender line, so the CLI still runs it), `quiet`
+  keeps the thread's place in the sidebar, and `meta` is (key, value) pairs kept with the
+  message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
+  your own messages differently in a transcript (the conversation draws an `auto-compact` one as
+  a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
+  `/compact` once it's done.
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
   question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most

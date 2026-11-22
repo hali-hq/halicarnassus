@@ -802,6 +802,24 @@ interface types {
         state: outgoing-state,
     }
 
+    /// How `send-with` sends a message.
+    record send-options {
+        /// Send on your own behalf, even as a built-in (built-ins otherwise
+        /// send for the user): the transcript names you (`item-sender`) and
+        /// Claude reads a line naming you above the message. A built-in's
+        /// lone slash command (`/compact`) goes without that line, which
+        /// would stop the CLI from running it. Needs "threads", as `send` does.
+        as-plugin: bool,
+        /// Housekeeping rather than activity: the thread keeps its place in
+        /// the sidebar.
+        quiet: bool,
+        /// Kept with the message in the app's own transcript and never sent
+        /// to Claude: (key, value) pairs that whoever draws the transcript
+        /// reads back with `item-meta`, to show the message its own way.
+        /// Keys starting `hal.` are the app's and are dropped here.
+        meta: list<tuple<string, string>>,
+    }
+
     /// Who sent a message the user didn't type (`host.item-sender`).
     record message-sender {
         /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
@@ -1245,7 +1263,10 @@ interface types {
     /// A file opened with `file-open`.
     record file-info {
         path: string,
-        /// Bytes, as of opening: later growth isn't read until it's reopened.
+        /// Bytes so far. The host watches the file: when it grows, the new
+        /// lines are indexed (and a finished search carries on over them);
+        /// when it shrinks or the path names another file, it's read again
+        /// from the start.
         size: u64,
         /// Lines found so far (a last line without a line break counts once
         /// indexing is done).
@@ -1258,6 +1279,35 @@ interface types {
         binary: bool,
         /// Reading failed partway, e.g. the file shrank.
         error: option<string>,
+    }
+
+    /// Where a `file-view` is and what's selected (`file-view-state`).
+    record file-view-info {
+        /// The first line on screen (0-based) and how many lines fit.
+        top: u64,
+        rows: u32,
+        /// The cursor line (0-based): clicked, moved with the keys, gone to
+        /// with `file-view-scroll`, or a match `file-find-next` went to.
+        cursor: option<u64>,
+        /// The selected lines, first and last (0-based, inclusive), when
+        /// more than the cursor's line is selected.
+        selection: option<tuple<u64, u64>>,
+    }
+
+    /// A search in an open file (`file-find`), as it stands.
+    record file-find-info {
+        query: string,
+        case-sensitive: bool,
+        /// Lines with a match found so far (a line counts once).
+        matches: u64,
+        /// Which of them the cursor is on (0-based), if it's on one.
+        current: option<u64>,
+        /// Bytes searched so far.
+        scanned: u64,
+        /// The whole file has been searched (or reading it failed).
+        done: bool,
+        /// It stopped at the most matching lines it keeps (1,000,000).
+        capped: bool,
     }
 
     record command-ref {
@@ -1276,8 +1326,8 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
-        file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip, message-sender, work-location, mention-source,
+        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
+        input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref,
     };
 
@@ -1301,6 +1351,10 @@ interface host {
     /// plugin or another Claude session. Claude read it under a line naming
     /// the sender, which the item's text leaves out.
     item-sender: func(thread: string, item: u64) -> option<message-sender>;
+    /// What was kept with a `user` item (`send-options.meta`), plus what the
+    /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
+    /// on a `/compact` once it's done (the context's size before and after).
+    item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
     models: func() -> list<model-info>;
     cli-version: func() -> option<string>;
     slash-commands: func(cwd: string) -> list<slash-command>;
@@ -1369,6 +1423,8 @@ interface host {
     /// Send a message. While a turn runs it steers: Claude reads it at its next
     /// step (it shows in `thread-info.outbox` until then).
     send: func(thread: string, text: string, attachments: list<attachment>);
+    /// `send`, with options (see `send-options`).
+    send-with: func(thread: string, text: string, attachments: list<attachment>, options: send-options);
     /// Hold a message until the running turn ends, then send it (sends now if idle).
     queue-message: func(thread: string, text: string, attachments: list<attachment>);
     /// Take back a queued message (e.g. to edit it): its text and attachments.
@@ -1699,8 +1755,33 @@ interface host {
     /// far are returned.
     file-lines: func(handle: u32, start: u64, count: u32, max-line-bytes: u32) -> list<string>;
     /// Scroll every `file-view` of this file so `line` (0-based) is near the
-    /// top, and highlight it.
+    /// top, and put the cursor on it.
     file-view-scroll: func(handle: u32, line: u64);
+    /// Where your view of file `handle` is and what's selected; none until
+    /// it's drawn.
+    file-view-state: func(handle: u32) -> option<file-view-info>;
+    /// What keys do in your `file-view`s, replacing the defaults: (keystroke,
+    /// action) pairs, keystrokes written like "shift-down" or "cmd-c" (as
+    /// `keys-for` gives them). Actions: cursor-up, cursor-down, page-up,
+    /// page-down, top, bottom, select-up, select-down, select-page-up,
+    /// select-page-down, select-top, select-bottom, select-all, copy,
+    /// clear-selection, scroll-left, scroll-right. Other keys pass on to
+    /// keybindings. Declare them with `key-info` so the user can rebind
+    /// them, and send them again on `keybindings-changed`. For every file
+    /// view of your plugin; forgotten when it reloads.
+    file-view-keys: func(keys: list<tuple<string, string>>);
+    /// Search file `handle` for `query` on a background thread, replacing
+    /// its last search; an empty query stops it. Matches are highlighted in
+    /// the file's views. Without `case-sensitive`, ASCII letters match
+    /// either case. Ask how it's going with `file-find-state`.
+    file-find: func(handle: u32, query: string, case-sensitive: bool);
+    /// File `handle`'s search as it stands, and which match your view's
+    /// cursor is on; none without a search.
+    file-find-state: func(handle: u32) -> option<file-find-info>;
+    /// Put the cursor of the file's views on the next matching line after
+    /// it (`forward`) or before it, wrapping around, and scroll there.
+    /// Returns that line (0-based), or none when there's no match yet.
+    file-find-next: func(handle: u32, forward: bool) -> option<u64>;
     /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.
@@ -1715,6 +1796,8 @@ interface host {
     /// a see-through window (a theme with a translucent `app-bg`), and
     /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
     set-blur: func(radius: f32);
+    /// Close a file you're done with. Until then the host keeps watching
+    /// it for growth (a thread per open file), so close what isn't shown.
     file-close: func(handle: u32);
 
     // ---- Small files: reading needs "read-files", writing "write-files" ---------

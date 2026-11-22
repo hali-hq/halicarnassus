@@ -1212,8 +1212,9 @@ impl Tiling {
         }
     }
 
-    /// A thread became active: it fills the pane ⌘⇧N made for it, else it's
-    /// revealed or opened like any `open`. Returns whether the tree changed.
+    /// A thread became active: it fills the pane ⌘⇧N made for it, else the
+    /// focused panel (see `fill_focused_panel`), else it's revealed or opened
+    /// like any `open`. Returns whether the tree changed.
     pub fn thread_activated(&mut self, thread: &str) -> bool {
         let reference = Ref::thread(thread).as_string();
         if let Some(pane) = self.awaiting_thread.take()
@@ -1223,7 +1224,29 @@ impl Tiling {
             self.focus(pane);
             return true;
         }
+        if self.fill_focused_panel(&reference) {
+            return true;
+        }
         self.open(&reference, Placement::Auto)
+    }
+
+    /// ⌘N and the like go where you are: a new thread (`reference`, shown
+    /// nowhere yet) replaces a focused panel such as Tasks, which ⌘[ brings
+    /// back. `open` never replaces a panel, which suits things opened from
+    /// elsewhere, not this. Returns whether it did; a focused conversation
+    /// pane or sidebar leaves it to `open`, as before.
+    fn fill_focused_panel(&mut self, reference: &str) -> bool {
+        let here = self.focused();
+        if self.root.pane(here).is_none_or(|p| !p.is_fixed() || p.show == SIDEBAR)
+            || self.showing(reference).is_some()
+            || self.hidden_tab_showing(reference).is_some()
+        {
+            return false;
+        }
+        let Some(p) = self.root.pane_mut(here) else { return false };
+        p.navigate(reference);
+        self.focus(here);
+        true
     }
 
     /// The focused pane and the panel it shows, unless that's the sidebar:
@@ -4803,6 +4826,32 @@ mod tests {
         assert!(t.thread_activated("x"));
         assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
         assert_eq!((t.focused, t.awaiting_thread), (10, None));
+    }
+
+    #[test]
+    fn a_new_thread_replaces_the_focused_panel() {
+        let mut t = Tiling::default();
+        let tasks = "panel:me.tasks/tasks";
+        t.place(tasks, Placement::Auto);
+        let panel = t.focused;
+        assert_eq!(t.root.pane(panel).unwrap().show, tasks);
+        // ⌘N with the Tasks pane focused: the thread replaces it there.
+        assert!(t.fill_focused_panel("thread:x"));
+        assert_eq!((t.focused, t.root.pane(panel).unwrap().show.as_str()), (panel, "thread:x"));
+        assert_eq!(t.root.pane(3).unwrap().show, "thread:");
+        assert!(t.root.pane_mut(panel).unwrap().step(false, |_| true));
+        assert_eq!(t.root.pane(panel).unwrap().show, tasks);
+        // A thread shown already: left to `open`, which focuses it.
+        t.root.pane_mut(3).unwrap().show = "thread:y".into();
+        assert!(!t.fill_focused_panel("thread:y"));
+        // A conversation pane or the sidebar focused: left to `open`, which
+        // never replaces the panel.
+        t.focus(3);
+        assert!(!t.fill_focused_panel("thread:z"));
+        t.focus(panel);
+        t.focus(2);
+        assert!(!t.fill_focused_panel("thread:z"));
+        assert_eq!(t.root.pane(panel).unwrap().show, tasks);
     }
 
     #[test]

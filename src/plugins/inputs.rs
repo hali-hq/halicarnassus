@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
@@ -31,7 +32,15 @@ pub struct Inputs {
     map: HashMap<(String, String), InputEntry>,
     /// The input that last had focus: typing elsewhere is redirected to it.
     pub last_focused: Option<(String, String)>,
+    /// An input asked to be focused before it existed (a plugin draws a box
+    /// and focuses it in the same render, but inputs are created as the
+    /// view's elements are built, after that), and when: it gets the focus
+    /// once it's created, if that's within [`PENDING_FOCUS`].
+    pending_focus: Option<((String, String), Instant)>,
 }
+
+/// How long a focus asked for before its input exists is kept.
+const PENDING_FOCUS: Duration = Duration::from_secs(2);
 
 impl Global for Inputs {}
 
@@ -116,7 +125,9 @@ pub fn get_or_create(
     let subscription = cx.subscribe(&entity, move |entity, event: &TextInputEvent, cx| {
         on_input_event(&plugin, &input_id, &entity, event, cx)
     });
-    cx.default_global::<Inputs>().map.insert(
+    let inputs = cx.default_global::<Inputs>();
+    let focus_now = inputs.pending_focus.take_if(|(k, _)| *k == key).is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
+    inputs.map.insert(
         key,
         InputEntry {
             entity: entity.clone(),
@@ -124,6 +135,11 @@ pub fn get_or_create(
             _subscription: subscription,
         },
     );
+    // The window is being drawn: focus it once that's done.
+    if focus_now {
+        let (plugin, id) = (plugin_id.to_owned(), spec.id.clone());
+        cx.defer(move |cx| focus(&plugin, &id, cx));
+    }
     entity
 }
 
@@ -233,9 +249,14 @@ pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
 /// (focus moved to another view without taking the keyboard, e.g. a click on
 /// something that isn't focusable), there's no `Focused` event to do it.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) {
-    let Some(entry) = cx.default_global::<Inputs>().map.get(&(plugin.to_owned(), id.to_owned())) else {
+    let key = (plugin.to_owned(), id.to_owned());
+    let inputs = cx.default_global::<Inputs>();
+    let Some(entry) = inputs.map.get(&key) else {
+        // Not created yet: it gets the focus when it is (`get_or_create`).
+        inputs.pending_focus = Some((key, Instant::now()));
         return;
     };
+    inputs.pending_focus = None;
     let (input, drew) = (entry.entity.clone(), entry.view.as_ref().map(|v| v.id));
     let handle = input.focus_handle(cx);
     with_window(cx, |window, cx| window.focus(&handle, cx));

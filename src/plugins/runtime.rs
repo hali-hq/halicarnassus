@@ -43,12 +43,12 @@ pub enum Effect {
     ArchiveThread(String),
     UnarchiveThread(String),
     OpenFolder,
-    /// `sender`: `None` when a built-in sends for the user.
+    /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
-        sender: Option<crate::thread::Sender>,
+        envelope: crate::thread::Envelope,
     },
     Interrupt(String),
     /// `stop-task`: thread, task.
@@ -57,7 +57,7 @@ pub enum Effect {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
-        sender: Option<crate::thread::Sender>,
+        envelope: crate::thread::Envelope,
     },
     Unqueue(String, u64),
     /// Send a queued message now: (thread, outbox id).
@@ -118,6 +118,11 @@ pub enum Effect {
     RequestCapability(crate::processes::grants::Grantee, String),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
+    /// Put the cursor of the plugin's `file-view`s of a file on a line,
+    /// scrolling only as far as it takes to show it.
+    FileViewReveal(u32, u64),
+    /// What keys do in the plugin's `file-view`s: (keystroke, action).
+    FileViewKeys(Vec<(String, String)>),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
     /// `backdrop-blur`: (node id, the glass, or none to stop).

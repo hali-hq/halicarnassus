@@ -53,6 +53,8 @@ enum Target {
         id: String,
     },
     Text(String),
+    /// A `file-view` of the file with this handle.
+    FileView(u32),
 }
 
 fn targets(trees: &[Rc<Vec<t::Node>>], with_text: bool) -> Vec<Target> {
@@ -75,6 +77,7 @@ fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
         }),
         t::NodeKind::Text(spec) if with_text => out.push(Target::Text(spec.content.clone())),
         t::NodeKind::Markdown(md) if with_text => out.push(Target::Text(md.clone())),
+        t::NodeKind::FileView(spec) => out.push(Target::FileView(spec.file)),
         _ => {}
     }
     for handler in &node.on {
@@ -178,6 +181,9 @@ pub fn describe(plugin: Option<&str>, with_text: bool, cx: &mut App) -> String {
                     let focused = if focused { "  [focused]" } else { "" };
                     lines.push(format!("  input  {id:<36} {:?}{focused}", truncate(&text)));
                 }
+                Target::FileView(handle) => {
+                    lines.extend(file_view_lines(&owner, handle, with_text, window, cx));
+                }
             }
         }
     }
@@ -205,6 +211,35 @@ fn input_state(
         .and_then(|w| w.update(cx, |_, window, _| handle.is_focused(window)).ok())
         .unwrap_or(false);
     (text, focused)
+}
+
+/// A file view: what's on screen and where the cursor is, then (with
+/// `with_text`) each line on screen, numbered from 1 as shown.
+fn file_view_lines(
+    plugin: &str,
+    handle: u32,
+    with_text: bool,
+    window: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> Vec<String> {
+    let Some(shown) = crate::ui::file_view::describe(plugin, handle, cx) else {
+        return vec![format!("  file   {handle}  (not drawn yet)")];
+    };
+    let focused = match (window, crate::ui::file_view::focus_handle(plugin, handle, cx)) {
+        (Some(window), Some(focus)) => window.update(cx, |_, window, _| focus.is_focused(window)).unwrap_or(false),
+        _ => false,
+    };
+    let mut lines = vec![format!(
+        "  file   {handle:<36} {}{}",
+        shown.summary,
+        if focused { "  [focused]" } else { "" }
+    )];
+    if with_text {
+        for (line, text) in shown.lines {
+            lines.push(format!("  line   {:<6} {}", line + 1, truncate(&text)));
+        }
+    }
+    lines
 }
 
 /// `hal click <action> [plugin]`: an exact action, or else the one action

@@ -9,9 +9,11 @@
 //! only applies to threads at least as large as the chosen size.
 //!
 //! The host tracks the cache (`thread-info.cache-expires-at`); this plugin
-//! only watches it with a timer and sends the command, as the user (it's a
-//! built-in, so the message carries no sender header, which would stop the
-//! CLI from reading it as a command).
+//! only watches it with a timer and sends the command. It sends on its own
+//! behalf, quietly (the thread keeps its place in the sidebar), and tags the
+//! message with [`META_KEY`] so the conversation draws it as a divider
+//! rather than a message from the user. As a built-in, its lone `/compact`
+//! goes to the CLI without the sender line, which would stop it running.
 
 use hal_sdk::*;
 
@@ -23,6 +25,10 @@ const MIN_TOKENS_KEY: &str = "min-tokens";
 const SIZES: &[u64] = &[50_000, 100_000, 200_000];
 /// The command sent.
 const COMPACT: &str = "/compact";
+/// `send-options.meta`: why the message was sent (the conversation plugin
+/// looks for it).
+const META_KEY: &str = "auto-compact";
+const META_REASON: &str = "cache-expiry";
 /// The compact request has to reach the API before the cache expires: never
 /// start one later than this before expiry.
 const MARGIN_SECS: u64 = 20;
@@ -150,7 +156,12 @@ impl IdleCompact {
                         summary.id,
                         watched.tokens.unwrap_or_default()
                     ));
-                    host::send(&summary.id, COMPACT, &[]);
+                    let options = SendOptions {
+                        as_plugin: true,
+                        quiet: true,
+                        meta: vec![(META_KEY.to_owned(), META_REASON.to_owned())],
+                    };
+                    host::send_with(&summary.id, COMPACT, &[], &options);
                 }
                 Due::At(at) => next = next.min(at),
                 Due::Now | Due::Never => {}
