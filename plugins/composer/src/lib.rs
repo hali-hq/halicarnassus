@@ -66,6 +66,12 @@ struct Composer {
     tick_pending: bool,
     /// What send, queue and newline are bound to (Settings → Keybindings).
     keys: Keys,
+    /// The pane holding the last focused view that was in a pane (see
+    /// [`pane_of`]); its composer's card is outlined in the accent. Focus
+    /// moving outside the panes (a modal, the palette) leaves it as it was.
+    focused_pane: Option<u64>,
+    /// `focused_pane` has been read from the host once.
+    focus_loaded: bool,
 }
 persist!(Composer { threads });
 
@@ -252,6 +258,11 @@ impl Plugin for Composer {
         self.keys.ensure();
         let Some(thread) = view_thread(view) else { return div() };
         let Some(info) = host::thread(&thread) else { return div() };
+        if !self.focus_loaded {
+            self.focus_loaded = true;
+            self.focused_pane = host::focused_view().and_then(pane_of);
+        }
+        let pane_focused = self.focused_pane.is_some() && pane_of(view.id) == self.focused_pane;
         if let Some(st) = self.threads.get_mut(&thread).filter(|st| st.focus_pending) {
             // The input only exists once this render is mounted; focus it after.
             st.focus_pending = false;
@@ -271,7 +282,7 @@ impl Plugin for Composer {
             .px(side_padding(view.width))
             .pb(20.)
             .pt(4.)
-            .child(self.composer(&thread, &info, view.width))
+            .child(self.composer(&thread, &info, view.width, pane_focused))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
@@ -287,6 +298,12 @@ impl Plugin for Composer {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::KeybindingsChanged | HostEvent::PluginsChanged => self.keys.loaded = false,
+            HostEvent::FocusChanged(Some(view)) => {
+                if let Some(pane) = pane_of(view) {
+                    self.focused_pane = Some(pane);
+                    self.focus_loaded = true;
+                }
+            }
             HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
             // "New thread" reuses an empty thread instead of creating one: focus it too.
             HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
@@ -830,6 +847,20 @@ fn thread_context(id: &str) -> Option<String> {
     ))
 }
 
+/// The pane `view` is in: its ancestor (or itself) mounted directly by the
+/// layout. None for views outside the layout (modals) or not on screen.
+fn pane_of(view: u64) -> Option<u64> {
+    let views = host::views();
+    let mut at = views.iter().find(|v| v.id == view)?;
+    loop {
+        let parent = views.iter().find(|w| Some(w.id) == at.parent)?;
+        if parent.slot == "layout" && parent.parent.is_none() {
+            return Some(at.id);
+        }
+        at = parent;
+    }
+}
+
 fn mention(path: &str) -> String {
     if path.contains(' ') { format!("@\"{path}\" ") } else { format!("@{path} ") }
 }
@@ -850,8 +881,9 @@ fn is_image(path: &str) -> bool {
 // ---- Rendering ---------------------------------------------------------------------------
 
 impl Composer {
-    /// `width`: the view's width (0 before the first layout).
-    fn composer(&self, thread: &str, info: &ThreadInfo, width: f32) -> El {
+    /// `width`: the view's width (0 before the first layout). `pane_focused`:
+    /// the pane it's in has focus (the card is outlined in the accent).
+    fn composer(&self, thread: &str, info: &ThreadInfo, width: f32, pane_focused: bool) -> El {
         let empty = ThreadState::default();
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
@@ -983,8 +1015,11 @@ impl Composer {
             .rounded(16.)
             .bg("surface")
             .border_1()
-            .border_color(if st.focused { "border-strong" } else { "border" })
-            .hover(|s| s.border_color("border-strong"))
+            .when(pane_focused, |d| d.border_color("accent"))
+            .when(!pane_focused, |d| {
+                d.border_color(if st.focused { "border-strong" } else { "border" })
+                    .hover(|s| s.border_color("border-strong"))
+            })
             .shadow()
             .on_drop(action("drop", thread))
             .on_click(action("focus", thread))

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320435,
+      "by": "Paulius Imbrasas",
+      "text": "The focused pane's composer card is outlined in the theme accent (orange in both default themes). The composer finds the pane each view is in from host::views() (pane_of in plugins/composer/src/lib.rs) and follows FocusChanged; focus moving to a modal leaves it as it was. Known gap: clicking a non-thread pane's header (tile-focus-pane) moves the tiling focus without calling host::focus_view, so the composer stays lit until something in that pane is clicked.",
+      "thread": "Small UI tasks: composer, settings, palette"
+    }
+  ],
   "created": 1795310496,
   "description": "When a thread pane is focused, highlight its prompt bar in orange so it's clearer which pane has focus.",
   "id": "T-odtg",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "Highlight the focused thread's prompt bar in orange",
-  "updated": 1795318980
+  "updated": 1795320435
 }
