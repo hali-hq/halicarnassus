@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use super::{
-    inputs,
+    dividers, inputs,
     registry::{self, RenderEpoch},
     runtime::t,
     screen::{self, ViewRecord},
@@ -132,6 +132,11 @@ pub struct PluginView {
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
+    /// The splits this render drew: id, side by side or not, and sizes.
+    drawn_splits: Vec<(String, bool, Vec<f32>)>,
+    /// Where the splits (and the root) were at the last layout, to put a
+    /// handle where their dividers meet.
+    split_bounds: Rc<RefCell<SplitBounds>>,
     /// Scroll handles of the plugin's scrolling boxes that have ids, so
     /// `scroll-to-child` can move them.
     scrolls: HashMap<String, ScrollHandle>,
@@ -197,6 +202,8 @@ impl PluginView {
             slot_seen: HashMap::new(),
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
+            drawn_splits: Vec::new(),
+            split_bounds: Rc::default(),
             scrolls: HashMap::new(),
             drawn_scrolls: Vec::new(),
             backdrops: Default::default(),
@@ -905,8 +912,13 @@ impl PluginView {
 
         let (view_id, split_id, min_size) = (self.view_id, spec.id.clone(), spec.min_size.max(0.));
         el = el.on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
-            let drag = event.drag(cx).clone();
-            if drag.view != view_id || drag.split != split_id {
+            let drag = event.drag(cx);
+            if drag.view != view_id {
+                return;
+            }
+            let moved: Vec<usize> =
+                drag.dividers.iter().filter(|(split, _)| *split == split_id).map(|&(_, ix)| ix).collect();
+            if moved.is_empty() {
                 return;
             }
             let (origin, length, at) = if horizontal {
@@ -924,18 +936,15 @@ impl PluginView {
                 .filter(|s| s.len() == declared.len())
                 .cloned()
                 .unwrap_or_else(|| declared.clone());
-            let ix = drag.index;
-            if ix + 1 >= sizes.len() {
-                return;
+            let at = f32::from(at - origin) / length;
+            let mut changed = false;
+            for ix in moved {
+                changed |= dividers::drag(&mut sizes, ix, at, min_size / length);
             }
-            let before: f32 = sizes[..ix].iter().sum();
-            let pair = sizes[ix] + sizes[ix + 1];
-            let min = (min_size / length).min(pair / 2.);
-            let first = (f32::from(at - origin) / length - before).clamp(min, pair - min);
-            sizes[ix] = first;
-            sizes[ix + 1] = pair - first;
-            this.split_drag.insert(split_id.clone(), sizes);
-            cx.notify();
+            if changed {
+                this.split_drag.insert(split_id.clone(), sizes);
+                cx.notify();
+            }
         }));
 
         for (ix, &child) in node.children.iter().enumerate() {
@@ -958,7 +967,7 @@ impl PluginView {
         let mut edge = 0.;
         for ix in 0..count.saturating_sub(1) {
             edge += sizes[ix];
-            let drag = DividerDrag { view: self.view_id, split: spec.id.clone(), index: ix };
+            let drag = DividerDrag { view: self.view_id, dividers: vec![(spec.id.clone(), ix)] };
             let handle = div()
                 .id(SharedString::from(format!("split-{}-{ix}", spec.id)))
                 .absolute()
@@ -972,6 +981,27 @@ impl PluginView {
             };
             el = el.child(handle);
         }
+
+        // Where it's laid out, for the handles where dividers meet (see
+        // `junction_handles`). Moved: draw again, so they follow.
+        let (bounds, view, split_id) = (self.split_bounds.clone(), cx.entity().downgrade(), spec.id.clone());
+        el = el.child(
+            canvas(
+                move |b, _, cx| {
+                    if bounds.borrow_mut().splits.insert(split_id, b) != Some(b) {
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| (),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+        self.drawn_splits.push((spec.id.clone(), horizontal, sizes));
 
         // Commit the dragged sizes when the mouse is released, wherever it is.
         if dragging {
@@ -1000,6 +1030,45 @@ impl PluginView {
             self.fire(t::UiEvent::SplitResized((id.to_owned(), sizes)), cx);
             cx.notify();
         }
+    }
+
+    /// A handle wherever dividers of this view's splits meet (the corner of
+    /// three panes, the middle of four): dragging it moves all of them, each
+    /// its own way. Placed from the last layout's bounds and this render's
+    /// sizes; a split that moved draws the view again.
+    fn junction_handles(&self) -> Vec<Stateful<Div>> {
+        if self.drawn_splits.len() < 2 {
+            return Vec::new();
+        }
+        let bounds = self.split_bounds.borrow();
+        let lines: Vec<dividers::Divider> = self
+            .drawn_splits
+            .iter()
+            .filter_map(|(id, horizontal, sizes)| {
+                let b = bounds.splits.get(id)?;
+                let rect = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+                Some(dividers::of_split(id, *horizontal, sizes, rect))
+            })
+            .flatten()
+            .collect();
+        let origin = bounds.root.map(f32::from);
+        dividers::junctions(&lines, JUNCTION_SLACK)
+            .into_iter()
+            .map(|j| {
+                let key: Vec<String> = j.dividers.iter().map(|(split, ix)| format!("{split}:{ix}")).collect();
+                let drag = DividerDrag { view: self.view_id, dividers: j.dividers };
+                div()
+                    .id(SharedString::from(format!("split-junction-{}", key.join("|"))))
+                    .absolute()
+                    .left(px(j.x - origin.x - JUNCTION / 2.))
+                    .top(px(j.y - origin.y - JUNCTION / 2.))
+                    .size(px(JUNCTION))
+                    .cursor(CursorStyle::Crosshair)
+                    .hover(|s| s.bg(theme::accent().opacity(0.35)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)))
+            })
+            .collect()
     }
 
     /// The highlight over the part of a `drop` target a drag would land in.
@@ -1255,6 +1324,7 @@ impl Render for PluginView {
         self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
         self.drawn_scrolls.clear();
+        self.drawn_splits.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
         }
@@ -1269,14 +1339,27 @@ impl Render for PluginView {
             (None, None) => div().into_any_element(),
         };
         self.sweep_backdrops(backdrops_before);
+        // Forget splits no longer drawn (pane ids only grow).
+        self.split_bounds.borrow_mut().splits.retain(|id, _| self.drawn_splits.iter().any(|(drawn, ..)| drawn == id));
+        let junctions = self.junction_handles();
         let view_id = self.view_id;
         // Measures the root after layout; a new size renders again (next frame).
+        // With splits, so does a new place (their junction handles are
+        // placed from it).
         let view = cx.entity().downgrade();
+        let split_bounds = (!self.drawn_splits.is_empty()).then(|| self.split_bounds.clone());
         let measure = canvas(
             move |bounds, _, cx| {
                 let size = (f32::from(bounds.size.width).round(), f32::from(bounds.size.height).round());
+                let moved = split_bounds
+                    .is_some_and(|b| std::mem::replace(&mut b.borrow_mut().root, bounds.origin) != bounds.origin);
                 cx.defer(move |cx| {
-                    let _ = view.update(cx, |this, cx| this.set_size(size, cx));
+                    let _ = view.update(cx, |this, cx| {
+                        this.set_size(size, cx);
+                        if moved {
+                            cx.notify();
+                        }
+                    });
                 });
             },
             |_, _, _, _| (),
@@ -1308,6 +1391,7 @@ impl Render for PluginView {
             .flex_col()
             .child(measure)
             .child(content)
+            .children(junctions)
     }
 }
 
@@ -1465,13 +1549,28 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
 
 // ---- Drag and drop ----------------------------------------------------------------------
 
-/// A split divider being dragged.
+/// Split dividers being dragged: one, or all of those meeting at a point.
 #[derive(Clone)]
 struct DividerDrag {
     view: u64,
-    split: String,
-    index: usize,
+    /// (split id, divider index): the divider after that child.
+    dividers: Vec<(String, usize)>,
 }
+
+/// Where a view's splits were at the last layout, and the view's root, in
+/// window pixels.
+#[derive(Default)]
+struct SplitBounds {
+    root: Point<Pixels>,
+    /// By split id: the splits drawn last render.
+    splits: HashMap<String, Bounds<Pixels>>,
+}
+
+/// Junction handles are this square, centered where the dividers meet.
+const JUNCTION: f32 = 11.;
+/// How far apart (px) dividers can be and still meet: a nested split sits
+/// inside its cell's 1px border.
+const JUNCTION_SLACK: f32 = 4.;
 
 /// A `drag` node being dragged: only its plugin's `drop` targets accept it.
 /// A `drag-reference` (`reference`) goes to any plugin's `drop-reference`.

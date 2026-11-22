@@ -7,6 +7,7 @@
 //! - `manager`: finding, building, watching and hot-swapping plugins
 //! - `build_info`: where each plugin's source is (git checkout, changes)
 //! - `view`: turning a plugin's nodes into GPUI elements
+//! - `dividers`: split dividers' geometry (dragging, where they meet)
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, modifier hint, native fallbacks)
 //! - `hint`: a plugin's panel shown while modifier keys are held
@@ -22,6 +23,7 @@ mod build_info;
 pub mod cli;
 mod cli_thread;
 pub mod config;
+mod dividers;
 pub mod drive;
 pub mod fs;
 pub mod hal_rules;
