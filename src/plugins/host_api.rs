@@ -314,7 +314,14 @@ impl Host for HostState {
         self.effects.push(Effect::ReplaceInputRange(id, start, end, text));
     }
     fn set_input_spans(&mut self, id: String, spans: Vec<t::InputSpan>) {
-        self.effects.push(Effect::SetInputSpans(id, spans));
+        let chips = spans
+            .into_iter()
+            .map(|s| t::InputChip { start: s.start, end: s.end, action: s.action, label: String::new() })
+            .collect();
+        self.effects.push(Effect::SetInputChips(id, chips));
+    }
+    fn set_input_chips(&mut self, id: String, chips: Vec<t::InputChip>) {
+        self.effects.push(Effect::SetInputChips(id, chips));
     }
     fn copy_to_clipboard(&mut self, text: String) {
         self.effects.push(Effect::Copy(text));

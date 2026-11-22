@@ -142,8 +142,8 @@ struct ThreadState {
     /// Thread mentions picked from the popup: slug -> thread id. Hand-typed
     /// (or forgotten after a reload) slugs are resolved by title on send.
     mentions: HashMap<String, String>,
-    /// The chips last given to the input (`set-input-spans`).
-    spans: Vec<(u32, u32, String)>,
+    /// The chips last given to the input (`set-input-chips`).
+    spans: Vec<InputChip>,
     /// Retries of file mentions not found yet: the project's file index may
     /// still be loading (it starts on the first search).
     span_retries: u32,
@@ -663,7 +663,7 @@ impl Composer {
             return;
         }
         // The cursor is at the end of a chip: it's finished, not being typed.
-        if st.spans.iter().any(|&(s, e, _)| (s as usize, e as usize) == (start, end)) {
+        if st.spans.iter().any(|c| (c.start as usize, c.end as usize) == (start, end)) {
             st.completion = None;
             return;
         }
@@ -690,8 +690,9 @@ impl Composer {
     }
 
     /// Draw the input's mentions as chips that open what they name: files
-    /// that exist, and threads picked or found by title. The mention being
-    /// typed (its popup is open) waits until it's finished.
+    /// that exist, and threads picked or found by title (shown by their
+    /// title). The mention being typed (its popup is open) waits until it's
+    /// finished.
     fn update_spans(&mut self, thread: &str) {
         let Some(st) = self.threads.get(thread) else { return };
         let typing = st.completion.as_ref().map(|c| c.start);
@@ -711,17 +712,22 @@ impl Composer {
         let mut spans = Vec::new();
         let mut missing_files = false;
         for (start, end, kind) in found {
-            let reference = match kind {
+            // What it opens, and the label it's drawn as (empty: its text).
+            let resolved = match kind {
                 Ok(path) => {
                     let abs = absolute(&cwd, &path);
                     let exists = self.file_exists(&cwd, &path, &abs);
                     missing_files |= !exists;
-                    exists.then(|| Ref::file(abs))
+                    exists.then(|| (Ref::file(abs), String::new()))
                 }
                 Err(token) => {
                     let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
-                    picked
-                        .or_else(|| {
+                    let named = match picked {
+                        Some(id) => {
+                            let title = host::thread(&id).and_then(|t| t.title);
+                            Some((id, title))
+                        }
+                        None => {
                             let threads = all_threads.get_or_insert_with(|| {
                                 let mut threads = host::threads();
                                 threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -730,13 +736,14 @@ impl Composer {
                             threads
                                 .iter()
                                 .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
-                                .map(|t| t.id.clone())
-                        })
-                        .map(Ref::thread)
+                                .map(|t| (t.id.clone(), t.title.clone()))
+                        }
+                    };
+                    named.map(|(id, title)| (Ref::thread(id), title.map(|t| thread_label(&t)).unwrap_or_default()))
                 }
             };
-            if let (Some(reference), Ok(start), Ok(end)) = (reference, u32::try_from(start), u32::try_from(end)) {
-                spans.push((start, end, format!("open:{reference}")));
+            if let (Some((reference, label)), Ok(start), Ok(end)) = (resolved, u32::try_from(start), u32::try_from(end)) {
+                spans.push(InputChip { start, end, action: format!("open:{reference}"), label });
             }
         }
         let Some(st) = self.threads.get_mut(thread) else { return };
@@ -750,9 +757,7 @@ impl Composer {
         if spans.is_empty() && st.spans.is_empty() {
             return;
         }
-        let wit: Vec<InputSpan> =
-            spans.iter().map(|(start, end, action)| InputSpan { start: *start, end: *end, action: action.clone() }).collect();
-        host::set_input_spans(&input_id(thread), &wit);
+        host::set_input_chips(&input_id(thread), &spans);
         st.spans = spans;
     }
 
@@ -1001,6 +1006,13 @@ fn pane_of(view: u64) -> Option<u64> {
         }
         at = parent;
     }
+}
+
+/// How a thread mention's chip reads: `@` and the thread's title (trimmed, so
+/// an untitled-looking one still shows its text).
+fn thread_label(title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() { String::new() } else { format!("@{title}") }
 }
 
 /// Open what a mention chip names: a thread where `open` puts it (with the

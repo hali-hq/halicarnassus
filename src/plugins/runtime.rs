@@ -79,7 +79,8 @@ pub enum Effect {
     FocusView(u64),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
-    SetInputSpans(String, Vec<t::InputSpan>),
+    /// `set-input-spans` (with empty labels) and `set-input-chips`.
+    SetInputChips(String, Vec<t::InputChip>),
     Copy(String),
     OpenUrl(String),
     RequestRender,
