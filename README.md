@@ -29,6 +29,7 @@ and watch the window update while you keep working.
 │  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
+│  hal.idle-compact  /compact idle threads before their cache expires       │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -87,7 +88,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
-  see-through, blur), **Claude** (config folder, prompt cache), **Composer** (model, effort and
+  see-through, blur), **Claude** (config folder, prompt cache), **Compact when idle** (compact an idle
+  thread just before its prompt cache expires, off by default), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
 - **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors,
