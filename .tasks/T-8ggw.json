@@ -1,14 +1,20 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795319205,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "The user asked for this on 2026-11-21, to be done right after the XS/S tasks (by the thread \"Visualising Hal task tool calls\"). Scope: a better text input, where a referenced conversation or file (an @-mention) renders as a chip or link in the composer **and** in the sent message in the conversation, and clicking it opens it (the file in a pane, or switches to/opens the thread). Constraint: keep the plugin contract additive (new host functions or new optional calls rather than changing existing records), so user plugins don't pause."
+    }
+  ],
   "created": 1795311135,
   "description": "An @-mentioned file or thread in the composer should be a chip or link: clicking it opens the\nfile (or switches to the thread). The composer's text is the native `text-input`, which only\nholds plain text. The composer tracks mentions itself (`mentions` in\n`plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs\nthe input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer\noutside the text. The conversation view could render mentions in sent messages as links too.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-8ggw",
   "labels": [
     "composer"
   ],
-  "priority": 0,
+  "priority": 2,
   "size": "l",
   "status": "todo",
-  "title": "Clickable @-mentions in the composer",
-  "updated": 1795318980
+  "title": "Mentions render as clickable chips in the composer and in sent messages",
+  "updated": 1795319205
 }
