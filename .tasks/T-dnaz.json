@@ -1,0 +1,20 @@
+{
+  "comments": [
+    {
+      "at": 1795315710,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "Screenshot: the picker's Conversations section, grouped by project (conversation, example-web, halicarnassus). The working thread sits below older ones. ⌘K (plugins/palette) reads the same catalog, so check it too."
+    }
+  ],
+  "created": 1795315701,
+  "description": "In the \"New pane\" / \"Change what this pane shows\" picker, the Conversations section isn't in recency order: a thread that is working right now can sit below threads from other projects that haven't been touched in days (screenshot attached).\n\n**Cause:** `catalog()` in `src/plugins/screen.rs` loops over `state.projects` and sorts each project's threads by `updated_at`, newest first, but only **within the project**, then appends project after project. The picker (`picker_items` in `plugins/layouts/src/tiling.rs`) keeps catalog order for the Conversations section, and its doc comment says that section is \"most recently updated first\", which it isn't across projects. The project name shown next to each row is the grouping you see.\n\n**Fix:** order all threads by `updated_at` across projects. Either sort in the host catalog (one sort over every project's threads before pushing them), which fixes every consumer, or sort the Conversations section in the picker. The catalog entry has no timestamp, so the picker can't sort it today without adding `updated_at` to `CatalogEntry` (a WIT change). Sorting in the host is simpler. Check ⌘K (palette) and anything else reading `host::catalog()` for the same problem, and add a test with threads from two projects interleaved in time.",
+  "id": "T-dnaz",
+  "labels": [
+    "layout",
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Pane picker: conversations are grouped by project, not ordered by recency",
+  "updated": 1795315710
+}
