@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795362181,
+      "by": "Paulius Imbrasas",
+      "text": "User (2026-11-22), to pick up right after the current merges (key-helper, review-fixes): make thread-to-thread communication clear on both sides. (1) **For Claude:** the receiving thread must be told who sent a message (e.g. a short header naming the sending thread's title and id, or the plugin), so it never has to check by hand whether a report came from a worker or the user. This answers the task's open question: yes, tell the recipient. (2) **In the conversation:** a message from another thread or a plugin looks clearly different from one the user typed (a label like 'From “T-qrw0: shortcut helper…”' or 'From Tasks', styled apart), and the thread name is clickable and opens that thread, so you can follow the conversation between threads. Covers hal thread send, the --queue path, SendMessage via the hook, and plugin send/start-thread. Keep the contract additive (the task notes item::user is a tuple; add a host call or new item case additively).",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795311392,
   "description": "A message sent with `hal thread send` (from another thread) or by a plugin (`send`, `start-thread`: Tasks' Start, the orchestrator) looks exactly like one you typed. Show who sent it.\n\n- **Record the sender** on the user item when it's sent: `thread:<id>` (`hal` already passes `HAL_THREAD`), `plugin:<id>`, or nothing for you. Persist it in the thread file (serde default).\n- **Contract:** `item::user` is a tuple, so changing it would break every plugin. Add a host call (`item-sender(thread, item) -> option<string>`) or a new item case, additively.\n- **Conversation:** a small label above the bubble (\"From “Local JSON Task Tracker Plugin”\", \"From Tasks\"), styled apart from your own messages; clicking a thread opens it.\n- **Open question:** whether Claude should also be told (a short prefix such as `[from thread “…”]` in what it receives), so the recipient knows it's another agent and not you. Costs a few tokens; helps the recipient weigh the instruction.",
   "id": "T-spsf",
@@ -7,9 +14,9 @@
     "threads",
     "host"
   ],
-  "priority": 3,
+  "priority": 2,
   "size": "m",
   "status": "todo",
-  "title": "Mark messages sent by another thread or a plugin",
-  "updated": 1795318979
+  "title": "Messages from other threads and plugins: marked for Claude and shown in the conversation",
+  "updated": 1795362181
 }
