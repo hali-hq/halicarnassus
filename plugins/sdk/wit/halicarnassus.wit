@@ -1795,6 +1795,10 @@ interface host {
     /// unknown) turns highlighting off; none goes back to guessing from the
     /// file's name and first line, which is what views start with.
     set-file-view-language: func(handle: u32, language: option<string>);
+    /// Soft-wrap your view of file `handle`: long lines break into rows as
+    /// wide as the view (after a space where there's one), instead of
+    /// scrolling sideways. Views start unwrapped.
+    set-file-view-wrap: func(handle: u32, wrap: bool);
     /// Every language the host can highlight, by name, sorted.
     languages: func() -> list<string>;
     /// File `handle`'s search as it stands, and which match your view's

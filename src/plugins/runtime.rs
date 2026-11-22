@@ -127,6 +127,8 @@ pub enum Effect {
     FileViewKeys(Vec<(String, String)>),
     /// Highlight the plugin's view of a file as a language (`None`: guess).
     FileViewLanguage(u32, Option<String>),
+    /// Soft-wrap the plugin's view of a file, or not.
+    FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
     /// `backdrop-blur`: (node id, the glass, or none to stop).

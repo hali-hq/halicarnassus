@@ -1276,6 +1276,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::FileViewReveal(handle, line) => crate::ui::file_view::reveal(plugin_id, handle, line, cx),
             Effect::FileViewKeys(keys) => crate::ui::file_view::set_keys(plugin_id, keys, cx),
+            Effect::FileViewWrap(handle, wrap) => crate::ui::file_view::set_wrap(plugin_id, handle, wrap, cx),
             Effect::FileViewLanguage(handle, language) => {
                 crate::ui::file_view::set_language(plugin_id, handle, language.as_deref(), cx);
             }
