@@ -514,14 +514,13 @@ impl Workspaces {
             .max_w(MAX_TAB_W)
             .rounded(7.)
             .text_sm()
-            .when(active, |d| {
-                d.bg("surface-raised")
-                    .border_1()
-                    .border_color("border")
-                    .text_color("text")
-            })
+            // Every tab has the border, so the active one's doesn't make it
+            // wider and nudge the titles; only the active one shows it.
+            .border_1()
+            .when(active, |d| d.bg("surface-raised").border_color("border").text_color("text"))
             .when(!active, |d| {
-                d.text_color("text-muted")
+                d.border_color(faded("border", 0.))
+                    .text_color("text-muted")
                     .hover(|s| s.bg("surface-hover").text_color("text"))
             })
             .tooltip(match &digit {
