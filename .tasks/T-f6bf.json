@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795353797,
+  "description": "Follow-up to T-8ggw from the user (2026-11-22): the chips look okay, but a thread mention shows as `@thread:<slug>`. It should show the thread's name. Applies to the composer's chips and to sent messages. The underlying text stays `@thread:<slug>` (that is what is parsed and resolved). Only what is drawn changes.",
+  "id": "T-f6bf",
+  "labels": [
+    "composer",
+    "conversation"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "Thread mention chips show the thread's title, not @thread:<slug>",
+  "updated": 1795353797
+}
