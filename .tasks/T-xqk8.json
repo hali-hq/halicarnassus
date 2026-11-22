@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "New commands in plugins/layouts: Pane: Make wider / narrower / taller / shorter, bound to ⌃⌘→ / ⌃⌘← / ⌃⌘↓ / ⌃⌘↑ (no clash: ⌥⌘arrows already move focus). They show in ⌘K. Each press moves the focused pane's edge by 4% of the window, in the innermost split along that axis. The room comes from the next pane, or the previous one for the last. Neither goes below 6% of the window. A pane that's alone along an axis does nothing. Uses the focused pane, so the sidebar can be resized too. Tile::grow / Tiling::grow_focused in tiling.rs, plus a test.",
       "thread": "Small layout tasks: pane sizes, resize keys, thread branch"
+    },
+    {
+      "at": 1795353653,
+      "by": "Paulius Imbrasas",
+      "text": "User (2026-11-22): a bit unintuitive, but keep it as is until they decide how resizing by keyboard should work.",
+      "thread": "Visualising Hal task tool calls"
     }
   ],
   "created": 1795310495,
@@ -17,5 +23,5 @@
   "size": "s",
   "status": "done",
   "title": "Resize panes with keybindings",
-  "updated": 1795321128
+  "updated": 1795353653
 }

@@ -10,6 +10,12 @@
       "by": "Paulius Imbrasas",
       "text": "Built on branch mention-chips (worker thread e772a2d9; 75c086c, 3f5f537, 3fa16b1; main merged in as 27dd964, 119 host tests + plugin tests pass). Chips in the composer and in sent messages, clickable, via an additive contract change: a new input-span record and host.set-input-spans; clicks come back as ui-event::action. An old plugin without the import still loads. Reviewed by the coordinator. Held on its branch rather than merged: the composer imports the new host function, so a hal build or hal restart on the current app before an install would stop the composer loading. Merge and install together when the user is back.",
       "thread": "Visualising Hal task tool calls"
+    },
+    {
+      "at": 1795353687,
+      "by": "Paulius Imbrasas",
+      "text": "Merged (44a626f) and installed. @-mentions of files and threads are chips in the composer (native input spans via the new additive host.set-input-spans; clicks come back as ui-event::action) and clickable links in sent messages (markdown thread:/file:/ links open in the app). Plain click opens; Backspace/Delete removes the whole mention; arrows and clicks step over chips. SDK: new hal_sdk::mention module. Built by worker thread e772a2d9 on branch mention-chips, reviewed by \"Visualising Hal task tool calls\".",
+      "thread": "Visualising Hal task tool calls"
     }
   ],
   "created": 1795311135,
@@ -20,7 +26,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Mentions render as clickable chips in the composer and in sent messages",
-  "updated": 1795324431
+  "updated": 1795353687
 }

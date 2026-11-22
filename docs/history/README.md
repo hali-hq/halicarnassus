@@ -3,5 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-21](2026-11-21.md): First commit; tiling and pane references, ⌘P ghost, glass,
+  Settings and keybindings, `hal` threads and UI driving, the task tracker and plugin
+  identity; small fixes and mention chips by parallel worker threads.
 - [2026-11-20](2026-11-20.md): Auto permission mode as the default; context usage meter with
   a breakdown in the composer; Dioxus CLI installed for live mode.

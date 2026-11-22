@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795353653,
+  "description": "Follow-up to T-6kjd, from the user (2026-11-22). ⌘Enter in ⌘K opens the pick beside the current pane. Add **⌘⇧Enter**: open it through ⌘P's ghost pane (the \"new pane\" placement UI: arrow keys move a glass preview through pane halves, Enter places it), so you choose where it goes and how it splits. ⌘Enter stays the quick default. Do the same for ⌘⇧-click on sidebar rows if that's simple. Needs a way for the palette to hand a reference to the layout's ghost (the layout plugin owns it: `tile-focus-ghost`, `Spot`), e.g. a layout command that starts the ghost for a given reference, or `host::open` with a \"choose\" placement if one exists. Show the hint next to ⌘↵ in the palette row.",
+  "id": "T-lopt",
+  "labels": [
+    "palette",
+    "layout"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "⌘K: ⌘⇧Enter opens the pick with the ghost pane to choose where",
+  "updated": 1795353653
+}
