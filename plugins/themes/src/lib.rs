@@ -124,6 +124,18 @@ const LIGHT: &[(&str, u32)] = &[
     ("series-8", 0x64748bff),
     ("diff-add-bg", 0x16a34a1c),
     ("diff-del-bg", 0xdc26261c),
+    // Code: dark enough to read on white.
+    ("syntax-comment", 0x8b8b94ff),
+    ("syntax-keyword", 0x7c3aedff),
+    ("syntax-operator", 0x0369a1ff),
+    ("syntax-string", 0x2e7d32ff),
+    ("syntax-number", 0xc2410cff),
+    ("syntax-constant", 0xc2410cff),
+    ("syntax-function", 0x1d4ed8ff),
+    ("syntax-type", 0x0f766eff),
+    ("syntax-tag", 0xbe123cff),
+    ("syntax-attribute", 0xa16207ff),
+    ("syntax-variable", 0x9a3412ff),
     // Terminal: dark enough to read on white; "white" is a mid grey.
     ("ansi-0", 0x27272aff),
     ("ansi-1", 0xc62828ff),

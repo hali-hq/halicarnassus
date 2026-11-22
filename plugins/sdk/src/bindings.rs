@@ -19351,6 +19351,159 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// The language your view of file `handle` is highlighted as (a name
+            /// from `languages`); none for plain text, or before it's drawn.
+            #[allow(async_fn_in_trait)]
+            pub fn file_view_language(
+                handle: u32,
+            ) -> ::core::option::Option<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "file-view-language"]
+                        fn wit_import1(_: i32, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: i32, _: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(_rt::as_i32(&handle), ptr0);
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result6 = match l2 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                _rt::string_lift(bytes5)
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result6
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Highlight your view of file `handle` as `language`: a name from
+            /// `languages` or a file extension ("rs"). "Plain Text" (or anything
+            /// unknown) turns highlighting off; none goes back to guessing from the
+            /// file's name and first line, which is what views start with.
+            #[allow(async_fn_in_trait)]
+            pub fn set_file_view_language(
+                handle: u32,
+                language: ::core::option::Option<&str>,
+            ) -> () {
+                unsafe {
+                    let (result1_0, result1_1, result1_2) = match language {
+                        Some(e) => {
+                            let vec0 = e;
+                            let ptr0 = vec0.as_ptr().cast::<u8>();
+                            let len0 = vec0.len();
+                            (1i32, ptr0.cast_mut(), len0)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-file-view-language"]
+                        fn wit_import2(_: i32, _: i32, _: *mut u8, _: usize);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import2(_rt::as_i32(&handle), result1_0, result1_1, result1_2);
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Every language the host can highlight, by name, sorted.
+            #[allow(async_fn_in_trait)]
+            pub fn languages() -> _rt::Vec<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "languages"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let base7 = l2;
+                    let len7 = l3;
+                    let mut result7 = _rt::Vec::with_capacity(len7);
+                    for i in 0..len7 {
+                        let base = base7
+                            .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                        let e7 = {
+                            let l4 = *base.add(0).cast::<*mut u8>();
+                            let l5 = *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len6 = l5;
+                            let bytes6 = _rt::Vec::from_raw_parts(l4.cast(), len6, len6);
+                            _rt::string_lift(bytes6)
+                        };
+                        result7.push(e7);
+                    }
+                    _rt::cabi_dealloc(
+                        base7,
+                        len7 * (2 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result8 = result7;
+                    result8
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// File `handle`'s search as it stands, and which match your view's
             /// cursor is on; none without a search.
             #[allow(async_fn_in_trait)]
@@ -20740,9 +20893,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 13901] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 14006] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd0k\x01A\x02\x01AO\x01\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb9l\x01A\x02\x01AO\x01\
 B\xfb\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -20911,7 +21064,7 @@ lder-entry\x02\x03\0\0\x09reference\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview
 -entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0db\
 ackdrop-spec\x02\x03\0\0\x0ainput-span\x02\x03\0\0\x0ainput-chip\x02\x03\0\0\x0e\
 message-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\0\x0emention-source\x02\x03\
-\0\0\x0csend-options\x01B\x80\x03\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\
+\0\0\x0csend-options\x01B\x85\x03\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\
 \x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethr\
 ead-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\
 \x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08ite\
@@ -21028,31 +21181,33 @@ ey\x05startw\x05county\x0emax-line-bytesy\0\xec\0\x04\0\x0afile-lines\x01\xde\x0
 \x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scroll\x01\xdf\x01\x01k7\x01\
 @\x01\x06handley\0\xe0\x01\x04\0\x0ffile-view-state\x01\xe1\x01\x01@\x01\x04keys\
 \xe6\0\x01\0\x04\0\x0efile-view-keys\x01\xe2\x01\x01@\x03\x06handley\x05querys\x0e\
-case-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xe3\x01\x01k9\x01@\x01\x06handle\
-y\0\xe4\x01\x04\0\x0ffile-find-state\x01\xe5\x01\x01@\x02\x06handley\x07forward\x7f\
-\0\x9e\x01\x04\0\x0efile-find-next\x01\xe6\x01\x01@\x02\x02ids\x05childy\x01\0\x04\
-\0\x0fscroll-to-child\x01\xe7\x01\x01k\xc7\0\x01@\x02\x02ids\x04spec\xe8\x01\x01\
-\0\x04\0\x0dbackdrop-blur\x01\xe9\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blu\
-r\x01\xea\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xeb\x01\x01j\x01\
-\xd2\x01\x01s\x01@\x01\x04paths\0\xec\x01\x04\0\x09read-file\x01\xed\x01\x01@\x02\
-\x04paths\x02on\x7f\0\xb4\x01\x04\0\x05watch\x01\xee\x01\x01@\x02\x04paths\x04da\
-ta\xd2\x01\0\xb4\x01\x04\0\x0awrite-file\x01\xef\x01\x01@\x02\x03srcs\x03dsts\0\xb4\
-\x01\x04\0\x09copy-file\x01\xf0\x01\x01@\x01\x04paths\0\xb4\x01\x04\0\x0bremove-\
-file\x01\xf1\x01\x01@\x02\x04paths\x09max-widthy\0\xb4\x01\x04\0\x0ascreenshot\x01\
-\xf2\x01\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\xf3\x01\x01@\x03\
-\x03cwds\x06prompts\x07options\x11\0\xf5\0\x04\0\x11start-thread-with\x01\xf4\x01\
-\x03\0\x15hal:plugin/host@0.1.0\x05+\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\
-\0,\x02\x03\0\0\x04node\x03\0\x04node\x03\0.\x02\x03\0\0\x09view-info\x03\0\x09v\
-iew-info\x03\00\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\02\x02\x03\0\0\x0a\
-host-event\x03\0\x0ahost-event\x03\04\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0\
-6\x01@\0\0-\x04\0\x08manifest\x018\x01ks\x01@\x01\x08previous9\x01\0\x04\0\x04in\
-it\x01:\x01p/\x01@\x01\x04view1\0;\x04\0\x06render\x01<\x01@\x03\x04view1\x04lis\
-ts\x03keys\0;\x04\0\x0brender-item\x01=\x01k1\x01@\x02\x04view>\x05event3\x01\0\x04\
-\0\x06handle\x01?\x01@\x01\x05event5\x01\0\x04\0\x0don-host-event\x01@\x01@\0\09\
-\x04\0\x0asave-state\x01A\x01ps\x01j\x01s\x01s\x01@\x03\x06methods\x04args\xc2\0\
-\x06caller7\0\xc3\0\x04\0\x04call\x01D\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\
-\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-comp\
-onent\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+case-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xe3\x01\x01@\x01\x06handley\0\xd9\
+\0\x04\0\x12file-view-language\x01\xe4\x01\x01@\x02\x06handley\x08language\xd9\0\
+\x01\0\x04\0\x16set-file-view-language\x01\xe5\x01\x04\0\x09languages\x01\xa3\x01\
+\x01k9\x01@\x01\x06handley\0\xe6\x01\x04\0\x0ffile-find-state\x01\xe7\x01\x01@\x02\
+\x06handley\x07forward\x7f\0\x9e\x01\x04\0\x0efile-find-next\x01\xe8\x01\x01@\x02\
+\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\xe9\x01\x01k\xc7\0\x01@\x02\
+\x02ids\x04spec\xea\x01\x01\0\x04\0\x0dbackdrop-blur\x01\xeb\x01\x01@\x01\x06rad\
+iusv\x01\0\x04\0\x08set-blur\x01\xec\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile\
+-close\x01\xed\x01\x01j\x01\xd2\x01\x01s\x01@\x01\x04paths\0\xee\x01\x04\0\x09re\
+ad-file\x01\xef\x01\x01@\x02\x04paths\x02on\x7f\0\xb4\x01\x04\0\x05watch\x01\xf0\
+\x01\x01@\x02\x04paths\x04data\xd2\x01\0\xb4\x01\x04\0\x0awrite-file\x01\xf1\x01\
+\x01@\x02\x03srcs\x03dsts\0\xb4\x01\x04\0\x09copy-file\x01\xf2\x01\x01@\x01\x04p\
+aths\0\xb4\x01\x04\0\x0bremove-file\x01\xf3\x01\x01@\x02\x04paths\x09max-widthy\0\
+\xb4\x01\x04\0\x0ascreenshot\x01\xf4\x01\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0c\
+start-thread\x01\xf5\x01\x01@\x03\x03cwds\x06prompts\x07options\x11\0\xf5\0\x04\0\
+\x11start-thread-with\x01\xf6\x01\x03\0\x15hal:plugin/host@0.1.0\x05+\x02\x03\0\0\
+\x08manifest\x03\0\x08manifest\x03\0,\x02\x03\0\0\x04node\x03\0\x04node\x03\0.\x02\
+\x03\0\0\x09view-info\x03\0\x09view-info\x03\00\x02\x03\0\0\x08ui-event\x03\0\x08\
+ui-event\x03\02\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\04\x02\x03\0\0\
+\x06caller\x03\0\x06caller\x03\06\x01@\0\0-\x04\0\x08manifest\x018\x01ks\x01@\x01\
+\x08previous9\x01\0\x04\0\x04init\x01:\x01p/\x01@\x01\x04view1\0;\x04\0\x06rende\
+r\x01<\x01@\x03\x04view1\x04lists\x03keys\0;\x04\0\x0brender-item\x01=\x01k1\x01\
+@\x02\x04view>\x05event3\x01\0\x04\0\x06handle\x01?\x01@\x01\x05event5\x01\0\x04\
+\0\x0don-host-event\x01@\x01@\0\09\x04\0\x0asave-state\x01A\x01ps\x01j\x01s\x01s\
+\x01@\x03\x06methods\x04args\xc2\0\x06caller7\0\xc3\0\x04\0\x04call\x01D\x04\0\x17\
+hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\
+\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -21065,8 +21220,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 13728] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x83j\x01A\x02\x01A:\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 13833] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xecj\x01A\x02\x01A:\x01\
 B\xfb\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
@@ -21235,7 +21390,7 @@ lder-entry\x02\x03\0\0\x09reference\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview
 -entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0db\
 ackdrop-spec\x02\x03\0\0\x0ainput-span\x02\x03\0\0\x0ainput-chip\x02\x03\0\0\x0e\
 message-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\0\x0emention-source\x02\x03\
-\0\0\x0csend-options\x01B\x80\x03\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\
+\0\0\x0csend-options\x01B\x85\x03\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\
 \x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethr\
 ead-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\
 \x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08ite\
@@ -21352,26 +21507,29 @@ ey\x05startw\x05county\x0emax-line-bytesy\0\xec\0\x04\0\x0afile-lines\x01\xde\x0
 \x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scroll\x01\xdf\x01\x01k7\x01\
 @\x01\x06handley\0\xe0\x01\x04\0\x0ffile-view-state\x01\xe1\x01\x01@\x01\x04keys\
 \xe6\0\x01\0\x04\0\x0efile-view-keys\x01\xe2\x01\x01@\x03\x06handley\x05querys\x0e\
-case-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xe3\x01\x01k9\x01@\x01\x06handle\
-y\0\xe4\x01\x04\0\x0ffile-find-state\x01\xe5\x01\x01@\x02\x06handley\x07forward\x7f\
-\0\x9e\x01\x04\0\x0efile-find-next\x01\xe6\x01\x01@\x02\x02ids\x05childy\x01\0\x04\
-\0\x0fscroll-to-child\x01\xe7\x01\x01k\xc7\0\x01@\x02\x02ids\x04spec\xe8\x01\x01\
-\0\x04\0\x0dbackdrop-blur\x01\xe9\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blu\
-r\x01\xea\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xeb\x01\x01j\x01\
-\xd2\x01\x01s\x01@\x01\x04paths\0\xec\x01\x04\0\x09read-file\x01\xed\x01\x01@\x02\
-\x04paths\x02on\x7f\0\xb4\x01\x04\0\x05watch\x01\xee\x01\x01@\x02\x04paths\x04da\
-ta\xd2\x01\0\xb4\x01\x04\0\x0awrite-file\x01\xef\x01\x01@\x02\x03srcs\x03dsts\0\xb4\
-\x01\x04\0\x09copy-file\x01\xf0\x01\x01@\x01\x04paths\0\xb4\x01\x04\0\x0bremove-\
-file\x01\xf1\x01\x01@\x02\x04paths\x09max-widthy\0\xb4\x01\x04\0\x0ascreenshot\x01\
-\xf2\x01\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\xf3\x01\x01@\x03\
-\x03cwds\x06prompts\x07options\x11\0\xf5\0\x04\0\x11start-thread-with\x01\xf4\x01\
-\x03\0\x15hal:plugin/host@0.1.0\x05+\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\
-\0,\x02\x03\0\0\x04node\x03\0\x04node\x03\0.\x02\x03\0\0\x09view-info\x03\0\x09v\
-iew-info\x03\00\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\02\x02\x03\0\0\x0a\
-host-event\x03\0\x0ahost-event\x03\04\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0\
-6\x04\07hal:plugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0\
-&plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed\
--by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+case-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xe3\x01\x01@\x01\x06handley\0\xd9\
+\0\x04\0\x12file-view-language\x01\xe4\x01\x01@\x02\x06handley\x08language\xd9\0\
+\x01\0\x04\0\x16set-file-view-language\x01\xe5\x01\x04\0\x09languages\x01\xa3\x01\
+\x01k9\x01@\x01\x06handley\0\xe6\x01\x04\0\x0ffile-find-state\x01\xe7\x01\x01@\x02\
+\x06handley\x07forward\x7f\0\x9e\x01\x04\0\x0efile-find-next\x01\xe8\x01\x01@\x02\
+\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\xe9\x01\x01k\xc7\0\x01@\x02\
+\x02ids\x04spec\xea\x01\x01\0\x04\0\x0dbackdrop-blur\x01\xeb\x01\x01@\x01\x06rad\
+iusv\x01\0\x04\0\x08set-blur\x01\xec\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile\
+-close\x01\xed\x01\x01j\x01\xd2\x01\x01s\x01@\x01\x04paths\0\xee\x01\x04\0\x09re\
+ad-file\x01\xef\x01\x01@\x02\x04paths\x02on\x7f\0\xb4\x01\x04\0\x05watch\x01\xf0\
+\x01\x01@\x02\x04paths\x04data\xd2\x01\0\xb4\x01\x04\0\x0awrite-file\x01\xf1\x01\
+\x01@\x02\x03srcs\x03dsts\0\xb4\x01\x04\0\x09copy-file\x01\xf2\x01\x01@\x01\x04p\
+aths\0\xb4\x01\x04\0\x0bremove-file\x01\xf3\x01\x01@\x02\x04paths\x09max-widthy\0\
+\xb4\x01\x04\0\x0ascreenshot\x01\xf4\x01\x01@\x02\x03cwds\x06prompts\0s\x04\0\x0c\
+start-thread\x01\xf5\x01\x01@\x03\x03cwds\x06prompts\x07options\x11\0\xf5\0\x04\0\
+\x11start-thread-with\x01\xf6\x01\x03\0\x15hal:plugin/host@0.1.0\x05+\x02\x03\0\0\
+\x08manifest\x03\0\x08manifest\x03\0,\x02\x03\0\0\x04node\x03\0\x04node\x03\0.\x02\
+\x03\0\0\x09view-info\x03\0\x09view-info\x03\00\x02\x03\0\0\x08ui-event\x03\0\x08\
+ui-event\x03\02\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\04\x02\x03\0\0\
+\x06caller\x03\0\x06caller\x03\06\x04\07hal:plugin/plugin-with-all-of-its-export\
+s-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\0\0\
+G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindge\
+n-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

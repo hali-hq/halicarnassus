@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795388724,
+  "description": "Plugins run on the main thread: `render` and `handle` are synchronous, and many host functions read live app state (`HostState::app()`), which is only reachable there. Each call has a time limit (epoch interruption), so a slow plugin is cut off rather than freezing the app, but anything heavy (parsing, indexing, big computations) would still stutter the UI.\n\nThe user asked (2026-11-22) whether plugins should run on worker threads by default so the main thread never locks up. Decided against making it the default: rendering a frame needs the plugin's tree synchronously, and moving every plugin off-thread turns each app-state read into a cross-thread round trip.\n\n**Idea instead: opt-in workers, like Web Workers.** A plugin starts a second instance of its own component on a background thread with a restricted host API (no app state; pure compute, files, processes, kv?), and the two talk by messages (`worker-post`, a `worker-message` event). The panel instance stays on the main thread and responsive; heavy work moves to the worker.\n\nOpen questions: which host functions a worker gets; whether workers survive reloads like processes do; message size limits; how errors and traps in a worker are shown.",
+  "id": "T-sumu",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "Plugin workers: run heavy plugin work on a background thread",
+  "updated": 1795388724
+}

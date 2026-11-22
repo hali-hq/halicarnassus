@@ -548,9 +548,23 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
                 .text_size(px(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())
-                .child(div().whitespace_nowrap().child(ctx.sel.text(text.to_owned()))),
+                .child(div().whitespace_nowrap().child(code_text(lang, text, ctx))),
         )
         .into_any_element()
+}
+
+/// A code block's text, coloured by its language when it has a known one
+/// (`crate::highlight`), and selectable either way.
+fn code_text(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> crate::ui::selection::Selectable {
+    let source = SharedString::from(text.to_owned());
+    let Some(spans) = lang.and_then(|lang| crate::highlight::code(lang, text)) else {
+        return ctx.sel.text(source);
+    };
+    let colours = spans
+        .iter()
+        .map(|(range, kind)| (range.clone(), gpui::HighlightStyle { color: Some(kind.color()), ..Default::default() }));
+    let styled = StyledText::new(source.clone()).with_highlights(colours);
+    ctx.sel.styled(source, styled)
 }
 
 pub fn copy_button(id: ElementId, text: String) -> impl IntoElement {

@@ -10,6 +10,7 @@ mod claude;
 mod dev;
 mod git;
 mod handoff;
+mod highlight;
 mod instance;
 mod locations;
 mod plugins;
