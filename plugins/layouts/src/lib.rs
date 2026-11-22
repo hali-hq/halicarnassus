@@ -216,34 +216,16 @@ impl Plugin for Layouts {
                         t.go(true);
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
-                    "boundary-left" => self.command(|t| {
-                        if t.move_boundary(tiling::Dir::Left, tiling::RESIZE_STEP)
-                            && let Some((ms, token)) = t.flash_timer()
-                        {
-                            host::set_timer(ms, &token);
-                        }
-                    }),
-                    "boundary-right" => self.command(|t| {
-                        if t.move_boundary(tiling::Dir::Right, tiling::RESIZE_STEP)
-                            && let Some((ms, token)) = t.flash_timer()
-                        {
-                            host::set_timer(ms, &token);
-                        }
-                    }),
-                    "boundary-up" => self.command(|t| {
-                        if t.move_boundary(tiling::Dir::Up, tiling::RESIZE_STEP)
-                            && let Some((ms, token)) = t.flash_timer()
-                        {
-                            host::set_timer(ms, &token);
-                        }
-                    }),
-                    "boundary-down" => self.command(|t| {
-                        if t.move_boundary(tiling::Dir::Down, tiling::RESIZE_STEP)
-                            && let Some((ms, token)) = t.flash_timer()
-                        {
-                            host::set_timer(ms, &token);
-                        }
-                    }),
+                    // ⌃⌘ + arrow.
+                    c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
+                        self.command(|t| {
+                            if t.move_boundary(dir, tiling::RESIZE_STEP)
+                                && let Some((ms, token)) = t.flash_timer()
+                            {
+                                host::set_timer(ms, &token);
+                            }
+                        });
+                    }
                     "focus-left" => self.command(|t| {
                         t.focus_dir(tiling::Dir::Left);
                     }),

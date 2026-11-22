@@ -508,7 +508,8 @@ pub enum Dir {
 }
 
 impl Dir {
-    fn from_key(key: &str) -> Option<Dir> {
+    /// `left`, `right`, `up` or `down`, as keys and command names end.
+    pub(crate) fn from_key(key: &str) -> Option<Dir> {
         Some(match key {
             "left" => Dir::Left,
             "right" => Dir::Right,
@@ -599,7 +600,8 @@ impl Tiling {
         true
     }
 
-    /// A pane's own `beside`, `axis`-wise after it: see [`Tiling::add`].
+    /// Put `pane` beside pane `beside` along `axis` (before or after it),
+    /// remembering the sizes for an undo: see [`Tiling::add`].
     fn add_beside(&mut self, beside: u32, pane: Pane, axis: Axis, before: bool) -> bool {
         self.add(pane, |root, pane, next_id| root.insert(beside, pane, axis, before, next_id))
     }
@@ -641,7 +643,7 @@ impl Tiling {
         if self.root.pane(pane).is_none() {
             return false;
         }
-        let gave_up = self.ghost.take().is_some();
+        let gave_up = self.drop_ghost();
         let changed = gave_up || self.focused != pane || self.recent.first() != Some(&pane);
         self.focus(pane);
         changed
@@ -745,7 +747,7 @@ impl Tiling {
                     return false;
                 };
                 // Going to a pane gives up on placing a ghost.
-                let gave_up = self.ghost.take().is_some();
+                let gave_up = self.drop_ghost();
                 let changed = gave_up || self.focused != id || self.recent.first() != Some(&id);
                 self.focus(id);
                 // A click in a conversation's header lands outside its
@@ -864,11 +866,6 @@ impl Tiling {
         self.split(self.command_pane(), axis);
     }
 
-    /// ⌥⌘ + arrow: focus the pane next to the focused one (or, from the
-    /// sidebar, the one commands act on), and give it the keyboard
-    /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
-    /// picker field is ours). Every pane but the sidebar is a stop, panels
-    /// such as the terminal included. Returns whether that changed anything.
     /// ⌃⌘ + arrow: move one of the focused pane's boundaries in the
     /// arrow's direction by `step` of the window. The boundary on the
     /// arrow's side if there's one (the pane grows that way), else the
@@ -916,8 +913,13 @@ impl Tiling {
         self.flash.map(|f| (FLASH_MS, format!("tile-flash:{}", f.generation)))
     }
 
+    /// ⌥⌘ + arrow: focus the pane next to the focused one (or, from the
+    /// sidebar, the one commands act on), and give it the keyboard
+    /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
+    /// picker field is ours). Every pane but the sidebar is a stop, panels
+    /// such as the terminal included. Returns whether that changed anything.
     pub fn focus_dir(&mut self, dir: Dir) -> bool {
-        self.ghost = None;
+        self.drop_ghost();
         let stop = |id: u32| self.root.pane(id).is_some_and(|p| p.show != SIDEBAR);
         let from = self.command_pane();
         let rects: Vec<_> = self.root.rects().into_iter().filter(|(id, _)| *id == from || stop(*id)).collect();
@@ -1118,6 +1120,15 @@ impl Tiling {
             .then_some(Chosen { tree, next_id, pane, changed: true })
     }
 
+    /// Give up on the ghost and everything that goes with it (the pane it
+    /// moves, its last step, what it shows). Returns whether there was one.
+    fn drop_ghost(&mut self) -> bool {
+        self.moving = None;
+        self.stepped = None;
+        self.ghost_shows.clear();
+        self.ghost.take().is_some()
+    }
+
     /// Whether `spot` is the moving pane's own place, where Enter changes
     /// nothing: beside itself.
     fn is_home(&self, spot: Spot) -> bool {
@@ -1275,9 +1286,8 @@ impl Tiling {
     /// choosing ([`Tiling::chosen`]).
     fn place_ghost(&mut self) -> Option<u32> {
         let chosen = self.chosen();
-        self.ghost = None;
-        let moving = self.moving.take();
-        self.ghost_shows.clear();
+        let moving = self.moving;
+        self.drop_ghost();
         let Chosen { tree, next_id, pane, changed } = chosen?;
         if !changed {
             return None;
@@ -1329,10 +1339,10 @@ impl Tiling {
                 true
             }
             "escape" => {
-                self.ghost = None;
-                if let Some(pane) = self.moving.take() {
+                if let Some(pane) = self.moving {
                     give_keyboard(pane);
                 }
+                self.drop_ghost();
                 false
             }
             _ => false,
@@ -1343,6 +1353,11 @@ impl Tiling {
         let order = self.pane_ids();
         let undo = self.added.take().filter(|a| a.pane == pane && a.after == self.shape());
         if self.root.take(pane).is_some() {
+            // A ghost moving this pane, or placed beside it, has nothing left
+            // to stand on: give it up rather than leave it unseen but set.
+            if self.moving == Some(pane) || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane) {
+                self.drop_ghost();
+            }
             if let Some(undo) = undo {
                 self.restore_sizes(&undo.before);
             }
@@ -1462,8 +1477,7 @@ impl Tiling {
             UiEvent::SplitResized((id, sizes)) => {
                 // Dragged in the preview, whose splits aren't `root`'s:
                 // give up on the ghost and keep the panes as they were.
-                if self.ghost.take().is_some() {
-                    self.moving = None;
+                if self.drop_ghost() {
                     return false;
                 }
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
@@ -2839,6 +2853,22 @@ mod tests {
         t.next_id = next;
         t.ghost = Some(Spot::Beside { target: 10, axis: Axis::Horizontal, before: false });
         t
+    }
+
+    #[test]
+    fn closing_the_pane_a_ghost_stands_on_gives_the_ghost_up() {
+        // ⌘P's ghost beside pane 10, then pane 10 closes.
+        let mut t = two_panes_and_a_ghost();
+        t.close(10);
+        assert_eq!((t.ghost, t.moving, t.stepped), (None, None, None));
+        // Pane: Move lifts pane 10, then pane 10 closes.
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        t.focus(10);
+        assert!(t.lift());
+        assert!(t.move_ghost(Dir::Up));
+        t.close(10);
+        assert_eq!((t.ghost, t.moving, t.stepped), (None, None, None));
     }
 
     #[test]
