@@ -5,7 +5,7 @@
 //! the view last synced so the virtualized list only re-measures what changed.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -165,6 +165,9 @@ pub enum ItemKind {
         /// Who sent it, when the user didn't: `None` for what they typed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<Sender>,
+        /// Kept with it for whoever draws the transcript (see [`Envelope::meta`]).
+        #[serde(default, skip_serializing_if = "Meta::is_empty")]
+        meta: Meta,
     },
     Assistant {
         text: String,
@@ -201,8 +204,46 @@ pub struct Outgoing {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub state: OutgoingState,
+    #[serde(flatten)]
+    pub envelope: Envelope,
+}
+
+/// Labels kept with a message in the app's own transcript, never sent to
+/// Claude: (key, value). Keys starting `hal.` are the app's own.
+pub type Meta = BTreeMap<String, String>;
+
+/// How a message goes out, beside its text: who it's from and what the app
+/// keeps with it. Only the sender's header (if any) reaches Claude.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    /// `None`: the user (or a built-in sending for them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<Sender>,
+    /// For whoever draws the transcript (`item-meta`), so it can show the
+    /// message its own way.
+    #[serde(default, skip_serializing_if = "Meta::is_empty")]
+    pub meta: Meta,
+    /// The sender is a trusted built-in: a lone slash command goes to Claude
+    /// without the header, which would stop the CLI from running it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
+    /// Housekeeping rather than activity: the thread keeps its place in the
+    /// sidebar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+}
+
+impl From<Option<Sender>> for Envelope {
+    fn from(sender: Option<Sender>) -> Self {
+        Self { sender, ..Self::default() }
+    }
+}
+
+/// The message is a slash command and nothing else (`/compact`, `/compact
+/// keep the plan`), so the CLI runs it rather than Claude reading it.
+fn is_lone_command(text: &str) -> bool {
+    let mut chars = text.trim_start().chars();
+    chars.next() == Some('/') && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// Who sent a message the user didn't type. Names are kept as they were when
@@ -277,9 +318,19 @@ impl Sender {
     }
 }
 
-/// What Claude reads for a message: its text, under its sender's header.
-fn wire_text(text: &str, sender: Option<&Sender>) -> String {
-    sender.map_or_else(|| text.to_owned(), |s| s.with_header(text))
+/// `/compact`, with or without instructions.
+fn is_compact_command(text: &str) -> bool {
+    text.trim_start().strip_prefix("/compact").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// What Claude reads for a message: its text, under its sender's header
+/// (left off a trusted sender's lone slash command).
+fn wire_text(text: &str, envelope: &Envelope) -> String {
+    match &envelope.sender {
+        Some(_) if envelope.trusted && is_lone_command(text) => text.to_owned(),
+        Some(sender) => sender.with_header(text),
+        None => text.to_owned(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +458,9 @@ pub struct Thread {
     /// Unix seconds when the current API response started (the request time,
     /// near enough, for the cache).
     request_started: Option<u64>,
+    /// The running turn is housekeeping (a quiet message started it and
+    /// nothing else was sent since): its end isn't activity either.
+    quiet_turn: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
 
@@ -526,6 +580,7 @@ impl Thread {
             written: VecDeque::new(),
             cache: None,
             request_started: None,
+            quiet_turn: false,
             fork_pending: false,
             next_item_id: 0,
             dirty_from: None,
@@ -849,15 +904,26 @@ impl Thread {
         sender: Option<Sender>,
         cx: &mut Context<Self>,
     ) {
+        self.send_with(text, attachments, sender.into(), cx);
+    }
+
+    /// [`Thread::send_from`], with everything else that goes with the message.
+    pub fn send_with(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        envelope: Envelope,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if self.worktree_pending.is_some() {
-            return self.hold(text, attachments, sender, cx);
+            return self.hold(text, attachments, envelope, cx);
         }
         if self.is_running() {
-            self.steer(text, attachments, sender, cx);
+            self.steer(text, attachments, envelope, cx);
             return;
         }
         if self.title.is_none() {
@@ -867,9 +933,12 @@ impl Thread {
                 self.name_with_haiku(text.clone(), cx);
             }
         }
-        self.updated_at = store::now_unix();
+        self.quiet_turn = envelope.quiet;
+        if !envelope.quiet {
+            self.updated_at = store::now_unix();
+        }
 
-        let content = match message_content(&wire_text(&text, sender.as_ref()), &attachments) {
+        let content = match message_content(&wire_text(&text, &envelope), &attachments) {
             Ok(content) => content,
             Err(err) => {
                 self.notice(err, true);
@@ -877,7 +946,7 @@ impl Thread {
                 return;
             }
         };
-        self.push(ItemKind::User { text, attachments, sender });
+        self.push(ItemKind::User { text, attachments, sender: envelope.sender, meta: envelope.meta });
 
         if self.session.is_none()
             && let Err(err) = self.start_session(cx)
@@ -913,22 +982,23 @@ impl Thread {
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
-        sender: Option<Sender>,
+        envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = &self.session else {
-            return self.queue_from(text, attachments, sender, cx);
+            return self.queue_with(text, attachments, envelope, cx);
         };
-        let written = message_content(&wire_text(&text, sender.as_ref()), &attachments)
+        let written = message_content(&wire_text(&text, &envelope), &attachments)
             .and_then(|content| session.send_user_content(content).map_err(|err| format!("{err:#}")));
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
             cx.notify();
             return;
         }
+        self.quiet_turn &= envelope.quiet;
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering, sender });
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering, envelope });
         self.written.push_back(Some(id));
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -944,21 +1014,32 @@ impl Thread {
         sender: Option<Sender>,
         cx: &mut Context<Self>,
     ) {
+        self.queue_with(text, attachments, sender.into(), cx);
+    }
+
+    /// [`Thread::queue_from`], with everything else that goes with the message.
+    pub fn queue_with(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        envelope: Envelope,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if !self.is_running() && self.worktree_pending.is_none() {
-            return self.send_from(text, attachments, sender, cx);
+            return self.send_with(text, attachments, envelope, cx);
         }
-        self.hold(text, attachments, sender, cx);
+        self.hold(text, attachments, envelope, cx);
     }
 
     /// Put a message in the outbox as queued, to go out later.
-    fn hold(&mut self, text: String, attachments: Vec<Attachment>, sender: Option<Sender>, cx: &mut Context<Self>) {
+    fn hold(&mut self, text: String, attachments: Vec<Attachment>, envelope: Envelope, cx: &mut Context<Self>) {
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, sender });
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, envelope });
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -1082,7 +1163,7 @@ impl Thread {
                 if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
                     let next = self.outbox.remove(ix);
                     self.persist_dirty = true;
-                    self.send_from(next.text, next.attachments, next.sender, cx);
+                    self.send_with(next.text, next.attachments, next.envelope, cx);
                 }
             }
             Err(err) => {
@@ -1109,7 +1190,7 @@ impl Thread {
         };
         let outgoing = self.outbox.remove(ix);
         self.persist_dirty = true;
-        self.send_from(outgoing.text, outgoing.attachments, outgoing.sender, cx);
+        self.send_with(outgoing.text, outgoing.attachments, outgoing.envelope, cx);
     }
 
     /// Take back a queued message (steered ones are already with Claude).
@@ -1131,7 +1212,7 @@ impl Thread {
         let Some(written) = self.written.pop_front() else { return };
         if let Some(id) = written {
             if let Some(o) = self.outbox.iter().find(|o| o.id == id)
-                && wire_text(&o.text, o.sender.as_ref()).trim() != text.trim()
+                && wire_text(&o.text, &o.envelope).trim() != text.trim()
             {
                 eprintln!("[thread {}] echo doesn't match the oldest steered message", self.id);
             }
@@ -1148,7 +1229,7 @@ impl Thread {
     fn peer_message(&mut self, peer: &protocol::PeerMessage, cx: &mut Context<Self>) {
         let sender = Self::peer_sender(peer, cx);
         let text = Sender::strip_header(&peer.body).trim().to_owned();
-        self.push(ItemKind::User { text, attachments: Vec::new(), sender: Some(sender) });
+        self.push(ItemKind::User { text, attachments: Vec::new(), sender: Some(sender), meta: Meta::new() });
         self.updated_at = store::now_unix();
         self.persist_dirty = true;
         if !self.is_running() {
@@ -1192,7 +1273,8 @@ impl Thread {
             self.push(ItemKind::User {
                 text: outgoing.text,
                 attachments: outgoing.attachments,
-                sender: outgoing.sender,
+                sender: outgoing.envelope.sender,
+                meta: outgoing.envelope.meta,
             });
         }
     }
@@ -1606,6 +1688,26 @@ impl Thread {
         }
     }
 
+    /// `/compact` finished: note the sizes on the message that asked for it
+    /// (`hal.compact.pre-tokens`, `hal.compact.post-tokens`).
+    fn compacted(&mut self, pre_tokens: Option<u64>, post_tokens: Option<u64>) {
+        let Some(ix) = self.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })) else {
+            return;
+        };
+        let ItemKind::User { text, meta, .. } = &mut self.items[ix].kind else {
+            return;
+        };
+        if !is_compact_command(text) {
+            return;
+        }
+        for (key, tokens) in [("hal.compact.pre-tokens", pre_tokens), ("hal.compact.post-tokens", post_tokens)] {
+            if let Some(tokens) = tokens {
+                meta.insert(key.to_owned(), tokens.to_string());
+            }
+        }
+        self.mark_dirty(ix);
+    }
+
     /// A request used the prompt cache, refreshing its lifetime. Anything
     /// written with the 5-minute lifetime expires first, so that's the one
     /// that counts; a request that only read keeps the lifetime we knew.
@@ -1682,6 +1784,13 @@ impl Thread {
                 project::set_commands(&self.cwd, commands, cx);
                 self.refresh_context();
                 ModelCatalog::update(models, version, cx);
+            }
+            // One the CLI did on its own, near the context limit, has no
+            // message of ours to go with.
+            ClaudeEvent::Compacted { trigger, .. } if trigger.as_deref() == Some("auto") => {}
+            ClaudeEvent::Compacted { pre_tokens, post_tokens, .. } => {
+                self.compacted(pre_tokens, post_tokens);
+                cx.notify();
             }
             ClaudeEvent::SystemInit {
                 session_id,
@@ -1827,7 +1936,9 @@ impl Thread {
                 {
                     self.notice(text, true);
                 }
-                self.updated_at = store::now_unix();
+                if !std::mem::take(&mut self.quiet_turn) {
+                    self.updated_at = store::now_unix();
+                }
                 self.refresh_location(cx);
                 self.push(ItemKind::TurnEnd { result, turn_cost });
                 self.resolve_pending_permissions(false);
@@ -1853,7 +1964,7 @@ impl Thread {
                 {
                     let next = self.outbox.remove(ix);
                     self.persist_dirty = true;
-                    self.send_from(next.text, next.attachments, next.sender, cx);
+                    self.send_with(next.text, next.attachments, next.envelope, cx);
                 }
             }
             ClaudeEvent::Stderr(line) => {
@@ -2225,7 +2336,28 @@ mod tests {
         // Only a header of ours comes off.
         assert_eq!(Sender::strip_header("[From me]\n\nhi"), "[From me]\n\nhi");
         assert_eq!(Sender::strip_header("hi"), "hi");
-        assert_eq!(wire_text("hi", None), "hi");
+        assert_eq!(wire_text("hi", &Envelope::default()), "hi");
+    }
+
+    #[test]
+    fn only_a_trusted_lone_command_goes_without_a_header() {
+        let plugin = Some(Sender::Plugin { id: "hal.idle-compact".into(), name: "Compact when idle".into() });
+        let trusted = Envelope { sender: plugin.clone(), trusted: true, ..Envelope::default() };
+        let untrusted = Envelope::from(plugin);
+        assert_eq!(wire_text("/compact", &trusted), "/compact");
+        assert_eq!(wire_text("/compact keep the plan", &trusted), "/compact keep the plan");
+        assert!(wire_text("/compact", &untrusted).starts_with("[From the “Compact when idle” plugin"));
+        // Anything but a lone command still says who it's from.
+        assert!(wire_text("please /compact", &trusted).starts_with("[From "));
+        assert!(wire_text("/ not a command", &trusted).starts_with("[From "));
+    }
+
+    #[test]
+    fn knows_a_compact() {
+        assert!(is_compact_command("/compact"));
+        assert!(is_compact_command(" /compact keep the plan"));
+        assert!(!is_compact_command("/compactify"));
+        assert!(!is_compact_command("compact"));
     }
 
     #[test]
@@ -2234,18 +2366,38 @@ mod tests {
         let item: ItemKind = serde_json::from_str(r#"{"User":{"text":"hi","attachments":[]}}"#).unwrap();
         assert!(matches!(item, ItemKind::User { sender: None, .. }));
         let outgoing: Outgoing = serde_json::from_str(r#"{"id":1,"text":"hi","state":"Queued"}"#).unwrap();
-        assert_eq!(outgoing.sender, None);
+        assert_eq!(outgoing.envelope, Envelope::default());
         // And the user's are written as before.
-        let user = ItemKind::User { text: "hi".into(), attachments: Vec::new(), sender: None };
+        let user = ItemKind::User { text: "hi".into(), attachments: Vec::new(), sender: None, meta: Meta::new() };
         assert_eq!(serde_json::to_string(&user).unwrap(), r#"{"User":{"text":"hi","attachments":[]}}"#);
         let from = ItemKind::User {
             text: "hi".into(),
             attachments: Vec::new(),
             sender: Some(Sender::Plugin { id: "p".into(), name: "P".into() }),
+            meta: Meta::new(),
         };
         let json = serde_json::to_string(&from).unwrap();
         assert_eq!(json, r#"{"User":{"text":"hi","attachments":[],"sender":{"plugin":{"id":"p","name":"P"}}}}"#);
         assert!(matches!(serde_json::from_str(&json).unwrap(), ItemKind::User { sender: Some(Sender::Plugin { .. }), .. }));
+    }
+
+    #[test]
+    fn envelopes_keep_their_shape_on_disk() {
+        // A queued message from before envelopes keeps its sender.
+        let old = r#"{"id":1,"text":"hi","attachments":[],"state":"Queued","sender":{"plugin":{"id":"p","name":"P"}}}"#;
+        let outgoing: Outgoing = serde_json::from_str(old).unwrap();
+        assert!(matches!(outgoing.envelope.sender, Some(Sender::Plugin { .. })));
+        assert_eq!(serde_json::to_string(&outgoing).unwrap(), old);
+        // Everything else round-trips.
+        let envelope = Envelope {
+            sender: None,
+            meta: Meta::from([("auto-compact".to_owned(), "cache-expiry".to_owned())]),
+            trusted: true,
+            quiet: true,
+        };
+        let queued = Outgoing { envelope: envelope.clone(), ..outgoing };
+        let back: Outgoing = serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
+        assert_eq!(back.envelope, envelope);
     }
 
     #[test]
@@ -2257,7 +2409,7 @@ mod tests {
             text: "Fix it".into(),
             attachments: Vec::new(),
             state: OutgoingState::Queued,
-            sender: None,
+            envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot()).unwrap();
         let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());

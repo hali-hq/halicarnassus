@@ -802,6 +802,24 @@ interface types {
         state: outgoing-state,
     }
 
+    /// How `send-with` sends a message.
+    record send-options {
+        /// Send on your own behalf, even as a built-in (built-ins otherwise
+        /// send for the user): the transcript names you (`item-sender`) and
+        /// Claude reads a line naming you above the message. A built-in's
+        /// lone slash command (`/compact`) goes without that line, which
+        /// would stop the CLI from running it. Needs "threads", as `send` does.
+        as-plugin: bool,
+        /// Housekeeping rather than activity: the thread keeps its place in
+        /// the sidebar.
+        quiet: bool,
+        /// Kept with the message in the app's own transcript and never sent
+        /// to Claude: (key, value) pairs that whoever draws the transcript
+        /// reads back with `item-meta`, to show the message its own way.
+        /// Keys starting `hal.` are the app's and are dropped here.
+        meta: list<tuple<string, string>>,
+    }
+
     /// Who sent a message the user didn't type (`host.item-sender`).
     record message-sender {
         /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
@@ -1211,7 +1229,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip, message-sender, work-location, mention-source,
+        input-span, input-chip, message-sender, work-location, mention-source, send-options,
     };
 
     log: func(message: string);
@@ -1230,6 +1248,10 @@ interface host {
     /// plugin or another Claude session. Claude read it under a line naming
     /// the sender, which the item's text leaves out.
     item-sender: func(thread: string, item: u64) -> option<message-sender>;
+    /// What was kept with a `user` item (`send-options.meta`), plus what the
+    /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
+    /// on a `/compact` once it's done (the context's size before and after).
+    item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
     models: func() -> list<model-info>;
     cli-version: func() -> option<string>;
     slash-commands: func(cwd: string) -> list<slash-command>;
@@ -1298,6 +1320,8 @@ interface host {
     /// Send a message. While a turn runs it steers: Claude reads it at its next
     /// step (it shows in `thread-info.outbox` until then).
     send: func(thread: string, text: string, attachments: list<attachment>);
+    /// `send`, with options (see `send-options`).
+    send-with: func(thread: string, text: string, attachments: list<attachment>, options: send-options);
     /// Hold a message until the running turn ends, then send it (sends now if idle).
     queue-message: func(thread: string, text: string, attachments: list<attachment>);
     /// Take back a queued message (e.g. to edit it): its text and attachments.
