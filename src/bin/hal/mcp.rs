@@ -43,12 +43,17 @@ pub fn run() {
         let message = match serde_json::from_str::<Value>(&line) {
             Ok(message) => message,
             Err(err) => {
-                send(&out, &error(&Value::Null, -32700, &format!("Parse error: {err}")));
+                send(
+                    &out,
+                    &error(&Value::Null, -32700, &format!("Parse error: {err}")),
+                );
                 continue;
             }
         };
         // Notifications (no id) need no answer: `initialized`, `cancelled`…
-        let Some(id) = message.get("id").cloned() else { continue };
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
         let method = message["method"].as_str().unwrap_or_default();
         if method == "tools/call" {
             let out = Arc::clone(&out);
@@ -62,16 +67,25 @@ pub fn run() {
 /// Write one message, whole, on a line of its own.
 fn send(out: &Mutex<std::io::Stdout>, message: &Value) {
     // A poisoned lock only means another reply's write panicked; stdout is fine.
-    let mut out = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Nothing to do if the client has gone: stdin closes next and we exit.
-    let _ = writeln!(out, "{message}").and_then(|()| out.flush());
+    let mut out = out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let written = writeln!(out, "{message}").and_then(|()| out.flush());
+    drop(out);
+    // The client has gone, most likely: stdin closes next and we exit.
+    // Claude Code keeps a server's stderr in its MCP logs.
+    if let Err(err) = written {
+        eprintln!("hal mcp: couldn't write a reply: {err}");
+    }
 }
 
 /// The reply to a request other than `tools/call`.
 fn answer(id: &Value, method: &str, params: &Value) -> Value {
     match method {
         "initialize" => {
-            let version = params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION);
+            let version = params["protocolVersion"]
+                .as_str()
+                .unwrap_or(PROTOCOL_VERSION);
             result(
                 id,
                 json!({
@@ -117,19 +131,27 @@ fn call(id: &Value, params: &Value) -> Value {
     }
     let (ok, text) = match arguments(&params["arguments"]) {
         Ok(args) => match crate::ask_as_tool(&args) {
-            Ok((ok, output)) if output.is_empty() => (ok, if ok { "Done." } else { "Failed." }.to_owned()),
+            Ok((ok, output)) if output.is_empty() => {
+                (ok, if ok { "Done." } else { "Failed." }.to_owned())
+            }
             Ok(reply) => reply,
             Err(message) => (false, message),
         },
         Err(message) => (false, message),
     };
-    result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
+    result(
+        id,
+        json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }),
+    )
 }
 
 /// The command's words from the tool's input: `{"args": ["thread", "list"]}`.
-fn arguments(input: &Value) -> Result<Vec<String>, String> {
+pub fn arguments(input: &Value) -> Result<Vec<String>, String> {
     let Some(list) = input["args"].as_array() else {
-        return Err("Pass the command as `args`, a list of strings: {\"args\": [\"thread\", \"list\"]}.".to_owned());
+        return Err(
+            "Pass the command as `args`, a list of strings: {\"args\": [\"thread\", \"list\"]}."
+                .to_owned(),
+        );
     };
     list.iter()
         .map(|arg| match arg {
@@ -142,7 +164,9 @@ fn arguments(input: &Value) -> Result<Vec<String>, String> {
 }
 
 fn result(id: &Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+    reply["result"] = result;
+    reply
 }
 
 fn error(id: &Value, code: i64, message: &str) -> Value {
@@ -155,7 +179,11 @@ mod tests {
 
     #[test]
     fn initialize_echoes_the_clients_protocol_and_offers_tools() {
-        let reply = answer(&json!(1), "initialize", &json!({ "protocolVersion": "2025-03-26" }));
+        let reply = answer(
+            &json!(1),
+            "initialize",
+            &json!({ "protocolVersion": "2025-03-26" }),
+        );
         assert_eq!(reply["id"], 1);
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
         assert!(reply["result"]["capabilities"]["tools"].is_object());
@@ -180,9 +208,10 @@ mod tests {
 
     #[test]
     fn reads_the_words_and_refuses_anything_else() {
-        assert_eq!(arguments(&json!({ "args": ["thread", "show", "ab", "--last", 5] })).unwrap(), [
-            "thread", "show", "ab", "--last", "5"
-        ]);
+        assert_eq!(
+            arguments(&json!({ "args": ["thread", "show", "ab", "--last", 5] })).unwrap(),
+            ["thread", "show", "ab", "--last", "5"]
+        );
         assert!(arguments(&json!({ "args": "thread list" })).is_err());
         assert!(arguments(&json!({})).is_err());
         assert!(arguments(&json!({ "args": [["x"]] })).is_err());
@@ -190,14 +219,25 @@ mod tests {
 
     #[test]
     fn calls_to_another_tool_are_refused() {
-        let reply = call(&json!(4), &json!({ "name": "other", "arguments": { "args": [] } }));
+        let reply = call(
+            &json!(4),
+            &json!({ "name": "other", "arguments": { "args": [] } }),
+        );
         assert_eq!(reply["error"]["code"], -32602);
     }
 
     #[test]
     fn bad_input_is_a_tool_error_not_a_protocol_one() {
-        let reply = call(&json!(5), &json!({ "name": "hal", "arguments": { "args": 1 } }));
+        let reply = call(
+            &json!(5),
+            &json!({ "name": "hal", "arguments": { "args": 1 } }),
+        );
         assert_eq!(reply["result"]["isError"], true);
-        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("args"));
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("args")
+        );
     }
 }

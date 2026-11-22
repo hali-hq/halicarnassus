@@ -21,7 +21,11 @@ pub struct HalCall {
 /// The command's words, from the tool's input (`{"args": [...]}`).
 pub fn words(input: &Value) -> Option<Vec<String>> {
     let args = input.get("args")?.as_array()?;
-    Some(args.iter().map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_owned)).collect())
+    Some(
+        args.iter()
+            .map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_owned))
+            .collect(),
+    )
 }
 
 /// The command's words from the host's one-line summary (`hal call tasks
@@ -30,20 +34,44 @@ pub fn words(input: &Value) -> Option<Vec<String>> {
 pub fn words_from_summary(summary: &str) -> Vec<String> {
     let mut words = summary.split_whitespace();
     let first = words.next();
-    first.filter(|w| *w != "hal").into_iter().chain(words).map(str::to_owned).collect()
+    first
+        .filter(|w| *w != "hal")
+        .into_iter()
+        .chain(words)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The whole command, as the CLI would take it, for the expanded row.
 pub fn command_line(words: &[String]) -> String {
     let quoted = words.iter().map(|w| {
-        let plain = !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%{}".contains(c));
-        if plain { w.clone() } else { format!("'{}'", w.replace('\'', "'\\''")) }
+        let plain = !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_alphanumeric() || "-_./:=@,+%{}".contains(c));
+        if plain {
+            w.clone()
+        } else {
+            format!("'{}'", w.replace('\'', "'\\''"))
+        }
     });
-    std::iter::once("hal".to_owned()).chain(quoted).collect::<Vec<_>>().join(" ")
+    std::iter::once("hal".to_owned())
+        .chain(quoted)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `thread` subcommands whose first word after them is a thread.
-const TAKES_A_THREAD: &[&str] = &["send", "show", "wait", "fork", "rename", "archive", "unarchive", "delete", "rm"];
+const TAKES_A_THREAD: &[&str] = &[
+    "send",
+    "show",
+    "wait",
+    "fork",
+    "rename",
+    "archive",
+    "unarchive",
+    "delete",
+    "rm",
+];
 
 /// Describe `hal <words…>`. `plugin_name` gives a plugin's name from what
 /// `call` was given (an id or its last part).
@@ -52,8 +80,13 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
     let rest = |i: usize| words.get(i..).unwrap_or_default().join(" ");
     match (word(0), word(1)) {
         (Some("call"), Some(plugin)) => {
-            let name = plugin_name(plugin).unwrap_or_else(|| capitalize(plugin.rsplit('.').next().unwrap_or(plugin)));
-            let icon = if plugin.ends_with("tasks") { "list" } else { "puzzle" };
+            let name = plugin_name(plugin)
+                .unwrap_or_else(|| capitalize(plugin.rsplit('.').next().unwrap_or(plugin)));
+            let icon = if plugin.ends_with("tasks") {
+                "list"
+            } else {
+                "puzzle"
+            };
             match word(2) {
                 Some(method) => call(icon, format!("{name} · {method}"), rest(3)),
                 None => call(icon, name, String::new()),
@@ -75,7 +108,12 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
             // The thread it's about, if any: its first word that isn't an option.
             let target = TAKES_A_THREAD
                 .contains(&sub)
-                .then(|| words[2..].iter().position(|w| !w.starts_with('-')).map(|i| i + 2))
+                .then(|| {
+                    words[2..]
+                        .iter()
+                        .position(|w| !w.starts_with('-'))
+                        .map(|i| i + 2)
+                })
                 .flatten();
             match target {
                 Some(at) => {
@@ -85,7 +123,11 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
                         .filter(|&(i, w)| i + 2 != at && w != "--")
                         .map(|(_, w)| w.as_str())
                         .collect();
-                    call(icon, format!("Thread · {sub} {}", short_id(&words[at])), others.join(" "))
+                    call(
+                        icon,
+                        format!("Thread · {sub} {}", short_id(&words[at])),
+                        others.join(" "),
+                    )
                 }
                 None => call(icon, format!("Thread · {sub}"), rest(2)),
             }
@@ -113,7 +155,11 @@ pub fn describe_in_app(words: &[String]) -> HalCall {
 }
 
 fn call(icon: &'static str, title: String, detail: String) -> HalCall {
-    HalCall { icon, title, detail }
+    HalCall {
+        icon,
+        title,
+        detail,
+    }
 }
 
 /// A command's name in a row, and its icon.
@@ -143,20 +189,31 @@ fn command_title(command: &str) -> (String, &'static str) {
         "processes" => ("Processes", "terminal"),
         _ => ("", "tool"),
     };
-    let title = if title.is_empty() { capitalize(command) } else { title.to_owned() };
+    let title = if title.is_empty() {
+        capitalize(command)
+    } else {
+        title.to_owned()
+    };
     (title, icon)
 }
 
 fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
-    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// A thread's full id cut to the 8 characters `thread list` shows.
 fn short_id(id: &str) -> &str {
     let bare = id.strip_prefix("thread:").unwrap_or(id);
     let full = bare.len() == 36 && bare.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-    if full { &bare[..8] } else { id }
+    if full {
+        bare.get(..8).unwrap_or(bare)
+    } else {
+        id
+    }
 }
 
 #[cfg(test)]
@@ -178,9 +235,18 @@ mod tests {
 
     #[test]
     fn plugin_methods_read_as_plugin_and_method() {
-        assert_eq!(row("call tasks list --sort size"), ("Tasks · list".into(), "--sort size".into(), "list"));
-        assert_eq!(row("call halicarnassus.tasks show T-1"), ("Tasks · show".into(), "T-1".into(), "list"));
-        assert_eq!(row("call me.clock now"), ("Clock · now".into(), String::new(), "puzzle"));
+        assert_eq!(
+            row("call tasks list --sort size"),
+            ("Tasks · list".into(), "--sort size".into(), "list")
+        );
+        assert_eq!(
+            row("call halicarnassus.tasks show T-1"),
+            ("Tasks · show".into(), "T-1".into(), "list")
+        );
+        assert_eq!(
+            row("call me.clock now"),
+            ("Clock · now".into(), String::new(), "puzzle")
+        );
         assert_eq!(row("call tasks").0, "Tasks");
     }
 
@@ -189,12 +255,22 @@ mod tests {
         let full = "d7faea42-0000-4000-8000-000000000000";
         assert_eq!(
             row(&format!("thread send {full} --queue all done")),
-            ("Thread · send d7faea42".into(), "--queue all done".into(), "message")
+            (
+                "Thread · send d7faea42".into(),
+                "--queue all done".into(),
+                "message"
+            )
         );
-        assert_eq!(row("thread send --queue d7fa -- --x").0, "Thread · send d7fa");
+        assert_eq!(
+            row("thread send --queue d7fa -- --x").0,
+            "Thread · send d7fa"
+        );
         assert_eq!(row("thread send --queue d7fa -- --x").1, "--queue --x");
         assert_eq!(row("thread rm ab12").0, "Thread · delete ab12");
-        assert_eq!(row("thread ls"), ("Thread · list".into(), String::new(), "message"));
+        assert_eq!(
+            row("thread ls"),
+            ("Thread · list".into(), String::new(), "message")
+        );
         assert_eq!(row("thread new --title W go").0, "Thread · new");
         assert_eq!(row("thread new --title W go").1, "--title W go");
         assert_eq!(row("thread fork ab12").2, "fork");
@@ -202,12 +278,21 @@ mod tests {
 
     #[test]
     fn other_commands_read_as_command_and_target() {
-        assert_eq!(row("build hal.layouts"), ("Build · hal.layouts".into(), String::new(), "code"));
-        assert_eq!(row("open file:/a.rs --beside"), ("Open · file:/a.rs".into(), "--beside".into(), "layout"));
+        assert_eq!(
+            row("build hal.layouts"),
+            ("Build · hal.layouts".into(), String::new(), "code")
+        );
+        assert_eq!(
+            row("open file:/a.rs --beside"),
+            ("Open · file:/a.rs".into(), "--beside".into(), "layout")
+        );
         assert_eq!(row("whoami").0, "Who am I");
         assert_eq!(row("ui --text").0, "UI");
         assert_eq!(row("ui --text").1, "--text");
-        assert_eq!(row("mouse click 10 20"), ("Mouse · click".into(), "10 20".into(), "command"));
+        assert_eq!(
+            row("mouse click 10 20"),
+            ("Mouse · click".into(), "10 20".into(), "command")
+        );
         assert_eq!(describe(&[], &names).title, "Halicarnassus");
     }
 
@@ -218,6 +303,9 @@ mod tests {
         assert_eq!(words(&Value::parse(r#"{"args": "x"}"#).unwrap()), None);
         assert_eq!(words_from_summary("hal thread list"), w("thread list"));
         assert_eq!(command_line(&w("thread send ab")), "hal thread send ab");
-        assert_eq!(command_line(&["keys".into(), "it's".into()]), "hal keys 'it'\\''s'");
+        assert_eq!(
+            command_line(&["keys".into(), "it's".into()]),
+            "hal keys 'it'\\''s'"
+        );
     }
 }

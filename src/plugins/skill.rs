@@ -172,10 +172,10 @@ pub fn mcp_config(thread: &str) -> String {
         "mcpServers": {
             "hal": {
                 "type": "stdio",
-                "command": cli_path(),
+                "command": cli_path().display().to_string(),
                 "args": ["mcp"],
                 "env": {
-                    "HAL_SOCKET": cli::socket_path(),
+                    "HAL_SOCKET": cli::socket_path().display().to_string(),
                     "HAL_THREAD": thread,
                 },
             },
