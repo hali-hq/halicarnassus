@@ -96,6 +96,7 @@ impl Plugin for Layouts {
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
             .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
+            .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close", Some("cmd-w"))
             .command("back", "Pane: Back to what it showed before", Some("cmd-["))
@@ -192,6 +193,7 @@ impl Plugin for Layouts {
                         let reference = unescape(&name["new-pane:".len()..]);
                         self.command(|t| t.new_pane_showing(&reference));
                     }
+                    "move-pane" => self.command(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "close-pane" => self.command(|t| {
                         t.close_focused();

@@ -6,7 +6,8 @@
 //! there, or onto its center to swap the two; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
-//! manager (see `move_pane`); Enter puts it there and opens its picker.
+//! manager (see `move_ghost`); Enter puts it there and opens its picker.
+//! ⇧⌘P (Pane: Move) lifts the focused pane into the same ghost to move it.
 //!
 //! `open` requests land here: a pane that already shows the reference is
 //! focused; otherwise it replaces what the last used pane shows (never a
@@ -130,6 +131,9 @@ pub struct Tiling {
     /// What Enter shows in the ghost's pane: a reference (⌘K's ⌘Enter), or
     /// "" for an empty pane with its picker open (⌘P).
     ghost_shows: String,
+    /// The pane Pane: Move lifted into the ghost: Enter moves it where the
+    /// ghost is instead of adding a pane. Only means something with a ghost.
+    moving: Option<u32>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
     /// The last pane added, with the tree's shape just before and just after:
@@ -172,6 +176,7 @@ impl Default for Tiling {
             awaiting_thread: None,
             ghost: None,
             ghost_shows: String::new(),
+            moving: None,
             sidebar_share: None,
             added: None,
         }
@@ -934,12 +939,45 @@ impl Tiling {
     /// ⌘P's ghost, for `reference` (⌘Enter in ⌘K): Enter puts a pane
     /// showing it where the ghost is. "" is ⌘P's empty pane.
     pub fn new_pane_showing(&mut self, reference: &str) {
+        if self.moving.take().is_some() {
+            self.ghost = None;
+        }
         self.ghost_shows = reference.to_owned();
         if self.ghost.is_none() {
             let target = self.command_pane();
             self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
             self.menu = None;
         }
+        Self::show_ghost(if reference.is_empty() { "New pane" } else { "Open in a new pane" });
+    }
+
+    /// Pane: Move: lift the pane commands act on (never the sidebar, which
+    /// stays docked) into ⌘P's ghost, starting over its right half. The
+    /// arrow keys move the ghost about; Enter moves the pane there, with what
+    /// it shows and its history; Escape leaves everything as it was.
+    pub fn move_pane(&mut self) {
+        if self.lift() {
+            Self::show_ghost("Move pane");
+        }
+    }
+
+    /// Pane: Move's state: the pane commands act on, in the ghost. Returns
+    /// whether there was one to move (not the sidebar, not the only pane).
+    fn lift(&mut self) -> bool {
+        let pane = self.command_pane();
+        if self.pane_count() <= 1 || self.root.pane(pane).is_none_or(|p| p.show == SIDEBAR) {
+            return false;
+        }
+        self.ghost = Some(Spot::Beside { target: pane, axis: Axis::Horizontal, before: false });
+        self.ghost_shows.clear();
+        self.moving = Some(pane);
+        self.menu = None;
+        self.focus(pane);
+        true
+    }
+
+    /// Frost the ghost's glass, titled `title`, and give it the keyboard.
+    fn show_ghost(title: &str) {
         // Frosted: the app behind it blurs, with what the keys do on top.
         host::backdrop_blur(
             GHOST_GLASS,
@@ -948,7 +986,7 @@ impl Tiling {
                 rim: Some(faded("accent", 0.7)),
                 cutout: None,
                 // Drawn by the host above the blur, so it stays sharp.
-                title: Some(if reference.is_empty() { "New pane" } else { "Open in a new pane" }.into()),
+                title: Some(title.into()),
                 hints: [("← ↑ → ↓", "move it"), ("Enter", "put it here"), ("Esc", "cancel")]
                     .map(|(keys, what)| (keys.to_owned(), what.to_owned()))
                     .to_vec(),
@@ -1026,6 +1064,10 @@ impl Tiling {
         }
         let mut best: Option<(f32, Spot)> = None;
         for &(id, _) in &rects {
+            // A pane being moved can't go beside itself.
+            if self.moving == Some(id) {
+                continue;
+            }
             for side in [true, false] {
                 let candidate = Spot::Beside { target: id, axis, before: side };
                 let Some(c) = Self::spot_rect(&rects, candidate) else { continue };
@@ -1075,6 +1117,9 @@ impl Tiling {
     /// (empty for ⌘P). Returns the pane, if there was a ghost.
     fn place_ghost(&mut self) -> Option<u32> {
         let spot = self.ghost.take()?;
+        if let Some(pane) = self.moving.take() {
+            return self.move_to(pane, spot).then_some(pane);
+        }
         let id = self.next_id;
         self.next_id += 1;
         let shows = std::mem::take(&mut self.ghost_shows);
@@ -1082,6 +1127,24 @@ impl Tiling {
             self.focus(id);
             id
         })
+    }
+
+    /// Move `pane` to `spot`, keeping its id, what it shows and its history:
+    /// its old place closes as if it had been closed. Beside itself is where
+    /// it is already. Returns whether it moved.
+    fn move_to(&mut self, pane: u32, spot: Spot) -> bool {
+        if matches!(spot, Spot::Beside { target, .. } if target == pane || self.root.pane(target).is_none()) {
+            return false;
+        }
+        let mut tree = self.root.clone();
+        let mut next = self.next_id;
+        let Some(p) = tree.take(pane) else { return false };
+        if !spot.apply(&mut tree, p, &mut next) {
+            return false;
+        }
+        (self.root, self.next_id) = (tree, next);
+        self.focus(pane);
+        true
     }
 
     /// The ghost's keys: arrows move it, Enter puts it there, Escape forgets
@@ -1094,6 +1157,17 @@ impl Tiling {
         match key {
             "enter" => {
                 let shows = self.ghost_shows.clone();
+                if self.moving.is_some() {
+                    // Moved or not, the keyboard goes back to the pane.
+                    let pane = self.moving;
+                    let moved = self.place_ghost().is_some();
+                    match pane {
+                        Some(pane) if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) => focus_soon(pane),
+                        Some(pane) => focus_view_soon(pane),
+                        None => {}
+                    }
+                    return moved;
+                }
                 match self.place_ghost() {
                     Some(id) if shows.is_empty() => self.start_picking(id),
                     Some(id) => {
@@ -1111,6 +1185,9 @@ impl Tiling {
             }
             "escape" => {
                 self.ghost = None;
+                if let Some(pane) = self.moving.take() {
+                    give_keyboard(pane);
+                }
                 false
             }
             _ => false,
@@ -2235,6 +2312,7 @@ impl Persist for Tiling {
             awaiting_thread: None,
             ghost: None,
             ghost_shows: String::new(),
+            moving: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             added: None,
         })
@@ -2556,6 +2634,83 @@ mod tests {
         let r = ghost_rect(&t);
         assert_eq!((r[1], r[2], r[3]), (0., 1., 1.));
         assert!(!t.move_ghost(Dir::Right));
+    }
+
+    #[test]
+    fn moving_a_pane_keeps_it_and_its_history() {
+        // Sidebar (2) · 3 · 10, moving 3 (with some history) below 10.
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        t.root.pane_mut(3).unwrap().show = "thread:t3".into();
+        t.root.pane_mut(3).unwrap().navigate("thread:t9");
+        t.focus(3);
+        let before = layout(&t);
+        assert!(t.lift());
+        assert_eq!((t.moving, t.ghost), (Some(3), beside(3, Axis::Horizontal, false)));
+        // The ghost never goes beside the pane being moved.
+        assert!(t.move_ghost(Dir::Left));
+        assert_eq!(t.ghost, beside(2, Axis::Horizontal, false));
+        assert!(t.move_ghost(Dir::Right));
+        assert_eq!(t.ghost, beside(10, Axis::Horizontal, true));
+        assert!(t.move_ghost(Dir::Down));
+        assert_eq!(t.ghost, beside(10, Axis::Vertical, false));
+        assert_eq!(layout(&t), before);
+        assert_eq!(t.place_ghost(), Some(3));
+        assert_eq!((t.ghost, t.moving), (None, None));
+        // 3's room went to its neighbours, as closing it would; 10 is split with 3 below it.
+        assert_eq!(ids(&t), vec![2, 10, 3]);
+        let rects = layout(&t);
+        let r = |id| rects.iter().find(|(p, _)| *p == id).unwrap().1.map(|v| (v * 100.).round() / 100.);
+        assert_eq!(r(2)[2], 0.33);
+        assert_eq!(r(10), [0.33, 0., 1., 0.5]);
+        assert_eq!(r(3), [0.33, 0.5, 1., 1.]);
+        let p = t.root.pane(3).unwrap();
+        assert_eq!((p.show.as_str(), p.back.as_slice()), ("thread:t9", ["thread:t3".to_owned()].as_slice()));
+        assert_eq!(t.focused, 3);
+    }
+
+    #[test]
+    fn moving_a_pane_to_an_edge_and_cancelling() {
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        t.focus(10);
+        let before = layout(&t);
+        assert!(t.lift());
+        // Up and out along the top: 10 spans the window above the rest.
+        assert!(t.move_ghost(Dir::Up));
+        assert!(t.move_ghost(Dir::Up));
+        assert!(matches!(t.ghost, Some(Spot::Edge { axis: Axis::Vertical, before: true, .. })));
+        // Escape: nothing moved.
+        t.ghost = None;
+        t.moving = None;
+        assert_eq!(layout(&t), before);
+        // Again, and Enter this time.
+        assert!(t.lift());
+        t.ghost = Some(Spot::Edge { axis: Axis::Vertical, before: true, share: 0.5 });
+        assert_eq!(t.place_ghost(), Some(10));
+        assert_eq!(ids(&t), vec![10, 2, 3]);
+        assert_eq!(layout(&t).iter().find(|(p, _)| *p == 10).unwrap().1, [0., 0., 1., 0.5]);
+        // Enter beside itself moves nothing.
+        let before = layout(&t);
+        assert!(t.lift());
+        assert_eq!(t.place_ghost(), None);
+        assert_eq!(layout(&t), before);
+    }
+
+    #[test]
+    fn the_sidebar_and_a_lone_pane_dont_move() {
+        // From the sidebar, Pane: Move takes the pane commands act on.
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        t.focus(10);
+        t.focus(2);
+        assert!(t.lift());
+        assert_eq!(t.moving, Some(10));
+        // A lone pane has nowhere to go.
+        let mut t = Tiling::default();
+        t.close(2);
+        assert!(!t.lift());
+        assert_eq!((t.ghost, t.moving), (None, None));
     }
 
     #[test]
