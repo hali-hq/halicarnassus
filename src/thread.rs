@@ -509,7 +509,13 @@ impl Thread {
 
     /// Restore a saved thread exactly as saved, mid-turn state included (for
     /// a thread whose process is being handed over; see [`Thread::adopt`]).
-    pub fn from_snapshot_as_is(snapshot: ThreadSnapshot) -> Self {
+    pub fn from_snapshot_as_is(mut snapshot: ThreadSnapshot) -> Self {
+        // Saved while git was making the worktree it moved into: whether git
+        // finished isn't known, so it goes back to where it was.
+        let moved_to = snapshot
+            .worktree_pending
+            .take()
+            .map(|before| std::mem::replace(&mut snapshot.cwd, before));
         let mut thread = Thread::new(snapshot.cwd, snapshot.model, snapshot.effort, snapshot.mode);
         thread.id = snapshot.id;
         thread.title = snapshot.title.map(Into::into);
@@ -533,6 +539,16 @@ impl Thread {
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
+        if let Some(path) = moved_to {
+            let waiting = if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
+            thread.notice(
+                format!(
+                    "The app quit while git was making the worktree {}, so this thread stayed here.{waiting}",
+                    path.display()
+                ),
+                true,
+            );
+        }
         thread
     }
 
@@ -587,6 +603,7 @@ impl Thread {
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
+            worktree_pending: self.worktree_pending.as_deref(),
             items: &self.items,
         }
     }
@@ -944,7 +961,9 @@ impl Thread {
         let Some(before) = self.worktree_pending.take() else { return };
         match made {
             Ok(_) => {
-                self.refresh_location(cx);
+                // No session yet, so no transcript to follow: just the
+                // checkout, read now rather than left as guessed.
+                self.update_checkout(true, cx);
                 // The first waiting message starts the turn; any others wait
                 // for it to end, as queued messages do.
                 if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
@@ -2114,5 +2133,28 @@ mod tests {
         let json = serde_json::to_string(&from).unwrap();
         assert_eq!(json, r#"{"User":{"text":"hi","attachments":[],"sender":{"plugin":{"id":"p","name":"P"}}}}"#);
         assert!(matches!(serde_json::from_str(&json).unwrap(), ItemKind::User { sender: Some(Sender::Plugin { .. }), .. }));
+    }
+
+    #[test]
+    fn a_thread_saved_mid_move_goes_back() {
+        let mut thread = Thread::new("/repo/.claude/worktrees/fix-it".into(), None, None, PermissionMode::Auto);
+        thread.worktree_pending = Some("/repo".into());
+        thread.outbox.push(Outgoing {
+            id: 0,
+            text: "Fix it".into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            sender: None,
+        });
+        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(back.cwd, Path::new("/repo"));
+        assert_eq!(back.worktree_pending, None);
+        assert_eq!(back.outbox.len(), 1);
+        assert!(matches!(&back.items[..], [Item { kind: ItemKind::Notice { error: true, .. }, .. }]));
+        // Not pending: nothing extra on disk.
+        let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        assert!(!json.contains("worktree_pending"));
     }
 }

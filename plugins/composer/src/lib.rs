@@ -2058,7 +2058,6 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
     levels.last().cloned()
 }
 
-/// Store the pinned effort on the thread, so the CLI never picks its own.
 /// A thread that hasn't started: nothing sent, nothing waiting.
 fn is_fresh(info: &ThreadInfo) -> bool {
     info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
@@ -2105,6 +2104,7 @@ fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El
         .when(!tight, |d| d.child("Worktree"))
 }
 
+/// Store the pinned effort on the thread, so the CLI never picks its own.
 fn pin_effort(thread: &str) {
     let Some(info) = host::thread(thread) else { return };
     let effort = pinned_effort(&info, &host::models());

@@ -1552,30 +1552,30 @@ fn place_chip(project: &str, loc: Option<&WorkLocation>, cwd: &str) -> El {
         }
     }
     div()
-            .min_w_0()
-            .max_w(320.)
-            .flex_row()
-            .items_center()
-            .gap(4.)
-            .px(6.)
-            .py(2.)
-            .rounded(6.)
-            .border_1()
-            .text_xs()
-            .when(worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
-            .when(!worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
-            .tooltip(tip)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(branch.is_some(), |d| d.text_color("text-muted"))
-                    .child(project.to_owned()),
-            )
-            .when_some(branch, |d, branch| {
-                d.child(icon("git-branch").size(11.).flex_none())
-                    .child(div().min_w_0().truncate().child(branch))
-            })
+        .min_w_0()
+        .max_w(320.)
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .border_1()
+        .text_xs()
+        .when(worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
+        .when(!worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
+        .tooltip(tip)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(branch.is_some(), |d| d.text_color("text-muted"))
+                .child(project.to_owned()),
+        )
+        .when_some(branch, |d, branch| {
+            d.child(icon("git-branch").size(11.).flex_none())
+                .child(div().min_w_0().truncate().child(branch))
+        })
 }
 
 fn project_name(cwd: &str) -> String {

@@ -46,7 +46,6 @@ impl Plugin for Sidebar {
             .description("Projects and their threads")
             .panel("threads", "Threads")
             .command("new-thread", "New thread", Some("cmd-n"))
-
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
             .build()

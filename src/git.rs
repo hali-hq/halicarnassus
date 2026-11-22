@@ -143,12 +143,17 @@ pub fn name_from(text: &str) -> String {
 }
 
 /// Whether the repository with main checkout `main` has a branch `name`
-/// (loose or packed). Reads files only.
+/// (loose or packed), or branches under `name/`, which would stop git
+/// making one called `name`. Reads files only.
 fn branch_exists(main: &Path, name: &str) -> bool {
     let git = main.join(".git");
-    git.join("refs/heads").join(name).is_file()
-        || std::fs::read_to_string(git.join("packed-refs"))
-            .is_ok_and(|refs| refs.lines().any(|l| l.split_once(' ').is_some_and(|(_, r)| r == format!("refs/heads/{name}"))))
+    let full = format!("refs/heads/{name}");
+    git.join(&full).exists()
+        || std::fs::read_to_string(git.join("packed-refs")).is_ok_and(|refs| {
+            refs.lines().filter_map(|l| l.split_once(' ')).any(|(_, r)| {
+                r.strip_prefix(full.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
 }
 
 /// `base`, or `base-2`, `base-3`… : the first that's free as both a worktree
@@ -358,8 +363,12 @@ mod tests {
         add_worktree(&main, "fresh").unwrap();
         assert_eq!(free_worktree_name(&main, "fresh"), "fresh-2");
         git(&main, &["branch", "packed"]);
+        git(&main, &["branch", "nested/one"]);
+        assert_eq!(free_worktree_name(&main, "nested"), "nested-2");
         git(&main, &["pack-refs", "--all"]);
         assert_eq!(free_worktree_name(&main, "packed"), "packed-2");
+        assert_eq!(free_worktree_name(&main, "nested"), "nested-2");
+        assert_eq!(free_worktree_name(&main, "pack"), "pack");
     }
 
     #[test]
