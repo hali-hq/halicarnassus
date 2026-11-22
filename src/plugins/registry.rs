@@ -1219,6 +1219,14 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
+            Effect::MoveToWorktree { thread, name } => {
+                let found = state.read(cx).thread(&thread, cx);
+                if let Some(thread) = found
+                    && let Err(err) = thread.update(cx, |t, cx| t.move_to_new_worktree(&name, true, cx))
+                {
+                    eprintln!("[plugins] move-to-new-worktree: {err}");
+                }
+            }
             Effect::WorktreeThread {
                 id,
                 cwd,
@@ -1226,14 +1234,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 prompt,
                 sender,
             } => {
-                let send = move |t: &mut crate::thread::Thread, cx: &mut gpui::Context<crate::thread::Thread>| {
-                    t.send_from(prompt, Vec::new(), sender, cx);
-                };
                 let made = state.update(cx, |s, cx| {
-                    let thread = s.start_in_worktree(&cwd, &name, Some(id), Default::default(), send, cx)?;
-                    s.activate(thread, cx);
-                    Ok::<_, String>(())
+                    let thread = s.start_in_worktree(&cwd, &name, Some(id), Default::default(), cx)?;
+                    s.activate(thread.clone(), cx);
+                    Ok::<_, String>(thread)
                 });
+                if let Ok(thread) = &made {
+                    // Waits until the worktree is made.
+                    thread.update(cx, |t, cx| t.send_from(prompt, Vec::new(), sender, cx));
+                }
                 if let Err(err) = made {
                     eprintln!("[plugins] new-worktree-thread: {err}");
                 }
