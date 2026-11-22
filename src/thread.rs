@@ -384,6 +384,8 @@ pub struct Thread {
 
     _events: Option<Task<()>>,
     _ticker: Option<Task<()>>,
+    /// The running [`Thread::refresh_location`].
+    _location: Option<Task<()>>,
 }
 
 /// A thread's live process and mid-turn state, handed from one build of the
@@ -488,6 +490,7 @@ impl Thread {
             streamed: HashMap::new(),
             _events: None,
             _ticker: None,
+            _location: None,
         }
     }
 
@@ -590,33 +593,55 @@ impl Thread {
 
     /// Catch up with where the session is working (the end of its
     /// transcript) and that folder's branch, which a tool call may have
-    /// changed. Cheap: a small read from the end of the transcript and two
-    /// small `.git` files.
+    /// changed. Finding and reading the transcript (a scan of the config
+    /// folder's projects, then its last 128 KB) runs in the background; a
+    /// newer call replaces one still running.
     pub fn refresh_location(&mut self, cx: &mut Context<Self>) {
-        if let Some(session_id) = &self.session_id
-            && self.transcript.as_ref().is_none_or(|t| !t.is_file())
-        {
-            let config = self.claude_config_dir.clone().unwrap_or_else(config_dir::current);
-            self.transcript = config_dir::find_session(&config, session_id);
-        }
-        match self.transcript.as_deref().and_then(config_dir::transcript_cwd) {
-            Some(dir) => self.set_work_dir(dir, cx),
-            None => self.update_checkout(cx),
-        }
+        let session = self.session_id.clone();
+        let known = self.transcript.clone();
+        let config = self.claude_config_dir.clone();
+        self._location = Some(cx.spawn(async move |this, cx| {
+            let lookup = session.clone();
+            let (transcript, dir) = cx
+                .background_spawn(async move {
+                    let transcript = known.filter(|t| t.is_file()).or_else(|| {
+                        let config = config.unwrap_or_else(config_dir::current);
+                        config_dir::find_session(&config, lookup.as_deref()?)
+                    });
+                    let dir = transcript.as_deref().and_then(config_dir::transcript_cwd);
+                    (transcript, dir)
+                })
+                .await;
+            // The thread may be gone; nothing to bring up to date then.
+            let _ = this.update(cx, |thread, cx| {
+                // A new session started meanwhile: this transcript is stale.
+                if thread.session_id != session {
+                    return;
+                }
+                thread.transcript = transcript;
+                match dir {
+                    Some(dir) => thread.set_work_dir(dir, cx),
+                    None => thread.update_checkout(false, cx),
+                }
+            });
+        }));
     }
 
     fn set_work_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let dir = (dir != self.cwd).then_some(dir);
-        if dir != self.work_dir {
+        let moved = dir != self.work_dir;
+        if moved {
             self.work_dir = dir;
             self.persist_dirty = true;
         }
-        self.update_checkout(cx);
+        self.update_checkout(moved, cx);
     }
 
-    fn update_checkout(&mut self, cx: &mut Context<Self>) {
+    /// Re-read the checkout `work_dir()` is in; tell observers if it or
+    /// (`moved`) the folder changed.
+    fn update_checkout(&mut self, moved: bool, cx: &mut Context<Self>) {
         let checkout = git::checkout(self.work_dir());
-        if checkout != self.checkout {
+        if moved || checkout != self.checkout {
             self.checkout = checkout;
             cx.emit(ThreadEvent::MetadataChanged);
         }

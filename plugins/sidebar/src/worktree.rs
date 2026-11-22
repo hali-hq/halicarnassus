@@ -53,7 +53,8 @@ impl Form {
         }
         let project = host::projects()
             .into_iter()
-            .filter(|p| self.cwd.starts_with(&p.path))
+            // Whole folders: `/a/foo-bar` isn't in `/a/foo`.
+            .filter(|p| std::path::Path::new(&self.cwd).starts_with(&p.path))
             .max_by_key(|p| p.path.len());
         let repo = project.map_or_else(|| self.cwd.clone(), |p| p.name);
         let name = self.branch_name();

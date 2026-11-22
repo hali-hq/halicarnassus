@@ -41,18 +41,22 @@ pub fn checkout(dir: &Path) -> Option<Checkout> {
         // `<repo>/.git`.
         let text = std::fs::read_to_string(&dot_git).ok()?;
         let gitdir = root.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim());
-        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-            Ok(rel) => gitdir.join(rel.trim()),
-            // Older git: `<repo>/.git/worktrees/<name>`.
-            Err(_) => gitdir.parent().and_then(Path::parent)?.to_path_buf(),
+        // No `commondir`: a whole repository kept elsewhere (a submodule's
+        // `<super>/.git/modules/<name>`, `git init --separate-git-dir`), so
+        // this checkout is its main one.
+        let main = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(rel) => {
+                let common = gitdir.join(rel.trim());
+                let common = common.canonicalize().unwrap_or(common);
+                // A bare repository has no main checkout.
+                common
+                    .file_name()
+                    .is_some_and(|n| n == ".git")
+                    .then(|| common.parent().map(Path::to_path_buf))
+                    .flatten()
+            }
+            Err(_) => Some(root.to_path_buf()),
         };
-        let common = common.canonicalize().unwrap_or(common);
-        // A bare repository has no main checkout.
-        let main = common
-            .file_name()
-            .is_some_and(|n| n == ".git")
-            .then(|| common.parent().map(Path::to_path_buf))
-            .flatten();
         (gitdir, main)
     };
     let head = std::fs::read_to_string(gitdir.join("HEAD")).unwrap_or_default();
@@ -125,7 +129,7 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<PathBuf, String> {
     if path.exists() {
         return Err(format!("{} already exists.", path.display()));
     }
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(main).args(args).output();
+    let git = |args: &[&str]| git_in(main).args(args).output();
     let exists = git(&[
         "rev-parse",
         "--verify",
@@ -150,13 +154,25 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// `git -C dir`, free of `GIT_*` variables the app may have been started
+/// with, which would point it at another repository.
+fn git_in(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
 /// Keep `.claude/worktrees/` out of `git status` in the main checkout, through
 /// the repository's own `info/exclude` (not the committed `.gitignore`), unless
 /// it's already ignored.
 fn exclude_worktrees(main: &Path) {
-    let ignored = Command::new("git")
-        .arg("-C")
-        .arg(main)
+    let ignored = git_in(main)
         .args(["check-ignore", "-q", ".claude/worktrees/"])
         .status()
         .is_ok_and(|s| s.success());
@@ -263,6 +279,23 @@ mod tests {
         let co = checkout(&wt).unwrap();
         assert_eq!(co.branch, None);
         assert_eq!(co.commit.as_ref().map(String::len), Some(7));
+    }
+
+    #[test]
+    fn submodule_is_its_own_main_checkout() {
+        let (_tmp, main) = repo();
+        // A submodule's `.git` file points into the superproject's
+        // `.git/modules`, which has no `commondir`.
+        let modules = main.join(".git/modules/sub");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::write(modules.join("HEAD"), "ref: refs/heads/dev\n").unwrap();
+        let sub = main.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let co = checkout(&sub).unwrap();
+        assert_eq!(co.main.as_deref(), Some(sub.as_path()));
+        assert_eq!(co.branch.as_deref(), Some("dev"));
+        assert!(!co.is_linked());
     }
 
     #[test]
