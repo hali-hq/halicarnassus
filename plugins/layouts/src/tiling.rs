@@ -751,6 +751,18 @@ impl Tiling {
         changed
     }
 
+    /// Pane `pane`'s picker field took the keyboard: it becomes the focused,
+    /// most recent pane. Unlike [`Tiling::focus_pane`], a ghost being placed
+    /// stays (a field focused late, on a timer, isn't the user going
+    /// somewhere). Returns whether that changed anything.
+    fn focus_picker(&mut self, pane: u32) -> bool {
+        if self.root.pane(pane).is_none() || (self.focused == pane && self.recent.first() == Some(&pane)) {
+            return false;
+        }
+        self.focus(pane);
+        true
+    }
+
     /// Where `open` puts something: the pane used last that isn't a fixed
     /// panel, else the first such pane.
     fn target_pane(&self) -> Option<u32> {
@@ -1786,6 +1798,12 @@ impl Tiling {
                 }
                 false
             }
+            // A pane's picker field took the keyboard (a click, or the
+            // field focused after a split): that pane is the one `open`
+            // fills now. The host can't tell, as the field is in our own
+            // view, and something may have focused another pane since the
+            // split (closing ⌘K hands the keyboard back to where it was).
+            UiEvent::InputFocus((id, true)) => picker_input(id).is_some_and(|pane| self.focus_picker(pane)),
             UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => self.ghost_key(key),
             UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
                 Some(id) => self.picker_key(id, key),
@@ -3734,6 +3752,28 @@ mod tests {
         assert!(!t.focus_pane(10));
         assert!(!t.focus_pane(99));
         assert_eq!(t.focused, 10);
+    }
+
+    #[test]
+    fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        // Split, then focus went back to the old pane (⌘K closing).
+        t.focus(10);
+        t.focus(3);
+        t.ghost = Some(Spot::Beside { target: 3, axis: Axis::Horizontal, before: false });
+        assert!(t.handle(&UiEvent::InputFocus((filter_id(10), true))));
+        assert_eq!((t.focused, t.recent.first(), t.ghost.is_some()), (10, Some(&10), true));
+        // Again, losing it, or another plugin's field: nothing changes.
+        assert!(!t.handle(&UiEvent::InputFocus((filter_id(10), true))));
+        assert!(!t.handle(&UiEvent::InputFocus((filter_id(3), false))));
+        assert!(!t.handle(&UiEvent::InputFocus(("composer:t3".into(), true))));
+        assert!(!t.handle(&UiEvent::InputFocus((filter_id(99), true))));
+        // A sidebar click opens the thread in the new pane.
+        t.place("thread:x", Placement::Auto);
+        assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
     }
 
     /// The header's own click (its root node, last in the wire format).
