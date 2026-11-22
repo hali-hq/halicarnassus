@@ -10,7 +10,7 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign, TextRun,
+    MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign, TextRun, TextStyle,
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
     relative, size,
 };
@@ -1086,16 +1086,32 @@ struct PrepaintState {
     chip_hitboxes: Vec<Hitbox>,
 }
 
+/// Font size and line height of the input's text.
+///
+/// Measuring runs later, during layout, when the window's text style stack no
+/// longer holds the input's styles (a parent's `line_height(1.5)`, say), so
+/// both phases take these from the style captured while building the element.
+#[derive(Clone, Copy)]
+struct TextMetrics {
+    font_size: Pixels,
+    line_height: Pixels,
+}
+
+impl TextMetrics {
+    fn new(style: &TextStyle, window: &Window) -> Self {
+        let rem = window.rem_size();
+        Self { font_size: style.font_size.to_pixels(rem), line_height: style.line_height_in_pixels(rem) }
+    }
+}
+
 /// Shape `text` into one wrapped line per paragraph.
 fn layout_text(
     text: &str,
     runs_for: impl Fn(Range<usize>) -> Vec<TextRun>,
     width: Option<Pixels>,
+    TextMetrics { font_size, line_height }: TextMetrics,
     window: &mut Window,
 ) -> InputLayout {
-    let style = window.text_style();
-    let font_size = style.font_size.to_pixels(window.rem_size());
-    let line_height = window.line_height();
     let mut lines = Vec::new();
     let mut top = px(0.);
     let mut start = 0;
@@ -1208,6 +1224,7 @@ impl Element for InputElement {
         style.size.width = relative(1.).into();
         let input = self.input.clone();
         let text_style = window.text_style();
+        let metrics = TextMetrics::new(&text_style, window);
         let layout_id = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.or(match available.width {
                 AvailableSpace::Definite(w) => Some(w),
@@ -1227,7 +1244,7 @@ impl Element for InputElement {
                 underline: None,
                 strikethrough: None,
             };
-            let layout = layout_text(&text, |r| runs_for_range(r, &base, None, &[]), width, window);
+            let layout = layout_text(&text, |r| runs_for_range(r, &base, None, &[]), width, metrics, window);
             size(width.unwrap_or_default(), layout.height())
         });
         (layout_id, ())
@@ -1267,6 +1284,7 @@ impl Element for InputElement {
             &text,
             |r| runs_for_range(r, &base, marked.as_ref(), &spans),
             Some(bounds.size.width),
+            TextMetrics::new(&style, window),
             window,
         );
         let lh = layout.line_height;
