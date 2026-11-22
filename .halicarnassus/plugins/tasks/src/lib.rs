@@ -49,6 +49,9 @@ struct Tasks {
     sort_menu: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
+    /// This plugin's views on screen, once first seen (`None` until then, so
+    /// views there at launch don't take the focus).
+    views: Option<Vec<u64>>,
     /// An action that failed while the user was being asked for access:
     /// run again once they answer (`plugins-changed`).
     retry: Option<String>,
@@ -107,6 +110,17 @@ impl Tasks {
                 let _ = host::watch(path, true);
             }
             self.watched = want;
+        }
+    }
+
+    /// Focus the filter when a Tasks panel appears (opened, or its layout
+    /// switched to), not when it was already there or came with the launch.
+    fn note_views(&mut self) {
+        let now: Vec<u64> = host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
+        let appeared = self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
+        self.views = Some(now);
+        if appeared && self.open.is_none() {
+            focus_filter_soon();
         }
     }
 
@@ -627,6 +641,15 @@ impl Tasks {
     }
 }
 
+/// Focus the filter once it's drawn: the field doesn't exist until the
+/// panel's first render, and the layout focuses a new pane's view itself a
+/// moment after opening it, so a later try wins that.
+fn focus_filter_soon() {
+    host::focus_input(FILTER);
+    host::set_timer(30, "focus-filter");
+    host::set_timer(300, "focus-filter");
+}
+
 fn status_dot(status: Status) -> El {
     let color = match status {
         Status::InProgress => "warning",
@@ -804,7 +827,9 @@ impl Plugin for Tasks {
         match event {
             UiEvent::Command(c) if c == "open" => {
                 host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
-                host::focus_input(FILTER);
+                if self.open.is_none() {
+                    focus_filter_soon();
+                }
             }
             UiEvent::InputChanged(s) => match s.id.as_str() {
                 FILTER => {
@@ -845,6 +870,7 @@ impl Plugin for Tasks {
                 host::scroll_to_child(ROWS, self.selected as u32);
             }
             UiEvent::Action(a) => self.action(&a),
+            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => host::focus_input(FILTER),
             _ => {}
         }
     }
@@ -861,6 +887,7 @@ impl Plugin for Tasks {
                 self.reload();
             }
             HostEvent::PathChanged(_) => self.reload(),
+            HostEvent::ViewsChanged => self.note_views(),
             _ => {}
         }
     }
@@ -910,7 +937,7 @@ impl Tasks {
                 self.open = None;
                 self.editing = false;
                 self.notice = None;
-                host::focus_input(FILTER);
+                focus_filter_soon();
             }
             "edit" => {
                 if let Some((title, desc)) = self.issue(&open).map(|i| (i.title.clone(), i.description.clone())) {

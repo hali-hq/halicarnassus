@@ -36,8 +36,9 @@ records who did what, and handles claims and screenshots.
 - `hal call tasks done <id> "<closing comment>" [--screenshot] [--file <path>]…`: finish it.
   Say what changed and where (branch, commit).
 - `hal call tasks create "<title>" [--description "<markdown>"] [--priority urgent|high|medium|low]
-  [--size xs|s|m|l|xl] [--label <l>]… [--status backlog|todo] [--blocked-by <id>]…`: file a new
-  issue. Prints its id.
+  [--size xs|s|m|l|xl] [--label <l>]… [--status backlog|todo] [--blocked-by <id>]…
+  [--screenshot] [--file <path>]…`: file a new issue. Prints its id. Files and screenshots go
+  on its first comment.
 - `hal call tasks edit <id> [--title …] [--description …] [--priority …] [--size …] [--label <l>]…
   [--unlabel <l>]… [--blocked-by <id>]… [--unblock <id>]…`: `--blocked-by` makes the issue
   wait for another one; `--unblock` stops it waiting. Both take several ids too
@@ -114,6 +115,27 @@ impl Args {
         }
         Ok(Args { positional, options })
     }
+    /// Refuse options `method` doesn't take, rather than silently ignore
+    /// them (as `create --file` once was).
+    fn check(&self, method: &str) -> Result<(), String> {
+        let allowed: &[&str] = match method {
+            "list" | "ls" => &["all", "status", "label", "ready", "sort", "json"],
+            "create" | "new" => {
+                &["title", "description", "priority", "size", "label", "status", "blocked-by", "screenshot", "file"]
+            }
+            "edit" => &["title", "description", "priority", "size", "label", "unlabel", "blocked-by", "unblock"],
+            "comment" | "done" => &["screenshot", "file"],
+            _ => &[],
+        };
+        match self.options.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
+            Some((name, _)) if allowed.is_empty() => Err(format!("`{method}` takes no options (got --{name}).")),
+            Some((name, _)) => Err(format!(
+                "`{method}` has no --{name} option. It takes: {}.",
+                allowed.iter().map(|a| format!("--{a}")).collect::<Vec<_>>().join(", ")
+            )),
+            None => Ok(()),
+        }
+    }
     fn has(&self, name: &str) -> bool {
         self.options.iter().any(|(n, _)| n == name)
     }
@@ -158,6 +180,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
         return Err(format!("There's no .tasks/ in {}.{hint}", place.checkout));
     }
     let dir = place.tasks();
+    args.check(method)?;
     match method {
         "list" | "ls" => list(&place, &args),
         "show" => {
@@ -174,8 +197,17 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
             if let Some(s) = args.get("status") {
                 issue.status = Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))?;
             }
+            // Files go on a first comment, as comments are where attachments live.
+            let files = attach(&place, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            if !files.is_empty() {
+                issue.comments.push(Comment { at: issue.created, by: author(caller), text: String::new(), files: files.clone() });
+            }
             store::save(&dir, &issue)?;
-            Ok(format!("Created {}: {}", issue.id, issue.title))
+            let mut out = format!("Created {}: {}", issue.id, issue.title);
+            for f in files {
+                out.push_str(&format!("\nAttached {}/{f}", place.tasks()));
+            }
+            Ok(out)
         }
         "edit" => {
             let mut issue = store::load(&dir, &args.id()?)?;

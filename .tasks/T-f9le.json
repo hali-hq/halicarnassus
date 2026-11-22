@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795316476,
+  "description": "A plugin's `host::focus_input(id)` moves keyboard focus (`inputs::focus` → `window.focus`), but unlike `focus_view` (`screen::focus_view` → `screen::focus(Some(owner))`) it doesn't update the host's record of the focused view. So `hal views` (the `*`), `focused-view`, `FocusChanged` and the layout's focused-pane accent can still point at the previous view (often the layout) while the input really has focus (`hal ui` shows it `[focused]`). Found while testing T-ww6y: the Tasks filter had focus but `hal views` said `hal.layouts/tiling`.\n\nFix: in `inputs::focus` (`src/plugins/inputs.rs`), also call `screen::focus` with the view that drew the input. Related: T-nscd (pane header clicks not focusing the pane).",
+  "id": "T-f9le",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "focus_input doesn't update the host's focused view",
+  "updated": 1795316476
+}
