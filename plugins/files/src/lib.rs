@@ -14,14 +14,13 @@
 //! panel is off screen nothing renders, so nothing re-arms the timer and the
 //! polling stops by itself.
 //!
-//! Clicking a file opens it in a viewer beside the tree: a host `file-view`
-//! node, which reads and draws only the lines on screen, so files of any
-//! size open instantly and scroll smoothly. Opening needs the "read-files"
-//! capability; the user is asked the first time.
+//! Clicking a file opens it in the viewer (`hal.viewer`, which shows every
+//! `file:` reference): in one pane beside the tree that follows the clicks,
+//! like a preview. ⌘-click places a new pane, ⌘⇧-click opens a new tab.
 //!
-//! Expanded folders, the selection, a pinned project and the open file are
-//! written to session state as they change, so they survive reloads and
-//! crashes. File handles belong to the plugin id, so they survive too.
+//! Expanded folders, the selection, a pinned project and the file last
+//! opened are written to session state as they change, so they survive
+//! reloads and crashes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,19 +30,17 @@ const ID: &str = "hal.files";
 /// The panel, as a reference.
 const PANEL: &str = "panel:hal.files/files";
 const STATE_KEY: &str = "view";
-/// Session-state key for the files shown in their own panes.
-const PANES_KEY: &str = "panes";
 const FILTER: &str = "filter";
 const LIST: &str = "files";
-const GOTO: &str = "goto";
-const SPLIT: &str = "files-split";
+/// The layout, which can show a file in the pane showing another.
+const LAYOUTS: &str = "hal.layouts";
 /// The most files the host indexes per project.
 const MAX_FILES: u32 = 30_000;
 const MAX_MATCHES: u32 = 300;
 /// Fetch the file list again once it's this old (seconds).
 const REFRESH_SECS: u64 = 3;
 const TICK_MS: u32 = 2_000;
-/// While an open file or the project is still being indexed.
+/// While the project is still being indexed.
 const FAST_TICK_MS: u32 = 250;
 /// Setting (`host::kv_*`): show entries git ignores.
 const SHOW_IGNORED_KEY: &str = "show-ignored";
@@ -59,13 +56,11 @@ struct View {
     expanded: BTreeMap<String, BTreeSet<String>>,
     /// The selected row (relative path) in the current project.
     selected: Option<String>,
-    /// The file shown in the viewer (relative path) and its handle.
-    open: Option<String>,
-    handle: Option<u32>,
-    /// Tree and viewer shares.
-    split: Vec<f32>,
+    /// The file a plain click opened last (absolute): the next one replaces
+    /// it in its pane.
+    opened: Option<String>,
 }
-persist!(View { pinned, expanded, selected, open, handle, split });
+persist!(View { pinned, expanded, selected, opened });
 
 /// A folder, listed or built from the index: subfolders and file names,
 /// each sorted case-insensitively. Unexpanded listed folders are empty.
@@ -109,10 +104,6 @@ struct Files {
     /// Token of the pending refresh timer, if one is armed.
     timer: Option<String>,
     timer_seq: u64,
-    /// The open file, as of this render.
-    info: Option<FileInfo>,
-    /// Opening the file failed (not a permission problem).
-    open_error: Option<String>,
     /// Waiting for the user to allow reading files; retried on `plugins-changed`.
     waiting: bool,
     /// The user declined to let this plugin read files.
@@ -120,13 +111,6 @@ struct Files {
     /// Focus the filter once the panel has drawn it (it may not exist yet
     /// when the toggle command runs).
     focus_filter: bool,
-    /// Files shown in their own panes (`file:` references): absolute path →
-    /// handle. Closed once no pane shows them.
-    panes: BTreeMap<String, u32>,
-    /// Opening a pane's file failed, by path.
-    pane_errors: BTreeMap<String, String>,
-    /// What we last put in the catalog.
-    published: Vec<String>,
     /// The keys bound to `mention` (read on first render: not in `init`).
     mention_keys: Option<Vec<String>>,
 }
@@ -134,16 +118,12 @@ struct Files {
 impl Plugin for Files {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Files")
-            .description("The project's files as a folder tree, with a viewer for files of any size")
+            .description("The project's files as a folder tree")
             .panel("files", "Files")
-            .panel("file", "File")
             .settings("settings", "Files", "folder")
             .setting("show-ignored", "Ignored files", "gitignore hidden build target node_modules show")
-            .viewer(Ref::FILE, "file")
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
-            .command("go-to-line", "Files: Go to line…", Some("ctrl-g"))
-            .command("close-file", "Files: Close the open file", None)
             .command("mention", "Files: Mention the selected file in the composer", None)
             .key("mention", "Mention the selected file in the composer", &["alt-enter"])
             .capability("read-files")
@@ -154,7 +134,6 @@ impl Plugin for Files {
         if let Some(view) = session::load::<View>(STATE_KEY).or_else(|| util::restore(previous)) {
             self.view = view;
         }
-        self.panes = session::load(PANES_KEY).unwrap_or_default();
         self.show_ignored = host::kv_get(SHOW_IGNORED_KEY).is_some();
         // Tell this instance's timers apart from any a previous build left armed.
         self.timer_seq = host::now() * 1000;
@@ -165,13 +144,10 @@ impl Plugin for Files {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        match view.surface.as_str() {
-            "file" => return self.file_pane(view),
-            "settings" => return self.settings(highlighted_setting(view).as_deref()),
-            _ => {}
+        if view.surface == "settings" {
+            return self.settings(highlighted_setting(view).as_deref());
         }
         self.sync();
-        self.sync_file();
         self.arm_timer();
         self.mention_keys();
         if self.rows_dirty {
@@ -180,15 +156,7 @@ impl Plugin for Files {
         if std::mem::take(&mut self.focus_filter) {
             host::focus_input(FILTER);
         }
-        let tree = self.tree_column();
-        if self.view.open.is_none() {
-            return tree;
-        }
-        let sizes = if self.view.split.len() == 2 { self.view.split.clone() } else { vec![0.32, 0.68] };
-        split(SPLIT, Axis::Horizontal, sizes)
-            .min_size(140.)
-            .child(tree)
-            .child(self.viewer())
+        self.tree_column()
     }
 
     fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
@@ -251,7 +219,6 @@ impl Plugin for Files {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.handle_event(view, event);
-        self.publish();
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
@@ -267,11 +234,9 @@ impl Plugin for Files {
                 self.fetched_at = 0;
                 self.relist = true;
             }
-            HostEvent::ViewsChanged => self.close_unshown(),
             HostEvent::KeybindingsChanged => self.mention_keys = None,
             _ => {}
         }
-        self.publish();
     }
 }
 
@@ -283,19 +248,6 @@ impl Files {
                 if self.timer.as_deref() == Some(token.as_str()) {
                     // Handling it re-renders the panel, which fetches and re-arms.
                     self.timer = None;
-                }
-                return;
-            }
-            UiEvent::SplitResized((id, sizes)) if id == SPLIT => {
-                self.view.split = sizes;
-                self.save_view();
-                return;
-            }
-            UiEvent::InputKey((state, key)) if state.id == GOTO => {
-                match key.as_str() {
-                    "enter" => self.go_to(&state.text),
-                    "escape" => host::set_input_text(GOTO, ""),
-                    _ => {}
                 }
                 return;
             }
@@ -366,7 +318,6 @@ impl Files {
                 self.select(Some(arg.to_owned()));
                 self.open_file(arg);
             }
-            "close-file" => self.close_file(),
             // From the menu or footer ("mention:<path>"), or the command.
             "mention" => {
                 let path = if arg.is_empty() { self.view.selected.clone() } else { Some(arg.to_owned()) };
@@ -375,23 +326,18 @@ impl Files {
                     self.mention(&path);
                 }
             }
-            "go-to-line" => {
-                if self.view.handle.is_some() {
-                    host::focus_input(GOTO);
-                }
-            }
-            "retry-open" => {
-                self.open_error = None;
-                self.pane_errors.clear();
-                self.declined = false;
-            }
             "open-in-pane" => {
                 self.close_menu();
                 if let Some(path) = self.absolute(arg) {
                     host::open(&Ref::file(path).as_string(), Placement::Beside);
                 }
             }
-            "open-path" => host::open_url(&file_url(arg)),
+            "open-in-tab" => {
+                self.close_menu();
+                if let Some(path) = self.absolute(arg) {
+                    host::open_in_tab(&Ref::file(path).as_string());
+                }
+            }
             "menu" => {
                 self.menu = Some(arg.to_owned());
                 self.select(Some(arg.to_owned()));
@@ -437,11 +383,6 @@ impl Files {
                 self.relist = true;
                 self.fetch();
             }
-            "open-current" => {
-                if let Some(path) = self.view.open.clone().and_then(|rel| self.absolute(&rel)) {
-                    host::open_url(&file_url(&path));
-                }
-            }
             "projects-menu" => self.projects_menu = !self.projects_menu,
             "close-projects-menu" => self.projects_menu = false,
             "follow" => {
@@ -475,10 +416,10 @@ impl Files {
             self.matches.clear();
             self.fetches = 0;
             self.menu = None;
-            // A selection and file restored after a reload belong to this root.
+            // A selection restored after a reload belongs to this root.
             if !first {
                 self.view.selected = None;
-                self.close_file();
+                self.save_view();
             }
             self.rows_dirty = true;
         }
@@ -657,68 +598,36 @@ impl Files {
         Some(if rel.is_empty() { root.to_owned() } else { format!("{root}/{rel}") })
     }
 
-    // ---- The open file -----------------------------------------------------------
+    // ---- Opening files ---------------------------------------------------------
 
+    /// Show `rel` in the viewer. A plain click (or Enter) shows it in the pane
+    /// showing the file a plain click opened last, so one pane follows the
+    /// clicks like a preview, else in a new pane beside. ⌘-click places a
+    /// new pane; ⌘⇧-click opens a new tab.
     fn open_file(&mut self, rel: &str) {
-        if self.view.open.as_deref() == Some(rel) && self.view.handle.is_some() {
+        let Some(path) = self.absolute(rel) else { return };
+        let reference = Ref::file(path.clone()).as_string();
+        let modifiers = host::click_modifiers();
+        let held = |key: &str| modifiers.iter().any(|m| m == key);
+        if held("cmd") && held("shift") {
+            host::open_in_tab(&reference);
             return;
         }
-        self.close_file();
-        self.view.open = Some(rel.to_owned());
+        if held("cmd") {
+            host::open_choosing(&reference);
+            return;
+        }
+        let previous = self.view.opened.replace(path).map(|p| Ref::file(p).as_string());
         self.save_view();
-        self.sync_file();
-    }
-
-    fn close_file(&mut self) {
-        if let Some(handle) = self.view.handle.take() {
-            host::file_close(handle);
-        }
-        self.view.open = None;
-        self.info = None;
-        self.open_error = None;
-        self.save_view();
-    }
-
-    /// Open the file the view wants if it isn't open (first time, or after
-    /// a crash lost the handle), and refresh its info.
-    fn sync_file(&mut self) {
-        let Some(rel) = self.view.open.clone() else {
-            self.info = None;
-            return;
-        };
-        let Some(path) = self.absolute(&rel) else { return };
-        if let Some(handle) = self.view.handle {
-            match host::file(handle) {
-                Some(info) if info.path == path => {
-                    self.info = Some(info);
-                    return;
-                }
-                Some(_) => host::file_close(handle),
-                None => {}
+        let views = host::views();
+        let shows = |r: &str| views.iter().any(|v| v.reference == r);
+        let tiling = views.iter().any(|v| v.slot == "layout" && v.plugin == LAYOUTS);
+        match previous {
+            Some(previous) if tiling && !shows(&reference) && shows(&previous) => {
+                host::call_plugin(LAYOUTS, "show-instead", &[previous, reference]);
             }
-            self.view.handle = None;
-        }
-        self.info = None;
-        if self.waiting || self.declined || self.open_error.is_some() {
-            return;
-        }
-        match host::file_open(&path) {
-            Ok(handle) => {
-                self.view.handle = Some(handle);
-                self.info = host::file(handle);
-                self.save_view();
-            }
-            Err(err) if err.contains("Waiting for the user") => self.waiting = true,
-            Err(err) if err.contains("declined") => self.declined = true,
-            Err(err) => self.open_error = Some(err),
-        }
-    }
-
-    /// "Go to line" (1-based, as shown).
-    fn go_to(&mut self, text: &str) {
-        let Some(handle) = self.view.handle else { return };
-        if let Ok(line) = text.trim().replace([',', '_'], "").parse::<u64>() {
-            host::file_view_scroll(handle, line.saturating_sub(1));
+            _ if shows(&reference) => host::open(&reference, Placement::Auto),
+            _ => host::open(&reference, Placement::Beside),
         }
     }
 
@@ -876,211 +785,6 @@ impl Files {
             .when_some(self.view.selected.clone(), |d, sel| d.child(self.footer(&sel)))
     }
 
-    fn viewer(&self) -> El {
-        let rel = self.view.open.clone().unwrap_or_default();
-        let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-        let status = match &self.info {
-            Some(info) if !info.done => {
-                let pct = (info.indexed * 100).checked_div(info.size).unwrap_or(100);
-                format!("{} · indexing {pct}% · {} lines so far", format_bytes(info.size), group(info.lines))
-            }
-            Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
-            None => String::new(),
-        };
-        let header = div()
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(6.)
-            .px(8.)
-            .py(6.)
-            .border_b(1.)
-            .border_color("border")
-            .child(icon("file").size(13.).text_color("text-faint"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_col()
-                    .child(div().truncate().medium().text_color("text").child(name).tooltip(rel.clone()))
-                    .child(div().truncate().text_xs().text_color("text-faint").child(status)),
-            )
-            .when(self.info.as_ref().is_some_and(|i| !i.binary), |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .w(90.)
-                        .px(6.)
-                        .py(2.)
-                        .rounded(5.)
-                        .bg("surface")
-                        .border_1()
-                        .border_color("border")
-                        .text_xs()
-                        .child(text_input(GOTO, "Go to line").max_lines(1).intercept(&["enter", "escape"])),
-                )
-            })
-            .child(icon_button("x").tooltip("Close file").on_click("close-file"));
-
-        let path = self.view.open.as_deref().and_then(|rel| self.absolute(rel)).unwrap_or_default();
-        let body = self.file_body(&rel, &path, self.view.handle, self.info.as_ref(), self.open_error.as_deref());
-        div().size_full().flex_col().text_sm().child(header).child(body)
-    }
-
-    /// What a viewer shows under its header: the file, or why it can't.
-    /// `name` is how it's referred to in messages, `path` its absolute path.
-    fn file_body(&self, name: &str, path: &str, handle: Option<u32>, info: Option<&FileInfo>, error: Option<&str>) -> El {
-        match (info, error) {
-            (_, Some(err)) => notice(err, Some(("Try again", "retry-open"))),
-            (None, None) if self.declined => notice(
-                "Files isn't allowed to read files. Allow it with `hal grant hal.files read-files`, then try again.",
-                Some(("Try again", "retry-open")),
-            ),
-            (None, None) if self.waiting => notice("Waiting for you to allow reading files…", None),
-            (None, None) => notice("Opening…", None),
-            (Some(info), None) if info.binary => notice(
-                &format!("{} looks like a binary file ({}), so it isn't shown.", name, format_bytes(info.size)),
-                Some(("Open with default app", &action("open-path", path))),
-            ),
-            (Some(info), None) => {
-                let view = div().flex_1().min_h_0().child(file_view(handle.unwrap_or_default()));
-                match &info.error {
-                    Some(err) => div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex_col()
-                        .child(div().px(10.).py(4.).text_xs().text_color("warning").child(err.clone()))
-                        .child(view),
-                    None => view,
-                }
-            }
-        }
-    }
-
-    // ---- Files in their own panes ----------------------------------------------
-
-    /// A `file:` reference, in a pane of its own.
-    fn file_pane(&mut self, view: &ViewInfo) -> El {
-        let Some(path) = Ref::of(view).and_then(|r| r.id_of(Ref::FILE).map(str::to_owned)) else {
-            return notice("No file to show.", None);
-        };
-        let handle = self.pane_handle(&path);
-        let info = handle.and_then(host::file);
-        let status = match &info {
-            Some(info) if !info.done => format!("{} · indexing · {} lines so far", format_bytes(info.size), group(info.lines)),
-            Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
-            None => String::new(),
-        };
-        let header = div()
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(6.)
-            .px(10.)
-            .py(4.)
-            .border_b(1.)
-            .border_color("border")
-            .text_xs()
-            .text_color("text-faint")
-            .child(div().flex_1().min_w_0().truncate().child(path.clone()).tooltip(path.clone()))
-            .child(div().flex_none().child(status));
-        let error = self.pane_errors.get(&path).cloned();
-        div()
-            .size_full()
-            .flex_col()
-            .text_sm()
-            .child(header)
-            .child(self.file_body(&path, &path, handle, info.as_ref(), error.as_deref()))
-    }
-
-    /// The handle a pane shows `path` with, opening it the first time.
-    fn pane_handle(&mut self, path: &str) -> Option<u32> {
-        if let Some(&handle) = self.panes.get(path) {
-            if host::file(handle).is_some_and(|i| i.path == path) {
-                return Some(handle);
-            }
-            // Lost (a crash) or reused: open it again.
-            self.panes.remove(path);
-        }
-        if self.waiting || self.declined || self.pane_errors.contains_key(path) {
-            return None;
-        }
-        match host::file_open(path) {
-            Ok(handle) => {
-                self.panes.insert(path.to_owned(), handle);
-                session::save(PANES_KEY, &self.panes);
-                Some(handle)
-            }
-            Err(err) if err.contains("Waiting for the user") => {
-                self.waiting = true;
-                None
-            }
-            Err(err) if err.contains("declined") => {
-                self.declined = true;
-                None
-            }
-            Err(err) => {
-                self.pane_errors.insert(path.to_owned(), err);
-                None
-            }
-        }
-    }
-
-    /// Close the files no pane shows any more (another workspace's panes
-    /// count: their views come back when it does).
-    fn close_unshown(&mut self) {
-        let on_screen = host::views()
-            .into_iter()
-            .filter(|v| v.plugin == ID && v.surface == "file")
-            .map(|v| v.reference);
-        let shown: Vec<String> = on_screen
-            .chain(host::offscreen())
-            .filter_map(|r| Some(Ref::parse(&r)?.id_of(Ref::FILE)?.to_owned()))
-            .collect();
-        let before = self.panes.len();
-        self.panes.retain(|path, handle| {
-            let keep = shown.contains(path);
-            if !keep {
-                host::file_close(*handle);
-            }
-            keep
-        });
-        self.pane_errors.retain(|path, _| shown.contains(path));
-        if self.panes.len() != before {
-            session::save(PANES_KEY, &self.panes);
-        }
-    }
-
-    /// Put the open files in the catalog: the viewer's, and those in panes.
-    /// Only when they changed (never from `render`: publishing re-renders).
-    fn publish(&mut self) {
-        let mut paths: Vec<String> = self.view.open.as_deref().and_then(|rel| self.absolute(rel)).into_iter().collect();
-        for path in self.panes.keys() {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
-        if paths == self.published {
-            return;
-        }
-        let entries: Vec<CatalogEntry> = paths
-            .iter()
-            .map(|path| {
-                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-                CatalogEntry {
-                    reference: Ref::file(path.clone()).as_string(),
-                    title: name.to_owned(),
-                    icon: Some("file".into()),
-                    detail: Some(dir.to_owned()),
-                    busy: false,
-                    status: None,
-                }
-            })
-            .collect();
-        host::publish_catalog(&entries);
-        self.published = paths;
-    }
-
     fn header(&self) -> El {
         let name = self
             .root
@@ -1154,7 +858,8 @@ impl Files {
         ));
         if !dir {
             menu = menu.child(menu_item("Open containing folder", false, action("open-folder-of", path)));
-            menu = menu.child(menu_item("Open in a pane", false, action("open-in-pane", path)));
+            menu = menu.child(menu_item("Open in a new pane", false, action("open-in-pane", path)));
+            menu = menu.child(menu_item("Open in a new tab", false, action("open-in-tab", path)));
         }
         if !self.filter.is_empty() {
             menu = menu.child(menu_item("Show in tree", false, action("reveal", path)));
@@ -1195,7 +900,7 @@ impl Files {
         }
         self.timer_seq += 1;
         let token = format!("refresh:{}", self.timer_seq);
-        let indexing = self.info.as_ref().is_some_and(|i| !i.done) || (self.files.is_empty() && self.fetches < 40);
+        let indexing = self.files.is_empty() && self.fetches < 40;
         host::set_timer(if indexing { FAST_TICK_MS } else { TICK_MS }, &token);
         self.timer = Some(token);
     }
@@ -1397,44 +1102,6 @@ fn file_url(path: &str) -> String {
 
 // ---- Small pieces ---------------------------------------------------------------
 
-fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
-    div()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .gap(10.)
-        .pt(32.)
-        .px(16.)
-        .text_color("text-faint")
-        .child(sel_text(message.to_owned()).text_center())
-        .when_some(button_action, |d, (label, act)| d.child(button(label).on_click(act)))
-}
-
-/// "1.4 MB", in powers of 1000 like Finder.
-fn format_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1000. && unit + 1 < UNITS.len() {
-        value /= 1000.;
-        unit += 1;
-    }
-    if unit == 0 { format!("{n} bytes") } else { format!("{value:.1} {}", UNITS[unit]) }
-}
-
-/// "12,345,678".
-fn group(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn empty_state(message: &str, offer_folder: bool) -> El {
     div()
         .flex_1()
@@ -1545,15 +1212,6 @@ mod tests {
         assert!(back.flat && !back.dir && back.ignored && !back.expanded && back.selected && back.menu);
         assert_eq!((back.depth, back.path), (3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
-    }
-
-    #[test]
-    fn formats_sizes_and_counts() {
-        assert_eq!(format_bytes(512), "512 bytes");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(1_929_090_000), "1.9 GB");
-        assert_eq!(group(12345678), "12,345,678");
-        assert_eq!(group(999), "999");
     }
 
     #[test]

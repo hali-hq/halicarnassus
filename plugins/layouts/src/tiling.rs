@@ -1498,6 +1498,22 @@ impl Tiling {
         true
     }
 
+    /// `show-instead` (the Files panel's click): show `new` in the pane
+    /// that shows `old`, so one pane follows what's picked, like a preview;
+    /// ⌘[ goes back to `old`. If `new` is shown already it's revealed, and
+    /// if nothing shows `old` it opens beside. Returns whether the tree
+    /// changed.
+    pub fn show_instead(&mut self, old: &str, new: &str) -> bool {
+        if self.showing(new).is_some() || self.hidden_tab_showing(new).is_some() {
+            return self.open(new, Placement::Auto);
+        }
+        let Some(id) = self.showing(old) else { return self.open(new, Placement::Beside) };
+        let Some(pane) = self.root.pane_mut(id) else { return false };
+        pane.navigate(new);
+        self.focus(id);
+        true
+    }
+
     /// A reference dropped on `pane`'s tab strip: a new tab showing it, at
     /// strip place `ix` (the end if none).
     fn drop_tab(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
@@ -4589,6 +4605,27 @@ mod tests {
         t.place("thread:y", Placement::Beside);
         assert_eq!(ids(&t).len(), 4);
         assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:y");
+    }
+
+    #[test]
+    fn show_instead_follows_one_pane() {
+        let mut t = Tiling::default();
+        t.focus(3);
+        // Nothing shows the old file: beside.
+        assert!(t.show_instead("file:/old.rs", "file:/a.rs"));
+        let preview = t.focused;
+        assert_eq!(ids(&t).len(), 3);
+        // The pane showing the old one takes the new one, even after
+        // another pane was used.
+        t.focus(3);
+        assert!(t.show_instead("file:/a.rs", "file:/b.rs"));
+        assert_eq!((t.focused, ids(&t).len()), (preview, 3));
+        assert_eq!(t.root.pane(preview).unwrap().show, "file:/b.rs");
+        assert_eq!(t.root.pane(preview).unwrap().back, vec!["file:/a.rs".to_owned()]);
+        // One shown already is just revealed.
+        t.focus(3);
+        assert!(t.show_instead("file:/zzz.rs", "file:/b.rs"));
+        assert_eq!((t.focused, ids(&t).len()), (preview, 3));
     }
 
     #[test]

@@ -1,0 +1,12 @@
+[package]
+name = "viewer"
+description = "Shows text files of any size, read-only"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

@@ -89,3 +89,10 @@ version = "0.1.0"
 dependencies = [
  "hal-sdk",
 ]
+
+[[package]]
+name = "viewer"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
