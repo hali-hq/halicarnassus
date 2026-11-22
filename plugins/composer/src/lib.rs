@@ -33,7 +33,7 @@ const ICONS_ONLY_BELOW: f32 = 270.;
 fn side_padding(width: f32) -> f32 {
     if width > 0. && width < 400. { 12. } else { 24. }
 }
-const PLACEHOLDER: &str = "@ for files, / for commands";
+const PLACEHOLDER: &str = "@ for files, / for commands, $ for skills";
 /// Completion candidates fetched per query.
 const MAX_ITEMS: usize = 50;
 /// Completion rows shown at once (the window follows the selection).
@@ -194,6 +194,8 @@ impl Menu {
 enum CompletionKind {
     File,
     Command,
+    /// `$name`: a skill, inserted as `/name` (how Claude Code runs one).
+    Skill,
 }
 
 struct CompletionItem {
@@ -238,7 +240,7 @@ fn input_id(thread: &str) -> String {
 impl Plugin for Composer {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Composer")
-            .description("Write messages to Claude: @files, /commands, images, model and mode")
+            .description("Write messages to Claude: @files, /commands, $skills, images, model and mode")
             .panel("composer", "Composer")
             .settings("settings", "Composer", "message")
             .setting("model", "Model for new threads", "default opus sonnet haiku")
@@ -264,6 +266,33 @@ impl Plugin for Composer {
 
     fn save_state(&self) -> Option<String> {
         util::save(self)
+    }
+
+    /// For other plugins (`call-plugin`) and `hal call composer …`; both
+    /// write into the active thread's composer and focus it:
+    /// - `insert <text>…`: the text at the cursor, spaced from the word before.
+    /// - `mention <path>…`: an `@mention` per file, relative to the thread's
+    ///   folder when it's inside it (absolute paths are best).
+    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
+        match method {
+            "insert" => {
+                let text = args.join(" ");
+                if text.is_empty() {
+                    return Err("Usage: insert <text>".into());
+                }
+                self.insert_at_cursor(&thread, &text);
+            }
+            "mention" => {
+                if args.is_empty() {
+                    return Err("Usage: mention <path>…".into());
+                }
+                self.mention_paths(&thread, &args);
+            }
+            _ => return Err(format!("The composer has no method \"{method}\"; it has insert and mention.")),
+        }
+        host::focus_input(&input_id(&thread));
+        Ok(format!("Added to the composer of thread {thread}."))
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -619,9 +648,8 @@ impl Composer {
 
     /// Dropped files: images become attachments, anything else an `@mention`.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
-        let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
         let st = self.threads.entry(thread.to_owned()).or_default();
-        let mut mentions = String::new();
+        let mut others = Vec::new();
         for path in paths {
             if is_image(&path) {
                 match host::import_attachment(&path) {
@@ -632,22 +660,39 @@ impl Composer {
                     Err(err) => host::log(&format!("couldn't attach {path}: {err}")),
                 }
             }
-            mentions.push_str(&mention(relative_to(&path, &cwd)));
+            others.push(path);
         }
-        if !mentions.is_empty() {
-            for m in mention::parse(&mentions) {
-                if let MentionKind::File(path) = m.kind {
-                    self.remember_file(absolute(&cwd, path));
-                }
-            }
-            let st = self.threads.entry(thread.to_owned()).or_default();
-            let mut at = st.cursor.min(st.text.len());
-            while !st.text.is_char_boundary(at) {
-                at -= 1;
-            }
-            host::replace_input_range(&input_id(thread), at as u32, at as u32, &mentions);
-        }
+        self.mention_paths(thread, &others);
         host::focus_input(&input_id(thread));
+    }
+
+    /// Insert an `@mention` of each path at the cursor, relative to the
+    /// thread's folder where it's inside it.
+    fn mention_paths(&mut self, thread: &str, paths: &[String]) {
+        let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+        let mentions: String = paths.iter().map(|path| mention(relative_to(path, &cwd))).collect();
+        if mentions.is_empty() {
+            return;
+        }
+        for m in mention::parse(&mentions) {
+            if let MentionKind::File(path) = m.kind {
+                self.remember_file(absolute(&cwd, path));
+            }
+        }
+        self.insert_at_cursor(thread, &mentions);
+    }
+
+    /// Insert `text` at the input's cursor, after a space if it would run
+    /// into the word before.
+    fn insert_at_cursor(&mut self, thread: &str, text: &str) {
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        let mut at = st.cursor.min(st.text.len());
+        while !st.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let glued = st.text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace());
+        let text = if glued && !text.starts_with(char::is_whitespace) { format!(" {text}") } else { text.to_owned() };
+        host::replace_input_range(&input_id(thread), at as u32, at as u32, &text);
     }
 
     // ---- Completion ------------------------------------------------------------------
@@ -805,8 +850,8 @@ impl Composer {
     }
 }
 
-/// Find an active `/command` (at the very start) or `@mention` ending at the
-/// cursor: (kind, start, end, query).
+/// Find an active `/command` (at the very start), `$skill` or `@mention`
+/// ending at the cursor: (kind, start, end, query).
 fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, String)> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
@@ -816,6 +861,13 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
         && !rest.contains(char::is_whitespace)
     {
         return Some((CompletionKind::Command, 0, cursor, rest.to_owned()));
+    }
+    // `$` starting the word being typed, and not a price like `$5`.
+    let word_start = before.char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    if let Some(query) = before[word_start..].strip_prefix('$')
+        && !query.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some((CompletionKind::Skill, word_start, cursor, query.to_owned()));
     }
     let at = before.rfind('@')?;
     let query = &before[at + 1..];
@@ -845,38 +897,35 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
             }
             items
         }
-        CompletionKind::Command => {
-            let commands = host::slash_commands(cwd);
-            let mut scored: Vec<(i32, &SlashCommand)> = commands
-                .iter()
-                .filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c)))
-                .collect();
-            // Prefix matches first, then by score.
-            scored.sort_by(|a, b| {
-                let pa = a.1.name.starts_with(query);
-                let pb = b.1.name.starts_with(query);
-                pb.cmp(&pa).then(b.0.cmp(&a.0)).then_with(|| a.1.name.cmp(&b.1.name))
-            });
-            scored
-                .into_iter()
-                .take(MAX_ITEMS)
-                .map(|(_, c)| {
-                    let detail = if c.argument_hint.is_empty() {
-                        c.description.clone()
-                    } else {
-                        format!("{}  {}", c.argument_hint, c.description)
-                    };
-                    CompletionItem {
-                        icon: "slash",
-                        thread: None,
-                        label: format!("/{}", c.name),
-                        detail,
-                        insert: format!("/{} ", c.name),
-                    }
-                })
-                .collect()
-        }
+        CompletionKind::Command => command_items(&host::slash_commands(cwd), query, "slash"),
+        CompletionKind::Skill => command_items(&host::skills(cwd), query, "sparkle"),
     }
+}
+
+/// Commands (or skills) matching `query`, each inserted as `/name `.
+fn command_items(commands: &[SlashCommand], query: &str, icon: &'static str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, &SlashCommand)> = commands
+        .iter()
+        .filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c)))
+        .collect();
+    // Prefix matches first, then by score.
+    scored.sort_by(|a, b| {
+        let pa = a.1.name.starts_with(query);
+        let pb = b.1.name.starts_with(query);
+        pb.cmp(&pa).then(b.0.cmp(&a.0)).then_with(|| a.1.name.cmp(&b.1.name))
+    });
+    scored
+        .into_iter()
+        .take(MAX_ITEMS)
+        .map(|(_, c)| {
+            let detail = if c.argument_hint.is_empty() {
+                c.description.clone()
+            } else {
+                format!("{}  {}", c.argument_hint, c.description)
+            };
+            CompletionItem { icon, thread: None, label: format!("/{}", c.name), detail, insert: format!("/{} ", c.name) }
+        })
+        .collect()
 }
 
 /// Other threads whose title matches `query` (most recently updated first).
@@ -1452,6 +1501,7 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
         CompletionKind::File if c.items.iter().any(|i| i.thread.is_some()) => "Threads & files",
         CompletionKind::File => "Files",
         CompletionKind::Command => "Commands",
+        CompletionKind::Skill => "Skills",
     };
     let end = (c.top + VISIBLE_ITEMS).min(c.items.len());
     let above = c.top;
@@ -1974,6 +2024,12 @@ mod tests {
         assert_eq!(d("mail a@b.com", 12), None);
         assert_eq!(d("@", 1), Some((true, 0, 1, String::new())));
         assert_eq!(d("@done then", 10), None);
+        let skill = |t: &str, c| detect(t, c).filter(|(k, ..)| *k == CompletionKind::Skill).map(|(_, s, e, q)| (s, e, q));
+        assert_eq!(skill("$", 1), Some((0, 1, String::new())));
+        assert_eq!(skill("use $data", 9), Some((4, 9, "data".into())));
+        assert_eq!(skill("costs $5", 8), None);
+        assert_eq!(skill("a$b", 3), None);
+        assert_eq!(skill("$run now", 8), None);
     }
 
     #[test]

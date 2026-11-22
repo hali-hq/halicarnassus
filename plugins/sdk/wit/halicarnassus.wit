@@ -1190,6 +1190,9 @@ interface host {
     models: func() -> list<model-info>;
     cli-version: func() -> option<string>;
     slash-commands: func(cwd: string) -> list<slash-command>;
+    /// The slash commands that are skills (user, project, plugin and bundled
+    /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
+    skills: func(cwd: string) -> list<slash-command>;
     /// Fuzzy file search in a project (respects .gitignore). Relative paths.
     search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
     /// Unix seconds.
@@ -1405,6 +1408,17 @@ interface host {
     capture-keys: func(on: bool);
     commands: func() -> list<command-ref>;
     run-command: func(id: string);
+    /// Call another plugin's `call` export, as `hal call <plugin> <method>
+    /// [args…]` would, right after your call returns: e.g.
+    /// `call-plugin("hal.composer", "mention", [path])`. `plugin` is an id
+    /// or its last dot-separated part. The callee sees no `thread` and the
+    /// active thread's folder as `cwd` (empty when no thread is active), so a
+    /// project's plugin answers only while a thread in its project is active.
+    /// Its answer isn't returned; a failure (no such plugin, an error) goes
+    /// to the app's log under your id. The callee runs with its own
+    /// capabilities and can't tell your call from `hal call`, so a `call`
+    /// method should only do what it would do for Claude or the user.
+    call-plugin: func(plugin: string, method: string, args: list<string>);
     plugins: func() -> list<plugin-status>;
     reload-plugin: func(id: string);
     set-plugin-enabled: func(id: string, enabled: bool);

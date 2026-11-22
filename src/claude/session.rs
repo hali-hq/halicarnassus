@@ -578,10 +578,14 @@ pub struct InitInfo {
     pub models: Vec<protocol::ModelInfo>,
     pub commands: Vec<protocol::CommandInfo>,
     pub version: Option<String>,
+    /// The commands that are skills. Read with `reload_skills`, since only a
+    /// turn's `system/init` lists them otherwise; empty if the CLI didn't say.
+    pub skills: Vec<String>,
 }
 
-/// Start the CLI in `cwd` just long enough to read its `initialize` response
-/// (models, slash commands, version). No API request is made. Blocking.
+/// Start the CLI in `cwd` just long enough to read its `initialize` and
+/// `reload_skills` responses (models, slash commands, skills, version). No
+/// API request is made. Blocking.
 pub fn probe(cwd: &Path) -> Result<InitInfo> {
     let bin = find_claude_binary().context("claude CLI not found")?;
     let mut command = Command::new(bin);
@@ -602,35 +606,57 @@ pub fn probe(cwd: &Path) -> Result<InitInfo> {
         .spawn()?;
     let mut stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
-    let request = protocol::control_request("probe", json!({ "subtype": "initialize" }));
-    writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+    for (id, subtype) in [("probe", "initialize"), ("probe-skills", "reload_skills")] {
+        let request = protocol::control_request(id, json!({ "subtype": subtype }));
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+    }
     stdin.flush()?;
 
     // Read on a helper thread so a wedged CLI can't hang us forever.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(ClaudeEvent::Initialized {
-                models,
-                commands,
-                version,
-            }) = protocol::parse_line(&line)
-            {
-                let _ = tx.send(InitInfo {
-                    models,
-                    commands,
-                    version,
-                });
+            let event = match protocol::parse_line(&line) {
+                Some(event @ (ClaudeEvent::Initialized { .. } | ClaudeEvent::Skills(_))) => event,
+                // A CLI without `reload_skills`: no skills, the rest is fine.
+                Some(ClaudeEvent::ControlError { request_id, .. }) if request_id == "probe-skills" => {
+                    ClaudeEvent::Skills(Vec::new())
+                }
+                _ => continue,
+            };
+            if tx.send(event).is_err() {
                 return;
             }
         }
     });
-    let result = rx.recv_timeout(std::time::Duration::from_secs(20));
+    let mut init = None;
+    let mut skills = None;
+    let mut deadline = std::time::Instant::now() + PROBE_WAIT;
+    while init.is_none() || skills.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(ClaudeEvent::Initialized { models, commands, version }) => {
+                init = Some(InitInfo { models, commands, version, skills: Vec::new() });
+                // Skills are a bonus: once the rest is in, wait a moment more, not the lot.
+                deadline = deadline.min(std::time::Instant::now() + PROBE_SKILLS_WAIT);
+            }
+            Ok(ClaudeEvent::Skills(names)) => skills = Some(names),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    result.map_err(|_| anyhow!("timed out waiting for the CLI to initialize"))
+    let mut info = init.context("timed out waiting for the CLI to initialize")?;
+    info.skills = skills.unwrap_or_default();
+    Ok(info)
 }
+
+/// How long `probe` waits for the CLI's `initialize` response.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How much longer `probe` waits for skills once `initialize` has answered.
+const PROBE_SKILLS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Model that names threads: small and quick, pinned exactly.
 const TITLE_MODEL: &str = "claude-haiku-5-5";

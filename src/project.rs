@@ -1,5 +1,5 @@
 //! Per-project context for the composer: a file index for `@` mentions and
-//! the CLI's slash commands for `/` completion.
+//! the CLI's slash commands for `/` completion, and which of them are skills.
 
 use std::{
     collections::HashMap,
@@ -23,6 +23,8 @@ pub struct ProjectInfo {
     /// Paths relative to the project root, `/`-separated.
     pub files: Arc<Vec<String>>,
     pub commands: Vec<CommandInfo>,
+    /// The names of the commands that are skills.
+    pub skills: Vec<String>,
     indexed_at: Option<Instant>,
     indexing: bool,
     probed: bool,
@@ -93,7 +95,13 @@ pub fn ensure(path: &Path, cx: &mut App) {
             let Ok(init) = task.await else { return };
             cx.update(|cx| {
                 cx.update_global::<Projects, _>(|projects, _| {
-                    projects.0.entry(root).or_default().commands = init.commands;
+                    let info = projects.0.entry(root).or_default();
+                    info.commands = init.commands;
+                    // A live session's `system/init` may have said already,
+                    // and knows its plugins' skills too.
+                    if info.skills.is_empty() {
+                        info.skills = init.skills;
+                    }
                 });
                 if cx
                     .try_global::<ModelCatalog>()
@@ -135,6 +143,29 @@ pub fn set_commands(path: &Path, commands: Vec<CommandInfo>, cx: &mut App) {
     let info = cx.default_global::<Projects>().0.entry(path.to_owned()).or_default();
     info.commands = commands;
     info.probed = true;
+}
+
+/// Update which commands are skills from a live session's `system/init`.
+pub fn set_skills(path: &Path, skills: Vec<String>, cx: &mut App) {
+    if skills.is_empty() || info(path, cx).is_some_and(|info| info.skills == skills) {
+        return;
+    }
+    cx.default_global::<Projects>().0.entry(path.to_owned()).or_default().skills = skills;
+}
+
+/// The project's skills as commands, in the CLI's order. A skill the command
+/// list doesn't have (yet) comes with only its name.
+pub fn skill_commands(info: &ProjectInfo) -> Vec<CommandInfo> {
+    info.skills
+        .iter()
+        .map(|name| {
+            info.commands.iter().find(|c| &c.name == name).cloned().unwrap_or_else(|| CommandInfo {
+                name: name.clone(),
+                description: String::new(),
+                argument_hint: String::new(),
+            })
+        })
+        .collect()
 }
 
 fn index_files(root: &Path) -> Vec<String> {

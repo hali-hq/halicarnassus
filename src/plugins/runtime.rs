@@ -98,6 +98,8 @@ pub enum Effect {
     SetModifierHint(Option<String>, u32),
     SetLayout(String),
     RunCommand(String),
+    /// `call-plugin`: (plugin, method, args).
+    CallPlugin(String, String, Vec<String>),
     ReloadPlugin(String),
     /// Replace the calling plugin's runtime theme overrides.
     SetTheme(Vec<(String, u32)>),

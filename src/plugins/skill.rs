@@ -471,6 +471,12 @@ or `Err` text is printed for Claude. Declare a skill in the manifest with
 session as `halicarnassus:<name>`, and only the description sits in context until it's used.
 Keep the description to when it applies.
 
+Plugins reach each other the same way: `host::call_plugin(plugin, method, args)` runs another
+plugin's `call` once yours returns (no `thread` in `caller`; `cwd` is the active thread's
+folder), and its answer isn't returned. The composer takes `insert <text>` and
+`mention <path>…`, which write into the active thread's composer, e.g.
+`host::call_plugin("hal.composer", "mention", &[path])`.
+
 ## Plugins in a project
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.

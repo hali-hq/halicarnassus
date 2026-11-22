@@ -158,16 +158,16 @@ impl Host for HostState {
         self.effects.push(Effect::EnsureProject(path.clone()));
         let cx = self.app();
         project::info(&path, cx)
-            .map(|info| {
-                info.commands
-                    .iter()
-                    .map(|c| t::SlashCommand {
-                        name: c.name.clone(),
-                        description: c.description.clone(),
-                        argument_hint: c.argument_hint.clone(),
-                    })
-                    .collect()
-            })
+            .map(|info| info.commands.iter().map(slash_command).collect())
+            .unwrap_or_default()
+    }
+
+    fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
+        let path = PathBuf::from(&cwd);
+        self.effects.push(Effect::EnsureProject(path.clone()));
+        let cx = self.app();
+        project::info(&path, cx)
+            .map(|info| project::skill_commands(info).iter().map(slash_command).collect())
             .unwrap_or_default()
     }
 
@@ -513,6 +513,9 @@ impl Host for HostState {
     fn run_command(&mut self, id: String) {
         self.effects.push(Effect::RunCommand(id));
     }
+    fn call_plugin(&mut self, plugin: String, method: String, args: Vec<String>) {
+        self.effects.push(Effect::CallPlugin(plugin, method, args));
+    }
     fn plugins(&mut self) -> Vec<t::PluginStatus> {
         let cx = self.app();
         cx.global::<PluginRegistry>().statuses(cx)
@@ -806,6 +809,14 @@ impl HostState {
 }
 
 // ---- Conversions ---------------------------------------------------------------------
+
+fn slash_command(c: &crate::claude::CommandInfo) -> t::SlashCommand {
+    t::SlashCommand {
+        name: c.name.clone(),
+        description: c.description.clone(),
+        argument_hint: c.argument_hint.clone(),
+    }
+}
 
 pub fn status(status: &ThreadStatus) -> t::ThreadStatus {
     match status {
