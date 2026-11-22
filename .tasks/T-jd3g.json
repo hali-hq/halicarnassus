@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "A host call that runs another plugin's `call` export (e.g. the orchestrator asks Tasks for ready issues and marks them done) instead of reading its files. Mind re-entrancy: a plugin calling itself, or one that's busy. Also wanted for \"Files panel: mention a file in the composer\".",
+  "id": "T-jd3g",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 3,
+  "status": "todo",
+  "title": "Plugin-to-plugin calls",
+  "updated": 1795311062
+}

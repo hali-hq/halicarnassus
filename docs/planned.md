@@ -24,9 +24,7 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
 ### Move planned.md into the task tracker
 The tracker (`.halicarnassus/plugins/tasks`, issues in `.tasks/`) is merged, and AGENTS.md now
 files new work there. What's left: move this file's items into `.tasks/` (`hal call tasks
-create`), then delete this file and its mention in AGENTS.md. Also
-open: comments are signed `you` or `thread:<id>`, which mean nothing on another machine;
-record the person (git `user.name`) and the thread's title.
+create`), then delete this file and its mention in AGENTS.md.
 
 ### A quit app's Claude sessions keep running, and the next launch resumes them twice
 Seen 2026-11-21 (thread "Threads API build plan"). The dev app (`target/release`, pid 11435)
@@ -172,26 +170,6 @@ if it's still blocked, the approach needs rethinking. A Claude Code update chang
 detail makes the hook silently fall back to the usual check.
 
 ## Ideas
-
-### Orchestrator plugin, and what the plugin system lacks for it
-Raised 2026-11-21 (thread "Local JSON Task Tracker Plugin"). One orchestrator Claude thread reads
-the task tracker, starts worker threads in worktrees, hears back from them, tells them what's
-next, and merges finished work in order; a panel draws agents, tasks and their links as a graph.
-Builds on the `tasks` branch (`hal call`, plugin skills, `start-thread`, file writing).
-Missing, most important first:
-- The `threads` capability, thread options and lineage, and thread events moved to In
-  progress ("Threads API for plugins").
-- **Deferred `call` replies.** `call` must answer within the 1.5 s budget; a worker asking
-  "what's next?" and waiting for the orchestrator needs the plugin to answer later
-  (`call-reply(token, result)`, with `hal` waiting). Report-and-stop works without it.
-- **Plugin-to-plugin calls** (orchestrator → tasks) instead of reading another plugin's files.
-  Also wanted by "Files panel: mention a file in the composer".
-- **Graphs.** A vector node (lines, polylines, béziers with arrowheads, rects, circles,
-  theme colors) and a pan/zoom canvas (scrolls both ways, scales). Boxes can be placed with
-  `absolute`, but nothing draws the edges. The usage plugin idea needs the same node.
-- **Notifications:** a toast or system notification when the orchestrator needs the user.
-- Not host work: `blocked-by` on tasks, git worktree and merge steps through the `process`
-  capability, layout (a layered DAG) in the plugin.
 
 ### Real glass behind the ⌘K palette and menus
 `backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native

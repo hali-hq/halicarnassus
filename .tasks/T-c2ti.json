@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "`call` must answer within the 1.5 s budget. Let a plugin answer later (`call-reply(token, result)`, with `hal` waiting), so a worker can ask the orchestrator \"what's next?\" and block. Optional: report-and-stop works without it.",
+  "id": "T-c2ti",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 4,
+  "status": "todo",
+  "title": "Deferred replies to hal call",
+  "updated": 1795311062
+}

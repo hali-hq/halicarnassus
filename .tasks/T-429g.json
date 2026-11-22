@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "Comments are signed `you` or `thread:<id>`, which mean nothing on another machine. Record the person (git user.name) and, for agents, the thread's title.",
+  "id": "T-429g",
+  "labels": [
+    "tasks"
+  ],
+  "priority": 3,
+  "status": "todo",
+  "title": "Tasks: comments name a person and the thread",
+  "updated": 1795311062
+}

@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "Merge finished workers' branches into main one at a time, in the main checkout. On a conflict, hand it to the orchestrator or a merger thread. Then remove the worktree, archive the worker, and mark the task done with a closing comment.",
+  "id": "T-icxf",
+  "labels": [
+    "orchestrator"
+  ],
+  "priority": 2,
+  "status": "todo",
+  "title": "Orchestrator: merge queue",
+  "updated": 1795311062
+}
