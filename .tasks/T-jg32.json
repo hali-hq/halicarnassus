@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795386970,
+      "by": "Paulius Imbrasas",
+      "text": "Background commands become the first section of the thread drawer (T-g19t): the header indicator and list described here live in that drawer, inside the conversation pane.",
+      "thread": "Thread Panes Unified View"
+    }
+  ],
   "created": 1795315790,
   "description": "A thread can leave work running in the background: Bash commands started with `run_in_background`, Monitors, background subagents (`Agent`, which runs in the background by default), and Workflows. Today that only shows up as the tool call that started it and, later, the notification when it ends. Nothing shows what is **still running** for a conversation.\n\n**Wanted:**\n- An indicator in the conversation header (e.g. \"2 running\") that opens a list of that thread's background tasks: what it is (command / agent description / monitor), when it started, status (running, done, failed, stopped), and how long it has run.\n- For each one: jump to the tool call that started it, see its latest output (tail of a background shell, the agent's progress), and **stop** it.\n- Also in the sidebar or thread list: a small marker on threads that have background work running even while the turn is idle, so \"idle\" doesn't look like \"nothing happening\".\n- Readable from `hal` too (e.g. `hal thread show <id>` lists them) so other threads and the orchestrator can see them. Related: T-lagp (orchestrator graph of agents and tasks).\n\n**To find out first:** what the Claude Code stream reports for these. Probably the start tool call plus its result (with the task/shell id), later task-notification messages when they finish, and possibly dedicated system events. Work out whether the host can track the set reliably from that stream (including after a restart in place or a resume), or needs to ask the CLI. Stopping maps to the CLI's own stop mechanism (TaskStop / killing the shell), not killing processes directly.",
   "id": "T-jg32",
@@ -11,5 +18,5 @@
   "size": "l",
   "status": "todo",
   "title": "See a conversation's running background tasks",
-  "updated": 1795316021
+  "updated": 1795386970
 }
