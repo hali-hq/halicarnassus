@@ -4,16 +4,24 @@
 //! answered with `{"ok": bool, "output": "..."}`. Connections are read on
 //! their own threads; commands run on the app's main thread like any other
 //! UI action, so `hal` sees and changes exactly what the window shows.
+//!
+//! A client that can pick a wait back up after the app restarts in place
+//! adds `"resume": true`. It may then get [`Progress`] lines before the
+//! reply: `{"waiting": "<thread id>", "output": "...", "timeout": secs|null}`
+//! when a command starts waiting on a thread. A reply with `"shutdown": true`
+//! means the app went away before the command finished.
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use futures::{
     StreamExt as _,
     channel::{mpsc, oneshot},
+    future::{self, Either},
 };
 use gpui::{App, AppContext as _, AsyncApp};
 
@@ -34,7 +42,31 @@ struct Request {
     cwd: PathBuf,
     /// The app thread whose Claude ran `hal` (`HAL_THREAD`), if any.
     thread: Option<String>,
+    progress: Progress,
     reply: oneshot::Sender<Reply>,
+}
+
+/// Lines a command sends its client before the reply, if the client asked
+/// for them (`"resume": true`); otherwise nothing.
+#[derive(Clone, Default)]
+pub(super) struct Progress(Option<mpsc::UnboundedSender<serde_json::Value>>);
+
+impl Progress {
+    /// About to wait on `thread`: if the connection drops now (the app
+    /// restarted in place), the client can reconnect and wait on it again,
+    /// for what's left of `timeout` (`None`: no limit). `output`: what the
+    /// command has to say so far, which the reply would have started with.
+    pub fn waiting(&self, thread: &str, output: &str, timeout: Option<Duration>) {
+        if let Some(tx) = &self.0 {
+            let line = serde_json::json!({
+                "waiting": thread,
+                "output": output,
+                "timeout": timeout.map(|t| t.as_secs()),
+            });
+            // The client hung up: nobody to tell.
+            let _ = tx.unbounded_send(line);
+        }
+    }
 }
 
 pub(super) struct Reply {
@@ -90,7 +122,7 @@ pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(request) = rx.next().await {
             cx.spawn(async move |cx| {
-                let reply = run(&request.args, &request.cwd, request.thread, cx).await;
+                let reply = run(&request.args, &request.cwd, request.thread, &request.progress, cx).await;
                 let _ = request.reply.send(reply);
             })
             .detach();
@@ -105,6 +137,8 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
     if BufReader::new(read).read_line(&mut line).is_err() {
         return;
     }
+    let mut stream = stream;
+    let mut shutdown = false;
     let reply = match serde_json::from_str::<serde_json::Value>(&line) {
         Ok(value) => {
             let args = value["args"]
@@ -118,26 +152,56 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
             let thread = value["thread"].as_str().map(str::to_owned);
             let (reply_tx, reply_rx) = oneshot::channel();
+            let (progress_tx, progress_rx) = if value["resume"].as_bool() == Some(true) {
+                let (tx, rx) = mpsc::unbounded();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             if tx
                 .unbounded_send(Request {
                     args,
                     cwd,
                     thread,
+                    progress: Progress(progress_tx),
                     reply: reply_tx,
                 })
                 .is_err()
             {
                 return;
             }
-            futures::executor::block_on(reply_rx)
-                .unwrap_or_else(|_| fail("The app is shutting down."))
+            match futures::executor::block_on(relay(&mut stream, progress_rx, reply_rx)) {
+                Ok(reply) => reply,
+                Err(oneshot::Canceled) => {
+                    shutdown = true;
+                    fail("The app is shutting down.")
+                }
+            }
         }
         Err(err) => fail(format!("Bad request: {err}")),
     };
-    let json = serde_json::json!({ "ok": reply.ok, "output": reply.output });
-    let mut stream = stream;
+    let json = serde_json::json!({ "ok": reply.ok, "output": reply.output, "shutdown": shutdown });
     let _ = writeln!(stream, "{json}");
     let _ = stream.flush();
+}
+
+/// Wait for the reply, passing progress lines on to the client meanwhile.
+async fn relay(
+    stream: &mut UnixStream,
+    mut progress: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
+    mut reply: oneshot::Receiver<Reply>,
+) -> Result<Reply, oneshot::Canceled> {
+    while let Some(lines) = progress.as_mut() {
+        match future::select(lines.next(), &mut reply).await {
+            Either::Left((Some(line), _)) => {
+                // A client that's gone finds out from the reply's write too.
+                let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
+            }
+            Either::Left((None, _)) => progress = None,
+            Either::Right((reply, _)) => return reply,
+        }
+    }
+    reply.await
 }
 
 const HELP: &str = "\
@@ -233,7 +297,7 @@ fn check_options(command: &str, args: &[String]) -> Option<Reply> {
     None
 }
 
-async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut AsyncApp) -> Reply {
+async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     if let Some((command, rest)) = args.split_first()
         && let Some(reply) = check_options(command, rest)
     {
@@ -253,7 +317,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
-        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), cx).await,
+        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
         }

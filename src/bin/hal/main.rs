@@ -2,7 +2,9 @@
 //! Claude thread inside it (the `halicarnassus:ui-plugins` skill teaches it).
 //!
 //! It's a thin client: it sends its arguments to the app's socket and prints
-//! the reply. `hal help` lists the commands.
+//! the reply. `hal help` lists the commands. One thing it does itself: when
+//! the app restarts in place while it's waiting on a thread (`thread wait`,
+//! `--wait`), it reconnects and waits again.
 
 #[path = "../../locations.rs"]
 mod locations;
@@ -13,7 +15,13 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::ExitCode,
+    time::{Duration, Instant},
 };
+
+/// How long to keep trying to reach the app again after it went away
+/// mid-wait: a restart in place takes a few seconds, a slow one longer.
+const RECONNECT_FOR: Duration = Duration::from_secs(120);
+const RECONNECT_EVERY: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,34 +49,112 @@ fn main() -> ExitCode {
 }
 
 /// Send `args` to the app and return its reply: whether it succeeded, and
-/// what it said. `Err` if it couldn't be reached.
+/// what it said. `Err` if it couldn't be reached, or went away before it
+/// replied. A wait on a thread (`thread wait`, `--wait`) that loses the app
+/// (it restarted in place) waits again once it's back.
 pub fn ask(args: &[String]) -> Result<(bool, String), String> {
+    let mut request = args.to_vec();
+    // The wait in progress: its thread, its deadline (`None`: no limit), and
+    // what the command had said before it (the reply starts with that).
+    let mut waiting: Option<(String, Option<Instant>, String)> = None;
+    // When the app went away, while we try to reach it again.
+    let mut lost: Option<(Instant, String)> = None;
+    loop {
+        let why = match exchange(&request) {
+            Exchange::Replied { ok, output } => {
+                let before = waiting.as_ref().filter(|_| request != args).map(|(_, _, before)| before.as_str());
+                return Ok(match before {
+                    Some(before) if !before.is_empty() => (ok, format!("{before}\n{output}")),
+                    _ => (ok, output),
+                });
+            }
+            Exchange::Dropped { waiting: news, why } => {
+                if let Some((thread, timeout, output)) = news {
+                    let deadline = timeout.map(|t| Instant::now() + t);
+                    // Only the first command's words come first in the reply.
+                    let before = waiting.take().map_or(output, |(_, _, before)| before);
+                    waiting = Some((thread, deadline, before));
+                    lost = None;
+                }
+                why
+            }
+            Exchange::Unreachable(why) if waiting.is_some() => why,
+            Exchange::Unreachable(why) => return Err(why),
+        };
+        let Some((thread, deadline, _)) = &waiting else {
+            return Err(format!("Halicarnassus went away before replying ({why})."));
+        };
+        // Why it went away, as first seen (later tries just find nothing there).
+        let (since, first) = lost.get_or_insert_with(|| (Instant::now(), why));
+        if since.elapsed() > RECONNECT_FOR {
+            return Err(format!(
+                "Lost Halicarnassus while waiting on thread {thread} ({first}), and it didn't come back \
+                 within {} s. The thread may still be working: `hal thread wait {thread}`.",
+                RECONNECT_FOR.as_secs()
+            ));
+        }
+        std::thread::sleep(RECONNECT_EVERY);
+        // What's left of the time limit; at least a second, so the wait
+        // reports where the thread is rather than failing to parse.
+        let timeout = deadline.map_or(0, |d| d.saturating_duration_since(Instant::now()).as_secs().max(1));
+        request = ["thread", "wait", thread, "--timeout", &timeout.to_string()].map(str::to_owned).to_vec();
+    }
+}
+
+/// How one request went.
+enum Exchange {
+    Replied { ok: bool, output: String },
+    /// Connected, but the app went away before replying (it said it's
+    /// shutting down, or the connection closed). `waiting`: it had started
+    /// waiting on this thread, with this time limit, having said this.
+    Dropped { waiting: Option<(String, Option<Duration>, String)>, why: String },
+    /// Nothing is listening.
+    Unreachable(String),
+}
+
+fn exchange(args: &[String]) -> Exchange {
     // An explicit data dir names an instance (a test one, usually), so it wins
     // over the `HAL_SOCKET` a thread inherits from the app it runs in.
     let socket = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
         (None, Some(socket)) => PathBuf::from(socket),
         _ => locations::socket_path(&locations::data_dir()),
     };
-    let mut stream = UnixStream::connect(&socket).map_err(|err| {
-        format!(
-            "Halicarnassus isn't running (nothing is listening on {}: {err}). Open the app and try \
-             again.",
-            socket.display()
-        )
-    })?;
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(err) => {
+            return Exchange::Unreachable(format!(
+                "Halicarnassus isn't running (nothing is listening on {}: {err}). Open the app and try \
+                 again.",
+                socket.display()
+            ));
+        }
+    };
     let cwd = std::env::current_dir().unwrap_or_default();
     // Set in each thread's Claude session, so plugins know who's calling.
     let thread = std::env::var("HAL_THREAD").ok();
-    let request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread });
-    writeln!(stream, "{request}")
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("Couldn't talk to Halicarnassus: {err}"))?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|err| format!("Couldn't read Halicarnassus's reply: {err}"))?;
-    let reply: serde_json::Value = serde_json::from_str(&line)
-        .map_err(|_| "Halicarnassus closed the connection without replying.".to_owned())?;
-    let output = reply["output"].as_str().unwrap_or_default().trim_end().to_owned();
-    Ok((reply["ok"].as_bool().unwrap_or(false), output))
+    // `resume`: tell us when a wait starts, so we can pick it back up.
+    let request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread, "resume": true });
+    if let Err(err) = writeln!(stream, "{request}").and_then(|()| stream.flush()) {
+        return Exchange::Dropped { waiting: None, why: format!("couldn't talk to it: {err}") };
+    }
+    let mut waiting = None;
+    for line in BufReader::new(stream).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => return Exchange::Dropped { waiting, why: format!("couldn't read its reply: {err}") },
+        };
+        let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if let Some(thread) = reply["waiting"].as_str() {
+            let timeout = reply["timeout"].as_u64().map(Duration::from_secs);
+            let output = reply["output"].as_str().unwrap_or_default().to_owned();
+            waiting = Some((thread.to_owned(), timeout, output));
+            continue;
+        }
+        let output = reply["output"].as_str().unwrap_or_default().trim_end().to_owned();
+        if reply["shutdown"].as_bool() == Some(true) {
+            return Exchange::Dropped { waiting, why: output };
+        }
+        return Exchange::Replied { ok: reply["ok"].as_bool().unwrap_or(false), output };
+    }
+    Exchange::Dropped { waiting, why: "it closed the connection without replying".to_owned() }
 }

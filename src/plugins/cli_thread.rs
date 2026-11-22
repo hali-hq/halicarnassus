@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{App, AsyncApp, Entity};
 
-use super::cli::{Reply, fail, ok};
+use super::cli::{Progress, Reply, fail, ok};
 use crate::{
     app_state,
     claude::PermissionMode,
@@ -62,9 +62,9 @@ fn usage(sub: Option<&str>) -> String {
     let Some(lines) = super::cli::usage(HELP, &format!("hal thread {sub}")) else {
         return HELP.to_owned();
     };
-    match HELP.find("  <id> is ") {
-        Some(ix) if lines.lines().next().is_some_and(|first| first.contains("<id>")) => {
-            format!("{lines}\n{}", &HELP[ix..])
+    match HELP.find("  <id> is ").and_then(|ix| HELP.get(ix..)) {
+        Some(note) if lines.lines().next().is_some_and(|first| first.contains("<id>")) => {
+            format!("{lines}\n{note}")
         }
         _ => lines,
     }
@@ -74,7 +74,9 @@ fn usage(sub: Option<&str>) -> String {
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
 /// `caller`: the app thread whose Claude ran `hal`, if any.
-pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+/// `progress`: told when a command starts waiting on a thread, so a client
+/// that loses the app mid-wait can pick it back up.
+pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let sub = args.first().map(String::as_str);
     if matches!(sub, Some("-h" | "--help" | "help")) {
         return ok(HELP);
@@ -130,8 +132,8 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut Asy
                 ok(format!("Deleted {id}."))
             })
         }
-        Some("new") => new(&mut opts, cwd, caller, cx).await,
-        Some("send") => send(&mut opts, cx).await,
+        Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
+        Some("send") => send(&mut opts, progress, cx).await,
         Some("fork") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
             cx.update(|cx| {
@@ -170,7 +172,11 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut Asy
         Some("wait") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread wait <id>`") };
             match cx.update(|cx| find(&id, cx)) {
-                Ok(thread) => wait(&thread, opts.timeout(), cx).await,
+                Ok(thread) => {
+                    let id = cx.update(|cx| thread.read(cx).id.clone());
+                    progress.waiting(&id, "", opts.timeout());
+                    wait(&thread, opts.timeout(), cx).await
+                }
                 Err(err) => fail(err),
             }
         }
@@ -433,7 +439,7 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
     ok(rows.join("\n"))
 }
 
-async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let dir = match dir.canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
@@ -504,13 +510,14 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut Asyn
     }
     let header = format!("Started thread {id} in {}.", dir.display());
     if opts.wait && !prompt.trim().is_empty() {
+        progress.waiting(&id, &header, opts.timeout());
         let reply = wait(&thread, opts.timeout(), cx).await;
         return Reply { output: format!("{header}\n{}", reply.output), ..reply };
     }
     ok(header)
 }
 
-async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
+async fn send(opts: &mut Options, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread send <id> <text…>`") };
     let text = opts.text();
     if text.trim().is_empty() {
@@ -539,8 +546,10 @@ async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
     });
     match result {
         Ok(id) if opts.wait => {
+            let header = format!("Sent to {id}.");
+            progress.waiting(&id, &header, opts.timeout());
             let reply = wait(&thread, opts.timeout(), cx).await;
-            Reply { output: format!("Sent to {id}.\n{}", reply.output), ..reply }
+            Reply { output: format!("{header}\n{}", reply.output), ..reply }
         }
         Ok(id) => ok(format!("Sent to {id}.")),
         Err(err) => fail(err),
