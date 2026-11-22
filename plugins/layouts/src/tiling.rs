@@ -28,6 +28,9 @@ use hal_sdk::{
 use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
+/// The terminal plugin's tabbed panel, and the file tree, for the presets.
+const TERMINAL: &str = "panel:hal.terminal/terminal";
+const FILES: &str = "panel:hal.files/files";
 const HEADER: &str = "hal.conversation/header";
 /// Panels that only make sense as part of a conversation pane.
 const CONVERSATION_PARTS: [&str; 4] =
@@ -127,6 +130,9 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
+    /// A pane a preset put the terminal panel in, waiting for the terminal
+    /// it asked for: the next `terminal:` opened goes there instead.
+    awaiting_terminal: Option<u32>,
     /// Where ⌘P's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
@@ -190,6 +196,7 @@ impl Default for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
+            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
@@ -426,6 +433,76 @@ impl Tile {
     }
 }
 
+impl Tile {
+    /// How many panes the tile has in a row along `axis`, where it has most:
+    /// side by side for `Horizontal`, stacked for `Vertical`.
+    fn across(&self, along: Axis) -> usize {
+        match self {
+            Tile::Pane(_) => 1,
+            Tile::Split { axis, children, .. } if *axis == along => children.iter().map(|c| c.across(along)).sum(),
+            Tile::Split { children, .. } => children.iter().map(|c| c.across(along)).max().unwrap_or(1),
+        }
+    }
+
+    /// See [`Tiling::equalize`]: each child of a split gets room in
+    /// proportion to how many panes it has in a row along the split, but
+    /// the sidebar keeps its share. Returns whether a size changed.
+    fn equalize(&mut self) -> bool {
+        let Tile::Split { axis, sizes, children, .. } = self else {
+            return false;
+        };
+        let fixed = |c: &Tile| matches!(c, Tile::Pane(p) if p.show == SIDEBAR);
+        let kept: f32 = children.iter().zip(sizes.iter()).filter(|(c, _)| fixed(c)).map(|(_, s)| s).sum();
+        let weight: usize = children.iter().filter(|c| !fixed(c)).map(|c| c.across(*axis)).sum();
+        let mut changed = false;
+        if weight > 0 {
+            let room = (1. - kept).max(0.);
+            for (child, share) in children.iter().zip(sizes.iter_mut()) {
+                if !fixed(child) {
+                    let new = room * child.across(*axis) as f32 / weight as f32;
+                    changed |= (new - *share).abs() > 1e-4;
+                    *share = new;
+                }
+            }
+        }
+        children.iter_mut().fold(changed, |changed, c| c.equalize() | changed)
+    }
+
+    /// See [`Tiling::flip_split`]: turn the split that holds `pane` the
+    /// other way. In a split with the sidebar, the panes other than the
+    /// sidebar are grouped in a split of the other direction instead, so the
+    /// sidebar stays put. Returns whether anything turned.
+    fn flip_around(&mut self, pane: u32, next_id: &mut u32) -> bool {
+        let Tile::Split { axis, sizes, children, .. } = self else {
+            return false;
+        };
+        if !children.iter().any(|c| matches!(c, Tile::Pane(p) if p.id == pane)) {
+            return children.iter_mut().any(|c| c.flip_around(pane, next_id));
+        }
+        let other = match axis {
+            Axis::Horizontal => Axis::Vertical,
+            Axis::Vertical => Axis::Horizontal,
+        };
+        let Some(sidebar) = children.iter().position(|c| matches!(c, Tile::Pane(p) if p.show == SIDEBAR)) else {
+            *axis = other;
+            return true;
+        };
+        if children.len() < 3 {
+            // The sidebar and the pane: nothing to turn.
+            return false;
+        }
+        let bar = children.remove(sidebar);
+        let bar_share = sizes.remove(sidebar);
+        let id = *next_id;
+        *next_id += 1;
+        let group = Tile::Split { id, axis: other, sizes: normalized(sizes), children: std::mem::take(children) };
+        let (s, c) = if sidebar == 0 { (vec![bar_share, 1. - bar_share], vec![bar, group]) } else { (vec![1. - bar_share, bar_share], vec![group, bar]) };
+        *sizes = s;
+        *children = c;
+        true
+    }
+}
+
 fn beside(old: Tile, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) -> Tile {
     let id = *next_id;
     *next_id += 1;
@@ -495,6 +572,31 @@ impl Spot {
                 true
             }
         }
+    }
+}
+
+/// A starting arrangement of the panes (Layout: … in ⌘K and the pane menu):
+/// see [`Tiling::arrange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    One,
+    SideBySide,
+    TerminalBelow,
+    FilesBeside,
+}
+
+impl Preset {
+    /// Each preset with its command name and its title in the pane menu
+    /// (⌘K's is "Layout: " and the title).
+    pub const ALL: [(Preset, &'static str, &'static str); 4] = [
+        (Preset::One, "preset-one", "One conversation"),
+        (Preset::SideBySide, "preset-side-by-side", "Two conversations side by side"),
+        (Preset::TerminalBelow, "preset-terminal-below", "Conversation with a terminal below"),
+        (Preset::FilesBeside, "preset-files-beside", "Conversation with Files beside"),
+    ];
+
+    pub fn from_command(name: &str) -> Option<Preset> {
+        Self::ALL.iter().find(|(_, n, _)| *n == name).map(|(p, ..)| *p)
     }
 }
 
@@ -676,6 +778,14 @@ impl Tiling {
     }
 
     fn place(&mut self, reference: &str, placement: Placement) -> bool {
+        // The terminal a preset asked for: into the pane it made for it.
+        if reference.starts_with("terminal:")
+            && let Some(id) = self.awaiting_terminal.take()
+            && let Some(pane) = self.root.pane_mut(id).filter(|p| p.show == TERMINAL)
+        {
+            pane.show = reference.to_owned();
+            return true;
+        }
         // Fixed panels (the sidebar, Files…) never take a content pane's place:
         // shown already, they're focused; the sidebar docks back on the left;
         // anything else gets a pane of its own beside. Picking one from a
@@ -1008,6 +1118,164 @@ impl Tiling {
 
     pub fn reset(&mut self) {
         *self = Tiling::default();
+    }
+
+    /// Layout: <preset>: arrange the panes as `preset` says, with the
+    /// threads and the active thread from the host (see [`Tiling::arrange`]),
+    /// and give the conversation the keyboard.
+    pub fn apply_preset(&mut self, preset: Preset) {
+        let mut threads = host::threads();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let threads: Vec<String> = threads.into_iter().map(|t| t.id).collect();
+        self.arrange(preset, host::active_thread().as_deref(), &threads);
+        if self.awaiting_terminal.is_some() {
+            host::run_command("hal.terminal/new-terminal");
+        }
+        focus_view_soon(self.focused);
+    }
+
+    /// Replace the panes with `preset`'s arrangement. The sidebar stays as
+    /// it is (shown at its width, or hidden). The conversation is the one
+    /// the pane commands act on shows, else one another pane shows, else
+    /// `active`, else the newest of `threads` (newest first); a second
+    /// conversation is the next of those, else an empty pane with its
+    /// picker. Panes that already show what the preset wants are kept, with
+    /// their history; the rest close (what they showed goes on running).
+    fn arrange(&mut self, preset: Preset, active: Option<&str>, threads: &[String]) {
+        self.drop_ghost();
+        self.menu = None;
+        self.query = None;
+        self.confirm_close = None;
+        self.awaiting_thread = None;
+        self.awaiting_terminal = None;
+        self.added = None;
+        self.flash = None;
+
+        let old = std::mem::replace(&mut self.root, Tile::Pane(Pane::new(0, "")));
+        let mut order = Vec::new();
+        old.pane_ids(&mut order);
+        // Panes in the order they were last used, then reading order.
+        let ids: Vec<u32> = self.recent.iter().copied().filter(|id| order.contains(id)).chain(order.iter().copied()).collect();
+        let first = self.command_pane_in(&old);
+        let shown_threads = std::iter::once(first).chain(ids.iter().copied()).filter_map(|id| {
+            old.pane(id)?.show.strip_prefix("thread:").filter(|t| !t.is_empty()).map(str::to_owned)
+        });
+        let mut conversations: Vec<String> = Vec::new();
+        for t in shown_threads.chain(active.map(str::to_owned)).chain(threads.iter().cloned()) {
+            if !conversations.contains(&t) {
+                conversations.push(t);
+            }
+        }
+
+        let mut taken: Vec<u32> = Vec::new();
+        let mut pane_for = |reference: &str, next_id: &mut u32| -> Pane {
+            let existing = ids.iter().find(|id| !taken.contains(id) && old.pane(**id).is_some_and(|p| p.show == reference));
+            match existing.and_then(|id| old.pane(*id)) {
+                Some(p) => {
+                    taken.push(p.id);
+                    p.clone()
+                }
+                None => {
+                    let pane = Pane::new(*next_id, reference);
+                    *next_id += 1;
+                    pane
+                }
+            }
+        };
+        let thread_ref = |ix: usize| conversations.get(ix).map(|t| Ref::thread(t).as_string());
+        let main = pane_for(&thread_ref(0).unwrap_or_else(|| "thread:".into()), &mut self.next_id);
+        let main_id = main.id;
+        let pair = |axis: Axis, sizes: Vec<f32>, a: Pane, b: Pane, next_id: &mut u32| {
+            let id = *next_id;
+            *next_id += 1;
+            Tile::Split { id, axis, sizes, children: vec![Tile::Pane(a), Tile::Pane(b)] }
+        };
+        let content = match preset {
+            Preset::One => Tile::Pane(main),
+            Preset::SideBySide => {
+                let second = match thread_ref(1) {
+                    Some(r) => pane_for(&r, &mut self.next_id),
+                    None => pane_for("", &mut self.next_id),
+                };
+                pair(Axis::Horizontal, vec![0.5, 0.5], main, second, &mut self.next_id)
+            }
+            Preset::TerminalBelow => {
+                // A terminal (or the tabbed panel) some pane shows already,
+                // else a new one, which arrives in this pane (see
+                // `awaiting_terminal`); the tabbed panel holds the place till then.
+                let shown = ids
+                    .iter()
+                    .filter_map(|id| old.pane(*id))
+                    .find(|p| p.show.starts_with("terminal:") || p.show == TERMINAL);
+                let terminal = pane_for(shown.map_or(TERMINAL, |p| p.show.as_str()), &mut self.next_id);
+                if shown.is_none() {
+                    self.awaiting_terminal = Some(terminal.id);
+                }
+                pair(Axis::Vertical, vec![0.7, 0.3], main, terminal, &mut self.next_id)
+            }
+            Preset::FilesBeside => {
+                let files = pane_for(FILES, &mut self.next_id);
+                pair(Axis::Horizontal, vec![0.72, 0.28], main, files, &mut self.next_id)
+            }
+        };
+        let sidebar = ids.iter().find_map(|id| old.pane(*id).filter(|p| p.show == SIDEBAR));
+        self.root = match sidebar {
+            Some(sidebar) => {
+                let share = old.extent(sidebar.id).map_or(SIDEBAR_SHARE, |(w, _)| w);
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut root = Tile::Split {
+                    id,
+                    axis: Axis::Horizontal,
+                    sizes: vec![share, 1. - share],
+                    children: vec![Tile::Pane(sidebar.clone()), content],
+                };
+                root.simplify();
+                root
+            }
+            None => content,
+        };
+        self.recent.clear();
+        self.focus(main_id);
+    }
+
+    /// [`Tiling::command_pane`] as it was in the tree `root`.
+    fn command_pane_in(&self, root: &Tile) -> u32 {
+        let usable = |id: &u32| root.pane(*id).is_some_and(|p| p.show != SIDEBAR);
+        let mut ids = Vec::new();
+        root.pane_ids(&mut ids);
+        Some(self.focused)
+            .filter(|id| ids.contains(id))
+            .into_iter()
+            .chain(self.recent.iter().copied())
+            .chain(ids.iter().copied())
+            .find(|id| ids.contains(id) && usable(id))
+            .unwrap_or(ids[0])
+    }
+
+    /// Layout: Equalize pane sizes: in every split, panes side by side (or
+    /// stacked) get the same room, counting nested panes: a column holding
+    /// two side by side gets twice the width of one holding one. The
+    /// sidebar keeps its width. Returns whether a size changed.
+    pub fn equalize(&mut self) -> bool {
+        self.flash = None;
+        self.added = None;
+        self.root.equalize()
+    }
+
+    /// Pane: Flip split: the panes beside the focused one (in its split)
+    /// go stacked if they were side by side, and side by side if they were
+    /// stacked. The sidebar stays docked on the left. Returns whether the
+    /// tree changed.
+    pub fn flip_split(&mut self) -> bool {
+        let pane = self.command_pane();
+        if !self.root.flip_around(pane, &mut self.next_id) {
+            return false;
+        }
+        self.root.simplify();
+        self.flash = None;
+        self.added = None;
+        true
     }
 
     /// A new, empty pane beside `target`: it shows the picker until you choose
@@ -1702,6 +1970,19 @@ impl Tiling {
             }
             ("tile-show", Some(id)) if !rest.is_empty() => self.show_in(id, rest),
             ("tile-new-thread", Some(id)) => self.new_thread_in(id),
+            ("tile-preset", Some(id)) => match Preset::from_command(rest) {
+                Some(preset) => {
+                    // Its conversation is the one in this pane.
+                    self.focus(id);
+                    self.apply_preset(preset);
+                    true
+                }
+                None => false,
+            },
+            ("tile-equalize", _) => {
+                self.menu = None;
+                self.equalize()
+            }
             _ => false,
         }
     }
@@ -2159,6 +2440,16 @@ impl Tiling {
                 .child(div().h(1.).my(4.).bg("border"))
                 .child(item("Close pane".into(), false, action("tile-close", id)));
         }
+        // The presets and Equalize, as in ⌘K.
+        menu = menu.child(div().h(1.).my(4.).bg("border")).child(
+            div().px(10.).pt(4.).pb(2.).text_xs().text_color("text-muted").child("Layout"),
+        );
+        for (_, name, title) in Preset::ALL {
+            menu = menu.child(item(title.into(), false, format!("tile-preset:{id}:{name}")));
+        }
+        if cx.panes > 1 {
+            menu = menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
+        }
         menu
     }
 }
@@ -2489,6 +2780,7 @@ impl Persist for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
+            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
@@ -3593,4 +3885,143 @@ mod tests {
         assert_eq!(ids(&t).len(), 3);
         assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:x");
     }
+
+    fn shows(t: &Tiling) -> Vec<String> {
+        ids(t).iter().map(|id| t.root.pane(*id).unwrap().show.clone()).collect()
+    }
+
+    fn arrangement_of(t: &Tiling) -> Arrangement {
+        t.root.arrangement()
+    }
+
+    #[test]
+    fn presets_arrange_the_conversation_and_keep_the_sidebar() {
+        let threads = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        // Sidebar · thread:c · a terminal, focus on c.
+        let mut t = Tiling::default();
+        t.root.pane_mut(3).unwrap().show = "thread:c".into();
+        t.root.pane_mut(3).unwrap().back.push("thread:old".into());
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, "terminal:7"), Axis::Vertical, false, &mut next);
+        t.next_id = next;
+        t.focus(3);
+
+        t.arrange(Preset::One, Some("a"), &threads);
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:c"]);
+        // The conversation's pane is kept, history and all, and focused.
+        assert_eq!(t.focused, 3);
+        assert_eq!(t.root.pane(3).unwrap().back, vec!["thread:old".to_owned()]);
+        assert!(near(t.root.extent(2).unwrap().0, 0.2));
+
+        t.arrange(Preset::SideBySide, Some("a"), &threads);
+        // The second: the active thread, since no other pane shows one.
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", "thread:a"]);
+        assert_eq!(arrangement_of(&t), Arrangement::Split(Axis::Horizontal, vec![
+            Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(ids(&t)[2]),
+        ]));
+        assert!(near(t.root.extent(3).unwrap().0, 0.4));
+
+        t.arrange(Preset::TerminalBelow, Some("a"), &threads);
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", TERMINAL]);
+        // The new terminal it asks for goes below, not in place of the conversation.
+        t.place("terminal:9", Placement::Beside);
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", "terminal:9"]);
+        assert_eq!(t.focused, 3);
+        let Arrangement::Split(Axis::Horizontal, kids) = arrangement_of(&t) else { panic!() };
+        assert!(matches!(&kids[1], Arrangement::Split(Axis::Vertical, _)));
+
+        t.arrange(Preset::FilesBeside, None, &threads);
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", FILES]);
+        assert_eq!(t.focused, 3);
+    }
+
+    #[test]
+    fn presets_reuse_a_shown_terminal_and_work_without_the_sidebar() {
+        let mut t = Tiling::default();
+        t.toggle_sidebar();
+        assert_eq!(ids(&t), vec![3]);
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, "terminal:7"), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.arrange(Preset::TerminalBelow, None, &[]);
+        // No thread anywhere: the pane stands for the active one.
+        assert_eq!(shows(&t), vec!["thread:", "terminal:7"]);
+        assert_eq!(ids(&t), vec![3, 10]);
+        // Nothing for a second conversation: an empty pane, picking.
+        t.arrange(Preset::SideBySide, None, &[]);
+        assert_eq!(shows(&t), vec!["thread:", ""]);
+        // The tabbed panel, shown already, is kept as it is: no new terminal.
+        let mut next = t.next_id;
+        let last = ids(&t)[1];
+        t.root.insert(last, Pane::new(next + 10, TERMINAL), Axis::Horizontal, false, &mut next);
+        t.next_id = next + 11;
+        t.arrange(Preset::TerminalBelow, None, &[]);
+        assert_eq!(shows(&t), vec!["thread:", TERMINAL]);
+        assert_eq!(t.awaiting_terminal, None);
+    }
+
+    #[test]
+    fn presets_take_the_second_conversation_from_another_pane() {
+        let mut t = Tiling::default();
+        t.root.pane_mut(3).unwrap().show = "thread:x".into();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, "thread:y"), Axis::Vertical, false, &mut next);
+        t.next_id = next;
+        t.focus(10);
+        t.arrange(Preset::SideBySide, Some("z"), &["z".into()]);
+        assert_eq!(shows(&t), vec![SIDEBAR, "thread:y", "thread:x"]);
+        assert_eq!(ids(&t), vec![2, 10, 3]);
+    }
+
+    #[test]
+    fn equalize_counts_nested_panes_and_keeps_the_sidebar() {
+        // Sidebar · a · (b over (c | d)).
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
+        t.root.insert(11, conv(12), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.root.set_sizes(1, &[0.25, 0.6, 0.15]);
+        assert!(t.equalize());
+        let w = |id| t.root.extent(id).unwrap().0;
+        let h = |id| t.root.extent(id).unwrap().1;
+        assert!(near(w(2), 0.25));
+        // a's column holds one pane across, the other two: a, c and d as wide.
+        assert!(near(w(3), 0.25) && near(w(11), 0.25) && near(w(12), 0.25));
+        assert!(near(w(10), 0.5));
+        assert!(near(h(10), 0.5) && near(h(11), 0.5));
+        // Already equal: nothing to do.
+        assert!(!t.equalize());
+    }
+
+    #[test]
+    fn flipping_turns_the_split_and_keeps_the_sidebar_docked() {
+        let mut t = Tiling::default();
+        // Sidebar and one pane: nothing to flip.
+        assert!(!t.flip_split());
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.focus(3);
+        // Sidebar · a · b → sidebar · (a over b).
+        assert!(t.flip_split());
+        assert_eq!(
+            arrangement_of(&t),
+            Arrangement::Split(Axis::Horizontal, vec![
+                Arrangement::Pane(2),
+                Arrangement::Split(Axis::Vertical, vec![Arrangement::Pane(3), Arrangement::Pane(10)]),
+            ])
+        );
+        assert!(near(t.root.extent(2).unwrap().0, 0.2));
+        assert!(near(t.root.extent(3).unwrap().1, 0.5));
+        // And back.
+        assert!(t.flip_split());
+        assert_eq!(
+            arrangement_of(&t),
+            Arrangement::Split(Axis::Horizontal, vec![Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(10)])
+        );
+        assert!(near(t.root.extent(3).unwrap().0, 0.4) && near(t.root.extent(2).unwrap().0, 0.2));
+    }
+
 }
