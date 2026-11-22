@@ -833,6 +833,9 @@ impl Host for HostState {
     fn set_file_view_language(&mut self, handle: u32, language: Option<String>) {
         self.effects.push(Effect::FileViewLanguage(handle, language));
     }
+    fn set_file_view_wrap(&mut self, handle: u32, wrap: bool) {
+        self.effects.push(Effect::FileViewWrap(handle, wrap));
+    }
     fn languages(&mut self) -> Vec<String> {
         crate::highlight::Language::all().into_iter().map(str::to_owned).collect()
     }
