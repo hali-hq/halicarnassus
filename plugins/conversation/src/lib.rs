@@ -1301,12 +1301,35 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
         None => "Open a folder to start a thread".to_owned(),
     };
     div()
+        .relative()
         .flex_col()
         .items_center()
         .gap(8.)
+        .child(aura())
         .child(icon("halicarnassus").size(88.))
         .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(div().text_sm().text_color("text-muted").child(subtitle))
+}
+
+/// How far the greeting's light reaches, and how bright it is in the middle.
+const AURA_RADIUS: f32 = 300.;
+const AURA_STRENGTH: f32 = 0.3;
+
+/// A soft light in the accent color behind the greeting, centered a little
+/// above the icon's middle, as if it were lit from above.
+fn aura() -> El {
+    let glow = icon("glow")
+        .flex_none()
+        .size(2. * AURA_RADIUS)
+        .text_color(faded("accent", AURA_STRENGTH));
+    div()
+        .absolute()
+        .top(30. - AURA_RADIUS)
+        .left(0.)
+        .right(0.)
+        .flex_row()
+        .justify_center()
+        .child(glow)
 }
 
 // ---- Header -----------------------------------------------------------------------

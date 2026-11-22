@@ -13,9 +13,10 @@
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
-//! fork, code, archive, unarchive, sliders, palette, git-branch. And
-//! `halicarnassus`, the app icon, drawn in its own colors (`text_color` doesn't
-//! tint it).
+//! fork, code, archive, unarchive, sliders, palette, git-branch. `glow` is a
+//! soft round light that fades out to its edge, for behind things: tint it
+//! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
+//! app icon, drawn in its own colors (`text_color` doesn't tint it).
 
 use crate::{
     Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Handler, InputSpec, Justify, Length,
