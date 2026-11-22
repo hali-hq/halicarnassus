@@ -202,7 +202,8 @@ fn skill_markdown(cx: &App) -> String {
             "`customize` on a built-in copies it into {user_dir}, where the copy replaces the \
              built-in. The app keeps the original it was copied from, to merge future updates. \
              The copy must keep the built-in's crate name and manifest id to count as a copy: \
-             change the id and it's a plugin of its own."
+             change the id and it's a plugin of its own. Otherwise every plugin needs an id of \
+             its own: one that declares an id another plugin already uses doesn't load."
         )
     };
     let socket = cli::socket_path().display().to_string();

@@ -200,6 +200,27 @@ impl PluginRegistry {
             .any(|e| e.origin == Origin::Builtin && e.key == key && e.id() == Some(id))
     }
 
+    /// The loaded plugin, other than crate `key` from `origin`, that already
+    /// holds manifest id `id`, if any. Storage, processes, saved state,
+    /// events, calls and views all go by id, so a second plugin with it
+    /// would share the first's state and never get its own events. Only the
+    /// user's copy of a built-in (same crate name and id) shares its id.
+    /// Whoever loaded first keeps it; at launch that's built-ins, then the
+    /// user's plugins, then projects' (`manager::find_plugins`' order).
+    pub fn id_holder(&self, id: &str, origin: Origin, key: &str) -> Option<&PluginEntry> {
+        let pair = |e: &PluginEntry| {
+            e.key == key
+                && matches!(
+                    (e.origin, origin),
+                    (Origin::Builtin, Origin::User) | (Origin::User, Origin::Builtin)
+                )
+        };
+        // A manifest means it loaded (`manager::swap_in` sets it with the instance).
+        self.entries
+            .iter()
+            .find(|e| e.id() == Some(id) && !(e.key == key && e.origin == origin) && !pair(e))
+    }
+
     /// The built-in `entry` is the user's copy of, for showing them as one
     /// plugin and merging updates: a plugin in the user's folder with the
     /// built-in's crate name and manifest id. A plugin there that only
@@ -1076,6 +1097,27 @@ pub(crate) mod tests {
             entries,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_id_is_held_by_one_plugin_or_a_builtin_and_its_copy() {
+        let r = registry(vec![
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("files", Origin::User, "hal.files"),
+            entry("notes", Origin::User, "me.notes"),
+        ]);
+        let holder = |id, origin, key| r.id_holder(id, origin, key).map(|e| (e.key.as_str(), e.origin));
+        // The built-in and the user's copy of it share the id, and a reload
+        // doesn't clash with itself.
+        assert_eq!(holder("hal.files", Origin::User, "files"), None);
+        assert_eq!(holder("hal.files", Origin::Builtin, "files"), None);
+        assert_eq!(holder("me.notes", Origin::User, "notes"), None);
+        // Anyone else declaring a held id is refused.
+        assert_eq!(holder("hal.files", Origin::Project, "files"), Some(("files", Origin::Builtin)));
+        assert_eq!(holder("hal.files", Origin::User, "mine"), Some(("files", Origin::Builtin)));
+        assert_eq!(holder("me.notes", Origin::Project, "tasks"), Some(("notes", Origin::User)));
+        // A free id is free.
+        assert_eq!(holder("me.other", Origin::Project, "other"), None);
     }
 
     #[test]
