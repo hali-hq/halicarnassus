@@ -49,6 +49,9 @@ pub struct PluginEntry {
     /// Theme overrides the running instance set with `set-theme`, on top of
     /// its manifest's. Cleared when it reloads.
     pub runtime_theme: Vec<(String, u32)>,
+    /// Keystrokes the running instance takes while one of its views has the
+    /// keyboard itself (`set-view-keys`). Cleared when it reloads.
+    pub view_keys: Vec<String>,
     /// Modification time of the `.wasm` this app last built from source.
     pub fresh_mtime: Option<std::time::SystemTime>,
     /// The build the running instance came from.
@@ -83,6 +86,7 @@ impl PluginEntry {
             built_mtime: None,
             loaded_mtime: None,
             runtime_theme: Vec::new(),
+            view_keys: Vec::new(),
             fresh_mtime: None,
             loaded: None,
             source_info: None,
@@ -741,6 +745,27 @@ pub fn broadcast(event: t::HostEvent, cx: &mut App) {
 }
 
 /// Run "<plugin-id>/<command>".
+/// Route a keystroke to the plugin whose view has the keyboard itself (not
+/// an input in it), if it asked for it with `set-view-keys`.
+pub fn intercept_view_key(key: &str, window: &gpui::Window, cx: &mut App) -> bool {
+    let Some((plugin, info)) = super::screen::focused_itself(window, cx) else {
+        return false;
+    };
+    let wants = cx
+        .global::<PluginRegistry>()
+        .entries
+        .iter()
+        .any(|e| e.id() == Some(plugin.as_str()) && e.view_keys.iter().any(|k| k == key));
+    if !wants {
+        return false;
+    }
+    let state = t::InputState { id: String::new(), text: String::new(), cursor: 0 };
+    let event = t::UiEvent::InputKey((state, key.to_owned()));
+    // Not from inside the keystroke: the plugin's effects may need the window.
+    cx.defer(move |cx| dispatch(&plugin, Some(&info), event, cx));
+    true
+}
+
 pub fn run_command(id: &str, cx: &mut App) {
     if let Some((plugin, name)) = split_qualified(id) {
         dispatch(plugin, None, t::UiEvent::Command(name.to_owned()), cx);
@@ -975,6 +1000,14 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::RemoveToolchain => super::toolchain::uninstall(cx),
             Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
             Effect::FocusView(view) => inputs::with_window(cx, |window, cx| super::screen::focus_view(view, window, cx)),
+            Effect::FocusViewItself(view) => {
+                inputs::with_window(cx, |window, cx| super::screen::focus_view_itself(view, window, cx));
+            }
+            Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.view_keys.clone_from(&keys);
+                }
+            }),
             Effect::SetInputText(id, text) => inputs::set_text(plugin_id, &id, &text, cx),
             Effect::ReplaceInputRange(id, start, end, text) => {
                 inputs::replace_range(plugin_id, &id, start as usize..end as usize, &text, cx)

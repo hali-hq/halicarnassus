@@ -371,6 +371,14 @@ impl Host for HostState {
         self.effects.push(Effect::FocusView(view));
     }
 
+    fn focus_view_itself(&mut self, view: u64) {
+        self.effects.push(Effect::FocusViewItself(view));
+    }
+
+    fn set_view_keys(&mut self, keys: Vec<String>) {
+        self.effects.push(Effect::SetViewKeys(keys));
+    }
+
     fn publish_catalog(&mut self, entries: Vec<t::CatalogEntry>) {
         self.effects.push(Effect::PublishCatalog(entries));
     }

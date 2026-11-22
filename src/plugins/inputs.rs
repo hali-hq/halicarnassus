@@ -243,6 +243,14 @@ pub fn focus(plugin: &str, id: &str, cx: &mut App) {
 }
 
 /// Focus the input the user typed in last (when typing lands elsewhere).
+/// Whether the input the user last typed in was drawn in the last frame.
+pub fn last_is_drawn(cx: &mut App) -> bool {
+    let Some((plugin, id)) = cx.default_global::<Inputs>().last_focused.clone() else {
+        return false;
+    };
+    entity(&plugin, &id, cx).is_some_and(|input| super::screen::is_drawn(&input.focus_handle(cx), cx))
+}
+
 pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {
     let (plugin, id) = cx.default_global::<Inputs>().last_focused.clone()?;
     let input = entity(&plugin, &id, cx)?;

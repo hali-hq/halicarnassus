@@ -89,7 +89,7 @@ fn main() {
                 focus,
                 ..Default::default()
             },
-            |_, cx| cx.new(plugins::root::Root::new),
+            |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
         )
         .expect("failed to open window");
         handoff::mark("window open");

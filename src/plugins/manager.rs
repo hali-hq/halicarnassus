@@ -791,6 +791,7 @@ fn swap_in(
             entry.error = None;
             // The new build sets its own (in `init`, applied below).
             entry.runtime_theme.clear();
+            entry.view_keys.clear();
         }
     });
     eprintln!("[plugins] loaded {plugin_id} ({key})");
