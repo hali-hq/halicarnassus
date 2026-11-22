@@ -285,10 +285,18 @@ impl Plugin for Composer {
             .child(self.composer(&thread, &info, view.width, pane_focused))
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         // Timers only touch transient state; everything else may change what
         // we persist.
         let persist = !matches!(event, UiEvent::Timer(_));
+        // Our input got the keyboard: its pane has focus, even when that came
+        // from `focus_input` rather than a click (no `focus-changed` then).
+        if let (UiEvent::InputFocus((_, true)), Some(view)) = (&event, view)
+            && let Some(pane) = pane_of(view.id)
+        {
+            self.focused_pane = Some(pane);
+            self.focus_loaded = true;
+        }
         self.on_event(event);
         if persist {
             session::save(SESSION_KEY, self);
@@ -848,14 +856,16 @@ fn thread_context(id: &str) -> Option<String> {
 }
 
 /// The pane `view` is in: its ancestor (or itself) mounted directly by the
-/// layout. None for views outside the layout (modals) or not on screen.
+/// layout. None for views outside the layout (modals), not on screen, or in
+/// the sidebar: like the tiling layout's accent, a click there doesn't move
+/// the focused pane.
 fn pane_of(view: u64) -> Option<u64> {
     let views = host::views();
     let mut at = views.iter().find(|v| v.id == view)?;
     loop {
         let parent = views.iter().find(|w| Some(w.id) == at.parent)?;
         if parent.slot == "layout" && parent.parent.is_none() {
-            return Some(at.id);
+            return (at.plugin != "hal.sidebar").then_some(at.id);
         }
         at = parent;
     }
