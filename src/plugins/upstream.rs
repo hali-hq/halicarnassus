@@ -473,6 +473,21 @@ pub fn hand_off(key: &str, ours_dir: &Path, builtin_dir: &Path) -> anyhow::Resul
     })
 }
 
+/// Move the base recorded for `key` into the backups folder (it no longer
+/// belongs to a copy of the built-in). Returns where it went, or None if
+/// there was none.
+pub fn set_base_aside(key: &str) -> std::io::Result<Option<PathBuf>> {
+    let base = base_dir(key);
+    if !base.exists() {
+        return Ok(None);
+    }
+    let backup = backups_dir().join(format!("{key}-{}", store::now_unix()));
+    std::fs::create_dir_all(&backup)?;
+    let dest = backup.join("base");
+    std::fs::rename(&base, &dest)?;
+    Ok(Some(dest))
+}
+
 /// Move a user copy (and its base) aside, so the built-in takes over again.
 /// Returns where the copy went.
 pub fn retire(key: &str, ours_dir: &Path) -> anyhow::Result<PathBuf> {

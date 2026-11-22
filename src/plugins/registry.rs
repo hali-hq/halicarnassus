@@ -18,7 +18,7 @@ use super::{
 };
 use crate::app_state;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
     /// Ships with the app (`plugins/` in the source tree).
     Builtin,
@@ -190,6 +190,71 @@ impl PluginRegistry {
         )
     }
 
+    /// Whether a plugin in the user's folder with crate `key` and manifest
+    /// `id` is the user's copy of a built-in: a built-in has that crate name
+    /// and that id (what Customize makes). Strict: both ids must be known.
+    /// Trust decisions use this (see `grants`).
+    pub fn copies_builtin(&self, id: &str, key: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.origin == Origin::Builtin && e.key == key && e.id() == Some(id))
+    }
+
+    /// The built-in `entry` is the user's copy of, for showing them as one
+    /// plugin and merging updates: a plugin in the user's folder with the
+    /// built-in's crate name and manifest id. A plugin there that only
+    /// shares the crate name (`user.terminal` in `plugins/terminal`) is a
+    /// plugin of its own. While either hasn't loaded (a copy that stopped
+    /// building after an update, say), a recorded base, which Customize
+    /// makes, says it's a copy.
+    pub fn builtin_of(&self, entry: &PluginEntry) -> Option<&PluginEntry> {
+        if entry.origin != Origin::User {
+            return None;
+        }
+        let builtin = self
+            .entries
+            .iter()
+            .find(|b| b.origin == Origin::Builtin && b.key == entry.key)?;
+        let copy = match (entry.id(), builtin.id()) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            _ => super::upstream::base_dir(&entry.key).exists(),
+        };
+        copy.then_some(builtin)
+    }
+
+    /// The user's copy of the built-in `builtin` (see [`Self::builtin_of`]).
+    pub fn copy_of(&self, builtin: &PluginEntry) -> Option<&PluginEntry> {
+        if builtin.origin != Origin::Builtin {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|e| e.origin == Origin::User && e.key == builtin.key)
+            .find(|e| self.builtin_of(e).is_some())
+    }
+
+    /// The plugin `id` names, for commands (`hal build`, `hal grant`,
+    /// Customize…): the plugin with that manifest id, else that crate name.
+    /// Of several: the user's copy of a built-in, then the built-in, then
+    /// another plugin of the user's, then a project's (those two may have
+    /// copied the id). A built-in's copy that hasn't loaded yet (so its id
+    /// is unknown) still stands for it.
+    pub fn named(&self, id: &str) -> Option<&PluginEntry> {
+        let rank = |e: &&PluginEntry| match e.origin {
+            Origin::User if self.builtin_of(e).is_some() => 0,
+            Origin::Builtin => 1,
+            Origin::User => 2,
+            Origin::Project => 3,
+        };
+        let found = (self
+            .entries
+            .iter()
+            .filter(|e| e.id() == Some(id))
+            .min_by_key(rank))
+        .or_else(|| self.entries.iter().filter(|e| e.key == id).min_by_key(rank))?;
+        Some(self.copy_of(found).unwrap_or(found))
+    }
+
     /// Every plugin id with a loaded instance, in load order.
     fn active_entries<'a>(&'a self, config: &'a UiConfig) -> impl Iterator<Item = &'a PluginEntry> {
         let mut seen = std::collections::HashSet::new();
@@ -312,11 +377,17 @@ impl PluginRegistry {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for first in &self.entries {
-            if !seen.insert(first.key.as_str()) {
+            if !seen.insert((first.key.as_str(), first.origin)) {
                 continue;
             }
-            let find = |origin| self.entries.iter().find(|e| e.key == first.key && e.origin == origin);
-            let (builtin, user) = (find(Origin::Builtin), find(Origin::User));
+            let (builtin, user) = match first.origin {
+                Origin::Builtin => (Some(first), self.copy_of(first)),
+                Origin::User => (self.builtin_of(first), Some(first)),
+                Origin::Project => (None, None),
+            };
+            for other in builtin.into_iter().chain(user) {
+                seen.insert((other.key.as_str(), other.origin));
+            }
             let paused = matches!((builtin, user), (Some(b), Some(u)) if u.instance.is_none() && b.running());
             // What runs (or tried to), and what Customize/errors refer to.
             let running = if paused { builtin } else { user.or(builtin) }.unwrap_or(first);
@@ -349,7 +420,7 @@ impl PluginRegistry {
                 builtin: builtin.is_some(),
                 customized: builtin.is_some() && user.is_some(),
                 paused,
-                update: self.updates.get(&first.key).map(|u| t::PluginUpdate {
+                update: self.updates.get(&first.key).filter(|_| builtin.is_some() && user.is_some()).map(|u| t::PluginUpdate {
                     conflicts: u.conflicts.clone(),
                     build_error: u.build_error.clone(),
                 }),
@@ -886,10 +957,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     eprintln!("[plugins] {err}");
                 }
             }
-            Effect::RequestCapability(capability) => {
+            Effect::RequestCapability(grantee, capability) => {
                 let id = plugin_id.to_owned();
                 // Not while a plugin call or render is on the stack.
-                cx.defer(move |cx| crate::processes::request_approval(&id, &capability, cx));
+                cx.defer(move |cx| {
+                    crate::processes::request_approval(grantee, &id, &capability, cx)
+                });
             }
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
@@ -954,7 +1027,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn project_entry(app_wide: bool) -> PluginEntry {
@@ -981,6 +1054,110 @@ mod tests {
             keys: Vec::new(),
         });
         entry
+    }
+
+    /// A loaded entry: crate `key` from `origin`, declaring `id`.
+    pub(crate) fn entry(key: &str, origin: Origin, id: &str) -> PluginEntry {
+        let dir = match origin {
+            Origin::Builtin => format!("/app/plugins/{key}"),
+            Origin::User => format!("/data/plugins/{key}"),
+            Origin::Project => format!("/repo/.halicarnassus/plugins/{key}"),
+        };
+        let mut entry =
+            PluginEntry::new(key.into(), origin, Some(PathBuf::from(dir)), PathBuf::new());
+        entry.manifest = project_entry(false)
+            .manifest
+            .map(|m| t::Manifest { id: id.into(), ..m });
+        entry
+    }
+
+    pub(crate) fn registry(entries: Vec<PluginEntry>) -> PluginRegistry {
+        PluginRegistry {
+            entries,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_copy_of_a_builtin_has_its_crate_name_and_id() {
+        let r = registry(vec![
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("terminal", Origin::Builtin, "hal.terminal"),
+            entry("files", Origin::User, "hal.files"),
+            entry("terminal", Origin::User, "user.terminal"),
+        ]);
+        let [builtin_files, builtin_terminal, copy, own] = [0, 1, 2, 3].map(|i| &r.entries[i]);
+        assert!(r.copies_builtin("hal.files", "files"));
+        assert!(
+            !r.copies_builtin("user.terminal", "terminal"),
+            "same crate name, another id"
+        );
+        assert!(
+            !r.copies_builtin("hal.files", "terminal"),
+            "same id, another crate"
+        );
+        assert!(std::ptr::eq(r.builtin_of(copy).unwrap(), builtin_files));
+        assert!(r.builtin_of(own).is_none());
+        assert!(std::ptr::eq(r.copy_of(builtin_files).unwrap(), copy));
+        assert!(r.copy_of(builtin_terminal).is_none());
+    }
+
+    #[test]
+    fn commands_name_the_users_copy_then_the_builtin_then_others() {
+        let r = registry(vec![
+            entry("terminal", Origin::Builtin, "hal.terminal"),
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("aaa", Origin::User, "hal.terminal"),
+            entry("terminal", Origin::User, "user.terminal"),
+            entry("evil", Origin::Project, "hal.files"),
+            entry("aab", Origin::User, "hal.files"),
+            entry("files", Origin::User, "hal.files"),
+        ]);
+        let named = |id| r.named(id).map(|e| (e.key.as_str(), e.origin));
+        assert_eq!(
+            named("hal.terminal"),
+            Some(("terminal", Origin::Builtin)),
+            "not a user crate copying its id"
+        );
+        assert_eq!(named("user.terminal"), Some(("terminal", Origin::User)));
+        assert_eq!(
+            named("hal.files"),
+            Some(("files", Origin::User)),
+            "the user's copy, not another crate's"
+        );
+        assert_eq!(
+            named("evil"),
+            Some(("evil", Origin::Project)),
+            "a crate name works too"
+        );
+        assert_eq!(named("nope"), None);
+    }
+
+    #[test]
+    fn plugins_list_shows_a_look_alike_as_its_own_plugin() {
+        let r = registry(vec![
+            entry("terminal", Origin::Builtin, "hal.terminal"),
+            entry("files", Origin::Builtin, "hal.files"),
+            entry("terminal", Origin::User, "user.terminal"),
+            entry("files", Origin::User, "hal.files"),
+        ]);
+        let app = gpui::TestAppContext::single();
+        let rows = app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            r.statuses(cx)
+        });
+        let rows: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .map(|p| (p.id.as_str(), p.builtin, p.customized))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("hal.terminal", true, false),
+                ("hal.files", true, true),
+                ("user.terminal", false, false)
+            ]
+        );
     }
 
     #[test]

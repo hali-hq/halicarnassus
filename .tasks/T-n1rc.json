@@ -1,5 +1,21 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795315014,
+      "by": "thread:5ed797b8-f4cb-40d5-bad0-0d484921ebe8",
+      "text": "Decided: key grants by where the plugin was loaded from (grants::Grantee: builtin:<crate>, user:<crate>, project:<crate>@<folder>; the user's copy of a built-in, same crate and id, counts as the built-in), in a new ui.json `grants` map. Rejected refusing duplicate ids for grants: id-keyed grants would still outlive their plugin (a later plugin with that id inherits them), the outcome depends on load order, and two projects' same-named plugins couldn't get separate answers. Old id-keyed grants carry over once at load (built-ins/copies, and user plugins whose id no built-in has; never project plugins), then they're dropped after the first load pass. Branch plugin-identity, uncommitted. Follow-up for the rest of the id-keyed state: T-35uv."
+    },
+    {
+      "at": 1795315662,
+      "by": "thread:5ed797b8-f4cb-40d5-bad0-0d484921ebe8",
+      "text": "After review: a user plugin (not a built-in's copy) takes over old id-keyed grants only if every built-in has loaded and none has its id (grants::legacy_grantee, tested); otherwise it's asked again. Stale merge bases are moved to plugin-backups/<crate>-<time>/base instead of deleted. hal grant/build/customize rank: user's copy of a built-in, built-in, other user plugin, project plugin."
+    },
+    {
+      "at": 1795315792,
+      "by": "thread:4d12a84b-64c4-4217-b531-123e068301c3",
+      "text": "Merged to main from branch plugin-identity: grants are keyed by where the plugin loads from (builtin:<crate>, user:<crate>, project:<crate>@<folder>) in ui.json's new grants section; the user's copy of a built-in (same crate and id) shares the built-in's. Old id-keyed grants are taken over once, at load, by built-ins, their copies, and user plugins only when every built-in has loaded with a different id (grants::legacy_grantee, tested); project plugins never. The approval card says where the plugin comes from. Follow-up: T-35uv (state still keyed by id). See history 2026-11-21."
+    }
+  ],
   "created": 1795311345,
   "description": "Grants in ui.json (process, read-files, write-files, threads) are stored and checked by manifest id. A project plugin (or any user plugin) that declares a built-in's id, say `hal.files`, inherits the user's grant for that built-in, and `hal grant`/`hal revoke` can't tell the two apart. Its `init` always runs (`manager::swap_in`), so it gets at least that far.\n\nFound reviewing branch `threads-api` (thread \"Threads API build plan\"), where the same problem in the new `threads` exemption was fixed by deciding from where the calling instance was loaded (`HostState::source`: origin and crate key) instead of its id. Grants want the same: key them by origin + key (+ project folder for project plugins), or refuse to load a plugin whose id is already taken by another origin. Related: the older \"A user plugin can be mistaken for a customized built-in\" issue.",
   "id": "T-n1rc",
@@ -8,7 +24,7 @@
     "security"
   ],
   "priority": 2,
-  "status": "todo",
+  "status": "done",
   "title": "Capability grants are keyed by plugin id, which any plugin can copy",
-  "updated": 1795311345
+  "updated": 1795315792
 }

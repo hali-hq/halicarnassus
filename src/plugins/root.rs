@@ -242,7 +242,7 @@ impl Root {
 
     /// Build failures and crashes, so a broken plugin can't fail silently.
     fn render_problems(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let problems: Vec<(String, String, String)> = cx
+        let problems: Vec<(String, registry::Origin, String, String)> = cx
             .global::<PluginRegistry>()
             .entries
             .iter()
@@ -253,7 +253,7 @@ impl Root {
                         .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
                 })?;
                 let name = e.manifest.as_ref().map_or(e.key.clone(), |m| m.name.clone());
-                (!self.dismissed.contains(&(e.key.clone(), err.clone()))).then(|| (e.key.clone(), name, err))
+                (!self.dismissed.contains(&(e.key.clone(), err.clone()))).then(|| (e.key.clone(), e.origin, name, err))
             })
             .take(3)
             .collect();
@@ -261,7 +261,7 @@ impl Root {
             return None;
         }
         let mut stack = div().absolute().bottom_4().right_4().flex().flex_col().gap_2().w(px(420.));
-        for (key, name, err) in problems {
+        for (key, origin, name, err) in problems {
             let dismiss = (key.clone(), err.clone());
             stack = stack.child(
                 div()
@@ -307,7 +307,7 @@ impl Root {
                             .child(truncate(&err, 4000)),
                     )
                     .child(native_button("problem-reload", "Reload", move |cx| {
-                        manager::reload_key(&key, cx)
+                        manager::reload_entry(&key, origin, cx)
                     })),
             );
         }
@@ -320,8 +320,8 @@ impl Root {
 /// app can always quit and screenshots show it.
 fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
     let answer = |allow: bool| {
-        let (plugin, capability) = (question.plugin.clone(), question.capability.clone());
-        move |cx: &mut App| crate::processes::grant(&plugin, &capability, allow, cx)
+        let question = question.clone();
+        move |cx: &mut App| crate::processes::grants::answer(&question, allow, cx)
     };
     let (what, detail) = if question.capability == crate::processes::CAPABILITY {
         (
@@ -348,7 +348,7 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
     } else {
         (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
     };
-    let (title, body) = if question.capability == super::manager::TRUST {
+    let (title, body) = if question.grantee.is_none() {
         let folder = std::path::Path::new(&question.plugin)
             .file_name()
             .map_or_else(|| question.plugin.clone(), |n| n.to_string_lossy().into_owned());
@@ -363,7 +363,8 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
     } else {
         (
             format!("Allow “{}” to {what}?", question.name),
-            format!("The plugin {} {detail} Only allow plugins you trust.", question.plugin),
+            // Where it comes from: any plugin can declare a built-in's id.
+            format!("The plugin {}, {}, {detail} Only allow plugins you trust.", question.plugin, question.from),
         )
     };
     div()

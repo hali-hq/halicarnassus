@@ -260,7 +260,7 @@ fn project_folders(cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut trusted = Vec::new();
     let mut unasked = Vec::new();
     for path in paths {
-        match crate::processes::grants::is_allowed(&path.to_string_lossy(), TRUST, cx) {
+        match crate::processes::grants::project_trust(&path.to_string_lossy(), cx) {
             Some(true) => trusted.push(path),
             Some(false) => {}
             None => unasked.push(path),
@@ -282,7 +282,7 @@ async fn ask_about_projects(unasked: Vec<PathBuf>, cx: &mut AsyncApp) {
         .await;
     cx.update(|cx| {
         for root in with_plugins {
-            crate::processes::grants::request_approval(&root.to_string_lossy(), TRUST, cx);
+            crate::processes::grants::request_project_trust(&root.to_string_lossy(), cx);
         }
     });
 }
@@ -541,6 +541,7 @@ pub fn start(cx: &mut App) {
         }
         cx.update(|cx| {
             cx.update_global::<PluginRegistry, _>(|r, _| r.ready = true);
+            crate::processes::grants::drop_legacy(cx);
             registry::plugins_changed(cx);
         });
         check_updates(cx).await;
@@ -756,6 +757,8 @@ fn swap_in(
     };
     instance.state().kv = config::load_kv(&manifest.id);
     instance.state().source = Some((origin, key.to_owned()));
+    // Grants kept by id in older `ui.json`s, before `init` may need them.
+    crate::processes::grants::adopt_legacy(&manifest.id, origin, key, cx);
     if old.is_none() {
         // First load after a restart in place: what the plugin saved before it.
         previous = HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&manifest.id);
@@ -875,46 +878,43 @@ async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
 
 // ---- Commands from the UI --------------------------------------------------------------
 
-/// The crate key of the plugin `id` names (a manifest id or a crate name).
-fn key_of(id: &str, cx: &App) -> Option<String> {
-    let entries = &cx.global::<PluginRegistry>().entries;
-    entries
-        .iter()
-        .find(|e| e.id() == Some(id))
-        .or_else(|| entries.iter().find(|e| e.key == id))
-        .map(|e| e.key.clone())
-}
-
-/// The entry to act on for a crate: the user's copy when there is one.
-fn preferred(key: &str, cx: &App) -> Option<(String, Origin)> {
+/// The entry the plugin `id` names (a manifest id or a crate name; see
+/// `PluginRegistry::named`).
+fn target_of(id: &str, cx: &App) -> Option<(String, Origin)> {
     cx.global::<PluginRegistry>()
-        .entries
-        .iter()
-        .filter(|e| e.key == key)
-        .max_by_key(|e| e.origin)
+        .named(id)
         .map(|e| (e.key.clone(), e.origin))
 }
 
-fn source_of(key: &str, origin: Origin, cx: &App) -> Option<PathBuf> {
-    cx.global::<PluginRegistry>()
-        .entries
-        .iter()
-        .find(|e| e.key == key && e.origin == origin)
-        .and_then(|e| e.source_dir.clone())
+/// The customized built-in `id` names: its crate key, the user's copy's
+/// folder and the built-in's.
+fn customized(id: &str, cx: &App) -> Result<(String, PathBuf, PathBuf), String> {
+    let registry = cx.global::<PluginRegistry>();
+    let entry = registry
+        .named(id)
+        .ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let pair = match entry.origin {
+        Origin::User => registry.builtin_of(entry).map(|builtin| (entry, builtin)),
+        Origin::Builtin => registry.copy_of(entry).map(|copy| (copy, entry)),
+        Origin::Project => None,
+    };
+    let (copy, builtin) = pair.ok_or_else(|| format!("{id} isn't a customized built-in."))?;
+    match (&copy.source_dir, &builtin.source_dir) {
+        (Some(ours), Some(theirs)) => Ok((copy.key.clone(), ours.clone(), theirs.clone())),
+        _ => Err(format!("{id} isn't a customized built-in.")),
+    }
 }
 
 /// Rebuild (if needed) and reload the plugin `id` (its user copy, if any).
 pub fn reload_by_id(id: &str, cx: &mut App) {
-    if let Some((key, origin)) = key_of(id, cx).and_then(|key| preferred(&key, cx)) {
+    if let Some((key, origin)) = target_of(id, cx) {
         reload(key, origin, cx);
     }
 }
 
-/// Rebuild (if needed) and reload a plugin by its crate/file name.
-pub fn reload_key(key: &str, cx: &mut App) {
-    if let Some((key, origin)) = preferred(key, cx) {
-        reload(key, origin, cx);
-    }
+/// Rebuild (if needed) and reload one registry entry.
+pub fn reload_entry(key: &str, origin: Origin, cx: &mut App) {
+    reload(key.to_owned(), origin, cx);
 }
 
 fn reload(key: String, origin: Origin, cx: &mut App) {
@@ -946,7 +946,7 @@ pub fn reload_all(cx: &mut App) {
 /// Build the plugin `id` now if its source changed, load the result, and say
 /// how it went: `Err` carries the compiler (or load, or crash) error.
 pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
-    let target = cx.update(|cx| key_of(id, cx).and_then(|key| preferred(&key, cx)));
+    let target = cx.update(|cx| target_of(id, cx));
     let Some((key, origin)) = target else {
         return Err(format!("There's no plugin called {id}."));
     };
@@ -998,22 +998,41 @@ pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
 /// copy of the built-in in the user's plugin folder (which then replaces it).
 /// Returns (plugin id, display name, folder).
 pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, PathBuf), String> {
-    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
-    let (plugin_id, name) = {
-        let entries = &cx.global::<PluginRegistry>().entries;
-        let manifest = entries.iter().filter(|e| e.key == key).find_map(|e| e.manifest.as_ref());
-        (
-            manifest.map_or_else(|| id.to_owned(), |m| m.id.clone()),
-            manifest.map_or_else(|| key.clone(), |m| m.name.clone()),
-        )
-    };
-    if let Some(dir) = source_of(&key, Origin::User, cx) {
+    let registry = cx.global::<PluginRegistry>();
+    let entry = registry
+        .named(id)
+        .ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let manifest = entry
+        .manifest
+        .as_ref()
+        .or_else(|| registry.builtin_of(entry).and_then(|b| b.manifest.as_ref()));
+    let plugin_id = manifest.map_or_else(|| id.to_owned(), |m| m.id.clone());
+    let name = manifest.map_or_else(|| entry.key.clone(), |m| m.name.clone());
+    let (key, origin, dir) = (entry.key.clone(), entry.origin, entry.source_dir.clone());
+    // `named` gives the user's copy of a built-in when there is one.
+    if origin != Origin::Builtin {
+        let dir = dir
+            .ok_or_else(|| format!("{plugin_id} has no source to edit (it's a prebuilt .wasm)."))?;
         return Ok((plugin_id, name, dir));
     }
-    let builtin = source_of(&key, Origin::Builtin, cx)
-        .ok_or_else(|| format!("{plugin_id} has no source to edit (it's a prebuilt .wasm)."))?;
+    let builtin =
+        dir.ok_or_else(|| format!("{plugin_id} has no source to edit (it's a prebuilt .wasm)."))?;
     if running_from_source() {
         return Ok((plugin_id, name, builtin));
+    }
+    // A plugin of the user's with the built-in's crate name but another id
+    // is a plugin of its own: don't take its folder for the copy.
+    if let Some(other) = registry
+        .entries
+        .iter()
+        .find(|e| e.origin == Origin::User && e.key == key)
+    {
+        let place = other.source_dir.as_ref().unwrap_or(&other.wasm_path);
+        return Err(format!(
+            "Your plugin folder already has a plugin named {key} ({}), so a copy of {plugin_id} can't go \
+             there. Rename that plugin's crate to customize {plugin_id}.",
+            place.display()
+        ));
     }
     let dir = eject(&key, &builtin).map_err(|e| format!("Couldn't copy {plugin_id} to your plugin folder: {e:#}"))?;
     let wasm = wasm_path(&user_target_dir(), &key);
@@ -1041,6 +1060,9 @@ pub fn customize(id: &str, cx: &mut App) {
 /// the built-in as the copy's base for future updates.
 fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
     let dest = user_dir().join(key);
+    if dest.exists() && !upstream::base_dir(key).exists() {
+        anyhow::bail!("{} is already there", dest.display());
+    }
     if !dest.exists() {
         let sdk = upstream::user_sdk_dir().ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
         let mut files = upstream::read_files(source);
@@ -1079,18 +1101,17 @@ fn prepare_user_plugins() {
 /// Merge newer built-ins into the user's copies of them (see `upstream`).
 async fn check_updates(cx: &mut AsyncApp) {
     let pairs: Vec<(String, PathBuf, PathBuf)> = cx.update(|cx| {
-        let entries = &cx.global::<PluginRegistry>().entries;
-        entries
+        let registry = cx.global::<PluginRegistry>();
+        registry
+            .entries
             .iter()
-            .filter(|e| e.origin == Origin::User)
             .filter_map(|user| {
-                let builtin = entries
-                    .iter()
-                    .find(|b| b.origin == Origin::Builtin && b.key == user.key)?;
+                let builtin = registry.builtin_of(user)?;
                 Some((user.key.clone(), user.source_dir.clone()?, builtin.source_dir.clone()?))
             })
             .collect()
     });
+    set_aside_stale_bases(cx).await;
     if pairs.is_empty() {
         return;
     }
@@ -1127,6 +1148,49 @@ async fn check_updates(cx: &mut AsyncApp) {
     });
 }
 
+/// Move aside the base recorded for a plugin of the user's that only shares
+/// a built-in's crate name (both have loaded, with different ids): older
+/// builds took it for a copy of the built-in and recorded one, which would
+/// make it look like a copy whenever it doesn't load. Kept in the backups
+/// folder rather than deleted: a real copy whose id changed (in an update,
+/// or for a moment while being edited) can get it back from there.
+async fn set_aside_stale_bases(cx: &mut AsyncApp) {
+    let keys: Vec<String> = cx.update(|cx| {
+        let registry = cx.global::<PluginRegistry>();
+        registry
+            .entries
+            .iter()
+            .filter(|e| e.origin == Origin::User)
+            .filter(|user| {
+                registry.entries.iter().any(|b| {
+                    b.origin == Origin::Builtin
+                        && b.key == user.key
+                        && b.id().is_some()
+                        && user.id().is_some()
+                        && b.id() != user.id()
+                })
+            })
+            .map(|e| e.key.clone())
+            .collect()
+    });
+    if keys.is_empty() {
+        return;
+    }
+    cx.background_spawn(async move {
+        for key in keys {
+            match upstream::set_base_aside(&key) {
+                Ok(Some(dest)) => eprintln!(
+                    "[plugins] your {key} isn't a copy of the built-in {key} (another id): moved its merge base to {}",
+                    dest.display()
+                ),
+                Ok(None) => {}
+                Err(err) => eprintln!("[plugins] couldn't move the merge base of {key} aside: {err}"),
+            }
+        }
+    })
+    .await;
+}
+
 /// Check for updates again (e.g. once a toolchain is there to verify merges).
 pub fn recheck_updates(cx: &mut App) {
     cx.spawn(async move |cx| check_updates(cx).await).detach();
@@ -1135,11 +1199,7 @@ pub fn recheck_updates(cx: &mut App) {
 /// *Merge with Claude*: write the pending merge into the user's copy (with
 /// conflict markers) and open a thread to finish it.
 pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
-    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
-    let (Some(ours), Some(builtin)) = (source_of(&key, Origin::User, cx), source_of(&key, Origin::Builtin, cx))
-    else {
-        return Err(format!("{id} isn't a customized built-in."));
-    };
+    let (key, ours, builtin) = customized(id, cx)?;
     let pending = cx.global::<PluginRegistry>().updates.get(&key).cloned();
     let handoff = upstream::hand_off(&key, &ours, &builtin).map_err(|e| format!("{e:#}"))?;
     cx.update_global::<PluginRegistry, _>(|r, _| {
@@ -1148,7 +1208,10 @@ pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     registry::bump_epoch(cx);
     let (plugin_id, name) = {
         let entries = &cx.global::<PluginRegistry>().entries;
-        let manifest = entries.iter().filter(|e| e.key == key).find_map(|e| e.manifest.as_ref());
+        let manifest = entries
+            .iter()
+            .filter(|e| e.key == key && e.origin != Origin::Project)
+            .find_map(|e| e.manifest.as_ref());
         (
             manifest.map_or_else(|| id.to_owned(), |m| m.id.clone()),
             manifest.map_or_else(|| key.clone(), |m| m.name.clone()),
@@ -1184,16 +1247,13 @@ pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
 /// Stop using the user's copy of a built-in: move it to a backup folder and
 /// let the built-in run again. Returns the backup.
 pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
-    let key = key_of(id, cx).ok_or_else(|| format!("There's no plugin called {id}."))?;
-    let (Some(ours), Some(_)) = (source_of(&key, Origin::User, cx), source_of(&key, Origin::Builtin, cx)) else {
-        return Err(format!("{id} isn't a customized built-in."));
-    };
+    let (key, ours, _) = customized(id, cx)?;
     let backup = upstream::retire(&key, &ours).map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
     let plugin_ids: Vec<String> = cx.update_global::<PluginRegistry, _>(|r, _| {
         let ids = r
             .entries
             .iter()
-            .filter(|e| e.key == key)
+            .filter(|e| e.key == key && e.origin == Origin::User)
             .filter_map(|e| e.id().map(str::to_owned))
             .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));

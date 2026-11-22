@@ -1,5 +1,16 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795315014,
+      "by": "thread:5ed797b8-f4cb-40d5-bad0-0d484921ebe8",
+      "text": "Built-ins and the user's copies now pair by crate name and manifest id (PluginRegistry::builtin_of/copy_of; a recorded base stands in while an id is unknown). A look-alike like user.terminal is its own row in Plugins, gets no update merges, keeps its folder from Customize/reset/merge of the built-in, and its stale plugin-bases/<crate> is removed. Branch plugin-identity, uncommitted."
+    },
+    {
+      "at": 1795315792,
+      "by": "thread:4d12a84b-64c4-4217-b531-123e068301c3",
+      "text": "Merged to main from branch plugin-identity: a user plugin counts as a customized built-in only if crate name and manifest id both match (a recorded merge base decides while either hasn't loaded). Look-alikes get their own row and are never merged, reset or built as the built-in; their stale merge bases are moved to plugin-backups. See history 2026-11-21."
+    }
+  ],
   "created": 1795311135,
   "description": "Plugins are matched to built-ins by crate folder name, not manifest id. The user's own\n`plugins/terminal` scaffold (`user.terminal`) was treated as a customized `hal.terminal` once\nthat built-in shipped. It hid the built-in, and at launch the app set up merge state for it\n(`plugin-bases/terminal`). Match on manifest id, or treat a differing id as a separate plugin.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-555h",
@@ -8,7 +19,7 @@
     "host"
   ],
   "priority": 0,
-  "status": "todo",
+  "status": "done",
   "title": "A user plugin can be mistaken for a customized built-in",
-  "updated": 1795311135
+  "updated": 1795315792
 }

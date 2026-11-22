@@ -1,5 +1,6 @@
-//! User choices about the plugin UI: the active layout, disabled plugins, and
-//! capabilities the user allowed or declined. Saved to `ui.json` in the data dir.
+//! User choices about the plugin UI: the active layout, disabled plugins,
+//! capabilities the user allowed or declined, and projects whose plugins they
+//! trust. Saved to `ui.json` in the data dir.
 //! (Older files also have `regions`; they're ignored now.)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,10 +18,17 @@ pub struct UiConfig {
     /// Plugin ids the user switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
-    /// Plugin id → capability ("process") → whether the user allowed it.
-    /// Missing: not asked yet.
+    /// Project folder → "project-plugins" → whether the user trusts its
+    /// plugins (`grants::project_trust`). Missing: not asked yet. Older files
+    /// also keep plugin grants here under manifest ids; they move to
+    /// `grants` (`grants::adopt_legacy`).
     #[serde(default)]
     pub capabilities: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Who a grant is for (`grants::Grantee::config_key`: "builtin:files",
+    /// "user:<crate>", "project:<crate>@<folder>") → capability ("process")
+    /// → whether the user allowed it. Missing: not asked yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grants: BTreeMap<String, BTreeMap<String, bool>>,
     /// Keybinding id → the keys the user chose instead of its defaults
     /// (empty: unbound). See `keys.rs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

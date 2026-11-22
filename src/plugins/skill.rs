@@ -200,7 +200,9 @@ fn skill_markdown(cx: &App) -> String {
     } else {
         format!(
             "`customize` on a built-in copies it into {user_dir}, where the copy replaces the \
-             built-in. The app keeps the original it was copied from, to merge future updates."
+             built-in. The app keeps the original it was copied from, to merge future updates. \
+             The copy must keep the built-in's crate name and manifest id to count as a copy: \
+             change the id and it's a plugin of its own."
         )
     };
     let socket = cli::socket_path().display().to_string();
@@ -347,8 +349,10 @@ Read these before writing code:
 A plugin can run programs as the user, which the host owns for it. This is a capability:
 
 - Ask for it in the manifest: `manifest(...).capability("process")`. The first time the plugin
-  spawns, the app asks the user whether it may run programs; the answer is saved per
-  plugin id. Until they answer, spawning fails with "Waiting for the user…", and every plugin
+  spawns, the app asks the user whether it may run programs; the answer is saved for that
+  plugin, by where it was loaded from (built-in, the user's folder, or a project, and its crate
+  name), not by its id: copying another plugin's id doesn't copy its grants. A copy made with
+  `customize` keeps the built-in's answers. Until they answer, spawning fails with "Waiting for the user…", and every plugin
   gets `HostEvent::PluginsChanged` when they do: retry then. If they declined, spawning keeps
   failing; tell the user they can run `{hal} grant <id>` (`{hal} revoke <id>` takes it back).
   Don't ask for it unless the plugin really runs programs.
