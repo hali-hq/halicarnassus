@@ -137,6 +137,9 @@ pub struct Tiling {
     /// The pane Pane: Move lifted into the ghost: Enter moves it where the
     /// ghost is instead of adding a pane. Only means something with a ghost.
     moving: Option<u32>,
+    /// The ghost's last step: the way it went, where from and where to.
+    /// The opposite arrow, from there, goes straight back.
+    stepped: Option<(Dir, Spot, Spot)>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
     /// The last pane added, with the tree's shape just before and just after:
@@ -161,6 +164,14 @@ enum Node {
     Split(u32, Vec<f32>),
 }
 
+/// A tree with only which panes sit where: each split's direction and its
+/// children in order, without sizes or ids.
+#[derive(Debug, PartialEq)]
+enum Arrangement {
+    Pane(u32),
+    Split(Axis, Vec<Arrangement>),
+}
+
 impl Default for Tiling {
     fn default() -> Self {
         // Sidebar · conversation.
@@ -182,6 +193,7 @@ impl Default for Tiling {
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
+            stepped: None,
             sidebar_share: None,
             added: None,
             flash: None,
@@ -228,6 +240,17 @@ impl Tile {
             Tile::Split { id, sizes, children, .. } => {
                 out.push(Node::Split(*id, sizes.clone()));
                 children.iter().for_each(|c| c.shape(out));
+            }
+        }
+    }
+
+    /// How the panes are arranged, sizes and split ids aside: see
+    /// [`Arrangement`].
+    fn arrangement(&self) -> Arrangement {
+        match self {
+            Tile::Pane(p) => Arrangement::Pane(p.id),
+            Tile::Split { axis, children, .. } => {
+                Arrangement::Split(*axis, children.iter().map(Tile::arrangement).collect())
             }
         }
     }
@@ -502,6 +525,15 @@ impl Dir {
             Dir::Right => (Axis::Horizontal, false),
             Dir::Up => (Axis::Vertical, true),
             Dir::Down => (Axis::Vertical, false),
+        }
+    }
+
+    fn opposite(self) -> Dir {
+        match self {
+            Dir::Left => Dir::Right,
+            Dir::Right => Dir::Left,
+            Dir::Up => Dir::Down,
+            Dir::Down => Dir::Up,
         }
     }
 }
@@ -1006,6 +1038,7 @@ impl Tiling {
             let target = self.command_pane();
             self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
             self.menu = None;
+            self.stepped = None;
         }
         Self::show_ghost(if reference.is_empty() { "New pane" } else { "Open in a new pane" });
     }
@@ -1030,6 +1063,7 @@ impl Tiling {
         self.ghost = Some(Spot::Beside { target: pane, axis: Axis::Horizontal, before: false });
         self.ghost_shows.clear();
         self.moving = Some(pane);
+        self.stepped = None;
         self.menu = None;
         self.focus(pane);
         true
@@ -1062,7 +1096,11 @@ impl Tiling {
     /// pane moved there). It's what's drawn while choosing, and what Enter
     /// commits. `None` without a ghost, or when its spot is gone.
     fn chosen(&self) -> Option<Chosen> {
-        let spot = self.ghost?;
+        self.chosen_at(self.ghost?)
+    }
+
+    /// [`Tiling::chosen`], with the ghost at `spot`.
+    fn chosen_at(&self, spot: Spot) -> Option<Chosen> {
         let mut tree = self.root.clone();
         let mut next_id = self.next_id;
         if let Some(pane) = self.moving {
@@ -1078,6 +1116,22 @@ impl Tiling {
         next_id += 1;
         spot.apply(&mut tree, Pane::new(pane, &self.ghost_shows), &mut next_id)
             .then_some(Chosen { tree, next_id, pane, changed: true })
+    }
+
+    /// Whether `spot` is the moving pane's own place, where Enter changes
+    /// nothing: beside itself.
+    fn is_home(&self, spot: Spot) -> bool {
+        matches!(spot, Spot::Beside { target, .. } if self.moving == Some(target))
+    }
+
+    /// Whether moving the pane to `spot` would leave the panes arranged as
+    /// they are (the same splits, the same way, in the same order, only
+    /// sized differently), like the half of a neighbour right next to it.
+    /// The arrows skip those: the pane's own place stands for them.
+    fn leaves_it_as_it_was(&self, spot: Spot) -> bool {
+        self.moving.is_some()
+            && !self.is_home(spot)
+            && self.chosen_at(spot).is_some_and(|c| c.tree.arrangement() == self.root.arrangement())
     }
 
     /// Where `spot` would put a pane, as [x0, y0, x1, y1] in a unit square,
@@ -1112,16 +1166,39 @@ impl Tiling {
     /// spans that edge. The real panes never change on the way. Returns whether
     /// it moved.
     fn move_ghost(&mut self, dir: Dir) -> bool {
-        const EPS: f32 = 1e-3;
         let Some(spot) = self.ghost else { return false };
+        // Straight back the way it came: geometry alone can't promise
+        // that (out from an edge, say), and it's how to get back to where
+        // a moving pane started.
+        let next = match self.stepped {
+            Some((went, from, to)) if went == dir.opposite() && to == spot => Some(from),
+            _ => self.next_spot(spot, dir),
+        };
+        let Some(next) = next else { return false };
+        self.ghost = Some(next);
+        self.stepped = Some((dir, spot, next));
+        true
+    }
+
+    /// Where the ghost goes from `spot` by geometry: see
+    /// [`Tiling::move_ghost`].
+    fn next_spot(&self, spot: Spot, dir: Dir) -> Option<Spot> {
+        const EPS: f32 = 1e-3;
         let rects = self.root.rects();
-        let Some(r) = Self::spot_rect(&rects, spot) else { return false };
         let (axis, before) = dir.axis();
+        // Either half of a moving pane is its own place; going from there,
+        // start from the half facing the way it goes.
+        let home = self.is_home(spot);
+        let from = match spot {
+            Spot::Beside { target, .. } if home => Spot::Beside { target, axis, before },
+            _ => spot,
+        };
+        let r = Self::spot_rect(&rects, from)?;
         // Along an edge already: nowhere further to go that way.
         if let Spot::Edge { axis: a, before: b, .. } = spot
             && (a, b) == (axis, before)
         {
-            return false;
+            return None;
         }
         let centre = |r: [f32; 4]| ((r[0] + r[2]) / 2., (r[1] + r[3]) / 2.);
         let (mut cx, mut cy) = centre(r);
@@ -1140,12 +1217,14 @@ impl Tiling {
         }
         let mut best: Option<(f32, Spot)> = None;
         for &(id, _) in &rects {
-            // A pane being moved can't go beside itself.
-            if self.moving == Some(id) {
-                continue;
-            }
             for side in [true, false] {
                 let candidate = Spot::Beside { target: id, axis, before: side };
+                // A moving pane's halves are both where it is: no step
+                // from one to the other. Nor to a spot that would put it
+                // back as it was by another way: its own place stands for those.
+                if (home && self.is_home(candidate)) || self.leaves_it_as_it_was(candidate) {
+                    continue;
+                }
                 let Some(c) = Self::spot_rect(&rects, candidate) else { continue };
                 let (x, y) = centre(c);
                 let (ahead, aside) = match dir {
@@ -1179,14 +1258,13 @@ impl Tiling {
                 let edge = Spot::Edge { axis, before, share: extent.clamp(0.2, 0.5) };
                 let same = Self::spot_rect(&rects, edge)
                     .is_some_and(|e| e.iter().zip(r).all(|(a, b)| (a - b).abs() < EPS));
-                if !touches || same || edge == spot {
-                    return false;
+                if !touches || same || edge == spot || self.leaves_it_as_it_was(edge) {
+                    return None;
                 }
                 edge
             }
         };
-        self.ghost = Some(next);
-        true
+        Some(next)
     }
 
     /// Enter: a new pane where the ghost is, showing what the ghost was for
@@ -2400,6 +2478,7 @@ impl Persist for Tiling {
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
+            stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             added: None,
             flash: None,
@@ -2808,7 +2887,13 @@ mod tests {
         assert!(t.move_ghost(Dir::Down));
         assert_eq!(ghost_rect(&t), [0., 0.5, 1., 1.]);
         assert!(!t.move_ghost(Dir::Down));
-        // Back up from the edge: the bottom half of the pane most in line.
+        // Straight back up: where it came from.
+        let edge = t.ghost;
+        assert!(t.move_ghost(Dir::Up));
+        assert_eq!(t.ghost, beside(10, Axis::Vertical, false));
+        // Back up from the edge, not straight after coming down: the
+        // bottom half of the pane most in line.
+        (t.ghost, t.stepped) = (edge, None);
         assert!(t.move_ghost(Dir::Up));
         assert_eq!(t.ghost, beside(3, Axis::Vertical, false));
         assert!(t.move_ghost(Dir::Up));
@@ -2871,11 +2956,15 @@ mod tests {
         let before = layout(&t);
         assert!(t.lift());
         assert_eq!((t.moving, t.ghost), (Some(3), beside(3, Axis::Horizontal, false)));
-        // The ghost never goes beside the pane being moved.
+        // Left skips the sidebar's right half, which would leave 3 where it
+        // is; right from there comes back, and right again goes past 10's
+        // left half (the same again) to its right.
         assert!(t.move_ghost(Dir::Left));
-        assert_eq!(t.ghost, beside(2, Axis::Horizontal, false));
+        assert_eq!(t.ghost, beside(2, Axis::Horizontal, true));
         assert!(t.move_ghost(Dir::Right));
-        assert_eq!(t.ghost, beside(10, Axis::Horizontal, true));
+        assert_eq!(t.ghost, beside(3, Axis::Horizontal, false));
+        assert!(t.move_ghost(Dir::Right));
+        assert_eq!(t.ghost, beside(10, Axis::Horizontal, false));
         assert!(t.move_ghost(Dir::Down));
         assert_eq!(t.ghost, beside(10, Axis::Vertical, false));
         assert_eq!(layout(&t), before);
@@ -2901,7 +2990,6 @@ mod tests {
         let before = layout(&t);
         assert!(t.lift());
         // Up and out along the top: 10 spans the window above the rest.
-        assert!(t.move_ghost(Dir::Up));
         assert!(t.move_ghost(Dir::Up));
         assert!(matches!(t.ghost, Some(Spot::Edge { axis: Axis::Vertical, before: true, .. })));
         // Escape: nothing moved.
@@ -3080,6 +3168,84 @@ mod tests {
         for ((a, ra), (b, rb)) in original.iter().zip(&now) {
             assert_eq!(a, b);
             assert!(ra.iter().zip(rb).all(|(x, y)| (x - y).abs() < 1e-4), "{ra:?} {rb:?}");
+        }
+    }
+
+    /// Sidebar (2) · 3 · 10 · 12: three panes side by side.
+    fn three_side_by_side() -> Tiling {
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        let mut next = t.next_id;
+        t.root.insert(10, conv(12), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t
+    }
+
+    #[test]
+    fn a_moving_pane_comes_back_where_it_started() {
+        // The user's report: → then ← in the middle of three.
+        let mut t = three_side_by_side();
+        t.focus(10);
+        let original = snapshot(&t.root);
+        assert!(t.lift());
+        assert!(t.move_ghost(Dir::Right));
+        assert!(t.chosen().unwrap().changed);
+        assert!(t.move_ghost(Dir::Left));
+        let chosen = t.chosen().unwrap();
+        assert!(!chosen.changed);
+        assert_eq!(snapshot(&chosen.tree), original);
+        // Enter there changes nothing.
+        assert_eq!(t.place_ghost(), None);
+        assert_eq!(snapshot(&t.root), original);
+        assert_eq!((t.ghost, t.moving), (None, None));
+    }
+
+    #[test]
+    fn every_arrow_and_its_opposite_come_back_to_the_start() {
+        let opposite = Dir::opposite;
+        // Each layout, its panes, and whether they're all side by side.
+        let layouts: [(fn() -> Tiling, &[u32], bool); 3] = [
+            (
+                || {
+                    let mut t = two_panes_and_a_ghost();
+                    t.ghost = None;
+                    t
+                },
+                &[3, 10],
+                true,
+            ),
+            (a_column_split_in_two, &[3, 10, 11], false),
+            (three_side_by_side, &[3, 10, 12], true),
+        ];
+        for (make, panes, flat) in layouts {
+            for &pane in panes {
+                for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                    let mut t = make();
+                    t.focus(pane);
+                    let original = snapshot(&t.root);
+                    assert!(t.lift());
+                    if !t.move_ghost(dir) {
+                        continue;
+                    }
+                    let (away, away_spot) = (t.chosen().unwrap(), t.ghost);
+                    // Every stop away from the start changes something.
+                    assert!(
+                        away.changed && !t.leaves_it_as_it_was(t.ghost.unwrap()),
+                        "pane {pane} {dir:?}"
+                    );
+                    assert!(t.move_ghost(opposite(dir)), "pane {pane} {dir:?}");
+                    let back = t.chosen().unwrap();
+                    assert!(!back.changed, "pane {pane} {dir:?} then back: {:?}", t.ghost);
+                    assert_eq!(snapshot(&back.tree), original);
+                    // Side by side, geometry alone gets back too.
+                    if flat && matches!(dir, Dir::Left | Dir::Right) {
+                        t.ghost = away_spot;
+                        t.stepped = None;
+                        assert!(t.move_ghost(opposite(dir)));
+                        assert!(t.is_home(t.ghost.unwrap()), "pane {pane} {dir:?} by geometry: {:?}", t.ghost);
+                    }
+                }
+            }
         }
     }
 
