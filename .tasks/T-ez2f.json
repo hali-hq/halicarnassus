@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-ab8x"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795379122,
+      "by": "Paulius Imbrasas",
+      "text": "Pane tabs shipped on branch pane-tabs (worktree .claude/worktrees/pane-tabs). plugins/layouts/src/tiling.rs: a pane holds tabs (the shown one in show/back/forward, the rest in `tabs`), each with its own ⌘[ / ⌘] history; a strip with 2+ tabs (badges, ✕, +, drag to reorder, drop a reference on it for a new tab); ⌘T new tab, ⌘W closes the shown tab (the pane with its last), ⌃Tab / ⌃⇧Tab cycle; open(ref) brings a tab behind others to the front; saved in the pane's JSON (`tabs`, `tab`). Host, additive WIT: open-in-tab (routed to the layout's `call` like open-choosing; `hal open --tab`). Sidebar: ⌘⇧-click and \"Open in a new tab\". Tabs behind others go in set-offscreen, so their views, empty threads, files and terminals are kept.",
+      "thread": "Implementing Tabbed Layout"
+    }
+  ],
   "created": 1795371500,
   "description": "Phase 2 of T-wa6s. Design is there.\n\nScope:\n- A pane holds tabs. Each tab has its own back/forward history (⌘[ / ⌘]).\n- The tab strip shows only with 2+ tabs.\n- open(ref) still replaces the current tab. New tabs come from ⌘T, a modifier-click, or a drop onto the strip.\n- ⌘W closes the tab, and the pane closes with its last tab. ⌃Tab / ⌃⇧Tab cycle tabs.\n- Activity badges on background tabs.\n- Reorder tabs by drag.\n- Tabs persist across restarts.\n\nFollow-ups, not in v1:\n- Drag a tab to another pane.\n- Drag a tab to a pane edge to split it out.\n- Drop a pane or tab onto a workspace tab.",
   "id": "T-ez2f",
@@ -11,7 +18,7 @@
   ],
   "priority": 0,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Pane tabs: several tabs per pane, each with its own history",
-  "updated": 1795371500
+  "updated": 1795379122
 }

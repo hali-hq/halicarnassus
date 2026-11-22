@@ -3,7 +3,14 @@
     "T-ab8x",
     "T-ez2f"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795379122,
+      "by": "Paulius Imbrasas",
+      "text": "Both phases are done: window tabs (T-ab8x) and pane tabs (T-ez2f). Follow-ups: T-erhi (⌘N and the project tag), T-89hl (idea: a sidebar scoped to the workspace's project). Not in v1, as designed: dragging a tab to another pane or a pane edge, and dropping onto a workspace tab.",
+      "thread": "Implementing Tabbed Layout"
+    }
+  ],
   "created": 1795310496,
   "description": "Tabs at two levels: **window tabs** (workspaces), each with its own pane tree, and **pane tabs**, several things stacked in one pane. Use them to split work by project, among other things. Decided with the user on 2026-11-22.\n\n## Window tabs (workspaces)\n- A window tab holds its **own tiling tree**. Switching tabs swaps the whole layout, like tmux windows or iTerm tabs. The sidebar is shared and doesn't change.\n- **Free-form, project optional.** You create and name tabs. A tab can be tagged with a project, which sets its title and the default cwd for new threads started there. There's no automatic tab per project.\n- **The bar sits in the title-bar strip** next to the traffic lights, and **only appears with 2+ tabs**. With one workspace the window looks exactly like today.\n- **Crossing tabs:** clicking a thread in the sidebar that's already shown in another window tab **jumps there** and focuses that pane. **⌥-click opens it in the current tab** instead. This extends the current \"a pane that already shows it\" rule across workspaces.\n\n## Pane tabs\n- A pane holds several tabs. **Each tab keeps its own back/forward history** (⌘[ / ⌘]), like browser tabs.\n- **`open(ref)` still replaces the current tab** in the target pane, as it does today. New tabs are only made explicitly: ⌘T, a modifier-click, or a drop onto the tab strip.\n- **The tab strip only shows with 2+ tabs.** A single-tab pane looks like today, with the title in the header.\n\n## Both levels\n- **Activity badges:** a background tab (pane or window) shows a dot or spinner taken from the status plugins already publish (\"Working\", \"Waiting for you\"), so a thread waiting in another workspace gets noticed.\n- **Drag and drop in v1:** only reordering tabs within a strip. Moving tabs between panes, tab-to-edge splits, and dropping onto a window tab are follow-ups.\n- **Keys (all rebindable):**\n  - ⌘T: new pane tab.\n  - ⌘W: close the tab. The pane closes with its last tab. (⌘W is `close-pane` today, so this extends it.)\n  - ⌃Tab / ⌃⇧Tab: cycle pane tabs.\n  - ⌘⇧T: new workspace.\n  - ⌘1…⌘9: go to a workspace.\n  - ⌘⇧[ / ⌘⇧]: previous / next workspace.\n- **Persistence:** all workspaces, their trees, pane tabs and per-tab history survive a restart, including a restart in place.\n\n## Where it lives\n**The layout plugin, with a thin host.** The tiling plugin owns the tab model and draws both tab bars, keeping with \"everything is a plugin\". The host only learns that layout state can hold several trees, and tabs inside panes, so these keep working across tabs:\n- focus\n- \"what's visible\": open threads, and the active thread following the pane you're in\n- `open(ref)` routing, including jumping to another workspace\n- `hal open`\n\nOther layouts can opt in.\n\n## Phasing\n1. Window tabs (workspaces).\n2. Pane tabs.\n\nSee the sub-issues.",
   "id": "T-wa6s",
@@ -12,7 +19,7 @@
   ],
   "priority": 0,
   "size": "xl",
-  "status": "todo",
+  "status": "done",
   "title": "Tabs: window workspaces and pane tabs",
-  "updated": 1795371500
+  "updated": 1795379122
 }

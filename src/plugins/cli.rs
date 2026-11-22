@@ -242,7 +242,7 @@ hal: drive the running Halicarnassus app.
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
-  hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+  hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
                                     (the layout picks the pane)
   hal views                         every view on screen: what it shows, where; * = focused
   hal commands                      plugin commands
@@ -296,7 +296,7 @@ pub(super) fn usage(help: &str, command: &str) -> Option<String> {
 /// (before a `--`) is refused, rather than taken as a name or text.
 fn known_options(command: &str) -> &'static [&'static str] {
     match command {
-        "open" => &["--beside", "--replace"],
+        "open" => &["--beside", "--replace", "--tab"],
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
         _ => &[],
@@ -408,10 +408,12 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
                 t::Placement::Auto
             };
             let reference = reference.to_owned();
+            let tab = args.iter().any(|a| a == "--tab");
             let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
                 Ok(panel) => {
                     let window = registry::window_of(&panel, cx).is_some();
-                    registry::apply_effects("hal", vec![Effect::Open(reference.clone(), placement)], cx);
+                    let effect = if tab { Effect::OpenInTab(reference.clone()) } else { Effect::Open(reference.clone(), placement) };
+                    registry::apply_effects("hal", vec![effect], cx);
                     Ok(if window {
                         format!("Opened {reference} (a window).")
                     } else {
@@ -623,7 +625,7 @@ fn views(cx: &App) -> String {
     }
     let offscreen = super::screen::offscreen(cx);
     if !offscreen.is_empty() {
-        out.push(format!("\nOff screen (shown in another workspace):\n  {}", offscreen.join("\n  ")));
+        out.push(format!("\nOff screen (in a tab behind another, or another workspace):\n  {}", offscreen.join("\n  ")));
     }
     out.join("\n")
 }

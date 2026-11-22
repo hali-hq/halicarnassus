@@ -228,11 +228,14 @@ impl Workspaces {
         }
     }
 
-    /// Tell the host what the other workspaces show, if that changed.
+    /// Tell the host what's shown but not on screen, if that changed: the
+    /// other workspaces' tabs, and tabs behind others in this one.
     pub fn publish_offscreen(&mut self) {
         let mut refs: Vec<String> = Vec::new();
         for (ix, ws) in self.list.iter().enumerate() {
-            if ix != self.active {
+            if ix == self.active {
+                refs.extend(ws.tiling.hidden_references());
+            } else {
                 refs.extend(ws.tiling.references());
             }
         }

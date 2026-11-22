@@ -289,8 +289,9 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 - `hal build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
   fails. Run it after every round of edits, and fix what it reports.
 - `hal layout <layout>` switches layout (tiling is the built-in one).
-- `hal open <ref> [--beside|--replace]` shows something: `thread:<id>`, `file:<path>`,
-  `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane.
+- `hal open <ref> [--beside|--replace|--tab]` shows something: `thread:<id>`, `file:<path>`,
+  `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane; `--tab` adds
+  a tab to it.
   `hal views` lists every view on screen: what it shows, which slot holds it, and which has
   focus (`*`).
 - `hal commands` and `hal run <command>` list and run plugin commands.
@@ -531,12 +532,12 @@ Rules:
   declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
   `host::publish_catalog` lists things a pane can show (one entry per open item).
   `host::views()`/`focused_view()` say what's on screen and where focus is (with
-  `HostEvent::ViewsChanged`/`FocusChanged`). Workspaces in other window tabs aren't on
-  screen: `host::offscreen()` lists what their panes show (a layout reports it with
-  `host::set_offscreen`), so count those too before closing something no view shows.
+  `HostEvent::ViewsChanged`/`FocusChanged`). Pane tabs behind others and workspaces in
+  other window tabs aren't on screen: `host::offscreen()` lists what they show (a layout
+  reports it with `host::set_offscreen`), so count those too before closing something no
+  view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
-  Mount another panel inside yours with
-  `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
+  Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read

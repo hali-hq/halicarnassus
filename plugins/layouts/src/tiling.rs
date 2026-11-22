@@ -42,12 +42,26 @@ const CRAMPED_BELOW: f32 = 240.;
 const SLIVER_BELOW: f32 = 80.;
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
+/// A pane's tab strip, below the top row.
+const TAB_STRIP_H: f32 = 32.;
+const MAX_TAB_W: f32 = 180.;
 const MIN_PANE: f32 = 160.;
 /// The sidebar's share of the window when it comes back and we don't know better.
 const SIDEBAR_SHARE: f32 = 0.2;
 /// How far back a pane remembers what it showed.
 const MAX_HISTORY: usize = 30;
 
+/// A pane's tab that isn't the one shown: what it shows and its history.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tab {
+    show: String,
+    back: Vec<String>,
+    forward: Vec<String>,
+}
+
+/// A pane: one or more tabs, one of them shown. The shown tab lives in
+/// `show`, `back` and `forward`, so everything that asks what a pane shows
+/// reads those; the others wait in `tabs`.
 #[derive(Clone, Debug)]
 pub struct Pane {
     pub id: u32,
@@ -58,11 +72,139 @@ pub struct Pane {
     back: Vec<String>,
     /// What ⌘[ went back from, nearest last (⌘]).
     forward: Vec<String>,
+    /// Its other tabs, in strip order (the shown one left out).
+    tabs: Vec<Tab>,
+    /// Where the shown tab sits in the strip.
+    at: usize,
 }
 
 impl Pane {
     fn new(id: u32, show: impl Into<String>) -> Self {
-        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new() }
+        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new(), tabs: Vec::new(), at: 0 }
+    }
+
+    // ---- Tabs -----------------------------------------------------------------------
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len() + 1
+    }
+
+    /// The shown tab's place in the strip.
+    pub fn current_tab(&self) -> usize {
+        self.at
+    }
+
+    /// What each tab shows, in strip order.
+    pub fn tab_shows(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.tabs.iter().map(|t| t.show.as_str()).collect();
+        out.insert(self.at, &self.show);
+        out
+    }
+
+    /// The tab showing `reference`, if one does.
+    fn tab_showing(&self, reference: &str) -> Option<usize> {
+        self.tab_shows().iter().position(|s| *s == reference)
+    }
+
+    fn take_shown(&mut self) -> Tab {
+        Tab {
+            show: std::mem::take(&mut self.show),
+            back: std::mem::take(&mut self.back),
+            forward: std::mem::take(&mut self.forward),
+        }
+    }
+
+    fn put_shown(&mut self, tab: Tab) {
+        self.show = tab.show;
+        self.back = tab.back;
+        self.forward = tab.forward;
+    }
+
+    /// Show tab `ix`. Returns whether it changed.
+    fn switch_tab(&mut self, ix: usize) -> bool {
+        if ix == self.at || ix >= self.tab_count() {
+            return false;
+        }
+        let shown = self.take_shown();
+        self.tabs.insert(self.at, shown);
+        let next = self.tabs.remove(ix);
+        self.put_shown(next);
+        self.at = ix;
+        true
+    }
+
+    /// A new tab showing `reference`, right after the shown one, and show it.
+    fn add_tab(&mut self, reference: &str) {
+        let shown = self.take_shown();
+        self.tabs.insert(self.at, shown);
+        self.put_shown(Tab { show: reference.to_owned(), ..Tab::default() });
+        self.at += 1;
+    }
+
+    /// Close tab `ix`, unless it's the last one. Closing the shown tab shows
+    /// the one after it, else the one before. Returns whether it closed.
+    fn close_tab(&mut self, ix: usize) -> bool {
+        if self.tabs.is_empty() || ix >= self.tab_count() {
+            return false;
+        }
+        if ix == self.at {
+            let next = if ix < self.tabs.len() { ix } else { ix - 1 };
+            let tab = self.tabs.remove(next);
+            self.put_shown(tab);
+            self.at = next;
+        } else {
+            self.tabs.remove(if ix < self.at { ix } else { ix - 1 });
+            if ix < self.at {
+                self.at -= 1;
+            }
+        }
+        true
+    }
+
+    /// Move tab `from` to place `to` in the strip (drag and drop).
+    fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let count = self.tab_count();
+        if from >= count || to >= count || from == to {
+            return false;
+        }
+        let shown = self.take_shown();
+        let mut all = std::mem::take(&mut self.tabs);
+        all.insert(self.at, shown);
+        let tab = all.remove(from);
+        all.insert(to, tab);
+        let at = if self.at == from {
+            to
+        } else if from < self.at && to >= self.at {
+            self.at - 1
+        } else if from > self.at && to <= self.at {
+            self.at + 1
+        } else {
+            self.at
+        };
+        let shown = all.remove(at);
+        self.put_shown(shown);
+        self.tabs = all;
+        self.at = at;
+        true
+    }
+
+    /// Drop the tabs that aren't shown and whose reference `keep` turns down.
+    /// Returns whether any went.
+    fn retain_hidden_tabs(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let before = self.tabs.len();
+        let at = self.at;
+        let mut ix = 0;
+        let mut removed_before_at = 0;
+        self.tabs.retain(|t| {
+            let kept = keep(&t.show);
+            if !kept && ix < at {
+                removed_before_at += 1;
+            }
+            ix += 1;
+            kept
+        });
+        self.at -= removed_before_at;
+        self.tabs.len() != before
     }
 
     /// Show `reference` instead of what it shows, which ⌘[ can go back to.
@@ -900,6 +1042,9 @@ impl Tiling {
                 self.focus(id);
                 return changed;
             }
+            if self.reveal_hidden_tab(reference).is_some() {
+                return true;
+            }
             if reference == SIDEBAR {
                 self.dock_sidebar();
                 return true;
@@ -912,6 +1057,10 @@ impl Tiling {
             let changed = self.focused != id;
             self.focus(id);
             return changed;
+        }
+        // A tab behind another in its pane: brought to the front.
+        if placement == Placement::Auto && self.reveal_hidden_tab(reference).is_some() {
+            return true;
         }
         match (placement, self.target_pane()) {
             (Placement::Auto | Placement::Replace, Some(id)) => {
@@ -1014,6 +1163,12 @@ impl Tiling {
         let exists = |id: &str| threads.iter().any(|t| t.id == id);
         let active = host::active_thread().filter(|id| exists(id));
         let mut changed = false;
+        // Tabs behind others whose thread is gone just close.
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id) {
+                changed |= p.retain_hidden_tabs(|show| show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t)));
+            }
+        }
         for id in self.pane_ids() {
             let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:")) else { continue };
             if exists(thread) {
@@ -1209,7 +1364,9 @@ impl Tiling {
     /// stays. Returns whether the tree changed.
     fn request_close(&mut self, pane: u32) -> bool {
         self.menu = None;
-        if self.pane_count() <= 1 {
+        // A pane with tabs loses its shown tab; the last one closes the pane.
+        let tabs = self.root.pane(pane).is_some_and(|p| p.tab_count() > 1);
+        if !tabs && self.pane_count() <= 1 {
             return false;
         }
         let busy = self.root.pane(pane).is_some_and(|p| {
@@ -1220,7 +1377,139 @@ impl Tiling {
             return false;
         }
         self.confirm_close = None;
+        if tabs {
+            let at = self.root.pane(pane).map_or(0, Pane::current_tab);
+            return self.close_tab(pane, at);
+        }
         self.close(pane);
+        true
+    }
+
+    // ---- Pane tabs ------------------------------------------------------------------
+
+    /// A tab that isn't shown but shows `reference`: its pane and place.
+    fn hidden_tab_showing(&self, reference: &str) -> Option<(u32, usize)> {
+        self.pane_ids().into_iter().find_map(|id| {
+            let p = self.root.pane(id)?;
+            let ix = p.tab_showing(reference)?;
+            (ix != p.current_tab()).then_some((id, ix))
+        })
+    }
+
+    /// Bring a tab that shows `reference` to the front of its pane, and focus
+    /// that pane. Returns the pane.
+    fn reveal_hidden_tab(&mut self, reference: &str) -> Option<u32> {
+        let (id, ix) = self.hidden_tab_showing(reference)?;
+        self.root.pane_mut(id)?.switch_tab(ix);
+        self.focus(id);
+        Some(id)
+    }
+
+    /// Show tab `ix` of `pane` and give it the keyboard (its picker if it
+    /// shows nothing yet). Returns whether anything changed.
+    pub fn show_tab(&mut self, pane: u32, ix: usize) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        let switched = p.switch_tab(ix);
+        let show = p.show.clone();
+        self.menu = None;
+        self.query = None;
+        self.confirm_close = None;
+        let focused = self.focus_pane(pane);
+        self.after_tab_change(pane, &show);
+        switched || focused
+    }
+
+    /// Pane `pane` shows another tab now (`show`): it becomes the active
+    /// thread if it's one, and gets the keyboard.
+    fn after_tab_change(&mut self, pane: u32, show: &str) {
+        if show.is_empty() {
+            self.start_picking(pane);
+            return;
+        }
+        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        focus_view_soon(pane);
+    }
+
+    /// Close tab `ix` of `pane` (the pane itself if it's the last). What it
+    /// showed goes on running. Returns whether anything closed.
+    pub fn close_tab(&mut self, pane: u32, ix: usize) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        if p.tab_count() < 2 {
+            return ix == 0 && self.request_close(pane);
+        }
+        let shown = ix == p.current_tab();
+        p.close_tab(ix);
+        let show = p.show.clone();
+        if shown {
+            self.focus(pane);
+            self.after_tab_change(pane, &show);
+        }
+        true
+    }
+
+    /// ⌘T: a new tab in the pane the commands act on, asking what to show.
+    pub fn new_tab(&mut self) {
+        let pane = self.command_pane();
+        self.new_tab_in(pane);
+    }
+
+    fn new_tab_in(&mut self, pane: u32) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        p.add_tab("");
+        self.menu = None;
+        self.focus(pane);
+        self.start_picking(pane);
+        true
+    }
+
+    /// ⌃Tab / ⌃⇧Tab: the next (or previous) tab of the pane the commands
+    /// act on, wrapping around.
+    pub fn cycle_tab(&mut self, forward: bool) -> bool {
+        let pane = self.command_pane();
+        let Some(p) = self.root.pane(pane) else { return false };
+        let n = p.tab_count();
+        if n < 2 {
+            return false;
+        }
+        let ix = if forward { (p.current_tab() + 1) % n } else { (p.current_tab() + n - 1) % n };
+        self.show_tab(pane, ix)
+    }
+
+    /// `open-in-tab` (the sidebar's ⌘⇧-click, `hal open --tab`): show
+    /// `reference` in a new tab of the pane `open` would use. If a tab there
+    /// shows it already, that one comes to the front. Returns whether the
+    /// tree changed.
+    pub fn open_in_tab(&mut self, reference: &str) -> bool {
+        let Some(pane) = self.target_pane() else { return self.open(reference, Placement::Beside) };
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        match p.tab_showing(reference) {
+            Some(ix) => {
+                p.switch_tab(ix);
+            }
+            None if p.show.is_empty() => p.navigate(reference),
+            None => p.add_tab(reference),
+        }
+        self.focus(pane);
+        self.after_tab_change(pane, reference);
+        true
+    }
+
+    /// A reference dropped on `pane`'s tab strip: a new tab showing it, at
+    /// strip place `ix` (the end if none).
+    fn drop_tab(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
+        if Ref::parse(reference).is_none() {
+            return false;
+        }
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        p.add_tab(reference);
+        let to = ix.unwrap_or(usize::MAX).min(p.tab_count() - 1);
+        p.move_tab(p.current_tab(), to);
+        self.focus(pane);
+        self.after_tab_change(pane, reference);
         true
     }
 
@@ -1803,10 +2092,28 @@ impl Tiling {
     pub fn close_reference(&mut self, reference: &str) -> bool {
         let mut closed = false;
         for id in self.pane_ids() {
+            closed |= self.close_tabs_showing(id, reference);
             if self.root.pane(id).is_some_and(|p| p.show == reference) && self.pane_count() > 1 {
                 self.close(id);
                 closed = true;
             }
+        }
+        closed
+    }
+
+    /// Close pane `pane`'s tabs that show `reference`, as long as one tab
+    /// is left (closing the pane is the caller's call). Returns whether any
+    /// closed.
+    ///
+    /// Quietly: the pane may be in a workspace that isn't on screen, so the
+    /// tab that comes to the front doesn't become the active thread or take
+    /// the keyboard.
+    fn close_tabs_showing(&mut self, pane: u32, reference: &str) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        let mut closed = p.retain_hidden_tabs(|show| show != reference);
+        if p.show == reference && p.tab_count() > 1 {
+            let at = p.current_tab();
+            closed |= p.close_tab(at);
         }
         closed
     }
@@ -1819,6 +2126,7 @@ impl Tiling {
         let reference = Ref::thread(thread).as_string();
         let mut closed = false;
         for id in self.pane_ids() {
+            closed |= self.close_tabs_showing(id, &reference);
             let others = self
                 .pane_ids()
                 .into_iter()
@@ -1897,32 +2205,46 @@ impl Tiling {
         self.added = None;
     }
 
-    /// What every pane shows (empty panes and the sidebar left out).
+    /// What every pane's tabs show (empty ones and the sidebar left out).
     pub fn references(&self) -> Vec<String> {
+        self.collect_references(false)
+    }
+
+    /// What the tabs behind others show: not on screen, though their
+    /// workspace is.
+    pub fn hidden_references(&self) -> Vec<String> {
+        self.collect_references(true)
+    }
+
+    fn collect_references(&self, hidden_only: bool) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for id in self.pane_ids() {
-            if let Some(p) = self.root.pane(id)
-                && !p.show.is_empty()
-                && p.show != "thread:"
-                && p.show != SIDEBAR
-                && !out.contains(&p.show)
-            {
-                out.push(p.show.clone());
+            let Some(p) = self.root.pane(id) else { continue };
+            for (ix, show) in p.tab_shows().into_iter().enumerate() {
+                if (hidden_only && ix == p.current_tab())
+                    || show.is_empty()
+                    || show == "thread:"
+                    || show == SIDEBAR
+                    || out.iter().any(|r| r == show)
+                {
+                    continue;
+                }
+                out.push(show.to_owned());
             }
         }
         out
     }
 
-    /// Whether a pane shows `reference`.
+    /// Whether a pane's tab shows `reference` (shown or behind another).
     pub fn shows(&self, reference: &str) -> bool {
-        self.showing(reference).is_some()
+        self.showing(reference).is_some() || self.hidden_tab_showing(reference).is_some()
     }
 
-    /// Focus the pane showing `reference` and give it the keyboard, once
-    /// it's drawn (its workspace was just switched to). Returns whether a
-    /// pane shows it.
+    /// Focus the pane showing `reference` (bringing its tab to the front)
+    /// and give it the keyboard, once it's drawn (its workspace was just
+    /// switched to). Returns whether a pane shows it.
     pub fn reveal(&mut self, reference: &str) -> bool {
-        let Some(id) = self.showing(reference) else { return false };
+        let Some(id) = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference)) else { return false };
         self.focus(id);
         focus_view_soon(id);
         true
@@ -1992,6 +2314,30 @@ impl Tiling {
                 }
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
                 id.is_some_and(|id| self.root.set_sizes(id, sizes))
+            }
+            // A tab dragged along its strip.
+            UiEvent::Dropped(drop) if drop.payload.starts_with("tab:") => {
+                let (Some((from_pane, from)), Some((to_pane, to))) =
+                    (pane_and_tab(&drop.payload, "tab:"), pane_and_tab(&drop.action, "tab-drop:"))
+                else {
+                    return false;
+                };
+                if from_pane != to_pane {
+                    return false;
+                }
+                let to = drop_place(from, to, drop.edge);
+                self.root.pane_mut(to_pane).is_some_and(|p| p.move_tab(from, to))
+            }
+            // Something dropped on a tab strip: a new tab showing it there.
+            UiEvent::ReferenceDropped(drop) if drop.action.starts_with("tab-") => {
+                if let Some((pane, ix)) = pane_and_tab(&drop.action, "tab-drop:") {
+                    let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom);
+                    self.drop_tab(pane, &drop.payload, Some(ix + usize::from(after)))
+                } else if let Some(pane) = drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok()) {
+                    self.drop_tab(pane, &drop.payload, None)
+                } else {
+                    false
+                }
             }
             UiEvent::Dropped(drop) => {
                 let pane = |s: &str, prefix: &str| s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok());
@@ -2219,6 +2565,9 @@ impl Tiling {
             }
             ("tile-show", Some(id)) if !rest.is_empty() => self.show_in(id, rest),
             ("tile-new-thread", Some(id)) => self.new_thread_in(id),
+            ("tab-go", Some(id)) => rest.parse().is_ok_and(|ix| self.show_tab(id, ix)),
+            ("tab-close", Some(id)) => rest.parse().is_ok_and(|ix| self.close_tab(id, ix)),
+            ("tab-new", Some(id)) => self.new_tab_in(id),
             ("tile-preset", Some(id)) => match Preset::from_command(rest) {
                 Some(preset) => {
                     // Its conversation is the one in this pane.
@@ -2381,7 +2730,10 @@ impl Tiling {
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
-            .child(self.header(pane, top, left, cx))
+            // With tabs, their strip is the top row (the title bar's, in the
+            // top row of panes) and the header sits under it.
+            .when(pane.tab_count() > 1, |d| d.child(Self::tab_strip(pane, top, left, cx)))
+            .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
@@ -2389,6 +2741,97 @@ impl Tiling {
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+    }
+
+    /// A pane's tabs: click one to show it, drag to reorder, drop something
+    /// on the strip for a new tab. Tabs behind others say what's going on
+    /// in them.
+    fn tab_strip(pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+        let id = pane.id;
+        let height = if top { TITLEBAR_H } else { TAB_STRIP_H };
+        let mut strip = div()
+            .h(height)
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(2.)
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
+            .pr(6.)
+            .bg("sidebar-bg")
+            .border_b(1.)
+            .border_color("border")
+            .overflow_hidden()
+            .when(top, |d| d.window_drag())
+            .reference_drop_target(action("tab-strip", id));
+        for (ix, show) in pane.tab_shows().into_iter().enumerate() {
+            let current = ix == pane.current_tab();
+            let title = cx.title(show);
+            let status = if current {
+                None
+            } else {
+                cx.catalog.iter().find(|i| i.entry.reference == show).and_then(|i| i.entry.status.clone())
+            };
+            strip = strip.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .h(24.)
+                    .pl(10.)
+                    .pr(3.)
+                    .min_w(48.)
+                    .max_w(MAX_TAB_W)
+                    .shrink(1.)
+                    .rounded(6.)
+                    .text_sm()
+                    // Every tab has the border, so the current one's doesn't
+                    // make it wider; only the current one shows it.
+                    .border_1()
+                    .when(current, |d| d.bg("surface-raised").border_color("border").text_color("text"))
+                    .when(!current, |d| {
+                        d.border_color(faded("border", 0.))
+                            .text_color("text-muted")
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                    })
+                    .tooltip(title.clone())
+                    .on_click(format!("tab-go:{id}:{ix}"))
+                    .draggable(format!("tab:{id}:{ix}"))
+                    .drop_target(format!("tab-drop:{id}:{ix}"))
+                    .reference_drop_target(format!("tab-drop:{id}:{ix}"))
+                    .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
+                        d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(16.)
+                            .rounded(4.)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .text_color("text-faint")
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                            .tooltip("Close tab")
+                            .on_click(format!("tab-close:{id}:{ix}"))
+                            .child(icon("x").size(10.)),
+                    ),
+            );
+        }
+        strip.child(
+            div()
+                .flex_none()
+                .size(22.)
+                .rounded(5.)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .text_color("text-faint")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .tooltip("New tab  ⌘T")
+                .on_click(action("tab-new", id))
+                .child(icon("plus").size(12.)),
+        )
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the
@@ -2662,6 +3105,8 @@ impl Tiling {
     /// "Close this pane?" when something runs in it.
     fn confirm_card(pane: &Pane, cx: &Ctx) -> El {
         let id = pane.id;
+        // ⌘W closes a pane's shown tab while it has several.
+        let tab = pane.tab_count() > 1;
         overlay(OverlayAnchor::BelowRight)
             .on_click_outside("tile-close-cancel")
             .id(format!("tile-confirm-{id}"))
@@ -2675,15 +3120,15 @@ impl Tiling {
             .shadow()
             .flex_col()
             .gap(10.)
-            .child(text("Close this pane?").text_sm().medium().text_color("text"))
-            .child(text(confirm_text(&pane.show, &cx.title(&pane.show))).text_xs().text_color("text-muted"))
+            .child(text(if tab { "Close this tab?" } else { "Close this pane?" }).text_sm().medium().text_color("text"))
+            .child(text(confirm_text(&pane.show, &cx.title(&pane.show), tab)).text_xs().text_color("text-muted"))
             .child(
                 div()
                     .flex_row()
                     .justify_end()
                     .gap(6.)
                     .child(ghost_button("Cancel").on_click("tile-close-cancel"))
-                    .child(primary_button("Close pane  ⌘W").on_click(action("tile-close", id))),
+                    .child(primary_button(if tab { "Close tab  ⌘W" } else { "Close pane  ⌘W" }).on_click(action("tile-close", id))),
             )
     }
 
@@ -2805,6 +3250,25 @@ fn neighbor(rects: &[(u32, [f32; 4])], from: u32, dir: Dir, recent: &[u32]) -> O
             gap.then(overlap).then(back).then(a.3.total_cmp(&b.3))
         })
         .map(|(id, ..)| id)
+}
+
+/// `<prefix><pane>:<tab>` (a tab's drag payload or drop action).
+fn pane_and_tab(s: &str, prefix: &str) -> Option<(u32, usize)> {
+    let (pane, tab) = s.strip_prefix(prefix)?.split_once(':')?;
+    Some((pane.parse().ok()?, tab.parse().ok()?))
+}
+
+/// Where a tab dragged from place `from` lands when dropped on the tab at
+/// `onto`: before it on its left half, after it on its right half (the
+/// places counted with the dragged tab still in the strip).
+fn drop_place(from: usize, onto: usize, edge: DropEdge) -> usize {
+    let after = match edge {
+        DropEdge::Right | DropEdge::Bottom => true,
+        DropEdge::Left | DropEdge::Top => false,
+        DropEdge::Center => from < onto,
+    };
+    let slot = onto + usize::from(after);
+    if slot > from { slot - 1 } else { slot }
 }
 
 fn filter_id(pane: u32) -> String {
@@ -2952,13 +3416,14 @@ fn section_of(item: &CatalogItem) -> Section {
 }
 
 /// Why closing a pane needs a second look, by what it shows.
-fn confirm_text(reference: &str, title: &str) -> String {
+fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
     let what = match Ref::parse(reference).map(|r| r.kind) {
         Some(kind) if kind == Ref::THREAD => format!("Claude is still working in “{title}”."),
         Some(kind) if kind == Ref::TERMINAL => format!("A program is still running in the terminal “{title}”."),
         _ => format!("“{title}” is still running."),
     };
-    format!("{what} Closing the pane doesn't stop it, and ⌘K opens it again.")
+    let closing = if tab { "the tab" } else { "the pane" };
+    format!("{what} Closing {closing} doesn't stop it, and ⌘K opens it again.")
 }
 
 // ---- Saving --------------------------------------------------------------------------------
@@ -2975,6 +3440,21 @@ impl Persist for Tile {
                 }
                 if !p.forward.is_empty() {
                     map.insert("forward".into(), p.forward.to_json());
+                }
+                if !p.tabs.is_empty() {
+                    let tabs = p.tabs.iter().map(|t| {
+                        let mut tab = std::collections::BTreeMap::new();
+                        tab.insert("show".into(), t.show.to_json());
+                        if !t.back.is_empty() {
+                            tab.insert("back".into(), t.back.to_json());
+                        }
+                        if !t.forward.is_empty() {
+                            tab.insert("forward".into(), t.forward.to_json());
+                        }
+                        Value::Object(tab)
+                    });
+                    map.insert("tabs".into(), Value::Array(tabs.collect()));
+                    map.insert("tab".into(), p.at.to_json());
                 }
             }
             Tile::Split { id, axis, sizes, children } => {
@@ -3001,8 +3481,22 @@ impl Persist for Tile {
                 (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
                 (None, None, None) => return None,
             };
-            let history = |key: &str| value.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
-            return Some(Tile::Pane(Pane { id, show, back: history("back"), forward: history("forward") }));
+            let history = |v: &Value, key: &str| v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            // Its other tabs (saved since panes have tabs).
+            let tabs: Vec<Tab> = value
+                .get("tabs")
+                .and_then(Value::as_array)
+                .map(|tabs| {
+                    tabs.iter()
+                        .filter_map(|t| {
+                            let show = t.get("show").and_then(String::from_json)?;
+                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward") })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let at = value.get("tab").and_then(usize::from_json).unwrap_or(0).min(tabs.len());
+            return Some(Tile::Pane(Pane { id, show, back: history(value, "back"), forward: history(value, "forward"), tabs, at }));
         }
         let id = value.get("split").and_then(u32::from_json)?;
         let axis = match value.get("axis")?.as_str()? {
@@ -3919,6 +4413,123 @@ mod tests {
         // Showing the same thing again isn't a step.
         p.navigate("terminal:t1");
         assert_eq!(p.back.len(), 1);
+    }
+
+    /// A pane with tabs "a".."e" (from `shows`), showing `at`.
+    fn tabbed(shows: &[&str], at: usize) -> Pane {
+        let mut p = Pane::new(3, shows[0]);
+        for show in &shows[1..] {
+            p.add_tab(show);
+        }
+        assert!(p.switch_tab(at) || at == shows.len() - 1);
+        p
+    }
+
+    #[test]
+    fn tabs_open_switch_and_keep_their_history() {
+        let mut p = Pane::new(3, "a");
+        p.navigate("a2");
+        p.add_tab("b");
+        assert_eq!(p.tab_shows(), ["a2", "b"]);
+        assert_eq!(p.current_tab(), 1);
+        // A new tab goes right after the shown one.
+        p.switch_tab(0);
+        p.add_tab("c");
+        assert_eq!(p.tab_shows(), ["a2", "c", "b"]);
+        // Each tab keeps its own back/forward.
+        p.switch_tab(0);
+        assert_eq!(p.show, "a2");
+        assert!(p.step(false, |_| true));
+        assert_eq!(p.show, "a");
+        p.switch_tab(2);
+        assert!(!p.can_step(false));
+        p.switch_tab(0);
+        assert!(p.can_step(true));
+    }
+
+    #[test]
+    fn closing_a_tab_shows_the_next_else_the_one_before() {
+        let mut p = tabbed(&["a", "b", "c"], 1);
+        assert!(p.close_tab(1));
+        assert_eq!((p.tab_shows(), p.show.as_str()), (vec!["a", "c"], "c"));
+        assert!(p.close_tab(1));
+        assert_eq!((p.tab_shows(), p.show.as_str()), (vec!["a"], "a"));
+        assert!(!p.close_tab(0), "the last tab stays");
+        // Closing one before the shown one keeps showing it.
+        let mut p = tabbed(&["a", "b", "c"], 2);
+        assert!(p.close_tab(0));
+        assert_eq!((p.tab_shows(), p.current_tab()), (vec!["b", "c"], 1));
+    }
+
+    #[test]
+    fn moving_tabs_keeps_the_shown_one() {
+        for from in 0..4 {
+            for to in 0..4 {
+                for at in 0..4 {
+                    let mut p = tabbed(&["a", "b", "c", "d"], at);
+                    let shown = p.show.clone();
+                    p.move_tab(from, to);
+                    let mut want = vec!["a", "b", "c", "d"];
+                    let tab = want.remove(from);
+                    want.insert(to, tab);
+                    assert_eq!(p.tab_shows(), want, "{from}→{to} showing {at}");
+                    assert_eq!(p.show, shown);
+                    assert_eq!(p.tab_shows()[p.current_tab()], shown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_tab_on_another_lands_beside_it() {
+        // a b c d, dragging a: onto c's right half → b c a d.
+        let mut p = tabbed(&["a", "b", "c", "d"], 0);
+        p.move_tab(0, drop_place(0, 2, DropEdge::Right));
+        assert_eq!(p.tab_shows(), ["b", "c", "a", "d"]);
+        // d onto b's left half → a d b c.
+        let mut p = tabbed(&["a", "b", "c", "d"], 0);
+        p.move_tab(3, drop_place(3, 1, DropEdge::Left));
+        assert_eq!(p.tab_shows(), ["a", "d", "b", "c"]);
+    }
+
+    #[test]
+    fn hidden_tabs_can_go_without_touching_the_shown_one() {
+        let mut p = tabbed(&["x", "a", "x", "b"], 3);
+        assert!(p.retain_hidden_tabs(|s| s != "x"));
+        assert_eq!((p.tab_shows(), p.show.as_str()), (vec!["a", "b"], "b"));
+    }
+
+    #[test]
+    fn tabs_round_trip_through_json() {
+        let mut t = Tiling::default();
+        let mut p = tabbed(&["thread:a", "file:/b", "terminal:c"], 1);
+        p.navigate("file:/b2");
+        p.id = 3;
+        *t.root.pane_mut(3).unwrap() = p;
+        let back = Tiling::from_json(&t.to_json()).unwrap();
+        let p = back.root.pane(3).unwrap();
+        assert_eq!(p.tab_shows(), ["thread:a", "file:/b2", "terminal:c"]);
+        assert_eq!(p.current_tab(), 1);
+        assert!(p.can_step(false));
+        // Background tabs count for `shows`, and only they are hidden.
+        assert!(back.shows("terminal:c"));
+        assert_eq!(back.hidden_references(), ["thread:a", "terminal:c"]);
+    }
+
+    #[test]
+    fn closing_a_reference_closes_its_tabs_first() {
+        let mut t = Tiling::default();
+        *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["thread:a", "terminal:c"], 0); p.id = 3; p };
+        // Only the sidebar and this pane: its tab goes, the pane stays.
+        assert!(t.close_reference("terminal:c"));
+        assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:a"]);
+        // The shown tab goes too, quietly (no host calls), and the next one shows.
+        *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["thread:a", "terminal:c", "file:/d"], 1); p.id = 3; p };
+        assert!(t.close_reference("terminal:c"));
+        let p = t.root.pane(3).unwrap();
+        assert_eq!((p.tab_shows(), p.show.as_str()), (vec!["thread:a", "file:/d"], "file:/d"));
+        // A pane's last tab isn't closed by it (the pane is, when it isn't the last).
+        assert!(!t.close_reference("thread:x"));
     }
 
     #[test]
