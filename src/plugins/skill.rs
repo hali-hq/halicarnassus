@@ -141,7 +141,7 @@ description: {DESCRIPTION}
 # Changing Halicarnassus
 
 You are running inside Halicarnassus, a desktop app for Claude Code. Everything in its window
-(layouts, sidebar, conversation, composer, ⌘K palette, the Plugins panel) is a WebAssembly
+(layouts, sidebar, conversation, composer, ⌘K palette, Settings) is a WebAssembly
 plugin written in Rust. The app watches every plugin's source: a second or two after a file
 changes, it rebuilds that plugin and hot-swaps it into the open window, keeping its state
 (`save_state` → `init`). A failed build leaves the previous version running and shows the
@@ -320,6 +320,15 @@ Rules:
   (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not
   quitting, so write as you go and read it back in `init` (drafts, selections, open tabs).
   `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
+- A plugin with settings adds a section to Settings (⌘,) with `.settings(panel, title, icon)` in
+  its manifest: that panel is drawn beside Settings' section list (it isn't offered to panes).
+  `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it.
+- A panel that should open over the app instead of in a pane (a picker, a dialog) is declared
+  with `.window(name, title, WindowSize::Compact)` (⌘K-like: near the top, as tall as its
+  content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;
+  don't draw your own card. `host::open("panel:<plugin-id>/<name>")` shows it, ⌘K lists it,
+  Esc or a click outside closes it (`host::close_modal()` from code); pass props with
+  `host::open_modal(panel, props)`.
 - Things on screen are named by references: `thread:<id>`, `file:<path>`, `terminal:<id>`,
   `panel:<plugin-id>/<panel>`, or your own kind (`<plugin-id>:…`); `hal_sdk::Ref` builds them.
   `host::open(ref, placement)` asks the layout to show one; `host::close(ref)` takes it away;

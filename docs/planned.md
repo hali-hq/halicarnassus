@@ -5,7 +5,32 @@ logged in `docs/history/`.
 
 ## In progress
 
+### Task tracker plugin, and the host features it needs
+Owner: thread "Local JSON Task Tracker Plugin", worktree `.claude/worktrees/tasks`, branch
+`tasks`. A lightweight Linear in git that agents pick up and complete. It's also the first
+plugin loaded from a project. Decided (history 2026-11-21, "Task tracker: design"):
+- **Host:** project plugins from `<repo>/.halicarnassus/plugins/`, trusted per repo, scoped to
+  that project by default (a manifest flag makes one app-wide); a `write-files` capability
+  (atomic writes, copying files, listing a folder); a file-changed event; `hal call <plugin>
+  <method> [args…]` plus a plugin `call` export, with the calling thread and cwd; skills
+  declared in plugin manifests, written into the session-only Claude plugin; `new-thread`
+  returns the new thread's id; a window screenshot host call.
+- **Plugin** (`.halicarnassus/plugins/tasks`, app-wide): one file per issue,
+  `.tasks/T-xxxx.json` (random base-36 IDs); fields id, title, markdown description, status
+  (Backlog/Todo/In progress/Done/Canceled), priority, labels, timestamps, comments. No
+  assignee. Claims go to the main checkout at once; Done and the closing comment land with the
+  branch. Screenshots of the Hali window attach to comments, saved under `.tasks/files/<id>/`,
+  downscaled to about 1600 px. Pick-up: you name the issue, or Start in the panel opens a
+  thread. List grouped by status, keyboard-first.
+- **Then:** move `planned.md`'s items into `.tasks/` and point AGENTS.md at the tracker.
+
 ## Next
+
+### Settings: customizable keybindings
+A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
+the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
+manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
+overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
 
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
@@ -62,16 +87,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 `plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
-
-### Settings panel: sections, and customizable shortcuts
-The ⌘, panel is the plugin manager (`plugins/plugin-manager`), and it's organised around
-plugins and layouts (Claude config folder, Layout, Panels, new plugin…), which is confusing as
-the app's settings. Rework it into **Settings** with sections: **Plugins**, **Layouts** (pick a
-layout, open panels), **Claude** (config folder, models, defaults), and **Keybindings**.
-- **Keybindings:** every shortcut should be customizable there: plugin commands, the host's
-  base keys, and the composer's (send, steer, queue). Today plugin keys are only the
-  manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
-  overrides in `ui.json` and apply them in `rebind_keys`.
 
 ### `install.sh` deletes the bundle the dev app runs from
 `scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's

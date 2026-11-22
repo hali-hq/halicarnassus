@@ -139,6 +139,7 @@ impl PluginRegistry {
                         title: s.title.clone(),
                         description: s.description.clone(),
                         is_layout,
+                        window: if is_layout { None } else { s.window },
                     });
                 }
             }
@@ -171,6 +172,27 @@ impl PluginRegistry {
         self.active_entries(config)
             .filter_map(|e| e.manifest.as_ref())
             .flat_map(|m| m.viewers.iter().map(move |v| format!("{}/{}", m.id, v.panel)))
+            .collect()
+    }
+
+    /// Panels that are Settings sections ("<plugin-id>/<panel>"): shown
+    /// inside Settings, not offered to panes.
+    pub fn settings_panels(&self, config: &UiConfig) -> Vec<String> {
+        self.settings_sections_with(config).into_iter().map(|s| s.panel).collect()
+    }
+
+    /// Every loaded plugin's Settings sections, in load order.
+    pub fn settings_sections_with(&self, config: &UiConfig) -> Vec<t::SettingsSection> {
+        self.active_entries(config)
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| {
+                m.settings.iter().map(move |s| t::SettingsSection {
+                    panel: format!("{}/{}", m.id, s.panel),
+                    title: s.title.clone(),
+                    icon: s.icon.clone(),
+                    plugin_name: m.name.clone(),
+                })
+            })
             .collect()
     }
 
@@ -291,6 +313,19 @@ pub fn has_surface(qualified: &str, cx: &App) -> bool {
         .any(|s| s.id == qualified)
 }
 
+/// How a panel ("<plugin-id>/<panel>") opens if it's a window.
+pub fn window_of(qualified: &str, cx: &App) -> Option<t::WindowSize> {
+    let registry = cx.global::<PluginRegistry>();
+    registry.surfaces_with(cx.global::<UiConfig>()).into_iter().find(|s| s.id == qualified)?.window
+}
+
+/// The window panel a reference names, if it is one: `panel:<id>` of a
+/// panel declared with `window`.
+fn window_panel(reference: &str, cx: &App) -> Option<String> {
+    let panel = reference.strip_prefix("panel:")?;
+    window_of(panel, cx).map(|_| panel.to_owned())
+}
+
 /// The panel ("<plugin-id>/<panel>") that shows a reference: the panel
 /// itself for `panel:`, else the one that declared the kind. Errs with a line
 /// to show in its place.
@@ -309,8 +344,25 @@ pub fn resolve_reference(reference: &str, cx: &App) -> Result<String, String> {
 
 /// Hand an `open` request to the current layout, which decides where it goes.
 pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App) {
+    // Windows open over everything, not in the layout.
+    if let Some(panel) = window_panel(&reference, cx) {
+        super::root::open_modal(panel, "{}".into(), cx);
+        return;
+    }
     let request = t::OpenRequest { reference, placement, from: from.to_owned() };
     to_layout(t::UiEvent::OpenRequested(request), cx);
+}
+
+/// Stop showing a reference: close the window if it's the one open, else
+/// ask the layout.
+pub fn close(reference: String, cx: &mut App) {
+    if let Some(panel) = window_panel(&reference, cx) {
+        if super::root::modal_panel(cx).as_deref() == Some(panel.as_str()) {
+            super::root::close_modal(cx);
+        }
+        return;
+    }
+    to_layout(t::UiEvent::CloseRequested(reference), cx);
 }
 
 /// Deliver a request to the current layout, with its view. Returns false if
@@ -678,9 +730,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
-            Effect::Close(reference) => {
-                to_layout(t::UiEvent::CloseRequested(reference), cx);
-            }
+            Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::Visit(key) => super::recent::visit(&key, cx),
             Effect::ResetPlugin(id) => {

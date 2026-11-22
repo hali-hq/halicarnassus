@@ -4,7 +4,7 @@
 //! tiling decides where things go (see `tiling.rs`).
 //!
 //! Layouts are still plugins, so someone can write another one and switch to
-//! it in Plugins → Layout.
+//! it in Settings → Layout.
 
 mod tiling;
 

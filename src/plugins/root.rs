@@ -13,6 +13,7 @@ use gpui::{
 use super::{
     manager,
     registry::{self, PluginRegistry, RenderEpoch},
+    runtime::t,
     view::{Mount, PluginView},
 };
 use crate::{
@@ -32,6 +33,11 @@ pub fn open_modal(panel: String, props: String, cx: &mut App) {
 
 pub fn close_modal(cx: &mut App) {
     cx.set_global(Modal(None));
+}
+
+/// The panel open in the modal layer, if any.
+pub fn modal_panel(cx: &App) -> Option<String> {
+    cx.try_global::<Modal>()?.0.as_ref().map(|(panel, _)| panel.clone())
 }
 
 pub fn modal_open(cx: &App) -> bool {
@@ -93,7 +99,12 @@ impl Root {
                 let (plugin, surface) = registry::split_qualified(&panel)?;
                 let (plugin, surface, view_props) =
                     (plugin.to_owned(), surface.to_owned(), props.clone());
-                let view = cx.new(|cx| PluginView::new(plugin, surface, Mount::top("modal", view_props), cx));
+                let compact = registry::window_of(&panel, cx) == Some(t::WindowSize::Compact);
+                let view = cx.new(|cx| {
+                    let mut view = PluginView::new(plugin, surface, Mount::top("modal", view_props), cx);
+                    view.fit_height = compact;
+                    view
+                });
                 Some((panel, props, view))
             });
         }
@@ -495,34 +506,7 @@ impl Render for Root {
             .font_family(theme::UI_FONT)
             .child(body)
             .children(drag_strip)
-            .children(self.modal.as_ref().map(|(_, _, view)| {
-                deferred(
-                    div()
-                        .id("modal-layer")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .occlude()
-                        .bg(gpui::rgba(0x00000066))
-                        .flex()
-                        .justify_center()
-                        .pt(viewport.height * 0.14)
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
-                        .child(
-                            div()
-                                .id("modal")
-                                .w(px(640.))
-                                .max_h(viewport.height * 0.7)
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .child(view.clone()),
-                        ),
-                )
-                .priority(3)
-            }))
+            .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
             .children(
@@ -532,4 +516,86 @@ impl Render for Root {
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
     }
+}
+
+/// The modal layer: the app dimmed, and the open panel over it. A panel
+/// declared as a window gets a frame for its size; any other draws its own
+/// card in a 640 px column. A click outside closes it.
+fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>, cx: &App) -> AnyElement {
+    let surface = cx
+        .global::<PluginRegistry>()
+        .surfaces_with(cx.global::<super::config::UiConfig>())
+        .into_iter()
+        .find(|s| s.id == panel);
+    let card = |d: gpui::Stateful<gpui::Div>| {
+        d.rounded(px(14.))
+            .bg(theme::surface_raised())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_lg()
+            .overflow_hidden()
+    };
+    let frame = div()
+        .id("modal")
+        .flex()
+        .flex_col()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let (frame, top) = match surface.as_ref().and_then(|s| s.window) {
+        None => (frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()), viewport.height * 0.14),
+        Some(t::WindowSize::Compact) => {
+            (card(frame.w(px(640.)).max_h(viewport.height * 0.7)).child(view.clone()), viewport.height * 0.14)
+        }
+        Some(t::WindowSize::Dialog) => {
+            let height = (viewport.height * 0.8).min(px(620.));
+            let title = surface.map(|s| s.title).unwrap_or_default();
+            let frame = card(frame.w((viewport.width * 0.9).min(px(860.))).h(height))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(40.))
+                        .pl_4()
+                        .pr_2()
+                        .border_b_1()
+                        .border_color(theme::border())
+                        .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(
+                            div()
+                                .id("modal-close")
+                                .size(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::surface_hover()))
+                                .child(crate::ui::icons::Icon::X.svg().size(px(14.)).text_color(theme::text_faint()))
+                                .on_click(|_, _, cx| close_modal(cx)),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(view.clone()));
+            (frame, ((viewport.height - height) * 0.4).max(px(0.)))
+        }
+    };
+    deferred(
+        div()
+            .id("modal-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(viewport.width)
+            .h(viewport.height)
+            .occlude()
+            .bg(gpui::rgba(0x00000066))
+            .flex()
+            .justify_center()
+            // Not stretched to the layer's height: a compact window fits its content.
+            .items_start()
+            .pt(top)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
+            .child(frame),
+    )
+    .priority(3)
+    .into_any_element()
 }

@@ -174,7 +174,7 @@ impl Plugin for Sidebar {
                     .p(8.)
                     .flex_row()
                     .gap(4.)
-                    .child(footer_button("puzzle", "Plugins", "plugins"))
+                    .child(footer_button("sliders", "Settings", "settings"))
                     .child(footer_button("archive", "Archived", "archived"))
                     .child(div().flex_1())
                     .child(footer_button("command", "Commands  ⌘K", "palette")),
@@ -328,7 +328,7 @@ impl Plugin for Sidebar {
                     }
                 }
             }
-            "plugins" => host::run_command("hal.plugins/open"),
+            "settings" => open_settings(None),
             "palette" => host::run_command("hal.palette/open"),
             _ => {}
         }

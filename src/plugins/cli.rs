@@ -231,9 +231,14 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             };
             let reference = reference.to_owned();
             let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
-                Ok(_) => {
+                Ok(panel) => {
+                    let window = registry::window_of(&panel, cx).is_some();
                     registry::apply_effects("hal", vec![Effect::Open(reference.clone(), placement)], cx);
-                    Ok(format!("Asked the layout to open {reference}."))
+                    Ok(if window {
+                        format!("Opened {reference} (a window).")
+                    } else {
+                        format!("Asked the layout to open {reference}.")
+                    })
                 }
                 Err(why) => Err(why),
             });
@@ -564,6 +569,10 @@ fn panels(cx: &mut App) -> Reply {
     out.push_str("\nPanels:\n");
     for s in surfaces.iter().filter(|s| !s.is_layout) {
         out.push_str(&format!("   {}  {}\n", s.id, s.title));
+    }
+    out.push_str("\nSettings sections:\n");
+    for s in registry.settings_sections_with(config) {
+        out.push_str(&format!("   {}  {}\n", s.panel, s.title));
     }
     out.push_str("\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n");
     let mut viewers: Vec<(String, String)> = registry

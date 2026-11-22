@@ -90,6 +90,8 @@ pub struct PluginView {
     pub props: String,
     /// What the slot that mounted it asked to show (empty for top-level views).
     pub reference: String,
+    /// As tall as its content rather than filling its box (a compact window).
+    pub fit_height: bool,
     view_id: u64,
     /// Where it's mounted: the view whose slot holds it, and that slot's id.
     parent: Option<u64>,
@@ -159,6 +161,7 @@ impl PluginView {
             surface,
             props: mount.props,
             reference: mount.reference,
+            fit_height: false,
             view_id,
             parent: mount.parent,
             slot: mount.slot,
@@ -812,6 +815,11 @@ impl PluginView {
             Ok(panel) => panel,
             Err(why) => return unavailable(&why),
         };
+        // Windows open over everything (e.g. a pane saved before its panel
+        // became one).
+        if registry::window_of(&panel, cx).is_some() {
+            return unavailable(&format!("“{panel}” opens as a window, not in a pane."));
+        }
         let Some((plugin, surface)) = registry::split_qualified(&panel) else {
             return unavailable(&format!("No panel “{panel}”."));
         };
@@ -1211,7 +1219,8 @@ impl Render for PluginView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::selection_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::selection_mouse_up))
             .relative()
-            .size_full()
+            .w_full()
+            .when(!self.fit_height, |d| d.h_full())
             .flex()
             .flex_col()
             .child(measure)
