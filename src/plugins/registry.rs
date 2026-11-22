@@ -52,6 +52,9 @@ pub struct PluginEntry {
     /// Keystrokes the running instance takes while one of its views has the
     /// keyboard itself (`set-view-keys`). Cleared when it reloads.
     pub view_keys: Vec<String>,
+    /// What the running instance offers to `@`-mention (`set-mentionables`),
+    /// one source per kind. Cleared when it reloads.
+    pub mentions: Vec<t::MentionSource>,
     /// Modification time of the `.wasm` this app last built from source.
     pub fresh_mtime: Option<std::time::SystemTime>,
     /// The build the running instance came from.
@@ -87,6 +90,7 @@ impl PluginEntry {
             loaded_mtime: None,
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
+            mentions: Vec::new(),
             fresh_mtime: None,
             loaded: None,
             source_info: None,
@@ -388,6 +392,36 @@ impl PluginRegistry {
             }
         }
         out
+    }
+
+    /// What the active plugins that serve `cwd` offer to `@`-mention there,
+    /// each item's `context` left out.
+    pub fn mentionables(&self, cwd: &Path, config: &UiConfig) -> Vec<t::MentionSource> {
+        self.active_entries(config)
+            .filter(|e| e.serves(cwd))
+            .flat_map(|e| &e.mentions)
+            .filter(|s| s.folders.is_empty() || s.folders.iter().any(|f| cwd.starts_with(f)))
+            .map(|s| t::MentionSource {
+                items: s
+                    .items
+                    .iter()
+                    .map(|i| t::Mentionable { context: String::new(), ..i.clone() })
+                    .collect(),
+                ..s.clone()
+            })
+            .collect()
+    }
+
+    /// The `context` of what the active plugin `plugin` offers as
+    /// `@<kind>:<token>`.
+    pub fn mention_context(&self, plugin: &str, kind: &str, token: &str, config: &UiConfig) -> Option<String> {
+        self.active(plugin, config)?
+            .mentions
+            .iter()
+            .filter(|s| s.kind == kind)
+            .flat_map(|s| &s.items)
+            .find(|i| i.token == token)
+            .map(|i| i.context.clone())
     }
 
     pub fn commands(&self) -> Vec<t::CommandRef> {
@@ -832,6 +866,49 @@ pub fn rebind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// Keep what `plugin_id` offers to `@`-mention of `source.kind`, replacing
+/// what it offered of that kind before (none: withdraw them).
+fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App) {
+    if let Err(err) = check_mention_kind(&source.kind) {
+        eprintln!("[plugin {plugin_id}] set-mentionables: {err}");
+        return;
+    }
+    if source.open_method.contains(|c: char| c == ':' || c.is_whitespace()) {
+        eprintln!("[plugin {plugin_id}] set-mentionables: the open method {:?} has a colon or a space", source.open_method);
+        return;
+    }
+    source.plugin = plugin_id.to_owned();
+    source.items.retain(|i| mention_token_ok(&i.token));
+    cx.update_global::<PluginRegistry, _>(|registry, _| {
+        for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+            entry.mentions.retain(|s| s.kind != source.kind);
+            if !source.items.is_empty() {
+                entry.mentions.push(source.clone());
+            }
+        }
+    });
+}
+
+/// A token the composer can find again in a message: no whitespace, and no
+/// punctuation at the end (where a mention stops, as in "see @task:T-k3f9.").
+fn mention_token_ok(token: &str) -> bool {
+    !token.contains(char::is_whitespace) && token.chars().next_back().is_some_and(|c| !",.;:!?)\"'".contains(c))
+}
+
+/// A mention kind is lowercase letters, digits and dashes, starting with a
+/// letter; `thread` is the composer's own.
+fn check_mention_kind(kind: &str) -> Result<(), String> {
+    let well_formed = kind.starts_with(|c: char| c.is_ascii_lowercase())
+        && kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !well_formed {
+        return Err(format!("the kind \"{kind}\" isn't lowercase letters, digits and dashes"));
+    }
+    if kind == "thread" {
+        return Err("the kind \"thread\" is the composer's own".into());
+    }
+    Ok(())
+}
+
 /// Note the active thread's folder; true if that changes which project
 /// plugins are in scope.
 pub fn update_active_cwd(cx: &mut App) -> bool {
@@ -1024,6 +1101,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FocusViewItself(view) => {
                 inputs::with_window(cx, |window, cx| super::screen::focus_view_itself(view, window, cx));
             }
+            Effect::SetMentionables(source) => set_mentionables(plugin_id, source, cx),
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);
@@ -1349,5 +1427,22 @@ pub(crate) mod tests {
         assert!(!user.scoped());
         assert_eq!(user.project_root(), None);
         assert!(user.serves(Path::new("/anywhere")));
+    }
+
+    #[test]
+    fn mention_kinds_are_lowercase_words_other_than_thread() {
+        assert!(check_mention_kind("task").is_ok());
+        assert!(check_mention_kind("gh-issue2").is_ok());
+        for bad in ["", "Task", "2fa", "a b", "a:b", "thread"] {
+            assert!(check_mention_kind(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mention_tokens_survive_being_written_in_a_message() {
+        assert!(mention_token_ok("T-k3f9") && mention_token_ok("a.b"));
+        for bad in ["", "a b", "v1.", "x:", "y)"] {
+            assert!(!mention_token_ok(bad), "{bad:?}");
+        }
     }
 }

@@ -1,7 +1,8 @@
 //! `@`-mentions in message text, as the composer writes them: `@path`,
-//! `@"path with spaces"` and `@thread:<slug>`. [`parse`] finds them, so the
-//! composer can draw them as chips while you type and the conversation can
-//! draw them in sent messages.
+//! `@"path with spaces"`, `@thread:<slug>` and `@<kind>:<token>` for what
+//! plugins offer (the WIT's `mention-source`, e.g. `@task:T-k3f9`). [`parse`]
+//! finds them, so the composer can draw them as chips while you type and the
+//! conversation can draw them in sent messages.
 
 use std::ops::Range;
 
@@ -60,6 +61,17 @@ pub fn parse(text: &str) -> Vec<Mention<'_>> {
     found
 }
 
+/// What a [`MentionKind::File`] path names if it reads `<kind>:<token>`
+/// (`task:T-k3f9`): something a plugin may offer as a `mention-source` of
+/// that kind (lowercase letters, digits and dashes, starting with a letter).
+/// Whether one does is for the caller to look up (`host::mentionables`).
+pub fn tagged(path: &str) -> Option<(&str, &str)> {
+    let (kind, token) = path.split_once(':')?;
+    let kind_ok = kind.starts_with(|c: char| c.is_ascii_lowercase())
+        && kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    (kind_ok && !token.is_empty()).then_some((kind, token))
+}
+
 /// A title as a mention-safe slug: "Fix the build!" -> "fix-the-build".
 /// `hal thread` resolves these too (`title_slug` in src/plugins/cli_thread.rs): keep them alike.
 pub fn slug(title: &str) -> String {
@@ -102,6 +114,17 @@ mod tests {
     fn skips_what_isnt_a_mention() {
         assert_eq!(kinds("mail a@b.com, a lone @ or @, @\"unclosed\nquote\" @thread: @\"\""), []);
         assert_eq!(kinds("@a\n@b"), [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]);
+    }
+
+    #[test]
+    fn tagged_paths_name_a_kind_and_token() {
+        assert_eq!(tagged("task:T-k3f9"), Some(("task", "T-k3f9")));
+        assert_eq!(tagged("gh-issue:42"), Some(("gh-issue", "42")));
+        for path in ["src/a.rs", "task:", "Task:x", ":x", "C:/x", "2fa:x"] {
+            assert_eq!(tagged(path), None, "{path:?}");
+        }
+        // `parse` sees them as file mentions, minus trailing punctuation.
+        assert_eq!(kinds("see @task:T-k3f9."), [("@task:T-k3f9", MentionKind::File("task:T-k3f9"))]);
     }
 
     #[test]

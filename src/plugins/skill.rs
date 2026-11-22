@@ -477,6 +477,15 @@ folder), and its answer isn't returned. The composer takes `insert <text>` and
 `mention <path>…`, which write into the active thread's composer, e.g.
 `host::call_plugin("hal.composer", "mention", &[path])`.
 
+A plugin can add to the composer's `@` popup: `host::set_mentionables(&MentionSource {{ kind:
+"task", name: "Tasks", icon, folders, open_method: "open", items, .. }})`, where each
+`Mentionable` has a `token` (`T-k3f9`), a `title` and `detail` for the popup row, a `label` for
+its chip, and `context` that's sent to Claude with a message that mentions it. The composer
+writes `@task:T-k3f9`, draws it as a chip (a click runs your `open_method` with the token), and
+appends a `<mention-context …>` block. Offer them again whenever they change (they're dropped
+when your plugin reloads); no items withdraws them. `folders` limits them to threads in those
+folders (e.g. a repository's checkouts).
+
 ## Plugins in a project
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.

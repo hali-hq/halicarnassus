@@ -191,6 +191,49 @@ interface types {
         label: string,
     }
 
+    /// Things your plugin offers to `@`-mention in the composer, all of one
+    /// kind (see `host.set-mentionables`). The composer writes a mention as
+    /// `@<kind>:<token>` (e.g. `@task:T-k3f9`), draws it as a chip and sends
+    /// each mentioned item's `context` to Claude with the message.
+    record mention-source {
+        /// The plugin offering them, by id. `set-mentionables` ignores it
+        /// (it's you).
+        plugin: string,
+        /// What their mentions start with after `@`: lowercase letters,
+        /// digits and dashes, e.g. "task". Not "thread" (the composer's own).
+        kind: string,
+        /// What they're called in the popup, e.g. "Tasks".
+        name: string,
+        /// Icon for their rows in the popup, e.g. "check".
+        icon: string,
+        /// Offered only in threads working in one of these folders or below
+        /// (e.g. a repository's checkouts). Empty: everywhere.
+        folders: list<string>,
+        /// Your `call` method that a click on one's chip runs, with its token
+        /// as the only argument (as `host.call-plugin` would). Empty: the
+        /// chips aren't clickable. No colons or whitespace.
+        open-method: string,
+        items: list<mentionable>,
+    }
+
+    /// One thing to mention (see `mention-source`).
+    record mentionable {
+        /// Written after `@<kind>:`, e.g. "T-k3f9". No whitespace, and not
+        /// ending in punctuation (`.`, `,`, `)`…), where a mention stops.
+        token: string,
+        /// Its row in the popup, e.g. the task's title. What's typed after
+        /// `@` is matched against it and the token.
+        title: string,
+        /// Dim text beside the title, e.g. "To do · high".
+        detail: string,
+        /// Drawn in place of the mention's text on its chip. Empty: the text.
+        label: string,
+        /// Sent to Claude after a message that mentions it, e.g. the task's
+        /// description. Empty: nothing. `host.mentionables` leaves it out;
+        /// read it with `host.mention-context`.
+        context: string,
+    }
+
     record list-spec {
         /// Identity of the list within the view.
         id: string,
@@ -1168,7 +1211,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip, message-sender, work-location,
+        input-span, input-chip, message-sender, work-location, mention-source,
     };
 
     log: func(message: string);
@@ -1288,6 +1331,19 @@ interface host {
     /// laid out at the label's width; copying it copies its text. Replaces
     /// the chips set before, by either function.
     set-input-chips: func(id: string, chips: list<input-chip>);
+    /// Offer things to `@`-mention in the composer (see `mention-source`),
+    /// replacing what you offered of `source.kind` before; no items withdraws
+    /// them. Kept until you change them or your plugin reloads, so offer them
+    /// in `init` (or once you've loaded what they come from) and again when
+    /// they change. An invalid `kind` or `open-method` is ignored (the reason
+    /// goes to the log), and so are items with an invalid token.
+    set-mentionables: func(source: mention-source);
+    /// What plugins offer to `@`-mention in a thread working in `cwd`, each
+    /// item's `context` left empty.
+    mentionables: func(cwd: string) -> list<mention-source>;
+    /// The `context` of what `plugin` offers as `@<kind>:<token>`, if it
+    /// still offers it.
+    mention-context: func(plugin: string, kind: string, token: string) -> option<string>;
     copy-to-clipboard: func(text: string);
     open-url: func(url: string);
     /// Re-render all your views.
