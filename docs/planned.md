@@ -96,12 +96,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
 
-### `install.sh` deletes the bundle the dev app runs from
-`scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
-everyday app runs from there, so installing swaps the running app's bundle out from under it.
-`install.sh` only refuses while the `/Applications` copy runs. Either refuse while any instance
-runs from `target/release` too, or build into a staging folder that the running app doesn't use.
-
 ### Click through a live Claude folder switch
 Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been
 clicked through. In that path, idle threads drop their process, running turns finish first,
