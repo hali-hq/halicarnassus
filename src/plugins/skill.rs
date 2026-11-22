@@ -333,6 +333,13 @@ Read these before writing code:
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
   palette and the tiling picker do this).
+- Make panels keyboard-first: everything the mouse does should have a key. A view that
+  has the keyboard itself (clicked outside an input, or `host::focus_view_itself(view.id)`,
+  e.g. after opening something to read) scrolls its biggest `scroll_y()` box with the
+  arrows, page up/down and home/end. `host::set_view_keys(&keys)` claims keystrokes for
+  then; they arrive as `UiEvent::InputKey` with an empty input id. Declare them with
+  `.key(…)` so they can be rebound, and give inputs an `escape` that hands the keyboard
+  back to the view. The Tasks issue view (`.halicarnassus/plugins/tasks`) is the example.
 - Adapting to the space: `view.width`/`view.height` in `render` are the view's size in px
   (0 before the first layout); the view renders again when they change. Use them to collapse
   a toolbar in a narrow pane (the composer does this).

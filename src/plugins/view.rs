@@ -120,6 +120,9 @@ pub struct PluginView {
     /// Scroll handles of the plugin's scrolling boxes that have ids, so
     /// `scroll-to-child` can move them.
     scrolls: HashMap<String, ScrollHandle>,
+    /// Ids of the scrolling boxes the last render drew (`scrolls` keeps
+    /// boxes that are gone too).
+    drawn_scrolls: Vec<String>,
     /// Keys of the `backdrop-blur` glass this view drew in its last render
     /// (glass it no longer draws is taken away).
     backdrops: std::collections::HashSet<String>,
@@ -180,6 +183,7 @@ impl PluginView {
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
             scrolls: HashMap::new(),
+            drawn_scrolls: Vec::new(),
             backdrops: Default::default(),
             drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
@@ -457,6 +461,7 @@ impl PluginView {
         if scrolls && let Some(id) = &node.id {
             let handle = self.scrolls.entry(id.clone()).or_default().clone();
             el = el.track_scroll(&handle);
+            self.drawn_scrolls.push(id.clone());
             let key = (self.plugin.clone(), id.clone());
             if let Some(child) = cx.default_global::<ScrollRequests>().0.remove(&key) {
                 handle.scroll_to_item(child as usize);
@@ -1129,23 +1134,62 @@ impl PluginView {
         }
     }
 
-    /// Typing while the view has focus (after selecting text) goes to the
-    /// input the user last typed in.
-    fn redirect_typing(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// While the view has the keyboard itself (after a click outside an
+    /// input, or `focus-view-itself`), arrow and page keys scroll it, and
+    /// typing goes to the input the user last typed in, if it's still drawn.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle.is_focused(window) {
             return;
         }
         let keystroke = &event.keystroke;
+        if self.scroll_by_key(&keystroke.unparse(gpui::OperatingSystem::Mac)) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.function {
             return;
         }
         let Some(text) = keystroke.key_char.clone() else {
             return;
         };
+        if !inputs::last_is_drawn(cx) {
+            return;
+        }
         if let Some(input) = inputs::focus_last(cx) {
             input.update(cx, |input, cx| input.insert(&text, window, cx));
             cx.stop_propagation();
         }
+    }
+
+    /// Scroll the view's tallest scrolling box that can scroll for `key`
+    /// (arrows, page up/down, home/end or ⌘↑/⌘↓). Whether it did.
+    fn scroll_by_key(&self, key: &str) -> bool {
+        const LINE: f32 = 40.;
+        let Some(handle) = self
+            .drawn_scrolls
+            .iter()
+            .filter_map(|id| self.scrolls.get(id))
+            .filter(|h| h.max_offset().y > px(0.))
+            .max_by(|a, b| f32::from(a.bounds().size.height).total_cmp(&f32::from(b.bounds().size.height)))
+        else {
+            return false;
+        };
+        let offset = handle.offset();
+        // Offsets run from 0 (top) down to -max (bottom).
+        let (y, max) = (f32::from(offset.y), f32::from(handle.max_offset().y));
+        let page = (f32::from(handle.bounds().size.height) - LINE).max(LINE);
+        let y = match key {
+            "up" => y + LINE,
+            "down" => y - LINE,
+            "pageup" => y + page,
+            "pagedown" => y - page,
+            "home" | "cmd-up" => 0.,
+            "end" | "cmd-down" => -max,
+            _ => return false,
+        };
+        handle.set_offset(point(offset.x, px(y.clamp(-max, 0.))));
+        true
     }
 
 }
@@ -1179,8 +1223,10 @@ impl Render for PluginView {
             },
             cx,
         );
+        screen::own_handle(self.view_id, &self.focus_handle, self.info(), cx);
         self.prune_slots();
         self.mounted_slots.clear();
+        self.drawn_scrolls.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
         }
@@ -1223,7 +1269,7 @@ impl Render for PluginView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
             })
             .on_action(cx.listener(Self::copy_selection))
-            .on_key_down(cx.listener(Self::redirect_typing))
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::selection_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::selection_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::selection_mouse_up))
@@ -1580,7 +1626,9 @@ struct ListChanges {
 
 /// Compare keys by common prefix and suffix, then pair the rows in between
 /// by position: pairs whose key differs are re-measured, and the rows left
-/// over (inserted or removed) are spliced in after them.
+/// over (inserted or removed) are spliced in after them. Lists that share
+/// no row at either end are new contents (a filter typed, another folder):
+/// all spliced, which puts the scroll back at the top.
 fn list_changes(old: &[String], new: &[String]) -> ListChanges {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let max_suffix = old.len().min(new.len()) - prefix;
@@ -1591,6 +1639,9 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
         .take(max_suffix)
         .take_while(|(a, b)| a == b)
         .count();
+    if prefix == 0 && suffix == 0 {
+        return ListChanges { remeasure: Vec::new(), splice: Some((0..old.len(), new.len())) };
+    }
     let (old_mid, new_mid) = (old.len() - prefix - suffix, new.len() - prefix - suffix);
     let paired = old_mid.min(new_mid);
     let remeasure = (prefix..prefix + paired).filter(|&i| old[i] != new[i]).collect();
@@ -1609,6 +1660,13 @@ mod tests {
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
         let c = list_changes(&keys(old), &keys(new));
         (c.remeasure, c.splice)
+    }
+
+    #[test]
+    fn a_list_sharing_no_row_at_either_end_is_replaced() {
+        // Typing in a filter: the scroll goes back to the top.
+        assert_eq!(changes("a b c d", "m1 m2"), (vec![], Some((0..4, 2))));
+        assert_eq!(changes("", "a b"), (vec![], Some((0..0, 2))));
     }
 
     #[test]

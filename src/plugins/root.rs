@@ -81,6 +81,16 @@ impl Root {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();
         cx.default_global::<hint::ModifierHint>();
+        // The focused widget stopped being drawn (an input a plugin took
+        // away): the view around it takes the keyboard, so its keys and
+        // scrolling still work.
+        let focus_lost = cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(handle) = window.focus_lost_restore_target(cx) {
+                window.focus(&handle, cx);
+                // Not mid-draw: plugins hear about it.
+                cx.defer(move |cx| super::screen::focus_owner(&handle, cx));
+            }
+        });
         Root {
             layout: None,
             modal: None,
@@ -100,6 +110,7 @@ impl Root {
                         hint::deactivated(cx);
                     }
                 }),
+                focus_lost,
             ],
         }
     }

@@ -127,7 +127,8 @@ impl Args {
             }
             "edit" => &["title", "description", "priority", "size", "label", "unlabel", "blocked-by", "unblock"],
             "comment" | "done" => &["screenshot", "file"],
-            _ => &[],
+            "show" | "status" | "claim" | "unclaim" | "init" | "help" | "" => &[],
+            other => return Err(format!("Unknown method “{other}”. `hal call tasks help` lists them.")),
         };
         match self.options.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
             Some((name, _)) if allowed.is_empty() => Err(format!("`{method}` takes no options (got --{name}).")),
@@ -158,6 +159,7 @@ impl Args {
 
 pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
     let args = Args::parse(args)?;
+    args.check(method)?;
     let place = store::locate(&caller.cwd);
     if method == "init" {
         if store::exists(&place) {
@@ -178,7 +180,6 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
         return Err(format!("There's no .tasks/ in {}.{hint}", place.checkout));
     }
     let dir = place.tasks();
-    args.check(method)?;
     match method {
         "list" | "ls" => list(&place, &args),
         "show" => {
@@ -196,7 +197,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                 issue.status = Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))?;
             }
             // Files go on a first comment, as comments are where attachments live.
-            let files = attach(&place, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            let files = attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
             if !files.is_empty() {
                 let (by, thread) = who::sign(&place, caller.thread.as_deref());
                 issue.comments.push(Comment { at: issue.created, by, thread, text: String::new(), files: files.clone() });
@@ -252,7 +253,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                     "Nothing to say: give the comment's text.".into()
                 });
             }
-            let files = attach(&place, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            let files = attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
             let (by, thread) = who::sign(&place, caller.thread.as_deref());
             issue.comments.push(Comment {
                 at: host::now(),
@@ -359,19 +360,22 @@ pub fn unclaim(place: &Place, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Attach a screenshot and/or files to an issue; returns their paths
-/// relative to `.tasks/`.
-pub fn attach(place: &Place, id: &str, screenshot: bool, files: &[&str]) -> Result<Vec<String>, String> {
+/// Attach files and/or a screenshot to an issue; returns their paths
+/// relative to `.tasks/`. A relative file path is taken from `cwd`.
+pub fn attach(place: &Place, cwd: &str, id: &str, screenshot: bool, files: &[&str]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    for src in files {
+        let src = if src.starts_with('/') { (*src).to_owned() } else { format!("{}/{src}", cwd.trim_end_matches('/')) };
+        let name = src.rsplit('/').next().unwrap_or("file");
+        let rel = format!("files/{id}/{}-{name}", store::file_stamp());
+        host::copy_file(&src, &format!("{}/{rel}", place.tasks()))?;
+        out.push(rel);
+    }
+    // Last: the screenshot is taken even if the call then fails, so a
+    // file that can't be copied mustn't leave one behind for nothing.
     if screenshot {
         let rel = format!("files/{id}/{}.png", store::file_stamp());
         host::screenshot(&format!("{}/{rel}", place.tasks()), 1600)?;
-        out.push(rel);
-    }
-    for src in files {
-        let name = src.rsplit('/').next().unwrap_or("file");
-        let rel = format!("files/{id}/{}-{name}", store::file_stamp());
-        host::copy_file(src, &format!("{}/{rel}", place.tasks()))?;
         out.push(rel);
     }
     Ok(out)
@@ -601,4 +605,52 @@ fn civil(days: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        Args::parse(args.iter().map(|&a| a.to_owned()).collect())
+    }
+
+    #[test]
+    fn text_with_spaces_or_bare_dashes_stays_positional() {
+        let args = parse(&["T-ab12", "--help is broken", "--", "-x"]).unwrap();
+        assert_eq!(args.positional, ["T-ab12", "--help is broken", "--", "-x"]);
+        assert!(args.options.is_empty());
+    }
+
+    #[test]
+    fn a_valued_option_takes_the_next_argument_even_with_dashes() {
+        let args = parse(&["--title", "-1 for this", "--all"]).unwrap();
+        assert_eq!(args.get("title"), Some("-1 for this"));
+        assert!(args.has("all"));
+        assert_eq!(parse(&["x", "--status"]).err().as_deref(), Some("--status needs a value."));
+    }
+
+    #[test]
+    fn get_takes_the_last_and_all_takes_every_one() {
+        let args = parse(&["--label", "a", "--label", "b"]).unwrap();
+        assert_eq!(args.get("label"), Some("b"));
+        assert_eq!(args.all("label"), ["a", "b"]);
+    }
+
+    #[test]
+    fn check_refuses_what_a_method_doesnt_take() {
+        assert!(parse(&["--status", "todo", "--sort", "size"]).unwrap().check("list").is_ok());
+        assert!(parse(&["T-ab12", "--file", "/a.png"]).unwrap().check("done").is_ok());
+        let err = parse(&["--file", "/a.png"]).unwrap().check("edit").unwrap_err();
+        assert!(err.starts_with("`edit` has no --file option."), "{err}");
+        let err = parse(&["T-ab12", "--all"]).unwrap().check("show").unwrap_err();
+        assert_eq!(err, "`show` takes no options (got --all).");
+        assert!(parse(&[]).unwrap().check("init").is_ok());
+    }
+
+    #[test]
+    fn an_unknown_method_is_named_before_its_options() {
+        let err = parse(&["--all"]).unwrap().check("lsit").unwrap_err();
+        assert!(err.starts_with("Unknown method “lsit”"), "{err}");
+    }
 }
