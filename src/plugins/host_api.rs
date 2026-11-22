@@ -469,6 +469,21 @@ impl Host for HostState {
     fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
         crate::settings::update(|s| s.prompt_cache_1h = on)
     }
+    fn new_thread_defaults(&mut self) -> t::ThreadDefaults {
+        crate::settings::get(|s| t::ThreadDefaults {
+            model: s.new_thread_model.clone(),
+            effort: s.new_thread_effort.clone(),
+            mode: s.new_thread_mode.map(to_wit_mode),
+        })
+    }
+    fn set_new_thread_defaults(&mut self, defaults: t::ThreadDefaults) -> Result<(), String> {
+        let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+        crate::settings::update(|s| {
+            s.new_thread_model = blank(defaults.model);
+            s.new_thread_effort = blank(defaults.effort);
+            s.new_thread_mode = defaults.mode.map(from_wit_mode);
+        })
+    }
 
     // ---- Storage -----------------------------------------------------------------
 
@@ -525,6 +540,9 @@ impl Host for HostState {
         crate::processes::forget(self, &id)
     }
 
+    fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
+        crate::textfiles::read_folder(self, &path)
+    }
     fn file_open(&mut self, path: String) -> Result<u32, String> {
         crate::textfiles::open(self, &path)
     }

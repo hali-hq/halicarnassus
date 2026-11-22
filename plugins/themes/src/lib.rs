@@ -326,6 +326,9 @@ impl Plugin for Themes {
         let mut m = manifest("hal.themes", "Themes")
             .description("Color themes: Dark, Light, OLED Black and Glass. Settings → Appearance")
             .settings("themes", "Appearance", "palette")
+            .setting("theme", "Theme", "dark light oled black glass colors")
+            .setting("see-through", "See-through", "transparent translucent opacity window desktop")
+            .setting("blur", "Blur", "frosted glass backdrop")
             .command("settings", "Appearance…", None);
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
@@ -346,15 +349,17 @@ impl Plugin for Themes {
         self.apply(if find(&saved).is_some() { &saved } else { "dark" });
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        let hl = highlighted_setting(view);
+        let hl = hl.as_deref();
         div()
             .size_full()
             .p(18.)
             .gap(8.)
             .scroll_y()
-            .child(text("Theme").text_xs().semibold().text_color("text-faint"))
+            .child(settings_heading("Theme", hl == Some("theme")))
             .children(THEMES.iter().map(|t| self.card(t)))
-            .child(div().pt(8.).child(text("Appearance").text_xs().semibold().text_color("text-faint")))
+            .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("see-through" | "blur")))))
             .child(Self::levels(
                 "See-through",
                 &SEE_THROUGH.map(|(name, _)| name),

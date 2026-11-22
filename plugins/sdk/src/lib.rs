@@ -254,7 +254,18 @@ impl ManifestBuilder {
             panel: panel.into(),
             title: title.into(),
             icon: icon.into(),
+            items: Vec::new(),
         });
+        self
+    }
+    /// A setting in the section declared last with [`Self::settings`], so
+    /// Settings' search finds it by `title` or `keywords`. Picking it opens
+    /// the section with `{"setting": "<id>"}` in its props (see
+    /// [`highlighted_setting`]).
+    pub fn setting(mut self, id: &str, title: &str, keywords: &str) -> Self {
+        if let Some(section) = self.0.settings.last_mut() {
+            section.items.push(SettingsItem { id: id.into(), title: title.into(), keywords: keywords.into() });
+        }
         self
     }
     /// A whole-window layout the user can switch to.
@@ -333,6 +344,18 @@ pub const SETTINGS: &str = "hal.settings/settings";
 /// it was last.
 pub fn open_settings(section: Option<&str>) {
     host::open_modal(SETTINGS, &props(&[("section", section.unwrap_or_default())]));
+}
+
+/// In a Settings section: the setting Settings' search opened it at, to
+/// highlight (see [`ManifestBuilder::setting`]).
+pub fn highlighted_setting(view: &ViewInfo) -> Option<String> {
+    prop(view, "setting").filter(|s| !s.is_empty())
+}
+
+/// A Settings heading: small and faint, or in the accent color when
+/// Settings' search opened the section at it.
+pub fn settings_heading(label: &str, highlighted: bool) -> El {
+    text(label).text_xs().semibold().text_color(if highlighted { "accent" } else { "text-faint" })
 }
 
 /// Whether any view on screen shows this reference (see [`host::views`]),

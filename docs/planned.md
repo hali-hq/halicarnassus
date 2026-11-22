@@ -5,13 +5,34 @@ logged in `docs/history/`.
 
 ## In progress
 
-## Next
+### More Settings sections: Composer, Terminal, Files
+Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
+(branch `settings-more`).
+- **Terminal:** shell and font size (plugin only).
+- **Composer:** default model, effort and permission mode for new threads, or carry over
+  (today's behaviour). Stored by the host in `settings.json`, since it creates threads.
+- **Files:** show ignored files; needs the read-folder host call (below).
+
+### Files panel: a read-folder host function
+`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
+since plugins can't read the disk. So gitignored files and empty folders don't show, and it
+stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
+fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
+an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
+or needs a capability.
+Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
+(branch `settings-more`).
+Decided: needs the `read-files` capability.
 
 ### Settings: customizable keybindings
 A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
 the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
 manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
 overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
+Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
+(branch `settings-more`).
+
+## Next
 
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
@@ -103,14 +124,6 @@ Today it's only possible through `hal grant` / `hal revoke`. Needs a WIT field p
 ### Clean up when a plugin is removed
 There's no "plugin removed" path in the manager. Deleting a plugin's folder doesn't kill its
 processes or clear its session state; only disable, reset, revoke and quit do.
-
-### Files panel: a read-folder host function
-`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
-since plugins can't read the disk. So gitignored files and empty folders don't show, and it
-stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
-fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
-an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
-or needs a capability.
 
 ### Files panel: mention a file in the composer
 Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set

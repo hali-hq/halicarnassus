@@ -297,8 +297,10 @@ A plugin can run programs as the user, which the host owns for it. This is a cap
 
 Plugins can't touch the disk on their own. With the "read-files" capability
 (`manifest(...).capability("read-files")`, approved by the user the same way as "process") they
-can open text files of any size:
+can open text files of any size and list folders:
 
+- `host::read_folder(path)` lists one folder (folders first, by name), with size, modified time
+  and whether git ignores each entry.
 - `host::file_open(path)` returns a handle and indexes line breaks on a background thread;
   `host::file(handle)` reports size, lines so far, progress, `binary` and errors.
 - `host::file_lines(handle, start, count, max_line_bytes)` reads a range of lines from disk.
@@ -322,7 +324,10 @@ Rules:
   `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
 - A plugin with settings adds a section to Settings (⌘,) with `.settings(panel, title, icon)` in
   its manifest: that panel is drawn beside Settings' section list (it isn't offered to panes).
-  `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it.
+  `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it. Follow it with
+  `.setting(id, title, keywords)` for each setting in it, so Settings' search finds them;
+  search opens the section with `highlighted_setting(view) == Some(id)` (draw headings with
+  `settings_heading(label, highlighted)`).
 - A panel that should open over the app instead of in a pane (a picker, a dialog) is declared
   with `.window(name, title, WindowSize::Compact)` (⌘K-like: near the top, as tall as its
   content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;

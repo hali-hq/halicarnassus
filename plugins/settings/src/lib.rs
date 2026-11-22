@@ -5,13 +5,37 @@
 //! settings no other plugin owns.
 //!
 //! Open it at a section with `hal_sdk::open_settings(Some("<plugin>/<panel>"))`.
+//!
+//! The search box finds sections by name and the settings they declare
+//! (`.setting(id, title, keywords)`); picking one opens its section with
+//! `{"setting": "<id>"}` in the section's props, so it can highlight it.
 
 use hal_sdk::*;
 
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
+const SEARCH_INPUT: &str = "settings-search";
+/// Search results shown at most.
+const MAX_HITS: usize = 40;
+
+/// A search result: a section, or a setting in one.
+struct Hit {
+    panel: String,
+    setting: Option<String>,
+    title: String,
+    detail: String,
+    icon: String,
+}
 
 /// Sections listed first, in this order; the rest follow in load order.
-const ORDER: &[&str] = &["hal.themes/themes", "hal.settings/claude", "hal.plugins/plugins", "hal.plugins/layout"];
+const ORDER: &[&str] = &[
+    "hal.themes/themes",
+    "hal.settings/claude",
+    "hal.composer/settings",
+    "hal.terminal/settings",
+    "hal.files/settings",
+    "hal.plugins/plugins",
+    "hal.plugins/layout",
+];
 
 #[derive(Default)]
 struct Settings {
@@ -26,6 +50,11 @@ struct Settings {
     claude_dir_error: Option<String>,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
+    /// What's typed in the search box, and the highlighted result.
+    query: String,
+    selected: usize,
+    /// The setting search opened the section at (passed to it as a prop).
+    highlight: Option<String>,
 }
 persist!(Settings { section, claude_dir });
 
@@ -35,6 +64,8 @@ impl Plugin for Settings {
             .description("Settings, with sections any plugin can add")
             .window("settings", "Settings", WindowSize::Dialog)
             .settings("claude", "Claude", "sparkle")
+            .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
+            .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
             .command("open", "Settings…", Some("cmd-,"))
             .build()
     }
@@ -51,7 +82,7 @@ impl Plugin for Settings {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "claude" => self.claude_section(),
+            "claude" => self.claude_section(highlighted_setting(view).as_deref()),
             _ => self.frame(view),
         }
     }
@@ -72,11 +103,43 @@ impl Plugin for Settings {
                 self.use_typed_claude_dir();
                 return;
             }
+            UiEvent::InputChanged(state) if state.id == SEARCH_INPUT => {
+                if state.text != self.query {
+                    self.query = state.text;
+                    self.selected = 0;
+                }
+                return;
+            }
+            UiEvent::InputKey((state, key)) if state.id == SEARCH_INPUT => {
+                match key.as_str() {
+                    "up" => self.selected = self.selected.saturating_sub(1),
+                    "down" => self.selected += 1,
+                    "enter" if !self.query.trim().is_empty() => self.pick(self.selected),
+                    _ => {}
+                }
+                return;
+            }
+            UiEvent::Timer(t) if t == "focus-search" => {
+                host::focus_input(SEARCH_INPUT);
+                return;
+            }
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
-            "section" => self.section = arg.to_owned(),
+            "section" => {
+                self.section = arg.to_owned();
+                self.highlight = None;
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    host::set_input_text(SEARCH_INPUT, "");
+                }
+            }
+            "hit" => {
+                if let Ok(ix) = arg.parse() {
+                    self.pick(ix);
+                }
+            }
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
             // "claude-dir:<path>"; an empty path is the default.
             "claude-dir" => self.set_claude_dir(arg),
@@ -96,15 +159,21 @@ impl Settings {
 
     fn frame(&mut self, view: &ViewInfo) -> El {
         if self.took_prop != Some(view.id) {
+            // Opened again: take its section, start with an empty search, and
+            // give the search box the keyboard once it exists.
             self.took_prop = Some(view.id);
             if let Some(section) = prop(view, "section").filter(|s| !s.is_empty()) {
                 self.section = section;
+                self.highlight = None;
             }
+            self.query.clear();
+            host::set_timer(30, "focus-search");
         }
         let sections = Self::sections();
         let current = sections.iter().find(|s| s.panel == self.section).or(sections.first()).cloned();
+        let searching = !self.query.trim().is_empty();
         let nav = sections.iter().map(|s| {
-            let on = current.as_ref().is_some_and(|c| c.panel == s.panel);
+            let on = !searching && current.as_ref().is_some_and(|c| c.panel == s.panel);
             div()
                 .flex_row()
                 .items_center()
@@ -120,13 +189,25 @@ impl Settings {
                 .child(icon(&s.icon).size(14.).text_color(if on { "accent" } else { "text-faint" }))
                 .child(text(s.title.clone()).truncate())
         });
+        let (title, body) = if searching {
+            ("Search".to_owned(), self.results(&sections))
+        } else {
+            let body = match &current {
+                Some(s) => {
+                    let props = props(&[("setting", self.highlight.as_deref().unwrap_or_default())]);
+                    mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
+                }
+                None => div().p(18.).child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
+            };
+            (current.as_ref().map(|s| s.title.clone()).unwrap_or_default(), body)
+        };
         // The host draws the window around this (a dialog: card, title, ✕).
         div()
             .size_full()
             .flex_row()
             .child(
                 div()
-                    .w(168.)
+                    .w(180.)
                     .flex_none()
                     .h_full()
                     .flex_col()
@@ -134,6 +215,28 @@ impl Settings {
                     .p(10.)
                     .border_r(1.)
                     .border_color("border")
+                    .child(
+                        div()
+                            .mb(8.)
+                            .flex_row()
+                            .items_center()
+                            .gap(6.)
+                            .px(8.)
+                            .py(6.)
+                            .rounded(8.)
+                            .bg("surface")
+                            .border_1()
+                            .border_color("border-strong")
+                            .text_sm()
+                            .child(icon("search").size(13.).text_color("text-faint"))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    text_input(SEARCH_INPUT, "Search settings")
+                                        .intercept(&["up", "down", "enter"])
+                                        .max_lines(1),
+                                ),
+                            ),
+                    )
                     .children(nav),
             )
             .child(
@@ -142,31 +245,74 @@ impl Settings {
                     .min_w_0()
                     .h_full()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex_row()
-                            .items_center()
-                            .px(18.)
-                            .pt(16.)
-                            .pb(12.)
-                            .child(
-                                text(current.as_ref().map(|s| s.title.clone()).unwrap_or_default())
-                                    .flex_1()
-                                    .text_base()
-                                    .semibold(),
-                            ),
-                    )
-                    .child(div().flex_1().min_h_0().border_t(1.).border_color("border").child(match &current {
-                        Some(s) => mount(Ref::panel(s.panel.clone()).as_string(), "section", "{}"),
-                        None => div()
-                            .p(18.)
-                            .child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
-                    })),
+                    .child(div().flex_none().px(18.).pt(16.).pb(12.).child(text(title).text_base().semibold()))
+                    .child(div().flex_1().min_h_0().border_t(1.).border_color("border").child(body)),
             )
     }
 
-    fn claude_section(&self) -> El {
+    /// What matches the search: sections by name (and their plugin's), and
+    /// the settings they declare by title and keywords. Best first.
+    fn hits(&self, sections: &[SettingsSection]) -> Vec<Hit> {
+        let query = self.query.trim();
+        let mut hits: Vec<(i32, Hit)> = Vec::new();
+        for s in sections {
+            if let Some(score) = match_score(query, &s.title, &s.plugin_name) {
+                hits.push((score + 1, Hit { panel: s.panel.clone(), setting: None, title: s.title.clone(), detail: "Section".into(), icon: s.icon.clone() }));
+            }
+            for item in &s.items {
+                if let Some(score) = match_score(query, &item.title, &format!("{} {}", item.keywords, s.title)) {
+                    hits.push((
+                        score,
+                        Hit {
+                            panel: s.panel.clone(),
+                            setting: Some(item.id.clone()),
+                            title: item.title.clone(),
+                            detail: s.title.clone(),
+                            icon: s.icon.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        hits.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect()
+    }
+
+    fn results(&mut self, sections: &[SettingsSection]) -> El {
+        let hits = self.hits(sections);
+        self.selected = self.selected.min(hits.len().saturating_sub(1));
+        if hits.is_empty() {
+            return div().p(18.).child(text("Nothing matches.").text_sm().text_color("text-muted"));
+        }
+        div().size_full().scroll_y().p(8.).flex_col().gap(2.).children(hits.into_iter().enumerate().map(|(ix, hit)| {
+            let on = ix == self.selected;
+            div()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(10.)
+                .py(7.)
+                .rounded(8.)
+                .when(on, |d| d.bg("accent-soft"))
+                .hover(|d| d.bg("surface-hover"))
+                .on_click(action("hit", ix))
+                .child(icon(&hit.icon).size(14.).text_color(if on { "accent" } else { "text-faint" }))
+                .child(text(hit.title).text_sm().text_color("text"))
+                .child(text(hit.detail).text_xs().text_color("text-faint"))
+        }))
+    }
+
+    /// Open the section a hit belongs to, at its setting.
+    fn pick(&mut self, ix: usize) {
+        let Some(hit) = self.hits(&Self::sections()).into_iter().nth(ix) else { return };
+        self.section = hit.panel;
+        self.highlight = hit.setting;
+        self.query.clear();
+        self.selected = 0;
+        host::set_input_text(SEARCH_INPUT, "");
+    }
+
+    fn claude_section(&self, hl: Option<&str>) -> El {
         let config = host::claude_config();
         let mut choices = config.found.clone();
         if !choices.contains(&config.default_dir) {
@@ -187,7 +333,7 @@ impl Settings {
             .p(18.)
             .flex_col()
             .gap(10.)
-            .child(heading("Claude config folder"))
+            .child(settings_heading("Claude config folder", hl == Some("config-dir")))
             .child(note(
                 "The folder Claude Code keeps its login, settings, skills and sessions in \
                  (CLAUDE_CONFIG_DIR). Pick another to use a different account or setup. Threads \
@@ -211,7 +357,7 @@ impl Settings {
             )
             .when_some(self.claude_dir_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
             .child(div().h(6.))
-            .child(heading("Prompt cache"))
+            .child(settings_heading("Prompt cache", hl == Some("prompt-cache")))
             .child(note(
                 "How long Claude keeps a conversation cached between messages. Coming back after \
                  it expires means paying to write the whole conversation again. An hour costs a \
@@ -250,6 +396,29 @@ impl Settings {
     }
 }
 
+/// How well `query` matches: every word in it must start a word of `title`
+/// or `more` (else appear inside one). Words found in the title count most.
+/// `None`: no match.
+fn match_score(query: &str, title: &str, more: &str) -> Option<i32> {
+    let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (title, more) = (words(title), words(more));
+    let mut score = 0;
+    for q in words(query) {
+        score += if title.iter().any(|w| w.starts_with(&q)) {
+            30
+        } else if more.iter().any(|w| w.starts_with(&q)) {
+            12
+        } else if title.iter().any(|w| w.contains(&q)) {
+            8
+        } else if more.iter().any(|w| w.contains(&q)) {
+            3
+        } else {
+            return None;
+        };
+    }
+    Some(score)
+}
+
 /// A selectable row: a check when picked. Add its label.
 fn choice(on: bool, act: String) -> El {
     div()
@@ -267,10 +436,6 @@ fn choice(on: bool, act: String) -> El {
         .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
 }
 
-fn heading(label: &str) -> El {
-    text(label).text_xs().semibold().text_color("text-faint")
-}
-
 fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
 }
@@ -280,3 +445,20 @@ fn field(input: El) -> El {
 }
 
 export_plugin!(Settings);
+
+#[cfg(test)]
+mod tests {
+    use super::match_score;
+
+    #[test]
+    fn matches_whole_words_title_first() {
+        assert!(match_score("font", "Model for new threads", "default opus").is_none());
+        assert!(match_score("font", "Terminal font size", "text size").is_some());
+        assert!(match_score("dark", "Theme", "dark light").is_some());
+        let title = match_score("blur", "Blur", "frosted").unwrap();
+        let keyword = match_score("blur", "Glass", "blur").unwrap();
+        assert!(title > keyword);
+        assert!(match_score("term font", "Terminal font size", "").is_some());
+        assert!(match_score("", "Anything", "").is_some());
+    }
+}

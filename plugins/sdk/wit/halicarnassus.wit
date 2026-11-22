@@ -465,6 +465,17 @@ interface types {
         keys: option<string>,
     }
 
+    /// One setting in a Settings section, so Settings' search finds it.
+    record settings-item {
+        /// Yours to choose. When search opens your section at this setting,
+        /// your panel is mounted with the prop `{"setting": "<id>"}`:
+        /// highlight it.
+        id: string,
+        title: string,
+        /// More words to match, e.g. "dark light colors".
+        keywords: string,
+    }
+
     /// A section your plugin adds to Settings: one of your panels, mounted
     /// beside the section list when it's picked.
     record settings-info {
@@ -473,6 +484,8 @@ interface types {
         title: string,
         /// An icon for the section list, e.g. "palette".
         icon: string,
+        /// The settings in it, for search.
+        items: list<settings-item>,
     }
 
     record manifest {
@@ -729,6 +742,16 @@ interface types {
 
     /// The Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run
     /// against: its login, settings, skills and session transcripts.
+    /// What new threads start with (Settings → Composer). Unset: carried
+    /// over, i.e. the model and effort of the thread you're in and the mode
+    /// you picked last.
+    record thread-defaults {
+        /// A `model-info.value`.
+        model: option<string>,
+        effort: option<string>,
+        mode: option<permission-mode>,
+    }
+
     record claude-config-info {
         /// The folder in use.
         current: string,
@@ -803,6 +826,7 @@ interface types {
         title: string,
         icon: string,
         plugin-name: string,
+        items: list<settings-item>,
     }
 
     record process-read-result {
@@ -812,6 +836,20 @@ interface types {
         start: u64,
         /// Pass this as `offset` next time.
         end: u64,
+    }
+
+    /// One entry of a folder (`read-folder`).
+    record folder-entry {
+        name: string,
+        /// A folder, or a link to one.
+        is-dir: bool,
+        /// Bytes (0 for folders).
+        size: u64,
+        /// Unix seconds; 0 if unknown.
+        modified: u64,
+        /// Git would ignore it: a .gitignore (this folder's or a parent's),
+        /// .git/info/exclude or the global excludes match it, or it's `.git`.
+        ignored: bool,
     }
 
     /// A file opened with `file-open`.
@@ -845,9 +883,9 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
-        settings-section,
-        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
-        file-info, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
+        settings-section, settings-item,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
+        file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
     };
 
     log: func(message: string);
@@ -1016,6 +1054,10 @@ interface host {
     /// Turn the 1-hour prompt cache on or off. Applies to sessions started
     /// afterwards; running ones keep what they started with.
     set-prompt-cache-1h: func(on: bool) -> result<_, string>;
+    /// What new threads start with.
+    new-thread-defaults: func() -> thread-defaults;
+    /// Change what new threads start with. Threads already open keep theirs.
+    set-new-thread-defaults: func(defaults: thread-defaults) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;
@@ -1056,6 +1098,10 @@ interface host {
     // background thread; watch progress with `file`. Handles belong to
     // your plugin id (they survive hot reloads); close them when done. They're
     // closed when your plugin is disabled or the capability is declined.
+
+    /// List one folder (needs the "read-files" capability): folders first,
+    /// then files, each by name. Entries git ignores are included, marked.
+    read-folder: func(path: string) -> result<list<folder-entry>, string>;
 
     /// Open a file for reading. The first time, the user is asked to allow
     /// it; until they answer this fails with "Waiting for the user…" and

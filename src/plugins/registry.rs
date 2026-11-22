@@ -191,6 +191,7 @@ impl PluginRegistry {
                     title: s.title.clone(),
                     icon: s.icon.clone(),
                     plugin_name: m.name.clone(),
+                    items: s.items.clone(),
                 })
             })
             .collect()

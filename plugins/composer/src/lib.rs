@@ -179,6 +179,10 @@ impl Plugin for Composer {
         manifest(ID, "Composer")
             .description("Write messages to Claude: @files, /commands, images, model and mode")
             .panel("composer", "Composer")
+            .settings("settings", "Composer", "message")
+            .setting("model", "Model for new threads", "default opus sonnet haiku")
+            .setting("effort", "Effort for new threads", "default thinking reasoning low medium high max")
+            .setting("mode", "Permission mode for new threads", "default ask auto accept edits full access")
             .command("focus", "Focus composer", Some("cmd-l"))
             .build()
     }
@@ -196,6 +200,9 @@ impl Plugin for Composer {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == "settings" {
+            return settings_section(highlighted_setting(view).as_deref());
+        }
         let Some(thread) = view_thread(view) else { return div() };
         let Some(info) = host::thread(&thread) else { return div() };
         if let Some(st) = self.threads.get_mut(&thread).filter(|st| st.focus_pending) {
@@ -334,6 +341,19 @@ impl Composer {
     fn on_action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
+            // Settings → Composer: "default-model:<id>" etc.; empty carries over.
+            "default-model" | "default-effort" | "default-mode" => {
+                let mut d = host::new_thread_defaults();
+                let value = Some(arg.to_owned()).filter(|v| !v.is_empty());
+                match name {
+                    "default-model" => d.model = value,
+                    "default-effort" => d.effort = value,
+                    _ => d.mode = value.and_then(|v| MODES.iter().find(|(_, label, _)| *label == v).map(|(m, _, _)| *m)),
+                }
+                if let Err(err) = host::set_new_thread_defaults(&d) {
+                    host::log(&format!("couldn't save new thread defaults: {err}"));
+                }
+            }
             "send" => self.submit(arg, false),
             "queue" => self.submit(arg, true),
             // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
@@ -1558,6 +1578,79 @@ fn pin_effort(thread: &str) {
     }
 }
 
+/// Settings → Composer: what new threads start with.
+fn settings_section(hl: Option<&str>) -> El {
+    let defaults = host::new_thread_defaults();
+    let models = host::models();
+    let model_options: Vec<(String, String)> = std::iter::once((String::new(), "Same as the current thread".to_owned()))
+        .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
+            let id = model_id(m);
+            let label = pretty_model_id(&id);
+            (id, label)
+        }))
+        .collect();
+    // Every level some model offers, in the usual order.
+    const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    let offered: Vec<&str> =
+        LEVELS.into_iter().filter(|l| models.iter().any(|m| m.effort_levels.iter().any(|e| e == l))).collect();
+    let levels = if offered.is_empty() { LEVELS.to_vec() } else { offered };
+    let effort_options: Vec<(String, String)> = std::iter::once((String::new(), "Same as the current thread".to_owned()))
+        .chain(levels.into_iter().map(|l| (l.to_owned(), effort_label(l))))
+        .collect();
+    // Plan isn't a starting mode: it's something you switch into.
+    let mode_options: Vec<(String, String)> = std::iter::once((String::new(), "The last one you picked".to_owned()))
+        .chain(
+            MODES
+                .iter()
+                .filter(|(m, _, _)| *m != PermissionMode::Plan)
+                .map(|(_, label, _)| ((*label).to_owned(), (*label).to_owned())),
+        )
+        .collect();
+    let mode_value = defaults
+        .mode
+        .and_then(|mode| MODES.iter().find(|(m, _, _)| *m == mode).map(|(_, label, _)| (*label).to_owned()))
+        .unwrap_or_default();
+    let group = |title: &str, act: &str, options: Vec<(String, String)>, current: &str| {
+        let id = act.trim_start_matches("default-");
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(settings_heading(title, hl == Some(id)))
+            .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(|(value, label)| {
+                let on = value == current;
+                div()
+                    .px(10.)
+                    .py(5.)
+                    .rounded(8.)
+                    .border_1()
+                    .text_sm()
+                    .border_color(if on { "accent" } else { "border" })
+                    .when(on, |d| d.bg("accent-soft").text_color("text"))
+                    .when(!on, |d| d.text_color("text-muted"))
+                    .hover(|d| d.bg("surface-hover").text_color("text"))
+                    .on_click(action(act, &value))
+                    .child(label)
+            })))
+    };
+    div()
+        .size_full()
+        .scroll_y()
+        .p(18.)
+        .flex_col()
+        .gap(16.)
+        .child(
+            text("What a new thread starts with. Each thread can still change its own in the composer.")
+                .text_xs()
+                .text_color("text-muted"),
+        )
+        .child(group("Model", "default-model", model_options, defaults.model.as_deref().unwrap_or_default()))
+        .when(models.is_empty(), |d| {
+            d.child(text("Models show up here once Claude has listed them (it does when a thread opens).").text_xs().text_color("text-faint"))
+        })
+        .child(group("Effort", "default-effort", effort_options, defaults.effort.as_deref().unwrap_or_default()))
+        .child(group("Permission mode", "default-mode", mode_options, &mode_value))
+}
+
 fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "Extra high".into(),
@@ -1584,6 +1677,20 @@ mod tests {
         assert_eq!(d("mail a@b.com", 12), None);
         assert_eq!(d("@", 1), Some((true, 0, 1, String::new())));
         assert_eq!(d("@done then", 10), None);
+    }
+
+    #[test]
+    fn versions_come_from_the_description_when_the_name_has_none() {
+        let m = |name: &str, desc: &str| ModelInfo {
+            value: name.to_lowercase(),
+            display_name: name.into(),
+            description: desc.into(),
+            effort_levels: Vec::new(),
+        };
+        assert_eq!(model_id(&m("Opus", "Opus 5.5 · Best for everyday work")), "claude-opus-5-5");
+        assert_eq!(model_id(&m("Opus 5.5", "anything")), "claude-opus-5-5");
+        // A description about something else doesn't count.
+        assert_eq!(model_id(&m("Opus", "Sonnet 5.5 · …")), "opus");
     }
 
     #[test]
@@ -1641,11 +1748,20 @@ fn model_id(m: &ModelInfo) -> String {
     }
 }
 
-/// "Opus 5.5" → ("Opus", [5, 5]).
+/// "Opus 5.5" → ("Opus", [5, 5]). The CLI's catalog may name a model by its
+/// family alone ("Opus"), with the version only at the start of the
+/// description ("Opus 5.5 · Best for…"): then that's used.
 fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
-    let (family, version) = m.display_name.split_once(' ')?;
-    let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
-    Some((family, version?))
+    fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
+        let (family, version) = name.trim().split_once(' ')?;
+        let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
+        Some((family, version?))
+    }
+    parse(&m.display_name).or_else(|| {
+        let (family, version) = parse(m.description.split(" · ").next()?)?;
+        // Only the same family: a description could start with anything.
+        family.eq_ignore_ascii_case(m.display_name.trim()).then_some((family, version))
+    })
 }
 
 /// The newest model of each family, in catalog order, plus `current` if it's
