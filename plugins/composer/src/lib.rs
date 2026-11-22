@@ -1473,17 +1473,20 @@ impl Composer {
             .items_center()
             .gap(4.)
             .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .p(4.)
-                    .rounded(6.)
-                    .text_color("text-faint")
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("Attach images (or paste / drop them)")
-                    .on_click(action("attach", thread))
-                    .child(icon("paperclip").size(16.)),
-            )
+            // Too narrow for everything: images still come by paste or drop.
+            .when(!icons_only, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .p(4.)
+                        .rounded(6.)
+                        .text_color("text-faint")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .tooltip("Attach images (or paste / drop them)")
+                        .on_click(action("attach", thread))
+                        .child(icon("paperclip").size(16.)),
+                )
+            })
             // Shrinks down to about "Opus…".
             .child(
                 menu_trigger(
@@ -1580,13 +1583,17 @@ impl Composer {
                 hints.push(format!("{key} {}", switch.hint()));
             }
         }
+        // One chip per key, wrapping onto more lines in a narrow pane.
         div()
             .pt(8.)
+            .px(8.)
             .flex_row()
+            .flex_wrap()
             .justify_center()
+            .gap(6.)
             .text_xs()
             .text_color("text-faint")
-            .child(hints.join("  ·  "))
+            .children(hints.into_iter().map(|h| div().flex_none().child(h)))
     }
 
     fn model_menu(&self, info: &ThreadInfo) -> El {

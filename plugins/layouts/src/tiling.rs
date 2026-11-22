@@ -2283,11 +2283,16 @@ impl Tiling {
         let thread = pane.show.strip_prefix("thread:");
         let title = match thread {
             // A conversation's header: title, status, model…
-            // It may take two lines in a narrow pane: the row grows to fit.
+            // In a narrow pane it may add a second line under this one (`line`
+            // is this one's height): the row grows to fit.
             Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().child(mount(
                 Ref::panel(HEADER),
                 format!("pane-{id}/header"),
-                if thread.is_empty() { "{}".to_owned() } else { props(&[("thread", thread)]) },
+                if thread.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    props(&[("thread", thread), ("line", &height.to_string())])
+                },
             )),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
@@ -2295,8 +2300,10 @@ impl Tiling {
             None => div()
                 .flex_1()
                 .min_w_0()
+                .h(height)
                 .relative()
                 .flex_row()
+                .items_center()
                 .child(
                     div()
                         .min_w_0()
@@ -2312,18 +2319,22 @@ impl Tiling {
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
+        // Everything sits on the first line, `height` tall (beside the
+        // traffic lights in the top row); a conversation's header may add a
+        // second line under it.
+        let first_line = |el: El| div().h(height).flex_none().flex_row().items_center().child(el);
         let row = div()
             .min_h(height)
             .flex_none()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(2.)
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(8.)
             .border_b(1.)
             .border_color(if focused { "accent" } else { "border" })
             .when(top, |d| d.window_drag())
-            .child(
+            .child(first_line(
                 div()
                     .flex_none()
                     .flex_row()
@@ -2338,11 +2349,11 @@ impl Tiling {
                     .tooltip("Drag to move this pane")
                     .draggable(action("pane", id))
                     .child(icon("grip").size(14.)),
-            )
+            ))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the session details button…) jumped about.
-            .child(self.tools(pane, cx));
+            .child(first_line(self.tools(pane, cx)));
         // A click anywhere else on the header focuses the pane (a
         // conversation's header is a view in the pane, so the host already
         // says so: `focus_view`). The buttons, grip and title stop the press
