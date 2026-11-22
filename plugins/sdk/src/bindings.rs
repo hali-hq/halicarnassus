@@ -13343,7 +13343,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// What one of your declared keys (`manifest.keys`) is bound to now.
-            /// Read it again on `host-event::keybindings-changed`.
+            /// Read it again on `host-event::keybindings-changed`. Not in `init`:
+            /// the host learns your manifest when `init` returns, so it's empty then.
             #[allow(async_fn_in_trait)]
             pub fn keys_for(name: &str) -> _rt::Vec<_rt::String> {
                 unsafe {

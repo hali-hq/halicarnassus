@@ -1091,7 +1091,8 @@ interface host {
     /// once. Fails on keys the host can't read.
     set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
     /// What one of your declared keys (`manifest.keys`) is bound to now.
-    /// Read it again on `host-event::keybindings-changed`.
+    /// Read it again on `host-event::keybindings-changed`. Not in `init`:
+    /// the host learns your manifest when `init` returns, so it's empty then.
     keys-for: func(name: string) -> list<string>;
     /// While on, every keystroke comes to you as `ui-event::key-captured`
     /// and does nothing else, so you can record a shortcut that's already

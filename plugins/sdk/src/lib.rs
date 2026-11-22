@@ -281,8 +281,9 @@ impl ManifestBuilder {
     }
     /// A key you handle yourself rather than a command (the composer's
     /// "send"), bound to `defaults` until the user changes it in Settings.
-    /// Ask what it's bound to with `host::keys_for(name)` and intercept those
-    /// keystrokes. Single keystrokes, no chords.
+    /// Ask what it's bound to with `host::keys_for(name)` (from `render` or
+    /// an event, not `init`, when the host doesn't know your keys yet) and
+    /// intercept those keystrokes. Single keystrokes, no chords.
     pub fn key(mut self, name: &str, title: &str, defaults: &[&str]) -> Self {
         self.0.keys.push(KeyInfo {
             name: name.into(),

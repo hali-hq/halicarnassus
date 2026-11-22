@@ -69,9 +69,12 @@ struct Composer {
 }
 persist!(Composer { threads });
 
-/// The composer's own keys, as bound now (`host::keys_for`).
+/// The composer's own keys, as bound now (`host::keys_for`). Read on first
+/// use, not in `init`: the host only knows our manifest (so our keys) once
+/// `init` has returned. Read again when plugins or keybindings change.
 #[derive(Default)]
 struct Keys {
+    loaded: bool,
     send: Vec<String>,
     queue: Vec<String>,
     newline: Vec<String>,
@@ -79,7 +82,18 @@ struct Keys {
 
 impl Keys {
     fn load() -> Self {
-        Keys { send: host::keys_for("send"), queue: host::keys_for("queue"), newline: host::keys_for("newline") }
+        Keys {
+            loaded: true,
+            send: host::keys_for("send"),
+            queue: host::keys_for("queue"),
+            newline: host::keys_for("newline"),
+        }
+    }
+
+    fn ensure(&mut self) {
+        if !self.loaded {
+            *self = Keys::load();
+        }
     }
 
     /// What the input should hand over instead of handling: all three, and
@@ -222,7 +236,6 @@ impl Plugin for Composer {
         if let Some(saved) = util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY)) {
             *self = saved;
         }
-        self.keys = Keys::load();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -233,6 +246,7 @@ impl Plugin for Composer {
         if view.surface == "settings" {
             return settings_section(highlighted_setting(view).as_deref());
         }
+        self.keys.ensure();
         let Some(thread) = view_thread(view) else { return div() };
         let Some(info) = host::thread(&thread) else { return div() };
         if let Some(st) = self.threads.get_mut(&thread).filter(|st| st.focus_pending) {
@@ -269,7 +283,7 @@ impl Plugin for Composer {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::KeybindingsChanged => self.keys = Keys::load(),
+            HostEvent::KeybindingsChanged | HostEvent::PluginsChanged => self.keys.loaded = false,
             HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
             // "New thread" reuses an empty thread instead of creating one: focus it too.
             HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
@@ -309,6 +323,7 @@ impl Composer {
             }
             UiEvent::InputKey((state, key)) => {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
+                    self.keys.ensure();
                     // A completion popup takes its keys (Enter accepts) first.
                     let popup = self.threads.get(thread).is_some_and(|st| st.completion.is_some());
                     let action = if popup && COMPLETION_KEYS.contains(&key.as_str()) {
