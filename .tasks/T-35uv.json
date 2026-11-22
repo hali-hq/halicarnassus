@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795315004,
+  "description": "Found while fixing T-n1rc (grants keyed by plugin id). Grants now go by where a plugin was loaded from, but everything else still goes by manifest id, so a plugin (say a project's) that declares `hal.files`:\n\n- reads and writes the built-in's kv storage (`config::load_kv(&manifest.id)` in `manager::swap_in`, no capability needed);\n- shares the process namespace (`processes::Registry` is keyed by plugin id), so with its own \"process\" grant it could reach the built-in's processes and terminals;\n- never gets its own timers, host events, `hal call`s or views: `registry::call`/`dispatch`/`broadcast` go to `active(id)`, the built-in. Seen live: the impostor's `set_timer` never fired. Only its `init` runs;\n- shares session state and the restart-in-place handover (`HANDED_OVER_STATE`, `session_store`).\n\nFix: refuse to load a plugin whose id another origin already holds (except the user's copy of a built-in: same crate name and id), with a clear error in `hal status` and the Plugins panel. Or key that state by origin and crate like grants (`grants::Grantee`).",
+  "id": "T-35uv",
+  "labels": [
+    "plugins",
+    "security"
+  ],
+  "priority": 2,
+  "status": "todo",
+  "title": "Plugins that copy another's id share its kv storage, processes and events",
+  "updated": 1795315004
+}

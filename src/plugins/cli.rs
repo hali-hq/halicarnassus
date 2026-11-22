@@ -386,12 +386,15 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
             let allow = verb == "grant";
             cx.update(|cx| {
                 // Trusting a project's plugins names the project's folder.
-                let known = capability == super::manager::TRUST
-                    || cx.global::<PluginRegistry>().entries.iter().any(|e| e.id() == Some(id));
-                if !known {
-                    return fail(format!("There's no plugin {id}. `hal status` lists them."));
+                if capability == super::manager::TRUST {
+                    crate::processes::grants::set_project_trust(id, allow, cx);
+                } else {
+                    // The answer is for where the plugin came from, not its id.
+                    let Some(grantee) = crate::processes::grants::grantee_named(id, cx) else {
+                        return fail(format!("There's no plugin {id}. `hal status` lists them."));
+                    };
+                    crate::processes::grant(&grantee, &capability, allow, cx);
                 }
-                crate::processes::grant(id, &capability, allow, cx);
                 ok(if allow {
                     format!("{id} may use “{capability}”.")
                 } else {
@@ -558,16 +561,15 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         out.push_str(&format!("  provides: {}\n", surfaces.join(", ")));
     }
     let asks: Vec<String> = registry
-        .entries
-        .iter()
-        .filter_map(|e| e.manifest.as_ref())
-        .find(|m| m.id == id)
+        .named(id)
+        .and_then(|e| e.manifest.as_ref())
         .map(|m| m.capabilities.clone())
         .unwrap_or_default();
+    let grantee = crate::processes::grants::grantee_named(id, cx);
     if !asks.is_empty() {
         let described: Vec<String> = asks
             .iter()
-            .map(|c| match crate::processes::is_allowed(id, c, cx) {
+            .map(|c| match grantee.as_ref().and_then(|g| crate::processes::is_allowed(g, c, cx)) {
                 _ if c == crate::processes::grants::THREADS
                     && crate::processes::grants::active_is_trusted_builtin(id, cx) =>
                 {
@@ -575,7 +577,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
                 Some(true) => format!("{c} (allowed)"),
                 Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
-                None if crate::processes::grants::is_pending(id, c, cx) => {
+                None if grantee.as_ref().is_some_and(|g| crate::processes::grants::is_pending(g, c, cx)) => {
                     format!("{c} (waiting for the user to answer)")
                 }
                 None => format!("{c} (not asked yet)"),

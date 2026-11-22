@@ -96,8 +96,9 @@ pub enum Effect {
     CreatePlugin(String, String),
     MergePluginUpdate(String),
     ResetPlugin(String),
-    /// Ask the user to allow a capability for the calling plugin.
-    RequestCapability(String),
+    /// Ask the user to allow a capability for the calling plugin (which is
+    /// the grantee: where it was loaded from).
+    RequestCapability(crate::processes::grants::Grantee, String),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
     /// `scroll-to-child`: (node id, child index).
