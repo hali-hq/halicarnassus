@@ -19,6 +19,9 @@ struct Sidebar {
     renaming: Option<Rename>,
     /// Showing archived threads instead of the projects.
     archive: Option<Archive>,
+    /// Plugin names by id, for the threads a plugin started (refreshed by
+    /// `render` only when one is listed).
+    plugin_names: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -71,6 +74,11 @@ impl Plugin for Sidebar {
             .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
         let now = host::now();
+        self.plugin_names = if threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_)))) {
+            host::plugins().into_iter().map(|p| (p.id, p.name)).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut list = div().id("sidebar-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
         for project in &projects {
@@ -354,6 +362,11 @@ impl Sidebar {
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
+        // The plugin that started it, if one did: named quietly after the title.
+        let started_by = match &thread.parent {
+            Some(ThreadParent::Plugin(id)) => Some(plugin_name(&self.plugin_names, id)),
+            _ => None,
+        };
         div()
             .id(format!("thread-{}", thread.id))
             .relative()
@@ -404,6 +417,18 @@ impl Sidebar {
                     .when_some(worktree, |d, path| d.tooltip(format!("In {path}")))
                     .child(title)
             })
+            .when_some(started_by.filter(|_| !renaming), |d, name| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .max_w(80.)
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-faint")
+                        .tooltip(format!("Started by the {name} plugin"))
+                        .child(name.to_owned()),
+                )
+            })
             .child(if renaming {
                 div()
             } else if thread.needs_input {
@@ -443,6 +468,15 @@ impl Sidebar {
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| d.child(row_menu(thread)))
     }
+}
+
+/// The name of plugin `id` in `names`, else its id without the author's
+/// prefix (`halicarnassus.tasks` → `tasks`), as for one that's gone.
+fn plugin_name<'a>(names: &'a [(String, String)], id: &'a str) -> &'a str {
+    names
+        .iter()
+        .find(|(p, _)| p == id)
+        .map_or_else(|| id.rsplit('.').next().unwrap_or(id), |(_, name)| name.as_str())
 }
 
 /// How far each level of nesting indents a thread row.
@@ -732,6 +766,14 @@ mod tests {
             order,
             [("a", 0), ("o", 0), ("w2", 1), ("w1", 1), ("sub", 2), ("elsewhere", 0), ("p", 0)]
         );
+    }
+
+    #[test]
+    fn plugin_names_fall_back_to_the_id() {
+        let names = [("halicarnassus.tasks".to_owned(), "Tasks".to_owned())];
+        assert_eq!(plugin_name(&names, "halicarnassus.tasks"), "Tasks");
+        assert_eq!(plugin_name(&names, "someone.gone"), "gone");
+        assert_eq!(plugin_name(&names, "bare"), "bare");
     }
 
     #[test]
