@@ -31,7 +31,8 @@ use crate::{
 /// Models reported by the CLI, shared app-wide. Saved in the data folder
 /// whenever the CLI reports them, and loaded at launch, so the model picker
 /// works before any Claude Code process has answered.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelCatalog {
     pub models: Vec<ModelInfo>,
     pub cli_version: Option<String>,
@@ -51,6 +52,10 @@ impl ModelCatalog {
             return;
         }
         let catalog = ModelCatalog { models, cli_version };
+        // Every session start reports them; usually nothing changed.
+        if cx.try_global::<ModelCatalog>() == Some(&catalog) {
+            return;
+        }
         let saved = serde_json::to_vec(&catalog)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| store::write_atomic(&Self::file(), &bytes));

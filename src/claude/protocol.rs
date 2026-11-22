@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 /// A model the CLI reports as available (from the `initialize` handshake).
 /// Saved between launches (see `thread::ModelCatalog`).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModelInfo {
     /// Value to pass to `--model` / `set_model`, e.g. `"opus"` or `"default"`.
     pub value: String,
