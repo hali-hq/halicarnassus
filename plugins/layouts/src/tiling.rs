@@ -143,6 +143,8 @@ pub struct Tiling {
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
     added: Option<Added>,
+    /// The boundary a resize key just moved, lit for a moment.
+    flash: Option<Flash>,
 }
 
 struct Added {
@@ -182,6 +184,7 @@ impl Default for Tiling {
             moving: None,
             sidebar_share: None,
             added: None,
+            flash: None,
         }
     }
 }
@@ -259,44 +262,36 @@ impl Tile {
     }
 
 
-    /// Grow (or, with a negative `by`, shrink) `pane` along `axis` by `by` of
-    /// the window, in the innermost split along that axis that holds it:
-    /// the room comes from the next tile in that split (the previous one for
-    /// the last), and neither goes below `MIN_SHARE` of the window. `span` is
-    /// this tile's length along `axis`, as a share of the window's.
-    fn grow(&mut self, pane: u32, axis: Axis, by: f32, span: f32) -> Grown {
-        let Tile::Split { axis: a, sizes, children, .. } = self else {
-            return if matches!(self, Tile::Pane(p) if p.id == pane) { Grown::NoSplit } else { Grown::NotHere };
-        };
-        let along = *a == axis;
-        let mut found = None;
-        for (ix, (child, share)) in children.iter_mut().zip(sizes.iter()).enumerate() {
-            match child.grow(pane, axis, by, if along { span * share } else { span }) {
-                Grown::NotHere => {}
-                Grown::NoSplit => {
-                    found = Some(ix);
-                    break;
-                }
-                done @ Grown::Done(_) => return done,
+    /// The splits along `axis` that hold `pane`, outermost first: each
+    /// split's id, the index of the child holding the pane, how many
+    /// children it has, and its length along `axis` as a share of the
+    /// window's. `span` is this tile's length.
+    fn splits_along(&self, pane: u32, axis: Axis, span: f32, out: &mut Vec<Along>) -> bool {
+        match self {
+            Tile::Pane(p) => p.id == pane,
+            Tile::Split { id, axis: a, sizes, children } => {
+                let along = *a == axis;
+                children.iter().zip(sizes).enumerate().any(|(ix, (child, share))| {
+                    let at = out.len();
+                    if along {
+                        out.push(Along { split: *id, ix, len: children.len(), span });
+                    }
+                    let found = child.splits_along(pane, axis, if along { span * share } else { span }, out);
+                    if !found {
+                        out.truncate(at);
+                    }
+                    found
+                })
             }
         }
-        let Some(ix) = found else {
-            return Grown::NotHere;
-        };
-        if !along || sizes.len() < 2 || span <= 0. {
-            return Grown::NoSplit;
+    }
+
+    fn sizes_mut(&mut self, split: u32) -> Option<&mut Vec<f32>> {
+        match self {
+            Tile::Pane(_) => None,
+            Tile::Split { id, sizes, .. } if *id == split => Some(sizes),
+            Tile::Split { children, .. } => children.iter_mut().find_map(|c| c.sizes_mut(split)),
         }
-        let other = if ix + 1 < sizes.len() { ix + 1 } else { ix - 1 };
-        let (by, min) = (by / span, MIN_SHARE / span);
-        let pair = sizes[ix] + sizes[other];
-        // Never past the minimum, nor further past it if it's there already.
-        let mine = (sizes[ix] + by).clamp(min.min(sizes[ix]), (pair - min).max(sizes[ix]));
-        if (mine - sizes[ix]).abs() < 1e-6 {
-            return Grown::Done(false);
-        }
-        sizes[ix] = mine;
-        sizes[other] = pair - mine;
-        Grown::Done(true)
     }
 
     /// Remove a pane (never the last one), letting its neighbours take the room.
@@ -420,17 +415,30 @@ fn beside(old: Tile, pane: Pane, axis: Axis, before: bool, next_id: &mut u32) ->
     }
 }
 
-/// What [`Tile::grow`] found.
-enum Grown {
-    /// The pane isn't in this tile.
-    NotHere,
-    /// It is, but no split along the axis holds it (yet).
-    NoSplit,
-    /// The innermost split along the axis took it: whether a size changed.
-    Done(bool),
+/// A split along an axis that holds a pane (see [`Tile::splits_along`]).
+struct Along {
+    split: u32,
+    /// The child holding the pane.
+    ix: usize,
+    len: usize,
+    /// The split's length along the axis, as a share of the window's.
+    span: f32,
 }
 
-/// How much of the window a resize key moves a pane's edge by.
+/// The boundary a resize key moved, flashed for a moment: between children
+/// `boundary` and `boundary + 1` of split `split`. `generation` matches the
+/// timer that ends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Flash {
+    split: u32,
+    boundary: usize,
+    generation: u32,
+}
+
+/// How long the moved boundary stays lit.
+const FLASH_MS: u32 = 450;
+
+/// How much of the window a resize key moves a boundary by.
 pub const RESIZE_STEP: f32 = 0.04;
 /// The smallest share of the window a resize key leaves a tile.
 const MIN_SHARE: f32 = 0.06;
@@ -829,11 +837,51 @@ impl Tiling {
     /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
     /// picker field is ours). Every pane but the sidebar is a stop, panels
     /// such as the terminal included. Returns whether that changed anything.
-    /// Grow the focused pane along `axis` by `by` of the window (shrink it
-    /// when negative). Returns whether a size changed.
-    pub fn grow_focused(&mut self, axis: Axis, by: f32) -> bool {
+    /// ⌃⌘ + arrow: move one of the focused pane's boundaries in the
+    /// arrow's direction by `step` of the window. The boundary on the
+    /// arrow's side if there's one (the pane grows that way), else the
+    /// opposite one (the window's edge is on the arrow's side, so the pane
+    /// shrinks). Either is the one in the innermost split along that axis
+    /// with a neighbour there: the boundary drawn next to the pane. Neither
+    /// tile beside it goes below `MIN_SHARE` of the window. Lights up the
+    /// boundary it moved (see [`Tiling::flash_timer`]); returns whether a
+    /// size changed.
+    pub fn move_boundary(&mut self, dir: Dir, step: f32) -> bool {
+        let (axis, backward) = dir.axis();
         let pane = self.focused();
-        matches!(self.root.grow(pane, axis, by, 1.), Grown::Done(true))
+        let mut splits = Vec::new();
+        self.root.splits_along(pane, axis, 1., &mut splits);
+        let on_side = |a: &Along, backward: bool| if backward { a.ix > 0 } else { a.ix + 1 < a.len };
+        // The boundary's index: between children `b` and `b + 1`.
+        let (along, b) = match splits.iter().rev().find(|a| on_side(a, backward)) {
+            Some(a) => (a, if backward { a.ix - 1 } else { a.ix }),
+            None => match splits.iter().rev().find(|a| on_side(a, !backward)) {
+                Some(a) => (a, if backward { a.ix } else { a.ix - 1 }),
+                None => return false,
+            },
+        };
+        let (split, span) = (along.split, along.span);
+        let Some(sizes) = self.root.sizes_mut(split).filter(|_| span > 0.) else {
+            return false;
+        };
+        let (by, min) = (if backward { -step } else { step } / span, MIN_SHARE / span);
+        let pair = sizes[b] + sizes[b + 1];
+        // Never past the minimum, nor further past it if it's there already.
+        let before = (sizes[b] + by).clamp(min.min(sizes[b]), (pair - min).max(sizes[b]));
+        if (before - sizes[b]).abs() < 1e-6 {
+            return false;
+        }
+        sizes[b] = before;
+        sizes[b + 1] = pair - before;
+        let generation = self.flash.map_or(0, |f| f.generation.wrapping_add(1));
+        self.flash = Some(Flash { split, boundary: b, generation });
+        true
+    }
+
+    /// The timer that puts out the lit boundary, to start after
+    /// [`Tiling::move_boundary`] moved one: how long, and its token.
+    pub fn flash_timer(&self) -> Option<(u32, String)> {
+        self.flash.map(|f| (FLASH_MS, format!("tile-flash:{}", f.generation)))
     }
 
     pub fn focus_dir(&mut self, dir: Dir) -> bool {
@@ -1384,7 +1432,11 @@ impl Tiling {
                 None => false,
             },
             UiEvent::Timer(token) => {
-                if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
+                if let Some(generation) = token.strip_prefix("tile-flash:").and_then(|g| g.parse::<u32>().ok()) {
+                    if self.flash.is_some_and(|f| f.generation == generation) {
+                        self.flash = None;
+                    }
+                } else if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
                 } else if let Some(id) = token.strip_prefix("tile-focus-view:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
                     if let Some(view) = pane_view(id) {
@@ -1645,7 +1697,23 @@ impl Tiling {
                         Axis::Horizontal => (top, left && ix == 0),
                         Axis::Vertical => (top && ix == 0, left),
                     };
-                    self.tile(child, top, left, cx)
+                    let el = self.tile(child, top, left, cx);
+                    // The boundary a resize key just moved: an accent line
+                    // along the start of the tile after it.
+                    match self.flash {
+                        Some(f) if f.split == *id && f.boundary + 1 == ix => {
+                            let line = match axis {
+                                Axis::Horizontal => div().w(2.).h_full(),
+                                Axis::Vertical => div().h(2.).w_full(),
+                            };
+                            div()
+                                .size_full()
+                                .relative()
+                                .child(el)
+                                .child(line.absolute().top(0.).left(0.).bg("accent"))
+                        }
+                        _ => el,
+                    }
                 })),
         }
     }
@@ -2334,6 +2402,7 @@ impl Persist for Tiling {
             moving: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             added: None,
+            flash: None,
         })
     }
 }
@@ -2407,28 +2476,163 @@ mod tests {
         assert_ne!(sizes(&t), sizes(&Tiling::default()));
     }
 
+    /// A pane's [left, top, width, height], unrounded.
+    fn exact(t: &Tiling, id: u32) -> [f32; 4] {
+        let [x0, y0, x1, y1] = t.root.rects().into_iter().find(|(p, _)| *p == id).unwrap().1;
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    /// Sidebar 2 · 3 · 10 · 11, side by side, focused on `focus`.
+    fn four_columns(focus: u32) -> Tiling {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
+        t.focus(focus);
+        t
+    }
+
     #[test]
-    fn resize_keys_move_the_focused_panes_edge() {
+    fn resize_keys_move_a_boundary_the_arrows_way() {
+        // The right-hand pane: ← moves its left edge left (wider), → moves
+        // that same edge right (narrower): the window's edge is to its right.
+        let mut t = four_columns(11);
+        let [x, _, w, _] = exact(&t, 11);
+        let w10 = exact(&t, 10)[2];
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[0], x - RESIZE_STEP) && near(exact(&t, 11)[2], w + RESIZE_STEP));
+        assert!(near(exact(&t, 10)[2], w10 - RESIZE_STEP), "the neighbour gives the room");
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[0], x) && near(exact(&t, 11)[2], w));
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[2], w - RESIZE_STEP), "→ again: narrower");
+
+        // The left-hand pane (the sidebar): → wider, ← narrower.
+        let mut t = four_columns(2);
+        let w = exact(&t, 2)[2];
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 2)[2], w + RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        assert!(near(exact(&t, 2)[2], w));
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        assert!(near(exact(&t, 2)[2], w - RESIZE_STEP));
+
+        // A middle pane grows either way, taking from the neighbour that side.
+        let mut t = four_columns(10);
+        let ([x, _, w, _], w3, w11) = (exact(&t, 10), exact(&t, 3)[2], exact(&t, 11)[2]);
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        assert!(near(exact(&t, 10)[0], x - RESIZE_STEP) && near(exact(&t, 3)[2], w3 - RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 10)[2], w + 2. * RESIZE_STEP) && near(exact(&t, 11)[2], w11 - RESIZE_STEP));
+    }
+
+    #[test]
+    fn resize_keys_move_a_boundary_vertically() {
+        // 3 over 10 over 11, beside the sidebar.
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
+        t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
+        // The bottom pane: ↑ taller, ↓ back, ↓ shorter.
+        t.focus(11);
+        let [_, y, _, h] = exact(&t, 11);
+        assert!(t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[1], y - RESIZE_STEP) && near(exact(&t, 11)[3], h + RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Down, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[3], h));
+        assert!(t.move_boundary(Dir::Down, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[3], h - RESIZE_STEP));
+        // The top pane: ↓ taller, ↑ shorter.
+        t.focus(3);
+        let h = exact(&t, 3)[3];
+        assert!(t.move_boundary(Dir::Down, RESIZE_STEP));
+        assert!(near(exact(&t, 3)[3], h + RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(near(exact(&t, 3)[3], h - RESIZE_STEP));
+        // The middle one grows both ways.
+        t.focus(10);
+        let h = exact(&t, 10)[3];
+        assert!(t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Down, RESIZE_STEP));
+        assert!(near(exact(&t, 10)[3], h + 2. * RESIZE_STEP));
+    }
+
+    #[test]
+    fn resize_keys_take_the_boundary_next_to_the_pane_in_nested_splits() {
+        // Sidebar 2 · [3 over (10 · 11)]: 10 is the lower-left pane, 11 the
+        // lower-right one.
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
+        t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
+        // 10 + ←: its neighbour on the left is the sidebar, in the outer
+        // split: that boundary moves, the inner one stays.
+        t.focus(10);
+        let (x10, w2, row) = (exact(&t, 10)[0], exact(&t, 2)[2], sizes(&t));
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        assert!(near(exact(&t, 2)[2], w2 - RESIZE_STEP) && near(exact(&t, 10)[0], x10 - RESIZE_STEP));
+        assert_eq!(sizes(&t)[2..], row[2..], "the inner splits keep their shares");
+        assert!(near(exact(&t, 3)[0], x10 - RESIZE_STEP), "the pane above moves with it");
+        // 10 + →: the inner boundary, next to it.
+        let x11 = exact(&t, 11)[0];
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[0], x11 + RESIZE_STEP));
+        assert!(near(exact(&t, 2)[2], w2 - RESIZE_STEP), "the outer boundary stays");
+        // 11 + →: the window's edge: its left edge (the inner boundary) moves right.
+        t.focus(11);
+        let w = exact(&t, 11)[2];
+        assert!(t.move_boundary(Dir::Right, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[2], w - RESIZE_STEP));
+        // 11 + ↓: the window's bottom edge: its top edge (between 3 and the
+        // row) moves down, and 10 with it.
+        let (h, h10) = (exact(&t, 11)[3], exact(&t, 10)[3]);
+        assert!(t.move_boundary(Dir::Down, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[3], h - RESIZE_STEP) && near(exact(&t, 10)[3], h10 - RESIZE_STEP));
+        assert!(t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(near(exact(&t, 11)[3], h), "and back");
+    }
+
+    #[test]
+    fn resize_keys_stop_at_the_minimum_and_the_window() {
         // Sidebar 2 · (3 over 10).
         let mut t = Tiling::default();
         let mut next = t.next_id;
         t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
         t.focus(3);
-        assert!(t.grow_focused(Axis::Horizontal, RESIZE_STEP));
-        assert!((rect(&t, 3)[0] - (0.2 - RESIZE_STEP)).abs() < 1e-5, "the last tile grows into the one before");
-        assert!(t.grow_focused(Axis::Vertical, -0.1));
-        assert!((rect(&t, 3)[3] - 0.4).abs() < 1e-5);
-        assert!((rect(&t, 10)[1] - 0.4).abs() < 1e-5);
-        // It stops at the minimum, then does nothing.
-        for _ in 0..20 {
-            t.grow_focused(Axis::Vertical, -RESIZE_STEP);
+        for _ in 0..40 {
+            t.move_boundary(Dir::Up, RESIZE_STEP);
         }
-        assert!((rect(&t, 3)[3] - MIN_SHARE).abs() < 1e-5);
-        assert!(!t.grow_focused(Axis::Vertical, -RESIZE_STEP));
-        // A pane alone along an axis can't grow along it.
+        assert!(near(exact(&t, 3)[3], MIN_SHARE));
+        assert!(!t.move_boundary(Dir::Up, RESIZE_STEP), "nothing left to move");
+        for _ in 0..40 {
+            t.move_boundary(Dir::Down, RESIZE_STEP);
+        }
+        assert!(near(exact(&t, 10)[3], MIN_SHARE), "nor below the minimum for the neighbour");
+        assert!(!t.move_boundary(Dir::Down, RESIZE_STEP));
+        // A pane alone along an axis has no boundary there.
         let mut t = Tiling::default();
         t.focus(3);
-        assert!(!t.grow_focused(Axis::Vertical, RESIZE_STEP));
+        assert!(!t.move_boundary(Dir::Up, RESIZE_STEP));
+        assert!(!t.move_boundary(Dir::Down, RESIZE_STEP));
+    }
+
+    #[test]
+    fn resize_keys_light_the_boundary_they_moved() {
+        let mut t = four_columns(11);
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        let flash = t.flash.expect("lit");
+        assert_eq!((flash.split, flash.boundary), (1, 2));
+        // An older timer doesn't put out a newer flash.
+        assert!(t.move_boundary(Dir::Left, RESIZE_STEP));
+        t.handle(&UiEvent::Timer(format!("tile-flash:{}", flash.generation)));
+        assert!(t.flash.is_some());
+        t.handle(&UiEvent::Timer(format!("tile-flash:{}", flash.generation + 1)));
+        assert!(t.flash.is_none());
     }
 
     #[test]

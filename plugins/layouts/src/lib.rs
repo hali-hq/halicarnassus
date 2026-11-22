@@ -105,10 +105,10 @@ impl Plugin for Layouts {
             .command("focus-right", "Pane: Focus the one to the right", Some("cmd-alt-right"))
             .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
             .command("focus-down", "Pane: Focus the one below", Some("cmd-alt-down"))
-            .command("wider", "Pane: Make wider", Some("cmd-ctrl-right"))
-            .command("narrower", "Pane: Make narrower", Some("cmd-ctrl-left"))
-            .command("taller", "Pane: Make taller", Some("cmd-ctrl-down"))
-            .command("shorter", "Pane: Make shorter", Some("cmd-ctrl-up"))
+            .command("boundary-left", "Pane: Move boundary left", Some("cmd-ctrl-left"))
+            .command("boundary-right", "Pane: Move boundary right", Some("cmd-ctrl-right"))
+            .command("boundary-up", "Pane: Move boundary up", Some("cmd-ctrl-up"))
+            .command("boundary-down", "Pane: Move boundary down", Some("cmd-ctrl-down"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .build()
     }
@@ -216,17 +216,33 @@ impl Plugin for Layouts {
                         t.go(true);
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
-                    "wider" => self.command(|t| {
-                        t.grow_focused(Axis::Horizontal, tiling::RESIZE_STEP);
+                    "boundary-left" => self.command(|t| {
+                        if t.move_boundary(tiling::Dir::Left, tiling::RESIZE_STEP)
+                            && let Some((ms, token)) = t.flash_timer()
+                        {
+                            host::set_timer(ms, &token);
+                        }
                     }),
-                    "narrower" => self.command(|t| {
-                        t.grow_focused(Axis::Horizontal, -tiling::RESIZE_STEP);
+                    "boundary-right" => self.command(|t| {
+                        if t.move_boundary(tiling::Dir::Right, tiling::RESIZE_STEP)
+                            && let Some((ms, token)) = t.flash_timer()
+                        {
+                            host::set_timer(ms, &token);
+                        }
                     }),
-                    "taller" => self.command(|t| {
-                        t.grow_focused(Axis::Vertical, tiling::RESIZE_STEP);
+                    "boundary-up" => self.command(|t| {
+                        if t.move_boundary(tiling::Dir::Up, tiling::RESIZE_STEP)
+                            && let Some((ms, token)) = t.flash_timer()
+                        {
+                            host::set_timer(ms, &token);
+                        }
                     }),
-                    "shorter" => self.command(|t| {
-                        t.grow_focused(Axis::Vertical, -tiling::RESIZE_STEP);
+                    "boundary-down" => self.command(|t| {
+                        if t.move_boundary(tiling::Dir::Down, tiling::RESIZE_STEP)
+                            && let Some((ms, token)) = t.flash_timer()
+                        {
+                            host::set_timer(ms, &token);
+                        }
                     }),
                     "focus-left" => self.command(|t| {
                         t.focus_dir(tiling::Dir::Left);
