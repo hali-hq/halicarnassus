@@ -104,6 +104,10 @@ impl Plugin for Layouts {
             .command("focus-right", "Pane: Focus the one to the right", Some("cmd-alt-right"))
             .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
             .command("focus-down", "Pane: Focus the one below", Some("cmd-alt-down"))
+            .command("wider", "Pane: Make wider", Some("cmd-ctrl-right"))
+            .command("narrower", "Pane: Make narrower", Some("cmd-ctrl-left"))
+            .command("taller", "Pane: Make taller", Some("cmd-ctrl-down"))
+            .command("shorter", "Pane: Make shorter", Some("cmd-ctrl-up"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .build()
     }
@@ -194,6 +198,18 @@ impl Plugin for Layouts {
                         t.go(true);
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
+                    "wider" => self.command(|t| {
+                        t.grow_focused(Axis::Horizontal, tiling::RESIZE_STEP);
+                    }),
+                    "narrower" => self.command(|t| {
+                        t.grow_focused(Axis::Horizontal, -tiling::RESIZE_STEP);
+                    }),
+                    "taller" => self.command(|t| {
+                        t.grow_focused(Axis::Vertical, tiling::RESIZE_STEP);
+                    }),
+                    "shorter" => self.command(|t| {
+                        t.grow_focused(Axis::Vertical, -tiling::RESIZE_STEP);
+                    }),
                     "focus-left" => self.command(|t| {
                         t.focus_dir(tiling::Dir::Left);
                     }),
