@@ -5,25 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### More Settings sections: Composer, Terminal, Files
-Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
-(branch `settings-more`).
-- **Terminal:** shell and font size (plugin only).
-- **Composer:** default model, effort and permission mode for new threads, or carry over
-  (today's behaviour). Stored by the host in `settings.json`, since it creates threads.
-- **Files:** show ignored files; needs the read-folder host call (below).
-
-### Files panel: a read-folder host function
-`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
-since plugins can't read the disk. So gitignored files and empty folders don't show, and it
-stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
-fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
-an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
-or needs a capability.
-Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
-(branch `settings-more`).
-Decided: needs the `read-files` capability.
-
 ### Task tracker plugin, and the host features it needs
 Owner: thread "Local JSON Task Tracker Plugin", worktree `.claude/worktrees/tasks`, branch
 `tasks`. A lightweight Linear in git that agents pick up and complete. It's also the first
@@ -57,14 +38,6 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
 - **Events.** A thread needs input (permission prompt, question), its status changed, and
   items added. Today only turn started/finished, so a plugin polls `threads()`.
 
-### Settings: customizable keybindings
-A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
-the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
-manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
-overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
-Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings-more`
-(branch `settings-more`).
-
 ## Next
 
 ### ⌘K: open in a new pane
@@ -95,14 +68,6 @@ app setting could run `/compact` shortly before the cache expires on an idle thr
 conversation stays cheap to come back to. Mostly unnecessary with the 1-hour default. Builds on the cache expiry the app now tracks (see
 today's history). Open: whether compacting is worth it (a compact also costs a request), and
 how close to expiry to do it.
-
-### Model menu shows family aliases again ("Opus", not "Opus 5.5")
-Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
-name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
-description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
-display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
-sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
-Parse the version from the description too.
 
 ### Reorder projects and threads in the thread list
 Drag projects, and threads within a project, into the order you want.
