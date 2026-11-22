@@ -424,6 +424,35 @@ pub fn ghost_button(label: impl Into<String>) -> El {
         .child(text(label))
 }
 
+/// A catalog entry's status (`CatalogEntry::status`) as a small mark: the
+/// spinner while working, else a dot in [`status_color`]. Its label is the
+/// tooltip; put the label beside it yourself where there's room.
+pub fn status_mark(status: &crate::EntryStatus) -> El {
+    let mark = match status.kind {
+        crate::StatusKind::Working => spinner(),
+        kind => div().size(7.).rounded_full().bg(status_color(kind)),
+    };
+    div()
+        .flex_none()
+        .size(14.)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .tooltip(status.label.clone())
+        .child(mark)
+}
+
+/// The theme token for a kind of status: amber waiting for you, green done,
+/// red failed, faint otherwise.
+pub fn status_color(kind: crate::StatusKind) -> &'static str {
+    match kind {
+        crate::StatusKind::Attention => "warning",
+        crate::StatusKind::Done => "success",
+        crate::StatusKind::Failed => "danger",
+        crate::StatusKind::Working | crate::StatusKind::Info => "text-faint",
+    }
+}
+
 /// A square icon-only button.
 pub fn icon_button(name: &str) -> El {
     div()

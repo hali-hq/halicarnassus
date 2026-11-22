@@ -140,9 +140,13 @@ pub fn focus(id: Option<u64>, cx: &mut App) {
     }
     screen.focused = id;
     let thread = id.and_then(|id| thread_at(&screen.views, id));
+    let place = id.and_then(|id| place_at(&screen.views, id));
     if let Some(thread) = thread {
         let state = app_state::get(cx);
         state.update(cx, |s, cx| s.select_thread(&thread, cx));
+    }
+    if let Some(place) = place {
+        super::recent::visit(&place, cx);
     }
     registry::broadcast(t::HostEvent::FocusChanged(id), cx);
 }
@@ -209,6 +213,45 @@ fn thread_at(views: &[ViewRecord], mut id: u64) -> Option<String> {
     None
 }
 
+/// The place behind view `id`, for `recent`: the first thing it or a view
+/// around it shows that isn't a panel (`thread:…`, `file:…`, `terminal:…`,
+/// a plugin's own kind). A panel that names its thread in its props (a
+/// conversation's header, its composer) counts as that thread. A panel the
+/// layout or the modal shows itself (the sidebar, ⌘K) ends the search:
+/// clicking in the sidebar isn't going anywhere. One inside another view
+/// is part of it, so the search goes on up.
+fn place_at(views: &[ViewRecord], mut id: u64) -> Option<String> {
+    // Parent chains are short; the bound only guards against a cycle.
+    for _ in 0..views.len() {
+        let view = views.iter().find(|v| v.id == id)?;
+        match view.reference.split_once(':') {
+            Some(("panel", _)) => {
+                if let Some(thread) = props_thread(&view.props) {
+                    return Some(format!("thread:{thread}"));
+                }
+                // Shown by the layout or the modal (top-level views, with no
+                // parent of their own): it's not part of anything, so nowhere.
+                let parent = views.iter().find(|v| Some(v.id) == view.parent)?;
+                parent.parent?;
+            }
+            Some((_, rest)) if !rest.is_empty() => return Some(view.reference.clone()),
+            _ => {}
+        }
+        id = view.parent?;
+    }
+    None
+}
+
+/// The `thread` a view's props name, if any (`{"thread":"<id>"}`).
+fn props_thread(props: &str) -> Option<String> {
+    // Most props are "{}": skip parsing those.
+    if !props.contains("\"thread\"") {
+        return None;
+    }
+    let props: serde_json::Value = serde_json::from_str(props).ok()?;
+    props.get("thread")?.as_str().filter(|t| !t.is_empty()).map(str::to_owned)
+}
+
 /// A plugin replaced its catalog entries.
 pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
@@ -216,6 +259,7 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
         old.len() == entries.len()
             && old.iter().zip(&entries).all(|(a, b)| {
                 (&a.reference, &a.title, &a.icon, &a.detail, a.busy) == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
+                    && same_status(a.status.as_ref(), b.status.as_ref())
             })
     });
     if same {
@@ -227,6 +271,26 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
         screen.catalogs.insert(plugin.to_owned(), entries);
     }
     registry::broadcast(t::HostEvent::CatalogChanged, cx);
+}
+
+fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.kind == b.kind && a.label == b.label,
+        _ => false,
+    }
+}
+
+/// A thread's status in lists: waiting for you beats working.
+fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
+    let (kind, label) = if thread.has_pending_permission() {
+        (t::StatusKind::Attention, "Waiting for you")
+    } else if thread.is_running() {
+        (t::StatusKind::Working, "Working")
+    } else {
+        return None;
+    };
+    Some(t::EntryStatus { kind, label: label.into() })
 }
 
 /// Everything a pane can show: the host's threads and panels, then what
@@ -245,6 +309,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 icon: Some("message".into()),
                 detail: Some(project.name.to_string()),
                 busy: thread.is_running(),
+                status: thread_status(thread),
             }));
         }
     }
@@ -262,6 +327,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 icon: Some("layout".into()),
                 detail: None,
                 busy: false,
+                status: None,
             }));
         }
     }
@@ -311,5 +377,36 @@ mod tests {
         assert_eq!(thread_at(&views, 4), None);
         assert_eq!(thread_at(&views, 5), None);
         assert_eq!(thread_at(&views, 99), None);
+    }
+
+    #[test]
+    fn place_is_what_the_view_or_one_around_it_shows() {
+        let with_props = |mut v: ViewRecord, props: &str| {
+            v.props = props.into();
+            v
+        };
+        let views = vec![
+            view(1, None, "panel:hal.layouts/tiling"),
+            view(2, Some(1), "thread:abc"),
+            with_props(view(3, Some(2), "panel:hal.composer/composer"), r#"{"thread":"abc"}"#),
+            view(4, Some(1), "panel:hal.sidebar/threads"),
+            with_props(view(5, Some(1), "panel:hal.conversation/header"), r#"{"thread":"xyz"}"#),
+            view(6, Some(1), "file:/a.rs"),
+            // A panel inside a file view, naming nothing: part of the file.
+            view(7, Some(6), "panel:me.preview/outline"),
+            view(8, None, "panel:hal.palette/palette"),
+            view(9, Some(1), "thread:"),
+        ];
+        assert_eq!(place_at(&views, 2).as_deref(), Some("thread:abc"));
+        assert_eq!(place_at(&views, 3).as_deref(), Some("thread:abc"));
+        assert_eq!(place_at(&views, 5).as_deref(), Some("thread:xyz"));
+        assert_eq!(place_at(&views, 6).as_deref(), Some("file:/a.rs"));
+        assert_eq!(place_at(&views, 7).as_deref(), Some("file:/a.rs"));
+        // The sidebar, the modal, an empty thread pane, the layout: nowhere.
+        assert_eq!(place_at(&views, 4), None);
+        assert_eq!(place_at(&views, 8), None);
+        assert_eq!(place_at(&views, 9), None);
+        assert_eq!(place_at(&views, 1), None);
+        assert_eq!(place_at(&views, 99), None);
     }
 }

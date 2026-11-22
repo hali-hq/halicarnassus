@@ -346,6 +346,31 @@ interface types {
         /// Something is running there now (a turn, a process), so closing a
         /// pane that shows it is worth a confirmation.
         busy: bool,
+        /// What's going on there right now, shown beside it wherever it's
+        /// listed (⌘K, a new pane's picker…). The host's threads say
+        /// "Working" and "Waiting for you"; publish your own for yours.
+        status: option<entry-status>,
+    }
+
+    /// How a catalog entry's status looks.
+    enum status-kind {
+        /// Busy: a spinner.
+        working,
+        /// Waiting for the user: an amber dot.
+        attention,
+        /// Finished, or something new to look at: a green dot.
+        done,
+        /// Failed: a red dot.
+        failed,
+        /// Anything else worth a word: a faint dot.
+        info,
+    }
+
+    record entry-status {
+        kind: status-kind,
+        /// A few words ("Working", "Waiting for you", "Exited 1"): shown
+        /// beside the mark where there's room, else as its tooltip.
+        label: string,
     }
 
     record catalog-item {
@@ -1034,6 +1059,19 @@ interface host {
     publish-catalog: func(entries: list<catalog-entry>);
     /// Everyone's catalog entries, the host's threads and panels first.
     catalog: func() -> list<catalog-item>;
+    /// Note that the user went to `key`, so lists can put it first
+    /// (`recent`). The host already notes the places it sees: the thread
+    /// that becomes active, and what the focused view shows (`thread:…`,
+    /// `file:…`, `terminal:…`, a plugin's own kinds; not panels, since
+    /// clicking in a sidebar isn't going there). Call it for the rest: a
+    /// layout showing a panel in a pane, a palette running a command
+    /// (`command:<id>`)… Use references for things on screen, so everyone
+    /// agrees on the keys.
+    visit: func(key: string);
+    /// What the user went to lately, most recent first (at most 200 keys;
+    /// see `visit`). Saved across restarts. Rank by position: ⌘K and the
+    /// tiling layout's pane picker both list what's here first.
+    recent: func() -> list<string>;
 
     // ---- Layout & plugins -----------------------------------------------------
     current-layout: func() -> string;

@@ -102,6 +102,38 @@ pub fn truncate_lines(text: &str, max: usize) -> String {
     out
 }
 
+/// How far back [`recency`] looks in the host's recent list.
+pub const RECENT_DEPTH: usize = 30;
+
+/// Recent entries a list shows first with nothing typed, as ⌘K and the tiling
+/// layout's pane picker do (where you are comes on top of these).
+pub const SHOWN_RECENT: usize = 8;
+
+/// How recently the user was at `key`, for ordering lists the way ⌘K does:
+/// 0 when it's `current` (where they are now), else 1 + its place in
+/// `recent` (from `host::recent`, most recent first), looking only at the
+/// first [`RECENT_DEPTH`] keys. `None` if they haven't been there lately.
+pub fn recency(key: &str, current: Option<&str>, recent: &[String]) -> Option<usize> {
+    recency_by(current == Some(key), recent, |k| k == key)
+}
+
+/// [`recency`] for an entry that recognizes its key itself (`is`), so a
+/// list needn't build a key string per entry. `is_current`: it's where the
+/// user is now.
+pub fn recency_by(is_current: bool, recent: &[String], is: impl Fn(&str) -> bool) -> Option<usize> {
+    if is_current {
+        return Some(0);
+    }
+    recent.iter().take(RECENT_DEPTH).position(|k| is(k)).map(|ix| ix + 1)
+}
+
+/// What to add to a [`fuzzy_score`] for an entry of this [`recency`], so
+/// recently used entries win close matches: about one well-placed character
+/// for the latest, fading to nothing at [`RECENT_DEPTH`].
+pub fn recency_bonus(rank: Option<usize>) -> i32 {
+    rank.map_or(0, |r| i32::try_from(RECENT_DEPTH.saturating_sub(r) * 20).unwrap_or(0))
+}
+
 /// Fuzzy match score (higher is better), `None` if `query` isn't a subsequence.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
@@ -124,4 +156,24 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         ci = found + 1;
     }
     Some(score * 100 - cand.len() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recency_puts_where_you_are_first_then_the_recent_list() {
+        let recent: Vec<String> = ["b", "c"].map(String::from).into();
+        assert_eq!(recency("a", Some("a"), &recent), Some(0));
+        assert_eq!(recency("b", Some("a"), &recent), Some(1));
+        assert_eq!(recency("c", None, &recent), Some(2));
+        assert_eq!(recency("d", None, &recent), None);
+        // Only the first RECENT_DEPTH keys count.
+        let long: Vec<String> = (0..RECENT_DEPTH + 1).map(|n| n.to_string()).collect();
+        assert_eq!(recency(&RECENT_DEPTH.to_string(), None, &long), None);
+        assert!(recency_bonus(Some(0)) > recency_bonus(Some(1)));
+        assert_eq!(recency_bonus(Some(RECENT_DEPTH)), 0);
+        assert_eq!(recency_bonus(None), 0);
+    }
 }

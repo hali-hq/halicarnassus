@@ -48,8 +48,10 @@ and watch the window update while you keep working.
   shows it, else the pane you used last, else a new one. The host keeps the picture of what's
   shown where and which view has focus (`views()`, `focused-view()`), so the sidebar marks the
   threads that are open and the active thread follows the pane you're in. Plugins publish a
-  *catalog* of what they can show (each terminal, each open file), which the pane menu and ⌘K
-  list, and anything carrying a reference can be dragged onto a pane.
+  *catalog* of what they can show (each terminal, each open file), with a status where
+  something's going on ("Working", "Waiting for you"), which a new pane's picker and ⌘K
+  list, and anything carrying a reference can be dragged onto a pane. The host also keeps
+  where you went lately (`visit`/`recent`), so both list the same things first.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
@@ -247,6 +249,7 @@ src/
     root.rs            window root: layout, modal, build splash, rescue screen
     config.rs          layout / disabled choices (ui.json), plugin storage
     screen.rs          what's shown where, focus, the catalog
+    recent.rs          where the user went lately (visit / recent), for ⌘K and pickers
     toolchain.rs       finding, installing and removing the Rust used to build plugins
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load
