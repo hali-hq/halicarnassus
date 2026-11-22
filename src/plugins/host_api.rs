@@ -450,6 +450,10 @@ impl Host for HostState {
         self.effects.push(Effect::OpenChoosing(reference));
     }
 
+    fn open_in_tab(&mut self, reference: String) {
+        self.effects.push(Effect::OpenInTab(reference));
+    }
+
     fn close(&mut self, reference: String) {
         self.effects.push(Effect::Close(reference));
     }

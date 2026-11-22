@@ -73,7 +73,7 @@ impl Plugin for Sidebar {
             .iter()
             .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
-        // Showing in another workspace's pane.
+        // Showing in a tab that isn't on screen.
         let elsewhere: Vec<String> = host::offscreen()
             .iter()
             .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
@@ -266,10 +266,20 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open(&Ref::thread(arg).as_string(), Placement::Replace);
             }
-            // ⌘-click, or the menu: a new pane you place (⌘P's ghost).
+            // ⌘-click, or the menu: a new pane you place (⌘P's ghost);
+            // ⌘⇧-click: a new tab in the pane last used.
             "open-choosing" => {
                 self.menu = None;
-                host::open_choosing(&Ref::thread(arg).as_string());
+                let reference = Ref::thread(arg).as_string();
+                if host::click_modifiers().iter().any(|m| m == "shift") {
+                    host::open_in_tab(&reference);
+                } else {
+                    host::open_choosing(&reference);
+                }
+            }
+            "open-in-tab" => {
+                self.menu = None;
+                host::open_in_tab(&Ref::thread(arg).as_string());
             }
             "row-menu" => self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) },
             "close-menu" => self.menu = None,
@@ -360,7 +370,8 @@ impl Plugin for Sidebar {
 enum Shown {
     /// A pane on screen.
     Here,
-    /// Only a pane in another workspace (`host::offscreen`).
+    /// Only a tab that isn't on screen: behind another, or in another
+    /// workspace (`host::offscreen`).
     Elsewhere,
     No,
 }
@@ -439,7 +450,7 @@ impl Sidebar {
                         .rounded_full()
                         .border_1()
                         .border_color("text-faint")
-                        .tooltip("Open in another workspace (⌥-click opens it here)"),
+                        .tooltip("Open in another tab or workspace (⌥-click opens it here)"),
                 )
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
@@ -621,11 +632,12 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .shadow()
         .flex_col()
         .child(item("Open", "", action("select", id)))
-        // Shown in another workspace: a click goes there, this opens it here.
+        // Shown in a tab that isn't on screen: a click goes there, this opens it here.
         .when(host::offscreen().contains(&Ref::thread(id).as_string()), |d| {
             d.child(item("Open here", "⌥-click", action("open-here", id)))
         })
         .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
+        .child(item("Open in a new tab", "⌘⇧-click", action("open-in-tab", id)))
         .child(div().h(1.).my(4.).bg("border"))
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))

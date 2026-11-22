@@ -576,6 +576,19 @@ pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App
 /// a new pane the user places (its `call("open-choosing", [reference])`).
 /// One that can't, or has no such method, errs: open it beside instead.
 pub fn open_choosing(reference: String, from: &str, cx: &mut App) {
+    open_through_layout(reference, OPEN_CHOOSING, from, cx);
+}
+
+/// Show something in a new tab of the pane last used (`host::open-in-tab`).
+pub fn open_in_tab(reference: String, from: &str, cx: &mut App) {
+    open_through_layout(reference, OPEN_IN_TAB, from, cx);
+}
+
+/// Ask the current layout to show `reference` its own way, through its
+/// `call` export (`method`). A layout that can't (an `Err`, as one without
+/// the method answers) gets `open(reference, beside)` instead. A panel
+/// that's a window opens over everything.
+fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App) {
     if let Some(panel) = window_panel(&reference, cx) {
         super::root::open_modal(panel, "{}".into(), cx);
         return;
@@ -590,20 +603,22 @@ pub fn open_choosing(reference: String, from: &str, cx: &mut App) {
         cwd: String::new(),
     };
     let args = [reference.clone()];
-    let answer = call(&plugin, cx, |p, s| p.call_call(s, OPEN_CHOOSING, &args, &caller));
+    let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
         Ok(Ok(_)) => bump_epoch(cx),
         // The layout can't (or has no such method): beside the pane last used.
         Ok(Err(_)) => open(reference, t::Placement::Beside, from, cx),
         Err(why) => {
-            eprintln!("[plugins] {plugin} failed opening {reference} choosing: {why}");
+            eprintln!("[plugins] {plugin} failed {method} {reference}: {why}");
             open(reference, t::Placement::Beside, from, cx);
         }
     }
 }
 
-/// The `call` method `open-choosing` reaches layouts by (see the WIT).
+/// The `call` methods `open-choosing` and `open-in-tab` reach layouts by
+/// (see the WIT).
 const OPEN_CHOOSING: &str = "open-choosing";
+const OPEN_IN_TAB: &str = "open-in-tab";
 
 /// A markdown link to a `thread:` or `file:` reference was clicked: show it.
 /// A thread goes where `open` puts it; a file opens beside the pane last
@@ -1188,6 +1203,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
+            Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::SetOffscreen(references) => super::screen::set_offscreen(plugin_id, references, cx),

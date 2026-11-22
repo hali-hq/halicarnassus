@@ -58,6 +58,8 @@ and watch the window update while you keep working.
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
+  A pane can hold **tabs** (⌘T, ⌃Tab to cycle, ⌘W closes one), each with its own history;
+  drop something on the tab strip to open it in a new tab.
   **Workspaces** (⌘⇧T) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
   one can be tagged with a project. The sidebar is shared; clicking a thread another
   workspace shows goes there, ⌥-click opens it here.
@@ -116,7 +118,7 @@ hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
 hal build <id>                     build now and wait; prints compiler errors, fails if it fails
 hal layout <layout>                switch layout
-hal open <ref> [--beside|--replace]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
 hal views                          what's on screen, where, and which view has focus
 hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)

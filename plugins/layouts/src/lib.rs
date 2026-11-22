@@ -135,7 +135,10 @@ impl Plugin for Layouts {
             .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
-            .command("close-pane", "Pane: Close", Some("cmd-w"))
+            .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
+            .command("new-tab", "Pane: New tab", Some("cmd-t"))
+            .command("next-tab", "Pane: Next tab", Some("ctrl-tab"))
+            .command("previous-tab", "Pane: Previous tab", Some("ctrl-shift-tab"))
             .command("back", "Pane: Back to what it showed before", Some("cmd-["))
             .command("forward", "Pane: Forward", Some("cmd-]"))
             .command("focus-left", "Pane: Focus the one to the left", Some("cmd-alt-left"))
@@ -178,7 +181,8 @@ impl Plugin for Layouts {
     }
 
     /// `open-choosing` (the host's, for `host::open_choosing`): ⌘P's ghost
-    /// carrying the reference, so the user places its pane.
+    /// carrying the reference, so the user places its pane. `open-in-tab`
+    /// (`host::open_in_tab`): a new tab in the pane last used.
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
             ("open-choosing", [reference]) if Self::showing() => {
@@ -186,9 +190,16 @@ impl Plugin for Layouts {
                 self.tiling().new_pane_showing(reference);
                 Ok(String::new())
             }
+            // A new tab in the pane last used (the host's, for `host::open_in_tab`).
+            ("open-in-tab", [reference]) if Self::showing() => {
+                self.load();
+                self.tiling().open_in_tab(reference);
+                self.save();
+                Ok(String::new())
+            }
             // Another layout is shown: the host opens it beside instead.
-            ("open-choosing", [_]) => Err("The tiling layout isn't shown.".into()),
-            ("open-choosing", _) => Err("open-choosing takes one reference.".into()),
+            ("open-choosing" | "open-in-tab", [_]) => Err("The tiling layout isn't shown.".into()),
+            ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
             _ => Err(format!("No method \"{method}\".")),
         }
     }
@@ -289,6 +300,13 @@ impl Plugin for Layouts {
                     "new-pane" => self.command(tiling::Tiling::new_pane),
                     "move-pane" => self.command(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
+                    "new-tab" => self.command(tiling::Tiling::new_tab),
+                    "next-tab" => self.command(|t| {
+                        t.cycle_tab(true);
+                    }),
+                    "previous-tab" => self.command(|t| {
+                        t.cycle_tab(false);
+                    }),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
                     }),
