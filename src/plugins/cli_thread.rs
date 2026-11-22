@@ -1,7 +1,7 @@
 //! `hal thread …`: start Claude threads in the app, send them messages, and
 //! read what they did. Lets one thread hand work to another that the user can
-//! watch in the sidebar. Messages go through the app exactly like typed ones,
-//! so the transcript shows what Claude saw.
+//! watch in the sidebar. Messages go through the app like typed ones, marked
+//! with the thread that sent them (see [`crate::thread::Sender`]).
 
 use std::{
     path::Path,
@@ -15,7 +15,7 @@ use crate::{
     app_state,
     claude::PermissionMode,
     store,
-    thread::{Item, ItemKind, PermissionState, Thread, ThreadParent},
+    thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},
 };
 
 pub const HELP: &str = "\
@@ -36,9 +36,11 @@ pub const HELP: &str = "\
                                     deny and ask rules of its parent and of the thread running
                                     `hal`. --focus (show it in the window), --wait
                                     (until it's done)
-  hal thread send <id> [--queue] [--wait] <text…>  send a message, as if typed. While it's
-                                    working the message steers (Claude reads it at its next
-                                    step); --queue holds it until the turn ends instead
+  hal thread send <id> [--queue] [--wait] <text…>  send a message. While it's working the
+                                    message steers (Claude reads it at its next step); --queue
+                                    holds it until the turn ends instead. Run by a thread's
+                                    Claude, `send` and `new` mark the message as from that
+                                    thread, for the recipient and in the transcript
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
   hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
@@ -134,7 +136,7 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
             })
         }
         Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
-        Some("send") => send(&mut opts, progress, cx).await,
+        Some("send") => send(&mut opts, caller, progress, cx).await,
         Some("fork") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
             cx.update(|cx| {
@@ -378,6 +380,21 @@ fn status(thread: &Thread) -> &'static str {
     }
 }
 
+/// Who a message `hal` sends is from: the thread whose Claude ran it (its id
+/// as `HAL_THREAD` gave it), or nobody, the user, when run from elsewhere.
+pub fn caller_sender(caller: Option<&str>, cx: &App) -> Option<Sender> {
+    let id = caller?;
+    Some(match find(id, cx) {
+        Ok(thread) => thread_sender(thread.read(cx)),
+        // Archived mid-turn: still the sender, by id.
+        Err(_) => Sender::Thread { id: id.to_owned(), title: None },
+    })
+}
+
+fn thread_sender(thread: &Thread) -> Sender {
+    Sender::Thread { id: thread.id.clone(), title: thread.title.as_ref().map(ToString::to_string) }
+}
+
 fn title(thread: &Thread) -> String {
     thread.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string)
 }
@@ -491,11 +508,12 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         parent: parent.map(ThreadParent::Thread),
     };
     let prompt = opts.text();
+    let sender = cx.update(|cx| caller.as_ref().map(|t| thread_sender(t.read(cx))));
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
         let thread = state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx));
         if !prompt.trim().is_empty() {
-            thread.update(cx, |t, cx| t.send(prompt.clone(), Vec::new(), cx));
+            thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
         }
         if opts.focus {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
@@ -518,7 +536,7 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     ok(header)
 }
 
-async fn send(opts: &mut Options, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+async fn send(opts: &mut Options, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread send <id> <text…>`") };
     let text = opts.text();
     if text.trim().is_empty() {
@@ -529,15 +547,16 @@ async fn send(opts: &mut Options, progress: &Progress, cx: &mut AsyncApp) -> Rep
         Err(err) => return fail(err),
     };
     let result = cx.update(|cx| {
+        let sender = caller_sender(caller, cx);
         thread.update(cx, |t, cx| {
             if t.has_pending_permission() {
                 return Err(format!("{} is waiting for the user to answer a prompt.", t.id));
             }
             let before = t.items.len();
             if opts.queue {
-                t.queue(text.clone(), Vec::new(), cx);
+                t.queue_from(text.clone(), Vec::new(), sender, cx);
             } else {
-                t.send(text.clone(), Vec::new(), cx);
+                t.send_from(text.clone(), Vec::new(), sender, cx);
             }
             match last_notice_error(t) {
                 Some(err) if t.items.len() > before => Err(err),
@@ -645,8 +664,9 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
 /// One transcript item as text, or `None` for ones not worth showing.
 fn entry(item: &Item) -> Option<String> {
     Some(match &item.kind {
-        ItemKind::User { text, attachments } => {
-            let mut s = format!("› {}", truncate(text.trim(), 2000));
+        ItemKind::User { text, attachments, sender } => {
+            let from = sender.as_ref().map(|s| format!("from {}: ", s.name())).unwrap_or_default();
+            let mut s = format!("› {from}{}", truncate(text.trim(), 2000));
             if !attachments.is_empty() {
                 s.push_str(&format!(" (+{} attachment(s))", attachments.len()));
             }

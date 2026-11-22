@@ -105,6 +105,17 @@ impl Host for HostState {
         Some(convert_item(&thread.items[ix].kind, &thread.cwd))
     }
 
+    fn item_sender(&mut self, thread: String, item: u64) -> Option<t::MessageSender> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let thread = entity.read(cx);
+        let ix = thread.item_index(item)?;
+        match &thread.items[ix].kind {
+            ItemKind::User { sender: Some(sender), .. } => Some(to_wit_sender(sender, cx)),
+            _ => None,
+        }
+    }
+
     fn models(&mut self) -> Vec<t::ModelInfo> {
         let cx = self.app();
         cx.try_global::<ModelCatalog>()
@@ -218,20 +229,24 @@ impl Host for HostState {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
+        let sender = self.sender();
         self.effects.push(Effect::Send {
             thread,
             text,
             attachments,
+            sender,
         });
     }
     fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
+        let sender = self.sender();
         self.effects.push(Effect::QueueMessage {
             thread,
             text,
             attachments,
+            sender,
         });
     }
     fn unqueue_message(&mut self, thread: String, id: u64) -> Option<(String, Vec<t::Attachment>)> {
@@ -245,6 +260,18 @@ impl Host for HostState {
             .clone();
         self.effects.push(Effect::Unqueue(thread, id));
         Some((outgoing.text, outgoing.attachments.iter().map(to_wit_attachment).collect()))
+    }
+    fn send_queued(&mut self, thread: String, id: u64) {
+        if self.drive_threads("send messages to Claude threads").is_err() {
+            return;
+        }
+        self.effects.push(Effect::SendQueued(thread, id));
+    }
+    fn outgoing_sender(&mut self, thread: String, id: u64) -> Option<t::MessageSender> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let outgoing = entity.read(cx).outbox.iter().find(|o| o.id == id)?;
+        outgoing.sender.as_ref().map(|sender| to_wit_sender(sender, cx))
     }
     fn fork_thread(&mut self, thread: String) {
         self.effects.push(Effect::ForkThread(thread));
@@ -694,10 +721,12 @@ impl Host for HostState {
             None => thread::ThreadParent::Plugin(self.plugin_id.clone()),
         };
         let id = uuid::Uuid::new_v4().to_string();
+        let sender = self.sender();
         self.effects.push(Effect::StartThread {
             id: id.clone(),
             cwd,
             prompt,
+            sender,
             setup: Box::new(app_state::NewThread {
                 model: options.model.filter(|m| !m.trim().is_empty()),
                 effort: options.effort.filter(|e| !e.trim().is_empty()),
@@ -713,6 +742,20 @@ impl Host for HostState {
 }
 
 impl HostState {
+    /// Who the messages this plugin sends are from: itself, unless it's a
+    /// built-in (or the user's copy of one), like the composer, which sends
+    /// what the user wrote.
+    fn sender(&self) -> Option<thread::Sender> {
+        let builtin = self
+            .source
+            .as_ref()
+            .is_some_and(|(origin, key)| crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app()));
+        (!builtin).then(|| thread::Sender::Plugin {
+            id: self.plugin_id.clone(),
+            name: self.plugin_name.clone(),
+        })
+    }
+
     /// The "threads" capability, for calls that drive threads. Calls that
     /// can't return an error drop the request; the reason goes to the log.
     fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
@@ -735,6 +778,22 @@ fn to_wit_parent(parent: &thread::ThreadParent) -> t::ThreadParent {
     match parent {
         thread::ThreadParent::Thread(id) => t::ThreadParent::Thread(id.clone()),
         thread::ThreadParent::Plugin(id) => t::ThreadParent::Plugin(id.clone()),
+    }
+}
+
+/// A message's sender for plugins: a thread by its title as it is now, if
+/// it's still around, else as it was when it sent the message.
+fn to_wit_sender(sender: &thread::Sender, cx: &App) -> t::MessageSender {
+    let name = match sender {
+        thread::Sender::Thread { id, title } => {
+            let now = app_state::get(cx).read(cx).thread(id, cx).and_then(|t| t.read(cx).title.clone());
+            now.map_or_else(|| title.clone().unwrap_or_default(), |t| t.to_string())
+        }
+        thread::Sender::Plugin { name, .. } | thread::Sender::Session { name } => name.clone(),
+    };
+    t::MessageSender {
+        reference: sender.reference(),
+        name,
     }
 }
 
@@ -872,7 +931,7 @@ fn local_utc_offset() -> i32 {
 
 fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
     match kind {
-        ItemKind::User { text, attachments } => t::Item::User((
+        ItemKind::User { text, attachments, .. } => t::Item::User((
             text.clone(),
             attachments.iter().map(to_wit_attachment).collect(),
         )),

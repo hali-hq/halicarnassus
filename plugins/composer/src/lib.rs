@@ -487,17 +487,18 @@ impl Composer {
                     return;
                 };
                 let then = parts.next().unwrap_or("");
+                // Sent as is, still from whoever wrote it.
+                if then == "send" {
+                    host::send_queued(thread, id);
+                    return;
+                }
                 let Some((text, attachments)) = host::unqueue_message(thread, id) else { return };
-                match then {
-                    "send" => host::send(thread, &text, &attachments),
-                    "edit" => {
-                        let st = self.threads.entry(thread.to_owned()).or_default();
-                        let joined = if st.text.trim().is_empty() { text } else { format!("{text}\n\n{}", st.text) };
-                        st.attachments.extend(attachments.into_iter().map(Into::into));
-                        host::set_input_text(&input_id(thread), &joined);
-                        host::focus_input(&input_id(thread));
-                    }
-                    _ => {}
+                if then == "edit" {
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    let joined = if st.text.trim().is_empty() { text } else { format!("{text}\n\n{}", st.text) };
+                    st.attachments.extend(attachments.into_iter().map(Into::into));
+                    host::set_input_text(&input_id(thread), &joined);
+                    host::focus_input(&input_id(thread));
                 }
             }
             "stop" => host::interrupt(arg),
@@ -1553,6 +1554,13 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
     div().flex_col().gap(4.).px(4.).pb(8.).children(outgoing.iter().map(|o| {
         let queued = o.state == OutgoingState::Queued;
         let preview = o.text.lines().next().unwrap_or("").to_owned();
+        // A message from another thread or a plugin says so.
+        let preview = match host::outgoing_sender(thread, o.id) {
+            Some(sender) if sender.name.is_empty() => format!("From another thread: {preview}"),
+            Some(sender) if sender.reference.starts_with("plugin:") => format!("From {}: {preview}", sender.name),
+            Some(sender) => format!("From “{}”: {preview}", sender.name),
+            None => preview,
+        };
         let preview = if o.attachments > 0 {
             format!("{preview}  (+{} image{})", o.attachments, if o.attachments == 1 { "" } else { "s" })
         } else {

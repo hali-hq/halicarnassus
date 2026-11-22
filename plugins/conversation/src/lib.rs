@@ -115,7 +115,9 @@ impl Plugin for Conversation {
             return div();
         };
         let content = match item {
-            Item::User((text, attachments)) => user_message(thread, id, text, &attachments),
+            Item::User((text, attachments)) => {
+                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref())
+            }
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
             Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
@@ -538,18 +540,29 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     (kept.trim_end().to_owned(), threads)
 }
 
-fn user_message(thread: &str, item: u64, message: String, attachments: &[Attachment]) -> El {
+/// A user message: right-aligned in a bubble when the user wrote it. One
+/// from another thread, a plugin or another Claude session sits on the left
+/// in a bubble of its own, under a label naming who sent it.
+fn user_message(
+    thread: &str,
+    item: u64,
+    message: String,
+    attachments: &[Attachment],
+    sender: Option<&MessageSender>,
+) -> El {
     let (body, threads) = split_thread_contexts(&message);
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
     let body_el = match mentions_markdown(&body, |m| resolve_mention(m, &cwd, &threads)) {
         Some(source) => markdown(source),
         None => sel_text(body.clone()),
     };
+    let from = sender.is_some();
     div()
         .flex_col()
-        .items_end()
+        .with(Style::Items(if from { Align::Start } else { Align::End }))
         .gap(8.)
         .pt(16.)
+        .when_some(sender, |d, sender| d.child(sender_label(thread, item, sender)))
         .when(!attachments.is_empty(), |d| {
             d.child(
                 div().flex_row().flex_wrap().justify_end().gap(8.).children(attachments.iter().map(|att| {
@@ -601,13 +614,49 @@ fn user_message(thread: &str, item: u64, message: String, attachments: &[Attachm
                     .px(16.)
                     .py(10.)
                     .rounded(16.)
-                    .bg("user-bubble")
+                    .bg(if from { "surface" } else { "user-bubble" })
                     .border_1()
-                    .border_color("border")
+                    .border_color(if from { "accent-soft" } else { "border" })
                     .text_color("text")
                     .child(body_el),
             )
         })
+}
+
+/// "From “<thread title>”" (which opens that thread), "From Tasks" (a
+/// plugin) or "From Claude session “<name>”", above a message the user didn't type.
+fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
+    let (kind, id) = sender.reference.split_once(':').unwrap_or(("", &sender.reference));
+    let (glyph, name, tip) = match kind {
+        "thread" if sender.name.is_empty() => {
+            ("bot", format!("thread {}", id.get(..8).unwrap_or(id)), "Sent by another thread's Claude")
+        }
+        "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread's Claude"),
+        "plugin" => ("puzzle", sender.name.clone(), "Sent by a plugin"),
+        _ => ("bot", format!("Claude session “{}”", sender.name), "Sent by a Claude session outside the app"),
+    };
+    let name_el = div().text_color("text-muted").child(text(name).nowrap());
+    // A thread that's still around opens on click.
+    let name_el = match (kind, host::thread(id).is_some()) {
+        ("thread", true) => name_el
+            .id(format!("sender-{thread}-{item}"))
+            .cursor(CursorStyle::Pointer)
+            .hover(|s| s.text_color("accent"))
+            .tooltip("Open this thread")
+            .on_click(action("open", Ref::thread(id).as_string())),
+        _ => name_el,
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(4.)
+        .text_xs()
+        .text_color("text-faint")
+        .tooltip(tip)
+        .child(icon(glyph).size(12.).text_color("accent"))
+        .child(text("From"))
+        .child(name_el)
 }
 
 /// A mention in a sent message that names something: what it opens, and
