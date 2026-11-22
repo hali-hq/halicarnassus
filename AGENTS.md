@@ -3,22 +3,51 @@
 Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
-## Plans: `docs/planned.md`
+## Plans: the task tracker (`.tasks/`)
 
-`docs/planned.md` holds work for later, so any thread can pick it up.
+Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file
+per issue in `.tasks/`, committed with the code.
 
-- **Asked to do it now:** just do it. Don't add it to `planned.md`. Log it in history once it
-  lands.
-- **Mentioned for later** (a fix, feature or idea that isn't the current task): add it to
-  `planned.md` the moment it comes up.
+- **Use the Tasks plugin when it's there.** In a Halicarnassus thread, `hal call tasks …` and the
+  `halicarnassus:tasks` skill (`hal call tasks help` lists the methods) create, claim, comment
+  on and finish issues. Prefer it to editing the files.
+- **Without it** (outside the app, or the plugin isn't loaded), edit `.tasks/` by hand in the
+  same format:
+
+  ```json
+  {
+    "comments": [{ "at": 1795310495, "by": "<thread title, or you>", "text": "…" }],
+    "created": 1795310495,
+    "description": "Markdown: what, why, anything decided.",
+    "id": "T-k3f9",
+    "labels": ["layout"],
+    "priority": 0,
+    "status": "todo",
+    "title": "Short and specific",
+    "updated": 1795310495
+  }
+  ```
+
+  The file is `.tasks/<id>.json`; the id is `T-` and 4 random lowercase letters or digits that
+  no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
+  `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
+  Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
+- **`docs/planned.md`** still holds older items until they're moved over. Read it too when
+  looking for work, but file new items in the tracker.
+
+How to use it:
+
+- **Asked to do it now:** just do it. Don't file an issue. Log it in history once it lands.
+- **Mentioned for later** (a fix, feature or idea that isn't the current task): file an issue
+  the moment it comes up. `todo` for work that's wanted, `backlog` for ideas.
 - **Not clear which:** ask the user rather than guessing.
-- File it under the right section: **In progress**, **Next** or **Ideas**. Write it as a
-  `###` heading followed by a few lines: what, why, and anything already decided.
-- An item someone is working on says who: the thread title, plus the worktree/branch if there
-  is one. Change it to In progress when you start, and back to Next if you stop partway.
-- When it's finished (merged or committed to `main`), delete it from `planned.md` and write it
-  up in today's history file.
-- Looking for something to do? Take the first unowned item in **Next**.
+- **Starting an issue:** claim it (`hal call tasks claim <id>`; by hand, set `in-progress` and
+  add a comment naming your thread and worktree/branch). Unclaim it, or set it back to `todo`,
+  if you stop partway.
+- **Finished** (merged or committed to `main`): mark it done with a closing comment saying what
+  changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
+  it up in today's history file.
+- Looking for something to do? Take the highest-priority unclaimed `todo` issue.
 
 ## History: `docs/history/`
 
@@ -44,7 +73,7 @@ The user usually has several threads working on this repo at once.
     hold each thread's title, cwd and items; if the last item is a `TurnEnd`, the thread is idle.
 - **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
   first when the user asks you to.
-- **Docs edits in worktrees:** `planned.md` and history files get edited on several branches,
+- **Docs edits in worktrees:** issues, `planned.md` and history files get edited on several branches,
   so only append or edit your own entries. When merging, keep both sides.
 
 ## Testing changes
@@ -65,12 +94,20 @@ The user usually has several threads working on this repo at once.
 
 When the user says **merge and install**, do all of these:
 
-1. Commit the work on its branch.
-2. Merge it into `main` with `--no-ff`.
-3. Close out the docs: take the item out of `planned.md` and log it in today's history file.
-4. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
-   Spotlight finds it. It refuses to run while the installed app is open, so ask the user to
-   quit it first. Don't quit it yourself: other threads may be running in it.
-5. Remove the worktree and delete the merged branch.
+1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
+   branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
+   tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
+   While the work is still on its branch and changing, the review can wait.
+2. Commit the work on its branch.
+3. Merge it into `main` with `--no-ff`.
+4. Close out the docs: mark the issue done (or take the item out of `planned.md`) and log it
+   in today's history file.
+5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
+   Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
+   swaps the bundle and restarts that app in place, so every conversation keeps running. Never
+   quit the app yourself: other threads may be running in it. Run it from the main checkout on
+   `main`, after merging; it refuses from a worktree or another branch, because the installed
+   app keeps building plugins from the tree it came from.
+6. Remove the worktree and delete the merged branch.
 
-"Merge" on its own means steps 1–3 and 5.
+"Merge" on its own means steps 1–4 and 6.

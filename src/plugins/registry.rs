@@ -227,9 +227,15 @@ impl PluginRegistry {
                     title: s.title.clone(),
                     icon: s.icon.clone(),
                     plugin_name: m.name.clone(),
+                    items: s.items.clone(),
                 })
             })
             .collect()
+    }
+
+    /// The loaded plugins' manifests, in load order.
+    pub fn manifests<'a>(&'a self, config: &'a UiConfig) -> Vec<&'a t::Manifest> {
+        self.active_entries(config).filter_map(|e| e.manifest.as_ref()).collect()
     }
 
     pub fn surfaces(&self) -> Vec<t::SurfaceRef> {
@@ -241,12 +247,11 @@ impl PluginRegistry {
         for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
             let Some(m) = &entry.manifest else { continue };
             for c in &m.commands {
-                out.push(t::CommandRef {
-                    id: format!("{}/{}", m.id, c.name),
-                    title: c.title.clone(),
-                    keys: c.keys.clone(),
-                    plugin_name: m.name.clone(),
-                });
+                let id = format!("{}/{}", m.id, c.name);
+                let defaults: Vec<String> = c.keys.iter().cloned().collect();
+                // The first of what it's bound to now (the user may have changed it).
+                let keys = super::keys::effective(&id, &defaults, config).into_iter().next();
+                out.push(t::CommandRef { id, title: c.title.clone(), keys, plugin_name: m.name.clone() });
             }
         }
         out
@@ -501,8 +506,8 @@ pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
 pub fn call_method(
     name: &str,
     method: &str,
-    args: Vec<String>,
-    caller: t::Caller,
+    args: &[String],
+    caller: &t::Caller,
     cx: &mut App,
 ) -> Result<String, String> {
     let id = resolve_id(name, cx)?;
@@ -514,7 +519,7 @@ pub fn call_method(
             entry.project_root().map_or_else(String::new, |p| p.display().to_string())
         ));
     }
-    let result = call(&id, cx, |p, s| p.call_call(s, method, &args, &caller))?;
+    let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller))?;
     bump_epoch(cx);
     result
 }
@@ -550,7 +555,7 @@ pub fn run_command(id: &str, cx: &mut App) {
 }
 
 /// Key bindings want `&'static str`; plugin keys are few, so keep each once.
-fn intern(keys: &str) -> &'static str {
+pub fn intern(keys: &str) -> &'static str {
     thread_local! {
         static INTERNED: RefCell<std::collections::HashSet<&'static str>> = RefCell::default();
     }
@@ -573,12 +578,19 @@ pub fn rebind_keys(cx: &mut App) {
         .global::<PluginRegistry>()
         .commands_with(cx.global::<UiConfig>());
     let mut bindings = Vec::new();
-    for command in commands {
-        let Some(keys) = command.keys.as_deref().map(intern) else { continue };
-        if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
-            bindings.push(KeyBinding::new(keys, RunPluginCommand { id: command.id.clone() }, None));
-        } else {
-            eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", command.id);
+    for binding in super::keys::all(cx) {
+        // The app's own are bound by `bind_base_keys`, plugins' own keys by
+        // the plugins (they intercept them).
+        if binding.single || !commands.iter().any(|c| c.id == binding.id) {
+            continue;
+        }
+        for keys in &binding.keys {
+            let keys = intern(keys);
+            if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
+                bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, None));
+            } else {
+                eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
+            }
         }
     }
     cx.bind_keys(bindings);
@@ -834,6 +846,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
+            Effect::SetKeybinding(id, keys) => {
+                if let Err(err) = super::keys::set(&id, keys, cx) {
+                    eprintln!("[plugins] {plugin_id}: {err}");
+                }
+            }
+            Effect::CaptureKeys(on) => super::keys::capture(plugin_id, on, cx),
             Effect::SetBlur(radius) => {
                 #[cfg(target_os = "macos")]
                 crate::ui::backdrop::set_blur(radius);
@@ -855,7 +873,16 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 // no window is borrowed.
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                    if let Err(err) = crate::dev::capture(window, &path, max_width, cx) {
+                    // Render here (main thread), encode in the background.
+                    let saved = match crate::dev::render_window(window, cx) {
+                        Ok(image) => {
+                            let target = path.clone();
+                            gpui::AppContext::background_spawn(cx, async move { crate::dev::save_png(image, &target, max_width) })
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = saved {
                         eprintln!("[plugins] {plugin}: screenshot {}: {err}", path.display());
                     }
                 })
@@ -867,6 +894,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     thread.update(cx, |t, cx| t.send(prompt, Vec::new(), cx));
                 }
             }
+            Effect::Visit(key) => super::recent::visit(&key, cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     eprintln!("[plugins] {err}");
@@ -875,4 +903,54 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         }
     }
     bump_epoch(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project_entry(app_wide: bool) -> PluginEntry {
+        let mut entry = PluginEntry::new(
+            "tasks".into(),
+            Origin::Project,
+            Some(PathBuf::from("/repo/.halicarnassus/plugins/tasks")),
+            PathBuf::from("/target/tasks.wasm"),
+        );
+        entry.manifest = Some(t::Manifest {
+            id: "me.tasks".into(),
+            name: "Tasks".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            panels: Vec::new(),
+            layouts: Vec::new(),
+            commands: Vec::new(),
+            theme: Vec::new(),
+            capabilities: Vec::new(),
+            viewers: Vec::new(),
+            settings: Vec::new(),
+            skills: Vec::new(),
+            app_wide,
+            keys: Vec::new(),
+        });
+        entry
+    }
+
+    #[test]
+    fn project_plugins_serve_their_own_project_unless_app_wide() {
+        let scoped = project_entry(false);
+        assert_eq!(scoped.project_root(), Some(Path::new("/repo")));
+        assert!(scoped.serves(Path::new("/repo")));
+        assert!(scoped.serves(Path::new("/repo/.claude/worktrees/x")), "its worktrees count");
+        assert!(!scoped.serves(Path::new("/repository")), "a sibling with a longer name doesn't");
+        assert!(!scoped.serves(Path::new("/elsewhere")));
+        assert!(project_entry(true).serves(Path::new("/elsewhere")));
+    }
+
+    #[test]
+    fn other_plugins_serve_everywhere() {
+        let user = PluginEntry::new("x".into(), Origin::User, Some(PathBuf::from("/data/plugins/x")), PathBuf::new());
+        assert!(!user.scoped());
+        assert_eq!(user.project_root(), None);
+        assert!(user.serves(Path::new("/anywhere")));
+    }
 }

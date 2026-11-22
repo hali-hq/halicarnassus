@@ -31,6 +31,8 @@ struct Tasks {
     errors: Vec<String>,
     /// Why nothing can be shown (e.g. waiting for file access).
     blocked: Option<String>,
+    /// The shown checkout has a `.tasks/` folder (checked on reload).
+    has_tracker: bool,
     filter: String,
     selected: usize,
     /// The issue open in the detail view.
@@ -42,6 +44,9 @@ struct Tasks {
     show_closed: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
+    /// An action that failed while the user was being asked for access:
+    /// run again once they answer (`plugins-changed`).
+    retry: Option<String>,
 }
 
 impl Tasks {
@@ -67,16 +72,21 @@ impl Tasks {
     fn reload(&mut self) {
         let Some(place) = self.place.clone() else {
             self.issues.clear();
+            self.has_tracker = false;
             return;
         };
         // The main checkout: worktrees' changes show once merged.
         let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
-        match host::read_dir(&place.main) {
+        // Also how we learn that file access isn't allowed (yet).
+        match host::read_folder(&shown.tasks()) {
             Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
                 self.blocked = Some(err);
                 return;
             }
-            _ => self.blocked = None,
+            result => {
+                self.blocked = None;
+                self.has_tracker = result.is_ok();
+            }
         }
         let (issues, errors) = store::load_all(&shown.tasks());
         self.issues = issues;
@@ -613,9 +623,7 @@ impl Plugin for Tasks {
         if self.place.is_none() {
             self.sync_place();
         }
-        let has_tracker = self.blocked.is_none()
-            && self.place.as_ref().is_some_and(|p| host::read_dir(&format!("{}/{}", p.main, store::DIR)).is_ok());
-        if !has_tracker {
+        if self.blocked.is_some() || !self.has_tracker {
             return self.empty_view();
         }
         match self.open.clone() {
@@ -676,8 +684,15 @@ impl Plugin for Tasks {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ActiveThreadChanged(_) => self.sync_place(),
-            // Access granted, or a watched folder changed.
-            HostEvent::PluginsChanged | HostEvent::PathChanged(_) => self.reload(),
+            HostEvent::PluginsChanged => {
+                // Perhaps the user just answered an access prompt.
+                if let Some(action) = self.retry.take() {
+                    self.notice = None;
+                    self.action(&action);
+                }
+                self.reload();
+            }
+            HostEvent::PathChanged(_) => self.reload(),
             _ => {}
         }
     }
@@ -691,6 +706,15 @@ impl Plugin for Tasks {
 
 impl Tasks {
     fn action(&mut self, a: &str) {
+        self.run_action(a);
+        // Asked for access mid-action: say so plainly, and retry when answered.
+        if self.notice.as_deref().is_some_and(|n| n.contains("Waiting for the user")) {
+            self.notice = Some("Allow Tasks to read and write files in the prompt; it carries on by itself.".into());
+            self.retry = Some(a.to_owned());
+        }
+    }
+
+    fn run_action(&mut self, a: &str) {
         let (verb, arg) = a.split_once(':').unwrap_or((a, ""));
         let open = self.open.clone().unwrap_or_default();
         match verb {

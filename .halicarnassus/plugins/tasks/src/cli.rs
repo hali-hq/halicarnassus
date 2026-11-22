@@ -109,7 +109,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
         return Ok(SKILL.to_owned());
     }
     if !store::exists(&place) {
-        let hint = if place.is_worktree() && host::read_dir(&place.main_tasks()).is_ok() {
+        let hint = if place.is_worktree() && host::read_folder(&place.main_tasks()).is_ok() {
             " The main checkout has one: this worktree's branch was made before it; merge main in."
         } else {
             " Start one with `hal call tasks init`."

@@ -237,8 +237,8 @@ pub fn locate(cwd: &str) -> Place {
     }
     loop {
         let git = format!("{dir}/.git");
-        match host::read_dir(&git) {
-            // A folder: this is a main checkout.
+        // A `.git` folder (it has a HEAD): this is a main checkout.
+        match host::read_file(&format!("{git}/HEAD")) {
             Ok(_) => return Place { checkout: dir.clone(), main: dir },
             Err(_) => {
                 if let Ok(bytes) = host::read_file(&git) {
@@ -262,7 +262,7 @@ pub fn locate(cwd: &str) -> Place {
 
 /// Whether the folder has a tracker.
 pub fn exists(place: &Place) -> bool {
-    host::read_dir(&place.tasks()).is_ok()
+    host::read_folder(&place.tasks()).is_ok()
 }
 
 /// Start a tracker in the checkout.
@@ -279,7 +279,7 @@ fn issue_path(dir: &str, id: &str) -> String {
 pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
     let mut issues = Vec::new();
     let mut errors = Vec::new();
-    let Ok(entries) = host::read_dir(dir) else { return (issues, errors) };
+    let Ok(entries) = host::read_folder(dir) else { return (issues, errors) };
     for entry in entries {
         if entry.is_dir || !entry.name.ends_with(".json") || entry.name.starts_with('.') {
             continue;

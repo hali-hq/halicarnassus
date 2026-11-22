@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Press up to edit the message you sent, especially after interrupting Claude.",
+  "id": "T-058q",
+  "labels": [
+    "composer"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Edit the last message by pressing up",
+  "updated": 1795310496
+}

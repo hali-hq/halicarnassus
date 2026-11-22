@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "When a thread pane is focused, highlight its prompt bar in orange so it's clearer which pane has focus.",
+  "id": "T-odtg",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Highlight the focused thread's prompt bar in orange",
+  "updated": 1795310496
+}

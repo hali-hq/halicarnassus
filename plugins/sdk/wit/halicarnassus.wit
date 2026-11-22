@@ -346,6 +346,31 @@ interface types {
         /// Something is running there now (a turn, a process), so closing a
         /// pane that shows it is worth a confirmation.
         busy: bool,
+        /// What's going on there right now, shown beside it wherever it's
+        /// listed (⌘K, a new pane's picker…). The host's threads say
+        /// "Working" and "Waiting for you"; publish your own for yours.
+        status: option<entry-status>,
+    }
+
+    /// How a catalog entry's status looks.
+    enum status-kind {
+        /// Busy: a spinner.
+        working,
+        /// Waiting for the user: an amber dot.
+        attention,
+        /// Finished, or something new to look at: a green dot.
+        done,
+        /// Failed: a red dot.
+        failed,
+        /// Anything else worth a word: a faint dot.
+        info,
+    }
+
+    record entry-status {
+        kind: status-kind,
+        /// A few words ("Working", "Waiting for you", "Exited 1"): shown
+        /// beside the mark where there's room, else as its tooltip.
+        label: string,
     }
 
     record catalog-item {
@@ -401,6 +426,9 @@ interface types {
         /// A `drag-reference` landed on one of your `drop-reference` targets;
         /// `payload` is the reference.
         reference-dropped(drop-info),
+        /// While you capture keys (`capture-keys`): a keystroke, e.g.
+        /// "cmd-shift-k". It did nothing else.
+        key-captured(string),
     }
 
     variant host-event {
@@ -429,6 +457,8 @@ interface types {
         /// removed, or anything inside a watched folder. Carries the watched
         /// path. Checked about twice a second.
         path-changed(string),
+        /// The user changed a keybinding: re-read your keys (`keys-for`).
+        keybindings-changed,
         /// A thread's permission prompt or question appeared, or was
         /// answered (or withdrawn: the turn was interrupted or ended).
         thread-input(thread-input-event),
@@ -496,8 +526,31 @@ interface types {
     record command-info {
         name: string,
         title: string,
-        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p".
+        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p", or a
+        /// chord, "cmd-k cmd-s". The user can change it in Settings.
         keys: option<string>,
+    }
+
+    /// A key your plugin handles itself rather than a command, e.g. the
+    /// composer's "send". The user can rebind it in Settings; ask what it's
+    /// bound to now with `keys-for(name)` and intercept those keystrokes in
+    /// your inputs. Single keystrokes only (no chords).
+    record key-info {
+        name: string,
+        title: string,
+        /// What it's bound to by default, e.g. ["shift-enter", "alt-enter"].
+        defaults: list<string>,
+    }
+
+    /// One setting in a Settings section, so Settings' search finds it.
+    record settings-item {
+        /// Yours to choose. When search opens your section at this setting,
+        /// your panel is mounted with the prop `{"setting": "<id>"}`:
+        /// highlight it.
+        id: string,
+        title: string,
+        /// More words to match, e.g. "dark light colors".
+        keywords: string,
     }
 
     /// A section your plugin adds to Settings: one of your panels, mounted
@@ -508,6 +561,8 @@ interface types {
         title: string,
         /// An icon for the section list, e.g. "palette".
         icon: string,
+        /// The settings in it, for search.
+        items: list<settings-item>,
     }
 
     record manifest {
@@ -539,6 +594,8 @@ interface types {
         /// For a plugin loaded from a project (`<repo>/.halicarnassus/plugins/`):
         /// work in every project, not only its own. Ignored for other plugins.
         app-wide: bool,
+        /// Keys you handle yourself (see `key-info`).
+        keys: list<key-info>,
     }
 
     /// A skill your plugin teaches Claude. It's written into the app's
@@ -561,15 +618,6 @@ interface types {
         thread: option<string>,
         /// The folder it ran in.
         cwd: string,
-    }
-
-    /// One entry of `read-dir`.
-    record dir-entry {
-        name: string,
-        is-dir: bool,
-        size: u64,
-        /// Unix milliseconds.
-        modified: u64,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -850,6 +898,16 @@ interface types {
 
     /// The Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run
     /// against: its login, settings, skills and session transcripts.
+    /// What new threads start with (Settings → Composer). Unset: carried
+    /// over, i.e. the model and effort of the thread you're in and the mode
+    /// you picked last.
+    record thread-defaults {
+        /// A `model-info.value`.
+        model: option<string>,
+        effort: option<string>,
+        mode: option<permission-mode>,
+    }
+
     record claude-config-info {
         /// The folder in use.
         current: string,
@@ -917,6 +975,23 @@ interface types {
         window: option<window-size>,
     }
 
+    /// Something a shortcut can be bound to (Settings → Keybindings).
+    record keybinding {
+        /// "<plugin-id>/<name>": a command, or a key a plugin declared; or
+        /// "hal/<name>" for the app's own (quit, reload plugins, restart).
+        id: string,
+        title: string,
+        /// The plugin's name, or "Halicarnassus".
+        owner: string,
+        /// A plugin's own key (`key-info`): single keystrokes, no chords.
+        single: bool,
+        /// Its default keys, and what it's bound to now (the user's choice,
+        /// else the defaults). Each is a keystroke ("cmd-k") or a chord
+        /// ("cmd-k cmd-s"), written the way the host writes them.
+        defaults: list<string>,
+        keys: list<string>,
+    }
+
     /// A section of Settings, from some plugin's manifest.
     record settings-section {
         /// Qualified panel: "<plugin-id>/<panel>".
@@ -924,6 +999,7 @@ interface types {
         title: string,
         icon: string,
         plugin-name: string,
+        items: list<settings-item>,
     }
 
     record process-read-result {
@@ -933,6 +1009,20 @@ interface types {
         start: u64,
         /// Pass this as `offset` next time.
         end: u64,
+    }
+
+    /// One entry of a folder (`read-folder`).
+    record folder-entry {
+        name: string,
+        /// A folder, or a link to one.
+        is-dir: bool,
+        /// Bytes (0 for folders).
+        size: u64,
+        /// Unix seconds; 0 if unknown.
+        modified: u64,
+        /// Git would ignore it: a .gitignore (this folder's or a parent's),
+        /// .git/info/exclude or the global excludes match it, or it's `.git`.
+        ignored: bool,
     }
 
     /// A file opened with `file-open`.
@@ -967,10 +1057,9 @@ interface host {
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
-        settings-section,
-        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
-        file-info, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        dir-entry,
+        settings-section, settings-item, keybinding,
+        toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
+        file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
     };
 
     log: func(message: string);
@@ -1088,6 +1177,19 @@ interface host {
     publish-catalog: func(entries: list<catalog-entry>);
     /// Everyone's catalog entries, the host's threads and panels first.
     catalog: func() -> list<catalog-item>;
+    /// Note that the user went to `key`, so lists can put it first
+    /// (`recent`). The host already notes the places it sees: the thread
+    /// that becomes active, and what the focused view shows (`thread:…`,
+    /// `file:…`, `terminal:…`, a plugin's own kinds; not panels, since
+    /// clicking in a sidebar isn't going there). Call it for the rest: a
+    /// layout showing a panel in a pane, a palette running a command
+    /// (`command:<id>`)… Use references for things on screen, so everyone
+    /// agrees on the keys.
+    visit: func(key: string);
+    /// What the user went to lately, most recent first (at most 200 keys;
+    /// see `visit`). Saved across restarts. Rank by position: ⌘K and the
+    /// tiling layout's pane picker both list what's here first.
+    recent: func() -> list<string>;
 
     // ---- Layout & plugins -----------------------------------------------------
     current-layout: func() -> string;
@@ -1095,6 +1197,23 @@ interface host {
     surfaces: func() -> list<surface-ref>;
     /// Every plugin's Settings sections, in load order.
     settings-sections: func() -> list<settings-section>;
+
+    // ---- Keybindings -----------------------------------------------------------
+    /// Everything a shortcut can be bound to: every command, every key
+    /// plugins declared, and the app's own.
+    keybindings: func() -> list<keybinding>;
+    /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
+    /// (empty: nothing); none puts its defaults back. Saved, and applied at
+    /// once. Fails on keys the host can't read.
+    set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
+    /// What one of your declared keys (`manifest.keys`) is bound to now.
+    /// Read it again on `host-event::keybindings-changed`. Not in `init`:
+    /// the host learns your manifest when `init` returns, so it's empty then.
+    keys-for: func(name: string) -> list<string>;
+    /// While on, every keystroke comes to you as `ui-event::key-captured`
+    /// and does nothing else, so you can record a shortcut that's already
+    /// bound. Turn it off when done; it's off after your plugin reloads.
+    capture-keys: func(on: bool);
     commands: func() -> list<command-ref>;
     run-command: func(id: string);
     plugins: func() -> list<plugin-status>;
@@ -1142,6 +1261,10 @@ interface host {
     /// Turn the 1-hour prompt cache on or off. Applies to sessions started
     /// afterwards; running ones keep what they started with.
     set-prompt-cache-1h: func(on: bool) -> result<_, string>;
+    /// What new threads start with.
+    new-thread-defaults: func() -> thread-defaults;
+    /// Change what new threads start with. Threads already open keep theirs.
+    set-new-thread-defaults: func(defaults: thread-defaults) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;
@@ -1183,6 +1306,11 @@ interface host {
     // your plugin id (they survive hot reloads); close them when done. They're
     // closed when your plugin is disabled or the capability is declined.
 
+    /// List one folder (needs the "read-files" capability): folders first,
+    /// then files, each by name. Entries git ignores are included, marked.
+    /// At most 5,000 entries (which ones, of a bigger folder, is arbitrary).
+    read-folder: func(path: string) -> result<list<folder-entry>, string>;
+
     /// Open a file for reading. The first time, the user is asked to allow
     /// it; until they answer this fails with "Waiting for the user…" and
     /// every plugin gets `plugins-changed` when they do.
@@ -1215,8 +1343,6 @@ interface host {
 
     /// A whole file's bytes, up to 16 MB (use `file-open` for bigger ones).
     read-file: func(path: string) -> result<list<u8>, string>;
-    /// A folder's entries (hidden ones too), sorted by name.
-    read-dir: func(path: string) -> result<list<dir-entry>, string>;
     /// Get `path-changed` when `path` (a file, or anything under a folder)
     /// changes; `on: false` stops. Watches belong to your plugin id.
     watch: func(path: string, on: bool) -> result<_, string>;

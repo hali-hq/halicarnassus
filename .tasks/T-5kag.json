@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "An external (project) plugin should ask for every capability it needs at once, together with trusting the project, instead of a separate Allow prompt for each one (trust, read files, write files…).",
+  "id": "T-5kag",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Project plugins ask for all their permissions up front",
+  "updated": 1795310496
+}

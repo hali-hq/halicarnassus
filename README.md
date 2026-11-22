@@ -48,8 +48,10 @@ and watch the window update while you keep working.
   shows it, else the pane you used last, else a new one. The host keeps the picture of what's
   shown where and which view has focus (`views()`, `focused-view()`), so the sidebar marks the
   threads that are open and the active thread follows the pane you're in. Plugins publish a
-  *catalog* of what they can show (each terminal, each open file), which the pane menu and ⌘K
-  list, and anything carrying a reference can be dragged onto a pane.
+  *catalog* of what they can show (each terminal, each open file), with a status where
+  something's going on ("Working", "Waiting for you"), which a new pane's picker and ⌘K
+  list, and anything carrying a reference can be dragged onto a pane. The host also keeps
+  where you went lately (`visit`/`recent`), so both list the same things first.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
@@ -77,8 +79,11 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   project and Claude loads the skill, which explains the SDK, the reload loop, and the `hal`
   command. The app writes the skill at launch with this install's real paths.
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
-  `.settings(panel, title, icon)` puts that panel in Settings. Built in: **Appearance** (themes,
-  see-through, blur), **Claude**, **Plugins** and **Layout**.
+  `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
+  keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
+  see-through, blur), **Claude** (config folder, prompt cache), **Composer** (model, effort and
+  permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
+  files), **Plugins** and **Layout**.
 - **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors.
   **Customize** opens a Claude thread on that plugin's source. When running from this repo,
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
@@ -220,7 +225,9 @@ included) in `target/release/`:
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
 `⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
-Plugins can rebind or add any of these.
+Change any of them, the composer's send/queue/newline keys included, in **Settings →
+Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
+saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.
 
 ## Layout
 
@@ -242,6 +249,7 @@ src/
     root.rs            window root: layout, modal, build splash, rescue screen
     config.rs          layout / disabled choices (ui.json), plugin storage
     screen.rs          what's shown where, focus, the catalog
+    recent.rs          where the user went lately (visit / recent), for ⌘K and pickers
     toolchain.rs       finding, installing and removing the Rust used to build plugins
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load

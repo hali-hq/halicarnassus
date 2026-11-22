@@ -410,8 +410,19 @@ impl AppState {
             self.activate(existing.clone(), cx);
             return existing;
         }
-        // Carry the current model/effort over, like T3 Code does; the mode is
-        // the last one the user picked.
+        let (model, effort, mode) = self.new_thread_settings(cx);
+        let thread = cx.new(|_| Thread::new(path, model, effort, mode));
+        self.register_thread(&thread, cx);
+        self.projects[project_ix].threads.insert(0, thread.clone());
+        cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
+        self.activate(thread.clone(), cx);
+        thread
+    }
+
+    /// What a new thread starts with: the defaults from Settings, and for
+    /// any left unset, the model and effort of the thread you're in (like T3
+    /// Code) and the mode you picked last.
+    fn new_thread_settings(&self, cx: &App) -> (Option<String>, Option<String>, PermissionMode) {
         let (model, effort) = self
             .active
             .as_ref()
@@ -420,13 +431,13 @@ impl AppState {
                 (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        let mode = self.last_mode;
-        let thread = cx.new(|_| Thread::new(path, model, effort, mode));
-        self.register_thread(&thread, cx);
-        self.projects[project_ix].threads.insert(0, thread.clone());
-        cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
-        self.activate(thread.clone(), cx);
-        thread
+        crate::settings::get(|s| {
+            (
+                s.new_thread_model.clone().or(model),
+                s.new_thread_effort.clone().or(effort),
+                s.new_thread_mode.unwrap_or(self.last_mode),
+            )
+        })
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -442,14 +453,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
         let ix = self.ensure_project(cwd.clone());
-        let (model, effort) = self
-            .active
-            .as_ref()
-            .map(|t| {
-                let t = t.read(cx);
-                (t.model.clone(), t.effort.clone())
-            })
-            .unwrap_or_default();
+        let (model, effort, mode) = self.new_thread_settings(cx);
         let model = setup.model.or(model);
         // An effort the model may not take is the CLI's to refuse; the
         // composer offers the model's levels.
@@ -467,7 +471,7 @@ impl AppState {
             inherit(&mut rules.deny, &parent.deny);
             inherit(&mut rules.ask, &parent.ask);
         }
-        let mut new = Thread::new(cwd, model, effort, setup.mode.unwrap_or(self.last_mode));
+        let mut new = Thread::new(cwd, model, effort, setup.mode.unwrap_or(mode));
         if let Some(id) = id {
             new.id = id;
         }

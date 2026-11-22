@@ -365,6 +365,14 @@ impl Host for HostState {
         super::screen::catalog(self.app())
     }
 
+    fn visit(&mut self, key: String) {
+        self.effects.push(Effect::Visit(key));
+    }
+
+    fn recent(&mut self) -> Vec<String> {
+        super::recent::keys(self.app())
+    }
+
     // ---- Layout & plugins --------------------------------------------------------
 
     fn current_layout(&mut self) -> String {
@@ -377,6 +385,30 @@ impl Host for HostState {
     fn surfaces(&mut self) -> Vec<t::SurfaceRef> {
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
+    }
+    fn keybindings(&mut self) -> Vec<t::Keybinding> {
+        super::keys::all(self.app())
+    }
+    fn set_keybinding(&mut self, id: String, keys: Option<Vec<String>>) -> Result<(), String> {
+        let binding = super::keys::all(self.app())
+            .into_iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| format!("Nothing is called “{id}”."))?;
+        for k in keys.iter().flatten() {
+            let normal = super::keys::normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
+            if binding.single && normal.contains(' ') {
+                return Err(format!("{} takes single keystrokes, not chords.", binding.title));
+            }
+        }
+        self.effects.push(Effect::SetKeybinding(id, keys));
+        Ok(())
+    }
+    fn keys_for(&mut self, name: String) -> Vec<String> {
+        let plugin = self.plugin_id.clone();
+        super::keys::keys_for(&plugin, &name, self.app())
+    }
+    fn capture_keys(&mut self, on: bool) {
+        self.effects.push(Effect::CaptureKeys(on));
     }
     fn settings_sections(&mut self) -> Vec<t::SettingsSection> {
         let cx = self.app();
@@ -487,6 +519,21 @@ impl Host for HostState {
     fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
         crate::settings::update(|s| s.prompt_cache_1h = on)
     }
+    fn new_thread_defaults(&mut self) -> t::ThreadDefaults {
+        crate::settings::get(|s| t::ThreadDefaults {
+            model: s.new_thread_model.clone(),
+            effort: s.new_thread_effort.clone(),
+            mode: s.new_thread_mode.map(to_wit_mode),
+        })
+    }
+    fn set_new_thread_defaults(&mut self, defaults: t::ThreadDefaults) -> Result<(), String> {
+        let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+        crate::settings::update(|s| {
+            s.new_thread_model = blank(defaults.model);
+            s.new_thread_effort = blank(defaults.effort);
+            s.new_thread_mode = defaults.mode.map(from_wit_mode);
+        })
+    }
 
     // ---- Storage -----------------------------------------------------------------
 
@@ -543,6 +590,9 @@ impl Host for HostState {
         crate::processes::forget(self, &id)
     }
 
+    fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
+        crate::textfiles::read_folder(self, &path)
+    }
     fn file_open(&mut self, path: String) -> Result<u32, String> {
         crate::textfiles::open(self, &path)
     }
@@ -570,9 +620,6 @@ impl Host for HostState {
 
     fn read_file(&mut self, path: String) -> Result<Vec<u8>, String> {
         super::fs::read_file(self, &path)
-    }
-    fn read_dir(&mut self, path: String) -> Result<Vec<t::DirEntry>, String> {
-        super::fs::read_dir(self, &path)
     }
     fn watch(&mut self, path: String, on: bool) -> Result<(), String> {
         super::fs::watch(self, &path, on)

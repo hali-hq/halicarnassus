@@ -367,6 +367,7 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
     app_state::get(cx)
         .update(cx, |state, cx| state.save_now(&keep, cx))
         .map_err(|err| format!("Couldn't save conversations: {err:#}"))?;
+    plugins::recent::flush(cx);
     let threads: Vec<ThreadHandoff> = threads(cx).iter().filter_map(|t| t.read(cx).handoff()).collect();
     let processes = processes::global()
         .handoff(&dir)

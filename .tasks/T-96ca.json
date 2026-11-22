@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Commands to equalize pane sizes, plus other ways of fitting panes.",
+  "id": "T-96ca",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Tiling commands: equalize sizes and other fitting algorithms",
+  "updated": 1795310496
+}

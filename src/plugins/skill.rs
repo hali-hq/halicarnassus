@@ -372,8 +372,10 @@ A plugin can run programs as the user, which the host owns for it. This is a cap
 
 Plugins can't touch the disk on their own. With the "read-files" capability
 (`manifest(...).capability("read-files")`, approved by the user the same way as "process") they
-can open text files of any size:
+can open text files of any size and list folders:
 
+- `host::read_folder(path)` lists one folder (folders first, by name), with size, modified time
+  and whether git ignores each entry.
 - `host::file_open(path)` returns a handle and indexes line breaks on a background thread;
   `host::file(handle)` reports size, lines so far, progress, `binary` and errors.
 - `host::file_lines(handle, start, count, max_line_bytes)` reads a range of lines from disk.
@@ -382,7 +384,7 @@ can open text files of any size:
   scrolling, the scrollbar and keys. `host::file_view_scroll(handle, line)` jumps to a line.
 - Handles belong to the plugin id (they survive hot reloads); `host::file_close` when done.
   `hal.files` (the Files panel) is the example.
-- Small files whole: `host::read_file(path)` (bytes, up to 16 MB) and `host::read_dir(path)`.
+- Small files whole: `host::read_file(path)` (bytes, up to 16 MB).
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
   under the folder, changes (checked about twice a second).
 
@@ -450,7 +452,10 @@ Rules:
   `host::kv_get`/`kv_set` is saved to disk and survives restarts (settings).
 - A plugin with settings adds a section to Settings (⌘,) with `.settings(panel, title, icon)` in
   its manifest: that panel is drawn beside Settings' section list (it isn't offered to panes).
-  `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it.
+  `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it. Follow it with
+  `.setting(id, title, keywords)` for each setting in it, so Settings' search finds them;
+  search opens the section with `highlighted_setting(view) == Some(id)` (draw headings with
+  `settings_heading(label, highlighted)`).
 - A panel that should open over the app instead of in a pane (a picker, a dialog) is declared
   with `.window(name, title, WindowSize::Compact)` (⌘K-like: near the top, as tall as its
   content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;
@@ -467,6 +472,9 @@ Rules:
   `HostEvent::ViewsChanged`/`FocusChanged`). Mount another panel inside yours with
   `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette.
+  The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
+  (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read
+  with `host::keys_for(name)` (re-read on `HostEvent::KeybindingsChanged`), so it's rebindable too.
 - Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
   running in.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.

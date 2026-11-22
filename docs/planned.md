@@ -5,32 +5,36 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Task tracker plugin, and the host features it needs
-Owner: thread "Local JSON Task Tracker Plugin", worktree `.claude/worktrees/tasks`, branch
-`tasks`. A lightweight Linear in git that agents pick up and complete. It's also the first
-plugin loaded from a project. Decided (history 2026-11-21, "Task tracker: design"):
-- **Host:** project plugins from `<repo>/.halicarnassus/plugins/`, trusted per repo, scoped to
-  that project by default (a manifest flag makes one app-wide); a `write-files` capability
-  (atomic writes, copying files, listing a folder); a file-changed event; `hal call <plugin>
-  <method> [args…]` plus a plugin `call` export, with the calling thread and cwd; skills
-  declared in plugin manifests, written into the session-only Claude plugin; `new-thread`
-  returns the new thread's id; a window screenshot host call.
-- **Plugin** (`.halicarnassus/plugins/tasks`, app-wide): one file per issue,
-  `.tasks/T-xxxx.json` (random base-36 IDs); fields id, title, markdown description, status
-  (Backlog/Todo/In progress/Done/Canceled), priority, labels, timestamps, comments. No
-  assignee. Claims go to the main checkout at once; Done and the closing comment land with the
-  branch. Screenshots of the Hali window attach to comments, saved under `.tasks/files/<id>/`,
-  downscaled to about 1600 px. Pick-up: you name the issue, or Start in the panel opens a
-  thread. List grouped by status, keyboard-first.
-- **Then:** move `planned.md`'s items into `.tasks/` and point AGENTS.md at the tracker.
+### Threads API for plugins (orchestrator groundwork)
+Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`, branch
+`threads-api` (from `tasks`). The first three items of the Ideas entry "Orchestrator plugin":
+- **A gate on driving threads.** Any plugin can send messages, answer permission prompts and
+  switch to full access, and a trusted project's plugins are code from that repo. A
+  `threads` capability for `send`, `queue-message`, `start-thread`, `answer-permission`,
+  `answer-question` and `set-mode`, with the same approval card and grants as `process`.
+- **Thread options and lineage.** `start-thread` with model, mode, effort, title, extra
+  instructions and permission rules (a worker that can't push or merge), and a parent or
+  owner on the thread, so the sidebar nests workers under the orchestrator rather than
+  listing each worktree as a project (`ensure_project` matches exact paths today).
+- **Events.** A thread needs input (permission prompt, question), its status changed, and
+  items added. Today only turn started/finished, so a plugin polls `threads()`.
 
 ## Next
 
-### Settings: customizable keybindings
-A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
-the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
-manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
-overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
+### Move planned.md into the task tracker
+The tracker (`.halicarnassus/plugins/tasks`, issues in `.tasks/`) is merged, and AGENTS.md now
+files new work there. What's left: move this file's items into `.tasks/` (`hal call tasks
+create`), then delete this file and its mention in AGENTS.md. Also
+open: comments are signed `you` or `thread:<id>`, which mean nothing on another machine;
+record the person (git `user.name`) and the thread's title.
+
+### A quit app's Claude sessions keep running, and the next launch resumes them twice
+Seen 2026-11-21 (thread "Threads API build plan"). The dev app (`target/release`, pid 11435)
+went away mid-turn and `/Applications/Halicarnassus.app` was launched. The thread's old
+`claude` process was not stopped: it was reparented to launchd and kept working. The new app
+started a second process with `--resume` on the same session, and the two edited the same
+worktree at once. Stop sessions when the app quits (or detect a live process for a session
+before resuming), and never resume a session another process still holds.
 
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
@@ -61,14 +65,6 @@ conversation stays cheap to come back to. Mostly unnecessary with the 1-hour def
 today's history). Open: whether compacting is worth it (a compact also costs a request), and
 how close to expiry to do it.
 
-### Model menu shows family aliases again ("Opus", not "Opus 5.5")
-Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
-name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
-description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
-display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
-sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
-Parse the version from the description too.
-
 ### Reorder projects and threads in the thread list
 Drag projects, and threads within a project, into the order you want.
 - **Today:** projects follow the app's saved order, and threads are sorted most recent first
@@ -87,12 +83,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 `plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
-
-### `install.sh` deletes the bundle the dev app runs from
-`scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
-everyday app runs from there, so installing swaps the running app's bundle out from under it.
-`install.sh` only refuses while the `/Applications` copy runs. Either refuse while any instance
-runs from `target/release` too, or build into a staging folder that the running app doesn't use.
 
 ### Click through a live Claude folder switch
 Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been
@@ -122,14 +112,6 @@ Today it's only possible through `hal grant` / `hal revoke`. Needs a WIT field p
 ### Clean up when a plugin is removed
 There's no "plugin removed" path in the manager. Deleting a plugin's folder doesn't kill its
 processes or clear its session state; only disable, reset, revoke and quit do.
-
-### Files panel: a read-folder host function
-`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
-since plugins can't read the disk. So gitignored files and empty folders don't show, and it
-stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
-fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
-an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
-or needs a capability.
 
 ### Files panel: mention a file in the composer
 Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set
@@ -190,6 +172,26 @@ if it's still blocked, the approach needs rethinking. A Claude Code update chang
 detail makes the hook silently fall back to the usual check.
 
 ## Ideas
+
+### Orchestrator plugin, and what the plugin system lacks for it
+Raised 2026-11-21 (thread "Local JSON Task Tracker Plugin"). One orchestrator Claude thread reads
+the task tracker, starts worker threads in worktrees, hears back from them, tells them what's
+next, and merges finished work in order; a panel draws agents, tasks and their links as a graph.
+Builds on the `tasks` branch (`hal call`, plugin skills, `start-thread`, file writing).
+Missing, most important first:
+- The `threads` capability, thread options and lineage, and thread events moved to In
+  progress ("Threads API for plugins").
+- **Deferred `call` replies.** `call` must answer within the 1.5 s budget; a worker asking
+  "what's next?" and waiting for the orchestrator needs the plugin to answer later
+  (`call-reply(token, result)`, with `hal` waiting). Report-and-stop works without it.
+- **Plugin-to-plugin calls** (orchestrator → tasks) instead of reading another plugin's files.
+  Also wanted by "Files panel: mention a file in the composer".
+- **Graphs.** A vector node (lines, polylines, béziers with arrowheads, rects, circles,
+  theme colors) and a pan/zoom canvas (scrolls both ways, scales). Boxes can be placed with
+  `absolute`, but nothing draws the edges. The usage plugin idea needs the same node.
+- **Notifications:** a toast or system notification when the orchestrator needs the user.
+- Not host work: `blocked-by` on tasks, git worktree and merge steps through the `process`
+  capability, layout (a layered DAG) in the plugin.
 
 ### Real glass behind the ⌘K palette and menus
 `backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native

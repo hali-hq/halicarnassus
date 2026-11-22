@@ -176,13 +176,18 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
     for root in projects {
         for dir in project_plugin_dirs(root) {
             let Some(crate_name) = crate_name(&dir.join("Cargo.toml")) else { continue };
-            // Two projects with a crate of the same name: the first wins.
-            if entries.iter().any(|(k, o, ..)| *k == crate_name && *o == Origin::Project) {
+            // Plugins are keyed by crate name, and a built-in's name means a
+            // customized copy of it. Another plugin by that name (a built-in,
+            // yours, or another project's) wins.
+            if entries.iter().any(|(k, ..)| *k == crate_name) {
                 // Discovery runs every tick: say it once.
                 static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
                 let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !said.contains(&dir) {
-                    eprintln!("[plugins] skipping {}: a project plugin named {crate_name} is loaded", dir.display());
+                    eprintln!(
+                        "[plugins] skipping {}: another plugin's crate is named {crate_name}; rename this one",
+                        dir.display()
+                    );
                     said.push(dir);
                 }
                 continue;

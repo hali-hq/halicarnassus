@@ -1,0 +1,202 @@
+//! Keybindings: the defaults (plugin manifests' commands and keys, and the
+//! app's own) with the user's choices from `ui.json` on top, and capturing
+//! keystrokes for Settings to record a shortcut.
+//!
+//! Ids are "<plugin-id>/<name>" for a command or a key a plugin declared,
+//! and "hal/<name>" for the app's own. Keys are written the way GPUI writes
+//! them (`Keystroke::unparse`), so what's recorded, saved, bound and compared
+//! all match; a chord is keystrokes separated by spaces.
+
+use std::time::{Duration, Instant};
+
+use gpui::{App, Global, Keystroke};
+
+use super::{config::UiConfig, registry::PluginRegistry, runtime::t};
+
+/// The app's own keys: (id, title, default).
+pub const HOST_KEYS: [(&str, &str, &str); 3] = [
+    ("hal/quit", "Quit", "cmd-q"),
+    ("hal/reload-plugins", "Reload all plugins", "cmd-alt-r"),
+    ("hal/restart", "Restart in place", "cmd-alt-shift-r"),
+];
+
+/// A capture with no keystroke for this long has been forgotten (say its
+/// plugin crashed): it ends rather than leave the app without a keyboard.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest shortcut text, and the most keystrokes in a chord, accepted.
+const MAX_KEYS_LEN: usize = 80;
+const MAX_STROKES: usize = 4;
+
+/// Write keys the host's way ("shift-cmd-K" → "cmd-shift-k"); `None` if any
+/// keystroke doesn't parse. Chords keep their spaces.
+pub fn normalize(keys: &str) -> Option<String> {
+    // GPUI parses only `&'static str`, so each new string is interned for
+    // good: refuse anything that can't be a shortcut before that.
+    if keys.len() > MAX_KEYS_LEN || keys.split_whitespace().count() > MAX_STROKES {
+        return None;
+    }
+    let strokes: Option<Vec<String>> = keys
+        .split_whitespace()
+        .map(|k| Keystroke::parse(super::registry::intern(k)).ok().map(|k| k.unparse(gpui::OperatingSystem::Mac)))
+        .collect();
+    strokes.filter(|s| !s.is_empty()).map(|s| s.join(" "))
+}
+
+/// What `id` is bound to: the user's choice, else `defaults`.
+pub fn effective(id: &str, defaults: &[String], config: &UiConfig) -> Vec<String> {
+    match config.keybindings.get(id) {
+        Some(keys) => keys.clone(),
+        None => defaults.iter().filter_map(|k| normalize(k)).collect(),
+    }
+}
+
+/// Everything bindable: the app's own keys, then each plugin's commands and
+/// declared keys, in load order.
+pub fn all(cx: &App) -> Vec<t::Keybinding> {
+    let config = cx.global::<UiConfig>();
+    let mut out: Vec<t::Keybinding> = HOST_KEYS
+        .iter()
+        .map(|(id, title, default)| {
+            let defaults = vec![normalize(default).unwrap_or_else(|| (*default).to_owned())];
+            t::Keybinding {
+                id: (*id).to_owned(),
+                title: (*title).to_owned(),
+                owner: "Halicarnassus".into(),
+                single: false,
+                keys: effective(id, &defaults, config),
+                defaults,
+            }
+        })
+        .collect();
+    let registry = cx.global::<PluginRegistry>();
+    for manifest in registry.manifests(config) {
+        for c in &manifest.commands {
+            let id = format!("{}/{}", manifest.id, c.name);
+            let defaults: Vec<String> = c.keys.iter().filter_map(|k| normalize(k)).collect();
+            out.push(t::Keybinding {
+                keys: effective(&id, &defaults, config),
+                id,
+                title: c.title.clone(),
+                owner: manifest.name.clone(),
+                single: false,
+                defaults,
+            });
+        }
+        for k in &manifest.keys {
+            let id = format!("{}/{}", manifest.id, k.name);
+            let defaults: Vec<String> = k.defaults.iter().filter_map(|k| normalize(k)).collect();
+            out.push(t::Keybinding {
+                keys: effective(&id, &defaults, config),
+                id,
+                title: k.title.clone(),
+                owner: manifest.name.clone(),
+                single: true,
+                defaults,
+            });
+        }
+    }
+    out
+}
+
+/// Bind `id` to `keys` (`None`: back to its defaults), save, and apply.
+pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), String> {
+    let binding = all(cx).into_iter().find(|b| b.id == id).ok_or_else(|| format!("Nothing is called “{id}”."))?;
+    let keys = match keys {
+        None => None,
+        Some(keys) => {
+            let mut out = Vec::new();
+            for k in &keys {
+                let k = normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
+                if binding.single && k.contains(' ') {
+                    return Err(format!("{} takes single keystrokes, not chords.", binding.title));
+                }
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            // The defaults again: store nothing, so later default changes apply.
+            (out != binding.defaults).then_some(out)
+        }
+    };
+    super::config::update(cx, |c| match keys {
+        Some(keys) => {
+            c.keybindings.insert(id.to_owned(), keys);
+        }
+        None => {
+            c.keybindings.remove(id);
+        }
+    });
+    super::registry::rebind_keys(cx);
+    super::registry::broadcast(t::HostEvent::KeybindingsChanged, cx);
+    cx.refresh_windows();
+    Ok(())
+}
+
+/// What a plugin's declared key `name` is bound to now.
+pub fn keys_for(plugin: &str, name: &str, cx: &App) -> Vec<String> {
+    let config = cx.global::<UiConfig>();
+    let registry = cx.global::<PluginRegistry>();
+    let Some(manifest) = registry.manifests(config).into_iter().find(|m| m.id == plugin) else {
+        return Vec::new();
+    };
+    let Some(key) = manifest.keys.iter().find(|k| k.name == name) else {
+        return Vec::new();
+    };
+    effective(&format!("{plugin}/{name}"), &key.defaults, config)
+}
+
+// ---- Capturing --------------------------------------------------------------------
+
+/// The plugin capturing keystrokes, and when it last got one.
+#[derive(Default)]
+struct Capture(Option<(String, Instant)>);
+
+impl Global for Capture {}
+
+pub fn capture(plugin: &str, on: bool, cx: &mut App) {
+    let current = cx.default_global::<Capture>();
+    if on {
+        current.0 = Some((plugin.to_owned(), Instant::now()));
+    } else if current.0.as_ref().is_some_and(|(p, _)| p == plugin) {
+        current.0 = None;
+    }
+}
+
+/// End any capture (the window it was for closed).
+pub fn end_capture(cx: &mut App) {
+    if let Some(capture) = cx.try_global::<Capture>()
+        && capture.0.is_some()
+    {
+        cx.set_global(Capture(None));
+    }
+}
+
+/// Hand a keystroke to the capturing plugin, if one is. Returns whether it
+/// took it (the keystroke then does nothing else).
+pub fn captured(keys: &str, cx: &mut App) -> bool {
+    let Some((plugin, since)) = cx.try_global::<Capture>().and_then(|c| c.0.clone()) else {
+        return false;
+    };
+    let loaded = super::registry::instance(&plugin, cx).is_some();
+    if !loaded || since.elapsed() > CAPTURE_TIMEOUT {
+        end_capture(cx);
+        return false;
+    }
+    cx.set_global(Capture(Some((plugin.clone(), Instant::now()))));
+    super::registry::dispatch(&plugin, None, t::UiEvent::KeyCaptured(keys.to_owned()), cx);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize;
+
+    #[test]
+    fn normalizes_keys_and_chords() {
+        assert_eq!(normalize("cmd-k").as_deref(), Some("cmd-k"));
+        assert_eq!(normalize("shift-cmd-p"), normalize("cmd-shift-p"));
+        assert_eq!(normalize("cmd-k  cmd-s").as_deref(), Some("cmd-k cmd-s"));
+        assert_eq!(normalize(""), None);
+        assert_eq!(normalize(&"a ".repeat(10)), None);
+    }
+}
