@@ -84,6 +84,21 @@ struct ListEntry {
     base: usize,
 }
 
+/// The modifiers held for the click whose action is being delivered, empty
+/// otherwise (`host::click-modifiers`).
+#[derive(Default)]
+pub struct ClickModifiers(pub Vec<String>);
+
+impl Global for ClickModifiers {}
+
+fn modifier_names(m: gpui::Modifiers) -> Vec<String> {
+    [(m.platform, "cmd"), (m.alt, "alt"), (m.control, "ctrl"), (m.shift, "shift")]
+        .into_iter()
+        .filter(|(held, _)| *held)
+        .map(|(_, name)| name.to_owned())
+        .collect()
+}
+
 pub struct PluginView {
     pub plugin: String,
     pub surface: String,
@@ -252,6 +267,14 @@ impl PluginView {
         registry::dispatch(&self.plugin, Some(&info), event, cx);
     }
 
+    /// A click's action, with the modifiers it was made with readable
+    /// meanwhile (`host::click-modifiers`).
+    fn fire_click(&mut self, action: String, event: &ClickEvent, cx: &mut Context<Self>) {
+        cx.set_global(ClickModifiers(modifier_names(event.modifiers())));
+        self.fire(t::UiEvent::Action(action), cx);
+        cx.set_global(ClickModifiers::default());
+    }
+
     // ---- Driving from `hal` (see `super::drive`) -----------------------------------
 
     /// The node trees this view has rendered: its own, then each list row it has
@@ -269,15 +292,18 @@ impl PluginView {
     /// Drop the views of slots that haven't been on screen for a while (a
     /// pane now shows something else, a panel was closed). Not at once: a
     /// pane switched away and back keeps its view, scroll position and all.
-    fn prune_slots(&mut self) {
+    /// Views showing what the layout keeps off screen (`offscreen`, sorted:
+    /// another workspace's panes) stay until they're back.
+    fn prune_slots(&mut self, offscreen: &[String], cx: &App) {
         const KEEP_UNSHOWN: Duration = Duration::from_secs(60);
         let now = Instant::now();
         for key in &self.mounted_slots {
             self.slot_seen.insert(key.clone(), now);
         }
         let seen = &mut self.slot_seen;
-        self.slots.retain(|key, _| {
-            let keep = seen.get(key).is_some_and(|at| now.duration_since(*at) < KEEP_UNSHOWN);
+        self.slots.retain(|key, view| {
+            let kept_off_screen = || offscreen.binary_search(&view.read(cx).reference).is_ok();
+            let keep = seen.get(key).is_some_and(|at| now.duration_since(*at) < KEEP_UNSHOWN) || kept_off_screen();
             if !keep {
                 seen.remove(key);
             }
@@ -517,7 +543,7 @@ impl PluginView {
                                 Some(cmd) if event.modifiers().platform => cmd.clone(),
                                 _ => action.clone(),
                             };
-                            this.fire(t::UiEvent::Action(action), cx)
+                            this.fire_click(action, event, cx)
                         }))
                 }
                 // A node with only a ⌘-click: plain clicks do nothing.
@@ -525,7 +551,7 @@ impl PluginView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if event.modifiers().platform {
-                            this.fire(t::UiEvent::Action(action.clone()), cx)
+                            this.fire_click(action.clone(), event, cx)
                         }
                     })),
                 t::EventKind::RightClick => el.on_mouse_down(
@@ -1224,7 +1250,9 @@ impl Render for PluginView {
             cx,
         );
         screen::own_handle(self.view_id, &self.focus_handle, self.info(), cx);
-        self.prune_slots();
+        // Only views with slots (the layout) keep any for off screen.
+        let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
+        self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
         self.drawn_scrolls.clear();
         if !cx.has_active_drag() {

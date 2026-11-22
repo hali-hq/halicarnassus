@@ -1026,12 +1026,16 @@ impl Files {
         }
     }
 
-    /// Close the files no pane shows any more.
+    /// Close the files no pane shows any more (another workspace's panes
+    /// count: their views come back when it does).
     fn close_unshown(&mut self) {
-        let shown: Vec<String> = host::views()
+        let on_screen = host::views()
             .into_iter()
             .filter(|v| v.plugin == ID && v.surface == "file")
-            .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::FILE)?.to_owned()))
+            .map(|v| v.reference);
+        let shown: Vec<String> = on_screen
+            .chain(host::offscreen())
+            .filter_map(|r| Some(Ref::parse(&r)?.id_of(Ref::FILE)?.to_owned()))
             .collect();
         let before = self.panes.len();
         self.panes.retain(|path, handle| {

@@ -73,6 +73,11 @@ impl Plugin for Sidebar {
             .iter()
             .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
+        // Showing in another workspace's pane.
+        let elsewhere: Vec<String> = host::offscreen()
+            .iter()
+            .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
+            .collect();
         let now = host::now();
         self.plugin_names = if threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_)))) {
             host::plugins().into_iter().map(|p| (p.id, p.name)).collect()
@@ -116,7 +121,7 @@ impl Plugin for Sidebar {
                 for (thread, depth) in nest(&rows) {
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
-                    group = group.child(self.thread_row(thread, depth, location.as_ref(), active, open.contains(&thread.id), now));
+                    group = group.child(self.thread_row(thread, depth, location.as_ref(), active, Shown::of(&thread.id, &open, &elsewhere), now));
                 }
             }
             list = list.child(group);
@@ -250,9 +255,16 @@ impl Plugin for Sidebar {
             "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
             "new-in" => host::new_thread(Some(arg)),
+            // Where it's shown already (another workspace too), else here;
+            // ⌥-click: here, even if another workspace shows it.
             "select" => {
                 self.menu = None;
-                host::open(&Ref::thread(arg).as_string(), Placement::Auto);
+                let here = host::click_modifiers().iter().any(|m| m == "alt");
+                host::open(&Ref::thread(arg).as_string(), if here { Placement::Replace } else { Placement::Auto });
+            }
+            "open-here" => {
+                self.menu = None;
+                host::open(&Ref::thread(arg).as_string(), Placement::Replace);
             }
             // ⌘-click, or the menu: a new pane you place (⌘P's ghost).
             "open-choosing" => {
@@ -343,8 +355,31 @@ impl Plugin for Sidebar {
     }
 }
 
+/// Whether a pane shows a thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// A pane on screen.
+    Here,
+    /// Only a pane in another workspace (`host::offscreen`).
+    Elsewhere,
+    No,
+}
+
+impl Shown {
+    fn of(thread: &str, open: &[String], elsewhere: &[String]) -> Self {
+        let has = |list: &[String]| list.iter().any(|t| t == thread);
+        if has(open) {
+            Shown::Here
+        } else if has(elsewhere) {
+            Shown::Elsewhere
+        } else {
+            Shown::No
+        }
+    }
+}
+
 impl Sidebar {
-    /// `active`: the thread you're in; `open`: showing in a pane.
+    /// `active`: the thread you're in; `shown`: whether a pane shows it.
     /// `depth`: how many parents up (nested rows indent). `worktree`: its
     /// folder, when that isn't the project's (a git worktree of it).
     fn thread_row(
@@ -353,9 +388,10 @@ impl Sidebar {
         depth: usize,
         location: Option<&WorkLocation>,
         active: bool,
-        open: bool,
+        shown: Shown,
         now: u64,
     ) -> El {
+        let open = shown == Shown::Here;
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let indent = INDENT * depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
@@ -390,6 +426,20 @@ impl Sidebar {
                         .rounded_full()
                         .bg(if active { "accent" } else { "text-faint" })
                         .tooltip("Open in a pane"),
+                )
+            })
+            // A ring: a click goes to that workspace, ⌥-click opens it here.
+            .when(shown == Shown::Elsewhere, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(14. + indent)
+                        .top(11.)
+                        .size(7.)
+                        .rounded_full()
+                        .border_1()
+                        .border_color("text-faint")
+                        .tooltip("Open in another workspace (⌥-click opens it here)"),
                 )
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
@@ -571,6 +621,10 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .shadow()
         .flex_col()
         .child(item("Open", "", action("select", id)))
+        // Shown in another workspace: a click goes there, this opens it here.
+        .when(host::offscreen().contains(&Ref::thread(id).as_string()), |d| {
+            d.child(item("Open here", "⌥-click", action("open-here", id)))
+        })
         .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
         .child(div().h(1.).my(4.).bg("border"))
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
