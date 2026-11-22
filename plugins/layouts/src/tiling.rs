@@ -1021,6 +1021,38 @@ impl Tiling {
         closed
     }
 
+    /// Thread `thread` was archived or deleted: close the panes showing it,
+    /// as long as a pane other than the sidebar is left (the last one stays,
+    /// and `fix_threads` points it at another thread). Returns whether any
+    /// closed.
+    pub fn close_thread(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        let mut closed = false;
+        for id in self.pane_ids() {
+            let others = self
+                .pane_ids()
+                .into_iter()
+                .filter(|&o| o != id && self.root.pane(o).is_some_and(|p| p.show != SIDEBAR))
+                .count();
+            if others > 0 && self.root.pane(id).is_some_and(|p| p.show == reference) {
+                self.close(id);
+                closed = true;
+            }
+        }
+        closed
+    }
+
+    /// The thread the pane commands act on shows, if it shows one.
+    pub fn command_thread(&self) -> Option<String> {
+        let show = &self.root.pane(self.command_pane())?.show;
+        show.strip_prefix("thread:").filter(|t| !t.is_empty()).map(str::to_owned)
+    }
+
+    /// Whether a pane shows thread `thread`.
+    pub fn shows_thread(&self, thread: &str) -> bool {
+        self.showing(&Ref::thread(thread).as_string()).is_some()
+    }
+
     /// ⌘B: hide the sidebar pane, or bring it back on the left at the width
     /// it had.
     pub fn toggle_sidebar(&mut self) {
@@ -2092,6 +2124,20 @@ mod tests {
         assert!(t.root.take(2).is_some());
         assert!(matches!(t.root, Tile::Pane(Pane { id: 3, .. })));
         assert!(t.root.take(3).is_none());
+    }
+
+    #[test]
+    fn archived_threads_close_their_panes_but_not_the_last() {
+        // Sidebar (2) · 3 · 10.
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        assert!(t.close_thread("t10"));
+        assert_eq!(ids(&t), vec![2, 3]);
+        // 3 is the only pane besides the sidebar: it stays.
+        t.root.pane_mut(3).unwrap().show = "thread:t3".into();
+        assert!(!t.close_thread("t3"));
+        assert_eq!(ids(&t), vec![2, 3]);
     }
 
     #[test]

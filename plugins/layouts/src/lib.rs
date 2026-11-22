@@ -28,6 +28,12 @@ struct Layouts {
     /// The pane and panel last noted as a visit (`note_visit`), while that
     /// pane keeps the focus.
     noted: Option<(u32, String)>,
+    /// The active thread as of the last event or render.
+    active: Option<String>,
+    /// The active thread was archived (or deleted) and its pane closed: the
+    /// host makes another thread active next, which shouldn't take over a
+    /// pane that's left.
+    closed_active: bool,
 }
 persist!(Layouts { tiling });
 
@@ -122,7 +128,25 @@ impl Plugin for Layouts {
             HostEvent::FocusChanged(Some(view)) => self.tiling.focus_view(view),
             // A thread became active without being opened (⌘N, Customize…):
             // show it, unless a pane already does.
-            HostEvent::ActiveThreadChanged(Some(thread)) => self.tiling.thread_activated(&thread),
+            HostEvent::ActiveThreadChanged(Some(thread)) => {
+                self.active = Some(thread.clone());
+                if std::mem::take(&mut self.closed_active) && !self.tiling.shows_thread(&thread) {
+                    // The host's pick after the archive: activate what the
+                    // focused pane shows instead (if it shows a thread).
+                    if let Some(shown) = self.tiling.command_thread() {
+                        host::select_thread(&shown);
+                    }
+                    false
+                } else {
+                    self.tiling.thread_activated(&thread)
+                }
+            }
+            // Archived or deleted: close its panes (the last one stays).
+            HostEvent::ThreadDeleted(thread) => {
+                let closed = self.tiling.close_thread(&thread);
+                self.closed_active = closed && self.active.as_deref() == Some(thread.as_str());
+                closed
+            }
             _ => false,
         };
         if changed {
@@ -133,6 +157,7 @@ impl Plugin for Layouts {
 
     fn render(&mut self, _view: &ViewInfo) -> El {
         self.load();
+        self.active = host::active_thread();
         let mut changed = self.tiling.fix_threads();
         // A thread made active before we loaded (launching with a folder
         // starts one) never reached `on_host_event`: show it now.
