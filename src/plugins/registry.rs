@@ -941,7 +941,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ReplaceInputRange(id, start, end, text) => {
                 inputs::replace_range(plugin_id, &id, start as usize..end as usize, &text, cx)
             }
-            Effect::SetInputSpans(id, spans) => inputs::set_spans(plugin_id, &id, spans, cx),
+            Effect::SetInputChips(id, chips) => inputs::set_chips(plugin_id, &id, chips, cx),
             Effect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Effect::OpenUrl(url) => cx.open_url(&url),
             Effect::RequestRender => {}

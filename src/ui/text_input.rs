@@ -119,6 +119,10 @@ pub struct Span {
     pub range: Range<usize>,
     /// Empty: not clickable.
     pub action: String,
+    /// Drawn in place of the chip's text; empty: draw the text. Only what's
+    /// shown changes: the text is still what's edited and copied.
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Which way to move an offset that falls inside a chip.
@@ -154,12 +158,76 @@ pub struct TextInput {
     pressed_span: Option<Range<usize>>,
 }
 
-/// The last painted layout: one wrapped line per `\n`-separated paragraph.
+/// The last painted layout: one wrapped line per `\n`-separated paragraph
+/// of the drawn text (see `display_text`).
 struct InputLayout {
     lines: Vec<LayoutLine>,
     line_height: Pixels,
     /// Filled in by prepaint (empty while measuring).
     chips: Vec<ChipRect>,
+    /// How the drawn text lines up with the content.
+    map: DisplayMap,
+}
+
+/// How the drawn text lines up with the content: a labelled chip's text is
+/// drawn as its label, which moves every offset after it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DisplayMap {
+    /// Each labelled chip's range in the content and in the drawn text, in order.
+    chips: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl DisplayMap {
+    /// Where a content offset is drawn. One inside a labelled chip goes to
+    /// the label's nearer edge.
+    fn to_display(&self, offset: usize) -> usize {
+        map_offset(self.chips.iter().map(|(content, shown)| (content, shown)), offset)
+    }
+
+    /// The content offset drawn at `offset`. One inside a label goes to the
+    /// chip's nearer edge.
+    fn to_content(&self, offset: usize) -> usize {
+        map_offset(self.chips.iter().map(|(content, shown)| (shown, content)), offset)
+    }
+}
+
+/// `offset` carried across `pairs`, ranges that line up (`from` on the side
+/// `offset` is on, `to` on the other), in order. An offset inside a `from`
+/// goes to the nearer edge of its `to`.
+fn map_offset<'a>(pairs: impl Iterator<Item = (&'a Range<usize>, &'a Range<usize>)>, offset: usize) -> usize {
+    let mut mapped = offset;
+    for (from, to) in pairs {
+        if offset <= from.start {
+            break;
+        }
+        if offset >= from.end {
+            mapped = to.end + (offset - from.end);
+        } else if offset - from.start <= from.end - offset {
+            return to.start;
+        } else {
+            return to.end;
+        }
+    }
+    mapped
+}
+
+/// The text to draw for `content` with these chips (valid, in order): each
+/// labelled chip's text replaced by its label, kept on one line and together
+/// when the text wraps (its spaces become no-break spaces).
+fn display_text(content: &str, spans: &[Span]) -> (String, DisplayMap) {
+    let mut text = String::with_capacity(content.len());
+    let mut map = DisplayMap::default();
+    let mut at = 0;
+    for span in spans.iter().filter(|s| !s.label.is_empty()) {
+        let Some(before) = content.get(at..span.range.start) else { continue };
+        text.push_str(before);
+        let start = text.len();
+        text.extend(span.label.chars().map(|c| if c.is_whitespace() || c.is_control() { '\u{a0}' } else { c }));
+        map.chips.push((span.range.clone(), start..text.len()));
+        at = span.range.end;
+    }
+    text.push_str(content.get(at..).unwrap_or_default());
+    (text, map)
 }
 
 /// Where a chip was painted (local to the input), for hit-testing.
@@ -179,7 +247,18 @@ struct LayoutLine {
 }
 
 impl InputLayout {
+    /// Where the content offset `offset` is drawn.
     fn position_for_offset(&self, offset: usize) -> Point<Pixels> {
+        self.display_position(self.map.to_display(offset))
+    }
+
+    /// The content offset drawn nearest `position`.
+    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
+        self.map.to_content(self.display_offset_for_position(position))
+    }
+
+    /// Where an offset in the drawn text is.
+    fn display_position(&self, offset: usize) -> Point<Pixels> {
         for line in &self.lines {
             if offset <= line.start + line.wrapped.len() {
                 let p = line
@@ -195,7 +274,7 @@ impl InputLayout {
             .unwrap_or_default()
     }
 
-    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
+    fn display_offset_for_position(&self, position: Point<Pixels>) -> usize {
         let Some(line) = self
             .lines
             .iter()
@@ -1086,16 +1165,23 @@ struct PrepaintState {
     chip_hitboxes: Vec<Hitbox>,
 }
 
-/// Shape `text` into one wrapped line per paragraph.
+/// The input's font size and line height, from the text style in effect
+/// where it's drawn. (A measuring closure runs outside that style, so it
+/// takes them from `request_layout`.)
+fn text_metrics(window: &Window) -> (Pixels, Pixels) {
+    (window.text_style().font_size.to_pixels(window.rem_size()), window.line_height())
+}
+
+/// Shape `text` (the drawn text, lined up with the content by `map`) into
+/// one wrapped line per paragraph, at `metrics` (see `text_metrics`).
 fn layout_text(
     text: &str,
+    map: DisplayMap,
     runs_for: impl Fn(Range<usize>) -> Vec<TextRun>,
     width: Option<Pixels>,
+    (font_size, line_height): (Pixels, Pixels),
     window: &mut Window,
 ) -> InputLayout {
-    let style = window.text_style();
-    let font_size = style.font_size.to_pixels(window.rem_size());
-    let line_height = window.line_height();
     let mut lines = Vec::new();
     let mut top = px(0.);
     let mut start = 0;
@@ -1118,19 +1204,19 @@ fn layout_text(
         top += height;
         start += paragraph.len() + 1;
     }
-    InputLayout { lines, line_height, chips: Vec::new() }
+    InputLayout { lines, line_height, chips: Vec::new(), map }
 }
 
-/// Build text runs for a slice of the content, underlining IME-marked text
-/// and coloring chips' text.
+/// Build text runs for a slice of the drawn text, underlining IME-marked
+/// text and coloring chips (all ranges in the drawn text).
 fn runs_for_range(
     range: Range<usize>,
     base: &TextRun,
     marked: Option<&Range<usize>>,
-    spans: &[Span],
+    chips: &[Range<usize>],
 ) -> Vec<TextRun> {
     let mut cuts = vec![range.start, range.end];
-    for r in marked.into_iter().chain(spans.iter().map(|s| &s.range)) {
+    for r in marked.into_iter().chain(chips) {
         cuts.extend([r.start, r.end].into_iter().filter(|&c| range.start < c && c < range.end));
     }
     cuts.sort_unstable();
@@ -1140,7 +1226,7 @@ fn runs_for_range(
         .filter(|w| w[1] > w[0])
         .map(|w| {
             let underline = marked.is_some_and(|m| m.start <= w[0] && w[1] <= m.end);
-            let chip = spans.iter().any(|s| s.range.start <= w[0] && w[1] <= s.range.end);
+            let chip = chips.iter().any(|c| c.start <= w[0] && w[1] <= c.end);
             TextRun {
                 len: w[1] - w[0],
                 color: if chip { chip_color } else { base.color },
@@ -1156,21 +1242,25 @@ fn runs_for_range(
 }
 
 /// The rectangles (local to the input) a chip covers: one per visual row.
-fn chip_rows(layout: &InputLayout, content: &str, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+/// `text` is the drawn text and `range` the chip's range in it.
+fn chip_rows(layout: &InputLayout, text: &str, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new(); // (top, left, right)
-    let Some(chip_text) = content.get(range.clone()) else { return Vec::new() };
+    let Some(chip_text) = text.get(range.clone()) else { return Vec::new() };
     let boundaries = chip_text
         .char_indices()
         .map(|(i, _)| range.start + i)
         .chain(std::iter::once(range.end));
     for offset in boundaries {
-        let p = layout.position_for_offset(offset);
+        let p = layout.display_position(offset);
         match rows.last_mut() {
             Some((top, left, right)) if *top == p.y => {
                 *left = (*left).min(p.x);
                 *right = (*right).max(p.x);
             }
-            _ => rows.push((p.y, p.x, p.x)),
+            // The chip wrapped: the offset at the wrap reads as the end of
+            // the row before, so this row starts at its beginning.
+            Some(_) => rows.push((p.y, px(0.), p.x)),
+            None => rows.push((p.y, p.x, p.x)),
         }
     }
     let lh = layout.line_height;
@@ -1208,16 +1298,17 @@ impl Element for InputElement {
         style.size.width = relative(1.).into();
         let input = self.input.clone();
         let text_style = window.text_style();
+        let metrics = text_metrics(window);
         let layout_id = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.or(match available.width {
                 AvailableSpace::Definite(w) => Some(w),
                 _ => None,
             });
             let input = input.read(cx);
-            let text = if input.content.is_empty() {
-                input.placeholder.to_string()
+            let (text, map) = if input.content.is_empty() {
+                (input.placeholder.to_string(), DisplayMap::default())
             } else {
-                input.content.clone()
+                display_text(&input.content, &input.spans)
             };
             let base = TextRun {
                 len: 0,
@@ -1227,7 +1318,7 @@ impl Element for InputElement {
                 underline: None,
                 strikethrough: None,
             };
-            let layout = layout_text(&text, |r| runs_for_range(r, &base, None, &[]), width, window);
+            let layout = layout_text(&text, map, |r| runs_for_range(r, &base, None, &[]), width, metrics, window);
             size(width.unwrap_or_default(), layout.height())
         });
         (layout_id, ())
@@ -1245,10 +1336,10 @@ impl Element for InputElement {
         let input = self.input.read(cx);
         let style = window.text_style();
         let is_placeholder = input.content.is_empty();
-        let (text, color) = if is_placeholder {
-            (input.placeholder.to_string(), theme::text_faint())
+        let ((text, map), color) = if is_placeholder {
+            ((input.placeholder.to_string(), DisplayMap::default()), theme::text_faint())
         } else {
-            (input.content.clone(), style.color)
+            (display_text(&input.content, &input.spans), style.color)
         };
         let base = TextRun {
             len: 0,
@@ -1258,21 +1349,26 @@ impl Element for InputElement {
             underline: None,
             strikethrough: None,
         };
-        let marked = input.marked_range.clone();
+        let marked = input.marked_range.as_ref().map(|m| map.to_display(m.start)..map.to_display(m.end));
         let selected = input.selected_range.clone();
         let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
         let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
+        // Where each chip is in the drawn text.
+        let shown: Vec<Range<usize>> =
+            spans.iter().map(|s| map.to_display(s.range.start)..map.to_display(s.range.end)).collect();
 
         let mut layout = layout_text(
             &text,
-            |r| runs_for_range(r, &base, marked.as_ref(), &spans),
+            map,
+            |r| runs_for_range(r, &base, marked.as_ref(), &shown),
             Some(bounds.size.width),
+            text_metrics(window),
             window,
         );
         let lh = layout.line_height;
         let mut chip_hitboxes = Vec::new();
-        for span in &spans {
-            for rect in chip_rows(&layout, &text, &span.range) {
+        for (span, shown) in spans.iter().zip(&shown) {
+            for rect in chip_rows(&layout, &text, shown) {
                 if !span.action.is_empty() {
                     let on_screen = Bounds::new(bounds.origin + rect.origin, rect.size);
                     chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
@@ -1380,7 +1476,11 @@ mod tests {
     use super::*;
 
     fn span(range: Range<usize>) -> Span {
-        Span { range, action: "open".into() }
+        Span { range, action: "open".into(), label: String::new() }
+    }
+
+    fn labelled(range: Range<usize>, label: &str) -> Span {
+        Span { label: label.into(), ..span(range) }
     }
 
     fn ranges(spans: &[Span]) -> Vec<Range<usize>> {
@@ -1426,5 +1526,26 @@ mod tests {
         assert_eq!(snap_offset(&spans, 6, Snap::Nearest), 4);
         assert_eq!(snap_offset(&spans, 8, Snap::Nearest), 10);
         assert_eq!(snap_offset(&spans, 2, Snap::Nearest), 2);
+    }
+
+    #[test]
+    fn labelled_chips_are_drawn_as_their_labels() {
+        let content = "see @thread:fix-it, @a.rs and @thread:x";
+        let spans = [labelled(4..18, "@Fix it"), span(20..25), labelled(30..39, "@X\ny")];
+        let (text, map) = display_text(content, &spans);
+        assert_eq!(text, "see @Fix\u{a0}it, @a.rs and @X\u{a0}y");
+        assert_eq!(map.chips, [(4..18, 4..12), (30..39, 24..29)]);
+        // Offsets before, at the edges of, between and after chips line up.
+        for (content_at, shown_at) in [(0, 0), (4, 4), (18, 12), (20, 14), (25, 19), (30, 24), (39, 29)] {
+            assert_eq!(map.to_display(content_at), shown_at);
+            assert_eq!(map.to_content(shown_at), content_at);
+        }
+        // Inside a chip, either way, goes to the nearer edge.
+        assert_eq!(map.to_content(6), 4);
+        assert_eq!(map.to_content(11), 18);
+        assert_eq!(map.to_display(16), 12);
+        // Without labels, nothing moves.
+        let (plain, map) = display_text(content, &[span(4..18)]);
+        assert_eq!((plain.as_str(), map), (content, DisplayMap::default()));
     }
 }

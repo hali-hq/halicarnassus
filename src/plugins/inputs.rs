@@ -43,7 +43,7 @@ pub struct InputHandoff {
     pub id: String,
     pub text: String,
     pub cursor: usize,
-    /// Its chips (`set-input-spans`).
+    /// Its chips (`set-input-spans`, `set-input-chips`).
     #[serde(default)]
     pub spans: Vec<Span>,
 }
@@ -270,14 +270,14 @@ pub fn replace_range(plugin: &str, id: &str, range: Range<usize>, text: &str, cx
     });
 }
 
-/// Draw ranges of an input's text as chips (`set-input-spans`).
-pub fn set_spans(plugin: &str, id: &str, spans: Vec<t::InputSpan>, cx: &mut App) {
+/// Draw ranges of an input's text as chips (`set-input-spans`, `set-input-chips`).
+pub fn set_chips(plugin: &str, id: &str, chips: Vec<t::InputChip>, cx: &mut App) {
     let Some(input) = entity(plugin, id, cx) else {
         return;
     };
-    let spans = spans
+    let spans = chips
         .into_iter()
-        .map(|s| Span { range: s.start as usize..s.end as usize, action: s.action })
+        .map(|c| Span { range: c.start as usize..c.end as usize, action: c.action, label: c.label })
         .collect();
     input.update(cx, |input, cx| input.set_spans(spans, cx));
 }

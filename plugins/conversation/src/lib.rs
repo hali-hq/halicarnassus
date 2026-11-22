@@ -610,25 +610,47 @@ fn user_message(thread: &str, item: u64, message: String, attachments: &[Attachm
         })
 }
 
+/// A mention in a sent message that names something: what it opens, and
+/// what its link reads (None: the mention as written).
+struct Resolved {
+    reference: Ref,
+    label: Option<String>,
+}
+
+impl Resolved {
+    fn new(reference: Ref) -> Self {
+        Resolved { reference, label: None }
+    }
+}
+
 /// What a mention in a sent message names: a file (in the thread's folder,
 /// unless absolute), or a thread (one sent along with the message, or found
-/// by title). Files aren't looked up: rows are drawn once, and the project's
-/// file index may still be loading then (right after launch).
-fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Option<Ref> {
+/// by title), which reads as `@` and its title. Files aren't looked up: rows
+/// are drawn once, and the project's file index may still be loading then
+/// (right after launch).
+fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Option<Resolved> {
+    let file = |path: String| Some(Resolved::new(Ref::file(path)));
     match kind {
-        MentionKind::Thread(token) => sent
-            .iter()
-            .find(|t| t.id.is_some() && slug(&t.title) == token)
-            .and_then(|t| t.id.clone())
-            .or_else(|| {
-                let mut threads = host::threads();
-                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                threads.into_iter().find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token)).map(|t| t.id)
-            })
-            .map(Ref::thread),
+        MentionKind::Thread(token) => {
+            let (id, title) = sent
+                .iter()
+                .find(|t| t.id.is_some() && slug(&t.title) == token)
+                .and_then(|t| Some((t.id.clone()?, t.title.clone())))
+                .or_else(|| {
+                    let mut threads = host::threads();
+                    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+                    threads.into_iter().find_map(|t| {
+                        let title = t.title.filter(|title| slug(title) == token)?;
+                        Some((t.id, title))
+                    })
+                })?;
+            let title = title.trim();
+            let label = (!title.is_empty()).then(|| format!("@{title}"));
+            Some(Resolved { reference: Ref::thread(id), label })
+        }
         MentionKind::File(path) if !looks_like_path(path) => None,
-        MentionKind::File(path) if path.starts_with('/') => Some(Ref::file(path)),
-        MentionKind::File(path) if !cwd.is_empty() => Some(Ref::file(format!("{}/{path}", cwd.trim_end_matches('/')))),
+        MentionKind::File(path) if path.starts_with('/') => file(path.to_owned()),
+        MentionKind::File(path) if !cwd.is_empty() => file(format!("{}/{path}", cwd.trim_end_matches('/'))),
         MentionKind::File(_) => None,
     }
 }
@@ -641,13 +663,14 @@ fn looks_like_path(path: &str) -> bool {
 
 /// `text` as markdown that shows it verbatim, with each mention `resolve`
 /// knows as a link to its reference (the host draws those as chips and
-/// opens them in the app). None when no mention resolves: show it as text.
-fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Option<Ref>) -> Option<String> {
+/// opens them in the app), reading as its label if it has one. None when no
+/// mention resolves: show it as text.
+fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Option<Resolved>) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 32);
     let mut at = 0;
     let mut linked = false;
     for m in mention::parse(text) {
-        let Some(reference) = resolve(m.kind) else { continue };
+        let Some(Resolved { reference, label }) = resolve(m.kind) else { continue };
         let reference = reference.as_string();
         // `<…>` destinations can't hold these.
         if reference.contains(['<', '>', '\n']) {
@@ -655,7 +678,10 @@ fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Opt
         }
         out.push_str(&escape_markdown(&text[at..m.range.start], at == 0));
         out.push('[');
-        out.push_str(&escape_markdown(&text[m.range.clone()], false));
+        // Newlines in a label would end the link.
+        let label = label.map(|l| l.replace(['\n', '\r'], " "));
+        let written = text.get(m.range.clone()).unwrap_or_default();
+        out.push_str(&escape_markdown(label.as_deref().unwrap_or(written), false));
         out.push_str("](<");
         out.push_str(&reference);
         out.push_str(">)");
@@ -1518,7 +1544,7 @@ mod tests {
     fn mentions_become_links_and_the_rest_stays_verbatim() {
         let text = "Look at @src/a.rs and @nope, *not* bold\n    indented # 1. x\n\nnew para";
         let md = mentions_markdown(text, |m| match m {
-            MentionKind::File("src/a.rs") => Some(Ref::file("/p/src/a.rs")),
+            MentionKind::File("src/a.rs") => Some(Resolved::new(Ref::file("/p/src/a.rs"))),
             _ => None,
         })
         .unwrap();
@@ -1527,6 +1553,18 @@ mod tests {
             "Look at [\\@src\\/a\\.rs](<file:/p/src/a.rs>) and \\@nope\\, \\*not\\* bold\\\n\u{a0}\u{a0}\u{a0}\u{a0}indented \\# 1\\. x\n\nnew para"
         );
         assert!(mentions_markdown("no @mentions here", |_| None).is_none());
+    }
+
+    #[test]
+    fn labelled_mentions_read_as_their_label() {
+        let md = mentions_markdown("Ask @thread:fix-it, then", |m| match m {
+            MentionKind::Thread("fix-it") => {
+                Some(Resolved { reference: Ref::thread("42"), label: Some("@Fix [it]\nnow".into()) })
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(md, "Ask [\\@Fix \\[it\\] now](<thread:42>)\\, then");
     }
 
     #[test]

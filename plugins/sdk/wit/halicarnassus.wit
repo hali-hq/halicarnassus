@@ -175,6 +175,21 @@ interface types {
         action: string,
     }
 
+    /// A range of an input's text drawn as a chip (see `host.set-input-chips`):
+    /// an `input-span` that can show a label instead of its text.
+    record input-chip {
+        /// Byte range in the input's text.
+        start: u32,
+        end: u32,
+        /// Sent back to you as `ui-event::action` when the chip is clicked.
+        /// Empty: the chip isn't clickable.
+        action: string,
+        /// Drawn in place of the chip's text (on one line, kept together when
+        /// the text wraps). Empty: draw the text. The text stays what's
+        /// edited, copied and read back; the label is only what's shown.
+        label: string,
+    }
+
     record list-spec {
         /// Identity of the list within the view.
         id: string,
@@ -1123,7 +1138,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span,
+        input-span, input-chip,
     };
 
     log: func(message: string);
@@ -1208,6 +1223,11 @@ interface host {
     /// `set-input-text` clears them. Ranges must be on char boundaries;
     /// invalid or overlapping ones are ignored.
     set-input-spans: func(id: string, spans: list<input-span>);
+    /// `set-input-spans` with labels: each chip can be drawn as its `label`
+    /// instead of its text. The input treats a labelled chip as one unit,
+    /// laid out at the label's width; copying it copies its text. Replaces
+    /// the chips set before, by either function.
+    set-input-chips: func(id: string, chips: list<input-chip>);
     copy-to-clipboard: func(text: string);
     open-url: func(url: string);
     /// Re-render all your views.
