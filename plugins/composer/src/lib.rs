@@ -81,8 +81,11 @@ struct Composer {
     /// Absolute paths of files known to exist (picked, dropped or found in
     /// the project's index), for drawing their mentions as chips.
     known_files: HashSet<String>,
+    /// New threads start in a new git worktree (the tick under a new
+    /// thread's composer). Kept as last chosen.
+    worktree: bool,
 }
-persist!(Composer { threads });
+persist!(Composer { threads, worktree });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
 /// use, not in `init`: the host only knows our manifest (so our keys) once
@@ -93,6 +96,42 @@ struct Keys {
     send: Vec<String>,
     queue: Vec<String>,
     newline: Vec<String>,
+    /// Switch the model, effort and permission mode in turn, and the
+    /// new-thread worktree tick: `Switch` names them.
+    switches: Vec<(Switch, Vec<String>)>,
+}
+
+/// What the composer's switching keys change (see [`Keys::switches`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Switch {
+    Model,
+    Effort,
+    Mode,
+    Worktree,
+}
+
+impl Switch {
+    const ALL: [Switch; 4] = [Switch::Mode, Switch::Model, Switch::Effort, Switch::Worktree];
+
+    /// Its key's id in the manifest.
+    fn key(self) -> &'static str {
+        match self {
+            Switch::Model => "next-model",
+            Switch::Effort => "next-effort",
+            Switch::Mode => "next-mode",
+            Switch::Worktree => "worktree",
+        }
+    }
+
+    /// What the hint line under a new thread's composer calls it.
+    fn hint(self) -> &'static str {
+        match self {
+            Switch::Model => "model",
+            Switch::Effort => "effort",
+            Switch::Mode => "mode",
+            Switch::Worktree => "worktree",
+        }
+    }
 }
 
 impl Keys {
@@ -102,6 +141,7 @@ impl Keys {
             send: host::keys_for("send"),
             queue: host::keys_for("queue"),
             newline: host::keys_for("newline"),
+            switches: Switch::ALL.iter().map(|s| (*s, host::keys_for(s.key()))).collect(),
         }
     }
 
@@ -114,11 +154,29 @@ impl Keys {
     /// What the input should hand over instead of handling: all three, and
     /// Enter, which inserts a newline when it isn't bound to anything.
     fn intercepted(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.send.iter().chain(&self.queue).chain(&self.newline).cloned().collect();
+        let mut keys: Vec<String> = self
+            .send
+            .iter()
+            .chain(&self.queue)
+            .chain(&self.newline)
+            .chain(self.switches.iter().flat_map(|(_, keys)| keys))
+            .cloned()
+            .collect();
         if !keys.iter().any(|k| k == "enter") {
             keys.push("enter".into());
         }
         keys
+    }
+
+    /// The switch `key` is bound to, if any.
+    fn switch(&self, key: &str) -> Option<Switch> {
+        self.switches.iter().find(|(_, keys)| keys.iter().any(|k| k == key)).map(|(s, _)| *s)
+    }
+
+    /// The first key bound to `switch`, as macOS shows it.
+    fn label(&self, switch: Switch) -> Option<String> {
+        let keys = &self.switches.iter().find(|(s, _)| *s == switch)?.1;
+        keys.first().map(|k| util::pretty_keys(k))
     }
 }
 
@@ -250,6 +308,10 @@ impl Plugin for Composer {
             .key("send", "Send (steers while Claude works)", &["enter"])
             .key("queue", "Queue until Claude is done", &["cmd-enter"])
             .key("newline", "New line", &["shift-enter", "alt-enter"])
+            .key("next-mode", "Next permission mode", &["shift-tab"])
+            .key("next-model", "Next model", &["alt-p"])
+            .key("next-effort", "Next effort level", &["alt-t"])
+            .key("worktree", "New thread: start in a new git worktree (on or off)", &["alt-w"])
             // Sends, queues and switches modes. Built-ins have it without
             // asking; declared so the manifest says what it does.
             .capability("threads")
@@ -400,6 +462,10 @@ impl Composer {
                     self.keys.ensure();
                     // A completion popup takes its keys (Enter accepts) first.
                     let popup = self.threads.get(thread).is_some_and(|st| st.completion.is_some());
+                    if let Some(switch) = self.keys.switch(&key).filter(|_| !popup) {
+                        self.switch(thread, switch);
+                        return;
+                    }
                     let action = if popup && COMPLETION_KEYS.contains(&key.as_str()) {
                         None
                     } else if self.keys.queue.contains(&key) {
@@ -541,6 +607,10 @@ impl Composer {
                 self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
             }
             "close-menu" => self.menu = None,
+            "worktree" => {
+                self.worktree = !self.worktree;
+                host::focus_input(&input_id(arg));
+            }
             "model" => {
                 if let Some((thread, _)) = self.menu.take() {
                     let model = (!arg.is_empty() && arg != "default").then_some(arg);
@@ -594,6 +664,45 @@ impl Composer {
         }
     }
 
+    /// A switching key: the next model, effort level or permission mode,
+    /// or the worktree tick (only where it shows).
+    fn switch(&mut self, thread: &str, switch: Switch) {
+        let Some(info) = host::thread(thread) else { return };
+        let models = host::models();
+        match switch {
+            Switch::Model => {
+                let (current, _) = model_name(&info, &models);
+                let list = latest_models(&models, current.as_deref());
+                let at = list.iter().position(|m| current.as_deref() == Some(model_id(m).as_str()));
+                if let Some(next) = list.get(at.map_or(0, |i| (i + 1) % list.len())) {
+                    host::set_model(thread, Some(&model_id(next)));
+                    pin_effort(thread);
+                }
+            }
+            Switch::Effort => {
+                let levels = effort_levels(&info, &models);
+                let current = pinned_effort(&info, &models);
+                let at = levels.iter().position(|l| current.as_deref() == Some(l.as_str()));
+                if let Some(next) = levels.get(at.map_or(0, |i| (i + 1) % levels.len())) {
+                    host::set_effort(thread, Some(next));
+                }
+            }
+            // Full access isn't in the cycle (as in Claude Code): it's picked
+            // from the menu on purpose, never landed on by pressing again.
+            Switch::Mode => {
+                let cycle: Vec<PermissionMode> =
+                    MODES.iter().map(|(m, _, _)| *m).filter(|m| *m != PermissionMode::FullAccess).collect();
+                let at = cycle.iter().position(|m| *m == info.mode);
+                host::set_mode(thread, cycle[at.map_or(0, |i| (i + 1) % cycle.len())]);
+            }
+            Switch::Worktree => {
+                if is_fresh(&info) && can_use_worktree(&info) {
+                    self.worktree = !self.worktree;
+                }
+            }
+        }
+    }
+
     fn on_key(&mut self, thread: &str, key: &str) {
         let st = self.threads.entry(thread.to_owned()).or_default();
         let Some(c) = st.completion.as_mut() else {
@@ -628,6 +737,15 @@ impl Composer {
         }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
+        // The tick: the thread moves into a worktree named after the message
+        // first (the message waits until git has made it).
+        if self.worktree
+            && let Some(info) = host::thread(thread)
+            && can_use_worktree(&info)
+            && let Err(err) = host::move_to_new_worktree(thread, &text)
+        {
+            host::log(&format!("couldn't start in a worktree: {err}"));
+        }
         for context in mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)) {
             text.push_str("\n\n");
             text.push_str(&context);
@@ -1118,6 +1236,8 @@ impl Composer {
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
         let running = info.status == ThreadStatus::Running;
         let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
+        let fresh = is_fresh(info);
+        let worktree_ok = fresh && can_use_worktree(info);
 
         // The composer's own keys (send, queue, newline, as bound), plus the
         // popup's or the menu's while one is open.
@@ -1233,6 +1353,7 @@ impl Composer {
                 // Short and worth reading whole (Full access is a warning).
                 .flex_none(),
             )
+            .when(worktree_ok, |d| d.child(worktree_tick(thread, self.worktree, tight, self.keys.label(Switch::Worktree))))
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| d.child(cache_indicator(c)))
             .when_some(info.context.as_ref(), |d, usage| {
@@ -1282,6 +1403,31 @@ impl Composer {
                     .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c))),
             )
             .child(card)
+            // A new thread: what the keys do, so nothing needs the mouse.
+            .when(fresh, |d| d.child(self.key_hints(worktree_ok)))
+    }
+
+    /// "↩ send · ⇧⇥ mode · ⌥P model · ⌥T effort · ⌥W worktree", as bound.
+    fn key_hints(&self, worktree: bool) -> El {
+        let mut hints: Vec<String> = Vec::new();
+        if let Some(send) = self.keys.send.first() {
+            hints.push(format!("{} send", util::pretty_keys(send)));
+        }
+        for switch in Switch::ALL {
+            if switch == Switch::Worktree && !worktree {
+                continue;
+            }
+            if let Some(key) = self.keys.label(switch) {
+                hints.push(format!("{key} {}", switch.hint()));
+            }
+        }
+        div()
+            .pt(8.)
+            .flex_row()
+            .justify_center()
+            .text_xs()
+            .text_color("text-faint")
+            .child(hints.join("  ·  "))
     }
 
     fn model_menu(&self, info: &ThreadInfo) -> El {
@@ -1914,6 +2060,52 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
         return Some(DEFAULT_EFFORT.to_owned());
     }
     levels.last().cloned()
+}
+
+/// A thread that hasn't started: nothing sent, nothing waiting.
+fn is_fresh(info: &ThreadInfo) -> bool {
+    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+}
+
+/// The thread could move into a new worktree: it hasn't started, and it's
+/// in a git repository's main checkout (not in a worktree already).
+fn can_use_worktree(info: &ThreadInfo) -> bool {
+    is_fresh(info) && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
+}
+
+/// The new-thread tick: start in a new git worktree, named after the
+/// message.
+fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El {
+    let key = key.map(|k| format!(" ({k})")).unwrap_or_default();
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(6.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color(if on { "text" } else { "text-muted" })
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip(format!(
+            "Start this thread in a new git worktree, on a branch named after your message{key}"
+        ))
+        .on_click(action("worktree", thread))
+        .child(
+            div()
+                .size(14.)
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(4.)
+                .border_1()
+                .when(on, |d| d.bg("accent").border_color("accent"))
+                .when(!on, |d| d.border_color("border-strong"))
+                .when(on, |d| d.child(icon("check").size(10.).text_color("app-bg"))),
+        )
+        .when(!tight, |d| d.child("Worktree"))
 }
 
 /// Store the pinned effort on the thread, so the CLI never picks its own.

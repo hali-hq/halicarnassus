@@ -1231,6 +1231,16 @@ interface host {
     /// Errors if `cwd` isn't in a git repository, the name won't do as a
     /// branch, or the folder exists.
     new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
+    /// Before a thread's first message: move it into a new git worktree of
+    /// its repository, named after `text` (e.g. the message about to be sent:
+    /// its first few words, made clear of existing branches and folders), at
+    /// `<main checkout>/.claude/worktrees/<name>` on a new branch from the
+    /// main checkout's HEAD. Git runs in the background; messages sent
+    /// meanwhile wait (queued in `outbox`) and go out once it's done. If git
+    /// fails, the thread stays where it was and says why. Returns the
+    /// worktree's folder. Errors if the thread has started already or isn't
+    /// in a git repository.
+    move-to-new-worktree: func(thread: string, text: string) -> result<string, string>;
     /// `send`, `queue-message`, `send-queued`, `answer-permission`,
     /// `answer-question` and `set-mode` (except to `ask` or `plan`) need the
     /// "threads" capability. Without it they do nothing, log why, and ask the

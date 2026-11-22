@@ -2283,7 +2283,8 @@ impl Tiling {
         let thread = pane.show.strip_prefix("thread:");
         let title = match thread {
             // A conversation's header: title, status, model…
-            Some(thread) => div().flex_1().min_w_0().h_full().child(mount(
+            // It may take two lines in a narrow pane: the row grows to fit.
+            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().child(mount(
                 Ref::panel(HEADER),
                 format!("pane-{id}/header"),
                 if thread.is_empty() { "{}".to_owned() } else { props(&[("thread", thread)]) },
@@ -2312,7 +2313,7 @@ impl Tiling {
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
         let row = div()
-            .h(height)
+            .min_h(height)
             .flex_none()
             .flex_row()
             .items_center()

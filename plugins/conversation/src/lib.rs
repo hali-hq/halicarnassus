@@ -77,11 +77,29 @@ impl Plugin for Conversation {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
         match view.surface.as_str() {
-            "header" => self.header(thread.as_deref()),
+            "header" => self.header(thread.as_deref(), view.width),
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
             "thread" => {
                 let composer_props = thread.as_deref().map_or_else(|| "{}".to_owned(), |t| props(&[("thread", t)]));
+                let composer = mount(Ref::panel("hal.composer/composer"), "composer", composer_props);
+                // A thread that hasn't started: the composer in the middle,
+                // under the greeting. It moves down once there's a message.
+                let fresh = thread.as_deref().and_then(host::thread).filter(|info| {
+                    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+                });
+                if let Some(info) = fresh {
+                    return div()
+                        .size_full()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(20.)
+                        .px(24.)
+                        .pb(48.)
+                        .child(greeting(Some(&info)))
+                        .child(div().w_full().max_w(760.).child(composer));
+                }
                 let body = match &thread {
                     Some(thread) => self.transcript(thread),
                     None => empty_state(None),
@@ -90,11 +108,7 @@ impl Plugin for Conversation {
                     .size_full()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(body))
-                    .child(div().flex_none().child(mount(
-                        Ref::panel("hal.composer/composer"),
-                        "composer",
-                        composer_props,
-                    )))
+                    .child(div().flex_none().child(composer))
             }
             _ => match thread {
                 Some(thread) => self.transcript(&thread),
@@ -1101,17 +1115,19 @@ fn notice(text: String, error: bool) -> El {
 }
 
 fn empty_state(thread: Option<ThreadInfo>) -> El {
-    let subtitle = match &thread {
+    div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
+}
+
+/// "Let's build", and where.
+fn greeting(thread: Option<&ThreadInfo>) -> El {
+    let subtitle = match thread {
         Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
         None => "Open a folder to start a thread".to_owned(),
     };
     div()
-        .size_full()
         .flex_col()
         .items_center()
-        .justify_center()
         .gap(8.)
-        .px(24.)
         .child(
             div()
                 .size(40.)
@@ -1131,7 +1147,7 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
 impl Conversation {
     /// Title, project and status. The model, session and cost live in a
     /// "session details" popover: the info button or a right-click opens it.
-    fn header(&self, thread: Option<&str>) -> El {
+    fn header(&self, thread: Option<&str>, width: f32) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
             return row;
@@ -1150,32 +1166,46 @@ impl Conversation {
                     .when(open, |d| d.bg("surface-hover").text_color("text")),
             )
             .when(open, |d| d.child(session_details(&info)));
+        // The project it's in: a worktree's thread is in its main checkout's.
+        let project = host::projects()
+            .into_iter()
+            .find(|p| p.threads.contains(&info.id))
+            .map_or_else(|| project_name(&info.cwd), |p| p.name);
+        let location = host::thread_location(&info.id);
+        // Too long for one line (a rough measure: the view only learns its
+        // width after a frame)? The chip goes on a second line rather than
+        // squeezing the title out; the pane's header grows to fit.
+        let branch_len = location.as_ref().and_then(|l| l.branch.as_ref().or(l.commit.as_ref())).map_or(0, |b| b.chars().count());
+        let needs = 7.5 * title.chars().count() as f32 + 6.5 * (project.chars().count() + branch_len) as f32 + 110.;
+        let place = place_chip(&project, location.as_ref(), &info.cwd);
+        let title = div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title);
+        if width > 0. && needs > width {
+            let first = div()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(12.)
+                .child(title)
+                .when(info.needs_input, |d| {
+                    d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+                })
+                .when(running && !info.needs_input, |d| d.child(spinner()))
+                .child(div().flex_1())
+                .child(trigger);
+            return div()
+                .w_full()
+                .flex_col()
+                .justify_center()
+                .gap(2.)
+                .py(4.)
+                .on_right_click(toggle)
+                .child(first)
+                .child(div().flex_row().min_w_0().child(place));
+        }
         row.on_right_click(toggle)
-            .child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
-            .child(
-                div()
-                    .flex_none()
-                    .px(6.)
-                    .py(2.)
-                    .rounded(6.)
-                    .bg("surface")
-                    .border_1()
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-muted")
-                    .tooltip(info.cwd.clone())
-                    .child(
-                        // The project it's in: a worktree's thread is in its
-                        // main checkout's (the branch chip says which worktree).
-                        host::projects()
-                            .into_iter()
-                            .find(|p| p.threads.contains(&info.id))
-                            .map_or_else(|| project_name(&info.cwd), |p| p.name),
-                    ),
-            )
-            .when_some(host::thread_location(&info.id).and_then(|loc| branch_chip(&loc, &info.cwd)), |d, chip| {
-                d.child(chip)
-            })
+            // The title keeps some room; the chip gives way first.
+            .child(title)
+            .child(place)
             .when(info.needs_input, |d| {
                 d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
             })
@@ -1502,40 +1532,50 @@ fn parse_other_input(id: &str) -> Option<(String, usize)> {
     Some((slot.to_owned(), qi.parse().ok()?))
 }
 
-/// The branch the thread is working on, beside the project chip: accented
-/// in a linked worktree, so it's plain which checkout Claude is changing.
-/// `None` outside git.
-fn branch_chip(loc: &WorkLocation, cwd: &str) -> Option<El> {
-    let label = loc.branch.clone().or_else(|| loc.commit.clone())?;
-    let mut tip = format!("Working in {}", loc.dir);
-    if loc.worktree {
-        tip.push_str("\nA linked git worktree");
+/// Where the thread works, beside its title: the project and the branch
+/// (accented in a linked worktree, so it's plain which checkout Claude is
+/// changing). It truncates rather than push the title out; the header
+/// moves it to a line of its own when the two don't fit.
+fn place_chip(project: &str, loc: Option<&WorkLocation>, cwd: &str) -> El {
+    let branch = loc.and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
+    let worktree = loc.is_some_and(|l| l.worktree);
+    let mut tip = format!("{project}\nWorking in {}", loc.map_or(cwd, |l| l.dir.as_str()));
+    if let Some(loc) = loc {
+        if loc.worktree {
+            tip.push_str("\nA linked git worktree");
+        }
+        if let (None, Some(commit)) = (&loc.branch, &loc.commit) {
+            tip.push_str(&format!("\nDetached HEAD at {commit}"));
+        }
+        if loc.dir != cwd {
+            tip.push_str(&format!("\nMoved there from {cwd}"));
+        }
     }
-    if loc.branch.is_none() {
-        tip.push_str("\nDetached HEAD");
-    }
-    if loc.dir != cwd {
-        tip.push_str(&format!("\nMoved there from {cwd}"));
-    }
-    Some(
-        div()
-            .flex_none()
-            .min_w_0()
-            .max_w(220.)
-            .flex_row()
-            .items_center()
-            .gap(4.)
-            .px(6.)
-            .py(2.)
-            .rounded(6.)
-            .border_1()
-            .text_xs()
-            .when(loc.worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
-            .when(!loc.worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
-            .tooltip(tip)
-            .child(icon("git-branch").size(11.))
-            .child(div().min_w_0().truncate().child(label)),
-    )
+    div()
+        .min_w_0()
+        .max_w(320.)
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .border_1()
+        .text_xs()
+        .when(worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
+        .when(!worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
+        .tooltip(tip)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(branch.is_some(), |d| d.text_color("text-muted"))
+                .child(project.to_owned()),
+        )
+        .when_some(branch, |d, branch| {
+            d.child(icon("git-branch").size(11.).flex_none())
+                .child(div().min_w_0().truncate().child(branch))
+        })
 }
 
 fn project_name(cwd: &str) -> String {

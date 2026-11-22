@@ -240,6 +240,21 @@ impl Host for HostState {
     fn open_folder(&mut self) {
         self.effects.push(Effect::OpenFolder);
     }
+    fn move_to_new_worktree(&mut self, thread: String, text: String) -> Result<String, String> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx).ok_or_else(|| format!("There's no thread {thread}."))?;
+        let t = entity.read(cx);
+        if !t.items.is_empty() || t.session_id.is_some() {
+            return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
+        }
+        let main = git::checkout(&t.cwd)
+            .and_then(|c| c.main)
+            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", t.cwd.display()))?;
+        let name = git::free_worktree_name(&main, &git::name_from(&text));
+        let path = git::worktree_path(&main, &name);
+        self.effects.push(Effect::MoveToWorktree { thread, name });
+        Ok(path.display().to_string())
+    }
     fn new_worktree_thread(&mut self, cwd: String, name: String, prompt: String) -> Result<String, String> {
         if !prompt.trim().is_empty() {
             self.drive_threads("send messages to Claude threads")?;

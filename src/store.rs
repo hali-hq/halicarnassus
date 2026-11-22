@@ -111,6 +111,10 @@ pub struct ThreadSnapshot {
     /// A fork whose first message starts a new session from `session_id`'s.
     #[serde(default)]
     pub fork_pending: bool,
+    /// Git was making the worktree the thread moved into when this was
+    /// saved: the folder it was in before (`cwd` is the worktree's).
+    #[serde(default)]
+    pub worktree_pending: Option<PathBuf>,
     pub items: Vec<Item>,
 }
 
@@ -141,6 +145,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub outbox: &'a [Outgoing],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_pending: Option<&'a Path>,
     pub items: &'a [Item],
 }
 
