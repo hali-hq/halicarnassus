@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795317438,
+  "description": "`hal thread wait <id>` exits with \"Halicarnassus closed the connection without replying\" (exit code 0) when the app restarts in place (`hal restart`, or `scripts/install.sh` from another thread). The thread it waited on keeps running through the restart, so the waiter wrongly looks finished. It happened on 2026-11-21 while coordinating three workers: two waits ended when the Triage thread installed `unique-ids`.\n\nFix: on a dropped connection, `hal` should reconnect to the socket (retrying for a while as the new process comes up) and resume waiting, the same for `--wait` on `thread new`/`send`. If it can't reconnect, exit **non-zero** with a clear message so callers don't treat it as done. Test with `HAL_RESTART_AT` (src/dev.rs). Matters for the orchestrator (T-kh0q), which waits on workers for long stretches.",
+  "id": "T-3siv",
+  "labels": [
+    "host",
+    "orchestrator"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "hal thread wait gives up when the app restarts in place",
+  "updated": 1795317438
+}
