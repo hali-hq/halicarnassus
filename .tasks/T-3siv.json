@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320221,
+      "by": "Paulius Imbrasas",
+      "text": "When the app starts waiting on a thread it tells hal (new 'resume' handshake; old binaries unaffected). If the connection drops, hal reconnects for up to 2 minutes and waits again for the rest of the limit, keeping the original reply's first line; if the app doesn't come back it exits 2 saying the thread may still be working. Covers thread wait and --wait on new/send. Tested across restarts on a test instance. src/bin/hal/main.rs, src/plugins/cli.rs, cli_thread.rs. Worker thread 1af248ea, branch hal-cli-fixes (362cc72), merged as ace2a7b. Live after the next install.",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795317438,
   "description": "`hal thread wait <id>` exits with \"Halicarnassus closed the connection without replying\" (exit code 0) when the app restarts in place (`hal restart`, or `scripts/install.sh` from another thread). The thread it waited on keeps running through the restart, so the waiter wrongly looks finished. It happened on 2026-11-21 while coordinating three workers: two waits ended when the Triage thread installed `unique-ids`.\n\nFix: on a dropped connection, `hal` should reconnect to the socket (retrying for a while as the new process comes up) and resume waiting, the same for `--wait` on `thread new`/`send`. If it can't reconnect, exit **non-zero** with a clear message so callers don't treat it as done. Test with `HAL_RESTART_AT` (src/dev.rs). Matters for the orchestrator (T-kh0q), which waits on workers for long stretches.",
   "id": "T-3siv",
@@ -9,7 +16,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "hal thread wait gives up when the app restarts in place",
-  "updated": 1795317438
+  "updated": 1795320221
 }
