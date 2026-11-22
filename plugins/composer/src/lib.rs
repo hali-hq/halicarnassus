@@ -686,9 +686,14 @@ impl Composer {
         let models = host::models();
         match switch {
             Switch::Model => {
-                let (current, _) = model_name(&info, &models);
+                let (current, label) = model_name(&info, &models);
                 let list = latest_models(&models, current.as_deref());
-                let at = list.iter().position(|m| current.as_deref() == Some(model_id(m).as_str()));
+                // Nothing picked yet: the default, known only by name ("Opus 5.5").
+                let family = |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
+                let at = match &current {
+                    Some(id) => list.iter().position(|m| model_id(m) == *id),
+                    None => list.iter().position(|m| !family(m).is_empty() && label.starts_with(&family(m))),
+                };
                 if let Some(next) = list.get(at.map_or(0, |i| (i + 1) % list.len())) {
                     host::set_model(thread, Some(&model_id(next)));
                     pin_effort(thread);
