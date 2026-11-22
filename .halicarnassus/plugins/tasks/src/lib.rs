@@ -689,12 +689,15 @@ impl Tasks {
         let Some((name, ..)) = DETAIL_KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
             return;
         };
+        // Back works on an issue that's gone too.
+        if *name == "back" {
+            return self.action("back");
+        }
         let Some(issue) = self.open.as_deref().and_then(|id| self.issue(id)) else {
             return;
         };
         let forward = name.ends_with("-next");
         let action = match name.split_once('-').map_or(*name, |(stem, _)| stem) {
-            "back" => "back".to_owned(),
             "next" => return self.step_issue(1),
             "prev" => return self.step_issue(-1),
             "status" => format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key()),

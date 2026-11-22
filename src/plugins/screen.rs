@@ -103,6 +103,14 @@ pub fn focused_itself(window: &Window, cx: &App) -> Option<(String, t::ViewInfo)
     Some((plugin, info.clone()))
 }
 
+/// `handle` got the keyboard: if it's a view's own, focus moves to that view.
+pub fn focus_owner(handle: &FocusHandle, cx: &mut App) {
+    let owner = cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
+    if owner.is_some() {
+        focus(owner, cx);
+    }
+}
+
 /// Whether `handle` was drawn in the last frame, by any view.
 pub fn is_drawn(handle: &FocusHandle, cx: &App) -> bool {
     cx.try_global::<Screen>().is_some_and(|s| s.focusables.values().any(|hs| hs.contains(handle)))

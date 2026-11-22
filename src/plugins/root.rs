@@ -72,6 +72,8 @@ impl Root {
         let focus_lost = cx.on_focus_lost(window, |_, window, cx| {
             if let Some(handle) = window.focus_lost_restore_target(cx) {
                 window.focus(&handle, cx);
+                // Not mid-draw: plugins hear about it.
+                cx.defer(move |cx| super::screen::focus_owner(&handle, cx));
             }
         });
         Root {
