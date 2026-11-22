@@ -84,7 +84,13 @@ pub fn checkout(dir: &Path) -> Option<Checkout> {
 /// `main` goes: `<main>/.claude/worktrees/<name>`, where Claude Code keeps
 /// its own.
 pub fn worktree_path(main: &Path, name: &str) -> PathBuf {
-    main.join(".claude").join("worktrees").join(name)
+    worktrees_folder(main).join(name)
+}
+
+/// The folder new worktrees of the repository with main checkout `main` go
+/// in (see [`worktree_path`]).
+pub fn worktrees_folder(main: &Path) -> PathBuf {
+    main.join(".claude").join("worktrees")
 }
 
 /// Whether `name` will do as a branch and a folder name: what
@@ -121,25 +127,39 @@ pub fn check_worktree_name(name: &str) -> Result<(), String> {
 
 /// A branch name made from the start of a message: its first few words,
 /// lowercase, joined by dashes ("Fix the sidebar's scroll jump" →
-/// "fix-the-sidebar-s-scroll"). "thread" if nothing's left.
+/// "fix-the-sidebars-scroll-jump"). "thread" if nothing's left.
 pub fn name_from(text: &str) -> String {
-    const MAX_WORDS: usize = 5;
-    const MAX_LEN: usize = 32;
+    slug(text, 5, 32).unwrap_or_else(|| "thread".to_owned())
+}
+
+/// A branch name made from a thread's title, all of it as far as it goes
+/// ("Compact Thread Before Cache Expiry" →
+/// "compact-thread-before-cache-expiry"). `None` if no word's left (a title
+/// in another script, say).
+pub fn name_from_title(title: &str) -> Option<String> {
+    slug(title, 6, 48)
+}
+
+/// Up to `max_words` ASCII words of `text`, lowercase, joined by dashes,
+/// within `max_len` bytes. Apostrophes join a word ("sidebar's" →
+/// "sidebars"); anything else not a letter or digit splits words.
+fn slug(text: &str, max_words: usize, max_len: usize) -> Option<String> {
     let mut name = String::new();
     let words = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '\'' | '’'))
+        .map(|w| w.replace(['\'', '’'], ""))
         .filter(|w| !w.is_empty())
-        .take(MAX_WORDS);
+        .take(max_words);
     for word in words {
-        if !name.is_empty() && name.len() + 1 + word.len() > MAX_LEN {
+        if !name.is_empty() && name.len() + 1 + word.len() > max_len {
             break;
         }
         if !name.is_empty() {
             name.push('-');
         }
-        name.extend(word.chars().take(MAX_LEN).map(|c| c.to_ascii_lowercase()));
+        name.extend(word.chars().take(max_len).map(|c| c.to_ascii_lowercase()));
     }
-    if name.is_empty() { "thread".to_owned() } else { name }
+    (!name.is_empty()).then_some(name)
 }
 
 /// Whether the repository with main checkout `main` has a branch `name`
@@ -352,10 +372,22 @@ mod tests {
 
     #[test]
     fn names_from_messages() {
-        assert_eq!(name_from("Fix the sidebar's scroll jump, please"), "fix-the-sidebar-s-scroll");
+        assert_eq!(name_from("Fix the sidebar's scroll jump, please"), "fix-the-sidebars-scroll-jump");
+        assert_eq!(name_from("Let’s go"), "lets-go");
+        assert_eq!(name_from("' ' '"), "thread");
         assert_eq!(name_from("  ✨ "), "thread");
         assert_eq!(name_from("Supercalifragilisticexpialidocious-and-more words"), "supercalifragilisticexpialidocio");
         assert!(check_worktree_name(&name_from("a/b: c?")).is_ok());
+        assert_eq!(
+            name_from_title("Compact Thread Before Cache Expiry").as_deref(),
+            Some("compact-thread-before-cache-expiry")
+        );
+        assert_eq!(
+            name_from_title("Name new worktrees from the generated thread title").as_deref(),
+            Some("name-new-worktrees-from-the-generated")
+        );
+        assert_eq!(name_from_title("Fix T-llbb: don't wait").as_deref(), Some("fix-t-llbb-dont-wait"));
+        assert_eq!(name_from_title("Тема"), None);
 
         let (_tmp, main) = repo();
         assert_eq!(free_worktree_name(&main, "main"), "main-2");

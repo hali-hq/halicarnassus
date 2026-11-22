@@ -757,15 +757,6 @@ impl Composer {
         }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
-        // The tick: the thread moves into a worktree named after the message
-        // first (the message waits until git has made it).
-        if self.worktree
-            && let Some(info) = host::thread(thread)
-            && can_use_worktree(&info)
-            && let Err(err) = host::move_to_new_worktree(thread, &text)
-        {
-            host::log(&format!("couldn't start in a worktree: {err}"));
-        }
         let mut contexts: Vec<String> =
             mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)).collect();
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
@@ -773,6 +764,16 @@ impl Composer {
         for context in contexts {
             text.push_str("\n\n");
             text.push_str(&context);
+        }
+        // The tick: the thread moves into a worktree named after its title
+        // first, which is made from the message as Claude reads it, mentions
+        // included (the message waits until the title is in and git is done).
+        if self.worktree
+            && let Some(info) = host::thread(thread)
+            && can_use_worktree(&info)
+            && let Err(err) = host::move_to_new_worktree(thread, &text)
+        {
+            host::log(&format!("couldn't start in a worktree: {err}"));
         }
         let attachments: Vec<Attachment> = st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
         st.cursor = 0;
@@ -2250,7 +2251,7 @@ fn can_use_worktree(info: &ThreadInfo) -> bool {
 }
 
 /// The new-thread tick: start in a new git worktree, named after the
-/// message.
+/// thread's title.
 fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El {
     let key = key.map(|k| format!(" ({k})")).unwrap_or_default();
     div()
@@ -2265,7 +2266,7 @@ fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El
         .text_color(if on { "text" } else { "text-muted" })
         .hover(|s| s.bg("surface-hover").text_color("text"))
         .tooltip(format!(
-            "Start this thread in a new git worktree, on a branch named after your message{key}"
+            "Start this thread in a new git worktree, on a branch named after the thread's title{key}"
         ))
         .on_click(action("worktree", thread))
         .child(
