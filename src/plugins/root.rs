@@ -653,6 +653,7 @@ impl Render for Root {
         });
         let viewport = window.viewport_size();
         div()
+            .key_context(super::keys::ROOT_CONTEXT)
             .relative()
             .size_full()
             .bg(theme::app_bg())

@@ -792,6 +792,7 @@ fn swap_in(
             // The new build sets its own (in `init`, applied below).
             entry.runtime_theme.clear();
             entry.view_keys.clear();
+            entry.scoped_commands.clear();
             entry.mentions.clear();
             entry.extensions.clear();
         }

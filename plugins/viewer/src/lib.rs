@@ -13,7 +13,7 @@
 //! session state, so they survive reloads and crashes.
 //!
 //! Go to line and Find are per pane: their input ids carry the view id, so
-//! two panes never share them. Go to line shows on ctrl-G and hides again
+//! two panes never share them. Go to line shows on ⌘L and hides again
 //! on Enter or Escape; Find (⌘F) stays until Escape, and Enter / ⇧Enter (or
 //! ⌘G / ⌘⇧G anywhere) go to the next and previous matching line. Either way
 //! Escape hands the keyboard back to the file. The search itself runs on the
@@ -53,6 +53,18 @@ const FIND_POLL_MS: u32 = 150;
 /// count are redrawn, for files that grow.
 const REFRESH: &str = "refresh";
 const REFRESH_MS: u32 = 1000;
+
+/// Every command; all belong to file panes (`scope-commands`).
+const COMMANDS: [&str; 8] = [
+    "go-to-line",
+    "find",
+    "language",
+    "find-next",
+    "find-previous",
+    "mention",
+    "copy-path",
+    "open-default",
+];
 
 /// The keys inside a file, as (`file-view-keys` action, title, defaults).
 const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
@@ -141,7 +153,7 @@ impl Plugin for Viewer {
             .description("Shows text files of any size, read-only: sources, logs, data")
             .panel("file", "File")
             .viewer(Ref::FILE, "file")
-            .command("go-to-line", "Viewer: Go to line…", Some("ctrl-g"))
+            .command("go-to-line", "Viewer: Go to line…", Some("cmd-l"))
             .command("find", "Viewer: Find…", Some("cmd-f"))
             .command("language", "Viewer: Set the language…", None)
             .command("find-next", "Viewer: Next match", Some("cmd-g"))
@@ -168,6 +180,10 @@ impl Plugin for Viewer {
 
     fn init(&mut self, _previous: Option<String>) {
         self.files = session::load(FILES_KEY).unwrap_or_default();
+        // The commands are about the file in front of you: their keys work
+        // in file panes, and there win over the same keys elsewhere (⌘L
+        // focuses the composer anywhere else).
+        host::scope_commands(&COMMANDS.map(str::to_owned));
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {

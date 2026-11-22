@@ -554,7 +554,9 @@ Rules:
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
   Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
-  palette.
+  palette. A command about what a pane of yours shows (Go to line, Find) should
+  belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
+  one of your views has the keyboard, and win there over the same keys elsewhere.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read
   with `host::keys_for(name)` (re-read on `HostEvent::KeybindingsChanged`), so it's rebindable too.
