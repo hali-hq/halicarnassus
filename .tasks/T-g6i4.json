@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795380439,
+      "by": "Paulius Imbrasas",
+      "text": "Done in the host: where dividers of several splits meet, one handle drags them all (upright ones follow x, the rest y). Geometry in src/plugins/dividers.rs, wiring in src/plugins/view.rs (build_split, junction_handles). Branch what-would-you-recommend-picking, commit 6ed2850. WIT unchanged.",
+      "thread": "Resize drag at pane junctions"
+    }
+  ],
   "created": 1795310496,
   "description": "Dragging the point where several panes meet (like the corner of 3 panes) should resize all of them, in both directions.",
   "id": "T-g6i4",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Drag where panes meet to resize in every direction",
-  "updated": 1795318980
+  "updated": 1795380439
 }
