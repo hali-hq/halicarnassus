@@ -2,8 +2,11 @@
 //! in `SKILL`). Issue edits go to the caller's checkout, so they're committed
 //! with its branch; claims go to the main checkout, so everyone sees them now.
 
-use hal_sdk::{Caller, host};
+use std::collections::BTreeMap;
 
+use hal_sdk::{Caller, host, json::Value};
+
+use crate::deps;
 use crate::store::{self, Claim, Comment, Issue, Place, Status};
 
 pub const SKILL_DESCRIPTION: &str = "Use when the user mentions a task or issue id like T-k3f9, \
@@ -18,8 +21,9 @@ records who did what, and handles claims and screenshots.
 
 ## Methods
 
-- `hal call tasks list [--all] [--status <s>] [--label <l>]`: open issues (add `--all` for
-  done and canceled ones too).
+- `hal call tasks list [--all] [--status <s>] [--label <l>] [--ready] [--json]`: open issues
+  (add `--all` for done and canceled ones too). `--ready`: only issues ready to pick up (see
+  below), most urgent first, then oldest. `--json`: for programs, see below.
 - `hal call tasks show <id>`: everything about one issue, comments included. Attached
   screenshots are listed as absolute paths: read them with the Read tool to see them.
 - `hal call tasks claim <id>`: say you're working on it. Do this first when you pick one up.
@@ -29,18 +33,40 @@ records who did what, and handles claims and screenshots.
 - `hal call tasks done <id> "<closing comment>" [--screenshot] [--file <path>]…`: finish it.
   Say what changed and where (branch, commit).
 - `hal call tasks create "<title>" [--description "<markdown>"] [--priority urgent|high|medium|low]
-  [--label <l>]… [--status backlog|todo]`: file a new issue. Prints its id.
+  [--label <l>]… [--status backlog|todo] [--blocked-by <id>]…`: file a new issue. Prints its id.
 - `hal call tasks edit <id> [--title …] [--description …] [--priority …] [--label <l>]…
-  [--unlabel <l>]…`
+  [--unlabel <l>]… [--blocked-by <id>]… [--unblock <id>]…`: `--blocked-by` makes the issue
+  wait for another one; `--unblock` stops it waiting. Both take several ids too
+  (`--blocked-by T-aaaa,T-bbbb`).
 - `hal call tasks status <id> backlog|todo|in-progress|done|canceled`
 - `hal call tasks init`: start a tracker in this repo (makes `.tasks/`).
 
 Statuses: backlog, todo, in-progress, done, canceled. Priorities follow Linear: urgent, high,
 medium, low, or none.
 
+## Blockers and ready work
+
+An issue can be blocked by others: it waits until each of them is done or canceled (canceled
+counts, since that work won't happen; `show` still names it, so check the issue still makes
+sense). A blocker that's missing from `.tasks/` (deleted, or only on another branch) keeps
+blocking until it's back or removed with `--unblock`. `--blocked-by` refuses ids that don't
+exist, the issue itself, and links that would make a loop. `show` lists what an issue is
+blocked by and what it blocks; `list` marks issues still waiting.
+
+An issue is **ready** when it's todo, nobody has claimed it, and all its blockers are done or
+canceled. `list --ready` lists those. When you're looking for something to do, take the first.
+
+`list --json` prints one JSON object, `{"issues": [...], "errors": [...]}`, with the same
+filters. Each issue has `id`, `title`, `status` (as in its file: an open issue with a claim is
+still `todo` there), `priority` (0 none, 1 urgent … 4 low), `labels`, `blocked-by` (every
+blocker), `open-blockers` (those still holding it up), `ready`, `claim` (`null`, or
+`{"thread", "at", "finished"}`; `finished` means done on a branch that isn't merged yet),
+`created` and `updated` (Unix seconds). `errors` lists issue files that couldn't be read.
+
 ## Working on an issue
 
-1. `show` it, then `claim` it.
+1. `show` it, then `claim` it. If it's still blocked by open issues, ask the user before
+   starting it.
 2. Do the work. Use `comment` for anything worth keeping (decisions, a blocker, a screenshot
    of the result when the user asks for one or the change is visual).
 3. `done` with a closing comment, then commit the `.tasks/` change with the work. In a worktree
@@ -56,7 +82,7 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const SWITCHES: &[&str] = &["all", "screenshot"];
+const SWITCHES: &[&str] = &["all", "screenshot", "ready", "json"];
 
 impl Args {
     fn parse(args: Vec<String>) -> Result<Args, String> {
@@ -89,6 +115,10 @@ impl Args {
     fn arg(&self, i: usize, what: &str) -> Result<&str, String> {
         self.positional.get(i).map(String::as_str).ok_or_else(|| format!("Missing {what}."))
     }
+    /// The issue id, the first argument, as stored (`t-K3F9` → `T-k3f9`).
+    fn id(&self) -> Result<String, String> {
+        self.arg(0, "the issue id").map(store::normalize_id)
+    }
 }
 
 pub fn author(caller: &Caller) -> String {
@@ -120,7 +150,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
     match method {
         "list" | "ls" => list(&place, &args),
         "show" => {
-            let issue = store::load(&dir, args.arg(0, "the issue id")?)?;
+            let issue = store::load(&dir, &args.id()?)?;
             Ok(show(&place, &issue))
         }
         "create" | "new" => {
@@ -129,7 +159,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                 return Err("Give it a title: hal call tasks create \"<title>\"".into());
             }
             let mut issue = Issue::new(store::new_id(&dir), title.trim().to_owned());
-            apply_edits(&mut issue, &args)?;
+            apply_edits(&mut issue, &args, &dir)?;
             if let Some(s) = args.get("status") {
                 issue.status = Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))?;
             }
@@ -137,14 +167,14 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
             Ok(format!("Created {}: {}", issue.id, issue.title))
         }
         "edit" => {
-            let mut issue = store::load(&dir, args.arg(0, "the issue id")?)?;
-            apply_edits(&mut issue, &args)?;
+            let mut issue = store::load(&dir, &args.id()?)?;
+            apply_edits(&mut issue, &args, &dir)?;
             issue.updated = host::now();
             store::save(&dir, &issue)?;
             Ok(format!("Updated {}.", issue.id))
         }
         "status" => {
-            let mut issue = store::load(&dir, args.arg(0, "the issue id")?)?;
+            let mut issue = store::load(&dir, &args.id()?)?;
             let s = args.arg(1, "the status")?;
             issue.status = Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))?;
             issue.updated = host::now();
@@ -155,7 +185,7 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
             Ok(format!("{} is {}.", issue.id, issue.status.title()))
         }
         "claim" => {
-            let id = args.arg(0, "the issue id")?;
+            let id = &args.id()?;
             let mut issue = store::load(&dir, id)?;
             let Some(thread) = caller.thread.clone() else {
                 return Err("Only a thread in the app can claim an issue.".into());
@@ -164,13 +194,13 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
             Ok(format!("Claimed {}.\n\n{}", issue.id, show(&place, &issue)))
         }
         "unclaim" => {
-            let id = args.arg(0, "the issue id")?;
+            let id = &args.id()?;
             store::load(&dir, id)?;
             unclaim(&place, id)?;
             Ok(format!("Unclaimed {id}."))
         }
         "comment" | "done" => {
-            let id = args.arg(0, "the issue id")?;
+            let id = &args.id()?;
             let text = args.positional[1..].join(" ");
             let mut issue = store::load(&dir, id)?;
             if text.trim().is_empty() && !args.has("screenshot") && args.all("file").is_empty() {
@@ -209,7 +239,18 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
     }
 }
 
-fn apply_edits(issue: &mut Issue, args: &Args) -> Result<(), String> {
+/// The edits `create` and `edit` share. On an error the caller saves nothing.
+fn apply_edits(issue: &mut Issue, args: &Args, dir: &str) -> Result<(), String> {
+    let block = deps::parse_ids(&args.all("blocked-by"));
+    if !block.is_empty() {
+        let (issues, _) = store::load_all(dir);
+        for id in &block {
+            deps::add(issue, id, &issues)?;
+        }
+    }
+    for id in deps::parse_ids(&args.all("unblock")) {
+        deps::remove(issue, &id)?;
+    }
     if let Some(t) = args.get("title") {
         issue.title = t.trim().to_owned();
     }
@@ -299,13 +340,24 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
     let claims = store::load_claims(place);
     let want_status = args.get("status").map(|s| Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))).transpose()?;
     let label = args.get("label");
+    let only_ready = args.has("ready");
     let mut rows: Vec<(Status, &Issue)> = issues
         .iter()
         .map(|i| (shown_status(i, claims.get(&i.id)), i))
         .filter(|(s, _)| want_status.map_or(args.has("all") || !s.closed(), |w| *s == w))
         .filter(|(_, i)| label.is_none_or(|l| i.labels.iter().any(|x| x == l)))
+        .filter(|(_, i)| !only_ready || deps::ready(i, &issues, claims.contains_key(&i.id)))
         .collect();
-    rows.sort_by_key(|(s, i)| (*s, if i.priority == 0 { 5 } else { i.priority }));
+    let rank = |i: &Issue| if i.priority == 0 { 5 } else { i.priority };
+    if only_ready {
+        // The order work is handed out in: most urgent first, then oldest.
+        rows.sort_by_key(|(_, i)| (rank(i), i.created));
+    } else {
+        rows.sort_by_key(|(s, i)| (*s, rank(i)));
+    }
+    if args.has("json") {
+        return Ok(list_json(&rows, &issues, &claims, &errors));
+    }
     let mut out = String::new();
     for (status, issue) in &rows {
         out.push_str(&format!(
@@ -318,6 +370,10 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
         if !issue.labels.is_empty() {
             out.push_str(&format!("  [{}]", issue.labels.join(", ")));
         }
+        let waiting = deps::open_blockers(issue, &issues);
+        if !waiting.is_empty() && !issue.status.closed() {
+            out.push_str(&format!("  (blocked by {})", waiting.join(", ")));
+        }
         if let Some(c) = claims.get(&issue.id).filter(|_| !issue.status.closed()) {
             let what = if c.finished { "done on its branch by" } else { "claimed by" };
             out.push_str(&format!("  ({what} thread:{})", c.thread));
@@ -325,12 +381,51 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
         out.push('\n');
     }
     if rows.is_empty() {
-        out.push_str("No issues match.\n");
+        out.push_str(if only_ready { "Nothing is ready: every todo issue is claimed or still waiting for a blocker.\n" } else { "No issues match.\n" });
     }
     for e in errors {
         out.push_str(&format!("! {e}\n"));
     }
     Ok(out.trim_end().to_owned())
+}
+
+/// `list --json`: `{"issues": [...], "errors": [...]}`, described in `SKILL`.
+fn list_json(rows: &[(Status, &Issue)], issues: &[Issue], claims: &BTreeMap<String, Claim>, errors: &[String]) -> String {
+    let s = |v: &str| Value::String(v.to_owned());
+    let n = |v: u64| Value::Number(v as f64);
+    let strings = |v: &[String]| Value::Array(v.iter().map(|x| s(x)).collect());
+    let rows = rows
+        .iter()
+        .map(|(_, issue)| {
+            let claim = claims.get(&issue.id);
+            let claim_json = claim.map_or(Value::Null, |c| {
+                Value::Object(BTreeMap::from([
+                    ("thread".to_owned(), s(&c.thread)),
+                    ("at".to_owned(), n(c.at)),
+                    ("finished".to_owned(), Value::Bool(c.finished)),
+                ]))
+            });
+            let open: Vec<String> = deps::open_blockers(issue, issues).into_iter().map(str::to_owned).collect();
+            Value::Object(BTreeMap::from([
+                ("id".to_owned(), s(&issue.id)),
+                ("title".to_owned(), s(&issue.title)),
+                ("status".to_owned(), s(issue.status.key())),
+                ("priority".to_owned(), n(u64::from(issue.priority))),
+                ("labels".to_owned(), strings(&issue.labels)),
+                ("blocked-by".to_owned(), strings(&issue.blocked_by)),
+                ("open-blockers".to_owned(), strings(&open)),
+                ("ready".to_owned(), Value::Bool(deps::ready(issue, issues, claim.is_some()))),
+                ("claim".to_owned(), claim_json),
+                ("created".to_owned(), n(issue.created)),
+                ("updated".to_owned(), n(issue.updated)),
+            ]))
+        })
+        .collect();
+    Value::Object(BTreeMap::from([
+        ("issues".to_owned(), Value::Array(rows)),
+        ("errors".to_owned(), strings(errors)),
+    ]))
+    .to_string()
 }
 
 pub fn show(place: &Place, issue: &Issue) -> String {
@@ -354,6 +449,7 @@ pub fn show(place: &Place, issue: &Issue) -> String {
         }
     }
     out.push_str(&format!("File: {}/{}.json\n", place.tasks(), issue.id));
+    out.push_str(&dependencies(place, issue, &claims));
     if !issue.description.trim().is_empty() {
         out.push_str(&format!("\n{}\n", issue.description.trim()));
     }
@@ -370,6 +466,53 @@ pub fn show(place: &Place, issue: &Issue) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+/// `show`'s blocker lines: what the issue waits for, what waits for it, and
+/// whether it's ready. Empty when it has neither.
+fn dependencies(place: &Place, issue: &Issue, claims: &BTreeMap<String, Claim>) -> String {
+    let (issues, _) = store::load_all(&place.tasks());
+    let blocks = deps::blocks(&issues, &issue.id);
+    if issue.blocked_by.is_empty() && blocks.is_empty() {
+        return String::new();
+    }
+    let line = |other: &Issue| {
+        format!("- {}: {} ({})\n", other.id, other.title, shown_status(other, claims.get(&other.id)).title())
+    };
+    let mut out = String::new();
+    if !issue.blocked_by.is_empty() {
+        out.push_str("\nBlocked by:\n");
+        for id in &issue.blocked_by {
+            match issues.iter().find(|i| i.id == *id) {
+                Some(blocker) => out.push_str(&line(blocker)),
+                None => out.push_str(&format!(
+                    "- {id}: not in .tasks/ here (deleted, or on another branch); blocks until it's back \
+                     or removed with --unblock\n"
+                )),
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        out.push_str("\nBlocks:\n");
+        for other in blocks {
+            out.push_str(&line(other));
+        }
+    }
+    let waiting = deps::open_blockers(issue, &issues);
+    if !issue.status.closed() {
+        if !waiting.is_empty() {
+            out.push_str(&format!("\nWaiting for {}.\n", waiting.join(", ")));
+        } else if deps::ready(issue, &issues, claims.contains_key(&issue.id)) {
+            out.push_str("\nReady to pick up: todo, unclaimed, and every blocker done or canceled.\n");
+        }
+    }
+    if let Some(chain) = deps::cycle(issue, &issues) {
+        out.push_str(&format!(
+            "Its blockers loop back to it ({}): remove one of those links with --unblock.\n",
+            chain.join(" → ")
+        ));
+    }
+    out
 }
 
 /// "2026-11-21 14:03", local time.

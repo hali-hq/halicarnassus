@@ -14,6 +14,16 @@ pub const DIR: &str = ".tasks";
 const CLAIMS: &str = ".claims.json";
 const GITIGNORE: &str = "# Who's working on what right now: local, not shared.\n/.claims.json\n";
 
+/// `t-K3F9` → `T-k3f9`: ids are typed by hand, on the command line and in
+/// hand-edited files.
+pub fn normalize_id(raw: &str) -> String {
+    let raw = raw.trim();
+    match raw.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("t-") => format!("T-{}", raw[2..].to_ascii_lowercase()),
+        _ => raw.to_owned(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     InProgress,
@@ -99,6 +109,8 @@ pub struct Issue {
     pub status: Status,
     pub priority: u8,
     pub labels: Vec<String>,
+    /// Ids of the issues this one waits for (`blocked-by`; see `deps.rs`).
+    pub blocked_by: Vec<String>,
     pub created: u64,
     pub updated: u64,
     pub description: String,
@@ -114,6 +126,7 @@ impl Issue {
             status: Status::Todo,
             priority: 0,
             labels: Vec::new(),
+            blocked_by: Vec::new(),
             created: now,
             updated: now,
             description: String::new(),
@@ -130,6 +143,10 @@ impl Issue {
         map.insert("status".into(), s(self.status.key()));
         map.insert("priority".into(), n(u64::from(self.priority)));
         map.insert("labels".into(), Value::Array(self.labels.iter().map(|l| s(l)).collect()));
+        // Left out when empty, so files from before it existed don't change.
+        if !self.blocked_by.is_empty() {
+            map.insert("blocked-by".into(), Value::Array(self.blocked_by.iter().map(|b| s(b)).collect()));
+        }
         map.insert("created".into(), n(self.created));
         map.insert("updated".into(), n(self.updated));
         map.insert("description".into(), s(&self.description));
@@ -170,6 +187,7 @@ impl Issue {
             status: v.get("status").and_then(Value::as_str).and_then(Status::parse).unwrap_or(Status::Todo),
             priority: u8::try_from(num(v, "priority").min(4)).unwrap_or(0),
             labels: strings(v, "labels"),
+            blocked_by: strings(v, "blocked-by").iter().map(|b| normalize_id(b)).collect(),
             created: num(v, "created"),
             updated: num(v, "updated"),
             description: str_of(v, "description"),
@@ -379,4 +397,20 @@ pub fn save_claims(place: &Place, claims: &BTreeMap<String, Claim>) -> Result<()
     let mut text = Value::Object(map).pretty();
     text.push('\n');
     host::write_file(&format!("{dir}/{CLAIMS}"), text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_typed_blocker_ids_are_normalized() {
+        let v = Value::parse(r#"{"id": "T-aaaa", "title": "A", "blocked-by": ["t-BBBB", " T-cccc "]}"#).unwrap();
+        let issue = Issue::from_json(&v).unwrap();
+        assert_eq!(issue.blocked_by, ["T-bbbb", "T-cccc"]);
+        // Left out of the file when empty, so older files round-trip unchanged.
+        let plain = Issue::from_json(&Value::parse(r#"{"id": "T-dddd", "title": "D"}"#).unwrap()).unwrap();
+        assert!(plain.blocked_by.is_empty());
+        assert!(!plain.to_json().to_string().contains("blocked-by"));
+    }
 }
