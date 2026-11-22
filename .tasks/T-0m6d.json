@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795372126,
+  "description": "The Recent section of the new-pane / change-pane picker doesn't help much today:\n\n1. **It suggests things already on screen.** Conversations, panels and projects that already show in a pane or tab still appear in Recent, as if they needed opening. Leave out anything already open in the layout. If you pick one from search, jump to the pane that shows it instead of opening a second copy.\n2. **It only knows what you visited.** Recent is ranked by `host::recent()` (where the user went lately) and the active thread. Threads that were just started, like subthreads or worker threads spawned from the thread you're in, never appear until you visit them, though they're exactly what's being worked on. Rank recently created (and possibly recently active or working) threads into Recent alongside the visited ones.\n\n**Where:** `picker_items` in `plugins/layouts/src/tiling.rs` builds the sections. Its ranking is `util::recency` in `plugins/sdk/src/util.rs`, shared with ⌘K, so decide whether ⌘K should change the same way. Ranking by creation time needs a timestamp the picker doesn't get today: `CatalogEntry` has none (see T-dnaz), so this may need a WIT change or a host-side ordering.\n\n**To decide:** how to merge visited and newly created threads (one ranking or two groups), and how long a new thread counts as recent.",
+  "id": "T-0m6d",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Pane picker: Recent shouldn't suggest what's already open, and should include newly started threads",
+  "updated": 1795372126
+}

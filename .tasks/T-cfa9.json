@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795372056,
+  "description": "Closing a pane by mistake can't be taken back. Add undo and redo for layout changes: Cmd+Z reopens the pane just closed (same place, same contents), Cmd+Shift+Z redoes.\n\nStart with closing a pane. Other layout actions (split, move, resize, swap layouts) could go on the same history later.\n\nOpen questions:\n- Cmd+Z only reaches the layout when focus isn't in a text field. The composer and editors keep their own text undo.\n- How deep the history goes, and whether it lives in memory or survives a restart.\n- Keys should be rebindable commands, like every other action.",
+  "id": "T-cfa9",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Undo/redo layout changes, starting with closing a pane (Cmd+Z / Cmd+Shift+Z)",
+  "updated": 1795372056
+}

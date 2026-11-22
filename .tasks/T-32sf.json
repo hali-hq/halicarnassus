@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795372183,
+  "description": "Open a new pane, then click a thread in the sidebar's thread list: the thread doesn't open in the new pane. It looks like the new pane never gets focus, so the click goes to whichever pane was focused before, or nowhere.\n\n**Expected:** a new pane takes focus as soon as it's created, including the empty picker or ghost pane, and becomes the target for the next thread opened from the sidebar, ⌘K or elsewhere.\n\n**Where to look:** focus and `recent` tracking in `plugins/layouts/src/tiling.rs` (the focus setter around `self.recent.insert(0, pane)`, and what happens to a ghost pane being placed: `gave_up`), and how a sidebar click picks its target pane. Check whether an empty or picker pane counts as usable for opening a thread.",
+  "id": "T-32sf",
+  "labels": [
+    "layout"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "New pane doesn't take focus, so a sidebar click doesn't open the thread in it",
+  "updated": 1795372183
+}
