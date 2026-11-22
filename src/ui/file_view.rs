@@ -275,6 +275,16 @@ fn font() -> Font {
     }
 }
 
+/// What a press in the view is dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drag {
+    None,
+    /// The scrollbar's thumb.
+    Thumb,
+    /// Lines: the selection follows the pointer.
+    Lines,
+}
+
 // ---- The view ----------------------------------------------------------------------
 
 pub struct FileView {
@@ -300,9 +310,7 @@ pub struct FileView {
     line_h: f32,
     char_w: f32,
     gutter_w: f32,
-    dragging_thumb: bool,
-    /// A press in the text is being dragged: the selection follows it.
-    dragging_lines: bool,
+    drag: Drag,
     polling: bool,
     /// The last render showed the end of the file, with `top` here: if
     /// nothing has moved it since, it follows the end as the file grows.
@@ -327,8 +335,7 @@ impl FileView {
             line_h: (DEFAULT_FONT_SIZE * LINE_HEIGHT).round(),
             char_w: DEFAULT_FONT_SIZE * 0.6,
             gutter_w: 0.,
-            dragging_thumb: false,
-            dragging_lines: false,
+            drag: Drag::None,
             polling: false,
             following: None,
         }
@@ -509,30 +516,29 @@ impl FileView {
         let local = event.position - bounds.origin;
         let on_scrollbar = f32::from(local.x) >= f32::from(bounds.size.width) - SCROLLBAR_W;
         if on_scrollbar && self.max_top() > 0 {
-            self.dragging_thumb = true;
+            self.drag = Drag::Thumb;
             self.drag_to(f32::from(local.y), bounds);
         } else if local.y >= px(0.) && self.file.line_count() > 0 {
             let line = self.line_at(f32::from(local.y));
             // Shift-click extends the selection from where it started.
             self.anchor = if event.modifiers.shift { self.anchor.or(self.cursor) } else { None }.or(Some(line));
             self.cursor = Some(line);
-            self.dragging_lines = true;
+            self.drag = Drag::Lines;
         }
         cx.notify();
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.dragging_thumb && !self.dragging_lines {
+        if self.drag == Drag::None {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            self.dragging_thumb = false;
-            self.dragging_lines = false;
+            self.drag = Drag::None;
             return;
         }
         let Some(bounds) = self.bounds else { return };
         let y = f32::from((event.position - bounds.origin).y);
-        if self.dragging_thumb {
+        if self.drag == Drag::Thumb {
             self.drag_to(y, bounds);
         } else {
             // Past the top or bottom edge, the view scrolls along.
@@ -548,8 +554,7 @@ impl FileView {
     }
 
     fn end_drag(&mut self) {
-        self.dragging_thumb = false;
-        self.dragging_lines = false;
+        self.drag = Drag::None;
     }
 
     /// Put the scrollbar thumb's middle at `y` (px from the top of the view).
@@ -749,7 +754,7 @@ impl Render for FileView {
                                 .w(px(SCROLLBAR_W - 4.))
                                 .h(px(thumb_h))
                                 .rounded_full()
-                                .bg(if self.dragging_thumb {
+                                .bg(if self.drag == Drag::Thumb {
                                     theme::text_faint()
                                 } else {
                                     theme::border_strong()

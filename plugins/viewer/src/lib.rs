@@ -59,13 +59,33 @@ const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
     ("bottom", "Viewer: Last line", &["cmd-down", "end"]),
     ("select-up", "Viewer: Select up a line", &["shift-up"]),
     ("select-down", "Viewer: Select down a line", &["shift-down"]),
-    ("select-page-up", "Viewer: Select a page up", &["shift-pageup"]),
-    ("select-page-down", "Viewer: Select a page down", &["shift-pagedown"]),
-    ("select-top", "Viewer: Select to the first line", &["cmd-shift-up", "shift-home"]),
-    ("select-bottom", "Viewer: Select to the last line", &["cmd-shift-down", "shift-end"]),
+    (
+        "select-page-up",
+        "Viewer: Select a page up",
+        &["shift-pageup"],
+    ),
+    (
+        "select-page-down",
+        "Viewer: Select a page down",
+        &["shift-pagedown"],
+    ),
+    (
+        "select-top",
+        "Viewer: Select to the first line",
+        &["cmd-shift-up", "shift-home"],
+    ),
+    (
+        "select-bottom",
+        "Viewer: Select to the last line",
+        &["cmd-shift-down", "shift-end"],
+    ),
     ("select-all", "Viewer: Select all lines", &["cmd-a"]),
     ("copy", "Viewer: Copy the selected lines", &["cmd-c"]),
-    ("clear-selection", "Viewer: Clear the selection", &["escape"]),
+    (
+        "clear-selection",
+        "Viewer: Clear the selection",
+        &["escape"],
+    ),
     ("scroll-left", "Viewer: Scroll left", &["left"]),
     ("scroll-right", "Viewer: Scroll right", &["right"]),
 ];
@@ -113,7 +133,11 @@ impl Plugin for Viewer {
             .command("go-to-line", "Viewer: Go to line…", Some("ctrl-g"))
             .command("find", "Viewer: Find…", Some("cmd-f"))
             .command("find-next", "Viewer: Next match", Some("cmd-g"))
-            .command("find-previous", "Viewer: Previous match", Some("cmd-shift-g"))
+            .command(
+                "find-previous",
+                "Viewer: Previous match",
+                Some("cmd-shift-g"),
+            )
             .command("mention", "Viewer: Mention the file in the composer", None)
             .command("copy-path", "Viewer: Copy the file's path", None)
             .command(
@@ -124,7 +148,9 @@ impl Plugin for Viewer {
             .capability("read-files");
         VIEW_KEYS
             .iter()
-            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
+            .fold(manifest, |m, (name, title, defaults)| {
+                m.key(name, title, defaults)
+            })
             .build()
     }
 
@@ -166,7 +192,9 @@ impl Plugin for Viewer {
             .text_sm()
             .child(header(view.id, &path, info.as_ref()))
             .when(goto, |d| d.child(goto_bar(view.id)))
-            .when(find, |d| d.child(find_bar(view.id, found.as_ref(), self.case_sensitive)))
+            .when(find, |d| {
+                d.child(find_bar(view.id, found.as_ref(), self.case_sensitive))
+            })
             .child(self.body(&path, handle, info.as_ref(), error.as_deref()))
     }
 
@@ -314,14 +342,21 @@ impl Viewer {
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {
-        self.views.get(&view).and_then(|path| self.files.get(path)).copied()
+        self.views
+            .get(&view)
+            .and_then(|path| self.files.get(path))
+            .copied()
     }
 
     /// Hand the file view's keys, as the user has them bound, to the host.
     fn send_keys(&mut self) {
         let mut keys = Vec::new();
         for (name, _, _) in VIEW_KEYS {
-            keys.extend(host::keys_for(name).into_iter().map(|key| (key, name.to_owned())));
+            keys.extend(
+                host::keys_for(name)
+                    .into_iter()
+                    .map(|key| (key, name.to_owned())),
+            );
         }
         // Before the first render `keys-for` has nothing: try again then.
         self.keys_sent = !keys.is_empty();
@@ -333,7 +368,9 @@ impl Viewer {
     /// Search view `id`'s file for `query` as it's typed, and go to the
     /// first match after the cursor once there is one.
     fn search(&mut self, id: u64, query: &str) {
-        let Some(handle) = self.handle_of(id) else { return };
+        let Some(handle) = self.handle_of(id) else {
+            return;
+        };
         host::file_find(handle, query, self.case_sensitive);
         if query.is_empty() {
             self.find_jump.remove(&id);
@@ -368,7 +405,9 @@ impl Viewer {
     fn jump_to_first_matches(&mut self) {
         let waiting: Vec<u64> = self.find_jump.iter().copied().collect();
         for id in waiting {
-            let found = self.handle_of(id).and_then(|h| Some((h, host::file_find_state(h)?)));
+            let found = self
+                .handle_of(id)
+                .and_then(|h| Some((h, host::file_find_state(h)?)));
             match found {
                 Some((handle, found)) if found.matches > 0 => {
                     host::file_find_next(handle, true);
@@ -712,7 +751,14 @@ fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El
                 .on_click(format!("match-case:{view}"))
                 .child("Aa"),
         )
-        .child(div().flex_1().min_w_0().truncate().text_color("text-faint").child(status))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color("text-faint")
+                .child(status),
+        )
         .child(
             icon_button("arrow-up")
                 .size(20.)

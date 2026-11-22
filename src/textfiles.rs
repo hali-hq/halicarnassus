@@ -227,7 +227,8 @@ impl TextFile {
     /// Stop indexing and searching (the file was closed).
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(find) = self.find.lock().unwrap().take() {
+        let find = self.find.lock().unwrap().take();
+        if let Some(find) = find {
             find.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -254,10 +255,10 @@ impl TextFile {
         });
         *current = Some(find.clone());
         drop(current);
-        self.spawn_search(find);
+        self.spawn_search(&find);
     }
 
-    fn spawn_search(self: &Arc<Self>, find: Arc<Find>) {
+    fn spawn_search(self: &Arc<Self>, find: &Arc<Find>) {
         let file = self.clone();
         let worker = find.clone();
         let spawned = std::thread::Builder::new()
@@ -278,7 +279,7 @@ impl TextFile {
             }
             progress.done = false;
         }
-        self.spawn_search(find);
+        self.spawn_search(&find);
     }
 
     /// The last search, if any.
@@ -946,16 +947,17 @@ mod tests {
     fn finds_matching_lines_once_each() {
         let mut text = String::new();
         for i in 0..1000 {
-            text.push_str(&match i % 100 {
+            let line = match i % 100 {
                 7 => format!("{i} ERROR here, and error again\n"),
                 42 => format!("{i} an error\n"),
                 _ => format!("{i} fine\n"),
-            });
+            };
+            text += &line;
         }
         let file = indexed(&temp("find.txt", text.as_bytes()));
         let find = searched(&file, "error", false);
-        let lines: Vec<u64> = (0..1000).filter(|i| matches!(i % 100, 7 | 42)).collect();
-        assert_eq!(find.info().matches, lines.len() as u64);
+        let lines = (0..1000u64).filter(|i| matches!(i % 100, 7 | 42)).count();
+        assert_eq!(find.info().matches, lines as u64);
         assert_eq!(find.index_of(42), Some(1));
         assert_eq!(find.index_of(43), None);
         assert_eq!(find.next(None, true), Some(7));
