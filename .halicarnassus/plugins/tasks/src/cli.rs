@@ -102,7 +102,9 @@ impl Args {
         let mut options = Vec::new();
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
-            if let Some(name) = arg.strip_prefix("--") {
+            // Text with spaces is never an option, even when it starts with
+            // `--` (a comment about `--help`, say).
+            if let Some(name) = arg.strip_prefix("--").filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)) {
                 if SWITCHES.contains(&name) {
                     options.push((name.to_owned(), None));
                 } else {
