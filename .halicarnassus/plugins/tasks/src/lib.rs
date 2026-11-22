@@ -5,6 +5,7 @@
 //! `cli.rs`), taught by a skill this plugin declares. Data layout: `store.rs`.
 
 mod cli;
+mod deps;
 mod store;
 
 use std::collections::BTreeMap;
@@ -299,6 +300,16 @@ impl Tasks {
         for label in issue.labels.iter().take(2) {
             row = row.child(chip(label));
         }
+        let waiting = deps::open_blockers(issue, &self.issues);
+        if !waiting.is_empty() && !issue.status.closed() {
+            row = row.child(
+                text("blocked")
+                    .text_xs()
+                    .text_color("warning")
+                    .flex_none()
+                    .tooltip(format!("Blocked by {}", waiting.join(", "))),
+            );
+        }
         if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
             let (color, tip) = if claim.finished {
                 ("success", "Done on its branch: shows as done once merged")
@@ -441,6 +452,7 @@ impl Tasks {
                     .child(ghost_button("Unclaim").on_click(format!("unclaim:{}", issue.id))),
             );
         }
+        body = self.dependencies(body, issue);
         if !self.editing && !issue.description.trim().is_empty() {
             body = body.child(markdown(issue.description.clone()));
         }
@@ -476,6 +488,58 @@ impl Tasks {
             })
     }
 
+    /// "Blocked by" and "Blocks" lists, each issue a link to it.
+    fn dependencies(&self, mut body: El, issue: &Issue) -> El {
+        let blocks = deps::blocks(&self.issues, &issue.id);
+        if !issue.blocked_by.is_empty() {
+            let waiting = deps::open_blockers(issue, &self.issues).len();
+            let heading = if waiting == 0 || issue.status.closed() {
+                "Blocked by".to_owned()
+            } else {
+                format!("Blocked by · {waiting} still open")
+            };
+            body = body.child(section_heading(heading));
+            for id in &issue.blocked_by {
+                body = body.child(self.link_row(id));
+            }
+        }
+        if !blocks.is_empty() {
+            body = body.child(section_heading("Blocks".to_owned()));
+            for other in blocks {
+                body = body.child(self.link_row(&other.id));
+            }
+        }
+        body
+    }
+
+    /// One linked issue: its status, id and title; missing ones say so.
+    fn link_row(&self, id: &str) -> El {
+        let row = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(8.)
+            .py(3.)
+            .rounded(6.)
+            .child(text(id.to_owned()).text_xs().mono().text_color("text-faint").flex_none());
+        match self.issue(id) {
+            Some(other) => {
+                let status = self.status_of(other);
+                row.cursor_pointer()
+                    .hover(|h| h.bg("surface-hover"))
+                    .on_click(format!("open:{id}"))
+                    .child(status_dot(status).flex_none())
+                    .child(text(other.title.clone()).text_sm().truncate().flex_1().min_w_0())
+                    .child(text(status.title()).text_xs().text_color("text-faint").flex_none())
+            }
+            None => row.child(
+                text("Not in .tasks/ (deleted, or on another branch): blocks until it's back")
+                    .text_xs()
+                    .text_color("warning"),
+            ),
+        }
+    }
+
     fn empty_view(&self) -> El {
         let mut out = div().flex_col().gap(10.).p(16.);
         if let Some(blocked) = &self.blocked {
@@ -507,6 +571,10 @@ fn status_dot(status: Status) -> El {
         Status::Canceled => "text-faint",
     };
     div().size(8.).rounded_full().bg(color)
+}
+
+fn section_heading(label: String) -> El {
+    text(label).text_xs().semibold().text_color("text-muted").pt(6.)
 }
 
 fn priority_icon(p: u8) -> El {
