@@ -16,7 +16,8 @@ use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
 
 use super::{
     config,
-    registry::{self, Origin, PluginEntry, PluginRegistry},
+    build_info,
+    registry::{self, LoadedBuild, Origin, PluginEntry, PluginRegistry},
     runtime,
     toolchain::{self, Toolchain},
     upstream::{self, Outcome},
@@ -324,6 +325,65 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// The SDK a plugin from `origin` builds against. Looks at the disk.
+fn sdk_for(origin: Origin) -> Option<PathBuf> {
+    match origin {
+        Origin::Builtin => sdk_dir(),
+        Origin::User => upstream::user_sdk_dir(),
+        Origin::Project => Some(upstream::standalone_sdk_dir()),
+    }
+}
+
+// ---- Build info ------------------------------------------------------------------------
+
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// Keep each plugin's source info (newest file, git checkout) current for
+/// `hal status` and the Plugins panel. Off the main thread; git runs only
+/// when something changed (see `build_info`).
+async fn probe_sources(cx: &mut AsyncApp) {
+    let mut prober = build_info::Prober::default();
+    loop {
+        let targets: Vec<(String, Origin, PathBuf)> = cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .filter_map(|e| Some((e.key.clone(), e.origin, e.source_dir.clone()?)))
+                .collect()
+        });
+        let jobs: Vec<(Origin, PathBuf)> = targets.iter().map(|(_, origin, dir)| (*origin, dir.clone())).collect();
+        let (back, infos) = cx
+            .background_spawn(async move {
+                let sources: Vec<build_info::Source> = jobs
+                    .into_iter()
+                    .map(|(origin, dir)| build_info::Source { dir, sdk: sdk_for(origin) })
+                    .collect();
+                let infos = prober.probe(&sources, newest_source_mtime);
+                (prober, infos)
+            })
+            .await;
+        prober = back;
+        cx.update(|cx| {
+            let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+                let mut changed = false;
+                for ((key, origin, _), info) in targets.iter().zip(infos) {
+                    if let Some(entry) = registry.entries.iter_mut().find(|e| e.key == *key && e.origin == *origin)
+                        && entry.source_info.as_ref() != Some(&info)
+                    {
+                        entry.source_info = Some(info);
+                        changed = true;
+                    }
+                }
+                changed
+            });
+            if changed {
+                registry::bump_epoch(cx);
+            }
+        });
+        cx.background_executor().timer(PROBE_EVERY).await;
+    }
+}
+
 // ---- Building ----------------------------------------------------------------------
 
 struct BuildJob {
@@ -465,6 +525,7 @@ pub fn start(cx: &mut App) {
     }
     cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
     registry::update_active_cwd(cx);
+    cx.spawn(async move |cx| probe_sources(cx).await).detach();
     cx.spawn(async move |cx| {
         ask_about_projects(unasked, cx).await;
         let keys: Vec<(String, Origin)> = cx.update(|cx| {
@@ -502,19 +563,12 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
             })
             .collect()
     });
-    let (builtin_sdk, user_sdk) = (sdk_dir(), upstream::user_sdk_dir());
-    let project_sdk = Some(upstream::standalone_sdk_dir());
     let stale: Vec<(BuildJob, Option<SystemTime>)> = cx
         .background_spawn(async move {
             candidates
                 .into_iter()
                 .filter_map(|(key, origin, dir, wasm, built)| {
-                    let sdk = match origin {
-                        Origin::Builtin => builtin_sdk.as_deref(),
-                        Origin::User => user_sdk.as_deref(),
-                        Origin::Project => project_sdk.as_deref(),
-                    };
-                    let newest = newest_source_mtime(&dir, sdk);
+                    let newest = newest_source_mtime(&dir, sdk_for(origin).as_deref());
                     let wasm_time = mtime(&wasm);
                     // Never rebuild sources we already tried (a failed
                     // first build would otherwise retry on every tick).
@@ -612,6 +666,7 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
                 match result {
                     Some(Ok(())) => {
                         entry.error = None;
+                        entry.fresh_mtime = mtime(&entry.wasm_path);
                         built.push((job.key.clone(), job.origin));
                     }
                     Some(Err(err)) => entry.error = Some(format!("Build failed:\n{err}")),
@@ -652,18 +707,31 @@ async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
         .await;
     let key = key.to_owned();
     cx.update(|cx| {
-        let component = match compiled {
-            Ok(component) => component,
+        let (component, from_cache) = match compiled {
+            Ok(compiled) => compiled,
             Err(err) => {
                 set_error(&key, origin, Some(format!("{err:#}")), cx);
                 return;
             }
         };
-        swap_in(&key, origin, &component, cx);
+        let fresh = cx
+            .global::<PluginRegistry>()
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .is_some_and(|e| e.fresh_mtime == Some(wasm_mtime));
+        let build = LoadedBuild { wasm_mtime, fresh, from_cache };
+        swap_in(&key, origin, &component, build, cx);
     });
 }
 
-fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component, cx: &mut App) {
+fn swap_in(
+    key: &str,
+    origin: Origin,
+    component: &wasmtime::component::Component,
+    build: LoadedBuild,
+    cx: &mut App,
+) {
     let old = cx
         .global::<PluginRegistry>()
         .entries
@@ -705,6 +773,7 @@ fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component
         {
             entry.instance = Some(Rc::new(RefCell::new(instance)));
             entry.manifest = Some(manifest);
+            entry.loaded = Some(build);
             entry.generation += 1;
             entry.error = None;
             // The new build sets its own (in `init`, applied below).

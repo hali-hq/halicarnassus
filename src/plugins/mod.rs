@@ -5,6 +5,7 @@
 //! - `host_api`: the functions plugins import (app state in, effects out)
 //! - `registry`: loaded plugins, dispatching events, applying effects
 //! - `manager`: finding, building, watching and hot-swapping plugins
+//! - `build_info`: where each plugin's source is (git checkout, changes)
 //! - `view`: turning a plugin's nodes into GPUI elements
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, native fallbacks)
@@ -15,6 +16,7 @@
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to
 
+mod build_info;
 pub mod cli;
 mod cli_thread;
 pub mod config;

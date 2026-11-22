@@ -211,8 +211,9 @@ impl Runtime {
     }
 
     /// Compile a component, reusing a cached native build when the bytes
-    /// haven't changed. Slow on a miss: call off the main thread.
-    pub fn compile(&self, wasm: &Path, cache_dir: &Path) -> Result<Component> {
+    /// haven't changed; the flag says whether it did. Slow on a miss: call
+    /// off the main thread.
+    pub fn compile(&self, wasm: &Path, cache_dir: &Path) -> Result<(Component, bool)> {
         let bytes = std::fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -222,7 +223,7 @@ impl Runtime {
             // SAFETY: we wrote this file ourselves from `precompile_component`
             // with a compatible engine (the hash covers engine settings).
             if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &cached) } {
-                return Ok(component);
+                return Ok((component, true));
             }
         }
         let native = self
@@ -232,7 +233,8 @@ impl Runtime {
         let _ = std::fs::create_dir_all(cache_dir);
         let _ = std::fs::write(&cached, &native);
         // SAFETY: produced by this engine just now.
-        unsafe { Component::deserialize(&self.engine, &native) }.map_err(|e| anyhow::anyhow!("{e:#}"))
+        let component = unsafe { Component::deserialize(&self.engine, &native) }.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        Ok((component, false))
     }
 
     pub fn instantiate(

@@ -84,7 +84,11 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   see-through, blur), **Claude** (config folder, prompt cache), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
-- **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors.
+- **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors,
+  and which build is running: its version, when it was built, the git branch and commit of its
+  source (and its worktree, if it's in one) and uncommitted changes. A banner warns when the
+  built-ins come from anywhere but the main checkout's default branch, since fixes on `main`
+  won't reach the app then.
   **Customize** opens a Claude thread on that plugin's source. When running from this repo,
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
   copied to your plugin folder, where your copy replaces the built-in.
@@ -102,7 +106,7 @@ over a socket in its data folder. Claude uses it from the skill; it works from y
 hal whoami                         this instance: version, build, app path, data dir
 hal restart                        restart in place on the current binary (keeps conversations running)
 hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
-hal status [id]                    plugins: state, source folder, errors, pending updates
+hal status [id]                    plugins: state, source, which build (when, git commit, worktree), errors
 hal panels                         layouts, panels, and the kinds of reference plugins show
 hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
