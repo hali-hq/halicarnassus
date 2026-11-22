@@ -287,7 +287,7 @@ impl Palette {
         host::close_modal();
         match target {
             Target::Command(id) => host::run_command(id),
-            Target::Thread(_) | Target::Open(_) if choose => open_choosing(&key),
+            Target::Thread(_) | Target::Open(_) if choose => host::open_choosing(&key),
             Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
         }
@@ -397,26 +397,6 @@ impl Plugin for Palette {
     }
 }
 
-/// The tiling layout, whose ⌘P ghost places what ⌘Enter opens.
-const TILING: &str = "hal.layouts/tiling";
-
-/// Open `reference` in a new pane the user places: the tiling layout's ⌘P
-/// ghost, carrying it (`hal.layouts/new-pane:<reference>`; the host takes
-/// what's after the last `/` as the command, so `/` and `%` are escaped).
-/// Another layout has no ghost: it goes beside the pane used last.
-fn open_choosing(reference: &str) {
-    if host::current_layout() == TILING {
-        host::run_command(&format!("hal.layouts/new-pane:{}", escape(reference)));
-    } else {
-        host::open(reference, Placement::Beside);
-    }
-}
-
-/// `/` and `%` as `%2F` and `%25`, so a reference fits in a command's name.
-fn escape(reference: &str) -> String {
-    reference.replace('%', "%25").replace('/', "%2F")
-}
-
 /// Where row `ix` sits among the rows box's children, given which rows are
 /// recent: "Recent" heads the list when the first one is, and "Everything
 /// else" comes after the last recent one. The first row of a section gives
@@ -504,10 +484,5 @@ mod tests {
         assert_eq!((0..4).map(|ix| row_child(&recent, ix)).collect::<Vec<_>>(), vec![0, 2, 3, 5]);
         // Nothing recent: no headings.
         assert_eq!(row_child(&[false, false], 1), 1);
-    }
-
-    #[test]
-    fn escaped_references_have_no_slashes() {
-        assert_eq!(escape("file:/tmp/a%2F.rs"), "file:%2Ftmp%2Fa%252F.rs");
     }
 }

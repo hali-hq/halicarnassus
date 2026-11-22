@@ -254,10 +254,10 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open(&Ref::thread(arg).as_string(), Placement::Auto);
             }
-            // ⌘-click, or the menu: a new pane beside the one you used last.
-            "open-beside" => {
+            // ⌘-click, or the menu: a new pane you place (⌘P's ghost).
+            "open-choosing" => {
                 self.menu = None;
-                host::open(&Ref::thread(arg).as_string(), Placement::Beside);
+                host::open_choosing(&Ref::thread(arg).as_string());
             }
             "row-menu" => self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) },
             "close-menu" => self.menu = None,
@@ -394,7 +394,7 @@ impl Sidebar {
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action("select", &thread.id))
-            .on_cmd_click(action("open-beside", &thread.id))
+            .on_cmd_click(action("open-choosing", &thread.id))
             .on_right_click(action("row-menu", &thread.id))
             .on_hover(action("hover", &thread.id))
             // Drag onto a pane: its center shows the thread there, an edge splits.
@@ -553,7 +553,7 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .shadow()
         .flex_col()
         .child(item("Open", "", action("select", id)))
-        .child(item("Open in a new pane", "⌘-click", action("open-beside", id)))
+        .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
         .child(div().h(1.).my(4.).bg("border"))
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))

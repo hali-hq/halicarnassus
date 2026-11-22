@@ -534,6 +534,39 @@ pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App
     to_layout(t::UiEvent::OpenRequested(request), cx);
 }
 
+/// `open-choosing`: ask the current layout's plugin to show `reference` in
+/// a new pane the user places (its `call("open-choosing", [reference])`).
+/// One that can't, or has no such method, errs: open it beside instead.
+pub fn open_choosing(reference: String, from: &str, cx: &mut App) {
+    if let Some(panel) = window_panel(&reference, cx) {
+        super::root::open_modal(panel, "{}".into(), cx);
+        return;
+    }
+    let Some((plugin, _)) = layout_surface(cx) else {
+        eprintln!("[plugins] no layout to open {reference} in");
+        return;
+    };
+    // The host asking, not a `hal call` from a thread.
+    let caller = t::Caller {
+        thread: None,
+        cwd: String::new(),
+    };
+    let args = [reference.clone()];
+    let answer = call(&plugin, cx, |p, s| p.call_call(s, OPEN_CHOOSING, &args, &caller));
+    match answer {
+        Ok(Ok(_)) => bump_epoch(cx),
+        // The layout can't (or has no such method): beside the pane last used.
+        Ok(Err(_)) => open(reference, t::Placement::Beside, from, cx),
+        Err(why) => {
+            eprintln!("[plugins] {plugin} failed opening {reference} choosing: {why}");
+            open(reference, t::Placement::Beside, from, cx);
+        }
+    }
+}
+
+/// The `call` method `open-choosing` reaches layouts by (see the WIT).
+const OPEN_CHOOSING: &str = "open-choosing";
+
 /// A markdown link to a `thread:` or `file:` reference was clicked: show it.
 /// A thread goes where `open` puts it; a file opens beside the pane last
 /// used, unless it's on screen already, so the transcript stays in view.
@@ -564,13 +597,10 @@ pub fn close(reference: String, cx: &mut App) {
 /// Deliver a request to the current layout, with its view. Returns false if
 /// there's no layout to take it.
 fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
-    // The layout chosen now, which may not have been drawn yet (just switched).
-    let Some(layout) = current_layout(cx) else {
+    let Some((plugin, surface)) = layout_surface(cx) else {
         eprintln!("[plugins] no layout to take {event:?}");
         return false;
     };
-    let Some((plugin, surface)) = split_qualified(&layout) else { return false };
-    let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
     let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
         s.views.iter().find(|v| v.slot == "layout" && v.parent.is_none() && v.plugin == plugin && v.surface == surface).map(|v| v.id)
     });
@@ -584,6 +614,14 @@ fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
     };
     dispatch(&plugin, Some(&info), event, cx);
     true
+}
+
+/// The layout chosen now as (plugin id, surface name). It may not have been
+/// drawn yet (just switched).
+fn layout_surface(cx: &App) -> Option<(String, String)> {
+    let layout = current_layout(cx)?;
+    let (plugin, surface) = split_qualified(&layout)?;
+    Some((plugin.to_owned(), surface.to_owned()))
 }
 
 /// (plugin id, surface name) from "<id>/<name>".
@@ -1019,6 +1057,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
+            Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::Screenshot(path, max_width) => {
