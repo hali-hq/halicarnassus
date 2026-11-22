@@ -46,18 +46,48 @@ pub const HELP: &str = "\
                                     Default 600 s; --timeout 0 waits as long as it takes
   <id> is a thread id or any unique prefix of one (`list` shows 8 characters), and can also
   be given as `thread:<id>`, as an `@thread:<title-slug>` mention, or by its Claude session
-  id (the `session` in a mention's <thread-context>).";
+  id (the `session` in a mention's <thread-context>).
+  Text that starts with `--` goes after a `--` (`hal thread send <id> -- --x`); other words
+  starting with `--` are refused as unknown options. `--help` shows a subcommand's usage.";
+
+/// `hal thread <sub> --help`: that subcommand's lines of [`HELP`] (and what
+/// `<id>` can be, when its usage line takes one). All of it for an unknown one.
+fn usage(sub: Option<&str>) -> String {
+    let sub = match sub {
+        Some("ls") => "list",
+        Some("rm") => "delete",
+        Some(sub) => sub,
+        None => return HELP.to_owned(),
+    };
+    let Some(lines) = super::cli::usage(HELP, &format!("hal thread {sub}")) else {
+        return HELP.to_owned();
+    };
+    match HELP.find("  <id> is ") {
+        Some(ix) if lines.lines().next().is_some_and(|first| first.contains("<id>")) => {
+            format!("{lines}\n{}", &HELP[ix..])
+        }
+        _ => lines,
+    }
+}
 
 /// How long `--wait` and `wait` wait by default.
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
 /// `caller`: the app thread whose Claude ran `hal`, if any.
 pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+    let sub = args.first().map(String::as_str);
+    if matches!(sub, Some("-h" | "--help" | "help")) {
+        return ok(HELP);
+    }
     let mut opts = match Options::parse(args.get(1..).unwrap_or_default()) {
         Ok(opts) => opts,
-        Err(err) => return fail(format!("{err}\n\n{HELP}")),
+        Err(err) => return fail(format!("{err}\n\n{}", usage(sub))),
     };
-    match args.first().map(String::as_str) {
+    // Before anything runs: `new --help` used to start a thread saying "--help".
+    if opts.help {
+        return ok(usage(sub));
+    }
+    match sub {
         Some("list" | "ls") if opts.archived => cx.update(|cx| list_archived(&opts.text(), cx)),
         Some("list" | "ls") => cx.update(list),
         Some("archive") => {
@@ -171,6 +201,8 @@ struct Options {
     ask: Vec<String>,
     /// A thread id, or "none".
     parent: Option<String>,
+    /// `--help` or `-h`: show the usage instead.
+    help: bool,
     /// Everything that isn't an option, in order.
     words: Vec<String>,
 }
@@ -209,6 +241,7 @@ impl Options {
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
                 "--archived" => opts.archived = true,
+                "--help" | "-h" => opts.help = true,
                 "--timeout" => {
                     let v = value("--timeout")?;
                     opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
@@ -220,6 +253,11 @@ impl Options {
                 "--" => {
                     opts.words.extend(it.by_ref().cloned());
                     break;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!(
+                        "Unknown option `{other}`. (Put `--` before text that starts with `--`.)"
+                    ));
                 }
                 _ => opts.words.push(arg.clone()),
             }
@@ -704,6 +742,20 @@ mod tests {
     }
 
     #[test]
+    fn subcommand_usage() {
+        let new = usage(Some("new"));
+        assert!(new.starts_with("  hal thread new [options]") && new.contains("(until it's done)"), "{new}");
+        assert!(!new.contains("hal thread send"), "{new}");
+        // It takes no <id>, so no note about them; `wait` does.
+        assert!(!new.contains("<id> is"));
+        let wait = usage(Some("wait"));
+        assert!(wait.starts_with("  hal thread wait") && wait.contains("<id> is a thread id"), "{wait}");
+        // Aliases, and both `list` entries.
+        assert_eq!(usage(Some("ls")).matches("hal thread list").count(), 2);
+        assert_eq!(usage(Some("nope")), HELP);
+    }
+
+    #[test]
     fn slugs_match_mentions() {
         assert_eq!(title_slug("Let's build a few new themes for the app, add li…"), "let-s-build-a-few-new-themes-for-the-app-add-li");
         assert_eq!(title_slug("Fix the build!"), "fix-the-build");
@@ -731,6 +783,11 @@ mod tests {
         assert!(!o.wait);
         assert_eq!(o.words, args("abcd --wait is text"));
         assert!(Options::parse(&args("--mode yolo")).is_err());
+        // Unknown options aren't text: they'd become a prompt.
+        assert!(Options::parse(&args("abcd --bogus")).is_err());
+        assert!(Options::parse(&args("abcd -- --bogus")).is_ok());
+        assert!(Options::parse(&args("--help")).unwrap().help);
+        assert!(Options::parse(&args("abcd -h")).unwrap().help);
         assert!(Options::parse(&args("--model")).is_err());
     }
 
