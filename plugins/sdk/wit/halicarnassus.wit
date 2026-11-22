@@ -1249,6 +1249,15 @@ interface host {
     /// window opens over everything instead (see `open-modal`), and `close`
     /// closes it.
     open: func(reference: reference, placement: placement);
+    /// Show something in a new pane the user places: ⌘Enter in ⌘K, the
+    /// sidebar's ⌘-click. The host asks the current layout's plugin through
+    /// its `call` export, as `call("open-choosing", [reference], caller)`
+    /// with an empty `cwd` and no `thread`; the tiling layout answers `Ok`
+    /// and shows ⌘P's ghost carrying it (Enter puts a pane showing it there,
+    /// Escape opens nothing). A layout that answers `Err` (as one without
+    /// the method does) gets `open(reference, beside)` instead. A panel
+    /// that's a window opens over everything, as with `open`.
+    open-choosing: func(reference: reference);
     /// Ask for something to stop being shown: the layout closes the panes
     /// that show it (`ui-event::close-requested`). What they showed keeps
     /// running (a thread, a terminal…).
@@ -1482,6 +1491,7 @@ world plugin {
     export save-state: func() -> option<string>;
     /// `hal call <your-id> <method> [args…]`: usually Claude, taught by your
     /// skill. `Ok` text is printed for the caller; `Err` text too, and `hal`
-    /// exits non-zero.
+    /// exits non-zero. Layouts: the host also calls `open-choosing` here
+    /// (see `host.open-choosing`).
     export call: func(method: string, args: list<string>, caller: caller) -> result<string, string>;
 }

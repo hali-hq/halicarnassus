@@ -115,6 +115,8 @@ pub enum Effect {
     CaptureKeys(bool),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
+    /// `open-choosing`: a new pane the user places, if the layout can.
+    OpenChoosing(String),
     /// Stop showing a reference.
     Close(String),
     /// Replace the plugin's catalog entries.

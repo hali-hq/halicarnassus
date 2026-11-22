@@ -348,6 +348,10 @@ impl Host for HostState {
         self.effects.push(Effect::Open(reference, placement));
     }
 
+    fn open_choosing(&mut self, reference: String) {
+        self.effects.push(Effect::OpenChoosing(reference));
+    }
+
     fn close(&mut self, reference: String) {
         self.effects.push(Effect::Close(reference));
     }
