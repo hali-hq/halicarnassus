@@ -64,8 +64,34 @@ struct Composer {
     menu: Option<(String, Menu)>,
     /// A one-second re-render timer is pending (for the "Working for Ns" line).
     tick_pending: bool,
+    /// What send, queue and newline are bound to (Settings → Keybindings).
+    keys: Keys,
 }
 persist!(Composer { threads });
+
+/// The composer's own keys, as bound now (`host::keys_for`).
+#[derive(Default)]
+struct Keys {
+    send: Vec<String>,
+    queue: Vec<String>,
+    newline: Vec<String>,
+}
+
+impl Keys {
+    fn load() -> Self {
+        Keys { send: host::keys_for("send"), queue: host::keys_for("queue"), newline: host::keys_for("newline") }
+    }
+
+    /// What the input should hand over instead of handling: all three, and
+    /// Enter, which inserts a newline when it isn't bound to anything.
+    fn intercepted(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.send.iter().chain(&self.queue).chain(&self.newline).cloned().collect();
+        if !keys.iter().any(|k| k == "enter") {
+            keys.push("enter".into());
+        }
+        keys
+    }
+}
 
 #[derive(Default)]
 struct ThreadState {
@@ -184,6 +210,9 @@ impl Plugin for Composer {
             .setting("effort", "Effort for new threads", "default thinking reasoning low medium high max")
             .setting("mode", "Permission mode for new threads", "default ask auto accept edits full access")
             .command("focus", "Focus composer", Some("cmd-l"))
+            .key("send", "Send (steers while Claude works)", &["enter"])
+            .key("queue", "Queue until Claude is done", &["cmd-enter"])
+            .key("newline", "New line", &["shift-enter", "alt-enter"])
             .build()
     }
 
@@ -193,6 +222,7 @@ impl Plugin for Composer {
         if let Some(saved) = util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY)) {
             *self = saved;
         }
+        self.keys = Keys::load();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -239,6 +269,8 @@ impl Plugin for Composer {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            // Maybe the keybindings changed.
+            HostEvent::PluginsChanged => self.keys = Keys::load(),
             HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
             // "New thread" reuses an empty thread instead of creating one: focus it too.
             HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
@@ -278,13 +310,32 @@ impl Composer {
             }
             UiEvent::InputKey((state, key)) => {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
-                    if key == "cmd-enter" {
-                        let st = self.threads.entry(thread.to_owned()).or_default();
-                        st.text = state.text;
-                        st.cursor = state.cursor as usize;
-                        self.submit(thread, true);
+                    // A completion popup takes its keys (Enter accepts) first.
+                    let popup = self.threads.get(thread).is_some_and(|st| st.completion.is_some());
+                    let action = if popup && COMPLETION_KEYS.contains(&key.as_str()) {
+                        None
+                    } else if self.keys.queue.contains(&key) {
+                        Some("queue")
+                    } else if self.keys.send.contains(&key) {
+                        Some("send")
+                    } else if self.keys.newline.contains(&key) || key == "enter" {
+                        Some("newline")
                     } else {
-                        self.on_key(thread, &key);
+                        None
+                    };
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    match action {
+                        Some("newline") => {
+                            // Insert it ourselves: the input hands these keys over.
+                            let at = (state.cursor as usize).min(state.text.len());
+                            host::replace_input_range(&state.id, at as u32, at as u32, "\n");
+                        }
+                        Some(how) => {
+                            st.text = state.text;
+                            st.cursor = state.cursor as usize;
+                            self.submit(thread, how == "queue");
+                        }
+                        None => self.on_key(thread, &key),
                     }
                 }
             }
@@ -790,13 +841,15 @@ impl Composer {
         let running = info.status == ThreadStatus::Running;
         let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
 
-        let intercept: &[&str] = if st.completion.is_some() {
-            COMPLETION_KEYS
+        // The composer's own keys (send, queue, newline, as bound), plus the
+        // popup's or the menu's while one is open.
+        let mut intercept = self.keys.intercepted();
+        if st.completion.is_some() {
+            intercept.extend(COMPLETION_KEYS.iter().map(|k| (*k).to_owned()));
         } else if open.is_some() {
-            &["escape", "cmd-enter"]
-        } else {
-            &["cmd-enter"]
-        };
+            intercept.push("escape".into());
+        }
+        let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
         let models = host::models();
         let (_, model_label) = model_name(info, &models);
@@ -922,7 +975,7 @@ impl Composer {
             .when(!st.attachments.is_empty(), |d| d.child(attachments(thread, st)))
             .child(
                 div().px(4.).text_color("text").line_height(1.5).child(
-                    text_input(input_id(thread), PLACEHOLDER).intercept(intercept).max_lines(12),
+                    text_input(input_id(thread), PLACEHOLDER).intercept(&intercept).max_lines(12),
                 ),
             )
             .child(toolbar);

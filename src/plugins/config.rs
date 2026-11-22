@@ -21,6 +21,10 @@ pub struct UiConfig {
     /// Missing: not asked yet.
     #[serde(default)]
     pub capabilities: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Keybinding id → the keys the user chose instead of its defaults
+    /// (empty: unbound). See `keys.rs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, Vec<String>>,
 }
 
 impl Global for UiConfig {}

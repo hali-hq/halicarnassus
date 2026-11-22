@@ -401,6 +401,9 @@ interface types {
         /// A `drag-reference` landed on one of your `drop-reference` targets;
         /// `payload` is the reference.
         reference-dropped(drop-info),
+        /// While you capture keys (`capture-keys`): a keystroke, e.g.
+        /// "cmd-shift-k". It did nothing else.
+        key-captured(string),
     }
 
     variant host-event {
@@ -461,8 +464,20 @@ interface types {
     record command-info {
         name: string,
         title: string,
-        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p".
+        /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p", or a
+        /// chord, "cmd-k cmd-s". The user can change it in Settings.
         keys: option<string>,
+    }
+
+    /// A key your plugin handles itself rather than a command, e.g. the
+    /// composer's "send". The user can rebind it in Settings; ask what it's
+    /// bound to now with `keys-for(name)` and intercept those keystrokes in
+    /// your inputs. Single keystrokes only (no chords).
+    record key-info {
+        name: string,
+        title: string,
+        /// What it's bound to by default, e.g. ["shift-enter", "alt-enter"].
+        defaults: list<string>,
     }
 
     /// One setting in a Settings section, so Settings' search finds it.
@@ -507,6 +522,8 @@ interface types {
         viewers: list<viewer-info>,
         /// Sections you add to Settings. Their panels aren't offered to panes.
         settings: list<settings-info>,
+        /// Keys you handle yourself (see `key-info`).
+        keys: list<key-info>,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -819,6 +836,23 @@ interface types {
         window: option<window-size>,
     }
 
+    /// Something a shortcut can be bound to (Settings → Keybindings).
+    record keybinding {
+        /// "<plugin-id>/<name>": a command, or a key a plugin declared; or
+        /// "hal/<name>" for the app's own (quit, reload plugins, restart).
+        id: string,
+        title: string,
+        /// The plugin's name, or "Halicarnassus".
+        owner: string,
+        /// A plugin's own key (`key-info`): single keystrokes, no chords.
+        single: bool,
+        /// Its default keys, and what it's bound to now (the user's choice,
+        /// else the defaults). Each is a keystroke ("cmd-k") or a chord
+        /// ("cmd-k cmd-s"), written the way the host writes them.
+        defaults: list<string>,
+        keys: list<string>,
+    }
+
     /// A section of Settings, from some plugin's manifest.
     record settings-section {
         /// Qualified panel: "<plugin-id>/<panel>".
@@ -883,7 +917,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
-        settings-section, settings-item,
+        settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
     };
@@ -1007,6 +1041,21 @@ interface host {
     surfaces: func() -> list<surface-ref>;
     /// Every plugin's Settings sections, in load order.
     settings-sections: func() -> list<settings-section>;
+
+    // ---- Keybindings -----------------------------------------------------------
+    /// Everything a shortcut can be bound to: every command, every key
+    /// plugins declared, and the app's own.
+    keybindings: func() -> list<keybinding>;
+    /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
+    /// (empty: nothing); none puts its defaults back. Saved, and applied at
+    /// once. Fails on keys the host can't read.
+    set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
+    /// What one of your declared keys (`manifest.keys`) is bound to now.
+    keys-for: func(name: string) -> list<string>;
+    /// While on, every keystroke comes to you as `ui-event::key-captured`
+    /// and does nothing else, so you can record a shortcut that's already
+    /// bound. Turn it off when done; it's off after your plugin reloads.
+    capture-keys: func(on: bool);
     commands: func() -> list<command-ref>;
     run-command: func(id: string);
     plugins: func() -> list<plugin-status>;

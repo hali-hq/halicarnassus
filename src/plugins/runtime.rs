@@ -106,6 +106,10 @@ pub enum Effect {
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.
     SetBlur(f32),
+    /// `set-keybinding` (already checked).
+    SetKeybinding(String, Option<Vec<String>>),
+    /// `capture-keys`.
+    CaptureKeys(bool),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
     /// Stop showing a reference.

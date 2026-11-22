@@ -360,6 +360,30 @@ impl Host for HostState {
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
     }
+    fn keybindings(&mut self) -> Vec<t::Keybinding> {
+        super::keys::all(self.app())
+    }
+    fn set_keybinding(&mut self, id: String, keys: Option<Vec<String>>) -> Result<(), String> {
+        let binding = super::keys::all(self.app())
+            .into_iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| format!("Nothing is called “{id}”."))?;
+        for k in keys.iter().flatten() {
+            let normal = super::keys::normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
+            if binding.single && normal.contains(' ') {
+                return Err(format!("{} takes single keystrokes, not chords.", binding.title));
+            }
+        }
+        self.effects.push(Effect::SetKeybinding(id, keys));
+        Ok(())
+    }
+    fn keys_for(&mut self, name: String) -> Vec<String> {
+        let plugin = self.plugin_id.clone();
+        super::keys::keys_for(&plugin, &name, self.app())
+    }
+    fn capture_keys(&mut self, on: bool) {
+        self.effects.push(Effect::CaptureKeys(on));
+    }
     fn settings_sections(&mut self) -> Vec<t::SettingsSection> {
         let cx = self.app();
         cx.global::<PluginRegistry>().settings_sections_with(cx.global::<super::config::UiConfig>())

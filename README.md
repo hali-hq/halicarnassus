@@ -223,7 +223,9 @@ included) in `target/release/`:
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
 `⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
-Plugins can rebind or add any of these.
+Change any of them, the composer's send/queue/newline keys included, in **Settings →
+Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
+saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.
 
 ## Layout
 

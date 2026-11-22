@@ -344,6 +344,9 @@ Rules:
   `HostEvent::ViewsChanged`/`FocusChanged`). Mount another panel inside yours with
   `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette.
+  The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
+  (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read
+  with `host::keys_for(name)` (re-read on `HostEvent::PluginsChanged`), so it's rebindable too.
 - Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
   running in.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.

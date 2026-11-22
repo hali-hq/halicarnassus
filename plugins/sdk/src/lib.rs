@@ -193,6 +193,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         capabilities: Vec::new(),
         viewers: Vec::new(),
         settings: Vec::new(),
+        keys: Vec::new(),
     })
 }
 
@@ -275,6 +276,18 @@ impl ManifestBuilder {
             title: title.into(),
             description: description.into(),
             window: None,
+        });
+        self
+    }
+    /// A key you handle yourself rather than a command (the composer's
+    /// "send"), bound to `defaults` until the user changes it in Settings.
+    /// Ask what it's bound to with `host::keys_for(name)` and intercept those
+    /// keystrokes. Single keystrokes, no chords.
+    pub fn key(mut self, name: &str, title: &str, defaults: &[&str]) -> Self {
+        self.0.keys.push(KeyInfo {
+            name: name.into(),
+            title: title.into(),
+            defaults: defaults.iter().map(|k| (*k).to_owned()).collect(),
         });
         self
     }

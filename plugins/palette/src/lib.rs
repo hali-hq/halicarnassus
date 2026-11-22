@@ -409,34 +409,13 @@ fn row(ix: usize, entry: Entry, selected: bool) -> El {
                     .border_color("border")
                     .text_xs()
                     .text_color("text-muted")
-                    .child(pretty_keys(&keys)),
+                    .child(util::pretty_keys(&keys)),
             )
         })
 }
 
 fn section_label(label: &str) -> El {
     div().px(12.).pt(6.).pb(2.).text_xs().medium().text_color("text-faint").child(label.to_owned())
-}
-
-/// "cmd-shift-f" → "⌘⇧F".
-fn pretty_keys(keys: &str) -> String {
-    keys.split_whitespace()
-        .map(|stroke| {
-            stroke
-                .split('-')
-                .map(|part| match part {
-                    "cmd" => "⌘".to_owned(),
-                    "shift" => "⇧".to_owned(),
-                    "alt" => "⌥".to_owned(),
-                    "ctrl" => "⌃".to_owned(),
-                    "escape" => "Esc".to_owned(),
-                    "enter" => "↩".to_owned(),
-                    other => other.to_uppercase(),
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 export_plugin!(Palette);

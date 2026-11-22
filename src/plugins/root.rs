@@ -32,6 +32,8 @@ pub fn open_modal(panel: String, props: String, cx: &mut App) {
 }
 
 pub fn close_modal(cx: &mut App) {
+    // A shortcut being recorded in it is abandoned.
+    super::keys::end_capture(cx);
     cx.set_global(Modal(None));
 }
 

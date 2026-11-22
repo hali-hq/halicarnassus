@@ -10,10 +10,13 @@
 //! (`.setting(id, title, keywords)`); picking one opens its section with
 //! `{"setting": "<id>"}` in the section's props, so it can highlight it.
 
+mod keys;
+
 use hal_sdk::*;
 
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 const SEARCH_INPUT: &str = "settings-search";
+const KEYBINDINGS: &str = "hal.settings/keybindings";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
 
@@ -33,6 +36,7 @@ const ORDER: &[&str] = &[
     "hal.composer/settings",
     "hal.terminal/settings",
     "hal.files/settings",
+    "hal.settings/keybindings",
     "hal.plugins/plugins",
     "hal.plugins/layout",
 ];
@@ -55,6 +59,8 @@ struct Settings {
     selected: usize,
     /// The setting search opened the section at (passed to it as a prop).
     highlight: Option<String>,
+    /// Settings → Keybindings.
+    kb: keys::Keybindings,
 }
 persist!(Settings { section, claude_dir });
 
@@ -66,6 +72,8 @@ impl Plugin for Settings {
             .settings("claude", "Claude", "sparkle")
             .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
+            .settings("keybindings", "Keybindings", "command")
+            .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
             .build()
     }
@@ -83,6 +91,7 @@ impl Plugin for Settings {
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
             "claude" => self.claude_section(highlighted_setting(view).as_deref()),
+            "keybindings" => self.kb.render(view),
             _ => self.frame(view),
         }
     }
@@ -123,9 +132,28 @@ impl Plugin for Settings {
                 host::focus_input(SEARCH_INPUT);
                 return;
             }
+            UiEvent::InputChanged(state) if state.id == keys::FILTER_INPUT => {
+                self.kb.input_changed(state.text);
+                return;
+            }
+            UiEvent::KeyCaptured(key) => {
+                self.kb.key_captured(key);
+                return;
+            }
+            UiEvent::Timer(t) if t == "kb-fill-filter" => {
+                self.kb.fill_filter();
+                return;
+            }
+            UiEvent::Timer(t) if t.starts_with("kb-done:") => {
+                self.kb.timer(&t["kb-done:".len()..]);
+                return;
+            }
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
+        if self.kb.action(name, arg) {
+            return;
+        }
         match name {
             "section" => {
                 self.section = arg.to_owned();
@@ -269,6 +297,25 @@ impl Settings {
                             title: item.title.clone(),
                             detail: s.title.clone(),
                             icon: s.icon.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        // Shortcuts too: opening one shows it in Keybindings.
+        let keybindings = sections.iter().find(|s| s.panel == KEYBINDINGS);
+        if let Some(section) = keybindings {
+            for b in host::keybindings() {
+                let keys: Vec<String> = b.keys.iter().map(|k| util::pretty_keys(k)).collect();
+                if let Some(score) = match_score(query, &b.title, &format!("{} shortcut", b.owner)) {
+                    hits.push((
+                        score - 2,
+                        Hit {
+                            panel: KEYBINDINGS.into(),
+                            setting: Some(format!("kb:{}", b.id)),
+                            title: b.title,
+                            detail: if keys.is_empty() { "No shortcut".into() } else { keys.join(", ") },
+                            icon: section.icon.clone(),
                         },
                     ));
                 }
