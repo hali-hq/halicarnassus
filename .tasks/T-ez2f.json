@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-ab8x"
+  ],
+  "comments": [],
+  "created": 1795371500,
+  "description": "Phase 2 of T-wa6s. Design is there.\n\nScope:\n- A pane holds tabs. Each tab has its own back/forward history (⌘[ / ⌘]).\n- The tab strip shows only with 2+ tabs.\n- open(ref) still replaces the current tab. New tabs come from ⌘T, a modifier-click, or a drop onto the strip.\n- ⌘W closes the tab, and the pane closes with its last tab. ⌃Tab / ⌃⇧Tab cycle tabs.\n- Activity badges on background tabs.\n- Reorder tabs by drag.\n- Tabs persist across restarts.\n\nFollow-ups, not in v1:\n- Drag a tab to another pane.\n- Drag a tab to a pane edge to split it out.\n- Drop a pane or tab onto a workspace tab.",
+  "id": "T-ez2f",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Pane tabs: several tabs per pane, each with its own history",
+  "updated": 1795371500
+}

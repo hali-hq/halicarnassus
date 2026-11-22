@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795373879,
+  "description": "**Problem.** The watcher (`src/plugins/manager.rs`, `watch` / `rebuild_stale`) rebuilds a plugin's source whenever a file changes and swaps the build in. While someone (usually Claude) is mid-edit, that means:\n- every half-done save that fails to build pops a \"<plugin>: problem\" toast at the user (`src/plugins/root.rs`, `render_problems`), noise the editor will fix anyway;\n- every half-done save that *does* build gets loaded and runs, carrying state across versions that were never meant to run.\n\n**Rejected:** holding the toast while a running Claude turn has touched the plugin's folder (tried on branch `quiet-build-errors`, dropped). It only hides the symptom, can't see every way a plugin changes (scripts, `git checkout`, other editors, worktrees), and still loads intermediate builds.\n\n**Proposal: publish, don't live-reload.**\n- Saving no longer builds or loads. Edits accumulate on disk; the running plugin stays as it was.\n- Publishing is explicit: `hal build <id>` (already builds, waits, and returns errors to the caller, so the editor sees them, not the user) and a **Load changes** button in the Plugins panel.\n- The Plugins panel marks plugins whose source is newer than the loaded build (\"unpublished changes\") so edits aren't forgotten.\n- Error toasts only for loads the user started (or crashes), not for background builds.\n- Optional per-plugin **Live reload** toggle for hand-tweaking (themes, layouts), off by default.\n- Update the `halicarnassus:ui-plugins` and plugin-authoring skills (and Customize threads' prompt) to say: edit, then `hal build <id>` when done.\n- Consider built-ins when running from source: a thread editing `plugins/` on `main` currently changes the running app mid-edit; the same rule should apply.\n\n**Open questions:** whether new plugin folders still load automatically on first appearance; what `HAL_*` dev hooks and `hal restart` / app updates do with unpublished source (probably build what's on disk at launch); how the upstream-merge flow for customized built-ins interacts.",
+  "id": "T-kf6o",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Publish plugin changes explicitly instead of reloading on every save",
+  "updated": 1795373879
+}

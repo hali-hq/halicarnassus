@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795371500,
+  "description": "Phase 1 of T-wa6s. Design is there.\n\nScope:\n- Several tiling trees per window, one per workspace.\n- A title-bar tab bar, shown only with 2+ workspaces.\n- Workspaces are free-form. An optional project tag sets the title and the default cwd for new threads.\n- Sidebar click jumps to the workspace already showing the thread. ⌥-click opens it in the current workspace.\n- Activity badges on background workspaces.\n- Reorder workspaces by drag.\n- Keys: ⌘⇧T new, ⌘1…9 go to, ⌘⇧[ / ⌘⇧] previous / next.\n- Workspaces persist across restarts.\n\nHost side (thin): visibility, focus, open(ref) and `hal open` must know about workspaces that aren't showing.",
+  "id": "T-ab8x",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Window tabs: workspaces with their own pane tree",
+  "updated": 1795371500
+}

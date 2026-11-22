@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795358712,
+  "description": "Plugins have no way to take a password or API key: `text_input` always shows what's typed. The CLIProxyAPI user plugin needs one for its management key and works around it with a macOS password dialog via `osascript`.\n\nAdd a masked mode to inputs:\n\n- WIT: a `masked: bool` (or `secret`) field on `input-spec`; SDK: `.masked()` on `text_input`.\n- Host (`src/ui/text_input.rs`): draw bullets instead of the text, one line, no chips/spans; copy and cut do nothing; paste and typing work as usual.\n- Keep the text out of places it could leak: `hal ui` output, input-state echoed in logs, saved session drafts.\n- Docs: the element builder docs and the ui-plugins skill.\n\nThen switch the CLIProxyAPI plugin's login back to an in-panel field.",
+  "id": "T-9lh0",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Masked text inputs for secrets in the plugin API",
+  "updated": 1795358712
+}

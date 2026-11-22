@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795376052,
+  "description": "Attached images (screenshots pasted or dropped into the composer, and the ones shown in sent messages in the conversation) only appear as small thumbnails. Clicking one should open a full-size preview of the whole image.\n\n- **Where:** thumbnails in the composer's attachment strip (`plugins/composer`) and in user messages in the conversation view (`plugins/conversation`). Attachments are stored by `src/attachments.rs`.\n- **Preview:** an overlay over the window (or the pane) showing the image scaled to fit, on a dimmed backdrop. Close with Esc, a click outside, or the same key that opened it.\n- **Keyboard-first:** a rebindable key opens the focused or most recent attachment; arrow keys step between images when a message has several.\n- **Nice to have:** zoom to 100% / pan for large screenshots, copy the image, or reveal the file in Finder.",
+  "id": "T-fpxb",
+  "labels": [
+    "conversation",
+    "composer"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Click an attached screenshot to see it full size",
+  "updated": 1795376052
+}
