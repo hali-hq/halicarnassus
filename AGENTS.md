@@ -73,8 +73,9 @@ When the user says **merge and install**, do all of these:
 3. Merge it into `main` with `--no-ff`.
 4. Close out the docs: take the item out of `planned.md` and log it in today's history file.
 5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
-   Spotlight finds it. It refuses to run while the installed app is open, so ask the user to
-   quit it first. Don't quit it yourself: other threads may be running in it.
+   Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
+   swaps the bundle and restarts that app in place, so every conversation keeps running. Never
+   quit the app yourself: other threads may be running in it.
 6. Remove the worktree and delete the merged branch.
 
 "Merge" on its own means steps 1–4 and 6.

@@ -40,6 +40,14 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
 
 ## Next
 
+### A quit app's Claude sessions keep running, and the next launch resumes them twice
+Seen 2026-11-21 (thread "Threads API build plan"). The dev app (`target/release`, pid 11435)
+went away mid-turn and `/Applications/Halicarnassus.app` was launched. The thread's old
+`claude` process was not stopped: it was reparented to launchd and kept working. The new app
+started a second process with `--resume` on the same session, and the two edited the same
+worktree at once. Stop sessions when the app quits (or detect a live process for a session
+before resuming), and never resume a session another process still holds.
+
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
 has ⌘-click and a right-click menu for "open in a new pane"; ⌘K should match, e.g. ⌘Enter
@@ -87,12 +95,6 @@ holds plain text. The composer tracks mentions itself (`mentions` in
 `plugins/composer/src/lib.rs`), but the input can't style or hit-test ranges. Likely needs
 the input spec to take styled, clickable spans (a WIT change), or chips drawn by the composer
 outside the text. The conversation view could render mentions in sent messages as links too.
-
-### `install.sh` deletes the bundle the dev app runs from
-`scripts/bundle.sh` does `rm -rf target/release/Halicarnassus.app` and rebuilds it. The user's
-everyday app runs from there, so installing swaps the running app's bundle out from under it.
-`install.sh` only refuses while the `/Applications` copy runs. Either refuse while any instance
-runs from `target/release` too, or build into a staging folder that the running app doesn't use.
 
 ### Click through a live Claude folder switch
 Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been
