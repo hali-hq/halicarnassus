@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795354481,
+  "description": "Asked by the user (2026-11-22): a command to move an existing pane to a different place, the way ⌘P places a new one. Today a pane can only be moved by dragging the grip in its header.\n\n**Behaviour:** \"Pane: Move\" (in ⌘K, with a key that doesn't clash, e.g. ⌘⇧P or ⌥⌘P; check `hal commands`) lifts the focused pane into ⌘P's ghost: arrow keys move the glass preview through pane halves, Enter drops the pane there, Escape cancels and leaves everything as it was. The moved pane keeps its id, what it shows and its back/forward history, and keeps the focus. Its old spot closes the way closing a pane does (siblings take the room).\n\n**Where:** plugins/layouts only. The ghost (`ghost`, `Spot`) and T-lopt's `Tiling::new_pane_showing` are in `tiling.rs`; dragging a pane by its grip already moves an existing pane (the `pane:` drag payload and `tile-drop:`), so the move itself can reuse that code with the ghost's spot as the target. The sidebar and fixed panels: probably not movable this way, or only where dragging allows them.",
+  "id": "T-ltno",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Pane: Move, with the ghost pane and the keyboard",
+  "updated": 1795354481
+}
