@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795359196,
+      "by": "Paulius Imbrasas",
+      "text": "User (2026-11-22): build it as its own plugin (a key-binding helper), not part of the keybindings settings.",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795359131,
   "description": "Idea from the user (2026-11-22): a helper for learning shortcuts. Hold modifier keys (e.g. ⌘⇧) and, after a short delay, a small card appears at the bottom of the window (palette-like, but not the palette) listing what you can press now with those modifiers: key and action (\"P  Pane: Move\", \"N  New thread in a new pane\"…). It updates as you add or release modifiers and disappears when you let go or press a key, which runs as usual. A learning aid, so it must never get in the way.\n\n**Details to settle while building:**\n- **Delay:** ~0.5 s of holding with no other key, so quick shortcuts never flash it. A setting to turn it off.\n- **What it lists:** bindings that start with exactly the held modifiers, from the keybindings (app and plugin commands, including user overrides), grouped or sorted sensibly; context-specific ones (e.g. only when a composer has focus) shown only when they apply, if that is knowable. Chords: show the first key.\n- **Where it comes from:** plugins don't get modifier-only key events today, and adding a case to `host-event` or `ui-event` would pause user plugins. Keep it additive, e.g. the host notices modifiers held and mounts a panel a built-in plugin declares (props carry the modifiers), or a new host function to read held modifiers plus a timer. Per \"everything is a plugin\", the card itself should be a plugin panel (likely in plugins/settings next to the keybindings, or its own small plugin).\n- Don't show it while a modal (⌘K, ⌘P's ghost) is up, or when the window isn't focused.",
   "id": "T-qrw0",
@@ -11,5 +18,5 @@
   "size": "m",
   "status": "todo",
   "title": "Hold modifiers to see the shortcuts you can press",
-  "updated": 1795359131
+  "updated": 1795359196
 }
