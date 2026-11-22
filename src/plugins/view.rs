@@ -223,8 +223,8 @@ impl PluginView {
             self.list_generation += 1;
             for entry in self.lists.values_mut() {
                 entry.cache.clear();
-                let count = entry.keys.len();
-                entry.state.splice(0..count, count);
+                // Not a splice: that would throw away the scroll position.
+                entry.state.remeasure();
             }
         }
         self.rendered = Some((epoch, generation, self.size));
@@ -1012,18 +1012,17 @@ impl PluginView {
         });
         let (old, new) = (&entry.keys, &spec.items);
         if old != new {
-            let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-            let max_suffix = old.len().min(new.len()) - prefix;
-            let suffix = old
-                .iter()
-                .rev()
-                .zip(new.iter().rev())
-                .take(max_suffix)
-                .take_while(|(a, b)| a == b)
-                .count();
-            entry
-                .state
-                .splice(prefix..old.len() - suffix, new.len() - prefix - suffix);
+            let changes = list_changes(old, new);
+            // Rows changed in place keep their place and the scroll position.
+            // Splicing them would reset the scroll anchor to the start of the
+            // range whenever the row at the top is inside it: the view jumped
+            // up to a tool row that changed far above.
+            for row in changes.remeasure {
+                entry.state.remeasure_items(row..row + 1);
+            }
+            if let Some((range, count)) = changes.splice {
+                entry.state.splice(range, count);
+            }
             let keep: std::collections::HashSet<&String> = new.iter().collect();
             entry.cache.retain(|k, _| keep.contains(k));
             entry.keys = new.clone();
@@ -1558,4 +1557,62 @@ pub fn error_box(err: &str, plugin: Option<String>, cx: &mut App) -> AnyElement 
             )
         })
         .into_any_element()
+}
+
+/// How a list's rows changed from `old` keys to `new`: the rows whose key
+/// changed in place (to re-measure), and the rows inserted or removed (one
+/// splice: the old range and how many rows replace it).
+#[derive(Debug, PartialEq)]
+struct ListChanges {
+    remeasure: Vec<usize>,
+    splice: Option<(std::ops::Range<usize>, usize)>,
+}
+
+/// Compare keys by common prefix and suffix, then pair the rows in between
+/// by position: pairs whose key differs are re-measured, and the rows left
+/// over (inserted or removed) are spliced in after them.
+fn list_changes(old: &[String], new: &[String]) -> ListChanges {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let max_suffix = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old_mid, new_mid) = (old.len() - prefix - suffix, new.len() - prefix - suffix);
+    let paired = old_mid.min(new_mid);
+    let remeasure = (prefix..prefix + paired).filter(|&i| old[i] != new[i]).collect();
+    let splice = (old_mid != new_mid).then(|| (prefix + paired..prefix + old_mid, new_mid - paired));
+    ListChanges { remeasure, splice }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
+        let c = list_changes(&keys(old), &keys(new));
+        (c.remeasure, c.splice)
+    }
+
+    #[test]
+    fn rows_changed_in_place_are_remeasured_not_spliced() {
+        // A tool row far up stops spinning and a message arrives: the rows in
+        // between are left alone, so the scroll anchor among them stays put.
+        assert_eq!(changes("a t~r b c last end", "a t~i b c last msg end"), (vec![1], Some((5..5, 1))));
+        // Changes in place only: nothing spliced.
+        assert_eq!(changes("a b c", "a B C"), (vec![1, 2], None));
+        // Rows removed from the middle.
+        assert_eq!(changes("a b c d", "a d"), (vec![], Some((1..3, 0))));
+        // Rows added at the end.
+        assert_eq!(changes("a end", "a b c end"), (vec![], Some((1..1, 2))));
+        // Nothing changed.
+        assert_eq!(changes("a b", "a b"), (vec![], None));
+    }
 }
