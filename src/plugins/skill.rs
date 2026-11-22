@@ -82,9 +82,22 @@ pub fn hal_permission_rules() -> Vec<String> {
     PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
 }
 
-/// `--settings` for a session: allow the pre-approved `hal` commands.
+/// `--settings` for a session: allow the pre-approved `hal` commands, and let
+/// it message the app's other threads without asking (`hal hook send-message`
+/// says "allow" for those and nothing otherwise, so messages to other Claude
+/// sessions still get the usual check).
 pub fn session_settings() -> String {
-    serde_json::json!({ "permissions": { "allow": hal_permission_rules() } }).to_string()
+    let send_message_hook = format!("{} hook send-message", quote(&cli_path()));
+    serde_json::json!({
+        "permissions": { "allow": hal_permission_rules() },
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "SendMessage",
+                "hooks": [{ "type": "command", "command": send_message_hook, "timeout": 10 }],
+            }],
+        },
+    })
+    .to_string()
 }
 
 fn quote(path: &Path) -> String {

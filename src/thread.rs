@@ -307,6 +307,11 @@ pub enum StreamedKind {
 }
 
 impl Thread {
+    /// The process id of its live Claude session, if it has one.
+    pub fn session_pid(&self) -> Option<i32> {
+        self.session.as_ref().map(ClaudeSession::pid)
+    }
+
     pub fn new(
         cwd: PathBuf,
         model: Option<String>,

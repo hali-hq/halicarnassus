@@ -1,5 +1,5 @@
 //! Where Halicarnassus keeps its data, and where the running app listens for
-//! the `hal` command. Shared with `src/bin/hal.rs` (by `#[path]`), so it must
+//! the `hal` command. Shared with `src/bin/hal/main.rs` (by `#[path]`), so it must
 //! stay free of dependencies.
 
 use std::path::{Path, PathBuf};

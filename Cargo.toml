@@ -10,10 +10,10 @@ publish = false
 name = "halicarnassus"
 path = "src/main.rs"
 
-# Drives the running app from a terminal or a Claude thread (see src/bin/hal.rs).
+# Drives the running app from a terminal or a Claude thread (see src/bin/hal/main.rs).
 [[bin]]
 name = "hal"
-path = "src/bin/hal.rs"
+path = "src/bin/hal/main.rs"
 
 [dependencies]
 # GPUI tracks Zed's main branch; the crates.io release lags by a year.

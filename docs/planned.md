@@ -157,6 +157,23 @@ search never loads transcripts. A setting turns it off (background model calls c
 on by default. Also useful for archive and sidebar previews, `@thread` mentions and handoffs
 (pass the summary, not the transcript), and cheap context via `hal`.
 
+### Thread-to-thread messages: cover first contact by name
+`hal hook send-message` lets threads in the app message each other without auto mode's check,
+but only when the recipient is given by `uds:` address (pid in the socket name). Replies use
+the address; first messages usually go by session name (ListAgents shows names), which the
+app can't map to a thread, so those still get the usual check and can be blocked. Options: the
+app learns each thread's session name (if Claude Code exposes it, e.g. in the stream or via
+the socket), or the skill tells threads to address app threads by `uds:` address. Background:
+history 2026-11-21, "Reworked: threads in the app may message each other".
+
+### Thread-to-thread messages: confirm a hook "allow" beats an auto-mode denial
+The hook relies on two undocumented Claude Code behaviours: local addresses look like
+`uds:<dir>/<pid>.sock` with the `claude` pid, and a `PreToolUse` "allow" skips auto mode's
+check. The second was never seen against an actual denial (the test replies were allowed
+anyway). Reproduce a blocked reply (like the "go, commit my work" one) with the hook installed;
+if it's still blocked, the approach needs rethinking. A Claude Code update changing either
+detail makes the hook silently fall back to the usual check.
+
 ## Ideas
 
 ### Real glass behind the ⌘K palette and menus

@@ -1,4 +1,4 @@
-//! The socket the `hal` command talks to (see `src/bin/hal.rs`).
+//! The socket the `hal` command talks to (see `src/bin/hal/main.rs`).
 //!
 //! One request per connection: a JSON line `{"args": [...], "cwd": "..."}`,
 //! answered with `{"ok": bool, "output": "..."}`. Connections are read on
@@ -23,7 +23,7 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{Effect, t},
 };
-use crate::{locations, store};
+use crate::{app_state, locations, store};
 
 pub fn socket_path() -> PathBuf {
     locations::socket_path(&store::data_dir())
@@ -349,6 +349,15 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        // For `hal hook send-message` (not in the help: sessions ask it,
+        // people don't): whether a Claude process is one of our threads'.
+        (Some("peer-is-thread"), Some(pid)) => {
+            let Ok(pid) = pid.parse::<i32>() else { return fail(format!("Not a process id: {pid}")) };
+            cx.update(|cx| {
+                let ours = app_state::get(cx).read(cx).all_threads().any(|t| t.read(cx).session_pid() == Some(pid));
+                if ours { ok("yes") } else { fail("no") }
+            })
+        }
         (Some(verb @ ("grant" | "revoke")), Some(id)) => {
             let capability = arg(2).unwrap_or(crate::processes::CAPABILITY).to_owned();
             let allow = verb == "grant";
