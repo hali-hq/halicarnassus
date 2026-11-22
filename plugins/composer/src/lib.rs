@@ -144,6 +144,10 @@ struct ThreadState {
     mentions: HashMap<String, String>,
     /// The chips last given to the input (`set-input-spans`).
     spans: Vec<(u32, u32, String)>,
+    /// Retries of file mentions not found yet: the project's file index may
+    /// still be loading (it starts on the first search).
+    span_retries: u32,
+    span_retry_pending: bool,
 }
 persist!(ThreadState { attachments, text, cursor });
 
@@ -349,6 +353,7 @@ impl Composer {
                 let st = self.threads.entry(thread.to_owned()).or_default();
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
+                st.span_retries = 0;
                 self.update_completion(thread);
                 self.update_spans(thread);
             }
@@ -436,6 +441,11 @@ impl Composer {
                     self.tick_pending = false;
                 } else if let Some(thread) = token.strip_prefix("focus:") {
                     host::focus_input(&input_id(thread));
+                } else if let Some(thread) = token.strip_prefix("spans:") {
+                    if let Some(st) = self.threads.get_mut(thread) {
+                        st.span_retry_pending = false;
+                    }
+                    self.update_spans(thread);
                 } else if let Some(thread) = token.strip_prefix("complete:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.retry_pending = false;
@@ -699,11 +709,14 @@ impl Composer {
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
         let mut all_threads: Option<Vec<ThreadSummary>> = None;
         let mut spans = Vec::new();
+        let mut missing_files = false;
         for (start, end, kind) in found {
             let reference = match kind {
                 Ok(path) => {
                     let abs = absolute(&cwd, &path);
-                    self.file_exists(&cwd, &path, &abs).then(|| Ref::file(abs))
+                    let exists = self.file_exists(&cwd, &path, &abs);
+                    missing_files |= !exists;
+                    exists.then(|| Ref::file(abs))
                 }
                 Err(token) => {
                     let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
@@ -727,6 +740,11 @@ impl Composer {
             }
         }
         let Some(st) = self.threads.get_mut(thread) else { return };
+        if missing_files && st.span_retries < MAX_RETRIES && !st.span_retry_pending {
+            st.span_retries += 1;
+            st.span_retry_pending = true;
+            host::set_timer(250, &action("spans", thread));
+        }
         // Sent while there are any: the input moves them as text changes, but
         // forgets them when its text is replaced.
         if spans.is_empty() && st.spans.is_empty() {
