@@ -1382,8 +1382,12 @@ interface host {
     /// [args…]` would, right after your call returns: e.g.
     /// `call-plugin("hal.composer", "mention", [path])`. `plugin` is an id
     /// or its last dot-separated part. The callee sees no `thread` and the
-    /// active thread's folder as `cwd`. Its answer isn't returned; a failure
-    /// is logged.
+    /// active thread's folder as `cwd` (empty when no thread is active), so a
+    /// project's plugin answers only while a thread in its project is active.
+    /// Its answer isn't returned; a failure (no such plugin, an error) goes
+    /// to the app's log under your id. The callee runs with its own
+    /// capabilities and can't tell your call from `hal call`, so a `call`
+    /// method should only do what it would do for Claude or the user.
     call-plugin: func(plugin: string, method: string, args: list<string>);
     plugins: func() -> list<plugin-status>;
     reload-plugin: func(id: string);

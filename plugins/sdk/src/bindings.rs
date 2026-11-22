@@ -15034,8 +15034,12 @@ pub mod hal {
             /// [args…]` would, right after your call returns: e.g.
             /// `call-plugin("hal.composer", "mention", [path])`. `plugin` is an id
             /// or its last dot-separated part. The callee sees no `thread` and the
-            /// active thread's folder as `cwd`. Its answer isn't returned; a failure
-            /// is logged.
+            /// active thread's folder as `cwd` (empty when no thread is active), so a
+            /// project's plugin answers only while a thread in its project is active.
+            /// Its answer isn't returned; a failure (no such plugin, an error) goes
+            /// to the app's log under your id. The callee runs with its own
+            /// capabilities and can't tell your call from `hal call`, so a `call`
+            /// method should only do what it would do for Claude or the user.
             #[allow(async_fn_in_trait)]
             pub fn call_plugin(plugin: &str, method: &str, args: &[_rt::String]) -> () {
                 unsafe {
