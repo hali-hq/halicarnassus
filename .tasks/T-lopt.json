@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1795353653,
-  "description": "Follow-up to T-6kjd, from the user (2026-11-22). ⌘Enter in ⌘K opens the pick beside the current pane. Add **⌘⇧Enter**: open it through ⌘P's ghost pane (the \"new pane\" placement UI: arrow keys move a glass preview through pane halves, Enter places it), so you choose where it goes and how it splits. ⌘Enter stays the quick default. Do the same for ⌘⇧-click on sidebar rows if that's simple. Needs a way for the palette to hand a reference to the layout's ghost (the layout plugin owns it: `tile-focus-ghost`, `Spot`), e.g. a layout command that starts the ghost for a given reference, or `host::open` with a \"choose\" placement if one exists. Show the hint next to ⌘↵ in the palette row.",
+  "description": "Follow-up to T-6kjd, from the user (2026-11-22). Today ⌘Enter (and ⌘-click) in ⌘K opens the pick \"beside\" the pane used last, which feels like a random place. **⌘Enter should open the pick through ⌘P's ghost pane instead**: the \"new pane\" placement UI where arrow keys move a glass preview through pane halves and Enter places it. So you always choose where it goes and how it splits. That is the default; no separate ⌘⇧Enter variant. Plain Enter is unchanged (open with the usual rules).\n\nDo the same for ⌘-click in ⌘K, and consider the sidebar's ⌘-click / \"Open in a new pane\" for consistency. Needs a way for the palette to hand a reference to the layout's ghost (the layout plugin owns it: `tile-focus-ghost`, `Spot`), e.g. a layout command that starts the ghost for a given reference, or a \"choose\" placement for `host::open` if adding one can be additive. Update the row hint (\"⌘↵ choose pane\", or similar).",
   "id": "T-lopt",
   "labels": [
     "palette",
@@ -10,6 +10,6 @@
   "priority": 0,
   "size": "s",
   "status": "todo",
-  "title": "⌘K: ⌘⇧Enter opens the pick with the ghost pane to choose where",
-  "updated": 1795353653
+  "title": "⌘K: ⌘Enter opens the pick with the ghost pane to choose where",
+  "updated": 1795353857
 }
