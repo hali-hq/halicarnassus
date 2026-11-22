@@ -857,10 +857,21 @@ impl Composer {
             st.completion = None;
             return;
         }
+        // A query with spaces only carries on a popup that's open for this
+        // trigger: typing on after a finished mention doesn't search again.
+        let several_words = query.contains(char::is_whitespace);
+        if several_words && st.completion.as_ref().is_none_or(|c| c.start != start) {
+            st.completion = None;
+            return;
+        }
         let Some(cwd) = host::thread(thread).map(|t| t.cwd) else { return };
         let items = completion_items(kind, &query, &cwd, thread);
         if items.is_empty() {
             st.completion = None;
+            // Nothing has all the words: the user has moved on to prose.
+            if several_words {
+                return;
+            }
             // The project's file index or command list may still be loading.
             if st.retries < MAX_RETRIES && !st.retry_pending {
                 st.retries += 1;
@@ -1021,9 +1032,12 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
     {
         return Some((CompletionKind::Skill, word_start, cursor, query.to_owned()));
     }
+    // The query may run on past spaces (`@fix the bu`), to name a thread or
+    // task by several words; `update_completion` only follows it there while
+    // the popup stays open. A new line ends it.
     let at = before.rfind('@')?;
     let query = &before[at + 1..];
-    if query.contains(char::is_whitespace) {
+    if query.starts_with(char::is_whitespace) || query.contains('\n') {
         return None;
     }
     // `@` must start a word (so emails like a@b.com don't trigger).
@@ -1051,7 +1065,8 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
                     let by_kind = !query.is_empty() && s.kind.starts_with(query);
                     mentionable_items(s, if by_kind { "" } else { query }, MAX_PLUGIN_ITEMS)
                 }));
-                let room = MAX_ITEMS.saturating_sub(items.len());
+                // Paths have no spaces: several words are a thread or task.
+                let room = if query.contains(char::is_whitespace) { 0 } else { MAX_ITEMS.saturating_sub(items.len()) };
                 items.extend(host::search_files(cwd, query, room as u32).into_iter().map(|path| {
                     let (dir, name) = match path.rsplit_once('/') {
                         Some((dir, name)) => (dir.to_owned(), name.to_owned()),
@@ -1098,14 +1113,18 @@ fn mentionable_items(source: &MentionSource, query: &str, limit: usize) -> Vec<C
         .collect()
 }
 
-/// How well `query` matches a mentionable (higher is better): its token
-/// starting with it, then a word of its title starting with it, then either
-/// containing it. None: no match.
+/// How well `query` matches a mentionable (higher is better): every word of
+/// it has to match, and the worst match counts. None: no match.
 fn mentionable_score(query: &str, m: &Mentionable) -> Option<u8> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let query = query.to_lowercase();
+    // `None` sorts before `Some`, so one word not matching makes it `None`;
+    // no words at all matches everything.
+    query.split_whitespace().map(|word| word_score(word, m)).min().unwrap_or(Some(0))
+}
+
+/// How well one word matches a mentionable: its token starting with it, then
+/// a word of its title starting with it, then either containing it.
+fn word_score(word: &str, m: &Mentionable) -> Option<u8> {
+    let query = word.to_lowercase();
     let token = m.token.to_lowercase();
     let title = m.title.to_lowercase();
     if token.starts_with(&query) {
@@ -1161,7 +1180,8 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
         .filter(|t| t.id != current && t.title.is_some() && !host::thread_items(&t.id).is_empty())
         .filter(|t| {
             let title = t.title.as_deref().unwrap_or_default();
-            query.is_empty() || title.to_lowercase().contains(&query) || slug(title).contains(&query)
+            let (lower, slugged) = (title.to_lowercase(), slug(title));
+            query.split_whitespace().all(|word| lower.contains(word) || slugged.contains(word))
         })
         .collect();
     threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -2399,6 +2419,10 @@ mod tests {
         assert_eq!(mentionable_score("pop", &task), Some(2));
         assert_eq!(mentionable_score("opup", &task), Some(1));
         assert_eq!(mentionable_score("zzz", &task), None);
+        // Every word has to match; the worst match counts.
+        assert_eq!(mentionable_score("t-a pop", &task), Some(2));
+        assert_eq!(mentionable_score("pop zzz", &task), None);
+        assert_eq!(mentionable_score("pop ", &task), Some(2));
     }
 
     #[test]
@@ -2429,7 +2453,11 @@ mod tests {
         assert_eq!(d("look at @src/ma", 15), Some((true, 8, 15, "src/ma".into())));
         assert_eq!(d("mail a@b.com", 12), None);
         assert_eq!(d("@", 1), Some((true, 0, 1, String::new())));
-        assert_eq!(d("@done then", 10), None);
+        // Several words carry on (the popup decides whether to follow);
+        // a space right after `@` or a new line ends it.
+        assert_eq!(d("@fix the bu", 11), Some((true, 0, 11, "fix the bu".into())));
+        assert_eq!(d("@ then", 6), None);
+        assert_eq!(d("@done\nthen", 10), None);
         let skill = |t: &str, c| detect(t, c).filter(|(k, ..)| *k == CompletionKind::Skill).map(|(_, s, e, q)| (s, e, q));
         assert_eq!(skill("$", 1), Some((0, 1, String::new())));
         assert_eq!(skill("use $data", 9), Some((4, 9, "data".into())));
