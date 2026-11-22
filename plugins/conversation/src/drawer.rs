@@ -51,7 +51,7 @@ pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
         .gap(6.)
         .children(summaries)
         .child(
-            icon_button("columns")
+            icon_button("panel-right")
                 .tooltip(tip)
                 .on_click(action("drawer", thread))
                 .when(open, |d| d.bg("surface-hover").text_color("text")),

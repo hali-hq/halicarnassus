@@ -59,6 +59,8 @@ pub enum Icon {
     Refresh,
     Command,
     Sidebar,
+    /// A panel on the right: the conversation's drawer.
+    PanelRight,
     Columns,
     Rows,
     Grip,
@@ -107,6 +109,7 @@ impl Icon {
             Icon::Refresh => "refresh",
             Icon::Command => "command",
             Icon::Sidebar => "sidebar",
+            Icon::PanelRight => "panel-right",
             Icon::Columns => "columns",
             Icon::Rows => "rows",
             Icon::Grip => "grip",
@@ -191,6 +194,9 @@ impl Icon {
             Icon::Sidebar => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>"#
             }
+            Icon::PanelRight => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#
+            }
             Icon::Columns => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#
             }
@@ -245,7 +251,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 43] = [
+    const ALL: [Icon; 44] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -278,6 +284,7 @@ impl Icon {
         Icon::Refresh,
         Icon::Command,
         Icon::Sidebar,
+        Icon::PanelRight,
         Icon::Columns,
         Icon::Rows,
         Icon::Grip,
