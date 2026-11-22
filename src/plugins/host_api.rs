@@ -744,6 +744,21 @@ impl Host for HostState {
     fn file_view_scroll(&mut self, handle: u32, line: u64) {
         crate::textfiles::scroll(self, handle, line)
     }
+    fn file_view_state(&mut self, handle: u32) -> Option<t::FileViewInfo> {
+        crate::ui::file_view::state(&self.plugin_id, handle, self.app())
+    }
+    fn file_view_keys(&mut self, keys: Vec<(String, String)>) {
+        self.effects.push(Effect::FileViewKeys(keys));
+    }
+    fn file_find(&mut self, handle: u32, query: String, case_sensitive: bool) {
+        crate::textfiles::find(self, handle, &query, case_sensitive)
+    }
+    fn file_find_state(&mut self, handle: u32) -> Option<t::FileFindInfo> {
+        crate::textfiles::find_state(self, handle)
+    }
+    fn file_find_next(&mut self, handle: u32, forward: bool) -> Option<u64> {
+        crate::textfiles::find_next(self, handle, forward)
+    }
     fn set_blur(&mut self, radius: f32) {
         self.effects.push(Effect::SetBlur(radius));
     }

@@ -11,6 +11,16 @@
 //! map turns the next access into SIGBUS, which would take the app down. With
 //! `pread` it's a short read we report as an error.
 //!
+//! Once indexed, the same thread keeps watching the file. If it grows (a
+//! log being written), the new bytes are indexed and a finished search
+//! carries on over them. If it shrinks, or the path now names another file
+//! (a log rotated into place), it's opened again from the start.
+//!
+//! Searching (`file-find`) is another background thread per file: it reads
+//! the file in chunks, finds the query with `memchr::memmem` and counts line
+//! breaks on the way, so matches are kept as line numbers (up to
+//! [`MAX_FIND_LINES`]), one per line, in order.
+//!
 //! Handles belong to the plugin id, like processes, so they survive hot
 //! reloads. Plugins need the "read-files" capability (see
 //! `crate::processes::grants`), checked in [`gate`].
@@ -19,12 +29,13 @@ use std::{
     collections::HashMap,
     fs::File,
     io,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use crate::plugins::runtime::{Effect, HostState, t};
@@ -44,28 +55,91 @@ const SNIFF: usize = 8 << 10;
 const CACHED_BLOCKS: usize = 24;
 /// Where the native view cuts long lines.
 pub const VIEW_LINE_BYTES: usize = 4 << 10;
+/// Bytes read per call while searching.
+const FIND_CHUNK: usize = 4 << 20;
+/// Matching lines a search keeps: 8 MB of line numbers.
+pub const MAX_FIND_LINES: usize = 1_000_000;
+/// The longest query searched for.
+const MAX_QUERY: usize = 1 << 10;
+/// How often an indexed file is checked for growth or replacement.
+const WATCH_EVERY: Duration = Duration::from_millis(500);
+/// How often the watch looks whether the file was closed.
+const WATCH_TICK: Duration = Duration::from_millis(100);
 
 // ---- One file ------------------------------------------------------------------------
 
 pub struct TextFile {
     path: PathBuf,
-    file: File,
-    size: u64,
+    /// Swapped for a new one when the file is replaced (see [`Change`]).
+    file: RwLock<Arc<File>>,
+    /// Bytes, as of the last check; grows with the file.
+    size: AtomicU64,
     binary: bool,
     index: Mutex<Index>,
     cancel: AtomicBool,
     cache: Mutex<BlockCache>,
+    /// The last search, if any.
+    find: Mutex<Option<Arc<Find>>>,
+    /// A line `file-find-next` moved the views' cursor to, until they've
+    /// moved it (effects apply after the plugin call, so a second call in
+    /// the same frame would otherwise start from the old cursor).
+    pub pending_cursor: Mutex<Option<u64>>,
+}
+
+/// A search of one file for one query.
+pub struct Find {
+    pub query: String,
+    pub case_sensitive: bool,
+    cancel: AtomicBool,
+    progress: Mutex<FindProgress>,
+}
+
+#[derive(Default)]
+struct FindProgress {
+    /// Lines with a match, ascending, each once.
+    lines: Vec<u64>,
+    scanned: u64,
+    done: bool,
+    capped: bool,
+    /// Where the last line searched starts, and its number: a search that
+    /// finished carries on from there when the file grows (that line may
+    /// have been only partly written).
+    resume: (u64, u64),
+}
+
+/// A snapshot of a search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindInfo {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub matches: u64,
+    pub scanned: u64,
+    pub done: bool,
+    pub capped: bool,
 }
 
 #[derive(Default)]
 struct Index {
     /// `checkpoints[k]` is the byte offset where line `k * STRIDE` starts.
     checkpoints: Vec<u64>,
-    /// Complete lines so far; the unterminated last line is added when done.
+    /// Lines so far: complete ones, plus an unterminated last line once
+    /// indexing has caught up with the end (`tail`).
     lines: u64,
+    /// The last line counted in `lines` has no line break (yet).
+    tail: bool,
     scanned: u64,
     done: bool,
     error: Option<String>,
+}
+
+/// What a check of an indexed file found.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Same,
+    /// It's longer: index the rest.
+    Grew(u64),
+    /// It's shorter, or the path names another file now: start over.
+    Replaced,
 }
 
 #[derive(Default)]
@@ -100,8 +174,8 @@ impl TextFile {
         let binary = sniff[..n].contains(&0);
         let text = Arc::new(TextFile {
             path: path.to_owned(),
-            file,
-            size,
+            file: RwLock::new(Arc::new(file)),
+            size: AtomicU64::new(size),
             binary,
             index: Mutex::new(Index {
                 checkpoints: vec![0],
@@ -109,11 +183,13 @@ impl TextFile {
             }),
             cancel: AtomicBool::new(false),
             cache: Mutex::new(BlockCache::default()),
+            find: Mutex::new(None),
+            pending_cursor: Mutex::new(None),
         });
         let worker = text.clone();
         std::thread::Builder::new()
             .name("textfile-index".into())
-            .spawn(move || worker.build_index())?;
+            .spawn(move || worker.index_and_watch())?;
         Ok(text)
     }
 
@@ -121,13 +197,22 @@ impl TextFile {
         let index = self.index.lock().unwrap();
         Info {
             path: self.path.clone(),
-            size: self.size,
+            size: self.size(),
             lines: index.lines,
             indexed: index.scanned,
             done: index.done,
             binary: self.binary,
             error: index.error.clone(),
         }
+    }
+
+    fn size(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// The open file (it's swapped when the file is replaced).
+    fn handle(&self) -> Arc<File> {
+        self.file.read().unwrap().clone()
     }
 
     /// Lines available so far (grows while indexing).
@@ -139,26 +224,249 @@ impl TextFile {
         self.index.lock().unwrap().done
     }
 
-    /// Stop indexing (the file was closed).
+    /// Stop indexing and searching (the file was closed).
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(find) = self.find.lock().unwrap().take() {
+            find.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
-    fn build_index(&self) {
-        let mut buf = vec![0; INDEX_CHUNK];
-        let mut offset = 0u64;
-        let mut lines = 0u64;
-        let mut last_byte = b'\n';
-        let mut fresh = Vec::new();
-        while offset < self.size {
-            if self.cancel.load(Ordering::Relaxed) {
+    /// Search for `query` on a background thread, replacing the last
+    /// search; an empty query just stops it. Without `case_sensitive`,
+    /// ASCII letters match either case.
+    pub fn find(self: &Arc<Self>, query: &str, case_sensitive: bool) {
+        let mut current = self.find.lock().unwrap();
+        if current.as_ref().is_some_and(|f| f.query == query && f.case_sensitive == case_sensitive) {
+            return;
+        }
+        if let Some(old) = current.take() {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        if query.is_empty() || query.len() > MAX_QUERY {
+            return;
+        }
+        let find = Arc::new(Find {
+            query: query.to_owned(),
+            case_sensitive,
+            cancel: AtomicBool::new(false),
+            progress: Mutex::new(FindProgress::default()),
+        });
+        *current = Some(find.clone());
+        drop(current);
+        self.spawn_search(find);
+    }
+
+    fn spawn_search(self: &Arc<Self>, find: Arc<Find>) {
+        let file = self.clone();
+        let worker = find.clone();
+        let spawned = std::thread::Builder::new()
+            .name("textfile-find".into())
+            .spawn(move || file.search(&worker));
+        if spawned.is_err() {
+            find.progress.lock().unwrap().done = true;
+        }
+    }
+
+    /// The file grew: a finished search carries on over the new bytes.
+    fn resume_search(self: &Arc<Self>) {
+        let Some(find) = self.current_find() else { return };
+        {
+            let mut progress = find.progress.lock().unwrap();
+            if !progress.done || progress.capped {
                 return;
             }
-            let want = INDEX_CHUNK.min((self.size - offset) as usize);
-            let n = match read_full(&self.file, &mut buf[..want], offset) {
+            progress.done = false;
+        }
+        self.spawn_search(find);
+    }
+
+    /// The last search, if any.
+    pub fn current_find(&self) -> Option<Arc<Find>> {
+        self.find.lock().unwrap().clone()
+    }
+
+    fn search(&self, find: &Find) {
+        let mut needle = find.query.as_bytes().to_vec();
+        if !find.case_sensitive {
+            needle.make_ascii_lowercase();
+        }
+        let finder = memchr::memmem::Finder::new(&needle);
+        // Read a little past each chunk so a match across its end is found;
+        // only matches starting inside the chunk count.
+        let overlap = needle.len() - 1;
+        let mut buf = vec![0; FIND_CHUNK + overlap];
+        let (mut offset, mut line) = find.progress.lock().unwrap().resume;
+        // Where the line being searched starts.
+        let mut line_start = offset;
+        let mut found = Vec::new();
+        let file = self.handle();
+        // The size is read each time round: bytes appended meanwhile are
+        // searched too.
+        while offset < self.size() {
+            if find.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            // A reopen can make it smaller; this search is cancelled then.
+            let left = self.size().saturating_sub(offset);
+            let want = (FIND_CHUNK + overlap).min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = match read_full(&file, &mut buf[..want], offset) {
+                Ok(n) if n > 0 => n,
+                // Shrunk or unreadable: what's found so far stands.
+                _ => break,
+            };
+            if !find.case_sensitive {
+                buf[..n].make_ascii_lowercase();
+            }
+            let chunk = n.min(FIND_CHUNK);
+            let mut counted = 0;
+            let mut last = None;
+            for pos in finder.find_iter(&buf[..n]) {
+                if pos >= chunk {
+                    break;
+                }
+                line += newlines(&buf[counted..pos]);
+                counted = pos;
+                if last != Some(line) {
+                    found.push(line);
+                    last = Some(line);
+                }
+            }
+            line += newlines(&buf[counted..chunk]);
+            if let Some(pos) = memchr::memrchr(b'\n', &buf[..chunk]) {
+                line_start = offset + pos as u64 + 1;
+            }
+            offset += chunk as u64;
+            let mut progress = find.progress.lock().unwrap();
+            if progress.lines.last().is_some_and(|l| found.first() == Some(l)) {
+                found.remove(0);
+            }
+            let room = MAX_FIND_LINES - progress.lines.len();
+            if found.len() > room {
+                found.truncate(room);
+                progress.capped = true;
+            }
+            progress.lines.append(&mut found);
+            progress.scanned = offset;
+            if progress.capped {
+                break;
+            }
+        }
+        let mut progress = find.progress.lock().unwrap();
+        progress.resume = (line_start, line);
+        progress.done = true;
+    }
+
+    /// Index the file, then watch it until it's closed: index what's
+    /// appended, and start over when it's replaced.
+    fn index_and_watch(self: &Arc<Self>) {
+        loop {
+            if !self.index_to_end() {
+                return;
+            }
+            let change = loop {
+                let mut waited = Duration::ZERO;
+                while waited < WATCH_EVERY {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(WATCH_TICK);
+                    waited += WATCH_TICK;
+                }
+                match self.check() {
+                    Change::Same => {}
+                    change => break change,
+                }
+            };
+            match change {
+                Change::Grew(size) => {
+                    self.size.store(size, Ordering::Relaxed);
+                    self.index.lock().unwrap().done = false;
+                    self.cache.lock().unwrap().blocks.clear();
+                }
+                Change::Replaced => {
+                    if !self.reopen() {
+                        return;
+                    }
+                }
+                Change::Same => {}
+            }
+        }
+    }
+
+    /// Whether the file grew, shrank or was replaced since the last check.
+    /// A path that's gone (deleted, or mid-rotation) counts as no change.
+    fn check(&self) -> Change {
+        let Ok(open) = self.handle().metadata() else { return Change::Same };
+        let Ok(now) = std::fs::metadata(&self.path) else { return Change::Same };
+        let size = self.size();
+        if (now.dev(), now.ino()) != (open.dev(), open.ino()) || open.len() < size {
+            Change::Replaced
+        } else if open.len() > size {
+            Change::Grew(open.len())
+        } else {
+            Change::Same
+        }
+    }
+
+    /// Open the path again and start over: index, cache and search.
+    /// Returns whether that worked (if not, the error is shown).
+    fn reopen(self: &Arc<Self>) -> bool {
+        let file = match File::open(&self.path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
+            Ok(opened) => opened,
+            Err(err) => {
+                self.fail(&err.to_string());
+                return false;
+            }
+        };
+        *self.file.write().unwrap() = Arc::new(file.0);
+        self.size.store(file.1, Ordering::Relaxed);
+        *self.index.lock().unwrap() = Index {
+            checkpoints: vec![0],
+            ..Index::default()
+        };
+        self.cache.lock().unwrap().blocks.clear();
+        let old = self.find.lock().unwrap().take();
+        if let Some(old) = old {
+            old.cancel.store(true, Ordering::Relaxed);
+            self.find(&old.query, old.case_sensitive);
+        }
+        true
+    }
+
+    /// Index from where indexing got to up to the file's size. Returns
+    /// false if the file was closed or reading failed.
+    fn index_to_end(self: &Arc<Self>) -> bool {
+        let (mut offset, mut lines) = {
+            let mut index = self.index.lock().unwrap();
+            // An unterminated last line counted before is counted again
+            // when its line break turns up (or at the end).
+            if std::mem::take(&mut index.tail) {
+                index.lines -= 1;
+            }
+            (index.scanned, index.lines)
+        };
+        let resumed = offset > 0;
+        let size = self.size();
+        let file = self.handle();
+        let mut buf = vec![0; INDEX_CHUNK];
+        let mut last_byte = b'\n';
+        let mut fresh = Vec::new();
+        while offset < size {
+            if self.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let want = INDEX_CHUNK.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
+            let n = match read_full(&file, &mut buf[..want], offset) {
                 Ok(n) if n == want => n,
-                Ok(_) => return self.fail("The file got shorter while it was being read."),
-                Err(err) => return self.fail(&err.to_string()),
+                Ok(_) => {
+                    self.fail("The file got shorter while it was being read.");
+                    return false;
+                }
+                Err(err) => {
+                    self.fail(&err.to_string());
+                    return false;
+                }
             };
             for pos in memchr::memchr_iter(b'\n', &buf[..n]) {
                 lines += 1;
@@ -173,11 +481,18 @@ impl TextFile {
             index.lines = lines;
             index.scanned = offset;
         }
-        let mut index = self.index.lock().unwrap();
-        if self.size > 0 && last_byte != b'\n' {
-            index.lines += 1;
+        {
+            let mut index = self.index.lock().unwrap();
+            if size > 0 && last_byte != b'\n' {
+                index.lines += 1;
+                index.tail = true;
+            }
+            index.done = true;
         }
-        index.done = true;
+        if resumed {
+            self.resume_search();
+        }
+        true
     }
 
     fn fail(&self, message: &str) {
@@ -196,7 +511,8 @@ impl TextFile {
             (index.checkpoints[(start / STRIDE) as usize], index.lines)
         };
         let count = count.min((available - start) as usize);
-        let mut reader = LineReader::new(&self.file, from, self.size);
+        let file = self.handle();
+        let mut reader = LineReader::new(&file, from, self.size());
         for _ in 0..start % STRIDE {
             if !reader.skip_line() {
                 return Vec::new();
@@ -250,6 +566,48 @@ impl TextFile {
         }
         lines
     }
+}
+
+impl Find {
+    pub fn info(&self) -> FindInfo {
+        let progress = self.progress.lock().unwrap();
+        FindInfo {
+            query: self.query.clone(),
+            case_sensitive: self.case_sensitive,
+            matches: progress.lines.len() as u64,
+            scanned: progress.scanned,
+            done: progress.done,
+            capped: progress.capped,
+        }
+    }
+
+    /// Which matching line `line` is (0-based), if it's one.
+    pub fn index_of(&self, line: u64) -> Option<u64> {
+        let progress = self.progress.lock().unwrap();
+        progress.lines.binary_search(&line).ok().map(|ix| ix as u64)
+    }
+
+    /// The first matching line after `from` (`forward`) or before it,
+    /// wrapping around; from the start (or the end) without `from`.
+    pub fn next(&self, from: Option<u64>, forward: bool) -> Option<u64> {
+        let progress = self.progress.lock().unwrap();
+        let lines = &progress.lines;
+        let (first, last) = (*lines.first()?, *lines.last()?);
+        Some(match (from, forward) {
+            (None, true) => first,
+            (None, false) => last,
+            (Some(from), true) => lines.get(lines.partition_point(|&l| l <= from)).copied().unwrap_or(first),
+            (Some(from), false) => {
+                let ix = lines.partition_point(|&l| l < from);
+                if ix == 0 { last } else { lines[ix - 1] }
+            }
+        })
+    }
+}
+
+/// Line breaks in `bytes`.
+fn newlines(bytes: &[u8]) -> u64 {
+    memchr::memchr_iter(b'\n', bytes).count() as u64
 }
 
 /// `read_at` until `buf` is full or the file ends. Returns the bytes read.
@@ -492,6 +850,50 @@ pub fn scroll(host: &mut HostState, handle: u32, line: u64) {
     }
 }
 
+pub fn find(host: &mut HostState, handle: u32, query: &str, case_sensitive: bool) {
+    if gate(host, false).is_ok()
+        && let Some(file) = get(&host.plugin_id, handle)
+    {
+        file.find(query, case_sensitive);
+    }
+}
+
+/// The file's search, and which match the cursor of the plugin's view is on.
+pub fn find_state(host: &mut HostState, handle: u32) -> Option<t::FileFindInfo> {
+    gate(host, false).ok()?;
+    let file = get(&host.plugin_id, handle)?;
+    let find = file.current_find()?;
+    let cursor = cursor_of(host, handle, &file);
+    let info = find.info();
+    Some(t::FileFindInfo {
+        query: info.query,
+        case_sensitive: info.case_sensitive,
+        matches: info.matches,
+        current: cursor.and_then(|line| find.index_of(line)),
+        scanned: info.scanned,
+        done: info.done,
+        capped: info.capped,
+    })
+}
+
+/// The next match from the cursor of the plugin's view of the file; the
+/// view's cursor moves there once this call returns.
+pub fn find_next(host: &mut HostState, handle: u32, forward: bool) -> Option<u64> {
+    gate(host, false).ok()?;
+    let file = get(&host.plugin_id, handle)?;
+    let find = file.current_find()?;
+    let line = find.next(cursor_of(host, handle, &file), forward)?;
+    *file.pending_cursor.lock().unwrap() = Some(line);
+    host.effects.push(Effect::FileViewReveal(handle, line));
+    Some(line)
+}
+
+/// Where the cursor of the plugin's view of `file` is, or is about to be.
+fn cursor_of(host: &HostState, handle: u32, file: &TextFile) -> Option<u64> {
+    let pending = *file.pending_cursor.lock().unwrap();
+    pending.or_else(|| crate::ui::file_view::state(&host.plugin_id, handle, host.app())?.cursor)
+}
+
 pub fn close(host: &mut HostState, handle: u32) {
     if let Some(file) = registry()
         .files
@@ -526,6 +928,99 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("indexing didn't finish");
+    }
+
+    fn searched(file: &Arc<TextFile>, query: &str, case_sensitive: bool) -> Arc<Find> {
+        file.find(query, case_sensitive);
+        let find = file.current_find().unwrap();
+        for _ in 0..500 {
+            if find.info().done {
+                return find;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("searching didn't finish");
+    }
+
+    #[test]
+    fn finds_matching_lines_once_each() {
+        let mut text = String::new();
+        for i in 0..1000 {
+            text.push_str(&match i % 100 {
+                7 => format!("{i} ERROR here, and error again\n"),
+                42 => format!("{i} an error\n"),
+                _ => format!("{i} fine\n"),
+            });
+        }
+        let file = indexed(&temp("find.txt", text.as_bytes()));
+        let find = searched(&file, "error", false);
+        let lines: Vec<u64> = (0..1000).filter(|i| matches!(i % 100, 7 | 42)).collect();
+        assert_eq!(find.info().matches, lines.len() as u64);
+        assert_eq!(find.index_of(42), Some(1));
+        assert_eq!(find.index_of(43), None);
+        assert_eq!(find.next(None, true), Some(7));
+        assert_eq!(find.next(Some(7), true), Some(42));
+        assert_eq!(find.next(Some(50), false), Some(42));
+        assert_eq!(find.next(Some(942), true), Some(7));
+        assert_eq!(find.next(Some(7), false), Some(942));
+        // Case-sensitive: only the "ERROR" lines.
+        let find = searched(&file, "ERROR", true);
+        assert_eq!(find.info().matches, 10);
+        assert_eq!(find.next(None, true), Some(7));
+        // An empty query stops searching.
+        file.find("", false);
+        assert!(file.current_find().is_none());
+    }
+
+    /// Wait until `ok` holds (the watch checks every half second).
+    fn eventually(what: &str, ok: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} didn't happen");
+    }
+
+    #[test]
+    fn follows_a_growing_file_and_starts_over_when_replaced() {
+        let path = temp("grow.txt", b"one\ntw");
+        let file = indexed(&path);
+        assert_eq!(file.lines(0, 10, 100), ["one", "tw"]);
+        searched(&file, "two", true);
+        assert_eq!(file.current_find().unwrap().info().matches, 0);
+
+        // Appended: the partial last line is finished, and new lines come.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"o\nthree two\n").unwrap();
+        eventually("growth", || file.line_count() == 3 && file.is_indexed());
+        assert_eq!(file.lines(0, 10, 100), ["one", "two", "three two"]);
+        assert_eq!(file.info().size, 18);
+        // The finished search carried on over the new lines.
+        let find = file.current_find().unwrap();
+        eventually("search", || find.info().done && find.info().matches == 2);
+        assert_eq!(find.next(None, true), Some(1));
+
+        // Replaced by a shorter file: start over.
+        std::fs::write(&path, b"new\n").unwrap();
+        eventually("reopen", || file.line_count() == 1 && file.is_indexed());
+        assert_eq!(file.lines(0, 10, 100), ["new"]);
+        let find = file.current_find().unwrap();
+        eventually("search again", || find.info().done);
+        assert_eq!(find.info().matches, 0);
+    }
+
+    #[test]
+    fn finds_matches_across_chunk_ends() {
+        // A match straddling the end of the first chunk, on line 1.
+        let mut text = vec![b'x'; FIND_CHUNK - 3];
+        text.push(b'\n');
+        text.extend_from_slice(b"needle\nlast\n");
+        let file = indexed(&temp("chunks.txt", &text));
+        let find = searched(&file, "needle", true);
+        assert_eq!(find.next(None, true), Some(1));
+        assert_eq!(find.info().matches, 1);
+        assert_eq!(searched(&file, "last", true).next(None, true), Some(2));
     }
 
     #[test]

@@ -115,6 +115,11 @@ pub enum Effect {
     RequestCapability(crate::processes::grants::Grantee, String),
     /// Scroll the plugin's `file-view`s of a file to a line.
     FileViewScroll(u32, u64),
+    /// Put the cursor of the plugin's `file-view`s of a file on a line,
+    /// scrolling only as far as it takes to show it.
+    FileViewReveal(u32, u64),
+    /// What keys do in the plugin's `file-view`s: (keystroke, action).
+    FileViewKeys(Vec<(String, String)>),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
     /// `backdrop-blur`: (node id, the glass, or none to stop).

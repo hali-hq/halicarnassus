@@ -1179,7 +1179,10 @@ interface types {
     /// A file opened with `file-open`.
     record file-info {
         path: string,
-        /// Bytes, as of opening: later growth isn't read until it's reopened.
+        /// Bytes so far. The host watches the file: when it grows, the new
+        /// lines are indexed (and a finished search carries on over them);
+        /// when it shrinks or the path names another file, it's read again
+        /// from the start.
         size: u64,
         /// Lines found so far (a last line without a line break counts once
         /// indexing is done).
@@ -1192,6 +1195,35 @@ interface types {
         binary: bool,
         /// Reading failed partway, e.g. the file shrank.
         error: option<string>,
+    }
+
+    /// Where a `file-view` is and what's selected (`file-view-state`).
+    record file-view-info {
+        /// The first line on screen (0-based) and how many lines fit.
+        top: u64,
+        rows: u32,
+        /// The cursor line (0-based): clicked, moved with the keys, gone to
+        /// with `file-view-scroll`, or a match `file-find-next` went to.
+        cursor: option<u64>,
+        /// The selected lines, first and last (0-based, inclusive), when
+        /// more than the cursor's line is selected.
+        selection: option<tuple<u64, u64>>,
+    }
+
+    /// A search in an open file (`file-find`), as it stands.
+    record file-find-info {
+        query: string,
+        case-sensitive: bool,
+        /// Lines with a match found so far (a line counts once).
+        matches: u64,
+        /// Which of them the cursor is on (0-based), if it's on one.
+        current: option<u64>,
+        /// Bytes searched so far.
+        scanned: u64,
+        /// The whole file has been searched (or reading it failed).
+        done: bool,
+        /// It stopped at the most matching lines it keeps (1,000,000).
+        capped: bool,
     }
 
     record command-ref {
@@ -1210,7 +1242,7 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
-        file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
+        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source,
     };
 
@@ -1615,8 +1647,31 @@ interface host {
     /// far are returned.
     file-lines: func(handle: u32, start: u64, count: u32, max-line-bytes: u32) -> list<string>;
     /// Scroll every `file-view` of this file so `line` (0-based) is near the
-    /// top, and highlight it.
+    /// top, and put the cursor on it.
     file-view-scroll: func(handle: u32, line: u64);
+    /// Where your view of file `handle` is and what's selected; none until
+    /// it's drawn.
+    file-view-state: func(handle: u32) -> option<file-view-info>;
+    /// What keys do in your `file-view`s, replacing the defaults: (keystroke,
+    /// action) pairs, keystrokes written like "shift-down" or "cmd-c" (as
+    /// `keys-for` gives them). Actions: cursor-up, cursor-down, page-up,
+    /// page-down, top, bottom, select-up, select-down, select-page-up,
+    /// select-page-down, select-top, select-bottom, select-all, copy,
+    /// clear-selection, scroll-left, scroll-right. Other keys pass on to
+    /// keybindings. Declare them with `key-info` so the user can rebind
+    /// them, and send them again on `keybindings-changed`. For every file
+    /// view of your plugin; forgotten when it reloads.
+    file-view-keys: func(keys: list<tuple<string, string>>);
+    /// Search file `handle` for `query` on a background thread, replacing
+    /// its last search; an empty query stops it. Matches are highlighted in
+    /// the file's views. Without `case-sensitive`, ASCII letters match
+    /// either case. Ask how it's going with `file-find-state`.
+    file-find: func(handle: u32, query: string, case-sensitive: bool);
+    file-find-state: func(handle: u32) -> option<file-find-info>;
+    /// Put the cursor of the file's views on the next matching line after
+    /// it (`forward`) or before it, wrapping around, and scroll there.
+    /// Returns that line (0-based), or none when there's no match yet.
+    file-find-next: func(handle: u32, forward: bool) -> option<u64>;
     /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.

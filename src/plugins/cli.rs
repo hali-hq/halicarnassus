@@ -439,18 +439,23 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
                 .collect::<Vec<_>>()
                 .join("\n"))
         }),
-        (Some("run"), Some(command)) => cx.update(|cx| {
-            let known = cx
-                .global::<PluginRegistry>()
-                .commands_with(cx.global::<UiConfig>())
-                .iter()
-                .any(|c| c.id == command);
-            if !known {
-                return fail(format!("There's no command {command}. `hal commands` lists them."));
-            }
-            registry::run_command(command, cx);
-            ok(format!("Ran {command}."))
-        }),
+        // Like `click` and `keys`, it returns once the UI has caught up, so
+        // keys typed next land where the command put the focus.
+        (Some("run"), Some(command)) => {
+            let reply = cx.update(|cx| {
+                let known = cx
+                    .global::<PluginRegistry>()
+                    .commands_with(cx.global::<UiConfig>())
+                    .iter()
+                    .any(|c| c.id == command);
+                if !known {
+                    return Err(format!("There's no command {command}. `hal commands` lists them."));
+                }
+                registry::run_command(command, cx);
+                Ok(format!("Ran {command}."))
+            });
+            settled(reply, cx).await
+        }
         (Some("ui"), _) => {
             let with_text = args.iter().any(|a| a == "--text");
             let plugin = args.iter().skip(1).find(|a| *a != "--text").cloned();
