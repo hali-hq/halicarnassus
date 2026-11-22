@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::{
     attachments::{self, Attachment},
+    background::Tasks,
     git,
     claude::{
         CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
@@ -441,6 +442,8 @@ pub struct Thread {
     pub updated_at: u64,
     /// Latest context-window breakdown reported by the CLI.
     pub context: Option<ContextUsage>,
+    /// Background commands, monitors and subagents its sessions ran.
+    pub tasks: Tasks,
     context_poll: ContextPoll,
     /// The Claude config folder the session last ran in (see
     /// `claude::config_dir`).
@@ -572,6 +575,7 @@ impl Thread {
             created_at: now,
             updated_at: now,
             context: None,
+            tasks: Tasks::default(),
             context_poll: ContextPoll::default(),
             claude_config_dir: None,
             restart_after_turn: false,
@@ -627,6 +631,7 @@ impl Thread {
         thread.rules = snapshot.rules;
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
+        thread.tasks = snapshot.tasks;
         thread.claude_config_dir = snapshot.claude_config_dir;
         if snapshot.work_dir.is_some() {
             thread.work_dir = snapshot.work_dir;
@@ -653,6 +658,8 @@ impl Thread {
 
     /// Anything mid-flight when the app quit is over now.
     fn settle_interrupted(&mut self) {
+        // The app quit, and the session's processes with it.
+        self.tasks.session_ended();
         // The process that would have read a steered message is gone: send it
         // again after the next turn instead.
         for outgoing in &mut self.outbox {
@@ -703,6 +710,7 @@ impl Thread {
             cache: self.cache,
             fork_pending: self.fork_pending,
             worktree_pending: self.worktree_pending.as_deref(),
+            tasks: &self.tasks,
             items: &self.items,
         }
     }
@@ -793,6 +801,9 @@ impl Thread {
     /// Drop the process on purpose (its exit isn't reported as a crash).
     fn end_process(&mut self) {
         self.requeue_unread();
+        if self.tasks.session_ended() {
+            self.persist_dirty = true;
+        }
         self.session = None;
         self._events = None;
         self.restart_after_turn = false;
@@ -1300,6 +1311,19 @@ impl Thread {
             self.notice(format!("Interrupt failed: {err:#}"), true);
         }
         cx.notify();
+    }
+
+    /// Stop one of the session's tasks (see [`crate::background`]).
+    pub fn stop_task(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let running = self.tasks.get(task_id).is_some_and(|t| t.is_running());
+        if !running {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        if let Err(err) = session.stop_task(task_id) {
+            self.notice(format!("Couldn't stop the task: {err:#}"), true);
+            cx.notify();
+        }
     }
 
     pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
@@ -1866,6 +1890,9 @@ impl Thread {
                     if let Some(ix) = self.find_tool(&result.tool_use_id)
                         && let ItemKind::Tool(tool) = &mut self.items[ix].kind
                     {
+                        if self.tasks.tool_result(&result.tool_use_id, &result.content) {
+                            self.persist_dirty = true;
+                        }
                         tool.output = Some(ToolOutput {
                             content: result.content,
                             is_error: result.is_error,
@@ -1967,6 +1994,17 @@ impl Thread {
                     self.send_with(next.text, next.attachments, next.envelope, cx);
                 }
             }
+            ClaudeEvent::Task(event) => {
+                let running = self.tasks.running_in_background();
+                if self.tasks.apply(event) {
+                    self.resolve_task_calls();
+                    self.persist_dirty = true;
+                    // The sidebar marks threads with work still running.
+                    if running != self.tasks.running_in_background() {
+                        cx.emit(ThreadEvent::MetadataChanged);
+                    }
+                }
+            }
             ClaudeEvent::Stderr(line) => {
                 if self.stderr_tail.len() >= 20 {
                     self.stderr_tail.pop_front();
@@ -1978,6 +2016,10 @@ impl Thread {
             ClaudeEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;
+                if self.tasks.session_ended() {
+                    self.persist_dirty = true;
+                    cx.emit(ThreadEvent::MetadataChanged);
+                }
                 self.requeue_unread();
                 self.finish_streaming();
                 self.resolve_pending_permissions(false);
@@ -2267,12 +2309,21 @@ impl Thread {
     }
 
     pub fn find_tool(&self, id: &str) -> Option<usize> {
-        if id.is_empty() {
-            return None;
+        find_tool_in(&self.items, id)
+    }
+
+    /// Note each task's tool call (item and tool name), the first time it
+    /// can be found, so the task list never has to search the transcript.
+    fn resolve_task_calls(&mut self) {
+        let items = &self.items;
+        for task in self.tasks.unresolved() {
+            let Some(ix) = task.tool_use_id.as_deref().and_then(|id| find_tool_in(items, id)) else {
+                continue;
+            };
+            if let ItemKind::Tool(tool) = &items[ix].kind {
+                task.call = Some((items[ix].id, tool.name.clone()));
+            }
         }
-        self.items
-            .iter()
-            .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
     }
 }
 
@@ -2431,4 +2482,14 @@ mod tests {
         let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
         assert!(!json.contains("worktree_pending"));
     }
+}
+
+/// The newest tool call with this id (see [`Thread::find_tool`]).
+fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
 }

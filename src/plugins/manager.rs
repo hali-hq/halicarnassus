@@ -793,6 +793,7 @@ fn swap_in(
             entry.runtime_theme.clear();
             entry.view_keys.clear();
             entry.mentions.clear();
+            entry.extensions.clear();
         }
     });
     eprintln!("[plugins] loaded {plugin_id} ({key})");

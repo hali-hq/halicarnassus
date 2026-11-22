@@ -6,6 +6,7 @@
 
 mod app_state;
 mod attachments;
+mod background;
 mod claude;
 mod dev;
 mod git;

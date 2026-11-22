@@ -38,8 +38,8 @@ struct ScrollRequests(HashMap<(String, String), u32>);
 
 impl Global for ScrollRequests {}
 
-/// `scroll-to-child`: scroll the plugin's box `id` to show child `child`
-/// when it next draws (whichever of the plugin's views has it).
+/// `scroll-to-child`: scroll the plugin's box or list `id` to show child (or
+/// row) `child` when it next draws (whichever of the plugin's views has it).
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.default_global::<ScrollRequests>().0.insert((plugin.to_owned(), id), child);
     cx.refresh_windows();
@@ -121,6 +121,13 @@ pub struct PluginView {
     size: (f32, f32),
     error: Option<String>,
     lists: HashMap<String, ListEntry>,
+    /// Ids of the lists the last render drew: the others are dropped (a
+    /// conversation's list is per thread, so a pane would otherwise keep
+    /// every thread it ever showed).
+    drawn_lists: Vec<String>,
+    /// The next list's selection-key base, in `LIST_KEY_STRIDE`s: counted,
+    /// so a list made after one was dropped never shares another's.
+    next_list_base: usize,
     list_generation: u64,
     slots: HashMap<String, Entity<PluginView>>,
     /// When each slot's view was last on screen: views off it for a while
@@ -202,6 +209,8 @@ impl PluginView {
             size: (0., 0.),
             error: None,
             lists: HashMap::new(),
+            drawn_lists: Vec::new(),
+            next_list_base: 1,
             list_generation: 0,
             slots: HashMap::new(),
             slot_seen: HashMap::new(),
@@ -422,6 +431,11 @@ impl PluginView {
             }
             t::NodeKind::List(spec) => {
                 let state = self.sync_list(spec);
+                // `scroll-to-child` on a list: bring that row into view.
+                let key = (self.plugin.clone(), spec.id.clone());
+                if let Some(row) = cx.default_global::<ScrollRequests>().0.remove(&key) {
+                    state.scroll_to_reveal_item(row as usize);
+                }
                 let list_id = spec.id.clone();
                 el = el.child(
                     list(
@@ -1135,7 +1149,11 @@ impl PluginView {
     /// Bring a list's rows in line with the latest keys, re-measuring only rows
     /// whose keys changed.
     fn sync_list(&mut self, spec: &t::ListSpec) -> ListState {
-        let next_base = (self.lists.len() + 1) * LIST_KEY_STRIDE;
+        self.drawn_lists.push(spec.id.clone());
+        let next_base = self.next_list_base * LIST_KEY_STRIDE;
+        if !self.lists.contains_key(&spec.id) {
+            self.next_list_base += 1;
+        }
         let entry = self.lists.entry(spec.id.clone()).or_insert_with(|| {
             let state = ListState::new(0, ListAlignment::Top, px(800.));
             if spec.follow_tail {
@@ -1358,6 +1376,7 @@ impl Render for PluginView {
         self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
         self.drawn_scrolls.clear();
+        self.drawn_lists.clear();
         self.drawn_splits.clear();
         if !cx.has_active_drag() {
             self.drop_hover = None;
@@ -1373,6 +1392,8 @@ impl Render for PluginView {
             (None, None) => div().into_any_element(),
         };
         self.sweep_backdrops(backdrops_before);
+        // Forget lists no longer drawn, rows and scroll position with them.
+        self.lists.retain(|id, _| self.drawn_lists.contains(id));
         // Forget splits no longer drawn (pane ids only grow).
         self.split_bounds.borrow_mut().splits.retain(|id, _| self.drawn_splits.iter().any(|(drawn, ..)| drawn == id));
         let junctions = self.junction_handles(cx);

@@ -407,6 +407,13 @@ impl Sidebar {
         let indent = INDENT * depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
+        // Idle, but with work still going in the background (commands,
+        // monitors, agents): not "nothing happening".
+        let background = if running {
+            0
+        } else {
+            host::thread_tasks(&thread.id).iter().filter(|t| t.background && t.status == "running").count()
+        };
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         // The plugin that started it, if one did: named quietly after the title.
         let started_by = match &thread.parent {
@@ -513,6 +520,20 @@ impl Sidebar {
                 div().size(7.).rounded_full().bg("warning").tooltip("Waiting for you")
             } else if running {
                 spinner()
+            } else if background > 0 && !hovered {
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(2.)
+                    .text_xs()
+                    .text_color("accent")
+                    .tooltip(if background == 1 {
+                        "1 task running in the background".to_owned()
+                    } else {
+                        format!("{background} tasks running in the background")
+                    })
+                    .child(icon("terminal").size(12.))
+                    .when(background > 1, |d| d.child(background.to_string()))
             } else if hovered {
                 div()
                     .flex_row()

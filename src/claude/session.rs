@@ -388,6 +388,12 @@ impl ClaudeSession {
         self.control("interrupt", json!({ "subtype": "interrupt" }))
     }
 
+    /// Stop one of the session's tasks (a background command, a monitor, a
+    /// subagent): the CLI's own `stop_task`, as its task list does.
+    pub fn stop_task(&self, task_id: &str) -> Result<()> {
+        self.control("stop_task", json!({ "subtype": "stop_task", "task_id": task_id }))
+    }
+
     pub fn set_model(&self, model: &str) -> Result<()> {
         self.control("set_model", json!({ "subtype": "set_model", "model": model }))
     }
