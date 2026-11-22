@@ -38,6 +38,10 @@ fn main() {
     // login shell can take a second, which the user would see as a blank gap).
     if !handoff::restarted() {
         claude::session::inherit_login_shell_path();
+        // Sessions an earlier run left running (it crashed or was killed):
+        // end them before any thread resumes one. After a restart in place
+        // they're ours, handed over.
+        claude::live::stop_leftovers();
     }
     // After a restart in place, carry on where we were (not in a new thread).
     let explicit = if handoff::restarted() { None } else { explicit_project() };
