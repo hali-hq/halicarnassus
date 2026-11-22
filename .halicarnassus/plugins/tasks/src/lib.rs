@@ -44,6 +44,9 @@ struct Tasks {
     show_closed: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
+    /// An action that failed while the user was being asked for access:
+    /// run again once they answer (`plugins-changed`).
+    retry: Option<String>,
 }
 
 impl Tasks {
@@ -673,8 +676,15 @@ impl Plugin for Tasks {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ActiveThreadChanged(_) => self.sync_place(),
-            // Access granted, or a watched folder changed.
-            HostEvent::PluginsChanged | HostEvent::PathChanged(_) => self.reload(),
+            HostEvent::PluginsChanged => {
+                // Perhaps the user just answered an access prompt.
+                if let Some(action) = self.retry.take() {
+                    self.notice = None;
+                    self.action(&action);
+                }
+                self.reload();
+            }
+            HostEvent::PathChanged(_) => self.reload(),
             _ => {}
         }
     }
@@ -688,6 +698,15 @@ impl Plugin for Tasks {
 
 impl Tasks {
     fn action(&mut self, a: &str) {
+        self.run_action(a);
+        // Asked for access mid-action: say so plainly, and retry when answered.
+        if self.notice.as_deref().is_some_and(|n| n.contains("Waiting for the user")) {
+            self.notice = Some("Allow Tasks to read and write files in the prompt; it carries on by itself.".into());
+            self.retry = Some(a.to_owned());
+        }
+    }
+
+    fn run_action(&mut self, a: &str) {
         let (verb, arg) = a.split_once(':').unwrap_or((a, ""));
         let open = self.open.clone().unwrap_or_default();
         match verb {
