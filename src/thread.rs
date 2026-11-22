@@ -1393,7 +1393,9 @@ impl Thread {
                 session_id,
                 model,
                 permission_mode,
+                skills,
             } => {
+                project::set_skills(&self.cwd, skills, cx);
                 if self.session_id.as_deref() != Some(&session_id) {
                     self.persist_dirty = true;
                     // A fork's first turn: it has a session of its own now.
@@ -1559,6 +1561,8 @@ impl Thread {
                 }
                 self.stderr_tail.push_back(line);
             }
+            // Only the probe asks for these (`project::ensure`).
+            ClaudeEvent::Skills(_) => {}
             ClaudeEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;

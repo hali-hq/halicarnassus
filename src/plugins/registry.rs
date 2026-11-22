@@ -699,6 +699,24 @@ pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
     }
 }
 
+/// `call-plugin`: plugin `from` calls `target`'s `call` export, as `hal call`
+/// would, with no thread and the active thread's folder as the caller. The
+/// answer goes nowhere; a failure is logged under `from`.
+fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx: &mut App) {
+    let cwd = {
+        let state = crate::app_state::get(cx).read(cx);
+        state
+            .active_id(cx)
+            .and_then(|id| state.thread(&id, cx))
+            .map(|t| t.read(cx).cwd.display().to_string())
+            .unwrap_or_default()
+    };
+    let caller = t::Caller { thread: None, cwd };
+    if let Err(err) = call_method(target, method, args, &caller, cx) {
+        eprintln!("[plugin {from}] call-plugin {target} {method}: {err}");
+    }
+}
+
 /// `hal call <plugin> <method> [args…]`: the plugin's `call` export.
 pub fn call_method(
     name: &str,
@@ -1034,6 +1052,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
             Effect::SetLayout(layout) => config::update(cx, |c| c.layout = Some(layout)),
             Effect::RunCommand(id) => run_command(&id, cx),
+            Effect::CallPlugin(target, method, args) => call_from_plugin(plugin_id, &target, &method, &args, cx),
             Effect::ReloadPlugin(id) => manager::reload_by_id(&id, cx),
             Effect::SetTheme(overrides) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {

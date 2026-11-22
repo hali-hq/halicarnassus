@@ -127,6 +127,8 @@ struct Files {
     pane_errors: BTreeMap<String, String>,
     /// What we last put in the catalog.
     published: Vec<String>,
+    /// The keys bound to `mention` (read on first render: not in `init`).
+    mention_keys: Option<Vec<String>>,
 }
 
 impl Plugin for Files {
@@ -142,6 +144,8 @@ impl Plugin for Files {
             .command("collapse-all", "Files: Collapse all folders", None)
             .command("go-to-line", "Files: Go to line…", Some("ctrl-g"))
             .command("close-file", "Files: Close the open file", None)
+            .command("mention", "Files: Mention the selected file in the composer", None)
+            .key("mention", "Mention the selected file in the composer", &["alt-enter"])
             .capability("read-files")
             .build()
     }
@@ -169,6 +173,7 @@ impl Plugin for Files {
         self.sync();
         self.sync_file();
         self.arm_timer();
+        self.mention_keys();
         if self.rows_dirty {
             self.rebuild_rows();
         }
@@ -263,6 +268,7 @@ impl Plugin for Files {
                 self.relist = true;
             }
             HostEvent::ViewsChanged => self.close_unshown(),
+            HostEvent::KeybindingsChanged => self.mention_keys = None,
             _ => {}
         }
         self.publish();
@@ -298,6 +304,12 @@ impl Files {
                 return;
             }
             UiEvent::InputKey((state, key)) if state.id == FILTER => {
+                if self.mention_keys().contains(&key) {
+                    if let Some(path) = self.view.selected.clone() {
+                        self.mention(&path);
+                    }
+                    return;
+                }
                 match key.as_str() {
                     "escape" => {
                         host::set_input_text(FILTER, "");
@@ -355,6 +367,14 @@ impl Files {
                 self.open_file(arg);
             }
             "close-file" => self.close_file(),
+            // From the menu or footer ("mention:<path>"), or the command.
+            "mention" => {
+                let path = if arg.is_empty() { self.view.selected.clone() } else { Some(arg.to_owned()) };
+                self.close_menu();
+                if let Some(path) = path {
+                    self.mention(&path);
+                }
+            }
             "go-to-line" => {
                 if self.view.handle.is_some() {
                     host::focus_input(GOTO);
@@ -619,6 +639,19 @@ impl Files {
         Some(self.view.expanded.entry(root).or_default())
     }
 
+    /// The keys bound to `mention`, which the filter hands over.
+    fn mention_keys(&mut self) -> &[String] {
+        self.mention_keys.get_or_insert_with(|| host::keys_for("mention"))
+    }
+
+    /// Put an `@mention` of `rel` in the active thread's composer (it makes
+    /// the path relative to that thread's folder).
+    fn mention(&self, rel: &str) {
+        if let Some(path) = self.absolute(rel) {
+            host::call_plugin("hal.composer", "mention", &[path]);
+        }
+    }
+
     fn absolute(&self, rel: &str) -> Option<String> {
         let root = self.root.as_deref()?.trim_end_matches('/');
         Some(if rel.is_empty() { root.to_owned() } else { format!("{root}/{rel}") })
@@ -786,6 +819,8 @@ impl Files {
 
     /// The filter box, the tree (or filter matches) and the selection footer.
     fn tree_column(&self) -> El {
+        let mut filter_keys = vec!["escape", "up", "down", "enter"];
+        filter_keys.extend(self.mention_keys.iter().flatten().map(String::as_str));
         let body = match &self.root {
             None => empty_state("Open a thread to see its project's files.", true),
             Some(_) if self.files.is_empty() && !self.listed => {
@@ -822,9 +857,7 @@ impl Files {
                         .child(icon("search").size(12.).text_color("text-faint"))
                         .child(
                             div().flex_1().min_w_0().child(
-                                text_input(FILTER, "Filter files")
-                                    .max_lines(1)
-                                    .intercept(&["escape", "up", "down", "enter"]),
+                                text_input(FILTER, "Filter files").max_lines(1).intercept(&filter_keys),
                             ),
                         ),
                 ),
@@ -1108,7 +1141,8 @@ impl Files {
     fn context_menu(&self, path: &str, dir: bool) -> El {
         let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-menu", "row-menu")
             .child(menu_item("Copy relative path", false, action("copy-rel", path)))
-            .child(menu_item("Copy full path", false, action("copy-abs", path)));
+            .child(menu_item("Copy full path", false, action("copy-abs", path)))
+            .child(menu_item("Mention in composer", false, action("mention", path)));
         menu = menu.child(menu_separator()).child(menu_item(
             if dir { "Open in Finder" } else { "Open with default app" },
             false,
@@ -1137,6 +1171,12 @@ impl Files {
             .text_xs()
             .text_color("text-faint")
             .child(div().flex_1().min_w_0().truncate().mono().child(sel_text(selected.to_owned())))
+            .child(
+                icon_button("message")
+                    .size(20.)
+                    .tooltip("Mention in composer")
+                    .on_click(action("mention", selected)),
+            )
             .child(
                 icon_button("copy")
                     .size(20.)

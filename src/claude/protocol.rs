@@ -129,7 +129,11 @@ pub enum ClaudeEvent {
         session_id: String,
         model: Option<String>,
         permission_mode: Option<String>,
+        /// The skills the user can run as `/name` (the message's `skills`).
+        skills: Vec<String>,
     },
+    /// Response to a `reload_skills` control request: the skills' names.
+    Skills(Vec<String>),
     MessageStart {
         message_id: String,
     },
@@ -292,6 +296,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                 session_id: str_field(&msg, "session_id")?,
                 model: str_field(&msg, "model"),
                 permission_mode: str_field(&msg, "permissionMode"),
+                skills: names(msg.get("skills")),
             }),
             _ => None,
         },
@@ -395,6 +400,12 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             let payload = response.get("response")?;
             if payload.get("categories").is_some() {
                 return parse_context_usage(payload).map(ClaudeEvent::ContextUsage);
+            }
+            // `reload_skills` answers with the skills as `{name, …}` records.
+            if let Some(skills) = payload.get("skills").and_then(Value::as_array) {
+                return Some(ClaudeEvent::Skills(
+                    skills.iter().filter_map(|s| str_field(s, "name")).collect(),
+                ));
             }
             let models = payload.get("models")?.as_array()?;
             let commands = payload
@@ -588,6 +599,14 @@ fn flatten_tool_result(content: Option<&Value>) -> String {
     }
 }
 
+/// A JSON array of strings (`None` or anything else: empty).
+fn names(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -643,6 +662,20 @@ fn control_success(request_id: &str, response: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_skills() {
+        let init = r#"{"type":"system","subtype":"init","session_id":"s","skills":["dataviz","halicarnassus:tasks"]}"#;
+        match parse_line(init) {
+            Some(ClaudeEvent::SystemInit { skills, .. }) => assert_eq!(skills, ["dataviz", "halicarnassus:tasks"]),
+            other => panic!("{other:?}"),
+        }
+        let reload = r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"skills":[{"name":"run","description":"d"},{"description":"no name"}]}}}"#;
+        match parse_line(reload) {
+            Some(ClaudeEvent::Skills(skills)) => assert_eq!(skills, ["run"]),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn parses_permission_request() {
