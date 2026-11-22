@@ -5,6 +5,18 @@
       "by": "Paulius Imbrasas",
       "text": "Decided: the drawer stays closed when a thread starts background work. The header summary says so; the user opens the drawer.",
       "thread": "Thread Panes Unified View"
+    },
+    {
+      "at": 1795387116,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 1 (drawer, hook, badges, background commands) on branch thread-drawer, worktree .claude/worktrees/thread-drawer.",
+      "thread": "Thread Panes Unified View"
+    },
+    {
+      "at": 1795388621,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 1 is on main (merge cb59de9): the drawer in the conversation pane (docked from 880px, hanging from the header button below; cmd-alt-b), sections from plugins via the new extend / extensions host functions at hal.conversation/drawer (one tab each, summaries in the header as panels, no push badges needed), and the Background section (T-jg32). Left: changed files, subagents, PRs, artifacts.",
+      "thread": "Thread Panes Unified View"
     }
   ],
   "created": 1795386970,
@@ -17,5 +29,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Thread drawer: what a conversation has produced, in one place",
-  "updated": 1795387111
+  "updated": 1795388621
 }
