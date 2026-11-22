@@ -127,8 +127,7 @@ impl Plugin for Sidebar {
             .flex_col()
             .child(
                 div()
-                    .px(8.)
-                    .pb(8.)
+                    .p(8.)
                     .flex_row()
                     .gap(6.)
                     .child(
