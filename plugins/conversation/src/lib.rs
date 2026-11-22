@@ -531,11 +531,13 @@ struct SentThread {
 }
 
 /// Split the `<thread-context id="…" title="…">…</thread-context>` blocks the
-/// composer appends for `@thread:` mentions off a user message.
+/// composer appends for `@thread:` mentions off a user message, and drop the
+/// `<mention-context …>` blocks it appends for what plugins offer.
 fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     const OPEN: &str = "<thread-context";
     const CLOSE: &str = "</thread-context>";
-    let mut rest = text;
+    let text = &without_mention_contexts(text);
+    let mut rest = text.as_str();
     let mut kept = String::new();
     let mut threads = Vec::new();
     while let Some(start) = rest.find(OPEN) {
@@ -554,6 +556,23 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     }
     kept.push_str(rest);
     (kept.trim_end().to_owned(), threads)
+}
+
+/// `text` without the `<mention-context …>…</mention-context>` blocks the
+/// composer appends for mentions of what plugins offer (a task's
+/// description, say): Claude reads them, the bubble doesn't show them.
+fn without_mention_contexts(text: &str) -> String {
+    const OPEN: &str = "\n\n<mention-context ";
+    const CLOSE: &str = "</mention-context>";
+    let mut rest = text;
+    let mut kept = String::with_capacity(text.len());
+    while let Some(start) = rest.find(OPEN) {
+        let Some(len) = rest[start..].find(CLOSE) else { break };
+        kept.push_str(&rest[..start]);
+        rest = &rest[start + len + CLOSE.len()..];
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// A user message: right-aligned in a bubble when the user wrote it. One
@@ -1740,5 +1759,14 @@ mod tests {
         );
         assert_eq!(body, "Hi @thread:fix");
         assert_eq!((threads[0].title.as_str(), threads[0].id.as_deref()), ("Fix", Some("t1")));
+    }
+
+    #[test]
+    fn mention_contexts_are_left_out() {
+        let (body, threads) = split_thread_contexts(
+            "Do @task:T-ab12\n\n<thread-context id=\"t1\" title=\"Fix\" cwd=\"/p\">\nx\n</thread-context>\n\n<mention-context mention=\"@task:T-ab12\" plugin=\"p\" title=\"T\">\nWhy\n</mention-context>",
+        );
+        assert_eq!(body, "Do @task:T-ab12");
+        assert_eq!(threads.len(), 1);
     }
 }

@@ -1,6 +1,8 @@
 //! The message composer: the input card under the transcript, with `@file`
 //! and `/command` completion, image attachments, and the toolbar (model and
-//! effort, permission mode, context-window meter, send/stop).
+//! effort, permission mode, context-window meter, send/stop). `@` also offers
+//! threads and what plugins offer to mention (`host::mentionables`, e.g.
+//! `@task:T-k3f9`), whose context goes to Claude with the message.
 //!
 //! Several composers can be mounted at once (one per conversation pane); everything that
 //! isn't the draft text itself (which lives in the host's input) is kept per
@@ -45,6 +47,9 @@ const MAX_RETRIES: u32 = 12;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 /// Threads offered in the `@` popup (ahead of files).
 const MAX_THREAD_ITEMS: usize = 4;
+/// Items of each plugin's mention kind offered in the `@` popup (after
+/// threads, ahead of files); `@<kind>:` lists all of them.
+const MAX_PLUGIN_ITEMS: usize = 3;
 /// Prefix of a thread mention: `@thread:<slug>`.
 const THREAD_MENTION: &str = mention::THREAD_PREFIX;
 /// Files whose existence is remembered for chips (see `Composer::file_exists`).
@@ -257,7 +262,10 @@ enum CompletionKind {
 }
 
 struct CompletionItem {
-    icon: &'static str,
+    icon: String,
+    /// What it is, for the popup's title: "Threads", "Files", a plugin's
+    /// mention source's name…
+    group: String,
     /// A thread mention's thread id.
     thread: Option<String>,
     label: String,
@@ -572,6 +580,13 @@ impl Composer {
             }
             // A mention chip was clicked: "open:<reference>".
             "open" => open_mention(arg),
+            // A plugin's mention chip: "call:<plugin>:<method>:<token>".
+            "call" => {
+                let mut parts = arg.splitn(3, ':');
+                if let (Some(plugin), Some(method), Some(token)) = (parts.next(), parts.next(), parts.next()) {
+                    host::call_plugin(plugin, method, &[token.to_owned()]);
+                }
+            }
             "send" => self.submit(arg, false),
             "queue" => self.submit(arg, true),
             // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
@@ -746,7 +761,11 @@ impl Composer {
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
         }
-        for context in mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)) {
+        let mut contexts: Vec<String> =
+            mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)).collect();
+        let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+        contexts.extend(mention_contexts(&text, &cwd));
+        for context in contexts {
             text.push_str("\n\n");
             text.push_str(&context);
         }
@@ -854,10 +873,10 @@ impl Composer {
         st.completion = Some(completion);
     }
 
-    /// Draw the input's mentions as chips that open what they name: files
-    /// that exist, and threads picked or found by title (shown by their
-    /// title). The mention being typed (its popup is open) waits until it's
-    /// finished.
+    /// Draw the input's mentions as chips that open what they name: what
+    /// plugins offer (shown by their label), files that exist, and threads
+    /// picked or found by title (shown by their title). The mention being
+    /// typed (its popup is open) waits until it's finished.
     fn update_spans(&mut self, thread: &str) {
         let Some(st) = self.threads.get(thread) else { return };
         let typing = st.completion.as_ref().map(|c| c.start);
@@ -874,16 +893,22 @@ impl Composer {
             .collect();
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
         let mut all_threads: Option<Vec<ThreadSummary>> = None;
+        let mut sources: Option<Vec<MentionSource>> = None;
         let mut spans = Vec::new();
         let mut missing_files = false;
         for (start, end, kind) in found {
-            // What it opens, and the label it's drawn as (empty: its text).
+            // What a click does, and the label it's drawn as (empty: its text).
+            let offered = kind.as_ref().ok().and_then(|path| mention::tagged(path)).and_then(|(kind, token)| {
+                let sources = sources.get_or_insert_with(|| host::mentionables(&cwd));
+                offered_chip(sources, kind, token)
+            });
             let resolved = match kind {
+                _ if offered.is_some() => offered,
                 Ok(path) => {
                     let abs = absolute(&cwd, &path);
                     let exists = self.file_exists(&cwd, &path, &abs);
                     missing_files |= !exists;
-                    exists.then(|| (Ref::file(abs), String::new()))
+                    exists.then(|| (format!("open:{}", Ref::file(abs)), String::new()))
                 }
                 Err(token) => {
                     let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
@@ -904,11 +929,13 @@ impl Composer {
                                 .map(|t| (t.id.clone(), t.title.clone()))
                         }
                     };
-                    named.map(|(id, title)| (Ref::thread(id), title.map(|t| thread_label(&t)).unwrap_or_default()))
+                    named.map(|(id, title)| {
+                        (format!("open:{}", Ref::thread(id)), title.map(|t| thread_label(&t)).unwrap_or_default())
+                    })
                 }
             };
-            if let (Some((reference, label)), Ok(start), Ok(end)) = (resolved, u32::try_from(start), u32::try_from(end)) {
-                spans.push(InputChip { start, end, action: format!("open:{reference}"), label });
+            if let (Some((action, label)), Ok(start), Ok(end)) = (resolved, u32::try_from(start), u32::try_from(end)) {
+                spans.push(InputChip { start, end, action, label });
             }
         }
         let Some(st) = self.threads.get_mut(thread) else { return };
@@ -958,6 +985,7 @@ impl Composer {
         }
         if c.kind == CompletionKind::File
             && let Some(MentionKind::File(path)) = mention::parse(&item.insert).first().map(|m| m.kind)
+            && mention::tagged(path).is_none()
             && let Some(cwd) = host::thread(thread).map(|t| t.cwd)
         {
             self.remember_file(absolute(&cwd, path));
@@ -1000,28 +1028,94 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
 fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) -> Vec<CompletionItem> {
     match kind {
         CompletionKind::File => {
-            // `@thread:…` narrows to threads; otherwise threads come first, then files.
+            let sources = host::mentionables(cwd);
+            // `@<kind>:…` narrows to what plugins offer of that kind.
+            if let Some((kind, rest)) = query.split_once(':')
+                && sources.iter().any(|s| s.kind == kind)
+            {
+                return sources.iter().filter(|s| s.kind == kind).flat_map(|s| mentionable_items(s, rest, MAX_ITEMS)).take(MAX_ITEMS).collect();
+            }
+            // `@thread:…` narrows to threads; otherwise threads come first,
+            // then what plugins offer, then files.
             let thread_query = query.strip_prefix(&THREAD_MENTION[1..]);
             let mut items = thread_items(thread_query.unwrap_or(query), thread);
             if thread_query.is_none() {
+                items.extend(sources.iter().flat_map(|s| {
+                    // `@tas` brings up tasks, matched or not.
+                    let by_kind = !query.is_empty() && s.kind.starts_with(query);
+                    mentionable_items(s, if by_kind { "" } else { query }, MAX_PLUGIN_ITEMS)
+                }));
                 let room = MAX_ITEMS.saturating_sub(items.len());
                 items.extend(host::search_files(cwd, query, room as u32).into_iter().map(|path| {
                     let (dir, name) = match path.rsplit_once('/') {
                         Some((dir, name)) => (dir.to_owned(), name.to_owned()),
                         None => (String::new(), path.clone()),
                     };
-                    CompletionItem { icon: "file", thread: None, label: name, detail: dir, insert: mention(&path) }
+                    CompletionItem {
+                        icon: "file".into(),
+                        group: "Files".into(),
+                        thread: None,
+                        label: name,
+                        detail: dir,
+                        insert: mention(&path),
+                    }
                 }));
             }
             items
         }
-        CompletionKind::Command => command_items(&host::slash_commands(cwd), query, "slash"),
-        CompletionKind::Skill => command_items(&host::skills(cwd), query, "sparkle"),
+        CompletionKind::Command => command_items(&host::slash_commands(cwd), query, "slash", "Commands"),
+        CompletionKind::Skill => command_items(&host::skills(cwd), query, "sparkle", "Skills"),
     }
 }
 
+/// Up to `limit` of what `source` offers that match `query` (best first,
+/// else in the plugin's order), each inserted as `@<kind>:<token> `.
+fn mentionable_items(source: &MentionSource, query: &str, limit: usize) -> Vec<CompletionItem> {
+    let mut scored: Vec<(u8, &Mentionable)> = source
+        .items
+        .iter()
+        .filter_map(|m| mentionable_score(query, m).map(|s| (s, m)))
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let icon = if source.icon.is_empty() { "puzzle" } else { source.icon.as_str() };
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, m)| CompletionItem {
+            icon: icon.to_owned(),
+            group: source.name.clone(),
+            thread: None,
+            label: if m.title.is_empty() { m.token.clone() } else { m.title.clone() },
+            detail: if m.detail.is_empty() { source.name.clone() } else { m.detail.clone() },
+            insert: format!("@{}:{} ", source.kind, m.token),
+        })
+        .collect()
+}
+
+/// How well `query` matches a mentionable (higher is better): its token
+/// starting with it, then a word of its title starting with it, then either
+/// containing it. None: no match.
+fn mentionable_score(query: &str, m: &Mentionable) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let query = query.to_lowercase();
+    let token = m.token.to_lowercase();
+    let title = m.title.to_lowercase();
+    if token.starts_with(&query) {
+        return Some(3);
+    }
+    let word_start = title
+        .match_indices(&query)
+        .any(|(at, _)| !title[..at].chars().next_back().is_some_and(char::is_alphanumeric));
+    if word_start {
+        return Some(2);
+    }
+    (token.contains(&query) || title.contains(&query)).then_some(1)
+}
+
 /// Commands (or skills) matching `query`, each inserted as `/name `.
-fn command_items(commands: &[SlashCommand], query: &str, icon: &'static str) -> Vec<CompletionItem> {
+fn command_items(commands: &[SlashCommand], query: &str, icon: &str, group: &str) -> Vec<CompletionItem> {
     let mut scored: Vec<(i32, &SlashCommand)> = commands
         .iter()
         .filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c)))
@@ -1041,7 +1135,14 @@ fn command_items(commands: &[SlashCommand], query: &str, icon: &'static str) -> 
             } else {
                 format!("{}  {}", c.argument_hint, c.description)
             };
-            CompletionItem { icon, thread: None, label: format!("/{}", c.name), detail, insert: format!("/{} ", c.name) }
+            CompletionItem {
+                icon: icon.to_owned(),
+                group: group.to_owned(),
+                thread: None,
+                label: format!("/{}", c.name),
+                detail,
+                insert: format!("/{} ", c.name),
+            }
         })
         .collect()
 }
@@ -1065,7 +1166,8 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
             let title = t.title.unwrap_or_default();
             let project = t.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
             CompletionItem {
-                icon: "message",
+                icon: "message".into(),
+                group: "Threads".into(),
                 thread: Some(t.id),
                 insert: format!("{THREAD_MENTION}{} ", slug(&title)),
                 label: title,
@@ -1108,9 +1210,61 @@ fn last_sent(thread: &str) -> Option<String> {
     })
 }
 
-/// `text` up to the first `<thread-context …>` block `submit` appended.
+/// `text` up to the first `<thread-context …>` or `<mention-context …>`
+/// block `submit` appended.
 fn without_thread_context(text: &str) -> &str {
-    text.find("\n\n<thread-context ").map_or(text, |at| &text[..at]).trim_end()
+    let at = ["\n\n<thread-context ", "\n\n<mention-context "].iter().filter_map(|m| text.find(m)).min();
+    at.map_or(text, |at| &text[..at]).trim_end()
+}
+
+/// The chip for `@<kind>:<token>` if a plugin offers it: (its click action,
+/// its label).
+fn offered_chip(sources: &[MentionSource], kind: &str, token: &str) -> Option<(String, String)> {
+    sources.iter().filter(|s| s.kind == kind).find_map(|s| {
+        let item = s.items.iter().find(|i| i.token == token)?;
+        let action =
+            if s.open_method.is_empty() { String::new() } else { format!("call:{}:{}:{token}", s.plugin, s.open_method) };
+        Some((action, item.label.clone()))
+    })
+}
+
+/// A `<mention-context …>` block for each thing plugins offer that `text`
+/// mentions (once each) and that has context for Claude, e.g. a task's
+/// description.
+fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
+    let mut tagged: Vec<(&str, &str)> = Vec::new();
+    for m in mention::parse(text) {
+        if let MentionKind::File(path) = m.kind
+            && let Some(found) = mention::tagged(path)
+            && !tagged.contains(&found)
+        {
+            tagged.push(found);
+        }
+    }
+    if tagged.is_empty() {
+        return Vec::new();
+    }
+    let sources = host::mentionables(cwd);
+    let attr = |s: &str| s.replace('"', "'").replace('\n', " ");
+    tagged
+        .into_iter()
+        .filter_map(|(kind, token)| {
+            let (source, item) = sources
+                .iter()
+                .filter(|s| s.kind == kind)
+                .find_map(|s| Some((s, s.items.iter().find(|i| i.token == token)?)))?;
+            let context = host::mention_context(&source.plugin, kind, token)?;
+            let context = context.trim();
+            (!context.is_empty()).then(|| {
+                format!(
+                    "<mention-context mention=\"@{kind}:{}\" plugin=\"{}\" title=\"{}\">\n{context}\n</mention-context>",
+                    attr(token),
+                    source.plugin,
+                    attr(&item.title)
+                )
+            })
+        })
+        .collect()
 }
 
 /// A mentioned thread's conversation, condensed for Claude: messages and
@@ -1643,12 +1797,7 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
 }
 
 fn completion_popup(thread: &str, c: &Completion) -> El {
-    let title = match c.kind {
-        CompletionKind::File if c.items.iter().any(|i| i.thread.is_some()) => "Threads & files",
-        CompletionKind::File => "Files",
-        CompletionKind::Command => "Commands",
-        CompletionKind::Skill => "Skills",
-    };
+    let title = popup_title(&c.items);
     let end = (c.top + VISIBLE_ITEMS).min(c.items.len());
     let above = c.top;
     let below = c.items.len() - end;
@@ -1689,11 +1838,26 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
                 .when(selected, |d| d.bg("surface-hover"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(format!("pick:{i}:{thread}"))
-                .child(icon(item.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+                .child(icon(&item.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
                 .child(text(item.label.clone()).flex_none().text_sm().text_color("text").nowrap())
                 .child(text(item.detail.clone()).flex_1().min_w_0().truncate().text_xs().text_color("text-faint"))
         }))
         .when(below > 0, |d| d.child(more_row(below, "↓")))
+}
+
+/// What the popup lists, by its items' groups in order: "Threads, Tasks & Files".
+fn popup_title(items: &[CompletionItem]) -> String {
+    let mut groups: Vec<&str> = Vec::new();
+    for item in items {
+        if !groups.contains(&item.group.as_str()) {
+            groups.push(&item.group);
+        }
+    }
+    match groups.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} & {last}", rest.join(", ")),
+    }
 }
 
 fn more_row(n: usize, arrow: &str) -> El {
@@ -2206,6 +2370,43 @@ export_plugin!(Composer);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentionables_match_token_then_title_words() {
+        let m = |token: &str, title: &str| Mentionable {
+            token: token.into(),
+            title: title.into(),
+            detail: String::new(),
+            label: String::new(),
+            context: String::new(),
+        };
+        let task = m("T-ab12", "Fix the popup title");
+        assert_eq!(mentionable_score("", &task), Some(0));
+        assert_eq!(mentionable_score("t-a", &task), Some(3));
+        assert_eq!(mentionable_score("pop", &task), Some(2));
+        assert_eq!(mentionable_score("opup", &task), Some(1));
+        assert_eq!(mentionable_score("zzz", &task), None);
+    }
+
+    #[test]
+    fn popup_titles_name_the_groups() {
+        let item = |group: &str| CompletionItem {
+            icon: String::new(),
+            group: group.into(),
+            thread: None,
+            label: String::new(),
+            detail: String::new(),
+            insert: String::new(),
+        };
+        assert_eq!(popup_title(&[item("Files")]), "Files");
+        assert_eq!(popup_title(&[item("Threads"), item("Tasks"), item("Tasks"), item("Files")]), "Threads, Tasks & Files");
+    }
+
+    #[test]
+    fn last_sent_leaves_out_appended_context() {
+        assert_eq!(without_thread_context("Do @task:x\n\n<mention-context mention=\"@task:x\">\nWhy\n</mention-context>"), "Do @task:x");
+        assert_eq!(without_thread_context("Hi\n\n<thread-context id=\"t\">\n</thread-context>\n\n<mention-context a>"), "Hi");
+    }
 
     #[test]
     fn detects_triggers() {

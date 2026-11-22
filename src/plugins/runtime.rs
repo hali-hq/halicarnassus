@@ -88,6 +88,7 @@ pub enum Effect {
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
     SetInputChips(String, Vec<t::InputChip>),
+    SetMentionables(t::MentionSource),
     Copy(String),
     OpenUrl(String),
     RequestRender,

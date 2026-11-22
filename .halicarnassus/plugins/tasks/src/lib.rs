@@ -3,6 +3,8 @@
 //! The panel shows the active thread's repository (its main checkout, plus
 //! who has claimed what). Claude works through `hal call tasks …` (see
 //! `cli.rs`), taught by a skill this plugin declares. Data layout: `store.rs`.
+//! The composer offers the shown repository's issues as `@task:<id>`
+//! mentions (`offer_mentions`); a mention sends Claude the issue.
 
 mod cli;
 mod deps;
@@ -22,6 +24,10 @@ const EDIT_TITLE: &str = "edit-title";
 const EDIT_DESC: &str = "edit-desc";
 const ROWS: &str = "rows";
 const DETAIL: &str = "detail";
+/// How the composer writes a mention of an issue: `@task:T-k3f9`.
+const MENTION_KIND: &str = "task";
+/// Title characters kept on a mention's chip.
+const CHIP_TITLE_CHARS: usize = 28;
 
 /// Keys the issue view takes while it has the keyboard (not an input in it):
 /// (name, title, default keys, hint). Rebindable in Settings → Keybindings.
@@ -105,6 +111,7 @@ impl Tasks {
         let Some(place) = self.place.clone() else {
             self.issues.clear();
             self.has_tracker = false;
+            self.offer_mentions();
             return;
         };
         // The main checkout: worktrees' changes show once merged.
@@ -113,6 +120,8 @@ impl Tasks {
         match host::read_folder(&shown.tasks()) {
             Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
                 self.blocked = Some(err);
+                self.issues.clear();
+                self.offer_mentions();
                 return;
             }
             result => {
@@ -135,6 +144,37 @@ impl Tasks {
             }
             self.watched = want;
         }
+        self.offer_mentions();
+    }
+
+    /// Offer the issues to `@`-mention in the composer, in threads working in
+    /// the shown repository: open ones first (by priority), then closed ones,
+    /// most recently updated first. A mention sends Claude the issue.
+    fn offer_mentions(&self) {
+        let mut issues: Vec<(&Issue, Status)> = self.issues.iter().map(|i| (i, self.status_of(i))).collect();
+        issues.sort_by_key(|(i, status)| (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated)));
+        let items = issues
+            .into_iter()
+            .map(|(issue, status)| Mentionable {
+                token: issue.id.clone(),
+                title: issue.title.clone(),
+                detail: format!("{} · {} · {}", issue.id, status.title(), store::priority_title(issue.priority)),
+                label: chip_label(issue),
+                context: mention_context(issue, status),
+            })
+            .collect();
+        // The checkout shown, and the one the active thread is in.
+        let mut folders: Vec<String> = self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
+        folders.dedup();
+        host::set_mentionables(&MentionSource {
+            plugin: String::new(),
+            kind: MENTION_KIND.into(),
+            name: "Tasks".into(),
+            icon: "check".into(),
+            folders,
+            open_method: "open".into(),
+            items: if self.place.is_some() { items } else { Vec::new() },
+        });
     }
 
     /// Focus the filter when a Tasks panel appears (opened, or its layout
@@ -673,6 +713,20 @@ impl Tasks {
         self.focus_view_itself();
     }
 
+    /// `open <id>`: show the issue in a Tasks pane (opening one if none is on
+    /// screen), from the active thread's repository.
+    fn show_issue(&mut self, args: &[String]) -> Result<String, String> {
+        let [raw] = args else { return Err("Usage: open <id>".into()) };
+        self.sync_place();
+        let id = store::normalize_id(raw);
+        if !self.issues.iter().any(|i| i.id == id) {
+            return Err(format!("There's no issue {id} here."));
+        }
+        host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
+        self.open_issue(id.clone());
+        Ok(format!("Opened {id} in Tasks."))
+    }
+
     /// The issue `delta` rows away in the list (as filtered and sorted).
     fn step_issue(&mut self, delta: isize) {
         let rows = self.visible();
@@ -951,6 +1005,46 @@ fn comment_view(c: &Comment, tasks_dir: &str) -> El {
     out
 }
 
+/// A mention's chip: the id and the start of the title.
+fn chip_label(issue: &Issue) -> String {
+    let title = issue.title.trim();
+    let mut short: String = title.chars().take(CHIP_TITLE_CHARS).collect();
+    if short.len() < title.len() {
+        short = format!("{}…", short.trim_end());
+    }
+    format!("{} {short}", issue.id)
+}
+
+/// What Claude gets with a message that mentions `issue`: its fields and
+/// description; comments are left to `hal call tasks show`.
+fn mention_context(issue: &Issue, status: Status) -> String {
+    let mut fields = vec![format!("Status: {}", status.title()), format!("Priority: {}", store::priority_title(issue.priority))];
+    if issue.size != 0 {
+        fields.push(format!("Size: {}", store::size_title(issue.size)));
+    }
+    if !issue.labels.is_empty() {
+        fields.push(format!("Labels: {}", issue.labels.join(", ")));
+    }
+    if !issue.blocked_by.is_empty() {
+        fields.push(format!("Blocked by: {}", issue.blocked_by.join(", ")));
+    }
+    let mut out = format!("{}: {}\n{}", issue.id, issue.title.trim(), fields.join(" · "));
+    let description = issue.description.trim();
+    if !description.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(description);
+    }
+    if !issue.comments.is_empty() {
+        let n = issue.comments.len();
+        out.push_str(&format!(
+            "\n\n({n} comment{}: `hal call tasks show {}`)",
+            if n == 1 { "" } else { "s" },
+            issue.id
+        ));
+    }
+    out
+}
+
 impl Plugin for Tasks {
     fn manifest(&self) -> Manifest {
         let built = manifest(ID, "Tasks")
@@ -979,6 +1073,9 @@ impl Plugin for Tasks {
         if let Some(sort) = lines.next().and_then(Sort::parse) {
             self.sort = sort;
         }
+        // Load the issues (and offer them as mentions) right after loading,
+        // without waiting for a pane or a thread switch.
+        host::set_timer(0, "sync");
     }
 
     fn save_state(&self) -> Option<String> {
@@ -1052,6 +1149,7 @@ impl Plugin for Tasks {
                 host::scroll_to_child(ROWS, self.selected as u32);
             }
             UiEvent::Action(a) => self.action(&a),
+            UiEvent::Timer(t) if t == "sync" => self.sync_place(),
             UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => host::focus_input(FILTER),
             UiEvent::Timer(t) if t == "fill-edit" && self.editing => self.fill_edit(),
             _ => {}
@@ -1078,6 +1176,11 @@ impl Plugin for Tasks {
     }
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        // `open <id>`: show the issue in the Tasks pane (a mention's chip
+        // was clicked, say).
+        if method == "open" {
+            return self.show_issue(&args);
+        }
         let result = cli::run(method, args, caller);
         self.reload();
         result

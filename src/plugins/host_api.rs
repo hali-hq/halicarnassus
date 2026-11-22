@@ -405,6 +405,19 @@ impl Host for HostState {
     fn set_input_chips(&mut self, id: String, chips: Vec<t::InputChip>) {
         self.effects.push(Effect::SetInputChips(id, chips));
     }
+    fn set_mentionables(&mut self, source: t::MentionSource) {
+        self.effects.push(Effect::SetMentionables(source));
+    }
+    fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>()
+            .mentionables(Path::new(&cwd), cx.global::<super::config::UiConfig>())
+    }
+    fn mention_context(&mut self, plugin: String, kind: String, token: String) -> Option<String> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>()
+            .mention_context(&plugin, &kind, &token, cx.global::<super::config::UiConfig>())
+    }
     fn copy_to_clipboard(&mut self, text: String) {
         self.effects.push(Effect::Copy(text));
     }
