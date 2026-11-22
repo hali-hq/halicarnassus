@@ -1,5 +1,11 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795319015,
+      "by": "thread:1af248ea-3b20-460d-9364-c073da10654b",
+      "text": "⌘Enter in the ⌘K palette opens the picked thread or catalog entry (panel, file, terminal) beside, with Placement::Beside, like the sidebar's ⌘-click; ⌘-click on a row does the same. The selected row shows a faint \"⌘↵ new pane\" hint when it opens in a pane; commands and layouts run as before. plugins/palette/src/lib.rs, commit \"Palette: ⌘Enter opens the pick in a new pane (T-6kjd)\"."
+    }
+  ],
   "created": 1795311135,
   "description": "The palette always opens with the open rules (reveal, else the pane used last). The sidebar\nhas ⌘-click and a right-click menu for \"open in a new pane\"; ⌘K should match, e.g. ⌘Enter\nopens the picked conversation, panel or file with `open(…, beside)`. The palette's input\nalready intercepts Enter, so it needs the modifier on the key event (`input-key` gets plain\nkey names today).\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-6kjd",
@@ -9,7 +15,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "⌘K: open in a new pane",
-  "updated": 1795318980
+  "updated": 1795319015
 }

@@ -56,6 +56,11 @@ impl Target {
         }
     }
 
+    /// Whether it opens in a pane (so ⌘Enter can put it beside).
+    fn opens_in_pane(&self) -> bool {
+        matches!(self, Target::Thread(_) | Target::Open(_))
+    }
+
     /// Whether `key` is this entry's [`Target::key`], without building it.
     fn is(&self, key: &str) -> bool {
         match self {
@@ -269,7 +274,10 @@ impl Palette {
     }
 
     /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
-    fn run(&mut self, ix: usize) {
+    /// `beside` (⌘Enter, ⌘-click) opens a thread or catalog entry in a new
+    /// pane beside the one used last, as the sidebar's ⌘-click does;
+    /// commands and layouts run as usual.
+    fn run(&mut self, ix: usize, beside: bool) {
         if self.stale {
             self.fill();
         }
@@ -279,7 +287,9 @@ impl Palette {
         host::close_modal();
         match target {
             Target::Command(id) => host::run_command(id),
-            Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
+            Target::Thread(_) | Target::Open(_) => {
+                host::open(&key, if beside { Placement::Beside } else { Placement::Auto });
+            }
             Target::Layout(id) => host::set_layout(id),
         }
     }
@@ -319,7 +329,8 @@ impl Plugin for Palette {
                 rows.push(section_label("Everything else"));
                 in_recent = false;
             }
-            rows.push(row(ix, look, ix == self.selected));
+            let opens = self.shown.get(ix).is_some_and(Target::opens_in_pane);
+            rows.push(row(ix, look, ix == self.selected, opens));
         }
         // The host draws the card (a compact window); this caps its height.
         div()
@@ -339,7 +350,7 @@ impl Plugin for Palette {
                     .child(
                         div().flex_1().text_base().child(
                             text_input(INPUT, "Run a command, open a thread, switch layout…")
-                                .intercept(&["up", "down", "enter", "escape", "ctrl-n", "ctrl-p"])
+                                .intercept(&["up", "down", "enter", "cmd-enter", "escape", "ctrl-n", "ctrl-p"])
                                 .max_lines(1),
                         ),
                     ),
@@ -368,13 +379,18 @@ impl Plugin for Palette {
                     host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
                 }
                 "escape" => host::close_modal(),
-                "enter" => self.run(self.selected),
+                "enter" => self.run(self.selected, false),
+                "cmd-enter" => self.run(self.selected, true),
                 _ => {}
             },
-            UiEvent::InputSubmit(_) => self.run(self.selected),
+            UiEvent::InputSubmit(_) => self.run(self.selected, false),
             UiEvent::Action(a) => {
-                if let Some(ix) = a.strip_prefix("run:").and_then(|s| s.parse::<usize>().ok()) {
-                    self.run(ix);
+                let (name, ix) = a.split_once(':').unwrap_or((&a, ""));
+                let Ok(ix) = ix.parse::<usize>() else { return };
+                match name {
+                    "run" => self.run(ix, false),
+                    "run-beside" => self.run(ix, true),
+                    _ => {}
                 }
             }
             _ => {}
@@ -394,7 +410,9 @@ fn row_child(recent: &[bool], ix: usize) -> u32 {
     (ix + before - usize::from(starts_section)) as u32
 }
 
-fn row(ix: usize, entry: Look, selected: bool) -> El {
+/// Row `ix`. `opens` says it opens in a pane: selected, it shows the ⌘↵
+/// hint for opening it beside, and ⌘-click does that too.
+fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
     div()
         .flex_row()
         .items_center()
@@ -406,6 +424,7 @@ fn row(ix: usize, entry: Look, selected: bool) -> El {
         .when(selected, |d| d.bg("accent-soft"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("run", ix))
+        .when(opens, |d| d.on_cmd_click(action("run-beside", ix)))
         .child(icon(&entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
         .child(div().flex_none().text_color("text").child(entry.title))
         .child(
@@ -429,6 +448,9 @@ fn row(ix: usize, entry: Look, selected: bool) -> El {
                     .child(status_mark(&status))
                     .child(status.label),
             )
+        })
+        .when(selected && opens, |d| {
+            d.child(div().flex_none().text_xs().text_color("text-faint").child("⌘↵ new pane"))
         })
         .when_some(entry.keys, |d, keys| {
             d.child(
