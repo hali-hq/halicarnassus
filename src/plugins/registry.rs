@@ -10,7 +10,7 @@ use std::{
 use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
 
 use super::{
-    RunPluginCommand,
+    RunPluginCommand, build_info,
     config::{self, UiConfig},
     host_api::{from_wit_attachment, from_wit_mode},
     inputs, manager,
@@ -49,6 +49,23 @@ pub struct PluginEntry {
     /// Theme overrides the running instance set with `set-theme`, on top of
     /// its manifest's. Cleared when it reloads.
     pub runtime_theme: Vec<(String, u32)>,
+    /// Modification time of the `.wasm` this app last built from source.
+    pub fresh_mtime: Option<std::time::SystemTime>,
+    /// The build the running instance came from.
+    pub loaded: Option<LoadedBuild>,
+    /// The source as it is now (refreshed by `manager`'s source probe).
+    pub source_info: Option<build_info::SourceInfo>,
+}
+
+/// Which build an instance came from (see the WIT's `plugin-build`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedBuild {
+    /// The `.wasm`'s modification time: when it was built.
+    pub wasm_mtime: std::time::SystemTime,
+    /// This app built it.
+    pub fresh: bool,
+    /// The machine code came from the compiled cache.
+    pub from_cache: bool,
 }
 
 impl PluginEntry {
@@ -66,6 +83,9 @@ impl PluginEntry {
             built_mtime: None,
             loaded_mtime: None,
             runtime_theme: Vec::new(),
+            fresh_mtime: None,
+            loaded: None,
+            source_info: None,
         }
     }
 
@@ -92,6 +112,29 @@ impl PluginEntry {
     /// except a scoped project plugin outside its project.
     pub fn serves(&self, cwd: &Path) -> bool {
         !self.scoped() || self.project_root().is_some_and(|root| cwd.starts_with(root))
+    }
+
+    /// Which build is running and where it came from, if one has loaded.
+    pub fn build(&self) -> Option<t::PluginBuild> {
+        let loaded = self.loaded?;
+        let source = self.source_info.as_ref();
+        let git = source.and_then(|s| s.git.as_ref());
+        Some(t::PluginBuild {
+            wasm: self.wasm_path.display().to_string(),
+            fresh: loaded.fresh,
+            from_cache: loaded.from_cache,
+            built_at: unix_secs(loaded.wasm_mtime),
+            source_modified_at: source.and_then(|s| s.modified).and_then(unix_secs),
+            git: git.map(|g| t::SourceGit {
+                root: g.root.display().to_string(),
+                main_checkout: g.main_checkout.as_ref().map(|p| p.display().to_string()),
+                branch: g.branch.clone(),
+                default_branch: g.default_branch,
+                commit: g.commit.clone(),
+                uncommitted: g.uncommitted,
+            }),
+            off_main: self.origin == Origin::Builtin && git.is_some_and(build_info::GitInfo::off_main),
+        })
     }
 
     pub fn running(&self) -> bool {
@@ -310,6 +353,7 @@ impl PluginRegistry {
                     conflicts: u.conflicts.clone(),
                     build_error: u.build_error.clone(),
                 }),
+                build: running.build(),
             });
         }
         out
@@ -325,6 +369,10 @@ impl PluginRegistry {
             })
             .collect()
     }
+}
+
+fn unix_secs(time: std::time::SystemTime) -> Option<u64> {
+    time.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 /// The layout to show: the user's pick if it's available, else the first one.

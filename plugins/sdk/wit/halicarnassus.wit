@@ -856,6 +856,9 @@ interface types {
         id: string,
         name: string,
         description: string,
+        /// The manifest's `version`: the plugin crate's Cargo.toml version
+        /// unless the plugin sets one. Built-ins share the app's; `build`
+        /// tells their builds apart.
         version: string,
         state: plugin-state,
         error: option<string>,
@@ -873,6 +876,56 @@ interface types {
         /// A newer version of this built-in that couldn't be merged into your
         /// copy automatically.
         update: option<plugin-update>,
+        /// Which build is running and where it came from. None until one
+        /// has loaded.
+        build: option<plugin-build>,
+    }
+
+    /// Which build of a plugin is running, and where it came from. See
+    /// `plugin-status.build`.
+    record plugin-build {
+        /// The `.wasm` that's running.
+        wasm: string,
+        /// This app built it from source (at launch or after a change).
+        /// False: it was already built when the app loaded it (by an earlier
+        /// run, another app or a terminal, or shipped prebuilt).
+        fresh: bool,
+        /// Its machine code came from the compiled cache rather than being
+        /// compiled when it loaded.
+        from-cache: bool,
+        /// When the `.wasm` was written (unix seconds).
+        built-at: option<u64>,
+        /// The newest file in the plugin's source folder and the SDK it
+        /// builds against (unix seconds). Later than `built-at`: the source
+        /// changed since, and the build that picks it up is pending or failed.
+        source-modified-at: option<u64>,
+        /// The git checkout the source is in, if it's in one. It describes
+        /// the source as it is now (refreshed every few seconds).
+        git: option<source-git>,
+        /// A built-in whose source isn't the main checkout on its default
+        /// branch (it's in a linked worktree, or on another branch): fixes
+        /// that land on main won't reach this app until it builds from there.
+        off-main: bool,
+    }
+
+    /// See `plugin-build.git`.
+    record source-git {
+        /// The checkout's top folder.
+        root: string,
+        /// The repository's main checkout, when `root` is a linked worktree
+        /// of it (`git worktree add`).
+        main-checkout: option<string>,
+        /// The branch checked out; none when HEAD is detached.
+        branch: option<string>,
+        /// `branch` is the repository's default branch (origin's HEAD, else
+        /// `main` or `master`).
+        default-branch: bool,
+        /// HEAD's commit, abbreviated.
+        commit: string,
+        /// Files with uncommitted changes (untracked ones included) in the
+        /// plugin's folder and the SDK it builds against. None when there's
+        /// no git to ask (the Mac's developer tools aren't installed).
+        uncommitted: option<u32>,
     }
 
     /// See `plugin-status.update`. Clean merges that build are applied
@@ -1056,7 +1109,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         thread-options,
-        slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
+        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,

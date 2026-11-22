@@ -147,7 +147,7 @@ hal: drive the running Halicarnassus app.
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
-  hal status [id]                   plugins: state, source folder, errors, pending updates
+  hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
   hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
@@ -493,12 +493,23 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             "user"
         }
     };
+    let now = unix_now();
     let Some(id) = id else {
         let mut out = Vec::new();
+        let mut warnings = Vec::new();
         for p in &statuses {
             let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
             if let Some(dir) = &p.source_dir {
                 line.push_str(&format!("\n    source: {dir}"));
+            }
+            if let Some(build) = &p.build {
+                line.push_str(&format!("\n    build: {}", build_line(build, now)));
+                // Built-ins share a source tree: say it once, up top.
+                if let Some(warning) = off_main_warning(build)
+                    && !warnings.contains(&warning)
+                {
+                    warnings.push(warning);
+                }
             }
             if let Some(err) = &p.error {
                 line.push_str(&format!(
@@ -511,7 +522,8 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             }
             out.push(line);
         }
-        return ok(out.join("\n"));
+        let warnings: String = warnings.iter().map(|w| format!("⚠ {w}\n\n")).collect();
+        return ok(warnings + &out.join("\n"));
     };
     let Some(p) = statuses.iter().find(|p| p.id == id) else {
         return fail(format!("There's no plugin {id}. `hal status` lists them."));
@@ -533,8 +545,14 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     if !p.description.is_empty() {
         out.push_str(&format!("  description: {}\n", p.description));
     }
+    if !p.version.is_empty() {
+        out.push_str(&format!("  version: {}\n", p.version));
+    }
     if let Some(dir) = &p.source_dir {
         out.push_str(&format!("  source: {dir}\n"));
+    }
+    if let Some(build) = &p.build {
+        out.push_str(&build_details(build, now));
     }
     if !surfaces.is_empty() {
         out.push_str(&format!("  provides: {}\n", surfaces.join(", ")));
@@ -581,6 +599,106 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         out.push_str(&format!("  error:\n{err}\n"));
     }
     ok(out)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
+fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..5 => "just now".into(),
+        s @ 5..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86400 => "1 day ago".into(),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
+/// The source changed after the running build (a rebuild is pending or failed).
+fn source_newer(build: &t::PluginBuild) -> bool {
+    matches!((build.source_modified_at, build.built_at), (Some(src), Some(bin)) if src > bin)
+}
+
+/// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
+fn checkout_label(git: &t::SourceGit) -> String {
+    let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
+    match &git.main_checkout {
+        Some(_) => {
+            let name = std::path::Path::new(&git.root).file_name().map(|n| n.to_string_lossy().into_owned());
+            format!("{} worktree, {at}", name.unwrap_or_else(|| git.root.clone()))
+        }
+        None => at,
+    }
+}
+
+/// One line: when it was built, from which checkout and commit, and what
+/// isn't committed.
+fn build_line(build: &t::PluginBuild, now: u64) -> String {
+    let mut parts = vec![match build.built_at {
+        Some(at) => format!("built {}", ago(at, now)),
+        None => "built at an unknown time".into(),
+    }];
+    if let Some(git) = &build.git {
+        parts.push(checkout_label(git));
+        match git.uncommitted {
+            Some(0) => parts.push("committed".into()),
+            Some(1) => parts.push("1 uncommitted change".into()),
+            Some(n) => parts.push(format!("{n} uncommitted changes")),
+            None => {}
+        }
+    }
+    if source_newer(build) {
+        parts.push("source changed since".into());
+    }
+    parts.join(" · ")
+}
+
+/// Why a built-in's source is out of the ordinary (`plugin-build.off-main`).
+fn off_main_warning(build: &t::PluginBuild) -> Option<String> {
+    let git = build.git.as_ref().filter(|_| build.off_main)?;
+    let from = match (&git.main_checkout, &git.branch) {
+        (Some(main), _) => format!("the worktree {}, not the main checkout ({main})", git.root),
+        (None, Some(branch)) => format!("branch {branch}, not the default branch"),
+        (None, None) => format!("a detached HEAD ({}), not the default branch", git.commit),
+    };
+    Some(format!("Built-in plugins are built from {from}: changes on main won't reach this app."))
+}
+
+/// `hal status <id>`'s build section.
+fn build_details(build: &t::PluginBuild, now: u64) -> String {
+    let mut out = vec![format!("  build: {}", build.wasm)];
+    let when = build.built_at.map_or_else(|| "unknown".into(), |at| ago(at, now));
+    let by = if build.fresh { "by this app" } else { "before the app loaded it" };
+    out.push(format!("    built: {when}, {by}"));
+    let code = if build.from_cache { "from the compiled cache" } else { "compiled when loaded" };
+    out.push(format!("    machine code: {code}"));
+    if let Some(at) = build.source_modified_at {
+        let after = if source_newer(build) { " (after this build: a rebuild is pending or failed)" } else { "" };
+        out.push(format!("    source last changed: {}{after}", ago(at, now)));
+    }
+    match &build.git {
+        Some(git) => {
+            let place = match &git.main_checkout {
+                Some(main) => format!("worktree of {main}"),
+                None => "main checkout".into(),
+            };
+            out.push(format!("    git: {} in {} ({place})", checkout_label(git), git.root));
+            out.push(match git.uncommitted {
+                Some(n) => format!("    uncommitted changes: {n} (in its folder and the SDK it builds against)"),
+                None => "    uncommitted changes: unknown (git isn't installed)".into(),
+            });
+        }
+        None => out.push("    git: not in a git checkout".into()),
+    }
+    if let Some(warning) = off_main_warning(build) {
+        out.push(format!("    ⚠ {warning}"));
+    }
+    out.iter().map(|line| format!("{line}\n")).collect()
 }
 
 fn panels(cx: &mut App) -> Reply {
@@ -695,4 +813,61 @@ fn window_number() -> Option<isize> {
 #[cfg(not(target_os = "macos"))]
 fn window_number() -> Option<isize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(git: Option<t::SourceGit>, off_main: bool) -> t::PluginBuild {
+        t::PluginBuild {
+            wasm: "/x.wasm".into(),
+            fresh: true,
+            from_cache: false,
+            built_at: Some(1000),
+            source_modified_at: Some(990),
+            git,
+            off_main,
+        }
+    }
+
+    fn git(main_checkout: Option<&str>, uncommitted: Option<u32>) -> t::SourceGit {
+        t::SourceGit {
+            root: "/repo/.claude/worktrees/tasks".into(),
+            main_checkout: main_checkout.map(str::to_owned),
+            branch: Some("tasks".into()),
+            default_branch: false,
+            commit: "1a2b3c4".into(),
+            uncommitted,
+        }
+    }
+
+    #[test]
+    fn ago_reads_naturally() {
+        assert_eq!(ago(100, 102), "just now");
+        assert_eq!(ago(100, 140), "40 s ago");
+        assert_eq!(ago(0, 180), "3 min ago");
+        assert_eq!(ago(0, 7200), "2 h ago");
+        assert_eq!(ago(0, 90_000), "1 day ago");
+        assert_eq!(ago(0, 5 * 86400), "5 days ago");
+        assert_eq!(ago(200, 100), "just now");
+    }
+
+    #[test]
+    fn build_line_names_the_worktree_and_changes() {
+        let b = build(Some(git(Some("/repo"), Some(3))), true);
+        assert_eq!(build_line(&b, 1120), "built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted changes");
+        let mut stale = build(None, false);
+        stale.source_modified_at = Some(1010);
+        assert_eq!(build_line(&stale, 1000), "built just now · source changed since");
+    }
+
+    #[test]
+    fn warns_only_when_off_main() {
+        assert!(off_main_warning(&build(Some(git(Some("/repo"), None)), false)).is_none());
+        let warning = off_main_warning(&build(Some(git(Some("/repo"), None)), true)).unwrap();
+        assert!(warning.contains("/repo/.claude/worktrees/tasks") && warning.contains("not the main checkout (/repo)"));
+        let branch = off_main_warning(&build(Some(git(None, None)), true)).unwrap();
+        assert!(branch.contains("branch tasks, not the default branch"));
+    }
 }

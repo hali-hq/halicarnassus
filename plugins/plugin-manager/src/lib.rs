@@ -196,6 +196,28 @@ impl Manager {
                     .child(primary_button("New plugin").flex_none().on_click("new-plugin")),
             )
             .child(toolchain_card(true));
+        // Built-ins share a source tree, so one banner covers them.
+        let mut warnings: Vec<String> = Vec::new();
+        for warning in statuses.iter().filter_map(|p| p.build.as_ref().and_then(off_main_warning)) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        for warning in warnings {
+            col = col.child(
+                div()
+                    .p(12.)
+                    .rounded(10.)
+                    .bg("surface")
+                    .border_1()
+                    .border_color("warning")
+                    .flex_row()
+                    .gap(8.)
+                    .items_center()
+                    .child(icon("alert").size(14.).text_color("warning").flex_none())
+                    .child(text(warning).flex_1().min_w_0().text_xs().text_color("warning")),
+            );
+        }
         for p in statuses {
             let (badge, color) = match p.state {
                 PluginState::Loaded if p.paused => ("paused", "warning"),
@@ -278,6 +300,7 @@ impl Manager {
                     .when(!p.description.is_empty(), |d| {
                         d.child(text(p.description.clone()).text_xs().text_color("text-muted"))
                     })
+                    .when_some(p.build.as_ref(), |d, build| d.child(build_row(&p, build)))
                     .when(p.paused, |d| {
                         d.child(
                             text(
@@ -586,3 +609,77 @@ fn field(input: El) -> El {
 }
 
 export_plugin!(Manager);
+
+// ---- Build info --------------------------------------------------------------------
+
+/// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
+fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..5 => "just now".into(),
+        s @ 5..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86400 => "1 day ago".into(),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
+/// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
+fn checkout_label(git: &SourceGit) -> String {
+    let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
+    match &git.main_checkout {
+        Some(_) => format!("{} worktree, {at}", git.root.rsplit('/').next().unwrap_or(&git.root)),
+        None => at,
+    }
+}
+
+/// "v0.1.0 · built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted
+/// changes", with where it came from in the tooltip.
+fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
+    let mut parts = Vec::new();
+    if !p.version.is_empty() {
+        parts.push(format!("v{}", p.version));
+    }
+    parts.push(match build.built_at {
+        Some(at) => format!("built {}", ago(at, host::now())),
+        None => "built at an unknown time".into(),
+    });
+    if let Some(git) = &build.git {
+        parts.push(checkout_label(git));
+        match git.uncommitted {
+            Some(0) | None => {}
+            Some(1) => parts.push("1 uncommitted change".into()),
+            Some(n) => parts.push(format!("{n} uncommitted changes")),
+        }
+    }
+    let newer = matches!((build.source_modified_at, build.built_at), (Some(src), Some(bin)) if src > bin);
+    if newer {
+        parts.push("source changed since".into());
+    }
+    let mut tip = Vec::new();
+    if let Some(dir) = &p.source_dir {
+        tip.push(format!("Source: {dir}"));
+    }
+    tip.push(format!("Running: {}", build.wasm));
+    tip.push(
+        if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }.to_owned(),
+    );
+    // Off main is flagged once, in a banner above the cards.
+    let color = if newer { "warning" } else { "text-faint" };
+    text(parts.join(" · ")).text_xs().text_color(color).truncate().tooltip(tip.join("\n"))
+}
+
+/// Why a built-in's source is out of the ordinary (`plugin-build.off-main`).
+fn off_main_warning(build: &PluginBuild) -> Option<String> {
+    let git = build.git.as_ref().filter(|_| build.off_main)?;
+    let from = match (&git.main_checkout, &git.branch) {
+        (Some(_), Some(branch)) => format!(
+            "the {} worktree (branch {branch}), not the main checkout",
+            git.root.rsplit('/').next().unwrap_or(&git.root)
+        ),
+        (Some(_), None) => format!("the worktree {}, not the main checkout", git.root),
+        (None, Some(branch)) => format!("branch {branch}, not the default branch"),
+        (None, None) => format!("a detached HEAD ({}), not the default branch", git.commit),
+    };
+    Some(format!("Built-in plugins are built from {from}: fixes that land on main won't reach this app."))
+}

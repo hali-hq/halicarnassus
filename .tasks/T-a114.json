@@ -1,0 +1,30 @@
+{
+  "comments": [
+    {
+      "at": 1795311469,
+      "by": "thread:87aced42-92f9-4c98-9976-a2e32e1d8233",
+      "text": "Thread \"Plugin build provenance in hal status\", worktree .claude/worktrees/plugin-build-info, branch plugin-build-info."
+    },
+    {
+      "at": 1795312182,
+      "by": "thread:87aced42-92f9-4c98-9976-a2e32e1d8233",
+      "text": "Implemented on branch plugin-build-info, uncommitted. Tested on an isolated instance. Waiting for review/merge."
+    },
+    {
+      "at": 1795313216,
+      "by": "thread:87aced42-92f9-4c98-9976-a2e32e1d8233",
+      "text": "Merged from branch plugin-build-info. Host: src/plugins/build_info.rs (source/git probe, off the main thread, cached), registry/manager/cli/runtime; WIT plugin-status.build; plugin-manager cards and off-main banner; SDK version from Cargo.toml via export_plugin!. Details in docs/history/2026-11-21.md."
+    }
+  ],
+  "created": 1795311463,
+  "description": "The host records, per loaded plugin: the source folder, whether the .wasm was freshly built or already on disk, when it was built, the source's newest mtime, and its git commit, branch, worktree and uncommitted changes. Shown in `hal status [id]` and on each card in Settings → Plugins. Built-ins that come from anywhere but the main checkout's default branch are flagged.\n\nWhy: on 2026-11-21 the everyday app was reinstalled from the unmerged `tasks` worktree, built its built-ins from there, and a composer fix on main never reached it. It took digging to notice.\n\nDecided: new `plugin-build` record on `plugin-status`. Git runs off the main thread and is cached. Manifest version defaults to the crate's Cargo.toml version (filled in by export_plugin!).",
+  "id": "T-a114",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 3,
+  "status": "done",
+  "title": "Plugin build info: which build of each plugin is running, and from where",
+  "updated": 1795313216
+}

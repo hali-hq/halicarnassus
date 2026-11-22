@@ -138,7 +138,12 @@ macro_rules! export_plugin {
 
         impl $crate::bindings::Guest for __HalGuest {
             fn manifest() -> $crate::Manifest {
-                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::manifest(p))
+                let mut manifest = $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::manifest(p));
+                // Expanded in the plugin's crate: its own Cargo.toml version.
+                if manifest.version.is_empty() {
+                    manifest.version = env!("CARGO_PKG_VERSION").into();
+                }
+                manifest
             }
             fn init(previous: Option<String>) {
                 $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::init(p, previous))
@@ -195,7 +200,8 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
     ManifestBuilder(Manifest {
         id: id.into(),
         name: name.into(),
-        version: "0.1.0".into(),
+        // Filled in by `export_plugin!` from the crate's Cargo.toml.
+        version: String::new(),
         description: String::new(),
         panels: Vec::new(),
         layouts: Vec::new(),
@@ -213,6 +219,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
 pub struct ManifestBuilder(Manifest);
 
 impl ManifestBuilder {
+    /// Defaults to the plugin crate's Cargo.toml version.
     pub fn version(mut self, version: &str) -> Self {
         self.0.version = version.into();
         self
