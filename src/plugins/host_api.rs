@@ -347,6 +347,14 @@ impl Host for HostState {
         super::screen::catalog(self.app())
     }
 
+    fn visit(&mut self, key: String) {
+        self.effects.push(Effect::Visit(key));
+    }
+
+    fn recent(&mut self) -> Vec<String> {
+        super::recent::keys(self.app())
+    }
+
     // ---- Layout & plugins --------------------------------------------------------
 
     fn current_layout(&mut self) -> String {

@@ -25,6 +25,9 @@ struct Layouts {
     loaded: bool,
     /// The first render made sure the active thread is on screen.
     started: bool,
+    /// The pane and panel last noted as a visit (`note_visit`), while that
+    /// pane keeps the focus.
+    noted: Option<(u32, String)>,
 }
 persist!(Layouts { tiling });
 
@@ -45,6 +48,23 @@ impl Layouts {
         host::kv_set("tiling", Some(&self.tiling.to_json().to_string()));
     }
 
+    /// Note a panel the user went to in a pane (the host notes threads,
+    /// files and terminals itself), so pickers and ⌘K list it as recent.
+    /// Once per arrival: staying in it doesn't count again, so it doesn't
+    /// pass whatever the user does from there (a ⌘K command…).
+    fn note_visit(&mut self) {
+        match self.tiling.focused_panel() {
+            Some((pane, panel)) => {
+                if self.noted.as_ref().is_some_and(|(p, s)| *p == pane && s == panel) {
+                    return;
+                }
+                host::visit(panel);
+                self.noted = Some((pane, panel.to_owned()));
+            }
+            None => self.noted = None,
+        }
+    }
+
     /// Whether the window shows our layout (the user may have picked another).
     fn showing() -> bool {
         host::current_layout() == LAYOUT
@@ -57,6 +77,7 @@ impl Layouts {
         }
         f(&mut self.tiling);
         self.save();
+        self.note_visit();
     }
 }
 
@@ -106,6 +127,7 @@ impl Plugin for Layouts {
         };
         if changed {
             self.save();
+            self.note_visit();
         }
     }
 
@@ -168,6 +190,7 @@ impl Plugin for Layouts {
         if changed {
             self.save();
         }
+        self.note_visit();
     }
 }
 

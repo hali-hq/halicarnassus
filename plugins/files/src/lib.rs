@@ -906,6 +906,7 @@ impl Files {
                     icon: Some("file".into()),
                     detail: Some(dir.to_owned()),
                     busy: false,
+                    status: None,
                 }
             })
             .collect();

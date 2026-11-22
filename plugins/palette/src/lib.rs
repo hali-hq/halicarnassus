@@ -1,8 +1,12 @@
 //! The ⌘K command palette: every plugin's commands, threads, and layouts in
 //! one fuzzy list. Plugins contribute entries just by declaring commands.
 //!
-//! What you used last comes first: commands and layouts you ran from here,
-//! and the threads, files, terminals and panels you've been in.
+//! Where you are comes first, then what you used last: the threads, files,
+//! terminals and panels you've been in and the commands and layouts you ran
+//! from here. "Last" is the host's list (`host::recent`), which the tiling
+//! layout's pane picker uses too, so both agree.
+
+use std::borrow::Cow;
 
 use hal_sdk::*;
 
@@ -11,21 +15,23 @@ const INPUT: &str = "palette";
 const ROWS: &str = "palette-rows";
 /// Rows shown at most.
 const MAX_ROWS: usize = 60;
-/// Where the recent list is saved (`host::kv_*`), so it survives restarts.
-const RECENT_KEY: &str = "recent";
-const MAX_RECENT: usize = 30;
-/// Shown first with an empty query.
-const SHOWN_RECENT: usize = 8;
+/// Where the palette kept its own recent list before the host had one
+/// (`host::kv_*`): moved to the host's once, then cleared.
+const OLD_RECENT_KEY: &str = "recent";
 
 #[derive(Default)]
 struct Palette {
     query: String,
     selected: usize,
-    /// Entry keys ([`Target::key`]), most recent first.
-    recent: Vec<String>,
-    /// What had focus when the palette opened: listed after the other recents,
-    /// since you're already there.
+    /// Where you were when the palette opened (what had focus, else the
+    /// active thread): listed first, with its status.
     current: Option<String>,
+    /// What each row drawn last does, and whether it's in "Recent": keys
+    /// and clicks act on what's on screen without building the list again.
+    shown: Vec<Target>,
+    shown_recent: Vec<bool>,
+    /// The query changed since `shown` was filled (no render yet).
+    stale: bool,
 }
 
 #[derive(Clone)]
@@ -39,8 +45,9 @@ enum Target {
 }
 
 impl Target {
-    /// Identifies an entry in the recent list. Threads and catalog entries
-    /// use their reference, so places visited outside the palette match too.
+    /// Identifies an entry in the host's recent list (`host::visit`).
+    /// Threads and catalog entries use their reference, so places visited
+    /// outside the palette match too.
     fn key(&self) -> String {
         match self {
             Target::Command(id) => format!("command:{id}"),
@@ -50,28 +57,45 @@ impl Target {
             Target::Plugins => "plugins".into(),
         }
     }
+
+    /// Whether `key` is this entry's [`Target::key`], without building it.
+    fn is(&self, key: &str) -> bool {
+        match self {
+            Target::Command(id) => key.strip_prefix("command:") == Some(id.as_str()),
+            Target::Thread(id) => key.strip_prefix("thread:") == Some(id.as_str()),
+            Target::Open(reference) => key == reference,
+            Target::Layout(id) => key.strip_prefix("layout:") == Some(id.as_str()),
+            Target::Plugins => key == "plugins",
+        }
+    }
 }
 
-struct Entry {
+/// What a row shows.
+struct Look {
     title: String,
     detail: String,
     keys: Option<String>,
-    icon: String,
+    icon: Cow<'static, str>,
+    status: Option<EntryStatus>,
+}
+
+struct Entry {
+    look: Look,
     target: Target,
     recent: bool,
 }
 
-impl Palette {
-    fn touch(&mut self, key: String) {
-        if self.recent.first() == Some(&key) {
-            return;
+impl Entry {
+    fn new(target: Target, title: String, detail: String, icon: impl Into<Cow<'static, str>>) -> Self {
+        Entry {
+            look: Look { title, detail, keys: None, icon: icon.into(), status: None },
+            target,
+            recent: false,
         }
-        self.recent.retain(|k| k != &key);
-        self.recent.insert(0, key);
-        self.recent.truncate(MAX_RECENT);
-        host::kv_set(RECENT_KEY, util::save(&self.recent).as_deref());
     }
+}
 
+impl Palette {
     /// The place behind the focused view: the thread, file or terminal its
     /// pane shows. Parts of a conversation (its composer, header) count as
     /// their thread. Panels don't count: clicking in the sidebar isn't a
@@ -108,90 +132,80 @@ impl Palette {
             if command.id == "hal.palette/open" {
                 continue;
             }
-            all.push(Entry {
-                title: command.title,
-                detail: command.plugin_name,
-                keys: command.keys,
-                icon: "command".into(),
-                target: Target::Command(command.id),
-                recent: false,
-            });
+            let mut entry = Entry::new(Target::Command(command.id), command.title, command.plugin_name, "command");
+            entry.look.keys = command.keys;
+            all.push(entry);
         }
-        all.push(Entry {
-            title: "Plugins…".into(),
-            detail: "Manage, customize and create plugins".into(),
-            keys: None,
-            icon: "puzzle".into(),
-            target: Target::Plugins,
-            recent: false,
-        });
+        all.push(Entry::new(
+            Target::Plugins,
+            "Plugins…".into(),
+            "Manage, customize and create plugins".into(),
+            "puzzle",
+        ));
         let current = host::current_layout();
         for surface in host::surfaces().into_iter().filter(|s| s.is_layout) {
             let title = format!("Layout: {}", surface.title);
             // A layout plugin may already offer a command for it.
-            if all.iter().any(|e| e.title == title) {
+            if all.iter().any(|e| e.look.title == title) {
                 continue;
             }
-            all.push(Entry {
-                title,
-                detail: if surface.id == current { "current".into() } else { surface.description },
-                keys: None,
-                icon: "layout".into(),
-                target: Target::Layout(surface.id),
-                recent: false,
-            });
+            let detail = if surface.id == current { "current".into() } else { surface.description };
+            all.push(Entry::new(Target::Layout(surface.id), title, detail, "layout"));
         }
+        // Threads come from `threads` (sorted across projects); their
+        // statuses from the catalog, where only a few have one.
+        let (thread_items, others): (Vec<CatalogItem>, Vec<CatalogItem>) =
+            host::catalog().into_iter().partition(|i| i.entry.reference.starts_with("thread:"));
+        let mut statuses: Vec<(String, EntryStatus)> = thread_items
+            .into_iter()
+            .filter_map(|i| {
+                let id = i.entry.reference.strip_prefix("thread:")?.to_owned();
+                Some((id, i.entry.status?))
+            })
+            .collect();
         let mut threads = host::threads();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         for thread in threads {
             let project = thread.cwd.rsplit('/').next().unwrap_or_default().to_owned();
-            all.push(Entry {
-                title: thread.title.unwrap_or_else(|| "New thread".into()),
-                detail: project,
-                keys: None,
-                icon: "message".into(),
-                target: Target::Thread(thread.id),
-                recent: false,
-            });
+            let status = statuses.iter().position(|(id, _)| *id == thread.id).map(|ix| statuses.swap_remove(ix).1);
+            let title = thread.title.unwrap_or_else(|| "New thread".into());
+            let mut entry = Entry::new(Target::Thread(thread.id), title, project, "message");
+            entry.look.status = status;
+            all.push(entry);
         }
-        // Everything else a pane can show (threads are above). Parts of a
-        // conversation pane aren't worth opening on their own.
-        for item in host::catalog() {
+        // Everything else a pane can show. Parts of a conversation pane
+        // aren't worth opening on their own.
+        for item in others {
             let Some(r) = Ref::parse(&item.entry.reference) else { continue };
-            if r.kind == Ref::THREAD
-                || (r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer"))
-            {
+            if r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer") {
                 continue;
             }
-            all.push(Entry {
-                title: format!("Open: {}", item.entry.title),
-                detail: item.entry.detail.clone().unwrap_or_default(),
-                keys: None,
-                icon: item.entry.icon.clone().unwrap_or_else(|| "layout".into()),
-                target: Target::Open(item.entry.reference),
-                recent: false,
-            });
+            let CatalogEntry { reference, title, icon, detail, status, .. } = item.entry;
+            let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
+            let mut entry = Entry::new(Target::Open(reference), format!("Open: {title}"), detail.unwrap_or_default(), icon);
+            entry.look.status = status;
+            all.push(entry);
         }
-        // How recently each entry was used: 0 is the latest. Where you are
-        // now isn't recent (going there does nothing): it keeps its usual place.
-        let rank = |e: &Entry| {
-            let key = e.target.key();
-            let ix = self.recent.iter().position(|k| *k == key)?;
-            Some(if self.current.as_deref() == Some(key.as_str()) { MAX_RECENT } else { ix })
-        };
-        if self.query.trim().is_empty() {
-            let mut recent: Vec<(usize, Entry)> = Vec::new();
-            let mut rest = Vec::new();
+        // How recently each entry was used: where you are is 0, then the
+        // host's list in order (as the tiling layout's pane picker ranks).
+        let recent = host::recent();
+        let current = self.current.as_deref();
+        let rank = |e: &Entry| util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k));
+        let query = self.query.trim();
+        if query.is_empty() {
+            let mut ranked: Vec<(usize, Entry)> = Vec::new();
+            let mut rest = Vec::with_capacity(all.len());
             for e in all {
                 match rank(&e) {
-                    Some(r) if r < MAX_RECENT => recent.push((r, e)),
-                    _ => rest.push(e),
+                    Some(r) => ranked.push((r, e)),
+                    None => rest.push(e),
                 }
             }
-            recent.sort_by_key(|(r, _)| *r);
-            let mut out: Vec<Entry> = Vec::new();
-            for (ix, (_, mut e)) in recent.into_iter().enumerate() {
-                if ix < SHOWN_RECENT {
+            ranked.sort_by_key(|(r, _)| *r);
+            let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
+            let mut out = Vec::with_capacity(ranked.len() + rest.len());
+            for (ix, (_, mut e)) in ranked.into_iter().enumerate() {
+                if ix < shown {
                     e.recent = true;
                     out.push(e);
                 } else {
@@ -201,15 +215,16 @@ impl Palette {
             out.extend(rest);
             return out;
         }
+        let mut haystack = String::new();
         let mut scored: Vec<(i32, Entry)> = all
             .into_iter()
             .filter_map(|e| {
-                let haystack = format!("{} {}", e.title, e.detail);
-                let score = util::fuzzy_score(self.query.trim(), &haystack)?;
-                // Recently used things win close matches: worth about one
-                // well-placed character for the latest, fading out.
-                let bonus = rank(&e).map_or(0, |r| i32::try_from(MAX_RECENT.saturating_sub(r) * 20).unwrap_or(0));
-                Some((score + bonus, e))
+                haystack.clear();
+                haystack.push_str(&e.look.title);
+                haystack.push(' ');
+                haystack.push_str(&e.look.detail);
+                let score = util::fuzzy_score(query, &haystack)?;
+                Some((score + util::recency_bonus(rank(&e)), e))
             })
             .collect();
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -220,25 +235,46 @@ impl Palette {
         // Where you are: what has focus, or the active thread when focus is
         // in a panel such as the sidebar.
         self.current = Self::focused_place().or_else(|| host::active_thread().map(|t| Ref::thread(t).as_string()));
-        if let Some(place) = self.current.clone() {
-            self.touch(place);
-        }
         self.query.clear();
         self.selected = 0;
+        self.stale = true;
         host::open_modal("hal.palette/palette", "{}");
         host::set_input_text(INPUT, "");
         // The input exists once the modal has rendered.
         host::set_timer(30, "focus");
     }
 
-    fn run(&mut self, target: Target) {
-        self.touch(target.key());
+    /// The rows to show, at most [`MAX_ROWS`], each with whether it's in
+    /// "Recent". Remembers what each one does in `shown`.
+    fn fill(&mut self) -> Vec<(Look, bool)> {
+        let entries = self.entries();
+        self.shown.clear();
+        self.shown_recent.clear();
+        self.stale = false;
+        entries
+            .into_iter()
+            .take(MAX_ROWS)
+            .map(|Entry { look, target, recent }| {
+                self.shown.push(target);
+                self.shown_recent.push(recent);
+                (look, recent)
+            })
+            .collect()
+    }
+
+    /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
+    fn run(&mut self, ix: usize) {
+        if self.stale {
+            self.fill();
+        }
+        let Some(target) = self.shown.get(ix) else { return };
+        let key = target.key();
+        host::visit(&key);
         host::close_modal();
         match target {
-            Target::Command(id) => host::run_command(&id),
-            Target::Thread(id) => host::open(&Ref::thread(id).as_string(), Placement::Auto),
-            Target::Open(reference) => host::open(&reference, Placement::Auto),
-            Target::Layout(id) => host::set_layout(&id),
+            Target::Command(id) => host::run_command(id),
+            Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
+            Target::Layout(id) => host::set_layout(id),
             Target::Plugins => host::open_modal("hal.plugins/plugins", "{\"modal\":\"true\"}"),
         }
     }
@@ -254,36 +290,31 @@ impl Plugin for Palette {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        self.recent = util::restore(host::kv_get(RECENT_KEY)).unwrap_or_default();
-    }
-
-    fn on_host_event(&mut self, event: HostEvent) {
-        // Places you've been, however you got there.
-        match event {
-            HostEvent::ActiveThreadChanged(Some(thread)) => self.touch(Ref::thread(thread).as_string()),
-            HostEvent::FocusChanged(Some(_)) => {
-                if let Some(place) = Self::focused_place() {
-                    self.touch(place);
-                }
+        // The list the palette kept itself: hand it to the host, oldest first
+        // so the latest ends up in front.
+        if let Some(old) = util::restore::<Vec<String>>(host::kv_get(OLD_RECENT_KEY)) {
+            for key in old.iter().rev() {
+                host::visit(key);
             }
-            _ => {}
+            host::kv_set(OLD_RECENT_KEY, None);
         }
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
-        let entries = self.entries();
-        self.selected = self.selected.min(entries.len().saturating_sub(1));
-        let mut rows = Vec::new();
+        let looks = self.fill();
+        self.selected = self.selected.min(looks.len().saturating_sub(1));
+        // Two section headings at most.
+        let mut rows = Vec::with_capacity(looks.len() + 2);
         let mut in_recent = false;
-        for (ix, entry) in entries.into_iter().take(MAX_ROWS).enumerate() {
-            if entry.recent && ix == 0 {
+        for (ix, (look, recent)) in looks.into_iter().enumerate() {
+            if recent && ix == 0 {
                 rows.push(section_label("Recent"));
                 in_recent = true;
-            } else if in_recent && !entry.recent {
+            } else if in_recent && !recent {
                 rows.push(section_label("Everything else"));
                 in_recent = false;
             }
-            rows.push(row(ix, entry, ix == self.selected));
+            rows.push(row(ix, look, ix == self.selected));
         }
         div()
             .w_full()
@@ -324,36 +355,26 @@ impl Plugin for Palette {
                 if state.text != self.query {
                     self.query = state.text;
                     self.selected = 0;
+                    self.stale = true;
                     host::scroll_to_child(ROWS, 0);
                 }
             }
             UiEvent::InputKey((_, key)) => match key.as_str() {
                 "up" | "ctrl-p" | "down" | "ctrl-n" => {
-                    let recent: Vec<bool> = self.entries().iter().take(MAX_ROWS).map(|e| e.recent).collect();
                     self.selected = match key.as_str() {
                         "up" | "ctrl-p" => self.selected.saturating_sub(1),
-                        _ => (self.selected + 1).min(recent.len().saturating_sub(1)),
+                        _ => (self.selected + 1).min(self.shown.len().saturating_sub(1)),
                     };
-                    host::scroll_to_child(ROWS, row_child(&recent, self.selected));
+                    host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
                 }
                 "escape" => host::close_modal(),
-                "enter" => {
-                    if let Some(entry) = self.entries().into_iter().nth(self.selected) {
-                        self.run(entry.target);
-                    }
-                }
+                "enter" => self.run(self.selected),
                 _ => {}
             },
-            UiEvent::InputSubmit(_) => {
-                if let Some(entry) = self.entries().into_iter().nth(self.selected) {
-                    self.run(entry.target);
-                }
-            }
+            UiEvent::InputSubmit(_) => self.run(self.selected),
             UiEvent::Action(a) => {
-                if let Some(ix) = a.strip_prefix("run:").and_then(|s| s.parse::<usize>().ok())
-                    && let Some(entry) = self.entries().into_iter().nth(ix)
-                {
-                    self.run(entry.target);
+                if let Some(ix) = a.strip_prefix("run:").and_then(|s| s.parse::<usize>().ok()) {
+                    self.run(ix);
                 }
             }
             _ => {}
@@ -373,7 +394,7 @@ fn row_child(recent: &[bool], ix: usize) -> u32 {
     (ix + before - usize::from(starts_section)) as u32
 }
 
-fn row(ix: usize, entry: Entry, selected: bool) -> El {
+fn row(ix: usize, entry: Look, selected: bool) -> El {
     div()
         .flex_row()
         .items_center()
@@ -396,6 +417,19 @@ fn row(ix: usize, entry: Entry, selected: bool) -> El {
                 .text_color("text-faint")
                 .child(entry.detail),
         )
+        .when_some(entry.status, |d, status| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap(5.)
+                    .text_xs()
+                    .text_color(status_color(status.kind))
+                    .child(status_mark(&status))
+                    .child(status.label),
+            )
+        })
         .when_some(entry.keys, |d, keys| {
             d.child(
                 div()
