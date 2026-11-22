@@ -58,6 +58,8 @@ pub struct Root {
     focus: gpui::FocusHandle,
     /// The last render found the keyboard with nothing on screen.
     focus_lost: bool,
+    /// Where the keyboard goes back to once the modal closes.
+    return_focus: Option<ReturnFocus>,
     /// Plugin errors the user closed: (plugin key, error).
     dismissed: HashSet<(String, String)>,
     /// The window's see-through state: whether it is (while the theme's
@@ -97,6 +99,7 @@ impl Root {
             hint: None,
             focus: cx.focus_handle(),
             focus_lost: false,
+            return_focus: None,
             dismissed: HashSet::new(),
             glass: (false, 0.),
             _subscriptions: vec![
@@ -174,12 +177,41 @@ impl Root {
             self.focus_lost = false;
             window.focus(&self.focus, cx);
         } else {
-            let handle = window.window_handle();
-            // Not while drawing, when a refresh would be dropped.
-            cx.defer(move |cx| {
-                handle.update(cx, |_, window, _| window.refresh()).ok();
-            });
+            refresh_later(window, cx);
         }
+    }
+
+    /// While a modal is up (the modal layer or an approval card), remember
+    /// what had the keyboard when it opened; once it's closed, give it back
+    /// (see `screen::return_keyboard`). On the render after the one that
+    /// closed it (one more is asked for), so what's drawn is checked against
+    /// a frame without the modal, and before `keep_keyboard` would take it.
+    fn return_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let up = modal_open(cx) || !cx.global::<PendingApprovals>().0.is_empty();
+        self.return_focus = match (self.return_focus.take(), up) {
+            (None, true) => {
+                let view = cx.try_global::<super::screen::Screen>().and_then(|s| s.focused);
+                Some(ReturnFocus { handle: window.focused(cx), view, closed: false })
+            }
+            (Some(back), true) => Some(ReturnFocus { closed: false, ..back }),
+            (Some(back), false) if !back.closed => {
+                refresh_later(window, cx);
+                Some(ReturnFocus { closed: true, ..back })
+            }
+            (Some(back), false) => {
+                let handle = window.window_handle();
+                // Not mid-draw: plugins hear about the focus change.
+                cx.defer(move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            super::screen::return_keyboard(back.handle.as_ref(), back.view, window, cx);
+                        })
+                        .ok();
+                });
+                None
+            }
+            (None, false) => None,
+        };
     }
 
     fn render_splash(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -385,6 +417,25 @@ impl Root {
     }
 }
 
+/// What had the keyboard when a modal opened (see `Root::return_keyboard`).
+struct ReturnFocus {
+    /// The focused widget.
+    handle: Option<gpui::FocusHandle>,
+    /// The focused view (`Screen::focused`).
+    view: Option<u64>,
+    /// The modal has closed; the keyboard goes back on the next render.
+    closed: bool,
+}
+
+/// Ask for another render once this one is done.
+fn refresh_later(window: &Window, cx: &mut App) {
+    let handle = window.window_handle();
+    // Not while drawing, when a refresh would be dropped.
+    cx.defer(move |cx| {
+        handle.update(cx, |_, window, _| window.refresh()).ok();
+    });
+}
+
 /// "May this plugin run programs?" over everything, until answered (here or
 /// with `hal grant`/`hal revoke`). In-app rather than a native sheet, so the
 /// app can always quit and screenshots show it.
@@ -564,6 +615,7 @@ impl Render for Root {
             crate::ui::backdrop::set_window_blur(window, blur);
             self.glass = (see_through, blur);
         }
+        self.return_keyboard(window, cx);
         self.keep_keyboard(window, cx);
         hint::check(window, cx);
         self.sync_views(cx);

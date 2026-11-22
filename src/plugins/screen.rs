@@ -237,6 +237,52 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// A modal (⌘K, a window panel, an approval card) closed: give the keyboard
+/// back to `handle`, the widget that had it when the modal opened, if it was
+/// drawn in the last frame; else to view `view` (`focus_view`), the focused
+/// view then. Not if something drawn already has the keyboard: what the
+/// modal did moved it there. Either way, focus ends up on a view that's on
+/// screen (or none), not on the modal's.
+pub fn return_keyboard(handle: Option<&FocusHandle>, view: Option<u64>, window: &mut Window, cx: &mut App) {
+    if !window.focused(cx).is_some_and(|f| f.is_rendered(window)) {
+        if let Some(handle) = handle.filter(|h| h.is_rendered(window)) {
+            window.focus(handle, cx);
+            follow(handle, view, cx);
+            return;
+        }
+        if let Some(view) = view {
+            focus_view(view, window, cx);
+        }
+    }
+    let screen = cx.default_global::<Screen>();
+    if screen.focused.is_some_and(|id| !on_screen(&screen.views, id)) {
+        match window.focused(cx).filter(|f| f.is_rendered(window)) {
+            Some(focused) => follow(&focused, view, cx),
+            None => focus(None, cx),
+        }
+    }
+}
+
+/// Focus moves to the view that drew `handle` in the last frame (`prefer`
+/// when it's one of them), or whose own handle it is; else to `prefer`, if
+/// it's on screen.
+fn follow(handle: &FocusHandle, prefer: Option<u64>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    let drew = screen
+        .focusables
+        .iter()
+        .find(|(_, hs)| hs.contains(handle))
+        .map(|(id, _)| *id)
+        .or_else(|| screen.own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id));
+    let prefer = prefer.filter(|id| on_screen(&screen.views, *id));
+    let owner = widget_owner(&screen.focusables, prefer, handle, drew).or(prefer);
+    focus(owner, cx);
+}
+
+fn on_screen(views: &[ViewRecord], id: u64) -> bool {
+    views.iter().any(|v| v.id == id)
+}
+
 /// What `focus_view` focuses: `None` if `view` isn't on screen, else the
 /// widget (and the view that drew it), or `Some(None)` if there's none.
 #[allow(clippy::option_option)]
