@@ -1200,10 +1200,13 @@ impl Tiling {
                 pair(Axis::Horizontal, vec![0.5, 0.5], main, second, &mut self.next_id)
             }
             Preset::TerminalBelow => {
-                // A terminal some pane shows already, else a new one, which
-                // arrives in this pane (see `awaiting_terminal`); the tabbed
-                // panel holds the place till then.
-                let shown = ids.iter().filter_map(|id| old.pane(*id)).find(|p| p.show.starts_with("terminal:"));
+                // A terminal (or the tabbed panel) some pane shows already,
+                // else a new one, which arrives in this pane (see
+                // `awaiting_terminal`); the tabbed panel holds the place till then.
+                let shown = ids
+                    .iter()
+                    .filter_map(|id| old.pane(*id))
+                    .find(|p| p.show.starts_with("terminal:") || p.show == TERMINAL);
                 let terminal = pane_for(shown.map_or(TERMINAL, |p| p.show.as_str()), &mut self.next_id);
                 if shown.is_none() {
                     self.awaiting_terminal = Some(terminal.id);
@@ -3947,6 +3950,14 @@ mod tests {
         // Nothing for a second conversation: an empty pane, picking.
         t.arrange(Preset::SideBySide, None, &[]);
         assert_eq!(shows(&t), vec!["thread:", ""]);
+        // The tabbed panel, shown already, is kept as it is: no new terminal.
+        let mut next = t.next_id;
+        let last = ids(&t)[1];
+        t.root.insert(last, Pane::new(next + 10, TERMINAL), Axis::Horizontal, false, &mut next);
+        t.next_id = next + 11;
+        t.arrange(Preset::TerminalBelow, None, &[]);
+        assert_eq!(shows(&t), vec!["thread:", TERMINAL]);
+        assert_eq!(t.awaiting_terminal, None);
     }
 
     #[test]
