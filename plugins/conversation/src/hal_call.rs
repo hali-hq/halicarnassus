@@ -88,8 +88,8 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
                 "puzzle"
             };
             match word(2) {
-                Some(method) => call(icon, format!("{name} · {method}"), rest(3)),
-                None => call(icon, name, String::new()),
+                Some(method) => call(icon, &format!("{name} · {method}"), &rest(3)),
+                None => call(icon, &name, ""),
             }
         }
         (Some("thread"), Some(sub)) => {
@@ -125,21 +125,21 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
                         .collect();
                     call(
                         icon,
-                        format!("Thread · {sub} {}", short_id(&words[at])),
-                        others.join(" "),
+                        &format!("Thread · {sub} {}", short_id(&words[at])),
+                        &others.join(" "),
                     )
                 }
-                None => call(icon, format!("Thread · {sub}"), rest(2)),
+                None => call(icon, &format!("Thread · {sub}"), &rest(2)),
             }
         }
         (Some(command), target) => {
             let (title, icon) = command_title(command);
             match target.filter(|t| !t.starts_with('-')) {
-                Some(target) => call(icon, format!("{title} · {target}"), rest(2)),
-                None => call(icon, title, rest(1)),
+                Some(target) => call(icon, &format!("{title} · {target}"), &rest(2)),
+                None => call(icon, &title, &rest(1)),
             }
         }
-        (None, _) => call("tool", "Halicarnassus".to_owned(), String::new()),
+        (None, _) => call("tool", "Halicarnassus", ""),
     }
 }
 
@@ -154,11 +154,11 @@ pub fn describe_in_app(words: &[String]) -> HalCall {
     })
 }
 
-fn call(icon: &'static str, title: String, detail: String) -> HalCall {
+fn call(icon: &'static str, title: &str, detail: &str) -> HalCall {
     HalCall {
         icon,
-        title: one_line(&title, TITLE_MAX),
-        detail: one_line(&detail, DETAIL_MAX),
+        title: one_line(title, TITLE_MAX),
+        detail: one_line(detail, DETAIL_MAX),
     }
 }
 
@@ -169,10 +169,7 @@ const DETAIL_MAX: usize = 200;
 
 /// `text` on one line, cut to `max` characters.
 fn one_line(text: &str, max: usize) -> String {
-    let mut line: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((cut, _)) = line.char_indices().nth(max) {
         line.truncate(cut);
         line.push('…');

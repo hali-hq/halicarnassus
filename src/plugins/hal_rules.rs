@@ -288,7 +288,11 @@ pub fn for_claude(rules: &[String], hal: &str) -> Vec<String> {
                 out.push(format!("Bash({hal}:*)"));
             }
             Some(parsed) if is_tool_rule => {
-                let wildcard = if parsed.reach == Reach::Text { "*" } else { ":*" };
+                let wildcard = if parsed.reach == Reach::Text {
+                    "*"
+                } else {
+                    ":*"
+                };
                 out.push(format!("Bash({hal} {}{wildcard})", parsed.words.join(" ")));
             }
             _ => {
