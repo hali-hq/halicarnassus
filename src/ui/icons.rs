@@ -69,6 +69,7 @@ pub enum Icon {
     Sliders,
     Palette,
     Branch,
+    Glow,
 }
 
 impl Icon {
@@ -116,6 +117,7 @@ impl Icon {
             Icon::Sliders => "sliders",
             Icon::Palette => "palette",
             Icon::Branch => "git-branch",
+            Icon::Glow => "glow",
         }
     }
 
@@ -219,6 +221,14 @@ impl Icon {
             Icon::Branch => {
                 r#"<circle cx="6" cy="18" r="2"/><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v8M18 8a6 6 0 0 1-6 6H8"/>"#
             }
+            // A soft round light, solid in the middle and fading to nothing at
+            // the edge (roughly Gaussian). It's a mask like every icon, so the
+            // tint sets its color and strength in one go: the fade stays
+            // smooth and the hue exact, where stacking faint layers rounds
+            // each one off and shifts both.
+            Icon::Glow => {
+                r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
+            }
         }
     }
 
@@ -235,7 +245,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 42] = [
+    const ALL: [Icon; 43] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -278,6 +288,7 @@ impl Icon {
         Icon::Sliders,
         Icon::Palette,
         Icon::Branch,
+        Icon::Glow,
     ];
 }
 
