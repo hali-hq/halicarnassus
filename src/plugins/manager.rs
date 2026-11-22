@@ -830,8 +830,16 @@ fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
 
 /// Poll sources; rebuild and reload whatever changed.
 async fn watch(cx: &mut AsyncApp) {
+    // Plugins found gone last tick: removed once they're still gone, so a
+    // file being saved or checked out doesn't count.
+    let mut missing: Vec<(String, Origin)> = Vec::new();
     loop {
         cx.background_executor().timer(WATCH_EVERY).await;
+        let now_missing = gone_from_disk(cx).await;
+        for (key, origin) in now_missing.iter().filter(|e| missing.contains(e)) {
+            cx.update(|cx| remove(key, *origin, cx));
+        }
+        missing = now_missing;
         // New plugin folders (created by hand or by Claude) join in.
         let known: Vec<(String, Origin)> = cx.update(|cx| {
             cx.global::<PluginRegistry>()
@@ -897,6 +905,68 @@ async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
             .collect()
     })
     .await
+}
+
+/// Plugins whose folder (or, for a prebuilt plugin, `.wasm`) is no longer
+/// on disk. Not those building: they're seen to once the build ends.
+async fn gone_from_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
+    let candidates: Vec<(String, Origin, PathBuf)> = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .filter(|e| !e.building)
+            .map(|e| {
+                let marker = e
+                    .source_dir
+                    .as_ref()
+                    .map_or_else(|| e.wasm_path.clone(), |dir| dir.join("Cargo.toml"));
+                (e.key.clone(), e.origin, marker)
+            })
+            .collect()
+    });
+    cx.background_spawn(async move {
+        candidates
+            .into_iter()
+            .filter(|(.., marker)| !marker.is_file())
+            .map(|(key, origin, _)| (key, origin))
+            .collect()
+    })
+    .await
+}
+
+/// Drop a plugin whose files were deleted, cleaning up as disabling does:
+/// its processes, open files, views' catalogs and session state go; its
+/// grants, storage and enabled setting stay, in case it comes back. When
+/// it was a customized copy, the built-in it shadowed runs again, as after
+/// [`reset`].
+fn remove(key: &str, origin: Origin, cx: &mut App) {
+    let (plugin_id, shared) = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let plugin_id = r
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .and_then(|e| e.id().map(str::to_owned));
+        r.entries.retain(|e| !(e.key == key && e.origin == origin));
+        if origin == Origin::User {
+            r.updates.remove(key);
+        }
+        // A customized copy's built-in goes on under the same id.
+        let shared = plugin_id
+            .as_deref()
+            .is_some_and(|id| r.entries.iter().any(|e| e.id() == Some(id)));
+        (plugin_id, shared)
+    });
+    if let Some(id) = &plugin_id {
+        if !shared {
+            super::screen::forget_plugin(id, cx);
+            crate::textfiles::close_plugin(id);
+        }
+        crate::processes::kill_plugin(id);
+        super::session_store::clear(id);
+    }
+    registry::plugins_changed(cx);
+    registry::bump_epoch(cx);
+    eprintln!("[plugins] removed {key}: its files are gone");
 }
 
 // ---- Commands from the UI --------------------------------------------------------------
