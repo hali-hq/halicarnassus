@@ -12634,14 +12634,17 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Before a thread's first message: move it into a new git worktree of
-            /// its repository, named after `text` (e.g. the message about to be sent:
-            /// its first few words, made clear of existing branches and folders), at
-            /// `<main checkout>/.claude/worktrees/<name>` on a new branch from the
-            /// main checkout's HEAD. Git runs in the background; messages sent
+            /// its repository, at `<main checkout>/.claude/worktrees/<name>` on a new
+            /// branch from the main checkout's HEAD. `text` is the message about to
+            /// be sent: the thread's title is made from it first (by a small model,
+            /// a few seconds), and the worktree named after the title, made clear of
+            /// existing branches and folders; if no title comes soon, after the first
+            /// few words of `text`. Then git runs in the background. Messages sent
             /// meanwhile wait (queued in `outbox`) and go out once it's done. If git
-            /// fails, the thread stays where it was and says why. Returns the
-            /// worktree's folder. Errors if the thread has started already or isn't
-            /// in a git repository.
+            /// fails, the thread stays where it was and says why. Returns the folder
+            /// the worktree goes in (`<main checkout>/.claude/worktrees`); the
+            /// thread's `cwd` names it once it has a name. Errors if the thread has
+            /// started already or isn't in a git repository.
             #[allow(async_fn_in_trait)]
             pub fn move_to_new_worktree(
                 thread: &str,
@@ -19086,6 +19089,8 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// File `handle`'s search as it stands, and which match your view's
+            /// cursor is on; none without a search.
             #[allow(async_fn_in_trait)]
             pub fn file_find_state(handle: u32) -> ::core::option::Option<FileFindInfo> {
                 unsafe {
@@ -19473,6 +19478,8 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Close a file you're done with. Until then the host keeps watching
+            /// it for growth (a thread per open file), so close what isn't shown.
             #[allow(async_fn_in_trait)]
             pub fn file_close(handle: u32) -> () {
                 unsafe {

@@ -54,8 +54,6 @@ const GROWTH_POLL: Duration = Duration::from_millis(500);
 const COPY_LINE_LIMIT: usize = 1 << 20;
 /// Copying a selection stops once it has this many bytes.
 const COPY_LIMIT: usize = 32 << 20;
-/// Lines read per call while copying.
-const COPY_BATCH: usize = 4096;
 /// The most key bindings a plugin can set (`file-view-keys`).
 const MAX_KEYS: usize = 128;
 
@@ -443,29 +441,19 @@ impl FileView {
     }
 
     /// Copy the selected lines (or the cursor's), each cut at
-    /// [`COPY_LINE_LIMIT`], stopping at [`COPY_LIMIT`] bytes.
+    /// [`COPY_LINE_LIMIT`], stopping at [`COPY_LIMIT`] bytes. Read on a
+    /// background thread: a big selection is a lot of disk.
     fn copy(&self, cx: &mut Context<Self>) {
         let Some((first, last)) = self.selection().or(self.cursor.map(|c| (c, c))) else { return };
-        let mut text = String::new();
-        let mut line = first;
-        'read: while line <= last {
-            let want = usize::try_from(last - line + 1).unwrap_or(usize::MAX).min(COPY_BATCH);
-            let batch = self.file.lines(line, want, COPY_LINE_LIMIT);
-            if batch.is_empty() {
-                break;
-            }
-            for l in batch {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&l);
-                line += 1;
-                if text.len() >= COPY_LIMIT {
-                    break 'read;
-                }
-            }
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let file = self.file.clone();
+        let read = cx.background_executor().spawn(async move { file.copy_range(first, last, COPY_LINE_LIMIT, COPY_LIMIT) });
+        // On the app, not the view: the copy happens even if the view has
+        // gone by then.
+        cx.spawn(async move |_, cx| {
+            let text = read.await;
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+        })
+        .detach();
     }
 
     // ---- Input -----------------------------------------------------------------------
@@ -660,20 +648,26 @@ impl Render for FileView {
             .unwrap_or(self.font_size * 0.6);
         self.line_h = (self.font_size * LINE_HEIGHT).round();
 
+        // Read once: the index thread adds lines meanwhile, and everything
+        // below has to agree on the count.
         let total = self.file.line_count();
+        let indexed = self.file.is_indexed();
+        let max_top = total.saturating_sub(self.page());
+        // The file was replaced by a shorter one: a cursor past its end goes.
+        // (Not while indexing: a line gone to may not be indexed yet.)
+        if indexed && self.cursor.is_some_and(|c| c >= total) {
+            self.cursor = None;
+            self.anchor = None;
+        }
         // At the end last time and not moved since: stay at the end.
         let follow = self.following == Some(self.top);
         if follow {
-            self.top = self.max_top();
+            self.top = max_top;
         }
-        self.set_top(self.top);
+        self.top = self.top.min(max_top);
         // Only once indexed: a file opened while it's indexed isn't at its
         // end just because the lines found so far fit.
-        self.following = if self.file.is_indexed() {
-            (self.top >= self.max_top()).then_some(self.top)
-        } else {
-            follow.then_some(self.top)
-        };
+        self.following = if indexed { (self.top >= max_top).then_some(self.top) } else { follow.then_some(self.top) };
         let digits = total.max(1).to_string().len().max(3) as f32;
         self.gutter_w = (digits + 2.5) * self.char_w;
 
@@ -681,7 +675,7 @@ impl Render for FileView {
         // One more than fits, for the partly visible row at the bottom.
         let rows = self.page() + 1;
         let end = self.top.saturating_add(rows).min(total);
-        let mut lines = Vec::with_capacity((end - self.top) as usize);
+        let mut lines = Vec::with_capacity(usize::try_from(end.saturating_sub(self.top)).unwrap_or(0));
         let mut block: Option<(u64, Arc<Vec<String>>)> = None;
         for line in self.top..end {
             let n = line / STRIDE;

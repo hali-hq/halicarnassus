@@ -1670,6 +1670,8 @@ interface host {
     /// the file's views. Without `case-sensitive`, ASCII letters match
     /// either case. Ask how it's going with `file-find-state`.
     file-find: func(handle: u32, query: string, case-sensitive: bool);
+    /// File `handle`'s search as it stands, and which match your view's
+    /// cursor is on; none without a search.
     file-find-state: func(handle: u32) -> option<file-find-info>;
     /// Put the cursor of the file's views on the next matching line after
     /// it (`forward`) or before it, wrapping around, and scroll there.
@@ -1688,6 +1690,8 @@ interface host {
     /// a see-through window (a theme with a translucent `app-bg`), and
     /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
     set-blur: func(radius: f32);
+    /// Close a file you're done with. Until then the host keeps watching
+    /// it for growth (a thread per open file), so close what isn't shown.
     file-close: func(handle: u32);
 
     // ---- Small files: reading needs "read-files", writing "write-files" ---------

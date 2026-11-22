@@ -271,9 +271,9 @@ impl Viewer {
         // Header buttons carry their view ("go-to-line:<id>"); commands act
         // on the viewer with the keyboard, else the only one on screen.
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-        let ours = view.map(|v| v.id).filter(|id| self.views.contains_key(id));
+        let ours = view.filter(|v| v.surface == "file").map(|v| v.id);
         let target = arg.parse().ok().or(ours).or_else(|| self.command_target());
-        let path = target.and_then(|id| self.views.get(&id).cloned());
+        let path = target.and_then(|id| self.path_of(id));
         match (name, target, path) {
             ("go-to-line", Some(id), Some(_)) => {
                 if self.goto_open.contains(&id) {
@@ -316,14 +316,14 @@ impl Viewer {
     /// The viewer a command acts on: the focused view if it's one of ours,
     /// else the only one of ours on screen.
     fn command_target(&self) -> Option<u64> {
-        if let Some(id) = host::focused_view().filter(|id| self.views.contains_key(id)) {
-            return Some(id);
-        }
         let ours: Vec<u64> = host::views()
             .into_iter()
             .filter(|v| v.plugin == ID)
             .map(|v| v.id)
             .collect();
+        if let Some(id) = host::focused_view().filter(|id| ours.contains(id)) {
+            return Some(id);
+        }
         match ours.as_slice() {
             [only] => Some(*only),
             _ => None,
@@ -339,6 +339,20 @@ impl Viewer {
         if let Some(line) = parse_line(text) {
             host::file_view_scroll(*handle, line.saturating_sub(1));
         }
+    }
+
+    /// The file view `id` shows: as of its last render, else as the host
+    /// lists it (just after a reload, before it has drawn).
+    fn path_of(&mut self, id: u64) -> Option<String> {
+        if let Some(path) = self.views.get(&id) {
+            return Some(path.clone());
+        }
+        let view = host::views()
+            .into_iter()
+            .find(|v| v.id == id && v.plugin == ID)?;
+        let path = Ref::parse(&view.reference)?.id_of(Ref::FILE)?.to_owned();
+        self.views.insert(id, path.clone());
+        Some(path)
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {

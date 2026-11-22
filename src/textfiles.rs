@@ -80,6 +80,10 @@ pub struct TextFile {
     cache: Mutex<BlockCache>,
     /// The last search, if any.
     find: Mutex<Option<Arc<Find>>>,
+    /// Bumped (under the cache lock) whenever the cache is cleared because
+    /// the file grew or was reopened, so a block read before that isn't
+    /// cached after it.
+    generation: AtomicU64,
     /// A line `file-find-next` moved the views' cursor to, until they've
     /// moved it (effects apply after the plugin call, so a second call in
     /// the same frame would otherwise start from the old cursor).
@@ -130,6 +134,17 @@ struct Index {
     scanned: u64,
     done: bool,
     error: Option<String>,
+}
+
+/// How a pass of indexing ended.
+enum Indexed {
+    /// It reached the end.
+    Caught,
+    /// The file was closed, or reading failed (the error is shown).
+    Stopped,
+    /// The file got shorter while it was read (truncated, say, by a log
+    /// rotation): open it again.
+    Shrank,
 }
 
 /// What a check of an indexed file found.
@@ -184,6 +199,7 @@ impl TextFile {
             cancel: AtomicBool::new(false),
             cache: Mutex::new(BlockCache::default()),
             find: Mutex::new(None),
+            generation: AtomicU64::new(0),
             pending_cursor: Mutex::new(None),
         });
         let worker = text.clone();
@@ -247,12 +263,7 @@ impl TextFile {
         if query.is_empty() || query.len() > MAX_QUERY {
             return;
         }
-        let find = Arc::new(Find {
-            query: query.to_owned(),
-            case_sensitive,
-            cancel: AtomicBool::new(false),
-            progress: Mutex::new(FindProgress::default()),
-        });
+        let find = Arc::new(Find::new(query, case_sensitive));
         *current = Some(find.clone());
         drop(current);
         self.spawn_search(&find);
@@ -287,6 +298,11 @@ impl TextFile {
         self.find.lock().unwrap().clone()
     }
 
+    /// Search in passes: each one up to the size the file had when it
+    /// began, ending at the start of the last line it saw (that line may
+    /// still be being written, or a match may run past the size). If the
+    /// file grew meanwhile, another pass carries on from there; the size is
+    /// checked under the progress lock, where `resume_search` looks.
     fn search(&self, find: &Find) {
         let mut needle = find.query.as_bytes().to_vec();
         if !find.case_sensitive {
@@ -297,73 +313,85 @@ impl TextFile {
         // only matches starting inside the chunk count.
         let overlap = needle.len() - 1;
         let mut buf = vec![0; FIND_CHUNK + overlap];
-        let (mut offset, mut line) = find.progress.lock().unwrap().resume;
-        // Where the line being searched starts.
-        let mut line_start = offset;
-        let mut found = Vec::new();
         let file = self.handle();
-        // The size is read each time round: bytes appended meanwhile are
-        // searched too.
-        while offset < self.size() {
-            if find.cancel.load(Ordering::Relaxed) {
+        let mut found = Vec::new();
+        loop {
+            let (mut offset, mut line) = find.progress.lock().unwrap().resume;
+            // Where the line being searched starts.
+            let mut line_start = offset;
+            let size = self.size();
+            while offset < size {
+                if find.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let want = (FIND_CHUNK + overlap).min(usize::try_from(size - offset).unwrap_or(usize::MAX));
+                let n = match read_full(&file, &mut buf[..want], offset) {
+                    Ok(n) if n > 0 => n,
+                    // Shrunk (it's reopened, cancelling this) or unreadable:
+                    // what's found so far stands.
+                    _ => break,
+                };
+                if !find.case_sensitive {
+                    buf[..n].make_ascii_lowercase();
+                }
+                let chunk = n.min(FIND_CHUNK);
+                let mut counted = 0;
+                let mut last = None;
+                for pos in finder.find_iter(&buf[..n]) {
+                    if pos >= chunk {
+                        break;
+                    }
+                    line += newlines(&buf[counted..pos]);
+                    counted = pos;
+                    if last != Some(line) {
+                        found.push(line);
+                        last = Some(line);
+                    }
+                }
+                line += newlines(&buf[counted..chunk]);
+                if let Some(pos) = memchr::memrchr(b'\n', &buf[..chunk]) {
+                    line_start = offset + pos as u64 + 1;
+                }
+                offset += chunk as u64;
+                let mut progress = find.progress.lock().unwrap();
+                // The line a pass resumes at may have matched already.
+                if progress.lines.last().is_some_and(|l| found.first() == Some(l)) {
+                    found.remove(0);
+                }
+                let room = MAX_FIND_LINES - progress.lines.len();
+                if found.len() > room {
+                    found.truncate(room);
+                    progress.capped = true;
+                }
+                progress.lines.append(&mut found);
+                progress.scanned = progress.scanned.max(offset);
+                if progress.capped {
+                    progress.done = true;
+                    return;
+                }
+            }
+            let mut progress = find.progress.lock().unwrap();
+            progress.resume = (line_start, line);
+            if self.size() <= size || find.cancel.load(Ordering::Relaxed) {
+                progress.done = true;
                 return;
             }
-            // A reopen can make it smaller; this search is cancelled then.
-            let left = self.size().saturating_sub(offset);
-            let want = (FIND_CHUNK + overlap).min(usize::try_from(left).unwrap_or(usize::MAX));
-            let n = match read_full(&file, &mut buf[..want], offset) {
-                Ok(n) if n > 0 => n,
-                // Shrunk or unreadable: what's found so far stands.
-                _ => break,
-            };
-            if !find.case_sensitive {
-                buf[..n].make_ascii_lowercase();
-            }
-            let chunk = n.min(FIND_CHUNK);
-            let mut counted = 0;
-            let mut last = None;
-            for pos in finder.find_iter(&buf[..n]) {
-                if pos >= chunk {
-                    break;
-                }
-                line += newlines(&buf[counted..pos]);
-                counted = pos;
-                if last != Some(line) {
-                    found.push(line);
-                    last = Some(line);
-                }
-            }
-            line += newlines(&buf[counted..chunk]);
-            if let Some(pos) = memchr::memrchr(b'\n', &buf[..chunk]) {
-                line_start = offset + pos as u64 + 1;
-            }
-            offset += chunk as u64;
-            let mut progress = find.progress.lock().unwrap();
-            if progress.lines.last().is_some_and(|l| found.first() == Some(l)) {
-                found.remove(0);
-            }
-            let room = MAX_FIND_LINES - progress.lines.len();
-            if found.len() > room {
-                found.truncate(room);
-                progress.capped = true;
-            }
-            progress.lines.append(&mut found);
-            progress.scanned = offset;
-            if progress.capped {
-                break;
-            }
         }
-        let mut progress = find.progress.lock().unwrap();
-        progress.resume = (line_start, line);
-        progress.done = true;
     }
 
     /// Index the file, then watch it until it's closed: index what's
     /// appended, and start over when it's replaced.
     fn index_and_watch(self: &Arc<Self>) {
         loop {
-            if !self.index_to_end() {
-                return;
+            match self.index_to_end() {
+                Indexed::Caught => {}
+                Indexed::Stopped => return,
+                Indexed::Shrank => {
+                    if self.reopen() {
+                        continue;
+                    }
+                    return;
+                }
             }
             let change = loop {
                 let mut waited = Duration::ZERO;
@@ -383,7 +411,7 @@ impl TextFile {
                 Change::Grew(size) => {
                     self.size.store(size, Ordering::Relaxed);
                     self.index.lock().unwrap().done = false;
-                    self.cache.lock().unwrap().blocks.clear();
+                    self.clear_cache();
                 }
                 Change::Replaced => {
                     if !self.reopen() {
@@ -393,6 +421,12 @@ impl TextFile {
                 Change::Same => {}
             }
         }
+    }
+
+    fn clear_cache(&self) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.blocks.clear();
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether the file grew, shrank or was replaced since the last check.
@@ -426,18 +460,25 @@ impl TextFile {
             checkpoints: vec![0],
             ..Index::default()
         };
-        self.cache.lock().unwrap().blocks.clear();
-        let old = self.find.lock().unwrap().take();
-        if let Some(old) = old {
+        self.clear_cache();
+        // Search again for the same thing; under one lock, so a query the
+        // user types meanwhile isn't replaced by the old one.
+        let mut current = self.find.lock().unwrap();
+        let again = current.take().map(|old| {
             old.cancel.store(true, Ordering::Relaxed);
-            self.find(&old.query, old.case_sensitive);
+            Arc::new(Find::new(&old.query, old.case_sensitive))
+        });
+        current.clone_from(&again);
+        drop(current);
+        if let Some(find) = again {
+            self.spawn_search(&find);
         }
         true
     }
 
-    /// Index from where indexing got to up to the file's size. Returns
-    /// false if the file was closed or reading failed.
-    fn index_to_end(self: &Arc<Self>) -> bool {
+    /// Index from where indexing got to up to the file's size, then let a
+    /// finished search carry on over what's new.
+    fn index_to_end(self: &Arc<Self>) -> Indexed {
         let (mut offset, mut lines) = {
             let mut index = self.index.lock().unwrap();
             // An unterminated last line counted before is counted again
@@ -447,7 +488,6 @@ impl TextFile {
             }
             (index.scanned, index.lines)
         };
-        let resumed = offset > 0;
         let size = self.size();
         let file = self.handle();
         let mut buf = vec![0; INDEX_CHUNK];
@@ -455,18 +495,15 @@ impl TextFile {
         let mut fresh = Vec::new();
         while offset < size {
             if self.cancel.load(Ordering::Relaxed) {
-                return false;
+                return Indexed::Stopped;
             }
             let want = INDEX_CHUNK.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
             let n = match read_full(&file, &mut buf[..want], offset) {
                 Ok(n) if n == want => n,
-                Ok(_) => {
-                    self.fail("The file got shorter while it was being read.");
-                    return false;
-                }
+                Ok(_) => return Indexed::Shrank,
                 Err(err) => {
                     self.fail(&err.to_string());
-                    return false;
+                    return Indexed::Stopped;
                 }
             };
             for pos in memchr::memchr_iter(b'\n', &buf[..n]) {
@@ -490,10 +527,9 @@ impl TextFile {
             }
             index.done = true;
         }
-        if resumed {
-            self.resume_search();
-        }
-        true
+        // A no-op unless a search finished before these bytes came.
+        self.resume_search();
+        Indexed::Caught
     }
 
     fn fail(&self, message: &str) {
@@ -541,6 +577,50 @@ impl TextFile {
         out
     }
 
+    /// Lines `first..=last` joined with line breaks, each cut at
+    /// `max_line` bytes, stopping once about `budget` bytes are copied. One
+    /// pass over the file; meant for a background thread (a line longer
+    /// than `max_line` is still read to its end to find the next one).
+    pub fn copy_range(&self, first: u64, last: u64, max_line: usize, budget: usize) -> String {
+        let from = {
+            let index = self.index.lock().unwrap();
+            if first >= index.lines {
+                return String::new();
+            }
+            index.checkpoints[(first / STRIDE) as usize]
+        };
+        let file = self.handle();
+        let mut reader = LineReader::new(&file, from, self.size());
+        for _ in 0..first % STRIDE {
+            if !reader.skip_line() {
+                return String::new();
+            }
+        }
+        let mut out = Vec::new();
+        let mut bytes = Vec::new();
+        for line in first..=last {
+            let room = budget.saturating_sub(out.len());
+            if room == 0 {
+                break;
+            }
+            bytes.clear();
+            // The last line wanted, or one the budget cuts, needn't be read
+            // to its end.
+            let stop = line == last || room <= max_line;
+            if reader.read_line(&mut bytes, max_line.min(room), stop).is_none() {
+                break;
+            }
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+            if line > first {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&bytes);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     /// Block `n` (lines `n * STRIDE ..`) decoded for display, cached. Only
     /// complete blocks are cached, so a block at the indexing frontier is
     /// read again once more of it is known.
@@ -553,6 +633,7 @@ impl TextFile {
             return lines;
         }
         drop(cache);
+        let generation = self.generation.load(Ordering::Relaxed);
         let lines = Arc::new(self.lines(n * STRIDE, STRIDE as usize, VIEW_LINE_BYTES));
         let (available, done) = {
             let index = self.index.lock().unwrap();
@@ -560,6 +641,10 @@ impl TextFile {
         };
         if done || (n + 1) * STRIDE <= available {
             let mut cache = self.cache.lock().unwrap();
+            // The file grew or was reopened while we read: don't keep it.
+            if self.generation.load(Ordering::Relaxed) != generation {
+                return lines;
+            }
             if cache.blocks.len() >= CACHED_BLOCKS {
                 cache.blocks.remove(0);
             }
@@ -570,6 +655,15 @@ impl TextFile {
 }
 
 impl Find {
+    fn new(query: &str, case_sensitive: bool) -> Find {
+        Find {
+            query: query.to_owned(),
+            case_sensitive,
+            cancel: AtomicBool::new(false),
+            progress: Mutex::new(FindProgress::default()),
+        }
+    }
+
     pub fn info(&self) -> FindInfo {
         let progress = self.progress.lock().unwrap();
         FindInfo {
@@ -1010,6 +1104,28 @@ mod tests {
         let find = file.current_find().unwrap();
         eventually("search again", || find.info().done);
         assert_eq!(find.info().matches, 0);
+    }
+
+    #[test]
+    fn a_search_carries_on_over_a_file_that_was_empty() {
+        let path = temp("empty.txt", b"");
+        let file = indexed(&path);
+        let find = searched(&file, "boom", true);
+        assert_eq!(find.info().matches, 0);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"ok\nboom\n").unwrap();
+        eventually("search over new lines", || find.info().done && find.info().matches == 1);
+        assert_eq!(find.next(None, true), Some(1));
+    }
+
+    #[test]
+    fn copies_a_range_within_a_budget() {
+        let text: String = (0..600).map(|i| format!("line {i}\r\n")).collect();
+        let file = indexed(&temp("copy.txt", text.as_bytes()));
+        assert_eq!(file.copy_range(299, 301, 100, 1 << 20), "line 299\nline 300\nline 301");
+        // Cut lines, and a budget that stops partway.
+        assert_eq!(file.copy_range(0, 1, 4, 1 << 20), "line\nline");
+        assert_eq!(file.copy_range(0, 599, 100, 20), "line 0\nline 1\nline 2");
+        assert_eq!(file.copy_range(700, 800, 100, 100), "");
     }
 
     #[test]
