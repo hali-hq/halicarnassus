@@ -54,7 +54,14 @@ fn main() {
         set_dock_icon();
         let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
         handoff::mark("threads loaded");
-        cx.set_global(app_state::AppStateHandle(state));
+        cx.set_global(app_state::AppStateHandle(state.clone()));
+        // The model picker works at once: the list saved last time, then a
+        // fresh one from a probe of the project in front (no API call).
+        thread::ModelCatalog::load_saved(cx);
+        let front = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
+        if let Some(path) = front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone())) {
+            project::ensure(&path, cx);
+        }
         plugins::init(cx);
         handoff::mark("plugins started");
         cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::Quit)])]);

@@ -103,16 +103,8 @@ pub fn ensure(path: &Path, cx: &mut App) {
                         info.skills = init.skills;
                     }
                 });
-                if cx
-                    .try_global::<ModelCatalog>()
-                    .is_none_or(|c| c.models.is_empty())
-                    && !init.models.is_empty()
-                {
-                    cx.set_global(ModelCatalog {
-                        models: init.models,
-                        cli_version: init.version,
-                    });
-                }
+                // Fresher than the list saved by an earlier run.
+                ModelCatalog::update(init.models, init.version, cx);
                 cx.refresh_windows();
             });
         })
@@ -121,7 +113,8 @@ pub fn ensure(path: &Path, cx: &mut App) {
 }
 
 /// The Claude config folder changed: models and slash commands (user skills
-/// and commands live there) are read again on the next `ensure`.
+/// and commands live there) are read again on the next `ensure`. The models
+/// shown meanwhile are the old folder's: close enough until then.
 pub fn forget_probes(cx: &mut App) {
     if let Some(projects) = cx.try_global::<Projects>()
         && projects.0.values().any(|p| p.probed)
@@ -132,7 +125,6 @@ pub fn forget_probes(cx: &mut App) {
             }
         });
     }
-    cx.set_global(ModelCatalog::default());
 }
 
 /// Update the command list from a live session's `initialize` response.

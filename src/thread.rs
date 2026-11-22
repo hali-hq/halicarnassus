@@ -28,14 +28,53 @@ use crate::{
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
 };
 
-/// Models reported by the CLI, shared app-wide once any session initializes.
-#[derive(Default)]
+/// Models reported by the CLI, shared app-wide. Saved in the data folder
+/// whenever the CLI reports them, and loaded at launch, so the model picker
+/// works before any Claude Code process has answered.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelCatalog {
     pub models: Vec<ModelInfo>,
     pub cli_version: Option<String>,
 }
 
 impl Global for ModelCatalog {}
+
+impl ModelCatalog {
+    fn file() -> PathBuf {
+        store::data_dir().join("models.json")
+    }
+
+    /// What the CLI just reported: the catalog from now on, and saved for
+    /// the next launch. An empty list changes nothing.
+    pub fn update(models: Vec<ModelInfo>, cli_version: Option<String>, cx: &mut App) {
+        if models.is_empty() {
+            return;
+        }
+        let catalog = ModelCatalog { models, cli_version };
+        // Every session start reports them; usually nothing changed.
+        if cx.try_global::<ModelCatalog>() == Some(&catalog) {
+            return;
+        }
+        let saved = serde_json::to_vec(&catalog)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| store::write_atomic(&Self::file(), &bytes));
+        if let Err(err) = saved {
+            eprintln!("[models] couldn't save the model list: {err:#}");
+        }
+        cx.set_global(catalog);
+    }
+
+    /// The list saved by an earlier run, until the CLI reports a fresh one.
+    pub fn load_saved(cx: &mut App) {
+        let Ok(bytes) = std::fs::read(Self::file()) else { return };
+        match serde_json::from_slice::<ModelCatalog>(&bytes) {
+            Ok(catalog) if !catalog.models.is_empty() => cx.set_global(catalog),
+            Ok(_) => {}
+            Err(err) => eprintln!("[models] ignoring an unreadable models.json: {err}"),
+        }
+    }
+}
 
 pub fn model_label(value: Option<&str>, cx: &App) -> SharedString {
     let Some(value) = value else {
@@ -1568,12 +1607,7 @@ impl Thread {
             } => {
                 project::set_commands(&self.cwd, commands, cx);
                 self.refresh_context();
-                if !models.is_empty() {
-                    cx.set_global(ModelCatalog {
-                        models,
-                        cli_version: version,
-                    });
-                }
+                ModelCatalog::update(models, version, cx);
             }
             ClaudeEvent::SystemInit {
                 session_id,
