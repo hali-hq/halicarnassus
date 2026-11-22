@@ -151,6 +151,29 @@ pub fn focus(id: Option<u64>, cx: &mut App) {
     registry::broadcast(t::HostEvent::FocusChanged(id), cx);
 }
 
+/// Widget `handle` got (or is getting) the keyboard: move focus to the view
+/// that drew it. `drew` is the view that drew it last. An input more than one
+/// view draws keeps the focused view when that's one of them, so focusing it
+/// doesn't jump to the other. A no-op when focus is already there, so a
+/// plugin that focuses an input on `focus-changed` doesn't loop.
+pub fn focus_widget(handle: &FocusHandle, drew: Option<u64>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    if let Some(owner) = widget_owner(&screen.focusables, screen.focused, handle, drew) {
+        focus(Some(owner), cx);
+    }
+}
+
+/// The view `focus_widget` moves focus to: `focused` if it drew `handle` in
+/// the last frame, else `drew`.
+fn widget_owner<H: PartialEq>(
+    focusables: &HashMap<u64, Vec<H>>,
+    focused: Option<u64>,
+    handle: &H,
+    drew: Option<u64>,
+) -> Option<u64> {
+    focused.filter(|id| focusables.get(id).is_some_and(|hs| hs.contains(handle))).or(drew)
+}
+
 /// Give the keyboard to view `view` (`host::focus-view`): to the widget that
 /// last had focus in it or below it, else to the first one it or a view
 /// inside it draws. Focus moves to that view (or to `view` when it has
@@ -394,6 +417,23 @@ mod tests {
         assert_eq!(thread_at(&views, 4), None);
         assert_eq!(thread_at(&views, 5), None);
         assert_eq!(thread_at(&views, 99), None);
+    }
+
+    #[test]
+    fn a_focused_widget_moves_focus_to_the_view_that_drew_it() {
+        // View 3 draws input "a"; views 4 and 5 both draw the shared input "b".
+        let focusables = HashMap::from([(3, vec!["a"]), (4, vec!["b"]), (5, vec!["b"])]);
+        // From elsewhere: the view that drew it last.
+        assert_eq!(widget_owner(&focusables, Some(1), &"a", Some(3)), Some(3));
+        assert_eq!(widget_owner(&focusables, None, &"a", Some(3)), Some(3));
+        // Already there: stays.
+        assert_eq!(widget_owner(&focusables, Some(3), &"a", Some(3)), Some(3));
+        // A shared input keeps the focused view when that one drew it too.
+        assert_eq!(widget_owner(&focusables, Some(4), &"b", Some(5)), Some(4));
+        assert_eq!(widget_owner(&focusables, Some(3), &"b", Some(5)), Some(5));
+        // Not drawn in the last frame yet (just created): the view that drew it.
+        assert_eq!(widget_owner(&focusables, Some(1), &"c", Some(6)), Some(6));
+        assert_eq!(widget_owner(&focusables, Some(1), &"c", None), None);
     }
 
     #[test]
