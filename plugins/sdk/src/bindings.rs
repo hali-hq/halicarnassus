@@ -7051,8 +7051,9 @@ pub mod hal {
                 /// Sent back to you as `ui-event::action` when the chip is clicked.
                 /// Empty: the chip isn't clickable.
                 pub action: _rt::String,
-                /// Drawn in place of the chip's text (on one line, kept together when
-                /// the text wraps). Empty: draw the text. The text stays what's
+                /// Drawn in place of the chip's text, on one line and kept together
+                /// when the text wraps (unless it's wider than the input). Empty:
+                /// draw the text. The text stays what's
                 /// edited, copied and read back; the label is only what's shown.
                 pub label: _rt::String,
             }

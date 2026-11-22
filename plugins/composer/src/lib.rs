@@ -722,7 +722,7 @@ impl Composer {
                 }
                 Err(token) => {
                     let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
-                    let found = match picked {
+                    let named = match picked {
                         Some(id) => {
                             let title = host::thread(&id).and_then(|t| t.title);
                             Some((id, title))
@@ -739,7 +739,7 @@ impl Composer {
                                 .map(|t| (t.id.clone(), t.title.clone()))
                         }
                     };
-                    found.map(|(id, title)| (Ref::thread(id), title.map(|t| thread_label(&t)).unwrap_or_default()))
+                    named.map(|(id, title)| (Ref::thread(id), title.map(|t| thread_label(&t)).unwrap_or_default()))
                 }
             };
             if let (Some((reference, label)), Ok(start), Ok(end)) = (resolved, u32::try_from(start), u32::try_from(end)) {
