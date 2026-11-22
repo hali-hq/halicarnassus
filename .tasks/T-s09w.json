@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795362726,
+  "description": "Found by the T-qrw0 review (2026-11-22). When ⌘K closes, nothing gives the keyboard back to the input that had it before (usually the composer): the palette input's ancestors are gone, so `on_focus_lost` finds no target. On main nothing has focus afterwards (global shortcuts still work, typed text goes nowhere); since T-qrw0 the root's fallback takes the keyboard two renders later, so shortcuts and the hint work but typing still goes nowhere. Also `Screen.focused` keeps pointing at the closed modal's view.\n\n**Fix:** when a modal opens, remember the focused handle (and the focused view); when it closes, give the keyboard back to it if it's still rendered, else to the focused pane's view (`focus_view`), and update `Screen.focused`. Applies to every modal (⌘K, approval cards, window panels), not just the palette. Test: open and close ⌘K with the composer focused, then type: the text lands in the composer.",
+  "id": "T-s09w",
+  "labels": [
+    "host",
+    "palette"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "After ⌘K (or any modal) closes, the keyboard doesn't go back to where it was",
+  "updated": 1795362726
+}
