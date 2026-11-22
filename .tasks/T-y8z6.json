@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Archiving a thread from ⌘K should also close its pane.",
+  "id": "T-y8z6",
+  "labels": [
+    "palette"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Archive a thread from the palette",
+  "updated": 1795310496
+}

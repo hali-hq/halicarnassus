@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310495,
+  "description": "Restarting in place (hal restart, install.sh) is still a full-screen flash. Something should stay visible while the new build takes over.",
+  "id": "T-nht0",
+  "labels": [
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Restart in place shouldn't flash the whole window",
+  "updated": 1795310495
+}

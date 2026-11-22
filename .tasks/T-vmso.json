@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Also use $ for skills (as / is for commands).",
+  "id": "T-vmso",
+  "labels": [
+    "composer"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Use $ to mention skills in the composer",
+  "updated": 1795310496
+}

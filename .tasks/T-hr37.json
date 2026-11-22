@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Start a thread in a new worktree, optionally with setup instructions: ideally a prompt.",
+  "id": "T-hr37",
+  "labels": [
+    "threads"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Start a conversation in a worktree",
+  "updated": 1795310496
+}

@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "Dragging the point where several panes meet (like the corner of 3 panes) should resize all of them, in both directions.",
+  "id": "T-g6i4",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Drag where panes meet to resize in every direction",
+  "updated": 1795310496
+}

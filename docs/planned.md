@@ -5,25 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Task tracker plugin, and the host features it needs
-Owner: thread "Local JSON Task Tracker Plugin", worktree `.claude/worktrees/tasks`, branch
-`tasks`. A lightweight Linear in git that agents pick up and complete. It's also the first
-plugin loaded from a project. Decided (history 2026-11-21, "Task tracker: design"):
-- **Host:** project plugins from `<repo>/.halicarnassus/plugins/`, trusted per repo, scoped to
-  that project by default (a manifest flag makes one app-wide); a `write-files` capability
-  (atomic writes, copying files, listing a folder); a file-changed event; `hal call <plugin>
-  <method> [args…]` plus a plugin `call` export, with the calling thread and cwd; skills
-  declared in plugin manifests, written into the session-only Claude plugin; `new-thread`
-  returns the new thread's id; a window screenshot host call.
-- **Plugin** (`.halicarnassus/plugins/tasks`, app-wide): one file per issue,
-  `.tasks/T-xxxx.json` (random base-36 IDs); fields id, title, markdown description, status
-  (Backlog/Todo/In progress/Done/Canceled), priority, labels, timestamps, comments. No
-  assignee. Claims go to the main checkout at once; Done and the closing comment land with the
-  branch. Screenshots of the Hali window attach to comments, saved under `.tasks/files/<id>/`,
-  downscaled to about 1600 px. Pick-up: you name the issue, or Start in the panel opens a
-  thread. List grouped by status, keyboard-first.
-- **Then:** move `planned.md`'s items into `.tasks/` and point AGENTS.md at the tracker.
-
 ### Threads API for plugins (orchestrator groundwork)
 Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`, branch
 `threads-api` (from `tasks`). The first three items of the Ideas entry "Orchestrator plugin":
@@ -39,6 +20,13 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
   items added. Today only turn started/finished, so a plugin polls `threads()`.
 
 ## Next
+
+### Move planned.md into the task tracker
+The tracker (`.halicarnassus/plugins/tasks`, issues in `.tasks/`) is merged and has its first
+issues. What's left of the plan: move this file's items into `.tasks/` (`hal call tasks create`)
+and point AGENTS.md's "Plans" section at the tracker, keeping `docs/history/` as it is. Also
+open: comments are signed `you` or `thread:<id>`, which mean nothing on another machine;
+record the person (git `user.name`) and the thread's title.
 
 ### A quit app's Claude sessions keep running, and the next launch resumes them twice
 Seen 2026-11-21 (thread "Threads API build plan"). The dev app (`target/release`, pid 11435)

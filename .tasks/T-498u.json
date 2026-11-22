@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795310496,
+  "description": "When you create a pane and immediately close it, the previous sizes should come back. The fix should be general rather than something specific like \"remember this pane's size\".",
+  "id": "T-498u",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Closing a pane right after creating it restores the previous sizes",
+  "updated": 1795310496
+}
