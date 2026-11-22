@@ -25,7 +25,7 @@ use super::{
     screen::{self, ViewRecord},
 };
 use crate::ui::{
-    icons::Icon,
+    icons::{self, Icon},
     markdown,
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
     spinner, text_input, theme,
@@ -739,16 +739,20 @@ impl PluginView {
         inherited: &Inherited,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut svg = Icon::from_name(name).unwrap_or(Icon::Tool).svg().size_4();
-        if let Some(color) = inherited.color {
-            svg = svg.text_color(color);
-        }
-        if let Some((group, color)) = inherited.hover.clone() {
-            svg = svg.group_hover(group, move |s| s.text_color(color));
-        }
-        let svg = apply_styles(svg, &node.style);
+        let icon = if name == icons::APP_ICON {
+            apply_styles(img(icons::app_icon()).flex_none().size_4(), &node.style).into_any_element()
+        } else {
+            let mut svg = Icon::from_name(name).unwrap_or(Icon::Tool).svg().size_4();
+            if let Some(color) = inherited.color {
+                svg = svg.text_color(color);
+            }
+            if let Some((group, color)) = inherited.hover.clone() {
+                svg = svg.group_hover(group, move |s| s.text_color(color));
+            }
+            apply_styles(svg, &node.style).into_any_element()
+        };
         if node.on.is_empty() && node.tooltip.is_none() && node.hover.is_empty() {
-            return svg.into_any_element();
+            return icon;
         }
         // Interactive icon: give it a box for the handlers.
         let bare = t::Node {
@@ -762,7 +766,7 @@ impl PluginView {
         };
         let mut inherited = inherited.clone();
         self.base(&bare, ix, pos, &mut inherited, cx)
-            .child(svg)
+            .child(icon)
             .into_any_element()
     }
 

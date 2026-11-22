@@ -1234,10 +1234,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
-            Effect::MoveToWorktree { thread, name } => {
+            Effect::MoveToWorktree { thread, text } => {
                 let found = state.read(cx).thread(&thread, cx);
                 if let Some(thread) = found
-                    && let Err(err) = thread.update(cx, |t, cx| t.move_to_new_worktree(&name, true, cx))
+                    && let Err(err) = thread.update(cx, |t, cx| t.move_to_titled_worktree(&text, cx))
                 {
                     eprintln!("[plugins] move-to-new-worktree: {err}");
                 }

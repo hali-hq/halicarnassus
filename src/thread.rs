@@ -358,6 +358,10 @@ pub struct Thread {
     /// ([`Thread::move_to_new_worktree`]): the folder it was in before.
     /// Messages wait in the outbox until the worktree is there.
     worktree_pending: Option<PathBuf>,
+    /// The worktree is named after the title, which isn't in yet
+    /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
+    /// `cwd` is still the folder it was in.
+    worktree_naming: Option<PathBuf>,
     /// Selected model alias; `None` means the CLI default.
     pub model: Option<String>,
     /// Selected effort level; `None` means the CLI default.
@@ -496,6 +500,7 @@ impl Thread {
             work_dir: None,
             transcript: None,
             worktree_pending: None,
+            worktree_naming: None,
             model,
             effort,
             mode,
@@ -580,13 +585,13 @@ impl Thread {
         thread.fork_pending = snapshot.fork_pending;
         if let Some(path) = moved_to {
             let waiting = if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
-            thread.notice(
-                format!(
-                    "The app quit while git was making the worktree {}, so this thread stayed here.{waiting}",
-                    path.display()
-                ),
-                true,
-            );
+            // Still where it was: the worktree was waiting for its name.
+            let what = if path == thread.cwd {
+                "before its new worktree was made".to_owned()
+            } else {
+                format!("while git was making the worktree {}", path.display())
+            };
+            thread.notice(format!("The app quit {what}, so this thread stayed here.{waiting}"), true);
         }
         thread
     }
@@ -792,25 +797,37 @@ impl Thread {
 
     /// Swap the first-line placeholder title for one a small model writes,
     /// unless the title has changed in the meantime. On failure the
-    /// placeholder stays.
+    /// placeholder stays. A worktree waiting for its name gets it then
+    /// (see [`Thread::move_to_titled_worktree`]).
     fn name_with_haiku(&mut self, text: String, cx: &mut Context<Self>) {
         let placeholder = self.title.clone();
-        let task = cx.background_spawn(async move { session::suggest_title(&text) });
+        let task = cx.background_spawn({
+            let text = text.clone();
+            async move { session::suggest_title(&text) }
+        });
         cx.spawn(async move |this, cx| {
-            let title = match task.await {
-                Ok(title) => title,
-                Err(err) => {
-                    eprintln!("thread title: {err:#}");
-                    return;
-                }
-            };
+            let title = task.await;
             let _ = this.update(cx, |thread, cx| {
-                if thread.title == placeholder {
-                    thread.title = Some(title.into());
-                    thread.persist_dirty = true;
-                    cx.emit(ThreadEvent::MetadataChanged);
-                    cx.notify();
+                match title {
+                    Ok(title) if thread.title == placeholder => {
+                        thread.title = Some(title.into());
+                        thread.persist_dirty = true;
+                        cx.emit(ThreadEvent::MetadataChanged);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(err) => eprintln!("thread title: {err:#}"),
                 }
+                // After the title: Haiku's, or the user's if they renamed it
+                // meanwhile. Still the placeholder (no title came): after the
+                // message's first words.
+                let name = thread
+                    .title
+                    .as_ref()
+                    .filter(|_| thread.title != placeholder)
+                    .and_then(|title| git::name_from_title(title))
+                    .unwrap_or_else(|| git::name_from(&text));
+                thread.name_worktree(&name, cx);
             });
         })
         .detach();
@@ -949,37 +966,95 @@ impl Thread {
 
     /// Before its first message, move the thread into a new git worktree of
     /// its repository, made in the background (see [`git::add_worktree`]):
-    /// `<main checkout>/.claude/worktrees/<name>` on branch `<name>`. With
-    /// `exact`, `name` is used as given (an existing branch of that name is
-    /// checked out); otherwise it's made from `name` as text (the first
-    /// message, say) and kept clear of existing branches and folders.
-    /// Messages sent meanwhile wait in the outbox and go out once git is
-    /// done. If git fails, the thread goes back to its folder, says why, and
-    /// keeps them queued. Returns the worktree's folder.
-    pub fn move_to_new_worktree(&mut self, name: &str, exact: bool, cx: &mut Context<Self>) -> Result<PathBuf, String> {
-        if !self.items.is_empty() || self.session_id.is_some() || self.worktree_pending.is_some() {
-            return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
-        }
-        let main = git::checkout(&self.cwd)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", self.cwd.display()))?;
-        let name = if exact {
-            let name = name.trim().to_owned();
-            git::check_worktree_name(&name)?;
-            name
-        } else {
-            git::free_worktree_name(&main, &git::name_from(name))
-        };
-        let path = git::worktree_path(&main, &name);
+    /// `<main checkout>/.claude/worktrees/<name>` on branch `name` (an
+    /// existing branch of that name is checked out). Messages sent meanwhile
+    /// wait in the outbox and go out once git is done. If git fails, the
+    /// thread goes back to its folder, says why, and keeps them queued.
+    /// Returns the worktree's folder.
+    pub fn move_to_new_worktree(&mut self, name: &str, cx: &mut Context<Self>) -> Result<PathBuf, String> {
+        let main = self.worktree_main()?;
+        let name = name.trim();
+        git::check_worktree_name(name)?;
+        let path = git::worktree_path(&main, name);
         if path.exists() {
             return Err(format!("{} already exists.", path.display()));
         }
-        self.worktree_pending = Some(std::mem::replace(&mut self.cwd, path.clone()));
+        self.make_worktree(main, name.to_owned(), cx);
+        Ok(path)
+    }
+
+    /// [`Thread::move_to_new_worktree`] for a thread about to send `text`,
+    /// its first message, under a name made from the thread's title, kept
+    /// clear of existing branches and folders. Its title comes first: a small
+    /// model writes it from `text` (see [`Thread::name_with_haiku`]), which
+    /// takes a few seconds, while `text` waits in the outbox as it would for
+    /// git. If no title comes in [`WORKTREE_TITLE_WAIT`], the worktree is
+    /// named after the first words of `text` instead.
+    pub fn move_to_titled_worktree(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let main = self.worktree_main()?;
+        let text = text.trim();
+        // Named already, before its first message: no title to wait for.
+        if let Some(title) = &self.title {
+            let base = git::name_from_title(title).unwrap_or_else(|| git::name_from(text));
+            let name = git::free_worktree_name(&main, &base);
+            self.make_worktree(main, name, cx);
+            return Ok(());
+        }
+        let fallback = git::name_from(text);
+        self.worktree_pending = Some(self.cwd.clone());
+        self.worktree_naming = Some(main);
+        self.persist_dirty = true;
+        if text.is_empty() {
+            self.name_worktree(&fallback, cx);
+            return Ok(());
+        }
+        // The placeholder `send` would give it; the title replaces it.
+        self.title = Some(make_title(text).into());
+        self.name_with_haiku(text.to_owned(), cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WORKTREE_TITLE_WAIT).await;
+            let _ = this.update(cx, |thread, cx| thread.name_worktree(&fallback, cx));
+        })
+        .detach();
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    /// The main checkout of the repository an untouched thread is in, for
+    /// [`Thread::move_to_new_worktree`].
+    fn worktree_main(&self) -> Result<PathBuf, String> {
+        if !self.items.is_empty() || self.session_id.is_some() || self.worktree_pending.is_some() {
+            return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
+        }
+        git::checkout(&self.cwd)
+            .and_then(|c| c.main)
+            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", self.cwd.display()))
+    }
+
+    /// The title is in (or took too long): make the worktree waiting for a
+    /// name, if one is, from `base` and clear of existing branches and
+    /// folders.
+    fn name_worktree(&mut self, base: &str, cx: &mut Context<Self>) {
+        let Some(main) = self.worktree_naming.take() else { return };
+        let name = git::free_worktree_name(&main, base);
+        self.make_worktree(main, name, cx);
+    }
+
+    /// Move into the worktree `name` of `main` and have git make it. The
+    /// name is checked already.
+    fn make_worktree(&mut self, main: PathBuf, name: String, cx: &mut Context<Self>) {
+        let path = git::worktree_path(&main, &name);
+        // Already set while the name was coming.
+        if self.worktree_pending.is_none() {
+            self.worktree_pending = Some(self.cwd.clone());
+        }
+        self.cwd = path.clone();
         self.work_dir = None;
         self.persist_dirty = true;
         // What it will be, so the branch shows while git works.
         self.checkout = Some(git::Checkout {
-            root: path.clone(),
+            root: path,
             branch: Some(name.clone()),
             commit: None,
             main: Some(main.clone()),
@@ -992,7 +1067,6 @@ impl Thread {
         .detach();
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
-        Ok(path)
     }
 
     /// Git is done making the worktree: send what waited, or go back.
@@ -2121,6 +2195,11 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
     Ok(content)
 }
 
+/// How long [`Thread::move_to_titled_worktree`] waits for the title before
+/// naming the worktree after the message instead. Haiku usually takes a few
+/// seconds, the CLI's start included.
+const WORKTREE_TITLE_WAIT: Duration = Duration::from_secs(12);
+
 fn make_title(text: &str) -> String {
     let first_line = text.lines().next().unwrap_or("").trim();
     let mut title: String = first_line.chars().take(48).collect();
@@ -2186,6 +2265,15 @@ mod tests {
         assert_eq!(back.worktree_pending, None);
         assert_eq!(back.outbox.len(), 1);
         assert!(matches!(&back.items[..], [Item { kind: ItemKind::Notice { error: true, .. }, .. }]));
+        // Saved while the worktree waited for its name: it never left.
+        let mut naming = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        naming.worktree_pending = Some("/repo".into());
+        let bytes = store::encode_thread(&naming.snapshot()).unwrap();
+        let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(back.cwd, Path::new("/repo"));
+        assert!(
+            matches!(&back.items[..], [Item { kind: ItemKind::Notice { text, .. }, .. }] if text.contains("before its new worktree"))
+        );
         // Not pending: nothing extra on disk.
         let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();

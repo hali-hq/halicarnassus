@@ -143,8 +143,8 @@ pub enum Effect {
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
-    /// `name` (checked free already).
-    MoveToWorktree { thread: String, name: String },
+    /// named after its title, the one `text` (its first message) gets.
+    MoveToWorktree { thread: String, text: String },
     /// `new-worktree-thread`: a thread with this id in a new worktree
     /// `name` of `cwd`'s repository, made active, and its first message.
     WorktreeThread {
