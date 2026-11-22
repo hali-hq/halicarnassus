@@ -4,6 +4,12 @@
       "at": 1795319205,
       "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
       "text": "The user asked for this on 2026-11-21, to be done right after the XS/S tasks (by the thread \"Visualising Hal task tool calls\"). Scope: a better text input, where a referenced conversation or file (an @-mention) renders as a chip or link in the composer **and** in the sent message in the conversation, and clicking it opens it (the file in a pane, or switches to/opens the thread). Constraint: keep the plugin contract additive (new host functions or new optional calls rather than changing existing records), so user plugins don't pause."
+    },
+    {
+      "at": 1795324431,
+      "by": "Paulius Imbrasas",
+      "text": "Built on branch mention-chips (worker thread e772a2d9; 75c086c, 3f5f537, 3fa16b1; main merged in as 27dd964, 119 host tests + plugin tests pass). Chips in the composer and in sent messages, clickable, via an additive contract change: a new input-span record and host.set-input-spans; clicks come back as ui-event::action. An old plugin without the import still loads. Reviewed by the coordinator. Held on its branch rather than merged: the composer imports the new host function, so a hal build or hal restart on the current app before an install would stop the composer loading. Merge and install together when the user is back.",
+      "thread": "Visualising Hal task tool calls"
     }
   ],
   "created": 1795311135,
@@ -16,5 +22,5 @@
   "size": "l",
   "status": "todo",
   "title": "Mentions render as clickable chips in the composer and in sent messages",
-  "updated": 1795319205
+  "updated": 1795324431
 }
