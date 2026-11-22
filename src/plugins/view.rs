@@ -137,6 +137,11 @@ pub struct PluginView {
     /// Where the splits (and the root) were at the last layout, to put a
     /// handle where their dividers meet.
     split_bounds: Rc<RefCell<SplitBounds>>,
+    /// Dividers drawn lit: those of the junction under the pointer, and
+    /// those being dragged (GPUI drops hover styles during a drag). Each is
+    /// (split id, divider index).
+    hovered_dividers: Vec<(String, usize)>,
+    dragged_dividers: Vec<(String, usize)>,
     /// Scroll handles of the plugin's scrolling boxes that have ids, so
     /// `scroll-to-child` can move them.
     scrolls: HashMap<String, ScrollHandle>,
@@ -204,6 +209,8 @@ impl PluginView {
             split_drag: HashMap::new(),
             drawn_splits: Vec::new(),
             split_bounds: Rc::default(),
+            hovered_dividers: Vec::new(),
+            dragged_dividers: Vec::new(),
             scrolls: HashMap::new(),
             drawn_scrolls: Vec::new(),
             backdrops: Default::default(),
@@ -921,6 +928,10 @@ impl PluginView {
             if moved.is_empty() {
                 return;
             }
+            if this.dragged_dividers != drag.dividers {
+                this.dragged_dividers.clone_from(&drag.dividers);
+                cx.notify();
+            }
             let (origin, length, at) = if horizontal {
                 (event.bounds.origin.x, event.bounds.size.width, event.event.position.x)
             } else {
@@ -971,6 +982,7 @@ impl PluginView {
             let handle = div()
                 .id(SharedString::from(format!("split-{}-{ix}", spec.id)))
                 .absolute()
+                .when(self.divider_lit(&spec.id, ix), |s| s.bg(theme::accent().opacity(0.35)))
                 .hover(|s| s.bg(theme::accent().opacity(0.35)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
@@ -1026,6 +1038,7 @@ impl PluginView {
     }
 
     fn commit_split(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.dragged_dividers.clear();
         if let Some(sizes) = self.split_drag.remove(id) {
             self.fire(t::UiEvent::SplitResized((id.to_owned(), sizes)), cx);
             cx.notify();
@@ -1036,7 +1049,7 @@ impl PluginView {
     /// three panes, the middle of four): dragging it moves all of them, each
     /// its own way. Placed from the last layout's bounds and this render's
     /// sizes; a split that moved draws the view again.
-    fn junction_handles(&self) -> Vec<Stateful<Div>> {
+    fn junction_handles(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         if self.drawn_splits.len() < 2 {
             return Vec::new();
         }
@@ -1056,6 +1069,8 @@ impl PluginView {
             .into_iter()
             .map(|j| {
                 let key: Vec<String> = j.dividers.iter().map(|(split, ix)| format!("{split}:{ix}")).collect();
+                let lit = j.dividers.iter().all(|(split, ix)| self.divider_lit(split, *ix));
+                let dividers = j.dividers.clone();
                 let drag = DividerDrag { view: self.view_id, dividers: j.dividers };
                 div()
                     .id(SharedString::from(format!("split-junction-{}", key.join("|"))))
@@ -1064,11 +1079,26 @@ impl PluginView {
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
                     .cursor(CursorStyle::Crosshair)
-                    .hover(|s| s.bg(theme::accent().opacity(0.35)))
+                    .when(lit, |s| s.bg(theme::accent().opacity(0.35)))
+                    // Light every divider it moves, not just the handle.
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_dividers.clone_from(&dividers);
+                        } else if this.hovered_dividers == dividers {
+                            this.hovered_dividers.clear();
+                        }
+                        cx.notify();
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)))
             })
             .collect()
+    }
+
+    /// Whether a split's divider is drawn lit (see `hovered_dividers`).
+    fn divider_lit(&self, split: &str, ix: usize) -> bool {
+        let is = |(s, i): &(String, usize)| s == split && *i == ix;
+        self.hovered_dividers.iter().any(is) || self.dragged_dividers.iter().any(is)
     }
 
     /// The highlight over the part of a `drop` target a drag would land in.
@@ -1341,7 +1371,7 @@ impl Render for PluginView {
         self.sweep_backdrops(backdrops_before);
         // Forget splits no longer drawn (pane ids only grow).
         self.split_bounds.borrow_mut().splits.retain(|id, _| self.drawn_splits.iter().any(|(drawn, ..)| drawn == id));
-        let junctions = self.junction_handles();
+        let junctions = self.junction_handles(cx);
         let view_id = self.view_id;
         // Measures the root after layout; a new size renders again (next frame).
         // With splits, so does a new place (their junction handles are
