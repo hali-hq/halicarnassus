@@ -416,6 +416,49 @@ pub fn open(host: &mut HostState, path: &str) -> Result<u32, String> {
     Ok(handle)
 }
 
+/// Entries `read-folder` returns at most: it runs on the main thread, and a
+/// `stat` per entry adds up.
+const MAX_FOLDER_ENTRIES: usize = 5_000;
+
+pub fn read_folder(host: &mut HostState, path: &str) -> Result<Vec<t::FolderEntry>, String> {
+    gate(host, true)?;
+    list_folder(Path::new(path)).map_err(|err| format!("{path}: {err}"))
+}
+
+/// One folder's entries: folders first, then files, by name (ignoring case).
+/// What the gitignore-aware walker leaves out is marked `ignored`.
+fn list_folder(dir: &Path) -> io::Result<Vec<t::FolderEntry>> {
+    let kept: std::collections::HashSet<std::ffi::OsString> = ignore::WalkBuilder::new(dir)
+        .max_depth(Some(1))
+        .hidden(false)
+        .build()
+        .flatten()
+        .filter(|e| e.depth() == 1)
+        .map(|e| e.file_name().to_owned())
+        .collect();
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)?.take(MAX_FOLDER_ENTRIES) {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        // Follow links (a link to a folder is a folder); a dangling one is a file.
+        let Ok(meta) = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()) else { continue };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        out.push(t::FolderEntry {
+            ignored: name == ".git" || !kept.contains(&name),
+            name: name.to_string_lossy().into_owned(),
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
 pub fn info(host: &mut HostState, handle: u32) -> Option<t::FileInfo> {
     gate(host, false).ok()?;
     let info = get(&host.plugin_id, handle)?.info();
@@ -519,5 +562,37 @@ mod tests {
         assert!(indexed(&temp("bin.dat", b"\x00\x01\x02")).info().binary);
         assert!(!indexed(&temp("text.txt", b"hi")).info().binary);
         assert!(TextFile::open(&std::env::temp_dir()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::list_folder;
+
+    #[test]
+    fn lists_folders_first_and_marks_ignored() {
+        let dir = std::env::temp_dir().join(format!("hal-read-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "hi").unwrap();
+        std::fs::write(dir.join("a.log"), "x").unwrap();
+        let entries = list_folder(&dir).unwrap();
+        let names: Vec<(&str, bool, bool)> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.ignored)).collect();
+        assert_eq!(
+            names,
+            [
+                (".git", true, true),
+                ("src", true, false),
+                ("target", true, true),
+                (".gitignore", false, false),
+                ("a.log", false, true),
+                ("b.txt", false, false),
+            ]
+        );
+        assert_eq!(entries[5].size, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

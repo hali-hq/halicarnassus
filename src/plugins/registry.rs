@@ -191,9 +191,15 @@ impl PluginRegistry {
                     title: s.title.clone(),
                     icon: s.icon.clone(),
                     plugin_name: m.name.clone(),
+                    items: s.items.clone(),
                 })
             })
             .collect()
+    }
+
+    /// The loaded plugins' manifests, in load order.
+    pub fn manifests<'a>(&'a self, config: &'a UiConfig) -> Vec<&'a t::Manifest> {
+        self.active_entries(config).filter_map(|e| e.manifest.as_ref()).collect()
     }
 
     pub fn surfaces(&self) -> Vec<t::SurfaceRef> {
@@ -205,12 +211,11 @@ impl PluginRegistry {
         for entry in self.active_entries(config) {
             let Some(m) = &entry.manifest else { continue };
             for c in &m.commands {
-                out.push(t::CommandRef {
-                    id: format!("{}/{}", m.id, c.name),
-                    title: c.title.clone(),
-                    keys: c.keys.clone(),
-                    plugin_name: m.name.clone(),
-                });
+                let id = format!("{}/{}", m.id, c.name);
+                let defaults: Vec<String> = c.keys.iter().cloned().collect();
+                // The first of what it's bound to now (the user may have changed it).
+                let keys = super::keys::effective(&id, &defaults, config).into_iter().next();
+                out.push(t::CommandRef { id, title: c.title.clone(), keys, plugin_name: m.name.clone() });
             }
         }
         out
@@ -472,7 +477,7 @@ pub fn run_command(id: &str, cx: &mut App) {
 }
 
 /// Key bindings want `&'static str`; plugin keys are few, so keep each once.
-fn intern(keys: &str) -> &'static str {
+pub fn intern(keys: &str) -> &'static str {
     thread_local! {
         static INTERNED: RefCell<std::collections::HashSet<&'static str>> = RefCell::default();
     }
@@ -495,12 +500,19 @@ pub fn rebind_keys(cx: &mut App) {
         .global::<PluginRegistry>()
         .commands_with(cx.global::<UiConfig>());
     let mut bindings = Vec::new();
-    for command in commands {
-        let Some(keys) = command.keys.as_deref().map(intern) else { continue };
-        if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
-            bindings.push(KeyBinding::new(keys, RunPluginCommand { id: command.id.clone() }, None));
-        } else {
-            eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", command.id);
+    for binding in super::keys::all(cx) {
+        // The app's own are bound by `bind_base_keys`, plugins' own keys by
+        // the plugins (they intercept them).
+        if binding.single || !commands.iter().any(|c| c.id == binding.id) {
+            continue;
+        }
+        for keys in &binding.keys {
+            let keys = intern(keys);
+            if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
+                bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, None));
+            } else {
+                eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
+            }
         }
     }
     cx.bind_keys(bindings);
@@ -721,6 +733,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::FileViewScroll(handle, line) => {
                 crate::ui::file_view::scroll(plugin_id, handle, line, cx)
             }
+            Effect::SetKeybinding(id, keys) => {
+                if let Err(err) = super::keys::set(&id, keys, cx) {
+                    eprintln!("[plugins] {plugin_id}: {err}");
+                }
+            }
+            Effect::CaptureKeys(on) => super::keys::capture(plugin_id, on, cx),
             Effect::SetBlur(radius) => {
                 #[cfg(target_os = "macos")]
                 crate::ui::backdrop::set_blur(radius);

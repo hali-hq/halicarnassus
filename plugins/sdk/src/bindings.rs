@@ -31,6 +31,7 @@ pub unsafe fn _export_manifest_cabi<T_: Guest>() -> *mut u8 {
             capabilities: capabilities2,
             viewers: viewers2,
             settings: settings2,
+            keys: keys2,
         } = result0;
         let vec3 = (id2.into_bytes()).into_boxed_slice();
         let ptr3 = vec3.as_ptr().cast::<u8>();
@@ -319,24 +320,25 @@ pub unsafe fn _export_manifest_cabi<T_: Guest>() -> *mut u8 {
         }
         *ptr1.add(19 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len30;
         *ptr1.add(18 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result30;
-        let vec35 = settings2;
-        let len35 = vec35.len();
-        let layout35 = _rt::alloc::Layout::from_size_align(
-                vec35.len() * (6 * ::core::mem::size_of::<*const u8>()),
+        let vec40 = settings2;
+        let len40 = vec40.len();
+        let layout40 = _rt::alloc::Layout::from_size_align(
+                vec40.len() * (8 * ::core::mem::size_of::<*const u8>()),
                 ::core::mem::size_of::<*const u8>(),
             )
             .unwrap();
-        let (result35, _cleanup35) = crate::rt::Cleanup::new(layout35);
-        if let Some(cleanup) = _cleanup35 {
+        let (result40, _cleanup40) = crate::rt::Cleanup::new(layout40);
+        if let Some(cleanup) = _cleanup40 {
             cleanup.forget();
         }
-        for (i, e) in vec35.into_iter().enumerate() {
-            let base = result35.add(i * (6 * ::core::mem::size_of::<*const u8>()));
+        for (i, e) in vec40.into_iter().enumerate() {
+            let base = result40.add(i * (8 * ::core::mem::size_of::<*const u8>()));
             {
                 let hal::plugin::types::SettingsInfo {
                     panel: panel31,
                     title: title31,
                     icon: icon31,
+                    items: items31,
                 } = e;
                 let vec32 = (panel31.into_bytes()).into_boxed_slice();
                 let ptr32 = vec32.as_ptr().cast::<u8>();
@@ -358,10 +360,121 @@ pub unsafe fn _export_manifest_cabi<T_: Guest>() -> *mut u8 {
                 *base.add(5 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len34;
                 *base.add(4 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr34
                     .cast_mut();
+                let vec39 = items31;
+                let len39 = vec39.len();
+                let layout39 = _rt::alloc::Layout::from_size_align(
+                        vec39.len() * (6 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    )
+                    .unwrap();
+                let (result39, _cleanup39) = crate::rt::Cleanup::new(layout39);
+                if let Some(cleanup) = _cleanup39 {
+                    cleanup.forget();
+                }
+                for (i, e) in vec39.into_iter().enumerate() {
+                    let base = result39
+                        .add(i * (6 * ::core::mem::size_of::<*const u8>()));
+                    {
+                        let hal::plugin::types::SettingsItem {
+                            id: id35,
+                            title: title35,
+                            keywords: keywords35,
+                        } = e;
+                        let vec36 = (id35.into_bytes()).into_boxed_slice();
+                        let ptr36 = vec36.as_ptr().cast::<u8>();
+                        let len36 = vec36.len();
+                        ::core::mem::forget(vec36);
+                        *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>() = len36;
+                        *base.add(0).cast::<*mut u8>() = ptr36.cast_mut();
+                        let vec37 = (title35.into_bytes()).into_boxed_slice();
+                        let ptr37 = vec37.as_ptr().cast::<u8>();
+                        let len37 = vec37.len();
+                        ::core::mem::forget(vec37);
+                        *base
+                            .add(3 * ::core::mem::size_of::<*const u8>())
+                            .cast::<usize>() = len37;
+                        *base
+                            .add(2 * ::core::mem::size_of::<*const u8>())
+                            .cast::<*mut u8>() = ptr37.cast_mut();
+                        let vec38 = (keywords35.into_bytes()).into_boxed_slice();
+                        let ptr38 = vec38.as_ptr().cast::<u8>();
+                        let len38 = vec38.len();
+                        ::core::mem::forget(vec38);
+                        *base
+                            .add(5 * ::core::mem::size_of::<*const u8>())
+                            .cast::<usize>() = len38;
+                        *base
+                            .add(4 * ::core::mem::size_of::<*const u8>())
+                            .cast::<*mut u8>() = ptr38.cast_mut();
+                    }
+                }
+                *base.add(7 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len39;
+                *base.add(6 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result39;
             }
         }
-        *ptr1.add(21 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len35;
-        *ptr1.add(20 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result35;
+        *ptr1.add(21 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len40;
+        *ptr1.add(20 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result40;
+        let vec46 = keys2;
+        let len46 = vec46.len();
+        let layout46 = _rt::alloc::Layout::from_size_align(
+                vec46.len() * (6 * ::core::mem::size_of::<*const u8>()),
+                ::core::mem::size_of::<*const u8>(),
+            )
+            .unwrap();
+        let (result46, _cleanup46) = crate::rt::Cleanup::new(layout46);
+        if let Some(cleanup) = _cleanup46 {
+            cleanup.forget();
+        }
+        for (i, e) in vec46.into_iter().enumerate() {
+            let base = result46.add(i * (6 * ::core::mem::size_of::<*const u8>()));
+            {
+                let hal::plugin::types::KeyInfo {
+                    name: name41,
+                    title: title41,
+                    defaults: defaults41,
+                } = e;
+                let vec42 = (name41.into_bytes()).into_boxed_slice();
+                let ptr42 = vec42.as_ptr().cast::<u8>();
+                let len42 = vec42.len();
+                ::core::mem::forget(vec42);
+                *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>() = len42;
+                *base.add(0).cast::<*mut u8>() = ptr42.cast_mut();
+                let vec43 = (title41.into_bytes()).into_boxed_slice();
+                let ptr43 = vec43.as_ptr().cast::<u8>();
+                let len43 = vec43.len();
+                ::core::mem::forget(vec43);
+                *base.add(3 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len43;
+                *base.add(2 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr43
+                    .cast_mut();
+                let vec45 = defaults41;
+                let len45 = vec45.len();
+                let layout45 = _rt::alloc::Layout::from_size_align(
+                        vec45.len() * (2 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    )
+                    .unwrap();
+                let (result45, _cleanup45) = crate::rt::Cleanup::new(layout45);
+                if let Some(cleanup) = _cleanup45 {
+                    cleanup.forget();
+                }
+                for (i, e) in vec45.into_iter().enumerate() {
+                    let base = result45
+                        .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                    {
+                        let vec44 = (e.into_bytes()).into_boxed_slice();
+                        let ptr44 = vec44.as_ptr().cast::<u8>();
+                        let len44 = vec44.len();
+                        ::core::mem::forget(vec44);
+                        *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>() = len44;
+                        *base.add(0).cast::<*mut u8>() = ptr44.cast_mut();
+                    }
+                }
+                *base.add(5 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len45;
+                *base.add(4 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result45;
+            }
+        }
+        *ptr1.add(23 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len46;
+        *ptr1.add(22 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result46;
         ptr1
     }
 }
@@ -542,10 +655,10 @@ pub unsafe fn __post_return_manifest<T_: Guest>(arg0: *mut u8) {
         );
         let l53 = *arg0.add(20 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>();
         let l54 = *arg0.add(21 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
-        let base61 = l53;
-        let len61 = l54;
-        for i in 0..len61 {
-            let base = base61.add(i * (6 * ::core::mem::size_of::<*const u8>()));
+        let base70 = l53;
+        let len70 = l54;
+        for i in 0..len70 {
+            let base = base70.add(i * (8 * ::core::mem::size_of::<*const u8>()));
             {
                 let l55 = *base.add(0).cast::<*mut u8>();
                 let l56 = *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>();
@@ -564,11 +677,95 @@ pub unsafe fn __post_return_manifest<T_: Guest>(arg0: *mut u8) {
                     .add(5 * ::core::mem::size_of::<*const u8>())
                     .cast::<usize>();
                 _rt::cabi_dealloc(l59, l60, 1);
+                let l61 = *base
+                    .add(6 * ::core::mem::size_of::<*const u8>())
+                    .cast::<*mut u8>();
+                let l62 = *base
+                    .add(7 * ::core::mem::size_of::<*const u8>())
+                    .cast::<usize>();
+                let base69 = l61;
+                let len69 = l62;
+                for i in 0..len69 {
+                    let base = base69.add(i * (6 * ::core::mem::size_of::<*const u8>()));
+                    {
+                        let l63 = *base.add(0).cast::<*mut u8>();
+                        let l64 = *base
+                            .add(::core::mem::size_of::<*const u8>())
+                            .cast::<usize>();
+                        _rt::cabi_dealloc(l63, l64, 1);
+                        let l65 = *base
+                            .add(2 * ::core::mem::size_of::<*const u8>())
+                            .cast::<*mut u8>();
+                        let l66 = *base
+                            .add(3 * ::core::mem::size_of::<*const u8>())
+                            .cast::<usize>();
+                        _rt::cabi_dealloc(l65, l66, 1);
+                        let l67 = *base
+                            .add(4 * ::core::mem::size_of::<*const u8>())
+                            .cast::<*mut u8>();
+                        let l68 = *base
+                            .add(5 * ::core::mem::size_of::<*const u8>())
+                            .cast::<usize>();
+                        _rt::cabi_dealloc(l67, l68, 1);
+                    }
+                }
+                _rt::cabi_dealloc(
+                    base69,
+                    len69 * (6 * ::core::mem::size_of::<*const u8>()),
+                    ::core::mem::size_of::<*const u8>(),
+                );
             }
         }
         _rt::cabi_dealloc(
-            base61,
-            len61 * (6 * ::core::mem::size_of::<*const u8>()),
+            base70,
+            len70 * (8 * ::core::mem::size_of::<*const u8>()),
+            ::core::mem::size_of::<*const u8>(),
+        );
+        let l71 = *arg0.add(22 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>();
+        let l72 = *arg0.add(23 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
+        let base82 = l71;
+        let len82 = l72;
+        for i in 0..len82 {
+            let base = base82.add(i * (6 * ::core::mem::size_of::<*const u8>()));
+            {
+                let l73 = *base.add(0).cast::<*mut u8>();
+                let l74 = *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>();
+                _rt::cabi_dealloc(l73, l74, 1);
+                let l75 = *base
+                    .add(2 * ::core::mem::size_of::<*const u8>())
+                    .cast::<*mut u8>();
+                let l76 = *base
+                    .add(3 * ::core::mem::size_of::<*const u8>())
+                    .cast::<usize>();
+                _rt::cabi_dealloc(l75, l76, 1);
+                let l77 = *base
+                    .add(4 * ::core::mem::size_of::<*const u8>())
+                    .cast::<*mut u8>();
+                let l78 = *base
+                    .add(5 * ::core::mem::size_of::<*const u8>())
+                    .cast::<usize>();
+                let base81 = l77;
+                let len81 = l78;
+                for i in 0..len81 {
+                    let base = base81.add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                    {
+                        let l79 = *base.add(0).cast::<*mut u8>();
+                        let l80 = *base
+                            .add(::core::mem::size_of::<*const u8>())
+                            .cast::<usize>();
+                        _rt::cabi_dealloc(l79, l80, 1);
+                    }
+                }
+                _rt::cabi_dealloc(
+                    base81,
+                    len81 * (2 * ::core::mem::size_of::<*const u8>()),
+                    ::core::mem::size_of::<*const u8>(),
+                );
+            }
+        }
+        _rt::cabi_dealloc(
+            base82,
+            len82 * (6 * ::core::mem::size_of::<*const u8>()),
             ::core::mem::size_of::<*const u8>(),
         );
     }
@@ -5124,10 +5321,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
             let l13 = i32::from(
                 *arg0.add(24 + 6 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
             );
-            use hal::plugin::types::UiEvent as V123;
-            let v123 = match l13 {
+            use hal::plugin::types::UiEvent as V126;
+            let v126 = match l13 {
                 0 => {
-                    let e123 = {
+                    let e126 = {
                         let l14 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5138,10 +5335,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         let bytes16 = _rt::Vec::from_raw_parts(l14.cast(), len16, len16);
                         _rt::string_lift(bytes16)
                     };
-                    V123::Action(e123)
+                    V126::Action(e126)
                 }
                 1 => {
-                    let e123 = {
+                    let e126 = {
                         let l17 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5184,10 +5381,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         (_rt::string_lift(bytes19), result25)
                     };
-                    V123::FilesDropped(e123)
+                    V126::FilesDropped(e126)
                 }
                 2 => {
-                    let e123 = {
+                    let e126 = {
                         let l26 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5213,10 +5410,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             cursor: l32 as u32,
                         }
                     };
-                    V123::InputChanged(e123)
+                    V126::InputChanged(e126)
                 }
                 3 => {
-                    let e123 = {
+                    let e126 = {
                         let l33 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5242,10 +5439,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             cursor: l39 as u32,
                         }
                     };
-                    V123::InputSubmit(e123)
+                    V126::InputSubmit(e126)
                 }
                 4 => {
-                    let e123 = {
+                    let e126 = {
                         let l40 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5282,10 +5479,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             _rt::string_lift(bytes49),
                         )
                     };
-                    V123::InputKey(e123)
+                    V126::InputKey(e126)
                 }
                 5 => {
-                    let e123 = {
+                    let e126 = {
                         let l50 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5356,10 +5553,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         (_rt::string_lift(bytes52), result64)
                     };
-                    V123::InputAttachments(e123)
+                    V126::InputAttachments(e126)
                 }
                 6 => {
-                    let e123 = {
+                    let e126 = {
                         let l65 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5402,10 +5599,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         (_rt::string_lift(bytes67), result73)
                     };
-                    V123::InputPaths(e123)
+                    V126::InputPaths(e126)
                 }
                 7 => {
-                    let e123 = {
+                    let e126 = {
                         let l74 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5421,10 +5618,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         (_rt::string_lift(bytes76), _rt::bool_lift(l77 as u8))
                     };
-                    V123::InputFocus(e123)
+                    V126::InputFocus(e126)
                 }
                 8 => {
-                    let e123 = {
+                    let e126 = {
                         let l78 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5467,10 +5664,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         (_rt::string_lift(bytes80), result86)
                     };
-                    V123::FilesPicked(e123)
+                    V126::FilesPicked(e126)
                 }
                 9 => {
-                    let e123 = {
+                    let e126 = {
                         let l87 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5481,10 +5678,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         let bytes89 = _rt::Vec::from_raw_parts(l87.cast(), len89, len89);
                         _rt::string_lift(bytes89)
                     };
-                    V123::Command(e123)
+                    V126::Command(e126)
                 }
                 10 => {
-                    let e123 = {
+                    let e126 = {
                         let l90 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5495,10 +5692,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         let bytes92 = _rt::Vec::from_raw_parts(l90.cast(), len92, len92);
                         _rt::string_lift(bytes92)
                     };
-                    V123::Timer(e123)
+                    V126::Timer(e126)
                 }
                 11 => {
-                    let e123 = {
+                    let e126 = {
                         let l93 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5526,10 +5723,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             edge: hal::plugin::types::DropEdge::_lift(l99 as u8),
                         }
                     };
-                    V123::Dropped(e123)
+                    V126::Dropped(e126)
                 }
                 12 => {
-                    let e123 = {
+                    let e126 = {
                         let l100 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5558,10 +5755,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             ),
                         )
                     };
-                    V123::SplitResized(e123)
+                    V126::SplitResized(e126)
                 }
                 13 => {
-                    let e123 = {
+                    let e126 = {
                         let l106 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5597,10 +5794,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             from: _rt::string_lift(bytes112),
                         }
                     };
-                    V123::OpenRequested(e123)
+                    V126::OpenRequested(e126)
                 }
                 14 => {
-                    let e123 = {
+                    let e126 = {
                         let l113 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5615,11 +5812,10 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                         );
                         _rt::string_lift(bytes115)
                     };
-                    V123::CloseRequested(e123)
+                    V126::CloseRequested(e126)
                 }
-                n => {
-                    debug_assert_eq!(n, 15, "invalid enum discriminant");
-                    let e123 = {
+                15 => {
+                    let e126 = {
                         let l116 = *arg0
                             .add(24 + 7 * ::core::mem::size_of::<*const u8>())
                             .cast::<*mut u8>();
@@ -5655,7 +5851,26 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                             edge: hal::plugin::types::DropEdge::_lift(l122 as u8),
                         }
                     };
-                    V123::ReferenceDropped(e123)
+                    V126::ReferenceDropped(e126)
+                }
+                n => {
+                    debug_assert_eq!(n, 16, "invalid enum discriminant");
+                    let e126 = {
+                        let l123 = *arg0
+                            .add(24 + 7 * ::core::mem::size_of::<*const u8>())
+                            .cast::<*mut u8>();
+                        let l124 = *arg0
+                            .add(24 + 8 * ::core::mem::size_of::<*const u8>())
+                            .cast::<usize>();
+                        let len125 = l124;
+                        let bytes125 = _rt::Vec::from_raw_parts(
+                            l123.cast(),
+                            len125,
+                            len125,
+                        );
+                        _rt::string_lift(bytes125)
+                    };
+                    V126::KeyCaptured(e126)
                 }
             };
             T_::handle(
@@ -5709,7 +5924,7 @@ pub unsafe fn _export_handle_cabi<T_: Guest>(arg0: *mut u8) {
                     }
                     _ => _rt::invalid_enum_discriminant(),
                 },
-                v123,
+                v126,
             )
         };
         _rt::cabi_dealloc(arg0, 24 + 14 * ::core::mem::size_of::<*const u8>(), 8);
@@ -5833,9 +6048,10 @@ pub unsafe fn _export_on_host_event_cabi<T_: Guest>(
                     };
                     V9::FocusChanged(e9)
                 }
+                11 => V9::CatalogChanged,
                 n => {
-                    debug_assert_eq!(n, 11, "invalid enum discriminant");
-                    V9::CatalogChanged
+                    debug_assert_eq!(n, 12, "invalid enum discriminant");
+                    V9::KeybindingsChanged
                 }
             };
             T_::on_host_event(v9)
@@ -5954,10 +6170,10 @@ pub use __export_world_plugin_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea(
-    [::core::mem::MaybeUninit<u8>; 22 * ::core::mem::size_of::<*const u8>()],
+    [::core::mem::MaybeUninit<u8>; 24 * ::core::mem::size_of::<*const u8>()],
 );
 static mut _RET_AREA: _RetArea = _RetArea(
-    [::core::mem::MaybeUninit::uninit(); 22 * ::core::mem::size_of::<*const u8>()],
+    [::core::mem::MaybeUninit::uninit(); 24 * ::core::mem::size_of::<*const u8>()],
 );
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)]
@@ -7198,6 +7414,9 @@ pub mod hal {
                 /// A `drag-reference` landed on one of your `drop-reference` targets;
                 /// `payload` is the reference.
                 ReferenceDropped(DropInfo),
+                /// While you capture keys (`capture-keys`): a keystroke, e.g.
+                /// "cmd-shift-k". It did nothing else.
+                KeyCaptured(_rt::String),
             }
             impl ::core::fmt::Debug for UiEvent {
                 fn fmt(
@@ -7253,6 +7472,9 @@ pub mod hal {
                         UiEvent::ReferenceDropped(e) => {
                             f.debug_tuple("UiEvent::ReferenceDropped").field(e).finish()
                         }
+                        UiEvent::KeyCaptured(e) => {
+                            f.debug_tuple("UiEvent::KeyCaptured").field(e).finish()
+                        }
                     }
                 }
             }
@@ -7279,6 +7501,8 @@ pub mod hal {
                 FocusChanged(::core::option::Option<u64>),
                 /// A plugin published a new catalog, or threads or panels changed.
                 CatalogChanged,
+                /// The user changed a keybinding: re-read your keys (`keys-for`).
+                KeybindingsChanged,
             }
             impl ::core::fmt::Debug for HostEvent {
                 fn fmt(
@@ -7323,6 +7547,9 @@ pub mod hal {
                         }
                         HostEvent::CatalogChanged => {
                             f.debug_tuple("HostEvent::CatalogChanged").finish()
+                        }
+                        HostEvent::KeybindingsChanged => {
+                            f.debug_tuple("HostEvent::KeybindingsChanged").finish()
                         }
                     }
                 }
@@ -7414,7 +7641,8 @@ pub mod hal {
             pub struct CommandInfo {
                 pub name: _rt::String,
                 pub title: _rt::String,
-                /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p".
+                /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p", or a
+                /// chord, "cmd-k cmd-s". The user can change it in Settings.
                 pub keys: ::core::option::Option<_rt::String>,
             }
             impl ::core::fmt::Debug for CommandInfo {
@@ -7429,6 +7657,52 @@ pub mod hal {
                         .finish()
                 }
             }
+            /// A key your plugin handles itself rather than a command, e.g. the
+            /// composer's "send". The user can rebind it in Settings; ask what it's
+            /// bound to now with `keys-for(name)` and intercept those keystrokes in
+            /// your inputs. Single keystrokes only (no chords).
+            #[derive(Clone)]
+            pub struct KeyInfo {
+                pub name: _rt::String,
+                pub title: _rt::String,
+                /// What it's bound to by default, e.g. ["shift-enter", "alt-enter"].
+                pub defaults: _rt::Vec<_rt::String>,
+            }
+            impl ::core::fmt::Debug for KeyInfo {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("KeyInfo")
+                        .field("name", &self.name)
+                        .field("title", &self.title)
+                        .field("defaults", &self.defaults)
+                        .finish()
+                }
+            }
+            /// One setting in a Settings section, so Settings' search finds it.
+            #[derive(Clone)]
+            pub struct SettingsItem {
+                /// Yours to choose. When search opens your section at this setting,
+                /// your panel is mounted with the prop `{"setting": "<id>"}`:
+                /// highlight it.
+                pub id: _rt::String,
+                pub title: _rt::String,
+                /// More words to match, e.g. "dark light colors".
+                pub keywords: _rt::String,
+            }
+            impl ::core::fmt::Debug for SettingsItem {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("SettingsItem")
+                        .field("id", &self.id)
+                        .field("title", &self.title)
+                        .field("keywords", &self.keywords)
+                        .finish()
+                }
+            }
             /// A section your plugin adds to Settings: one of your panels, mounted
             /// beside the section list when it's picked.
             #[derive(Clone)]
@@ -7438,6 +7712,8 @@ pub mod hal {
                 pub title: _rt::String,
                 /// An icon for the section list, e.g. "palette".
                 pub icon: _rt::String,
+                /// The settings in it, for search.
+                pub items: _rt::Vec<SettingsItem>,
             }
             impl ::core::fmt::Debug for SettingsInfo {
                 fn fmt(
@@ -7448,6 +7724,7 @@ pub mod hal {
                         .field("panel", &self.panel)
                         .field("title", &self.title)
                         .field("icon", &self.icon)
+                        .field("items", &self.items)
                         .finish()
                 }
             }
@@ -7471,6 +7748,8 @@ pub mod hal {
                 pub viewers: _rt::Vec<ViewerInfo>,
                 /// Sections you add to Settings. Their panels aren't offered to panes.
                 pub settings: _rt::Vec<SettingsInfo>,
+                /// Keys you handle yourself (see `key-info`).
+                pub keys: _rt::Vec<KeyInfo>,
             }
             impl ::core::fmt::Debug for Manifest {
                 fn fmt(
@@ -7489,6 +7768,7 @@ pub mod hal {
                         .field("capabilities", &self.capabilities)
                         .field("viewers", &self.viewers)
                         .field("settings", &self.settings)
+                        .field("keys", &self.keys)
                         .finish()
                 }
             }
@@ -8286,6 +8566,28 @@ pub mod hal {
             }
             /// The Claude Code config folder (`CLAUDE_CONFIG_DIR`) sessions run
             /// against: its login, settings, skills and session transcripts.
+            /// What new threads start with (Settings → Composer). Unset: carried
+            /// over, i.e. the model and effort of the thread you're in and the mode
+            /// you picked last.
+            #[derive(Clone)]
+            pub struct ThreadDefaults {
+                /// A `model-info.value`.
+                pub model: ::core::option::Option<_rt::String>,
+                pub effort: ::core::option::Option<_rt::String>,
+                pub mode: ::core::option::Option<PermissionMode>,
+            }
+            impl ::core::fmt::Debug for ThreadDefaults {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("ThreadDefaults")
+                        .field("model", &self.model)
+                        .field("effort", &self.effort)
+                        .field("mode", &self.mode)
+                        .finish()
+                }
+            }
             #[derive(Clone)]
             pub struct ClaudeConfigInfo {
                 /// The folder in use.
@@ -8422,6 +8724,38 @@ pub mod hal {
                         .finish()
                 }
             }
+            /// Something a shortcut can be bound to (Settings → Keybindings).
+            #[derive(Clone)]
+            pub struct Keybinding {
+                /// "<plugin-id>/<name>": a command, or a key a plugin declared; or
+                /// "hal/<name>" for the app's own (quit, reload plugins, restart).
+                pub id: _rt::String,
+                pub title: _rt::String,
+                /// The plugin's name, or "Halicarnassus".
+                pub owner: _rt::String,
+                /// A plugin's own key (`key-info`): single keystrokes, no chords.
+                pub single: bool,
+                /// Its default keys, and what it's bound to now (the user's choice,
+                /// else the defaults). Each is a keystroke ("cmd-k") or a chord
+                /// ("cmd-k cmd-s"), written the way the host writes them.
+                pub defaults: _rt::Vec<_rt::String>,
+                pub keys: _rt::Vec<_rt::String>,
+            }
+            impl ::core::fmt::Debug for Keybinding {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("Keybinding")
+                        .field("id", &self.id)
+                        .field("title", &self.title)
+                        .field("owner", &self.owner)
+                        .field("single", &self.single)
+                        .field("defaults", &self.defaults)
+                        .field("keys", &self.keys)
+                        .finish()
+                }
+            }
             /// A section of Settings, from some plugin's manifest.
             #[derive(Clone)]
             pub struct SettingsSection {
@@ -8430,6 +8764,7 @@ pub mod hal {
                 pub title: _rt::String,
                 pub icon: _rt::String,
                 pub plugin_name: _rt::String,
+                pub items: _rt::Vec<SettingsItem>,
             }
             impl ::core::fmt::Debug for SettingsSection {
                 fn fmt(
@@ -8441,6 +8776,7 @@ pub mod hal {
                         .field("title", &self.title)
                         .field("icon", &self.icon)
                         .field("plugin-name", &self.plugin_name)
+                        .field("items", &self.items)
                         .finish()
                 }
             }
@@ -8462,6 +8798,34 @@ pub mod hal {
                         .field("data", &self.data)
                         .field("start", &self.start)
                         .field("end", &self.end)
+                        .finish()
+                }
+            }
+            /// One entry of a folder (`read-folder`).
+            #[derive(Clone)]
+            pub struct FolderEntry {
+                pub name: _rt::String,
+                /// A folder, or a link to one.
+                pub is_dir: bool,
+                /// Bytes (0 for folders).
+                pub size: u64,
+                /// Unix seconds; 0 if unknown.
+                pub modified: u64,
+                /// Git would ignore it: a .gitignore (this folder's or a parent's),
+                /// .git/info/exclude or the global excludes match it, or it's `.git`.
+                pub ignored: bool,
+            }
+            impl ::core::fmt::Debug for FolderEntry {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("FolderEntry")
+                        .field("name", &self.name)
+                        .field("is-dir", &self.is_dir)
+                        .field("size", &self.size)
+                        .field("modified", &self.modified)
+                        .field("ignored", &self.ignored)
                         .finish()
                 }
             }
@@ -8542,12 +8906,16 @@ pub mod hal {
             pub type SurfaceRef = super::super::super::hal::plugin::types::SurfaceRef;
             pub type CommandRef = super::super::super::hal::plugin::types::CommandRef;
             pub type SettingsSection = super::super::super::hal::plugin::types::SettingsSection;
+            pub type SettingsItem = super::super::super::hal::plugin::types::SettingsItem;
+            pub type Keybinding = super::super::super::hal::plugin::types::Keybinding;
             pub type ToolchainInfo = super::super::super::hal::plugin::types::ToolchainInfo;
             pub type SpawnOptions = super::super::super::hal::plugin::types::SpawnOptions;
             pub type ProcessInfo = super::super::super::hal::plugin::types::ProcessInfo;
             pub type ProcessReadResult = super::super::super::hal::plugin::types::ProcessReadResult;
             pub type ClaudeConfigInfo = super::super::super::hal::plugin::types::ClaudeConfigInfo;
+            pub type ThreadDefaults = super::super::super::hal::plugin::types::ThreadDefaults;
             pub type FileInfo = super::super::super::hal::plugin::types::FileInfo;
+            pub type FolderEntry = super::super::super::hal::plugin::types::FolderEntry;
             pub type Reference = super::super::super::hal::plugin::types::Reference;
             pub type Placement = super::super::super::hal::plugin::types::Placement;
             pub type ViewEntry = super::super::super::hal::plugin::types::ViewEntry;
@@ -12578,13 +12946,13 @@ pub mod hal {
                     let l3 = *ptr0
                         .add(::core::mem::size_of::<*const u8>())
                         .cast::<usize>();
-                    let base16 = l2;
-                    let len16 = l3;
-                    let mut result16 = _rt::Vec::with_capacity(len16);
-                    for i in 0..len16 {
-                        let base = base16
-                            .add(i * (8 * ::core::mem::size_of::<*const u8>()));
-                        let e16 = {
+                    let base28 = l2;
+                    let len28 = l3;
+                    let mut result28 = _rt::Vec::with_capacity(len28);
+                    for i in 0..len28 {
+                        let base = base28
+                            .add(i * (10 * ::core::mem::size_of::<*const u8>()));
+                        let e28 = {
                             let l4 = *base.add(0).cast::<*mut u8>();
                             let l5 = *base
                                 .add(::core::mem::size_of::<*const u8>())
@@ -12623,22 +12991,441 @@ pub mod hal {
                                 len15,
                                 len15,
                             );
+                            let l16 = *base
+                                .add(8 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l17 = *base
+                                .add(9 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let base27 = l16;
+                            let len27 = l17;
+                            let mut result27 = _rt::Vec::with_capacity(len27);
+                            for i in 0..len27 {
+                                let base = base27
+                                    .add(i * (6 * ::core::mem::size_of::<*const u8>()));
+                                let e27 = {
+                                    let l18 = *base.add(0).cast::<*mut u8>();
+                                    let l19 = *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len20 = l19;
+                                    let bytes20 = _rt::Vec::from_raw_parts(
+                                        l18.cast(),
+                                        len20,
+                                        len20,
+                                    );
+                                    let l21 = *base
+                                        .add(2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l22 = *base
+                                        .add(3 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len23 = l22;
+                                    let bytes23 = _rt::Vec::from_raw_parts(
+                                        l21.cast(),
+                                        len23,
+                                        len23,
+                                    );
+                                    let l24 = *base
+                                        .add(4 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l25 = *base
+                                        .add(5 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len26 = l25;
+                                    let bytes26 = _rt::Vec::from_raw_parts(
+                                        l24.cast(),
+                                        len26,
+                                        len26,
+                                    );
+                                    super::super::super::hal::plugin::types::SettingsItem {
+                                        id: _rt::string_lift(bytes20),
+                                        title: _rt::string_lift(bytes23),
+                                        keywords: _rt::string_lift(bytes26),
+                                    }
+                                };
+                                result27.push(e27);
+                            }
+                            _rt::cabi_dealloc(
+                                base27,
+                                len27 * (6 * ::core::mem::size_of::<*const u8>()),
+                                ::core::mem::size_of::<*const u8>(),
+                            );
                             super::super::super::hal::plugin::types::SettingsSection {
                                 panel: _rt::string_lift(bytes6),
                                 title: _rt::string_lift(bytes9),
                                 icon: _rt::string_lift(bytes12),
                                 plugin_name: _rt::string_lift(bytes15),
+                                items: result27,
                             }
                         };
-                        result16.push(e16);
+                        result28.push(e28);
                     }
                     _rt::cabi_dealloc(
-                        base16,
-                        len16 * (8 * ::core::mem::size_of::<*const u8>()),
+                        base28,
+                        len28 * (10 * ::core::mem::size_of::<*const u8>()),
                         ::core::mem::size_of::<*const u8>(),
                     );
-                    let result17 = result16;
-                    result17
+                    let result29 = result28;
+                    result29
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// ---- Keybindings -----------------------------------------------------------
+            /// Everything a shortcut can be bound to: every command, every key
+            /// plugins declared, and the app's own.
+            #[allow(async_fn_in_trait)]
+            pub fn keybindings() -> _rt::Vec<Keybinding> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "keybindings"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let base26 = l2;
+                    let len26 = l3;
+                    let mut result26 = _rt::Vec::with_capacity(len26);
+                    for i in 0..len26 {
+                        let base = base26
+                            .add(i * (11 * ::core::mem::size_of::<*const u8>()));
+                        let e26 = {
+                            let l4 = *base.add(0).cast::<*mut u8>();
+                            let l5 = *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len6 = l5;
+                            let bytes6 = _rt::Vec::from_raw_parts(l4.cast(), len6, len6);
+                            let l7 = *base
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l8 = *base
+                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len9 = l8;
+                            let bytes9 = _rt::Vec::from_raw_parts(l7.cast(), len9, len9);
+                            let l10 = *base
+                                .add(4 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l11 = *base
+                                .add(5 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len12 = l11;
+                            let bytes12 = _rt::Vec::from_raw_parts(
+                                l10.cast(),
+                                len12,
+                                len12,
+                            );
+                            let l13 = i32::from(
+                                *base
+                                    .add(6 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<u8>(),
+                            );
+                            let l14 = *base
+                                .add(7 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l15 = *base
+                                .add(8 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let base19 = l14;
+                            let len19 = l15;
+                            let mut result19 = _rt::Vec::with_capacity(len19);
+                            for i in 0..len19 {
+                                let base = base19
+                                    .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                                let e19 = {
+                                    let l16 = *base.add(0).cast::<*mut u8>();
+                                    let l17 = *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len18 = l17;
+                                    let bytes18 = _rt::Vec::from_raw_parts(
+                                        l16.cast(),
+                                        len18,
+                                        len18,
+                                    );
+                                    _rt::string_lift(bytes18)
+                                };
+                                result19.push(e19);
+                            }
+                            _rt::cabi_dealloc(
+                                base19,
+                                len19 * (2 * ::core::mem::size_of::<*const u8>()),
+                                ::core::mem::size_of::<*const u8>(),
+                            );
+                            let l20 = *base
+                                .add(9 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>();
+                            let l21 = *base
+                                .add(10 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let base25 = l20;
+                            let len25 = l21;
+                            let mut result25 = _rt::Vec::with_capacity(len25);
+                            for i in 0..len25 {
+                                let base = base25
+                                    .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                                let e25 = {
+                                    let l22 = *base.add(0).cast::<*mut u8>();
+                                    let l23 = *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len24 = l23;
+                                    let bytes24 = _rt::Vec::from_raw_parts(
+                                        l22.cast(),
+                                        len24,
+                                        len24,
+                                    );
+                                    _rt::string_lift(bytes24)
+                                };
+                                result25.push(e25);
+                            }
+                            _rt::cabi_dealloc(
+                                base25,
+                                len25 * (2 * ::core::mem::size_of::<*const u8>()),
+                                ::core::mem::size_of::<*const u8>(),
+                            );
+                            super::super::super::hal::plugin::types::Keybinding {
+                                id: _rt::string_lift(bytes6),
+                                title: _rt::string_lift(bytes9),
+                                owner: _rt::string_lift(bytes12),
+                                single: _rt::bool_lift(l13 as u8),
+                                defaults: result19,
+                                keys: result25,
+                            }
+                        };
+                        result26.push(e26);
+                    }
+                    _rt::cabi_dealloc(
+                        base26,
+                        len26 * (11 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result27 = result26;
+                    result27
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
+            /// (empty: nothing); none puts its defaults back. Saved, and applied at
+            /// once. Fails on keys the host can't read.
+            #[allow(async_fn_in_trait)]
+            pub fn set_keybinding(
+                id: &str,
+                keys: ::core::option::Option<&[_rt::String]>,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    let mut cleanup_list = _rt::Vec::new();
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = id;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let (result3_0, result3_1, result3_2) = match keys {
+                        Some(e) => {
+                            let vec2 = e;
+                            let len2 = vec2.len();
+                            let layout2 = _rt::alloc::Layout::from_size_align(
+                                    vec2.len() * (2 * ::core::mem::size_of::<*const u8>()),
+                                    ::core::mem::size_of::<*const u8>(),
+                                )
+                                .unwrap();
+                            let (result2, _cleanup2) = crate::rt::Cleanup::new(layout2);
+                            cleanup_list.extend(_cleanup2);
+                            for (i, e) in vec2.into_iter().enumerate() {
+                                let base = result2
+                                    .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                                {
+                                    let vec1 = e;
+                                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                                    let len1 = vec1.len();
+                                    *base
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>() = len1;
+                                    *base.add(0).cast::<*mut u8>() = ptr1.cast_mut();
+                                }
+                            }
+                            (1i32, result2, len2)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let ptr4 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-keybinding"]
+                        fn wit_import5(
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import5(
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import5(
+                        ptr0.cast_mut(),
+                        len0,
+                        result3_0,
+                        result3_1,
+                        result3_2,
+                        ptr4,
+                    );
+                    let l6 = i32::from(*ptr4.add(0).cast::<u8>());
+                    let result10 = match l6 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l7 = *ptr4
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr4
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                _rt::string_lift(bytes9)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// What one of your declared keys (`manifest.keys`) is bound to now.
+            /// Read it again on `host-event::keybindings-changed`.
+            #[allow(async_fn_in_trait)]
+            pub fn keys_for(name: &str) -> _rt::Vec<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "keys-for"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import2(ptr0.cast_mut(), len0, ptr1);
+                    let l3 = *ptr1.add(0).cast::<*mut u8>();
+                    let l4 = *ptr1
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let base8 = l3;
+                    let len8 = l4;
+                    let mut result8 = _rt::Vec::with_capacity(len8);
+                    for i in 0..len8 {
+                        let base = base8
+                            .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                        let e8 = {
+                            let l5 = *base.add(0).cast::<*mut u8>();
+                            let l6 = *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len7 = l6;
+                            let bytes7 = _rt::Vec::from_raw_parts(l5.cast(), len7, len7);
+                            _rt::string_lift(bytes7)
+                        };
+                        result8.push(e8);
+                    }
+                    _rt::cabi_dealloc(
+                        base8,
+                        len8 * (2 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result9 = result8;
+                    result9
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// While on, every keystroke comes to you as `ui-event::key-captured`
+            /// and does nothing else, so you can record a shortcut that's already
+            /// bound. Turn it off when done; it's off after your plugin reloads.
+            #[allow(async_fn_in_trait)]
+            pub fn capture_keys(on: bool) -> () {
+                unsafe {
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "capture-keys"]
+                        fn wit_import0(_: i32);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import0(_: i32) {
+                        unreachable!()
+                    }
+                    wit_import0(
+                        match &on {
+                            true => 1,
+                            false => 0,
+                        },
+                    );
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -13577,6 +14364,223 @@ pub mod hal {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result6
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// What new threads start with.
+            #[allow(async_fn_in_trait)]
+            pub fn new_thread_defaults() -> ThreadDefaults {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 7 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 7
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "new-thread-defaults"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let l6 = i32::from(
+                        *ptr0.add(3 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                    );
+                    let l10 = i32::from(
+                        *ptr0.add(6 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                    );
+                    let result12 = super::super::super::hal::plugin::types::ThreadDefaults {
+                        model: match l2 {
+                            0 => None,
+                            1 => {
+                                let e = {
+                                    let l3 = *ptr0
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l4 = *ptr0
+                                        .add(2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len5 = l4;
+                                    let bytes5 = _rt::Vec::from_raw_parts(
+                                        l3.cast(),
+                                        len5,
+                                        len5,
+                                    );
+                                    _rt::string_lift(bytes5)
+                                };
+                                Some(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        },
+                        effort: match l6 {
+                            0 => None,
+                            1 => {
+                                let e = {
+                                    let l7 = *ptr0
+                                        .add(4 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l8 = *ptr0
+                                        .add(5 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<usize>();
+                                    let len9 = l8;
+                                    let bytes9 = _rt::Vec::from_raw_parts(
+                                        l7.cast(),
+                                        len9,
+                                        len9,
+                                    );
+                                    _rt::string_lift(bytes9)
+                                };
+                                Some(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        },
+                        mode: match l10 {
+                            0 => None,
+                            1 => {
+                                let e = {
+                                    let l11 = i32::from(
+                                        *ptr0
+                                            .add(1 + 6 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<u8>(),
+                                    );
+                                    super::super::super::hal::plugin::types::PermissionMode::_lift(
+                                        l11 as u8,
+                                    )
+                                };
+                                Some(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        },
+                    };
+                    result12
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Change what new threads start with. Threads already open keep theirs.
+            #[allow(async_fn_in_trait)]
+            pub fn set_new_thread_defaults(
+                defaults: &ThreadDefaults,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let super::super::super::hal::plugin::types::ThreadDefaults {
+                        model: model0,
+                        effort: effort0,
+                        mode: mode0,
+                    } = defaults;
+                    let (result2_0, result2_1, result2_2) = match model0 {
+                        Some(e) => {
+                            let vec1 = e;
+                            let ptr1 = vec1.as_ptr().cast::<u8>();
+                            let len1 = vec1.len();
+                            (1i32, ptr1.cast_mut(), len1)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let (result4_0, result4_1, result4_2) = match effort0 {
+                        Some(e) => {
+                            let vec3 = e;
+                            let ptr3 = vec3.as_ptr().cast::<u8>();
+                            let len3 = vec3.len();
+                            (1i32, ptr3.cast_mut(), len3)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let (result5_0, result5_1) = match mode0 {
+                        Some(e) => (1i32, e.clone() as i32),
+                        None => (0i32, 0i32),
+                    };
+                    let ptr6 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-new-thread-defaults"]
+                        fn wit_import7(
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: i32,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import7(
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: i32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import7(
+                        result2_0,
+                        result2_1,
+                        result2_2,
+                        result4_0,
+                        result4_1,
+                        result4_2,
+                        result5_0,
+                        result5_1,
+                        ptr6,
+                    );
+                    let l8 = i32::from(*ptr6.add(0).cast::<u8>());
+                    let result12 = match l8 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l9 = *ptr6
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l10 = *ptr6
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len11 = l10;
+                                let bytes11 = _rt::Vec::from_raw_parts(
+                                    l9.cast(),
+                                    len11,
+                                    len11,
+                                );
+                                _rt::string_lift(bytes11)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result12
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
@@ -14555,6 +15559,126 @@ pub mod hal {
             /// background thread; watch progress with `file`. Handles belong to
             /// your plugin id (they survive hot reloads); close them when done. They're
             /// closed when your plugin is disabled or the capability is declined.
+            /// List one folder (needs the "read-files" capability): folders first,
+            /// then files, each by name. Entries git ignores are included, marked.
+            /// At most 5,000 entries (which ones, of a bigger folder, is arbitrary).
+            #[allow(async_fn_in_trait)]
+            pub fn read_folder(
+                path: &str,
+            ) -> ::core::result::Result<_rt::Vec<FolderEntry>, _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "read-folder"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import2(ptr0.cast_mut(), len0, ptr1);
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result17 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let base13 = l4;
+                                let len13 = l5;
+                                let mut result13 = _rt::Vec::with_capacity(len13);
+                                for i in 0..len13 {
+                                    let base = base13
+                                        .add(i * (32 + 2 * ::core::mem::size_of::<*const u8>()));
+                                    let e13 = {
+                                        let l6 = *base.add(0).cast::<*mut u8>();
+                                        let l7 = *base
+                                            .add(::core::mem::size_of::<*const u8>())
+                                            .cast::<usize>();
+                                        let len8 = l7;
+                                        let bytes8 = _rt::Vec::from_raw_parts(
+                                            l6.cast(),
+                                            len8,
+                                            len8,
+                                        );
+                                        let l9 = i32::from(
+                                            *base
+                                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>(),
+                                        );
+                                        let l10 = *base
+                                            .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<i64>();
+                                        let l11 = *base
+                                            .add(16 + 2 * ::core::mem::size_of::<*const u8>())
+                                            .cast::<i64>();
+                                        let l12 = i32::from(
+                                            *base
+                                                .add(24 + 2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<u8>(),
+                                        );
+                                        super::super::super::hal::plugin::types::FolderEntry {
+                                            name: _rt::string_lift(bytes8),
+                                            is_dir: _rt::bool_lift(l9 as u8),
+                                            size: l10 as u64,
+                                            modified: l11 as u64,
+                                            ignored: _rt::bool_lift(l12 as u8),
+                                        }
+                                    };
+                                    result13.push(e13);
+                                }
+                                _rt::cabi_dealloc(
+                                    base13,
+                                    len13 * (32 + 2 * ::core::mem::size_of::<*const u8>()),
+                                    8,
+                                );
+                                result13
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l14 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l15 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len16 = l15;
+                                let bytes16 = _rt::Vec::from_raw_parts(
+                                    l14.cast(),
+                                    len16,
+                                    len16,
+                                );
+                                _rt::string_lift(bytes16)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result17
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Open a file for reading. The first time, the user is asked to allow
             /// it; until they answer this fails with "Waiting for the user…" and
             /// every plugin gets `plugins-changed` when they do.
@@ -15259,10 +16383,10 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 10047] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 10789] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xc2M\x01A\x02\x01A:\x01\
-B\xc3\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa8S\x01A\x02\x01A>\x01\
+B\xd0\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
 r\x03end\x07stretch\x08baseline\x04\0\x05align\x03\0\x07\x01m\x05\x05start\x06ce\
@@ -15312,175 +16436,193 @@ icon0\x06detail0\x04busy\x7f\x06status\xc3\0\x04\0\x0dcatalog-entry\x03\0D\x01r\
 \x06plugins\x05entry\xc5\0\x04\0\x0ccatalog-item\x03\0F\x01r\x03\x02ids\x04texts\
 \x06cursory\x04\0\x0binput-state\x03\0H\x01r\x03\x04paths\x0amedia-types\x04name\
 s\x04\0\x0aattachment\x03\0J\x01o\x02s\x17\x01o\x02\xc9\0s\x01p\xcb\0\x01o\x02s\xce\
-\0\x01o\x02s\x7f\x01o\x02s\"\x01q\x10\x06action\x01s\0\x0dfiles-dropped\x01\xcc\0\
+\0\x01o\x02s\x7f\x01o\x02s\"\x01q\x11\x06action\x01s\0\x0dfiles-dropped\x01\xcc\0\
 \0\x0dinput-changed\x01\xc9\0\0\x0cinput-submit\x01\xc9\0\0\x09input-key\x01\xcd\
 \0\0\x11input-attachments\x01\xcf\0\0\x0binput-paths\x01\xcc\0\0\x0binput-focus\x01\
 \xd0\0\0\x0cfiles-picked\x01\xcc\0\0\x07command\x01s\0\x05timer\x01s\0\x07droppe\
 d\x01(\0\x0dsplit-resized\x01\xd1\0\0\x0eopen-requested\x01;\0\x0fclose-requeste\
-d\x01\x01\0\x11reference-dropped\x01(\0\x04\0\x08ui-event\x03\0R\x01o\x02sw\x01k\
-z\x01o\x02s\xd5\0\x01o\x02ss\x01q\x0c\x15active-thread-changed\x010\0\x0cturn-st\
-arted\x01s\0\x0dturn-finished\x01s\0\x0ethread-created\x01s\0\x0ethread-deleted\x01\
-s\0\x0fplugins-changed\0\0\x0eprocess-output\x01\xd4\0\0\x0eprocess-exited\x01\xd6\
-\0\0\x0dprocess-title\x01\xd7\0\0\x0dviews-changed\0\0\x0dfocus-changed\x01<\0\x0f\
-catalog-changed\0\0\x04\0\x0ahost-event\x03\0X\x01m\x02\x07compact\x06dialog\x04\
-\0\x0bwindow-size\x03\0Z\x01k\xdb\0\x01r\x04\x04names\x05titles\x0bdescriptions\x06\
-window\xdc\0\x04\0\x0csurface-info\x03\0]\x01r\x02\x04kinds\x05panels\x04\0\x0bv\
-iewer-info\x03\0_\x01r\x03\x04names\x05titles\x04keys0\x04\0\x0ccommand-info\x03\
-\0a\x01r\x03\x05panels\x05titles\x04icons\x04\0\x0dsettings-info\x03\0c\x01p\xde\
-\0\x01p\xe2\0\x01o\x02sy\x01p\xe7\0\x01p\xe0\0\x01p\xe4\0\x01r\x0b\x02ids\x04nam\
-es\x07versions\x0bdescriptions\x06panels\xe5\0\x07layouts\xe5\0\x08commands\xe6\0\
-\x05theme\xe8\0\x0ccapabilities\x17\x07viewers\xe9\0\x08settings\xea\0\x04\0\x08\
-manifest\x03\0k\x01m\x02\x04idle\x07running\x04\0\x0dthread-status\x03\0m\x01m\x05\
+d\x01\x01\0\x11reference-dropped\x01(\0\x0ckey-captured\x01s\0\x04\0\x08ui-event\
+\x03\0R\x01o\x02sw\x01kz\x01o\x02s\xd5\0\x01o\x02ss\x01q\x0d\x15active-thread-ch\
+anged\x010\0\x0cturn-started\x01s\0\x0dturn-finished\x01s\0\x0ethread-created\x01\
+s\0\x0ethread-deleted\x01s\0\x0fplugins-changed\0\0\x0eprocess-output\x01\xd4\0\0\
+\x0eprocess-exited\x01\xd6\0\0\x0dprocess-title\x01\xd7\0\0\x0dviews-changed\0\0\
+\x0dfocus-changed\x01<\0\x0fcatalog-changed\0\0\x13keybindings-changed\0\0\x04\0\
+\x0ahost-event\x03\0X\x01m\x02\x07compact\x06dialog\x04\0\x0bwindow-size\x03\0Z\x01\
+k\xdb\0\x01r\x04\x04names\x05titles\x0bdescriptions\x06window\xdc\0\x04\0\x0csur\
+face-info\x03\0]\x01r\x02\x04kinds\x05panels\x04\0\x0bviewer-info\x03\0_\x01r\x03\
+\x04names\x05titles\x04keys0\x04\0\x0ccommand-info\x03\0a\x01r\x03\x04names\x05t\
+itles\x08defaults\x17\x04\0\x08key-info\x03\0c\x01r\x03\x02ids\x05titles\x08keyw\
+ordss\x04\0\x0dsettings-item\x03\0e\x01p\xe6\0\x01r\x04\x05panels\x05titles\x04i\
+cons\x05items\xe7\0\x04\0\x0dsettings-info\x03\0h\x01p\xde\0\x01p\xe2\0\x01o\x02\
+sy\x01p\xec\0\x01p\xe0\0\x01p\xe9\0\x01p\xe4\0\x01r\x0c\x02ids\x04names\x07versi\
+ons\x0bdescriptions\x06panels\xea\0\x07layouts\xea\0\x08commands\xeb\0\x05theme\xed\
+\0\x0ccapabilities\x17\x07viewers\xee\0\x08settings\xef\0\x04keys\xf0\0\x04\0\x08\
+manifest\x03\0q\x01m\x02\x04idle\x07running\x04\0\x0dthread-status\x03\0s\x01m\x05\
 \x04auto\x03ask\x0caccept-edits\x04plan\x0bfull-access\x04\0\x0fpermission-mode\x03\
-\0o\x01r\x03\x04paths\x04names\x07threads\x17\x04\0\x07project\x03\0q\x01r\x07\x02\
-ids\x05title0\x03cwds\x06status\xee\0\x0aupdated-atw\x0bneeds-input\x7f\x0dplugi\
-n-source0\x04\0\x0ethread-summary\x03\0s\x01r\x07\x02ids\x05title0\x07projects\x0c\
+\0u\x01r\x03\x04paths\x04names\x07threads\x17\x04\0\x07project\x03\0w\x01r\x07\x02\
+ids\x05title0\x03cwds\x06status\xf4\0\x0aupdated-atw\x0bneeds-input\x7f\x0dplugi\
+n-source0\x04\0\x0ethread-summary\x03\0y\x01r\x07\x02ids\x05title0\x07projects\x0c\
 project-names\x07previews\x0aupdated-atw\x0barchived-atw\x04\0\x0farchived-threa\
-d\x03\0u\x01r\x04\x02ids\x04names\x06tokensw\x04kinds\x04\0\x0dcontext-slice\x03\
-\0w\x01p\xf8\0\x01p\xd4\0\x01r\x05\x06slices\xf9\0\x0ctotal-tokensw\x0amax-token\
-sw\x0fauto-compact-at<\x0dmessage-parts\xfa\0\x04\0\x0dcontext-usage\x03\0{\x01m\
-\x02\x08steering\x06queued\x04\0\x0eoutgoing-state\x03\0}\x01r\x04\x02idw\x04tex\
-ts\x0battachmentsy\x05state\xfe\0\x04\0\x08outgoing\x03\0\x7f\x01k\xfc\0\x01p\x80\
-\x01\x01ky\x01r\x13\x02ids\x05title0\x03cwds\x06status\xee\0\x05model0\x0bmodel-\
-labels\x0eresolved-model0\x06effort0\x0deffort-levels\x17\x04mode\xf0\0\x0atotal\
--costu\x0fturn-elapsed-ms<\x07context\x81\x01\x0bneeds-input\x7f\x0dplugin-sourc\
-e0\x0asession-id0\x06outbox\x82\x01\x10cache-expires-at<\x09cache-ttl\x83\x01\x04\
-\0\x0bthread-info\x03\0\x84\x01\x01r\x02\x02idw\x03revw\x04\0\x08item-key\x03\0\x86\
-\x01\x01r\x02\x07contents\x08is-error\x7f\x04\0\x0btool-output\x03\0\x88\x01\x01\
-m\x04\x04none\x07pending\x07allowed\x06denied\x04\0\x10permission-state\x03\0\x8a\
-\x01\x01m\x03\x07running\x04done\x06failed\x04\0\x0asub-status\x03\0\x8c\x01\x01\
-r\x04\x02ids\x04names\x07summarys\x06status\x8d\x01\x04\0\x08sub-tool\x03\0\x8e\x01\
-\x01q\x02\x04text\x01s\0\x04tool\x01\x8f\x01\0\x04\0\x08sub-step\x03\0\x90\x01\x01\
-k\x89\x01\x01p\x91\x01\x01p\xd7\0\x01k\x94\x01\x01r\x0b\x02ids\x04names\x05input\
-s\x07summarys\x06output\x92\x01\x0apermission\x8b\x01\x11permission-detail0\x10c\
-an-always-allow\x7f\x08subagent\x93\x01\x07answers\x95\x01\x08expanded\x7f\x04\0\
-\x09tool-item\x03\0\x96\x01\x01ku\x01r\x06\x08is-error\x7f\x07subtypes\x07messag\
-e0\x0bduration-ms<\x04cost\x98\x01\x0doutput-tokens<\x04\0\x08turn-end\x03\0\x99\
-\x01\x01o\x03s\x7f\x7f\x01q\x06\x04user\x01\xcf\0\0\x09assistant\x01\xd0\0\0\x08\
-thinking\x01\x9b\x01\0\x04tool\x01\x97\x01\0\x08turn-end\x01\x9a\x01\0\x06notice\
-\x01\xd0\0\0\x04\0\x04item\x03\0\x9c\x01\x01r\x04\x05values\x0cdisplay-names\x0b\
-descriptions\x0deffort-levels\x17\x04\0\x0amodel-info\x03\0\x9e\x01\x01r\x03\x04\
-names\x0bdescriptions\x0dargument-hints\x04\0\x0dslash-command\x03\0\xa0\x01\x01\
-m\x04\x06loaded\x08building\x06failed\x08disabled\x04\0\x0cplugin-state\x03\0\xa2\
-\x01\x01r\x02\x09conflicts\x17\x0bbuild-error0\x04\0\x0dplugin-update\x03\0\xa4\x01\
-\x01k\xa5\x01\x01r\x0c\x02ids\x04names\x0bdescriptions\x07versions\x05state\xa3\x01\
-\x05error0\x0ahas-source\x7f\x0asource-dir0\x07builtin\x7f\x0acustomized\x7f\x06\
-paused\x7f\x06update\xa6\x01\x04\0\x0dplugin-status\x03\0\xa7\x01\x01m\x04\x05re\
-ady\x07missing\x0ainstalling\x06failed\x04\0\x0ftoolchain-state\x03\0\xa9\x01\x01\
-r\x04\x05state\xaa\x01\x07managed\x7f\x07versions\x06details\x04\0\x0etoolchain-\
-info\x03\0\xab\x01\x01r\x04\x07currents\x06chosen0\x0bdefault-dirs\x05found\x17\x04\
-\0\x12claude-config-info\x03\0\xad\x01\x01k\x04\x01r\x05\x06radiusv\x03rim\xaf\x01\
-\x06cutout0\x05title0\x05hints\x94\x01\x04\0\x0dbackdrop-spec\x03\0\xb0\x01\x01o\
-\x02{{\x01k\xb2\x01\x01r\x04\x07command\x17\x03cwds\x03env\x94\x01\x03pty\xb3\x01\
-\x04\0\x0dspawn-options\x03\0\xb4\x01\x01r\x08\x02ids\x07command\x17\x03cwds\x03\
-pty\x7f\x07running\x7f\x09exit-code\xd5\0\x0aoutput-lenw\x0astarted-atw\x04\0\x0c\
-process-info\x03\0\xb6\x01\x01r\x05\x02ids\x05titles\x0bdescriptions\x09is-layou\
-t\x7f\x06window\xdc\0\x04\0\x0bsurface-ref\x03\0\xb8\x01\x01r\x04\x05panels\x05t\
-itles\x04icons\x0bplugin-names\x04\0\x10settings-section\x03\0\xba\x01\x01p}\x01\
-r\x03\x04data\xbc\x01\x05startw\x03endw\x04\0\x13process-read-result\x03\0\xbd\x01\
-\x01r\x07\x04paths\x04sizew\x05linesw\x07indexedw\x04done\x7f\x06binary\x7f\x05e\
-rror0\x04\0\x09file-info\x03\0\xbf\x01\x01r\x04\x02ids\x05titles\x04keys0\x0bplu\
-gin-names\x04\0\x0bcommand-ref\x03\0\xc1\x01\x03\0\x16hal:plugin/types@0.1.0\x05\
-\0\x02\x03\0\0\x0aattachment\x02\x03\0\0\x07project\x02\x03\0\0\x0ethread-summar\
-y\x02\x03\0\0\x0farchived-thread\x02\x03\0\0\x0bthread-info\x02\x03\0\0\x08item-\
-key\x02\x03\0\0\x04item\x02\x03\0\0\x0amodel-info\x02\x03\0\0\x0dslash-command\x02\
-\x03\0\0\x0fpermission-mode\x02\x03\0\0\x0dplugin-status\x02\x03\0\0\x0dplugin-u\
-pdate\x02\x03\0\0\x0bsurface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\0\x10setti\
-ngs-section\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0\
-\0\x0cprocess-info\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-conf\
-ig-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09reference\x02\x03\0\0\x09placeme\
-nt\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog\
--item\x02\x03\0\0\x0dbackdrop-spec\x01B\x83\x02\x02\x03\x02\x01\x01\x04\0\x0aatt\
-achment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
-\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
-\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
-\0\x08item-key\x03\0\x0a\x02\x03\x02\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\
-\x01\x08\x04\0\x0amodel-info\x03\0\x0e\x02\x03\x02\x01\x09\x04\0\x0dslash-comman\
-d\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0fpermission-mode\x03\0\x12\x02\x03\x02\x01\
-\x0b\x04\0\x0dplugin-status\x03\0\x14\x02\x03\x02\x01\x0c\x04\0\x0dplugin-update\
-\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0bsurface-ref\x03\0\x18\x02\x03\x02\x01\x0e\
-\x04\0\x0bcommand-ref\x03\0\x1a\x02\x03\x02\x01\x0f\x04\0\x10settings-section\x03\
-\0\x1c\x02\x03\x02\x01\x10\x04\0\x0etoolchain-info\x03\0\x1e\x02\x03\x02\x01\x11\
-\x04\0\x0dspawn-options\x03\0\x20\x02\x03\x02\x01\x12\x04\0\x0cprocess-info\x03\0\
-\"\x02\x03\x02\x01\x13\x04\0\x13process-read-result\x03\0$\x02\x03\x02\x01\x14\x04\
-\0\x12claude-config-info\x03\0&\x02\x03\x02\x01\x15\x04\0\x09file-info\x03\0(\x02\
-\x03\x02\x01\x16\x04\0\x09reference\x03\0*\x02\x03\x02\x01\x17\x04\0\x09placemen\
-t\x03\0,\x02\x03\x02\x01\x18\x04\0\x0aview-entry\x03\0.\x02\x03\x02\x01\x19\x04\0\
-\x0dcatalog-entry\x03\00\x02\x03\x02\x01\x1a\x04\0\x0ccatalog-item\x03\02\x02\x03\
-\x02\x01\x1b\x04\0\x0dbackdrop-spec\x03\04\x01@\x01\x07messages\x01\0\x04\0\x03l\
-og\x016\x01p\x03\x01@\0\07\x04\0\x08projects\x018\x01p\x05\x01@\0\09\x04\0\x07th\
-reads\x01:\x01ks\x01@\0\0;\x04\0\x0dactive-thread\x01<\x01k\x09\x01@\x01\x02ids\0\
-=\x04\0\x06thread\x01>\x01p\x0b\x01@\x01\x06threads\0?\x04\0\x0cthread-items\x01\
-@\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xc1\0\x04\0\x0bthread-item\x01B\x01p\x0f\
-\x01@\0\0\xc3\0\x04\0\x06models\x01D\x04\0\x0bcli-version\x01<\x01p\x11\x01@\x01\
-\x03cwds\0\xc5\0\x04\0\x0eslash-commands\x01F\x01ps\x01@\x03\x03cwds\x05querys\x05\
-limity\0\xc7\0\x04\0\x0csearch-files\x01H\x01@\0\0w\x04\0\x03now\x01I\x01@\0\0z\x04\
-\0\x0autc-offset\x01J\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01K\x01@\x01\
-\x03cwd;\x01\0\x04\0\x0anew-thread\x01L\x04\0\x0fnew-pane-thread\x01L\x04\0\x0dd\
-elete-thread\x01K\x04\0\x0earchive-thread\x01K\x04\0\x10unarchive-thread\x01K\x01\
-p\x07\x01@\0\0\xcd\0\x04\0\x10archived-threads\x01N\x01@\0\x01\0\x04\0\x0bopen-f\
-older\x01O\x01p\x01\x01@\x03\x06threads\x04texts\x0battachments\xd0\0\x01\0\x04\0\
-\x04send\x01Q\x04\0\x0dqueue-message\x01Q\x01o\x02s\xd0\0\x01k\xd2\0\x01@\x02\x06\
-threads\x02idw\0\xd3\0\x04\0\x0funqueue-message\x01T\x01@\x01\x06threads\x01\0\x04\
-\0\x0bfork-thread\x01U\x04\0\x09interrupt\x01U\x01@\x02\x06threads\x05model;\x01\
-\0\x04\0\x09set-model\x01V\x01@\x02\x06threads\x06effort;\x01\0\x04\0\x0aset-eff\
-ort\x01W\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\x01X\x01@\x02\
-\x06threads\x04mode\x13\x01\0\x04\0\x08set-mode\x01Y\x01@\x04\x06threads\x07tool\
--ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-permission\x01Z\x01o\x02ss\
-\x01p\xdb\0\x01@\x03\x06threads\x07tool-ids\x07answers\xdc\0\x01\0\x04\0\x0fansw\
-er-question\x01]\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0ftoggle-expanded\x01\
-^\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-files\x01_\x01j\x01\x01\
-\x01s\x01@\x01\x04paths\0\xe0\0\x04\0\x11import-attachment\x01a\x04\0\x0bfocus-i\
-nput\x01K\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-input-text\x01b\x01@\x04\x02\
-ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-input-range\x01c\x01@\x01\x04\
-texts\x01\0\x04\0\x11copy-to-clipboard\x01d\x01@\x01\x03urls\x01\0\x04\0\x08open\
--url\x01e\x04\0\x0erequest-render\x01O\x01@\x02\x02msy\x05tokens\x01\0\x04\0\x09\
-set-timer\x01f\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0aopen-modal\x01g\x04\0\
-\x0bclose-modal\x01O\x01@\x02\x09reference+\x09placement-\x01\0\x04\0\x04open\x01\
-h\x01@\x01\x09reference+\x01\0\x04\0\x05close\x01i\x01p/\x01@\0\0\xea\0\x04\0\x05\
-views\x01k\x01kw\x01@\0\0\xec\0\x04\0\x0cfocused-view\x01m\x01@\x01\x04vieww\x01\
-\0\x04\0\x0afocus-view\x01n\x01p1\x01@\x01\x07entries\xef\0\x01\0\x04\0\x0fpubli\
-sh-catalog\x01p\x01p3\x01@\0\0\xf1\0\x04\0\x07catalog\x01r\x01@\x01\x03keys\x01\0\
-\x04\0\x05visit\x01s\x01@\0\0\xc7\0\x04\0\x06recent\x01t\x01@\0\0s\x04\0\x0ecurr\
-ent-layout\x01u\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01v\x01p\x19\x01@\
-\0\0\xf7\0\x04\0\x08surfaces\x01x\x01p\x1d\x01@\0\0\xf9\0\x04\0\x11settings-sect\
-ions\x01z\x01p\x1b\x01@\0\0\xfb\0\x04\0\x08commands\x01|\x04\0\x0brun-command\x01\
-K\x01p\x15\x01@\0\0\xfd\0\x04\0\x07plugins\x01~\x04\0\x0dreload-plugin\x01K\x01@\
-\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\x7f\x04\0\x10cu\
-stomize-plugin\x01K\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-plugin\x01\x80\
-\x01\x04\0\x13merge-plugin-update\x01K\x04\0\x0creset-plugin\x01K\x01@\0\0\x1f\x04\
-\0\x09toolchain\x01\x81\x01\x04\0\x11install-toolchain\x01O\x04\0\x10remove-tool\
-chain\x01O\x01o\x02sy\x01p\x82\x01\x01@\x01\x09overrides\x83\x01\x01\0\x04\0\x09\
-set-theme\x01\x84\x01\x01@\0\0'\x04\0\x0dclaude-config\x01\x85\x01\x01j\0\x01s\x01\
-@\x01\x03dir;\0\x86\x01\x04\0\x15set-claude-config-dir\x01\x87\x01\x01@\0\0\x7f\x04\
-\0\x0fprompt-cache-1h\x01\x88\x01\x01@\x01\x02on\x7f\0\x86\x01\x04\0\x13set-prom\
-pt-cache-1h\x01\x89\x01\x01@\x01\x03keys\0;\x04\0\x06kv-get\x01\x8a\x01\x01@\x02\
-\x03keys\x05value;\x01\0\x04\0\x06kv-set\x01\x8b\x01\x04\0\x09state-get\x01\x8a\x01\
-\x04\0\x09state-set\x01\x8b\x01\x04\0\x0astate-keys\x01t\x01@\x02\x02ids\x04opts\
-!\0\x86\x01\x04\0\x0dprocess-spawn\x01\x8c\x01\x01p#\x01@\0\0\x8d\x01\x04\0\x09p\
-rocesses\x01\x8e\x01\x01k#\x01@\x01\x02ids\0\x8f\x01\x04\0\x07process\x01\x90\x01\
-\x01k%\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\x91\x01\x04\0\x0cprocess-read\x01\
-\x92\x01\x01p}\x01@\x02\x02ids\x04data\x93\x01\0\x86\x01\x04\0\x0dprocess-write\x01\
-\x94\x01\x04\0\x13process-close-stdin\x01K\x01@\x03\x02ids\x04rows{\x04cols{\x01\
-\0\x04\0\x0eprocess-resize\x01\x95\x01\x01kz\x01@\x02\x02ids\x06signal\x96\x01\x01\
-\0\x04\0\x0cprocess-kill\x01\x97\x01\x04\0\x0eprocess-forget\x01K\x01j\x01y\x01s\
-\x01@\x01\x04paths\0\x98\x01\x04\0\x09file-open\x01\x99\x01\x01k)\x01@\x01\x06ha\
-ndley\0\x9a\x01\x04\0\x04file\x01\x9b\x01\x01@\x04\x06handley\x05startw\x05count\
-y\x0emax-line-bytesy\0\xc7\0\x04\0\x0afile-lines\x01\x9c\x01\x01@\x02\x06handley\
-\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x9d\x01\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\x9e\x01\x01k5\x01@\x02\x02ids\x04spec\x9f\x01\x01\
-\0\x04\0\x0dbackdrop-blur\x01\xa0\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blu\
-r\x01\xa1\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xa2\x01\x03\0\x15\
-hal:plugin/host@0.1.0\x05\x1c\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\x1d\
-\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1f\x02\x03\0\0\x09view-info\x03\0\x09v\
-iew-info\x03\0!\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0#\x02\x03\0\0\x0a\
-host-event\x03\0\x0ahost-event\x03\0%\x01@\0\0\x1e\x04\0\x08manifest\x01'\x01ks\x01\
-@\x01\x08previous(\x01\0\x04\0\x04init\x01)\x01p\x20\x01@\x01\x04view\"\0*\x04\0\
-\x06render\x01+\x01@\x03\x04view\"\x04lists\x03keys\0*\x04\0\x0brender-item\x01,\
-\x01k\"\x01@\x02\x04view-\x05event$\x01\0\x04\0\x06handle\x01.\x01@\x01\x05event\
-&\x01\0\x04\0\x0don-host-event\x01/\x01@\0\0(\x04\0\x0asave-state\x010\x04\0\x17\
-hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\
-\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+d\x03\0{\x01r\x04\x02ids\x04names\x06tokensw\x04kinds\x04\0\x0dcontext-slice\x03\
+\0}\x01p\xfe\0\x01p\xd4\0\x01r\x05\x06slices\xff\0\x0ctotal-tokensw\x0amax-token\
+sw\x0fauto-compact-at<\x0dmessage-parts\x80\x01\x04\0\x0dcontext-usage\x03\0\x81\
+\x01\x01m\x02\x08steering\x06queued\x04\0\x0eoutgoing-state\x03\0\x83\x01\x01r\x04\
+\x02idw\x04texts\x0battachmentsy\x05state\x84\x01\x04\0\x08outgoing\x03\0\x85\x01\
+\x01k\x82\x01\x01p\x86\x01\x01ky\x01r\x13\x02ids\x05title0\x03cwds\x06status\xf4\
+\0\x05model0\x0bmodel-labels\x0eresolved-model0\x06effort0\x0deffort-levels\x17\x04\
+mode\xf6\0\x0atotal-costu\x0fturn-elapsed-ms<\x07context\x87\x01\x0bneeds-input\x7f\
+\x0dplugin-source0\x0asession-id0\x06outbox\x88\x01\x10cache-expires-at<\x09cach\
+e-ttl\x89\x01\x04\0\x0bthread-info\x03\0\x8a\x01\x01r\x02\x02idw\x03revw\x04\0\x08\
+item-key\x03\0\x8c\x01\x01r\x02\x07contents\x08is-error\x7f\x04\0\x0btool-output\
+\x03\0\x8e\x01\x01m\x04\x04none\x07pending\x07allowed\x06denied\x04\0\x10permiss\
+ion-state\x03\0\x90\x01\x01m\x03\x07running\x04done\x06failed\x04\0\x0asub-statu\
+s\x03\0\x92\x01\x01r\x04\x02ids\x04names\x07summarys\x06status\x93\x01\x04\0\x08\
+sub-tool\x03\0\x94\x01\x01q\x02\x04text\x01s\0\x04tool\x01\x95\x01\0\x04\0\x08su\
+b-step\x03\0\x96\x01\x01k\x8f\x01\x01p\x97\x01\x01p\xd7\0\x01k\x9a\x01\x01r\x0b\x02\
+ids\x04names\x05inputs\x07summarys\x06output\x98\x01\x0apermission\x91\x01\x11pe\
+rmission-detail0\x10can-always-allow\x7f\x08subagent\x99\x01\x07answers\x9b\x01\x08\
+expanded\x7f\x04\0\x09tool-item\x03\0\x9c\x01\x01ku\x01r\x06\x08is-error\x7f\x07\
+subtypes\x07message0\x0bduration-ms<\x04cost\x9e\x01\x0doutput-tokens<\x04\0\x08\
+turn-end\x03\0\x9f\x01\x01o\x03s\x7f\x7f\x01q\x06\x04user\x01\xcf\0\0\x09assista\
+nt\x01\xd0\0\0\x08thinking\x01\xa1\x01\0\x04tool\x01\x9d\x01\0\x08turn-end\x01\xa0\
+\x01\0\x06notice\x01\xd0\0\0\x04\0\x04item\x03\0\xa2\x01\x01r\x04\x05values\x0cd\
+isplay-names\x0bdescriptions\x0deffort-levels\x17\x04\0\x0amodel-info\x03\0\xa4\x01\
+\x01r\x03\x04names\x0bdescriptions\x0dargument-hints\x04\0\x0dslash-command\x03\0\
+\xa6\x01\x01m\x04\x06loaded\x08building\x06failed\x08disabled\x04\0\x0cplugin-st\
+ate\x03\0\xa8\x01\x01r\x02\x09conflicts\x17\x0bbuild-error0\x04\0\x0dplugin-upda\
+te\x03\0\xaa\x01\x01k\xab\x01\x01r\x0c\x02ids\x04names\x0bdescriptions\x07versio\
+ns\x05state\xa9\x01\x05error0\x0ahas-source\x7f\x0asource-dir0\x07builtin\x7f\x0a\
+customized\x7f\x06paused\x7f\x06update\xac\x01\x04\0\x0dplugin-status\x03\0\xad\x01\
+\x01m\x04\x05ready\x07missing\x0ainstalling\x06failed\x04\0\x0ftoolchain-state\x03\
+\0\xaf\x01\x01r\x04\x05state\xb0\x01\x07managed\x7f\x07versions\x06details\x04\0\
+\x0etoolchain-info\x03\0\xb1\x01\x01k\xf6\0\x01r\x03\x05model0\x06effort0\x04mod\
+e\xb3\x01\x04\0\x0fthread-defaults\x03\0\xb4\x01\x01r\x04\x07currents\x06chosen0\
+\x0bdefault-dirs\x05found\x17\x04\0\x12claude-config-info\x03\0\xb6\x01\x01k\x04\
+\x01r\x05\x06radiusv\x03rim\xb8\x01\x06cutout0\x05title0\x05hints\x9a\x01\x04\0\x0d\
+backdrop-spec\x03\0\xb9\x01\x01o\x02{{\x01k\xbb\x01\x01r\x04\x07command\x17\x03c\
+wds\x03env\x9a\x01\x03pty\xbc\x01\x04\0\x0dspawn-options\x03\0\xbd\x01\x01r\x08\x02\
+ids\x07command\x17\x03cwds\x03pty\x7f\x07running\x7f\x09exit-code\xd5\0\x0aoutpu\
+t-lenw\x0astarted-atw\x04\0\x0cprocess-info\x03\0\xbf\x01\x01r\x05\x02ids\x05tit\
+les\x0bdescriptions\x09is-layout\x7f\x06window\xdc\0\x04\0\x0bsurface-ref\x03\0\xc1\
+\x01\x01r\x06\x02ids\x05titles\x05owners\x06single\x7f\x08defaults\x17\x04keys\x17\
+\x04\0\x0akeybinding\x03\0\xc3\x01\x01r\x05\x05panels\x05titles\x04icons\x0bplug\
+in-names\x05items\xe7\0\x04\0\x10settings-section\x03\0\xc5\x01\x01p}\x01r\x03\x04\
+data\xc7\x01\x05startw\x03endw\x04\0\x13process-read-result\x03\0\xc8\x01\x01r\x05\
+\x04names\x06is-dir\x7f\x04sizew\x08modifiedw\x07ignored\x7f\x04\0\x0cfolder-ent\
+ry\x03\0\xca\x01\x01r\x07\x04paths\x04sizew\x05linesw\x07indexedw\x04done\x7f\x06\
+binary\x7f\x05error0\x04\0\x09file-info\x03\0\xcc\x01\x01r\x04\x02ids\x05titles\x04\
+keys0\x0bplugin-names\x04\0\x0bcommand-ref\x03\0\xce\x01\x03\0\x16hal:plugin/typ\
+es@0.1.0\x05\0\x02\x03\0\0\x0aattachment\x02\x03\0\0\x07project\x02\x03\0\0\x0et\
+hread-summary\x02\x03\0\0\x0farchived-thread\x02\x03\0\0\x0bthread-info\x02\x03\0\
+\0\x08item-key\x02\x03\0\0\x04item\x02\x03\0\0\x0amodel-info\x02\x03\0\0\x0dslas\
+h-command\x02\x03\0\0\x0fpermission-mode\x02\x03\0\0\x0dplugin-status\x02\x03\0\0\
+\x0dplugin-update\x02\x03\0\0\x0bsurface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\
+\0\x10settings-section\x02\x03\0\0\x0dsettings-item\x02\x03\0\0\x0akeybinding\x02\
+\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0\0\x0cprocess-i\
+nfo\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-config-info\x02\x03\
+\0\0\x0fthread-defaults\x02\x03\0\0\x09file-info\x02\x03\0\0\x0cfolder-entry\x02\
+\x03\0\0\x09reference\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview-entry\x02\x03\
+\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0dbackdrop-spec\x01\
+B\x9d\x02\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
+\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\
+\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0b\
+thread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\
+\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0amodel-info\x03\0\x0e\
+\x02\x03\x02\x01\x09\x04\0\x0dslash-command\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0f\
+permission-mode\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dplugin-status\x03\0\x14\x02\
+\x03\x02\x01\x0c\x04\0\x0dplugin-update\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0bs\
+urface-ref\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0bcommand-ref\x03\0\x1a\x02\x03\x02\
+\x01\x0f\x04\0\x10settings-section\x03\0\x1c\x02\x03\x02\x01\x10\x04\0\x0dsettin\
+gs-item\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0akeybinding\x03\0\x20\x02\x03\x02\x01\
+\x12\x04\0\x0etoolchain-info\x03\0\"\x02\x03\x02\x01\x13\x04\0\x0dspawn-options\x03\
+\0$\x02\x03\x02\x01\x14\x04\0\x0cprocess-info\x03\0&\x02\x03\x02\x01\x15\x04\0\x13\
+process-read-result\x03\0(\x02\x03\x02\x01\x16\x04\0\x12claude-config-info\x03\0\
+*\x02\x03\x02\x01\x17\x04\0\x0fthread-defaults\x03\0,\x02\x03\x02\x01\x18\x04\0\x09\
+file-info\x03\0.\x02\x03\x02\x01\x19\x04\0\x0cfolder-entry\x03\00\x02\x03\x02\x01\
+\x1a\x04\0\x09reference\x03\02\x02\x03\x02\x01\x1b\x04\0\x09placement\x03\04\x02\
+\x03\x02\x01\x1c\x04\0\x0aview-entry\x03\06\x02\x03\x02\x01\x1d\x04\0\x0dcatalog\
+-entry\x03\08\x02\x03\x02\x01\x1e\x04\0\x0ccatalog-item\x03\0:\x02\x03\x02\x01\x1f\
+\x04\0\x0dbackdrop-spec\x03\0<\x01@\x01\x07messages\x01\0\x04\0\x03log\x01>\x01p\
+\x03\x01@\0\0?\x04\0\x08projects\x01@\x01p\x05\x01@\0\0\xc1\0\x04\0\x07threads\x01\
+B\x01ks\x01@\0\0\xc3\0\x04\0\x0dactive-thread\x01D\x01k\x09\x01@\x01\x02ids\0\xc5\
+\0\x04\0\x06thread\x01F\x01p\x0b\x01@\x01\x06threads\0\xc7\0\x04\0\x0cthread-ite\
+ms\x01H\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xc9\0\x04\0\x0bthread-item\x01J\x01\
+p\x0f\x01@\0\0\xcb\0\x04\0\x06models\x01L\x04\0\x0bcli-version\x01D\x01p\x11\x01\
+@\x01\x03cwds\0\xcd\0\x04\0\x0eslash-commands\x01N\x01ps\x01@\x03\x03cwds\x05que\
+rys\x05limity\0\xcf\0\x04\0\x0csearch-files\x01P\x01@\0\0w\x04\0\x03now\x01Q\x01\
+@\0\0z\x04\0\x0autc-offset\x01R\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01\
+S\x01@\x01\x03cwd\xc3\0\x01\0\x04\0\x0anew-thread\x01T\x04\0\x0fnew-pane-thread\x01\
+T\x04\0\x0ddelete-thread\x01S\x04\0\x0earchive-thread\x01S\x04\0\x10unarchive-th\
+read\x01S\x01p\x07\x01@\0\0\xd5\0\x04\0\x10archived-threads\x01V\x01@\0\x01\0\x04\
+\0\x0bopen-folder\x01W\x01p\x01\x01@\x03\x06threads\x04texts\x0battachments\xd8\0\
+\x01\0\x04\0\x04send\x01Y\x04\0\x0dqueue-message\x01Y\x01o\x02s\xd8\0\x01k\xda\0\
+\x01@\x02\x06threads\x02idw\0\xdb\0\x04\0\x0funqueue-message\x01\\\x01@\x01\x06t\
+hreads\x01\0\x04\0\x0bfork-thread\x01]\x04\0\x09interrupt\x01]\x01@\x02\x06threa\
+ds\x05model\xc3\0\x01\0\x04\0\x09set-model\x01^\x01@\x02\x06threads\x06effort\xc3\
+\0\x01\0\x04\0\x0aset-effort\x01_\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0dr\
+ename-thread\x01`\x01@\x02\x06threads\x04mode\x13\x01\0\x04\0\x08set-mode\x01a\x01\
+@\x04\x06threads\x07tool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-pe\
+rmission\x01b\x01o\x02ss\x01p\xe3\0\x01@\x03\x06threads\x07tool-ids\x07answers\xe4\
+\0\x01\0\x04\0\x0fanswer-question\x01e\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0f\
+toggle-expanded\x01f\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-f\
+iles\x01g\x01j\x01\x01\x01s\x01@\x01\x04paths\0\xe8\0\x04\0\x11import-attachment\
+\x01i\x04\0\x0bfocus-input\x01S\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-inpu\
+t-text\x01j\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-in\
+put-range\x01k\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01l\x01@\x01\x03\
+urls\x01\0\x04\0\x08open-url\x01m\x04\0\x0erequest-render\x01W\x01@\x02\x02msy\x05\
+tokens\x01\0\x04\0\x09set-timer\x01n\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0a\
+open-modal\x01o\x04\0\x0bclose-modal\x01W\x01@\x02\x09reference3\x09placement5\x01\
+\0\x04\0\x04open\x01p\x01@\x01\x09reference3\x01\0\x04\0\x05close\x01q\x01p7\x01\
+@\0\0\xf2\0\x04\0\x05views\x01s\x01kw\x01@\0\0\xf4\0\x04\0\x0cfocused-view\x01u\x01\
+@\x01\x04vieww\x01\0\x04\0\x0afocus-view\x01v\x01p9\x01@\x01\x07entries\xf7\0\x01\
+\0\x04\0\x0fpublish-catalog\x01x\x01p;\x01@\0\0\xf9\0\x04\0\x07catalog\x01z\x01@\
+\x01\x03keys\x01\0\x04\0\x05visit\x01{\x01@\0\0\xcf\0\x04\0\x06recent\x01|\x01@\0\
+\0s\x04\0\x0ecurrent-layout\x01}\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01\
+~\x01p\x19\x01@\0\0\xff\0\x04\0\x08surfaces\x01\x80\x01\x01p\x1d\x01@\0\0\x81\x01\
+\x04\0\x11settings-sections\x01\x82\x01\x01p!\x01@\0\0\x83\x01\x04\0\x0bkeybindi\
+ngs\x01\x84\x01\x01k\xcf\0\x01j\0\x01s\x01@\x02\x02ids\x04keys\x85\x01\0\x86\x01\
+\x04\0\x0eset-keybinding\x01\x87\x01\x01@\x01\x04names\0\xcf\0\x04\0\x08keys-for\
+\x01\x88\x01\x01@\x01\x02on\x7f\x01\0\x04\0\x0ccapture-keys\x01\x89\x01\x01p\x1b\
+\x01@\0\0\x8a\x01\x04\0\x08commands\x01\x8b\x01\x04\0\x0brun-command\x01S\x01p\x15\
+\x01@\0\0\x8c\x01\x04\0\x07plugins\x01\x8d\x01\x04\0\x0dreload-plugin\x01S\x01@\x02\
+\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\x8e\x01\x04\0\x10cu\
+stomize-plugin\x01S\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-plugin\x01\x8f\
+\x01\x04\0\x13merge-plugin-update\x01S\x04\0\x0creset-plugin\x01S\x01@\0\0#\x04\0\
+\x09toolchain\x01\x90\x01\x04\0\x11install-toolchain\x01W\x04\0\x10remove-toolch\
+ain\x01W\x01o\x02sy\x01p\x91\x01\x01@\x01\x09overrides\x92\x01\x01\0\x04\0\x09se\
+t-theme\x01\x93\x01\x01@\0\0+\x04\0\x0dclaude-config\x01\x94\x01\x01@\x01\x03dir\
+\xc3\0\0\x86\x01\x04\0\x15set-claude-config-dir\x01\x95\x01\x01@\0\0\x7f\x04\0\x0f\
+prompt-cache-1h\x01\x96\x01\x01@\x01\x02on\x7f\0\x86\x01\x04\0\x13set-prompt-cac\
+he-1h\x01\x97\x01\x01@\0\0-\x04\0\x13new-thread-defaults\x01\x98\x01\x01@\x01\x08\
+defaults-\0\x86\x01\x04\0\x17set-new-thread-defaults\x01\x99\x01\x01@\x01\x03key\
+s\0\xc3\0\x04\0\x06kv-get\x01\x9a\x01\x01@\x02\x03keys\x05value\xc3\0\x01\0\x04\0\
+\x06kv-set\x01\x9b\x01\x04\0\x09state-get\x01\x9a\x01\x04\0\x09state-set\x01\x9b\
+\x01\x04\0\x0astate-keys\x01|\x01@\x02\x02ids\x04opts%\0\x86\x01\x04\0\x0dproces\
+s-spawn\x01\x9c\x01\x01p'\x01@\0\0\x9d\x01\x04\0\x09processes\x01\x9e\x01\x01k'\x01\
+@\x01\x02ids\0\x9f\x01\x04\0\x07process\x01\xa0\x01\x01k)\x01@\x03\x02ids\x06off\
+setw\x09max-bytesy\0\xa1\x01\x04\0\x0cprocess-read\x01\xa2\x01\x01p}\x01@\x02\x02\
+ids\x04data\xa3\x01\0\x86\x01\x04\0\x0dprocess-write\x01\xa4\x01\x04\0\x13proces\
+s-close-stdin\x01S\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess-resi\
+ze\x01\xa5\x01\x01kz\x01@\x02\x02ids\x06signal\xa6\x01\x01\0\x04\0\x0cprocess-ki\
+ll\x01\xa7\x01\x04\0\x0eprocess-forget\x01S\x01p1\x01j\x01\xa8\x01\x01s\x01@\x01\
+\x04paths\0\xa9\x01\x04\0\x0bread-folder\x01\xaa\x01\x01j\x01y\x01s\x01@\x01\x04\
+paths\0\xab\x01\x04\0\x09file-open\x01\xac\x01\x01k/\x01@\x01\x06handley\0\xad\x01\
+\x04\0\x04file\x01\xae\x01\x01@\x04\x06handley\x05startw\x05county\x0emax-line-b\
+ytesy\0\xcf\0\x04\0\x0afile-lines\x01\xaf\x01\x01@\x02\x06handley\x04linew\x01\0\
+\x04\0\x10file-view-scroll\x01\xb0\x01\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0f\
+scroll-to-child\x01\xb1\x01\x01k=\x01@\x02\x02ids\x04spec\xb2\x01\x01\0\x04\0\x0d\
+backdrop-blur\x01\xb3\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\xb4\x01\
+\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xb5\x01\x03\0\x15hal:plugin/h\
+ost@0.1.0\x05\x20\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0!\x02\x03\0\0\x04\
+node\x03\0\x04node\x03\0#\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0%\x02\
+\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0'\x02\x03\0\0\x0ahost-event\x03\0\x0a\
+host-event\x03\0)\x01@\0\0\"\x04\0\x08manifest\x01+\x01ks\x01@\x01\x08previous,\x01\
+\0\x04\0\x04init\x01-\x01p$\x01@\x01\x04view&\0.\x04\0\x06render\x01/\x01@\x03\x04\
+view&\x04lists\x03keys\0.\x04\0\x0brender-item\x010\x01k&\x01@\x02\x04view1\x05e\
+vent(\x01\0\x04\0\x06handle\x012\x01@\x01\x05event*\x01\0\x04\0\x0don-host-event\
+\x013\x01@\0\0,\x04\0\x0asave-state\x014\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\
+\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-comp\
+onent\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -15493,9 +16635,9 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 9921] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa4L\x01A\x02\x01A)\x01\
-B\xc3\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 10663] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x8aR\x01A\x02\x01A-\x01\
+B\xd0\x01\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\x01s\0\x04\
 rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02px\x01v\0\x08\
 fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05start\x06cente\
 r\x03end\x07stretch\x08baseline\x04\0\x05align\x03\0\x07\x01m\x05\x05start\x06ce\
@@ -15545,172 +16687,189 @@ icon0\x06detail0\x04busy\x7f\x06status\xc3\0\x04\0\x0dcatalog-entry\x03\0D\x01r\
 \x06plugins\x05entry\xc5\0\x04\0\x0ccatalog-item\x03\0F\x01r\x03\x02ids\x04texts\
 \x06cursory\x04\0\x0binput-state\x03\0H\x01r\x03\x04paths\x0amedia-types\x04name\
 s\x04\0\x0aattachment\x03\0J\x01o\x02s\x17\x01o\x02\xc9\0s\x01p\xcb\0\x01o\x02s\xce\
-\0\x01o\x02s\x7f\x01o\x02s\"\x01q\x10\x06action\x01s\0\x0dfiles-dropped\x01\xcc\0\
+\0\x01o\x02s\x7f\x01o\x02s\"\x01q\x11\x06action\x01s\0\x0dfiles-dropped\x01\xcc\0\
 \0\x0dinput-changed\x01\xc9\0\0\x0cinput-submit\x01\xc9\0\0\x09input-key\x01\xcd\
 \0\0\x11input-attachments\x01\xcf\0\0\x0binput-paths\x01\xcc\0\0\x0binput-focus\x01\
 \xd0\0\0\x0cfiles-picked\x01\xcc\0\0\x07command\x01s\0\x05timer\x01s\0\x07droppe\
 d\x01(\0\x0dsplit-resized\x01\xd1\0\0\x0eopen-requested\x01;\0\x0fclose-requeste\
-d\x01\x01\0\x11reference-dropped\x01(\0\x04\0\x08ui-event\x03\0R\x01o\x02sw\x01k\
-z\x01o\x02s\xd5\0\x01o\x02ss\x01q\x0c\x15active-thread-changed\x010\0\x0cturn-st\
-arted\x01s\0\x0dturn-finished\x01s\0\x0ethread-created\x01s\0\x0ethread-deleted\x01\
-s\0\x0fplugins-changed\0\0\x0eprocess-output\x01\xd4\0\0\x0eprocess-exited\x01\xd6\
-\0\0\x0dprocess-title\x01\xd7\0\0\x0dviews-changed\0\0\x0dfocus-changed\x01<\0\x0f\
-catalog-changed\0\0\x04\0\x0ahost-event\x03\0X\x01m\x02\x07compact\x06dialog\x04\
-\0\x0bwindow-size\x03\0Z\x01k\xdb\0\x01r\x04\x04names\x05titles\x0bdescriptions\x06\
-window\xdc\0\x04\0\x0csurface-info\x03\0]\x01r\x02\x04kinds\x05panels\x04\0\x0bv\
-iewer-info\x03\0_\x01r\x03\x04names\x05titles\x04keys0\x04\0\x0ccommand-info\x03\
-\0a\x01r\x03\x05panels\x05titles\x04icons\x04\0\x0dsettings-info\x03\0c\x01p\xde\
-\0\x01p\xe2\0\x01o\x02sy\x01p\xe7\0\x01p\xe0\0\x01p\xe4\0\x01r\x0b\x02ids\x04nam\
-es\x07versions\x0bdescriptions\x06panels\xe5\0\x07layouts\xe5\0\x08commands\xe6\0\
-\x05theme\xe8\0\x0ccapabilities\x17\x07viewers\xe9\0\x08settings\xea\0\x04\0\x08\
-manifest\x03\0k\x01m\x02\x04idle\x07running\x04\0\x0dthread-status\x03\0m\x01m\x05\
+d\x01\x01\0\x11reference-dropped\x01(\0\x0ckey-captured\x01s\0\x04\0\x08ui-event\
+\x03\0R\x01o\x02sw\x01kz\x01o\x02s\xd5\0\x01o\x02ss\x01q\x0d\x15active-thread-ch\
+anged\x010\0\x0cturn-started\x01s\0\x0dturn-finished\x01s\0\x0ethread-created\x01\
+s\0\x0ethread-deleted\x01s\0\x0fplugins-changed\0\0\x0eprocess-output\x01\xd4\0\0\
+\x0eprocess-exited\x01\xd6\0\0\x0dprocess-title\x01\xd7\0\0\x0dviews-changed\0\0\
+\x0dfocus-changed\x01<\0\x0fcatalog-changed\0\0\x13keybindings-changed\0\0\x04\0\
+\x0ahost-event\x03\0X\x01m\x02\x07compact\x06dialog\x04\0\x0bwindow-size\x03\0Z\x01\
+k\xdb\0\x01r\x04\x04names\x05titles\x0bdescriptions\x06window\xdc\0\x04\0\x0csur\
+face-info\x03\0]\x01r\x02\x04kinds\x05panels\x04\0\x0bviewer-info\x03\0_\x01r\x03\
+\x04names\x05titles\x04keys0\x04\0\x0ccommand-info\x03\0a\x01r\x03\x04names\x05t\
+itles\x08defaults\x17\x04\0\x08key-info\x03\0c\x01r\x03\x02ids\x05titles\x08keyw\
+ordss\x04\0\x0dsettings-item\x03\0e\x01p\xe6\0\x01r\x04\x05panels\x05titles\x04i\
+cons\x05items\xe7\0\x04\0\x0dsettings-info\x03\0h\x01p\xde\0\x01p\xe2\0\x01o\x02\
+sy\x01p\xec\0\x01p\xe0\0\x01p\xe9\0\x01p\xe4\0\x01r\x0c\x02ids\x04names\x07versi\
+ons\x0bdescriptions\x06panels\xea\0\x07layouts\xea\0\x08commands\xeb\0\x05theme\xed\
+\0\x0ccapabilities\x17\x07viewers\xee\0\x08settings\xef\0\x04keys\xf0\0\x04\0\x08\
+manifest\x03\0q\x01m\x02\x04idle\x07running\x04\0\x0dthread-status\x03\0s\x01m\x05\
 \x04auto\x03ask\x0caccept-edits\x04plan\x0bfull-access\x04\0\x0fpermission-mode\x03\
-\0o\x01r\x03\x04paths\x04names\x07threads\x17\x04\0\x07project\x03\0q\x01r\x07\x02\
-ids\x05title0\x03cwds\x06status\xee\0\x0aupdated-atw\x0bneeds-input\x7f\x0dplugi\
-n-source0\x04\0\x0ethread-summary\x03\0s\x01r\x07\x02ids\x05title0\x07projects\x0c\
+\0u\x01r\x03\x04paths\x04names\x07threads\x17\x04\0\x07project\x03\0w\x01r\x07\x02\
+ids\x05title0\x03cwds\x06status\xf4\0\x0aupdated-atw\x0bneeds-input\x7f\x0dplugi\
+n-source0\x04\0\x0ethread-summary\x03\0y\x01r\x07\x02ids\x05title0\x07projects\x0c\
 project-names\x07previews\x0aupdated-atw\x0barchived-atw\x04\0\x0farchived-threa\
-d\x03\0u\x01r\x04\x02ids\x04names\x06tokensw\x04kinds\x04\0\x0dcontext-slice\x03\
-\0w\x01p\xf8\0\x01p\xd4\0\x01r\x05\x06slices\xf9\0\x0ctotal-tokensw\x0amax-token\
-sw\x0fauto-compact-at<\x0dmessage-parts\xfa\0\x04\0\x0dcontext-usage\x03\0{\x01m\
-\x02\x08steering\x06queued\x04\0\x0eoutgoing-state\x03\0}\x01r\x04\x02idw\x04tex\
-ts\x0battachmentsy\x05state\xfe\0\x04\0\x08outgoing\x03\0\x7f\x01k\xfc\0\x01p\x80\
-\x01\x01ky\x01r\x13\x02ids\x05title0\x03cwds\x06status\xee\0\x05model0\x0bmodel-\
-labels\x0eresolved-model0\x06effort0\x0deffort-levels\x17\x04mode\xf0\0\x0atotal\
--costu\x0fturn-elapsed-ms<\x07context\x81\x01\x0bneeds-input\x7f\x0dplugin-sourc\
-e0\x0asession-id0\x06outbox\x82\x01\x10cache-expires-at<\x09cache-ttl\x83\x01\x04\
-\0\x0bthread-info\x03\0\x84\x01\x01r\x02\x02idw\x03revw\x04\0\x08item-key\x03\0\x86\
-\x01\x01r\x02\x07contents\x08is-error\x7f\x04\0\x0btool-output\x03\0\x88\x01\x01\
-m\x04\x04none\x07pending\x07allowed\x06denied\x04\0\x10permission-state\x03\0\x8a\
-\x01\x01m\x03\x07running\x04done\x06failed\x04\0\x0asub-status\x03\0\x8c\x01\x01\
-r\x04\x02ids\x04names\x07summarys\x06status\x8d\x01\x04\0\x08sub-tool\x03\0\x8e\x01\
-\x01q\x02\x04text\x01s\0\x04tool\x01\x8f\x01\0\x04\0\x08sub-step\x03\0\x90\x01\x01\
-k\x89\x01\x01p\x91\x01\x01p\xd7\0\x01k\x94\x01\x01r\x0b\x02ids\x04names\x05input\
-s\x07summarys\x06output\x92\x01\x0apermission\x8b\x01\x11permission-detail0\x10c\
-an-always-allow\x7f\x08subagent\x93\x01\x07answers\x95\x01\x08expanded\x7f\x04\0\
-\x09tool-item\x03\0\x96\x01\x01ku\x01r\x06\x08is-error\x7f\x07subtypes\x07messag\
-e0\x0bduration-ms<\x04cost\x98\x01\x0doutput-tokens<\x04\0\x08turn-end\x03\0\x99\
-\x01\x01o\x03s\x7f\x7f\x01q\x06\x04user\x01\xcf\0\0\x09assistant\x01\xd0\0\0\x08\
-thinking\x01\x9b\x01\0\x04tool\x01\x97\x01\0\x08turn-end\x01\x9a\x01\0\x06notice\
-\x01\xd0\0\0\x04\0\x04item\x03\0\x9c\x01\x01r\x04\x05values\x0cdisplay-names\x0b\
-descriptions\x0deffort-levels\x17\x04\0\x0amodel-info\x03\0\x9e\x01\x01r\x03\x04\
-names\x0bdescriptions\x0dargument-hints\x04\0\x0dslash-command\x03\0\xa0\x01\x01\
-m\x04\x06loaded\x08building\x06failed\x08disabled\x04\0\x0cplugin-state\x03\0\xa2\
-\x01\x01r\x02\x09conflicts\x17\x0bbuild-error0\x04\0\x0dplugin-update\x03\0\xa4\x01\
-\x01k\xa5\x01\x01r\x0c\x02ids\x04names\x0bdescriptions\x07versions\x05state\xa3\x01\
-\x05error0\x0ahas-source\x7f\x0asource-dir0\x07builtin\x7f\x0acustomized\x7f\x06\
-paused\x7f\x06update\xa6\x01\x04\0\x0dplugin-status\x03\0\xa7\x01\x01m\x04\x05re\
-ady\x07missing\x0ainstalling\x06failed\x04\0\x0ftoolchain-state\x03\0\xa9\x01\x01\
-r\x04\x05state\xaa\x01\x07managed\x7f\x07versions\x06details\x04\0\x0etoolchain-\
-info\x03\0\xab\x01\x01r\x04\x07currents\x06chosen0\x0bdefault-dirs\x05found\x17\x04\
-\0\x12claude-config-info\x03\0\xad\x01\x01k\x04\x01r\x05\x06radiusv\x03rim\xaf\x01\
-\x06cutout0\x05title0\x05hints\x94\x01\x04\0\x0dbackdrop-spec\x03\0\xb0\x01\x01o\
-\x02{{\x01k\xb2\x01\x01r\x04\x07command\x17\x03cwds\x03env\x94\x01\x03pty\xb3\x01\
-\x04\0\x0dspawn-options\x03\0\xb4\x01\x01r\x08\x02ids\x07command\x17\x03cwds\x03\
-pty\x7f\x07running\x7f\x09exit-code\xd5\0\x0aoutput-lenw\x0astarted-atw\x04\0\x0c\
-process-info\x03\0\xb6\x01\x01r\x05\x02ids\x05titles\x0bdescriptions\x09is-layou\
-t\x7f\x06window\xdc\0\x04\0\x0bsurface-ref\x03\0\xb8\x01\x01r\x04\x05panels\x05t\
-itles\x04icons\x0bplugin-names\x04\0\x10settings-section\x03\0\xba\x01\x01p}\x01\
-r\x03\x04data\xbc\x01\x05startw\x03endw\x04\0\x13process-read-result\x03\0\xbd\x01\
-\x01r\x07\x04paths\x04sizew\x05linesw\x07indexedw\x04done\x7f\x06binary\x7f\x05e\
-rror0\x04\0\x09file-info\x03\0\xbf\x01\x01r\x04\x02ids\x05titles\x04keys0\x0bplu\
-gin-names\x04\0\x0bcommand-ref\x03\0\xc1\x01\x03\0\x16hal:plugin/types@0.1.0\x05\
-\0\x02\x03\0\0\x0aattachment\x02\x03\0\0\x07project\x02\x03\0\0\x0ethread-summar\
-y\x02\x03\0\0\x0farchived-thread\x02\x03\0\0\x0bthread-info\x02\x03\0\0\x08item-\
-key\x02\x03\0\0\x04item\x02\x03\0\0\x0amodel-info\x02\x03\0\0\x0dslash-command\x02\
-\x03\0\0\x0fpermission-mode\x02\x03\0\0\x0dplugin-status\x02\x03\0\0\x0dplugin-u\
-pdate\x02\x03\0\0\x0bsurface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\0\x10setti\
-ngs-section\x02\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0\
-\0\x0cprocess-info\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-conf\
-ig-info\x02\x03\0\0\x09file-info\x02\x03\0\0\x09reference\x02\x03\0\0\x09placeme\
-nt\x02\x03\0\0\x0aview-entry\x02\x03\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog\
--item\x02\x03\0\0\x0dbackdrop-spec\x01B\x83\x02\x02\x03\x02\x01\x01\x04\0\x0aatt\
-achment\x03\0\0\x02\x03\x02\x01\x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\
-\x04\0\x0ethread-summary\x03\0\x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\
-\0\x06\x02\x03\x02\x01\x05\x04\0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\
-\0\x08item-key\x03\0\x0a\x02\x03\x02\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\
-\x01\x08\x04\0\x0amodel-info\x03\0\x0e\x02\x03\x02\x01\x09\x04\0\x0dslash-comman\
-d\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0fpermission-mode\x03\0\x12\x02\x03\x02\x01\
-\x0b\x04\0\x0dplugin-status\x03\0\x14\x02\x03\x02\x01\x0c\x04\0\x0dplugin-update\
-\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0bsurface-ref\x03\0\x18\x02\x03\x02\x01\x0e\
-\x04\0\x0bcommand-ref\x03\0\x1a\x02\x03\x02\x01\x0f\x04\0\x10settings-section\x03\
-\0\x1c\x02\x03\x02\x01\x10\x04\0\x0etoolchain-info\x03\0\x1e\x02\x03\x02\x01\x11\
-\x04\0\x0dspawn-options\x03\0\x20\x02\x03\x02\x01\x12\x04\0\x0cprocess-info\x03\0\
-\"\x02\x03\x02\x01\x13\x04\0\x13process-read-result\x03\0$\x02\x03\x02\x01\x14\x04\
-\0\x12claude-config-info\x03\0&\x02\x03\x02\x01\x15\x04\0\x09file-info\x03\0(\x02\
-\x03\x02\x01\x16\x04\0\x09reference\x03\0*\x02\x03\x02\x01\x17\x04\0\x09placemen\
-t\x03\0,\x02\x03\x02\x01\x18\x04\0\x0aview-entry\x03\0.\x02\x03\x02\x01\x19\x04\0\
-\x0dcatalog-entry\x03\00\x02\x03\x02\x01\x1a\x04\0\x0ccatalog-item\x03\02\x02\x03\
-\x02\x01\x1b\x04\0\x0dbackdrop-spec\x03\04\x01@\x01\x07messages\x01\0\x04\0\x03l\
-og\x016\x01p\x03\x01@\0\07\x04\0\x08projects\x018\x01p\x05\x01@\0\09\x04\0\x07th\
-reads\x01:\x01ks\x01@\0\0;\x04\0\x0dactive-thread\x01<\x01k\x09\x01@\x01\x02ids\0\
-=\x04\0\x06thread\x01>\x01p\x0b\x01@\x01\x06threads\0?\x04\0\x0cthread-items\x01\
-@\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xc1\0\x04\0\x0bthread-item\x01B\x01p\x0f\
-\x01@\0\0\xc3\0\x04\0\x06models\x01D\x04\0\x0bcli-version\x01<\x01p\x11\x01@\x01\
-\x03cwds\0\xc5\0\x04\0\x0eslash-commands\x01F\x01ps\x01@\x03\x03cwds\x05querys\x05\
-limity\0\xc7\0\x04\0\x0csearch-files\x01H\x01@\0\0w\x04\0\x03now\x01I\x01@\0\0z\x04\
-\0\x0autc-offset\x01J\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01K\x01@\x01\
-\x03cwd;\x01\0\x04\0\x0anew-thread\x01L\x04\0\x0fnew-pane-thread\x01L\x04\0\x0dd\
-elete-thread\x01K\x04\0\x0earchive-thread\x01K\x04\0\x10unarchive-thread\x01K\x01\
-p\x07\x01@\0\0\xcd\0\x04\0\x10archived-threads\x01N\x01@\0\x01\0\x04\0\x0bopen-f\
-older\x01O\x01p\x01\x01@\x03\x06threads\x04texts\x0battachments\xd0\0\x01\0\x04\0\
-\x04send\x01Q\x04\0\x0dqueue-message\x01Q\x01o\x02s\xd0\0\x01k\xd2\0\x01@\x02\x06\
-threads\x02idw\0\xd3\0\x04\0\x0funqueue-message\x01T\x01@\x01\x06threads\x01\0\x04\
-\0\x0bfork-thread\x01U\x04\0\x09interrupt\x01U\x01@\x02\x06threads\x05model;\x01\
-\0\x04\0\x09set-model\x01V\x01@\x02\x06threads\x06effort;\x01\0\x04\0\x0aset-eff\
-ort\x01W\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0drename-thread\x01X\x01@\x02\
-\x06threads\x04mode\x13\x01\0\x04\0\x08set-mode\x01Y\x01@\x04\x06threads\x07tool\
--ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-permission\x01Z\x01o\x02ss\
-\x01p\xdb\0\x01@\x03\x06threads\x07tool-ids\x07answers\xdc\0\x01\0\x04\0\x0fansw\
-er-question\x01]\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0ftoggle-expanded\x01\
-^\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-files\x01_\x01j\x01\x01\
-\x01s\x01@\x01\x04paths\0\xe0\0\x04\0\x11import-attachment\x01a\x04\0\x0bfocus-i\
-nput\x01K\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-input-text\x01b\x01@\x04\x02\
-ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-input-range\x01c\x01@\x01\x04\
-texts\x01\0\x04\0\x11copy-to-clipboard\x01d\x01@\x01\x03urls\x01\0\x04\0\x08open\
--url\x01e\x04\0\x0erequest-render\x01O\x01@\x02\x02msy\x05tokens\x01\0\x04\0\x09\
-set-timer\x01f\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0aopen-modal\x01g\x04\0\
-\x0bclose-modal\x01O\x01@\x02\x09reference+\x09placement-\x01\0\x04\0\x04open\x01\
-h\x01@\x01\x09reference+\x01\0\x04\0\x05close\x01i\x01p/\x01@\0\0\xea\0\x04\0\x05\
-views\x01k\x01kw\x01@\0\0\xec\0\x04\0\x0cfocused-view\x01m\x01@\x01\x04vieww\x01\
-\0\x04\0\x0afocus-view\x01n\x01p1\x01@\x01\x07entries\xef\0\x01\0\x04\0\x0fpubli\
-sh-catalog\x01p\x01p3\x01@\0\0\xf1\0\x04\0\x07catalog\x01r\x01@\x01\x03keys\x01\0\
-\x04\0\x05visit\x01s\x01@\0\0\xc7\0\x04\0\x06recent\x01t\x01@\0\0s\x04\0\x0ecurr\
-ent-layout\x01u\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01v\x01p\x19\x01@\
-\0\0\xf7\0\x04\0\x08surfaces\x01x\x01p\x1d\x01@\0\0\xf9\0\x04\0\x11settings-sect\
-ions\x01z\x01p\x1b\x01@\0\0\xfb\0\x04\0\x08commands\x01|\x04\0\x0brun-command\x01\
-K\x01p\x15\x01@\0\0\xfd\0\x04\0\x07plugins\x01~\x04\0\x0dreload-plugin\x01K\x01@\
-\x02\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\x7f\x04\0\x10cu\
-stomize-plugin\x01K\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-plugin\x01\x80\
-\x01\x04\0\x13merge-plugin-update\x01K\x04\0\x0creset-plugin\x01K\x01@\0\0\x1f\x04\
-\0\x09toolchain\x01\x81\x01\x04\0\x11install-toolchain\x01O\x04\0\x10remove-tool\
-chain\x01O\x01o\x02sy\x01p\x82\x01\x01@\x01\x09overrides\x83\x01\x01\0\x04\0\x09\
-set-theme\x01\x84\x01\x01@\0\0'\x04\0\x0dclaude-config\x01\x85\x01\x01j\0\x01s\x01\
-@\x01\x03dir;\0\x86\x01\x04\0\x15set-claude-config-dir\x01\x87\x01\x01@\0\0\x7f\x04\
-\0\x0fprompt-cache-1h\x01\x88\x01\x01@\x01\x02on\x7f\0\x86\x01\x04\0\x13set-prom\
-pt-cache-1h\x01\x89\x01\x01@\x01\x03keys\0;\x04\0\x06kv-get\x01\x8a\x01\x01@\x02\
-\x03keys\x05value;\x01\0\x04\0\x06kv-set\x01\x8b\x01\x04\0\x09state-get\x01\x8a\x01\
-\x04\0\x09state-set\x01\x8b\x01\x04\0\x0astate-keys\x01t\x01@\x02\x02ids\x04opts\
-!\0\x86\x01\x04\0\x0dprocess-spawn\x01\x8c\x01\x01p#\x01@\0\0\x8d\x01\x04\0\x09p\
-rocesses\x01\x8e\x01\x01k#\x01@\x01\x02ids\0\x8f\x01\x04\0\x07process\x01\x90\x01\
-\x01k%\x01@\x03\x02ids\x06offsetw\x09max-bytesy\0\x91\x01\x04\0\x0cprocess-read\x01\
-\x92\x01\x01p}\x01@\x02\x02ids\x04data\x93\x01\0\x86\x01\x04\0\x0dprocess-write\x01\
-\x94\x01\x04\0\x13process-close-stdin\x01K\x01@\x03\x02ids\x04rows{\x04cols{\x01\
-\0\x04\0\x0eprocess-resize\x01\x95\x01\x01kz\x01@\x02\x02ids\x06signal\x96\x01\x01\
-\0\x04\0\x0cprocess-kill\x01\x97\x01\x04\0\x0eprocess-forget\x01K\x01j\x01y\x01s\
-\x01@\x01\x04paths\0\x98\x01\x04\0\x09file-open\x01\x99\x01\x01k)\x01@\x01\x06ha\
-ndley\0\x9a\x01\x04\0\x04file\x01\x9b\x01\x01@\x04\x06handley\x05startw\x05count\
-y\x0emax-line-bytesy\0\xc7\0\x04\0\x0afile-lines\x01\x9c\x01\x01@\x02\x06handley\
-\x04linew\x01\0\x04\0\x10file-view-scroll\x01\x9d\x01\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\x9e\x01\x01k5\x01@\x02\x02ids\x04spec\x9f\x01\x01\
-\0\x04\0\x0dbackdrop-blur\x01\xa0\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blu\
-r\x01\xa1\x01\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xa2\x01\x03\0\x15\
-hal:plugin/host@0.1.0\x05\x1c\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\x1d\
-\x02\x03\0\0\x04node\x03\0\x04node\x03\0\x1f\x02\x03\0\0\x09view-info\x03\0\x09v\
-iew-info\x03\0!\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0#\x02\x03\0\0\x0a\
-host-event\x03\0\x0ahost-event\x03\0%\x04\07hal:plugin/plugin-with-all-of-its-ex\
-ports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\
-\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bi\
-ndgen-rust\x060.63.0";
+d\x03\0{\x01r\x04\x02ids\x04names\x06tokensw\x04kinds\x04\0\x0dcontext-slice\x03\
+\0}\x01p\xfe\0\x01p\xd4\0\x01r\x05\x06slices\xff\0\x0ctotal-tokensw\x0amax-token\
+sw\x0fauto-compact-at<\x0dmessage-parts\x80\x01\x04\0\x0dcontext-usage\x03\0\x81\
+\x01\x01m\x02\x08steering\x06queued\x04\0\x0eoutgoing-state\x03\0\x83\x01\x01r\x04\
+\x02idw\x04texts\x0battachmentsy\x05state\x84\x01\x04\0\x08outgoing\x03\0\x85\x01\
+\x01k\x82\x01\x01p\x86\x01\x01ky\x01r\x13\x02ids\x05title0\x03cwds\x06status\xf4\
+\0\x05model0\x0bmodel-labels\x0eresolved-model0\x06effort0\x0deffort-levels\x17\x04\
+mode\xf6\0\x0atotal-costu\x0fturn-elapsed-ms<\x07context\x87\x01\x0bneeds-input\x7f\
+\x0dplugin-source0\x0asession-id0\x06outbox\x88\x01\x10cache-expires-at<\x09cach\
+e-ttl\x89\x01\x04\0\x0bthread-info\x03\0\x8a\x01\x01r\x02\x02idw\x03revw\x04\0\x08\
+item-key\x03\0\x8c\x01\x01r\x02\x07contents\x08is-error\x7f\x04\0\x0btool-output\
+\x03\0\x8e\x01\x01m\x04\x04none\x07pending\x07allowed\x06denied\x04\0\x10permiss\
+ion-state\x03\0\x90\x01\x01m\x03\x07running\x04done\x06failed\x04\0\x0asub-statu\
+s\x03\0\x92\x01\x01r\x04\x02ids\x04names\x07summarys\x06status\x93\x01\x04\0\x08\
+sub-tool\x03\0\x94\x01\x01q\x02\x04text\x01s\0\x04tool\x01\x95\x01\0\x04\0\x08su\
+b-step\x03\0\x96\x01\x01k\x8f\x01\x01p\x97\x01\x01p\xd7\0\x01k\x9a\x01\x01r\x0b\x02\
+ids\x04names\x05inputs\x07summarys\x06output\x98\x01\x0apermission\x91\x01\x11pe\
+rmission-detail0\x10can-always-allow\x7f\x08subagent\x99\x01\x07answers\x9b\x01\x08\
+expanded\x7f\x04\0\x09tool-item\x03\0\x9c\x01\x01ku\x01r\x06\x08is-error\x7f\x07\
+subtypes\x07message0\x0bduration-ms<\x04cost\x9e\x01\x0doutput-tokens<\x04\0\x08\
+turn-end\x03\0\x9f\x01\x01o\x03s\x7f\x7f\x01q\x06\x04user\x01\xcf\0\0\x09assista\
+nt\x01\xd0\0\0\x08thinking\x01\xa1\x01\0\x04tool\x01\x9d\x01\0\x08turn-end\x01\xa0\
+\x01\0\x06notice\x01\xd0\0\0\x04\0\x04item\x03\0\xa2\x01\x01r\x04\x05values\x0cd\
+isplay-names\x0bdescriptions\x0deffort-levels\x17\x04\0\x0amodel-info\x03\0\xa4\x01\
+\x01r\x03\x04names\x0bdescriptions\x0dargument-hints\x04\0\x0dslash-command\x03\0\
+\xa6\x01\x01m\x04\x06loaded\x08building\x06failed\x08disabled\x04\0\x0cplugin-st\
+ate\x03\0\xa8\x01\x01r\x02\x09conflicts\x17\x0bbuild-error0\x04\0\x0dplugin-upda\
+te\x03\0\xaa\x01\x01k\xab\x01\x01r\x0c\x02ids\x04names\x0bdescriptions\x07versio\
+ns\x05state\xa9\x01\x05error0\x0ahas-source\x7f\x0asource-dir0\x07builtin\x7f\x0a\
+customized\x7f\x06paused\x7f\x06update\xac\x01\x04\0\x0dplugin-status\x03\0\xad\x01\
+\x01m\x04\x05ready\x07missing\x0ainstalling\x06failed\x04\0\x0ftoolchain-state\x03\
+\0\xaf\x01\x01r\x04\x05state\xb0\x01\x07managed\x7f\x07versions\x06details\x04\0\
+\x0etoolchain-info\x03\0\xb1\x01\x01k\xf6\0\x01r\x03\x05model0\x06effort0\x04mod\
+e\xb3\x01\x04\0\x0fthread-defaults\x03\0\xb4\x01\x01r\x04\x07currents\x06chosen0\
+\x0bdefault-dirs\x05found\x17\x04\0\x12claude-config-info\x03\0\xb6\x01\x01k\x04\
+\x01r\x05\x06radiusv\x03rim\xb8\x01\x06cutout0\x05title0\x05hints\x9a\x01\x04\0\x0d\
+backdrop-spec\x03\0\xb9\x01\x01o\x02{{\x01k\xbb\x01\x01r\x04\x07command\x17\x03c\
+wds\x03env\x9a\x01\x03pty\xbc\x01\x04\0\x0dspawn-options\x03\0\xbd\x01\x01r\x08\x02\
+ids\x07command\x17\x03cwds\x03pty\x7f\x07running\x7f\x09exit-code\xd5\0\x0aoutpu\
+t-lenw\x0astarted-atw\x04\0\x0cprocess-info\x03\0\xbf\x01\x01r\x05\x02ids\x05tit\
+les\x0bdescriptions\x09is-layout\x7f\x06window\xdc\0\x04\0\x0bsurface-ref\x03\0\xc1\
+\x01\x01r\x06\x02ids\x05titles\x05owners\x06single\x7f\x08defaults\x17\x04keys\x17\
+\x04\0\x0akeybinding\x03\0\xc3\x01\x01r\x05\x05panels\x05titles\x04icons\x0bplug\
+in-names\x05items\xe7\0\x04\0\x10settings-section\x03\0\xc5\x01\x01p}\x01r\x03\x04\
+data\xc7\x01\x05startw\x03endw\x04\0\x13process-read-result\x03\0\xc8\x01\x01r\x05\
+\x04names\x06is-dir\x7f\x04sizew\x08modifiedw\x07ignored\x7f\x04\0\x0cfolder-ent\
+ry\x03\0\xca\x01\x01r\x07\x04paths\x04sizew\x05linesw\x07indexedw\x04done\x7f\x06\
+binary\x7f\x05error0\x04\0\x09file-info\x03\0\xcc\x01\x01r\x04\x02ids\x05titles\x04\
+keys0\x0bplugin-names\x04\0\x0bcommand-ref\x03\0\xce\x01\x03\0\x16hal:plugin/typ\
+es@0.1.0\x05\0\x02\x03\0\0\x0aattachment\x02\x03\0\0\x07project\x02\x03\0\0\x0et\
+hread-summary\x02\x03\0\0\x0farchived-thread\x02\x03\0\0\x0bthread-info\x02\x03\0\
+\0\x08item-key\x02\x03\0\0\x04item\x02\x03\0\0\x0amodel-info\x02\x03\0\0\x0dslas\
+h-command\x02\x03\0\0\x0fpermission-mode\x02\x03\0\0\x0dplugin-status\x02\x03\0\0\
+\x0dplugin-update\x02\x03\0\0\x0bsurface-ref\x02\x03\0\0\x0bcommand-ref\x02\x03\0\
+\0\x10settings-section\x02\x03\0\0\x0dsettings-item\x02\x03\0\0\x0akeybinding\x02\
+\x03\0\0\x0etoolchain-info\x02\x03\0\0\x0dspawn-options\x02\x03\0\0\x0cprocess-i\
+nfo\x02\x03\0\0\x13process-read-result\x02\x03\0\0\x12claude-config-info\x02\x03\
+\0\0\x0fthread-defaults\x02\x03\0\0\x09file-info\x02\x03\0\0\x0cfolder-entry\x02\
+\x03\0\0\x09reference\x02\x03\0\0\x09placement\x02\x03\0\0\x0aview-entry\x02\x03\
+\0\0\x0dcatalog-entry\x02\x03\0\0\x0ccatalog-item\x02\x03\0\0\x0dbackdrop-spec\x01\
+B\x9d\x02\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
+\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\
+\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0b\
+thread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\
+\x01\x07\x04\0\x04item\x03\0\x0c\x02\x03\x02\x01\x08\x04\0\x0amodel-info\x03\0\x0e\
+\x02\x03\x02\x01\x09\x04\0\x0dslash-command\x03\0\x10\x02\x03\x02\x01\x0a\x04\0\x0f\
+permission-mode\x03\0\x12\x02\x03\x02\x01\x0b\x04\0\x0dplugin-status\x03\0\x14\x02\
+\x03\x02\x01\x0c\x04\0\x0dplugin-update\x03\0\x16\x02\x03\x02\x01\x0d\x04\0\x0bs\
+urface-ref\x03\0\x18\x02\x03\x02\x01\x0e\x04\0\x0bcommand-ref\x03\0\x1a\x02\x03\x02\
+\x01\x0f\x04\0\x10settings-section\x03\0\x1c\x02\x03\x02\x01\x10\x04\0\x0dsettin\
+gs-item\x03\0\x1e\x02\x03\x02\x01\x11\x04\0\x0akeybinding\x03\0\x20\x02\x03\x02\x01\
+\x12\x04\0\x0etoolchain-info\x03\0\"\x02\x03\x02\x01\x13\x04\0\x0dspawn-options\x03\
+\0$\x02\x03\x02\x01\x14\x04\0\x0cprocess-info\x03\0&\x02\x03\x02\x01\x15\x04\0\x13\
+process-read-result\x03\0(\x02\x03\x02\x01\x16\x04\0\x12claude-config-info\x03\0\
+*\x02\x03\x02\x01\x17\x04\0\x0fthread-defaults\x03\0,\x02\x03\x02\x01\x18\x04\0\x09\
+file-info\x03\0.\x02\x03\x02\x01\x19\x04\0\x0cfolder-entry\x03\00\x02\x03\x02\x01\
+\x1a\x04\0\x09reference\x03\02\x02\x03\x02\x01\x1b\x04\0\x09placement\x03\04\x02\
+\x03\x02\x01\x1c\x04\0\x0aview-entry\x03\06\x02\x03\x02\x01\x1d\x04\0\x0dcatalog\
+-entry\x03\08\x02\x03\x02\x01\x1e\x04\0\x0ccatalog-item\x03\0:\x02\x03\x02\x01\x1f\
+\x04\0\x0dbackdrop-spec\x03\0<\x01@\x01\x07messages\x01\0\x04\0\x03log\x01>\x01p\
+\x03\x01@\0\0?\x04\0\x08projects\x01@\x01p\x05\x01@\0\0\xc1\0\x04\0\x07threads\x01\
+B\x01ks\x01@\0\0\xc3\0\x04\0\x0dactive-thread\x01D\x01k\x09\x01@\x01\x02ids\0\xc5\
+\0\x04\0\x06thread\x01F\x01p\x0b\x01@\x01\x06threads\0\xc7\0\x04\0\x0cthread-ite\
+ms\x01H\x01k\x0d\x01@\x02\x06threads\x04itemw\0\xc9\0\x04\0\x0bthread-item\x01J\x01\
+p\x0f\x01@\0\0\xcb\0\x04\0\x06models\x01L\x04\0\x0bcli-version\x01D\x01p\x11\x01\
+@\x01\x03cwds\0\xcd\0\x04\0\x0eslash-commands\x01N\x01ps\x01@\x03\x03cwds\x05que\
+rys\x05limity\0\xcf\0\x04\0\x0csearch-files\x01P\x01@\0\0w\x04\0\x03now\x01Q\x01\
+@\0\0z\x04\0\x0autc-offset\x01R\x01@\x01\x02ids\x01\0\x04\0\x0dselect-thread\x01\
+S\x01@\x01\x03cwd\xc3\0\x01\0\x04\0\x0anew-thread\x01T\x04\0\x0fnew-pane-thread\x01\
+T\x04\0\x0ddelete-thread\x01S\x04\0\x0earchive-thread\x01S\x04\0\x10unarchive-th\
+read\x01S\x01p\x07\x01@\0\0\xd5\0\x04\0\x10archived-threads\x01V\x01@\0\x01\0\x04\
+\0\x0bopen-folder\x01W\x01p\x01\x01@\x03\x06threads\x04texts\x0battachments\xd8\0\
+\x01\0\x04\0\x04send\x01Y\x04\0\x0dqueue-message\x01Y\x01o\x02s\xd8\0\x01k\xda\0\
+\x01@\x02\x06threads\x02idw\0\xdb\0\x04\0\x0funqueue-message\x01\\\x01@\x01\x06t\
+hreads\x01\0\x04\0\x0bfork-thread\x01]\x04\0\x09interrupt\x01]\x01@\x02\x06threa\
+ds\x05model\xc3\0\x01\0\x04\0\x09set-model\x01^\x01@\x02\x06threads\x06effort\xc3\
+\0\x01\0\x04\0\x0aset-effort\x01_\x01@\x02\x06threads\x05titles\x01\0\x04\0\x0dr\
+ename-thread\x01`\x01@\x02\x06threads\x04mode\x13\x01\0\x04\0\x08set-mode\x01a\x01\
+@\x04\x06threads\x07tool-ids\x05allow\x7f\x06always\x7f\x01\0\x04\0\x11answer-pe\
+rmission\x01b\x01o\x02ss\x01p\xe3\0\x01@\x03\x06threads\x07tool-ids\x07answers\xe4\
+\0\x01\0\x04\0\x0fanswer-question\x01e\x01@\x02\x06threads\x04itemw\x01\0\x04\0\x0f\
+toggle-expanded\x01f\x01@\x02\x05tokens\x0bimages-only\x7f\x01\0\x04\0\x0apick-f\
+iles\x01g\x01j\x01\x01\x01s\x01@\x01\x04paths\0\xe8\0\x04\0\x11import-attachment\
+\x01i\x04\0\x0bfocus-input\x01S\x01@\x02\x02ids\x04texts\x01\0\x04\0\x0eset-inpu\
+t-text\x01j\x01@\x04\x02ids\x05starty\x03endy\x04texts\x01\0\x04\0\x13replace-in\
+put-range\x01k\x01@\x01\x04texts\x01\0\x04\0\x11copy-to-clipboard\x01l\x01@\x01\x03\
+urls\x01\0\x04\0\x08open-url\x01m\x04\0\x0erequest-render\x01W\x01@\x02\x02msy\x05\
+tokens\x01\0\x04\0\x09set-timer\x01n\x01@\x02\x05panels\x05propss\x01\0\x04\0\x0a\
+open-modal\x01o\x04\0\x0bclose-modal\x01W\x01@\x02\x09reference3\x09placement5\x01\
+\0\x04\0\x04open\x01p\x01@\x01\x09reference3\x01\0\x04\0\x05close\x01q\x01p7\x01\
+@\0\0\xf2\0\x04\0\x05views\x01s\x01kw\x01@\0\0\xf4\0\x04\0\x0cfocused-view\x01u\x01\
+@\x01\x04vieww\x01\0\x04\0\x0afocus-view\x01v\x01p9\x01@\x01\x07entries\xf7\0\x01\
+\0\x04\0\x0fpublish-catalog\x01x\x01p;\x01@\0\0\xf9\0\x04\0\x07catalog\x01z\x01@\
+\x01\x03keys\x01\0\x04\0\x05visit\x01{\x01@\0\0\xcf\0\x04\0\x06recent\x01|\x01@\0\
+\0s\x04\0\x0ecurrent-layout\x01}\x01@\x01\x06layouts\x01\0\x04\0\x0aset-layout\x01\
+~\x01p\x19\x01@\0\0\xff\0\x04\0\x08surfaces\x01\x80\x01\x01p\x1d\x01@\0\0\x81\x01\
+\x04\0\x11settings-sections\x01\x82\x01\x01p!\x01@\0\0\x83\x01\x04\0\x0bkeybindi\
+ngs\x01\x84\x01\x01k\xcf\0\x01j\0\x01s\x01@\x02\x02ids\x04keys\x85\x01\0\x86\x01\
+\x04\0\x0eset-keybinding\x01\x87\x01\x01@\x01\x04names\0\xcf\0\x04\0\x08keys-for\
+\x01\x88\x01\x01@\x01\x02on\x7f\x01\0\x04\0\x0ccapture-keys\x01\x89\x01\x01p\x1b\
+\x01@\0\0\x8a\x01\x04\0\x08commands\x01\x8b\x01\x04\0\x0brun-command\x01S\x01p\x15\
+\x01@\0\0\x8c\x01\x04\0\x07plugins\x01\x8d\x01\x04\0\x0dreload-plugin\x01S\x01@\x02\
+\x02ids\x07enabled\x7f\x01\0\x04\0\x12set-plugin-enabled\x01\x8e\x01\x04\0\x10cu\
+stomize-plugin\x01S\x01@\x02\x04names\x04ideas\x01\0\x04\0\x0dcreate-plugin\x01\x8f\
+\x01\x04\0\x13merge-plugin-update\x01S\x04\0\x0creset-plugin\x01S\x01@\0\0#\x04\0\
+\x09toolchain\x01\x90\x01\x04\0\x11install-toolchain\x01W\x04\0\x10remove-toolch\
+ain\x01W\x01o\x02sy\x01p\x91\x01\x01@\x01\x09overrides\x92\x01\x01\0\x04\0\x09se\
+t-theme\x01\x93\x01\x01@\0\0+\x04\0\x0dclaude-config\x01\x94\x01\x01@\x01\x03dir\
+\xc3\0\0\x86\x01\x04\0\x15set-claude-config-dir\x01\x95\x01\x01@\0\0\x7f\x04\0\x0f\
+prompt-cache-1h\x01\x96\x01\x01@\x01\x02on\x7f\0\x86\x01\x04\0\x13set-prompt-cac\
+he-1h\x01\x97\x01\x01@\0\0-\x04\0\x13new-thread-defaults\x01\x98\x01\x01@\x01\x08\
+defaults-\0\x86\x01\x04\0\x17set-new-thread-defaults\x01\x99\x01\x01@\x01\x03key\
+s\0\xc3\0\x04\0\x06kv-get\x01\x9a\x01\x01@\x02\x03keys\x05value\xc3\0\x01\0\x04\0\
+\x06kv-set\x01\x9b\x01\x04\0\x09state-get\x01\x9a\x01\x04\0\x09state-set\x01\x9b\
+\x01\x04\0\x0astate-keys\x01|\x01@\x02\x02ids\x04opts%\0\x86\x01\x04\0\x0dproces\
+s-spawn\x01\x9c\x01\x01p'\x01@\0\0\x9d\x01\x04\0\x09processes\x01\x9e\x01\x01k'\x01\
+@\x01\x02ids\0\x9f\x01\x04\0\x07process\x01\xa0\x01\x01k)\x01@\x03\x02ids\x06off\
+setw\x09max-bytesy\0\xa1\x01\x04\0\x0cprocess-read\x01\xa2\x01\x01p}\x01@\x02\x02\
+ids\x04data\xa3\x01\0\x86\x01\x04\0\x0dprocess-write\x01\xa4\x01\x04\0\x13proces\
+s-close-stdin\x01S\x01@\x03\x02ids\x04rows{\x04cols{\x01\0\x04\0\x0eprocess-resi\
+ze\x01\xa5\x01\x01kz\x01@\x02\x02ids\x06signal\xa6\x01\x01\0\x04\0\x0cprocess-ki\
+ll\x01\xa7\x01\x04\0\x0eprocess-forget\x01S\x01p1\x01j\x01\xa8\x01\x01s\x01@\x01\
+\x04paths\0\xa9\x01\x04\0\x0bread-folder\x01\xaa\x01\x01j\x01y\x01s\x01@\x01\x04\
+paths\0\xab\x01\x04\0\x09file-open\x01\xac\x01\x01k/\x01@\x01\x06handley\0\xad\x01\
+\x04\0\x04file\x01\xae\x01\x01@\x04\x06handley\x05startw\x05county\x0emax-line-b\
+ytesy\0\xcf\0\x04\0\x0afile-lines\x01\xaf\x01\x01@\x02\x06handley\x04linew\x01\0\
+\x04\0\x10file-view-scroll\x01\xb0\x01\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0f\
+scroll-to-child\x01\xb1\x01\x01k=\x01@\x02\x02ids\x04spec\xb2\x01\x01\0\x04\0\x0d\
+backdrop-blur\x01\xb3\x01\x01@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\xb4\x01\
+\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xb5\x01\x03\0\x15hal:plugin/h\
+ost@0.1.0\x05\x20\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0!\x02\x03\0\0\x04\
+node\x03\0\x04node\x03\0#\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0%\x02\
+\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0'\x02\x03\0\0\x0ahost-event\x03\0\x0a\
+host-event\x03\0)\x04\07hal:plugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\
+\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\
+\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

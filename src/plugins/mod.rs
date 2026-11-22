@@ -21,6 +21,7 @@ pub mod config;
 pub mod drive;
 mod host_api;
 pub mod inputs;
+pub mod keys;
 pub mod manager;
 pub mod recent;
 pub mod registry;
@@ -53,13 +54,25 @@ pub struct RunPluginCommand {
 
 pub fn bind_base_keys(cx: &mut App) {
     text_input::bind_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-alt-r", ReloadPlugins, None),
-        KeyBinding::new("cmd-alt-shift-r", RestartInPlace, None),
-        // Copies the selection of whichever plugin view has focus.
-        KeyBinding::new("cmd-c", text_input::Copy, Some("PluginView")),
-    ]);
+    // Copies the selection of whichever plugin view has focus.
+    cx.bind_keys([KeyBinding::new("cmd-c", text_input::Copy, Some("PluginView"))]);
+    // The app's own keys, as the user bound them (Settings → Keybindings).
+    let config = cx.try_global::<config::UiConfig>().cloned().unwrap_or_default();
+    let mut bindings = Vec::new();
+    for (id, _, default) in keys::HOST_KEYS {
+        for k in keys::effective(id, &[default.to_owned()], &config) {
+            let k = registry::intern(&k);
+            if k.split_whitespace().any(|s| gpui::Keystroke::parse(s).is_err()) {
+                continue;
+            }
+            bindings.push(match id {
+                "hal/quit" => KeyBinding::new(k, Quit, None),
+                "hal/reload-plugins" => KeyBinding::new(k, ReloadPlugins, None),
+                _ => KeyBinding::new(k, RestartInPlace, None),
+            });
+        }
+    }
+    cx.bind_keys(bindings);
 }
 
 /// Set up the plugin host and start loading plugins. Call after the app
@@ -86,7 +99,9 @@ pub fn init(cx: &mut App) {
     // key bindings see them.
     cx.intercept_keystrokes(|event, window, cx| {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
-        if inputs::intercept(&keys, window, cx) {
+        // Settings recording a shortcut gets the keystroke first; it then
+        // does nothing else.
+        if keys::captured(&keys, cx) || inputs::intercept(&keys, window, cx) {
             cx.stop_propagation();
         } else if keys == "escape" && root::modal_open(cx) {
             // Esc closes the modal (Plugins, ⌘K…) before any plugin's

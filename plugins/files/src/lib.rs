@@ -1,9 +1,12 @@
 //! Files: the project of the thread you're in, as a folder tree.
 //!
-//! Plugins can't read the disk, so the tree is built from the host's project
-//! file index (`host::search_files` with an empty query): every file that
-//! isn't gitignored, up to 30,000. Folders come from the file paths, so empty
-//! folders and ignored files don't show.
+//! The tree is listed with `host::read_folder` (the root and each expanded
+//! folder), which needs the "read-files" capability: the user is asked the
+//! first time. Entries git ignores are hidden unless Settings → Files says to
+//! show them (then they're dimmed). Until reading is allowed, the tree is
+//! built from the host's project file index instead (`host::search_files`
+//! with an empty query: files that aren't ignored, up to 30,000), which also
+//! serves the filter.
 //!
 //! The host re-indexes a project when someone asks and the index is older
 //! than 15 s. While the panel is on screen it asks every few seconds: a timer
@@ -42,6 +45,8 @@ const REFRESH_SECS: u64 = 3;
 const TICK_MS: u32 = 2_000;
 /// While an open file or the project is still being indexed.
 const FAST_TICK_MS: u32 = 250;
+/// Setting (`host::kv_*`): show entries git ignores.
+const SHOW_IGNORED_KEY: &str = "show-ignored";
 const ROW_H: f32 = 24.;
 const INDENT: f32 = 14.;
 
@@ -62,12 +67,14 @@ struct View {
 }
 persist!(View { pinned, expanded, selected, open, handle, split });
 
-/// A folder built from the index: subfolders and file names, each sorted
-/// case-insensitively.
-#[derive(Default)]
+/// A folder, listed or built from the index: subfolders and file names,
+/// each sorted case-insensitively. Unexpanded listed folders are empty.
+#[derive(Default, PartialEq)]
 struct Dir {
     dirs: Vec<(String, Dir)>,
     files: Vec<String>,
+    /// Names (of either) that git ignores, shown dimmed.
+    ignored: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -81,6 +88,12 @@ struct Files {
     files: Vec<String>,
     fingerprint: u64,
     tree: Dir,
+    /// The tree came from `read_folder` (else from the index).
+    listed: bool,
+    /// List the tree again at the next fetch even if the index didn't change.
+    relist: bool,
+    /// Setting: show entries git ignores.
+    show_ignored: bool,
     /// Keys of the rows on screen (see `render_item`).
     rows: Vec<String>,
     rows_dirty: bool,
@@ -122,6 +135,8 @@ impl Plugin for Files {
             .description("The project's files as a folder tree, with a viewer for files of any size")
             .panel("files", "Files")
             .panel("file", "File")
+            .settings("settings", "Files", "folder")
+            .setting("show-ignored", "Ignored files", "gitignore hidden build target node_modules show")
             .viewer(Ref::FILE, "file")
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
@@ -136,6 +151,7 @@ impl Plugin for Files {
             self.view = view;
         }
         self.panes = session::load(PANES_KEY).unwrap_or_default();
+        self.show_ignored = host::kv_get(SHOW_IGNORED_KEY).is_some();
         // Tell this instance's timers apart from any a previous build left armed.
         self.timer_seq = host::now() * 1000;
     }
@@ -145,8 +161,10 @@ impl Plugin for Files {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        if view.surface == "file" {
-            return self.file_pane(view);
+        match view.surface.as_str() {
+            "file" => return self.file_pane(view),
+            "settings" => return self.settings(highlighted_setting(view).as_deref()),
+            _ => {}
         }
         self.sync();
         self.sync_file();
@@ -187,6 +205,7 @@ impl Plugin for Files {
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_click(action(if row.dir { "toggle-dir" } else { "open-file" }, row.path))
             .on_right_click(action("menu", row.path))
+            .when(row.ignored, |d| d.opacity(0.55))
             .tooltip(row.path.to_owned());
         // Drag a file onto a pane to open it there.
         if !row.dir
@@ -233,9 +252,16 @@ impl Plugin for Files {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             // Claude just finished changing things: look again soon.
-            HostEvent::TurnFinished(_) => self.fetched_at = 0,
+            HostEvent::TurnFinished(_) => {
+                self.fetched_at = 0;
+                self.relist = true;
+            }
             // Maybe the user answered the "read files" question: try again.
-            HostEvent::PluginsChanged => self.waiting = false,
+            HostEvent::PluginsChanged => {
+                self.waiting = false;
+                self.fetched_at = 0;
+                self.relist = true;
+            }
             HostEvent::ViewsChanged => self.close_unshown(),
             _ => {}
         }
@@ -310,7 +336,14 @@ impl Files {
                 {
                     expanded.insert(arg.to_owned());
                 }
+                // A folder just opened needs listing.
+                self.list_tree();
                 self.select(Some(arg.to_owned()));
+            }
+            "show-ignored" => {
+                self.show_ignored = arg == "on";
+                host::kv_set(SHOW_IGNORED_KEY, self.show_ignored.then_some("on"));
+                self.list_tree();
             }
             "select" => {
                 self.menu = None;
@@ -380,7 +413,10 @@ impl Files {
                 }
                 self.save_view();
             }
-            "refresh" => self.fetch(),
+            "refresh" => {
+                self.relist = true;
+                self.fetch();
+            }
             "open-current" => {
                 if let Some(path) = self.view.open.clone().and_then(|rel| self.absolute(&rel)) {
                     host::open_url(&file_url(&path));
@@ -415,6 +451,7 @@ impl Files {
             self.files.clear();
             self.fingerprint = 0;
             self.tree = Dir::default();
+            self.listed = false;
             self.matches.clear();
             self.fetches = 0;
             self.menu = None;
@@ -448,15 +485,107 @@ impl Files {
         self.fetches = self.fetches.saturating_add(1);
         let files = host::search_files(&root, "", MAX_FILES);
         let fingerprint = fingerprint(&files);
-        if fingerprint != self.fingerprint || files.len() != self.files.len() {
+        // Listing reads the disk on the main thread, so the timer re-lists
+        // only when the index saw files come or go (and on the first fetch).
+        // Expanding a folder, Refresh and a finished turn list right away.
+        let changed = fingerprint != self.fingerprint || files.len() != self.files.len();
+        if changed {
             self.fingerprint = fingerprint;
-            self.tree = Dir::build(&files);
+            if !self.listed {
+                self.tree = Dir::build(&files);
+            }
             self.files = files;
             self.rows_dirty = true;
+        }
+        if changed || !self.listed || self.relist {
+            self.relist = false;
+            self.list_tree();
         }
         if !self.filter.is_empty() {
             self.refresh_matches();
         }
+    }
+
+    /// List the tree with `read_folder`: the root and every expanded folder.
+    /// While reading isn't allowed (asked, or declined) the index's tree stays.
+    fn list_tree(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        if self.waiting || self.declined {
+            return;
+        }
+        let empty = BTreeSet::new();
+        let expanded = self.view.expanded.get(&root).unwrap_or(&empty);
+        match list_dir(&root, "", expanded, self.show_ignored) {
+            Ok(tree) => {
+                if !self.listed || tree != self.tree {
+                    self.tree = tree;
+                    self.listed = true;
+                    self.rows_dirty = true;
+                }
+            }
+            Err(err) => {
+                if err.contains("Waiting for the user") {
+                    self.waiting = true;
+                } else if err.contains("declined") {
+                    self.declined = true;
+                }
+                if self.listed {
+                    self.listed = false;
+                    self.tree = Dir::build(&self.files);
+                    self.rows_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Settings → Files.
+    fn settings(&self, hl: Option<&str>) -> El {
+        let option = |label: &str, on: bool, value: &str| {
+            div()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(10.)
+                .py(8.)
+                .rounded(8.)
+                .border_1()
+                .border_color(if on { "accent" } else { "border" })
+                .when(on, |d| d.bg("accent-soft"))
+                .hover(|s| s.bg("surface-hover"))
+                .on_click(action("show-ignored", value))
+                .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+                .child(text(label.to_owned()).text_sm())
+        };
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Ignored files", hl == Some("show-ignored")))
+            .child(
+                text(
+                    "Files and folders git ignores (build output, dependencies, .env…). Shown \
+                     dimmed when on. The filter only finds files git doesn't ignore.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(option("Hide", !self.show_ignored, "off"))
+                    .child(option("Show", self.show_ignored, "on")),
+            )
+            .when(self.declined, |d| {
+                d.child(
+                    text("Files isn't allowed to read files, so the tree comes from the project index, without ignored files.")
+                        .text_xs()
+                        .text_color("warning"),
+                )
+            })
     }
 
     fn set_filter(&mut self, text: String) {
@@ -631,6 +760,7 @@ impl Files {
                 let row = Row {
                     flat: true,
                     dir: false,
+                    ignored: false,
                     expanded: false,
                     selected: selected == Some(path.as_str()),
                     menu: menu == Some(path.as_str()),
@@ -658,7 +788,7 @@ impl Files {
     fn tree_column(&self) -> El {
         let body = match &self.root {
             None => empty_state("Open a thread to see its project's files.", true),
-            Some(_) if self.files.is_empty() => {
+            Some(_) if self.files.is_empty() && !self.listed => {
                 let indexing = self.fetches < 40;
                 empty_state(if indexing { "Indexing…" } else { "No files here." }, false)
             }
@@ -1066,6 +1196,35 @@ impl Dir {
     }
 }
 
+/// List `rel` under `root` with `read_folder`, and every expanded folder in
+/// it. Ignored entries are left out unless `show_ignored`; `.git` always is.
+fn list_dir(root: &str, rel: &str, expanded: &BTreeSet<String>, show_ignored: bool) -> Result<Dir, String> {
+    let root_trimmed = root.trim_end_matches('/');
+    let abs = if rel.is_empty() { root_trimmed.to_owned() } else { format!("{root_trimmed}/{rel}") };
+    let mut dir = Dir::default();
+    for entry in host::read_folder(&abs)? {
+        if entry.name == ".git" || (entry.ignored && !show_ignored) {
+            continue;
+        }
+        if entry.ignored {
+            dir.ignored.insert(entry.name.clone());
+        }
+        let path = if rel.is_empty() { entry.name.clone() } else { format!("{rel}/{}", entry.name) };
+        if entry.is_dir {
+            // A folder that can't be read (permissions) just shows empty.
+            let sub = if expanded.contains(&path) {
+                list_dir(root, &path, expanded, show_ignored).unwrap_or_default()
+            } else {
+                Dir::default()
+            };
+            dir.dirs.push((entry.name, sub));
+        } else {
+            dir.files.push(entry.name);
+        }
+    }
+    Ok(dir)
+}
+
 /// Append the keys of `dir`'s visible rows: folders first, then files.
 fn flatten(
     dir: &Dir,
@@ -1084,6 +1243,7 @@ fn flatten(
             Row {
                 flat: false,
                 dir: true,
+                ignored: dir.ignored.contains(name),
                 expanded: open,
                 selected: selected == Some(path.as_str()),
                 menu: menu == Some(path.as_str()),
@@ -1102,6 +1262,7 @@ fn flatten(
             Row {
                 flat: false,
                 dir: false,
+                ignored: dir.ignored.contains(name),
                 expanded: false,
                 selected: selected == Some(path.as_str()),
                 menu: menu == Some(path.as_str()),
@@ -1119,6 +1280,8 @@ struct Row<'a> {
     /// A filter match (shown flat, with its folder) rather than a tree row.
     flat: bool,
     dir: bool,
+    /// Git ignores it (shown dimmed).
+    ignored: bool,
     expanded: bool,
     selected: bool,
     menu: bool,
@@ -1131,9 +1294,10 @@ impl<'a> Row<'a> {
     fn key(&self) -> String {
         let flag = |on: bool, c: char| if on { c } else { '.' };
         format!(
-            "{}{}{}{}{}|{}|{}",
+            "{}{}{}{}{}{}|{}|{}",
             flag(self.flat, 'm'),
             flag(self.dir, 'd'),
+            flag(self.ignored, 'i'),
             flag(self.expanded, '+'),
             flag(self.selected, '*'),
             flag(self.menu, '!'),
@@ -1147,15 +1311,16 @@ impl<'a> Row<'a> {
         let flags = parts.next()?.as_bytes();
         let depth = parts.next()?.parse().ok()?;
         let path = parts.next()?;
-        if flags.len() != 5 {
+        if flags.len() != 6 {
             return None;
         }
         Some(Row {
             flat: flags[0] == b'm',
             dir: flags[1] == b'd',
-            expanded: flags[2] == b'+',
-            selected: flags[3] == b'*',
-            menu: flags[4] == b'!',
+            ignored: flags[2] == b'i',
+            expanded: flags[3] == b'+',
+            selected: flags[4] == b'*',
+            menu: flags[5] == b'!',
             depth,
             path,
         })
@@ -1311,29 +1476,29 @@ mod tests {
         let tree = Dir::build(&paths(&["b.txt", "src/lib.rs", "README.md", "src/a/x.rs", "Docs/y.md", "a.txt"]));
         assert_eq!(
             visible(&tree, &[]),
-            [".d...|0|Docs", ".d...|0|src", ".....|0|a.txt", ".....|0|b.txt", ".....|0|README.md"]
+            [".d....|0|Docs", ".d....|0|src", "......|0|a.txt", "......|0|b.txt", "......|0|README.md"]
         );
         assert_eq!(
             visible(&tree, &["src", "src/a"]),
             [
-                ".d...|0|Docs",
-                ".d+..|0|src",
-                ".d+..|1|src/a",
-                ".....|2|src/a/x.rs",
-                "...*.|1|src/lib.rs",
-                ".....|0|a.txt",
-                ".....|0|b.txt",
-                ".....|0|README.md",
+                ".d....|0|Docs",
+                ".d.+..|0|src",
+                ".d.+..|1|src/a",
+                "......|2|src/a/x.rs",
+                "....*.|1|src/lib.rs",
+                "......|0|a.txt",
+                "......|0|b.txt",
+                "......|0|README.md",
             ]
         );
     }
 
     #[test]
     fn row_keys_round_trip() {
-        let row = Row { flat: true, dir: false, expanded: false, selected: true, menu: true, depth: 3, path: "a|b/c" };
+        let row = Row { flat: true, dir: false, ignored: true, expanded: false, selected: true, menu: true, depth: 3, path: "a|b/c" };
         let key = row.key();
         let back = Row::parse(&key).unwrap();
-        assert!(back.flat && !back.dir && !back.expanded && back.selected && back.menu);
+        assert!(back.flat && !back.dir && back.ignored && !back.expanded && back.selected && back.menu);
         assert_eq!((back.depth, back.path), (3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
     }

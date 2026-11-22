@@ -79,8 +79,11 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   project and Claude loads the skill, which explains the SDK, the reload loop, and the `hal`
   command. The app writes the skill at launch with this install's real paths.
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
-  `.settings(panel, title, icon)` puts that panel in Settings. Built in: **Appearance** (themes,
-  see-through, blur), **Claude**, **Plugins** and **Layout**.
+  `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
+  keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
+  see-through, blur), **Claude** (config folder, prompt cache), **Composer** (model, effort and
+  permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
+  files), **Plugins** and **Layout**.
 - **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors.
   **Customize** opens a Claude thread on that plugin's source. When running from this repo,
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
@@ -222,7 +225,9 @@ included) in `target/release/`:
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
 `⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
-Plugins can rebind or add any of these.
+Change any of them, the composer's send/queue/newline keys included, in **Settings →
+Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
+saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.
 
 ## Layout
 

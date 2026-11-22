@@ -18,6 +18,8 @@ struct Manager {
     confirm_reset: Option<String>,
     name: String,
     idea: String,
+    /// The Plugins section view that last took Settings' `setting` prop.
+    took_prop: Option<u64>,
 }
 persist!(Manager { creating, name, idea });
 
@@ -26,7 +28,12 @@ impl Plugin for Manager {
         manifest("hal.plugins", "Plugins")
             .description("Manage, customize and create plugins; arrange the window")
             .settings("plugins", "Plugins", "puzzle")
+            .setting("installed", "Installed plugins", "customize reload turn off disable reset update merge")
+            .setting("new", "New plugin", "create build idea scaffold")
+            .setting("toolchain", "Plugin toolchain", "rust wasm install remove compiler")
             .settings("layout", "Layout", "layout")
+            .setting("layout", "Window layout", "tiling switch")
+            .setting("panels", "Panels", "open in a pane sidebar terminal files")
             .command("open", "Plugins…", None)
             .command("new", "New plugin…", None)
             .build()
@@ -43,8 +50,19 @@ impl Plugin for Manager {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        let hl = highlighted_setting(view);
+        // Search opened Plugins at "New plugin" (or the list): show it, once
+        // per view so "All plugins" still works.
+        if view.surface == "plugins" && self.took_prop != Some(view.id) {
+            self.took_prop = Some(view.id);
+            match hl.as_deref() {
+                Some("new") => self.creating = true,
+                Some(_) => self.creating = false,
+                None => {}
+            }
+        }
         let body = match view.surface.as_str() {
-            "layout" => self.layout_tab(),
+            "layout" => self.layout_tab(hl.as_deref()),
             _ if self.creating => self.create_tab(),
             _ => self.plugins_tab(),
         };
@@ -306,7 +324,7 @@ impl Manager {
         col
     }
 
-    fn layout_tab(&self) -> El {
+    fn layout_tab(&self, hl: Option<&str>) -> El {
         let surfaces = host::surfaces();
         let current = host::current_layout();
         let layouts = surfaces.iter().filter(|s| s.is_layout).map(|s| {
@@ -363,9 +381,9 @@ impl Manager {
         div()
             .flex_col()
             .gap(14.)
-            .child(section("Layout"))
+            .child(settings_heading("Layout", hl == Some("layout")))
             .child(div().flex_col().gap(6.).children(layouts))
-            .child(section("Panels"))
+            .child(settings_heading("Panels", hl == Some("panels")))
             .child(
                 text("Any plugin's panel can go in a pane. You can also pick one from a pane's menu or ⌘K.")
                     .text_xs()
