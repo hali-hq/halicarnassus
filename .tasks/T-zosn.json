@@ -15,6 +15,12 @@
         "files/T-zosn/1795313779-8321-2.png"
       ],
       "text": "Another common shape (screenshot): Claude aliases the binary to a shell variable first, e.g. `H=/Applications/Halicarnassus.app/Contents/MacOS/hal; $H thread new --help 2>&1 | head`, then chains several calls with `&&` / `;` (`$H thread archive d7faea42 && $H …`). Detection has to cover at least:\n\n- the full path: `/Applications/Halicarnassus.app/Contents/MacOS/hal …`\n- bare `hal …` (if on PATH)\n- a variable alias: `X=<path to hal>; $X …` / `\"$X\" …` / `${X} …`\n- several hal calls in one command, joined by `;`, `&&`, `||`, or pipes, possibly mixed with non-hal commands (`ls`, `grep`, `head`)\n- `2>&1`, `| head`, `| grep` and similar plumbing around the call, which should be hidden or shown as secondary\n\nFor commands with several hal calls, consider one row listing each call (e.g. **Thread · archive d7faea42**, **Thread · …**) instead of picking only the first. Rather than regex on the raw string, parse the command into simple commands (handle quoting and assignments) and resolve variables that were assigned to the hal path earlier in the same command."
+    },
+    {
+      "at": 1795368435,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as b49f801. Threads in the app get one MCP tool, hal {args: [string]}, served by 'hal mcp' (stdio, same client path as the CLI incl. reconnect) and added to every session with --mcp-config; Claude Code defers its schema (checked: one line of context until used). Per-command rules (hal(thread send), Bash(hal …) twins) enforced by a PreToolUse hook and by the app itself for denies; the skill teaches the tool; the conversation draws calls as rows like 'Tasks · list', 'Thread · send d7faea42'. Built by b4b9e261; independently reviewed by 7415fb65, which fixed a deny bypass via a leading '--' (b877139), '*' rules, log summaries and long row text. Open for the user: apply their own ~/.claude Bash(hal …) denies to the tool (see the follow-up task).",
+      "thread": "Visualising Hal task tool calls"
     }
   ],
   "created": 1795313563,
@@ -25,7 +31,7 @@
   ],
   "priority": 2,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "One hal MCP tool for threads, with its calls shown as tidy rows",
-  "updated": 1795366654
+  "updated": 1795368435
 }
