@@ -24,6 +24,20 @@ plugin loaded from a project. Decided (history 2026-11-21, "Task tracker: design
   thread. List grouped by status, keyboard-first.
 - **Then:** move `planned.md`'s items into `.tasks/` and point AGENTS.md at the tracker.
 
+### Threads API for plugins (orchestrator groundwork)
+Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`, branch
+`threads-api` (from `tasks`). The first three items of the Ideas entry "Orchestrator plugin":
+- **A gate on driving threads.** Any plugin can send messages, answer permission prompts and
+  switch to full access, and a trusted project's plugins are code from that repo. A
+  `threads` capability for `send`, `queue-message`, `start-thread`, `answer-permission`,
+  `answer-question` and `set-mode`, with the same approval card and grants as `process`.
+- **Thread options and lineage.** `start-thread` with model, mode, effort, title, extra
+  instructions and permission rules (a worker that can't push or merge), and a parent or
+  owner on the thread, so the sidebar nests workers under the orchestrator rather than
+  listing each worktree as a project (`ensure_project` matches exact paths today).
+- **Events.** A thread needs input (permission prompt, question), its status changed, and
+  items added. Today only turn started/finished, so a plugin polls `threads()`.
+
 ## Next
 
 ### Settings: customizable keybindings
@@ -197,15 +211,8 @@ the task tracker, starts worker threads in worktrees, hears back from them, tell
 next, and merges finished work in order; a panel draws agents, tasks and their links as a graph.
 Builds on the `tasks` branch (`hal call`, plugin skills, `start-thread`, file writing).
 Missing, most important first:
-- **A gate on driving threads.** Any plugin can send messages, answer permission prompts and
-  switch to full access, and a trusted project's plugins are code from that repo. A
-  `threads` capability for `send`, `start-thread`, `answer-permission` and `set-mode`.
-- **Thread options and lineage.** `start-thread` with model, mode, effort, title, extra
-  instructions and permission rules (a worker that can't push or merge), and a parent or
-  owner on the thread, so the sidebar nests workers under the orchestrator rather than
-  listing each worktree as a project (`ensure_project` matches exact paths today).
-- **Events.** A thread needs input (permission prompt, question), its status changed, and
-  items added. Today only turn started/finished, so a plugin polls `threads()`.
+- The `threads` capability, thread options and lineage, and thread events moved to In
+  progress ("Threads API for plugins").
 - **Deferred `call` replies.** `call` must answer within the 1.5 s budget; a worker asking
   "what's next?" and waiting for the orchestrator needs the plugin to answer later
   (`call-reply(token, result)`, with `hal` waiting). Report-and-stop works without it.
