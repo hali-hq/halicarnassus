@@ -5,7 +5,9 @@
 //!   slot mounted it. Rebuilt each frame from the views that rendered;
 //! - which view has focus: the innermost one the user last pressed the mouse
 //!   in, or whose input got keyboard focus. The active thread follows it;
-//! - the catalog of things panes can show, as plugins publish it.
+//! - the catalog of things panes can show, as plugins publish it;
+//! - what the layout keeps shown off screen (another workspace's panes),
+//!   which counts as shown for keeping things alive (`set-offscreen`).
 //!
 //! - the focusable widgets each view draws (inputs, terminals, file views),
 //!   and which one had keyboard focus last in each view's subtree, so
@@ -64,6 +66,9 @@ pub struct Screen {
     pending_focus: Option<u64>,
     /// Entries plugins published, by plugin id.
     pub catalogs: BTreeMap<String, Vec<t::CatalogEntry>>,
+    /// References each layout plugin keeps shown off screen (`set-offscreen`):
+    /// only the current layout's count (see [`offscreen`]).
+    offscreen: BTreeMap<String, Vec<String>>,
     /// Focusable widgets each view drew in the frame being drawn, in order.
     drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The same, as of the last finished frame.
@@ -364,6 +369,50 @@ fn props_thread(props: &str) -> Option<String> {
     }
     let props: serde_json::Value = serde_json::from_str(props).ok()?;
     props.get("thread")?.as_str().filter(|t| !t.is_empty()).map(str::to_owned)
+}
+
+/// A layout said what it shows in places that aren't on screen now
+/// (`set-offscreen`). Plugins hear `views-changed`, since what counts as
+/// shown changed.
+pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
+    references.sort_unstable();
+    references.dedup();
+    let screen = cx.default_global::<Screen>();
+    if screen.offscreen.get(plugin).map_or(references.is_empty(), |old| *old == references) {
+        return;
+    }
+    if references.is_empty() {
+        screen.offscreen.remove(plugin);
+    } else {
+        screen.offscreen.insert(plugin.to_owned(), references);
+    }
+    registry::broadcast(t::HostEvent::ViewsChanged, cx);
+}
+
+/// What the current layout keeps shown off screen (sorted). A layout that
+/// isn't the current one has nothing off screen.
+pub fn offscreen(cx: &App) -> Vec<String> {
+    let Some(screen) = cx.try_global::<Screen>() else { return Vec::new() };
+    if screen.offscreen.is_empty() {
+        return Vec::new();
+    }
+    let Some(layout) = registry::current_layout(cx) else { return Vec::new() };
+    let plugin = registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin);
+    screen.offscreen.get(plugin).cloned().unwrap_or_default()
+}
+
+/// The threads views show, or the layout keeps off screen: the ones that
+/// count as shown when keeping empty threads or picking one to reuse.
+pub fn shown_threads(cx: &App) -> Vec<String> {
+    let mut threads: Vec<String> = cx
+        .try_global::<Screen>()
+        .map(|s| s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect())
+        .unwrap_or_default();
+    threads.extend(offscreen(cx).iter().filter_map(|r| r.strip_prefix("thread:").map(str::to_owned)));
+    threads.retain(|t| !t.is_empty());
+    threads.sort_unstable();
+    threads.dedup();
+    threads
 }
 
 /// A plugin replaced its catalog entries.

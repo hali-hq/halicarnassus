@@ -3,10 +3,14 @@
 //! and resize. `open`/`close` requests from other plugins land here and the
 //! tiling decides where things go (see `tiling.rs`).
 //!
+//! Several workspaces, each with its own tiling, show as tabs in the title
+//! bar (see `workspaces.rs`).
+//!
 //! Layouts are still plugins, so someone can write another one and switch to
 //! it in Settings → Layout.
 
 mod tiling;
+mod workspaces;
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -21,7 +25,7 @@ const TRAFFIC_LIGHTS_W: f32 = 88.;
 
 #[derive(Default)]
 struct Layouts {
-    tiling: tiling::Tiling,
+    ws: workspaces::Workspaces,
     loaded: bool,
     /// The first render made sure the active thread is on screen.
     started: bool,
@@ -35,23 +39,46 @@ struct Layouts {
     /// pane that's left.
     closed_active: bool,
 }
-persist!(Layouts { tiling });
+persist!(Layouts { ws });
 
 impl Layouts {
     fn load(&mut self) {
         if !self.loaded {
             self.loaded = true;
-            if let Some(tiling) = host::kv_get("tiling")
-                .and_then(|s| Value::parse(&s))
-                .and_then(|v| tiling::Tiling::from_json(&v))
-            {
-                self.tiling = tiling;
+            let saved = |key: &str| host::kv_get(key).and_then(|s| Value::parse(&s));
+            if let Some(ws) = saved("workspaces").and_then(|v| workspaces::Workspaces::from_json(&v)) {
+                self.ws = ws;
+            } else if let Some(tiling) = saved("tiling").and_then(|v| tiling::Tiling::from_json(&v)) {
+                // Saved before workspaces: it's the first one.
+                self.ws = workspaces::Workspaces::from_tiling(tiling);
             }
+            self.ws.publish_offscreen();
         }
     }
 
-    fn save(&self) {
-        host::kv_set("tiling", Some(&self.tiling.to_json().to_string()));
+    fn save(&mut self) {
+        host::kv_set("workspaces", Some(&self.ws.to_json().to_string()));
+        // What a build from before workspaces reads: the one on screen.
+        host::kv_set("tiling", Some(&self.ws.tiling().to_json().to_string()));
+        self.ws.publish_offscreen();
+    }
+
+    fn tiling(&mut self) -> &mut tiling::Tiling {
+        self.ws.tiling_mut()
+    }
+
+    /// Show `reference` (an `open` request). Something another workspace
+    /// shows is revealed there (unless it's a panel, which opens here, or
+    /// the request says to replace: ⌥-click in the sidebar).
+    fn open(&mut self, reference: &str, placement: Placement) -> bool {
+        if placement == Placement::Auto
+            && !reference.starts_with("panel:")
+            && !self.ws.tiling().shows(reference)
+            && let Some(ix) = self.ws.elsewhere(reference)
+        {
+            return self.ws.reveal_in(ix, reference);
+        }
+        self.tiling().open(reference, placement)
     }
 
     /// Note a panel the user went to in a pane (the host notes threads,
@@ -59,7 +86,7 @@ impl Layouts {
     /// Once per arrival: staying in it doesn't count again, so it doesn't
     /// pass whatever the user does from there (a ⌘K command…).
     fn note_visit(&mut self) {
-        match self.tiling.focused_panel() {
+        match self.ws.tiling().focused_panel() {
             Some((pane, panel)) => {
                 if self.noted.as_ref().is_some_and(|(p, s)| *p == pane && s == panel) {
                     return;
@@ -81,7 +108,17 @@ impl Layouts {
         if !Self::showing() {
             host::set_layout(LAYOUT);
         }
-        f(&mut self.tiling);
+        f(self.tiling());
+        self.save();
+        self.note_visit();
+    }
+
+    /// A workspace command; it also switches back to tiling.
+    fn ws_command(&mut self, f: impl FnOnce(&mut workspaces::Workspaces)) {
+        if !Self::showing() {
+            host::set_layout(LAYOUT);
+        }
+        f(&mut self.ws);
         self.save();
         self.note_visit();
     }
@@ -111,7 +148,15 @@ impl Plugin for Layouts {
             .command("boundary-down", "Pane: Move boundary down", Some("cmd-ctrl-down"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
-            .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None);
+            .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None)
+            .command("new-workspace", "Workspace: New", Some("cmd-shift-t"))
+            .command("close-workspace", "Workspace: Close", None)
+            .command("next-workspace", "Workspace: Next", Some("cmd-shift-]"))
+            .command("previous-workspace", "Workspace: Previous", Some("cmd-shift-["))
+            .command("workspace-menu", "Workspace: Rename or set project…", None);
+        let manifest = (1..=9).fold(manifest, |m, n| {
+            m.command(&format!("workspace-{n}"), &format!("Workspace: Go to {n}"), Some(&format!("cmd-{n}")))
+        });
         tiling::Preset::ALL
             .iter()
             .fold(manifest, |m, (_, name, title)| m.command(name, &format!("Layout: {title}"), None))
@@ -119,9 +164,12 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        if let Some(saved) = util::restore::<Layouts>(previous) {
+        // State from a build before workspaces has none: load what's saved instead.
+        let has_workspaces = previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
+        if has_workspaces && let Some(saved) = util::restore::<Layouts>(previous) {
             *self = saved;
             self.loaded = true;
+            self.ws.publish_offscreen();
         }
     }
 
@@ -135,7 +183,7 @@ impl Plugin for Layouts {
         match (method, args.as_slice()) {
             ("open-choosing", [reference]) if Self::showing() => {
                 self.load();
-                self.tiling.new_pane_showing(reference);
+                self.tiling().new_pane_showing(reference);
                 Ok(String::new())
             }
             // Another layout is shown: the host opens it beside instead.
@@ -151,25 +199,35 @@ impl Plugin for Layouts {
         }
         self.load();
         let changed = match event {
-            HostEvent::FocusChanged(Some(view)) => self.tiling.focus_view(view),
+            HostEvent::FocusChanged(Some(view)) => self.tiling().focus_view(view),
             // A thread became active without being opened (⌘N, Customize…):
-            // show it, unless a pane already does.
+            // show it, unless a pane already does (in another workspace too).
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 self.active = Some(thread.clone());
-                if std::mem::take(&mut self.closed_active) && !self.tiling.shows_thread(&thread) {
+                let reference = Ref::thread(&thread).as_string();
+                if std::mem::take(&mut self.closed_active) && !self.ws.tiling().shows_thread(&thread) {
                     // The host's pick after the archive: activate what the
                     // focused pane shows instead (if it shows a thread).
-                    if let Some(shown) = self.tiling.command_thread() {
+                    if let Some(shown) = self.ws.tiling().command_thread() {
                         host::select_thread(&shown);
                     }
                     false
+                } else if !self.ws.tiling().awaits_thread()
+                    && !self.ws.tiling().shows(&reference)
+                    && let Some(ix) = self.ws.elsewhere(&reference)
+                {
+                    self.ws.reveal_in(ix, &reference)
                 } else {
-                    self.tiling.thread_activated(&thread)
+                    self.tiling().thread_activated(&thread)
                 }
             }
-            // Archived or deleted: close its panes (the last one stays).
+            // Archived or deleted: close its panes, in every workspace (the
+            // last one stays).
             HostEvent::ThreadDeleted(thread) => {
-                let closed = self.tiling.close_thread(&thread);
+                let mut closed = false;
+                for tiling in self.ws.all_mut() {
+                    closed |= tiling.close_thread(&thread);
+                }
                 self.closed_active = closed && self.active.as_deref() == Some(thread.as_str());
                 closed
             }
@@ -184,25 +242,45 @@ impl Plugin for Layouts {
     fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
         self.active = host::active_thread();
-        let mut changed = self.tiling.fix_threads();
+        let mut changed = self.tiling().fix_threads();
         // A thread made active before we loaded (launching with a folder
-        // starts one) never reached `on_host_event`: show it now.
+        // starts one) never reached `on_host_event`: show it now, unless a
+        // workspace does.
         if !std::mem::replace(&mut self.started, true)
             && let Some(thread) = host::active_thread()
         {
-            changed |= self.tiling.open(&Ref::thread(thread).as_string(), Placement::Auto);
+            let reference = Ref::thread(thread).as_string();
+            if self.ws.elsewhere(&reference).is_none() {
+                changed |= self.tiling().open(&reference, Placement::Auto);
+            }
         }
         if changed {
             self.save();
         }
-        self.tiling.render(view.width)
+        // With several workspaces, their tabs take the title bar.
+        if self.ws.has_tabs() {
+            div()
+                .size_full()
+                .flex_col()
+                .child(self.ws.render_bar())
+                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false)))
+        } else {
+            self.ws.tiling().render(view.width, true)
+        }
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.load();
         let changed = match event {
-            UiEvent::OpenRequested(request) => self.tiling.open(&request.reference, request.placement),
-            UiEvent::CloseRequested(reference) => self.tiling.close_reference(&reference),
+            UiEvent::OpenRequested(request) => self.open(&request.reference, request.placement),
+            // Closed wherever it's shown, in every workspace.
+            UiEvent::CloseRequested(reference) => {
+                let mut closed = false;
+                for tiling in self.ws.all_mut() {
+                    closed |= tiling.close_reference(&reference);
+                }
+                closed
+            }
             UiEvent::Command(command) => {
                 match command.as_str() {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
@@ -227,6 +305,22 @@ impl Plugin for Layouts {
                     "flip-split" => self.command(|t| {
                         t.flip_split();
                     }),
+                    "new-workspace" => self.ws_command(workspaces::Workspaces::add),
+                    "close-workspace" => self.ws_command(|w| {
+                        w.close(w.active);
+                    }),
+                    "next-workspace" => self.ws_command(|w| {
+                        w.step(true);
+                    }),
+                    "previous-workspace" => self.ws_command(|w| {
+                        w.step(false);
+                    }),
+                    "workspace-menu" => self.ws_command(workspaces::Workspaces::menu_for_active),
+                    c if let Some(n) = c.strip_prefix("workspace-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
+                        self.ws_command(|w| {
+                            w.switch(n);
+                        });
+                    }
                     c if let Some(preset) = tiling::Preset::from_command(c) => {
                         self.command(|t| t.apply_preset(preset));
                     }
@@ -256,7 +350,10 @@ impl Plugin for Layouts {
                 }
                 return;
             }
-            event => self.tiling.handle(&event),
+            event => match self.ws.handle(&event) {
+                Some(changed) => changed,
+                None => self.tiling().handle(&event),
+            },
         };
         if changed {
             self.save();

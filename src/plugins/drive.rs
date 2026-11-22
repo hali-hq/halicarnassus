@@ -352,12 +352,15 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// if the user did it: `down` or `up` with the left button, or `move` (with
 /// the left button held when `pressed`). Unlike `click`, this goes through
 /// hit testing, so it exercises what a real mouse does: focus, clicks that
-/// need the press and release on the same element, drags and drops.
+/// need the press and release on the same element, drags and drops. Keys
+/// `hal modifiers` holds are held for it too.
 pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, cx: &mut App) -> Result<String, String> {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
-    let modifiers = Modifiers { platform: cmd, ..Modifiers::default() };
+    // What `hal modifiers` holds comes along, as with a real mouse.
+    let held = window.update(cx, |_, window, _| window.modifiers()).unwrap_or_default();
+    let modifiers = Modifiers { platform: cmd || held.platform, ..held };
     let button = if right { MouseButton::Right } else { MouseButton::Left };
     let event = match kind {
         "down" => PlatformInput::MouseDown(MouseDownEvent {

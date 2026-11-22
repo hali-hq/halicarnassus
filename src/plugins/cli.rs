@@ -257,7 +257,8 @@ hal: drive the running Halicarnassus app.
   hal focus <plugin> <id>           focus an input
   hal mouse click <x> <y> [--fast] [--cmd]  a real press and release at window point x,y
                                     (hit-tested; --fast: press before the frame after arriving
-                                    is drawn; --cmd: with ⌘ held; --right: right button)
+                                    is drawn; --cmd: with ⌘ held; --right: right button);
+                                    keys `hal modifiers` holds are held for it too
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
@@ -618,7 +619,11 @@ fn views(cx: &App) -> String {
     let mut out = Vec::new();
     walk(&screen.views, None, 0, screen.focused, &mut out);
     if out.is_empty() {
-        return "No views on screen.".into();
+        out.push("No views on screen.".into());
+    }
+    let offscreen = super::screen::offscreen(cx);
+    if !offscreen.is_empty() {
+        out.push(format!("\nOff screen (shown in another workspace):\n  {}", offscreen.join("\n  ")));
     }
     out.join("\n")
 }

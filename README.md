@@ -58,6 +58,9 @@ and watch the window update while you keep working.
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
+  **Workspaces** (⌘⇧T) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
+  one can be tagged with a project. The sidebar is shared; clicking a thread another
+  workspace shows goes there, ⌥-click opens it here.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
   `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
@@ -229,7 +232,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
-`⌘⇧E` files · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘⇧T` new workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Change any of them, the composer's send/queue/newline keys included, in **Settings →
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.

@@ -133,6 +133,7 @@ pub enum Effect {
     Close(String),
     /// Replace the plugin's catalog entries.
     PublishCatalog(Vec<t::CatalogEntry>),
+    SetOffscreen(Vec<String>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree

@@ -120,6 +120,13 @@ pub enum Tile {
 pub struct Tiling {
     pub root: Tile,
     next_id: u32,
+    /// Where this tree's ids start: each workspace's tree has its own range
+    /// (see `crate::workspaces`), so pane ids, and the slots, inputs and
+    /// timers named after them, are unique across workspaces.
+    base: u32,
+    /// The workspace's project, if it's tagged with one: new threads its
+    /// panes start go there. Set by the workspace; not saved here.
+    pub project: Option<String>,
     /// The pane commands act on: the last one the user touched.
     focused: u32,
     /// Panes by when they were last focused, most recent first.
@@ -185,17 +192,25 @@ enum Arrangement {
 
 impl Default for Tiling {
     fn default() -> Self {
-        // Sidebar · conversation.
+        Tiling::with_base(0)
+    }
+}
+
+impl Tiling {
+    /// Sidebar · conversation, with ids from `base` up.
+    pub fn with_base(base: u32) -> Self {
         Tiling {
             root: Tile::Split {
-                id: 1,
+                id: base + 1,
                 axis: Axis::Horizontal,
                 sizes: vec![0.2, 0.8],
-                children: vec![Tile::Pane(Pane::new(2, SIDEBAR)), Tile::Pane(Pane::new(3, "thread:"))],
+                children: vec![Tile::Pane(Pane::new(base + 2, SIDEBAR)), Tile::Pane(Pane::new(base + 3, "thread:"))],
             },
-            next_id: 4,
-            focused: 3,
-            recent: vec![3],
+            next_id: base + 4,
+            base,
+            project: None,
+            focused: base + 3,
+            recent: vec![base + 3],
             menu: None,
             confirm_close: None,
             query: None,
@@ -210,6 +225,57 @@ impl Default for Tiling {
             added: None,
             flash: None,
         }
+    }
+
+    /// A new workspace's tree, with ids from `base` up: one empty pane
+    /// (its picker asks what to show), beside the sidebar at `sidebar`'s
+    /// width share if it's shown.
+    pub fn for_workspace(base: u32, sidebar: Option<f32>) -> Self {
+        let mut t = Tiling::with_base(base);
+        let main = Pane::new(base + 1, "");
+        t.root = Tile::Pane(main);
+        t.next_id = base + 2;
+        t.focused = base + 1;
+        t.recent = vec![base + 1];
+        t.match_sidebar(sidebar);
+        t
+    }
+
+    /// The tree's id base (see [`Tiling::with_base`]).
+    #[cfg(test)]
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    /// Every id in the tree, panes and splits.
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.root.all_ids(&mut ids);
+        ids
+    }
+
+    /// Move the tree's ids to start from `base` (a tree saved before it
+    /// had a range of its own, or one whose range another tree took).
+    /// Renumbers only when some id is out of range.
+    pub fn rebase(&mut self, base: u32, span: u32) {
+        self.base = base;
+        let mut ids = Vec::new();
+        self.root.all_ids(&mut ids);
+        if ids.iter().all(|id| *id > base && *id < base + span) {
+            self.next_id = self.next_id.clamp(self.root.max_id() + 1, base + span);
+            return;
+        }
+        let map: Vec<(u32, u32)> = ids.iter().enumerate().map(|(ix, old)| (*old, base + 1 + ix as u32)).collect();
+        let new = |old: u32| map.iter().find(|(o, _)| *o == old).map_or(old, |(_, n)| *n);
+        self.root.renumber(&new);
+        self.focused = new(self.focused);
+        for id in &mut self.recent {
+            *id = new(*id);
+        }
+        self.next_id = base + 1 + ids.len() as u32;
+        self.added = None;
+        self.flash = None;
     }
 }
 
@@ -234,6 +300,27 @@ impl Tile {
         match self {
             Tile::Pane(p) => out.push(p.id),
             Tile::Split { children, .. } => children.iter().for_each(|c| c.pane_ids(out)),
+        }
+    }
+
+    /// Every id in the tree, panes and splits.
+    fn all_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Tile::Pane(p) => out.push(p.id),
+            Tile::Split { id, children, .. } => {
+                out.push(*id);
+                children.iter().for_each(|c| c.all_ids(out));
+            }
+        }
+    }
+
+    fn renumber(&mut self, new: &impl Fn(u32) -> u32) {
+        match self {
+            Tile::Pane(p) => p.id = new(p.id),
+            Tile::Split { id, children, .. } => {
+                *id = new(*id);
+                children.iter_mut().for_each(|c| c.renumber(new));
+            }
         }
     }
 
@@ -858,6 +945,24 @@ impl Tiling {
         }
     }
 
+    /// The view mounted in pane `pane`'s slot, if it shows one (an empty
+    /// pane shows our picker instead).
+    fn pane_view(&self, pane: u32) -> Option<u64> {
+        let slot = slot_of(self.root.pane(pane)?);
+        let views = host::views();
+        let layout = views.iter().find(|v| v.slot == "layout" && v.plugin == crate::ID)?.id;
+        views.iter().find(|v| v.parent == Some(layout) && v.slot == slot).map(|v| v.id)
+    }
+
+    /// Give the keyboard to what pane `pane` shows, or to its picker field
+    /// if it's empty.
+    fn give_keyboard(&self, pane: u32) {
+        match self.pane_view(pane) {
+            Some(view) => host::focus_view(view),
+            None => focus_soon(pane),
+        }
+    }
+
     /// The user focused view `view` (`host::focused_view`): focus the pane
     /// it's in, if it's one of ours. Returns whether that changed anything.
     pub fn focus_view(&mut self, view: u64) -> bool {
@@ -869,7 +974,10 @@ impl Tiling {
                 && layout.slot == "layout"
                 && layout.plugin == crate::ID
             {
-                let pane = v.slot.strip_prefix("pane-").and_then(|s| s.split('/').next()).and_then(|s| s.parse().ok());
+                let pane = match v.slot.as_str() {
+                    SIDEBAR_SLOT => self.showing(SIDEBAR),
+                    slot => slot.strip_prefix("pane-").and_then(|s| s.split('/').next()).and_then(|s| s.parse().ok()),
+                };
                 let Some(id) = pane.filter(|id| self.root.pane(*id).is_some()) else {
                     return false;
                 };
@@ -937,7 +1045,8 @@ impl Tiling {
             .and_then(|p| p.show.strip_prefix("thread:"))
             .filter(|t| !t.is_empty())
             .and_then(host::thread)
-            .map(|t| t.cwd);
+            .map(|t| t.cwd)
+            .or_else(|| self.project.clone());
         let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
         let id = pane.id;
@@ -1054,7 +1163,7 @@ impl Tiling {
             return false;
         };
         self.focus(to);
-        give_keyboard(to);
+        self.give_keyboard(to);
         true
     }
 
@@ -1134,7 +1243,9 @@ impl Tiling {
     }
 
     pub fn reset(&mut self) {
-        *self = Tiling::default();
+        let project = self.project.take();
+        *self = Tiling::with_base(self.base);
+        self.project = project;
     }
 
     /// Layout: <preset>: arrange the panes as `preset` says, with the
@@ -1625,7 +1736,7 @@ impl Tiling {
             }
             "escape" => {
                 if let Some(pane) = self.moving {
-                    give_keyboard(pane);
+                    self.give_keyboard(pane);
                 }
                 self.drop_ghost();
                 false
@@ -1745,6 +1856,120 @@ impl Tiling {
         self.dock_sidebar();
     }
 
+    /// The sidebar's width share, if it's shown as the leftmost column.
+    pub fn sidebar_width(&self) -> Option<f32> {
+        let id = self.showing(SIDEBAR)?;
+        self.root.extent(id).map(|(w, _)| w)
+    }
+
+    /// Make the sidebar look like another workspace's (the sidebar is
+    /// shared): hidden if `share` is none, else shown at that width share.
+    pub fn match_sidebar(&mut self, share: Option<f32>) {
+        match (self.showing(SIDEBAR), share) {
+            (Some(id), None) => {
+                if self.pane_count() > 1 {
+                    self.sidebar_share = self.root.extent(id).map(|(w, _)| w);
+                    self.close(id);
+                }
+            }
+            (None, Some(share)) => {
+                self.sidebar_share = Some(share);
+                self.dock_sidebar();
+            }
+            (Some(id), Some(share)) => {
+                // Docked on the left of the root: take its width.
+                if let Tile::Split { axis: Axis::Horizontal, sizes, children, .. } = &mut self.root
+                    && matches!(children.first(), Some(Tile::Pane(p)) if p.id == id)
+                    && (sizes[0] - share).abs() > 1e-3
+                    && share > 0.05
+                    && share < 0.6
+                {
+                    let rest: f32 = sizes[1..].iter().sum();
+                    let scale = if rest > 0. { (1. - share) / rest } else { 0. };
+                    for size in &mut sizes[1..] {
+                        *size *= scale;
+                    }
+                    sizes[0] = share;
+                }
+            }
+            (None, None) => {}
+        }
+        self.added = None;
+    }
+
+    /// What every pane shows (empty panes and the sidebar left out).
+    pub fn references(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane(id)
+                && !p.show.is_empty()
+                && p.show != "thread:"
+                && p.show != SIDEBAR
+                && !out.contains(&p.show)
+            {
+                out.push(p.show.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether a pane shows `reference`.
+    pub fn shows(&self, reference: &str) -> bool {
+        self.showing(reference).is_some()
+    }
+
+    /// Focus the pane showing `reference` and give it the keyboard, once
+    /// it's drawn (its workspace was just switched to). Returns whether a
+    /// pane shows it.
+    pub fn reveal(&mut self, reference: &str) -> bool {
+        let Some(id) = self.showing(reference) else { return false };
+        self.focus(id);
+        focus_view_soon(id);
+        true
+    }
+
+    /// What the pane commands act on shows: a workspace tab's title when it
+    /// has no name.
+    pub fn command_reference(&self) -> &str {
+        self.root.pane(self.command_pane()).map_or("", |p| p.show.as_str())
+    }
+
+    /// Give the keyboard back to the focused pane once it's drawn (its
+    /// workspace was just switched to): what it shows, or its picker.
+    pub fn refocus_soon(&mut self) {
+        let pane = self.command_pane();
+        self.focus(pane);
+        match self.root.pane(pane) {
+            Some(p) if p.show.is_empty() => self.start_picking(pane),
+            Some(_) => focus_view_soon(pane),
+            None => {}
+        }
+    }
+
+    /// Its workspace is being left: give up on a ghost being placed, and
+    /// close menus and pickers.
+    pub fn settle(&mut self) {
+        self.drop_ghost();
+        self.menu = None;
+        self.query = None;
+        self.confirm_close = None;
+    }
+
+    /// The workspace was tagged with a project: if the pane commands act on
+    /// shows nothing yet, start a thread there.
+    pub fn new_thread_if_empty(&mut self) {
+        let pane = self.command_pane();
+        if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) {
+            self.new_thread_in(pane);
+        }
+    }
+
+    /// A pane is waiting for the next thread to become active (⌘⇧N, a
+    /// picker's New thread).
+    pub fn awaits_thread(&self) -> bool {
+        self.awaiting_thread.is_some()
+    }
+
     /// Put the sidebar back on the left, at the width it had.
     fn dock_sidebar(&mut self) {
         let pane = Pane::new(self.next_id, SIDEBAR);
@@ -1822,7 +2047,7 @@ impl Tiling {
                 } else if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
                 } else if let Some(id) = token.strip_prefix("tile-focus-view:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
-                    if let Some(view) = pane_view(id) {
+                    if let Some(view) = self.pane_view(id) {
                         host::focus_view(view);
                     }
                 } else if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
@@ -1867,13 +2092,14 @@ impl Tiling {
         true
     }
 
-    /// A new thread in `pane` (its picker's "New thread"), in the active
-    /// thread's project. It arrives as the active thread (`thread_activated`).
+    /// A new thread in `pane` (its picker's "New thread"), in the
+    /// workspace's project, else the active thread's. It arrives as the
+    /// active thread (`thread_activated`).
     fn new_thread_in(&mut self, pane: u32) -> bool {
         self.menu = None;
         self.query = None;
         self.focus(pane);
-        let cwd = host::active_thread().as_deref().and_then(host::thread).map(|t| t.cwd);
+        let cwd = self.project.clone().or_else(|| host::active_thread().as_deref().and_then(host::thread).map(|t| t.cwd));
         self.awaiting_thread = Some(pane);
         host::new_pane_thread(cwd.as_deref());
         false
@@ -1908,7 +2134,7 @@ impl Tiling {
                 // The title menu's field had the keyboard: give it back to
                 // what the pane shows.
                 if closed_menu {
-                    give_keyboard(pane);
+                    self.give_keyboard(pane);
                 }
             }
             _ => {}
@@ -1966,14 +2192,14 @@ impl Tiling {
                 } else {
                     // Closed again: the keyboard goes back to the pane.
                     self.query = None;
-                    give_keyboard(id);
+                    self.give_keyboard(id);
                 }
                 false
             }
             // A click on a pane's header, off its buttons, grip and title.
             ("tile-focus-pane", Some(id)) => {
                 let changed = self.focus_pane(id);
-                give_keyboard(id);
+                self.give_keyboard(id);
                 changed
             }
             ("tile-split-right", Some(id)) => {
@@ -2053,30 +2279,35 @@ impl Ctx {
         self.active.get_or_init(active_ref).as_deref()
     }
 
-    /// What a pane is called: its catalog title, else something readable
-    /// from the reference (never a bare id like "term-2").
     fn title(&self, reference: &str) -> String {
-        if reference.is_empty() {
-            return "New pane".into();
-        }
-        if let Some(item) = self.catalog.iter().find(|i| i.entry.reference == reference) {
-            return item.entry.title.clone();
-        }
-        let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
-        let last = || r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned();
-        match r.kind.as_str() {
-            Ref::FILE | Ref::PANEL => last(),
-            Ref::TERMINAL => "Terminal".into(),
-            Ref::THREAD => "Conversation".into(),
-            // A plugin's own kind ("me.todo"): its last part.
-            kind => kind.rsplit('.').next().unwrap_or(kind).to_owned(),
-        }
+        title_of(&self.catalog, reference)
+    }
+}
+
+/// What a pane showing `reference` is called: its catalog title, else
+/// something readable from the reference (never a bare id like "term-2").
+pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
+    if reference.is_empty() {
+        return "New pane".into();
+    }
+    if let Some(item) = catalog.iter().find(|i| i.entry.reference == reference) {
+        return item.entry.title.clone();
+    }
+    let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
+    let last = || r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned();
+    match r.kind.as_str() {
+        Ref::FILE | Ref::PANEL => last(),
+        Ref::TERMINAL => "Terminal".into(),
+        Ref::THREAD => "Conversation".into(),
+        // A plugin's own kind ("me.todo"): its last part.
+        kind => kind.rsplit('.').next().unwrap_or(kind).to_owned(),
     }
 }
 
 impl Tiling {
-    /// The layout, `width` px wide (0 until it's known).
-    pub fn render(&self, width: f32) -> El {
+    /// The layout, `width` px wide (0 until it's known). `titlebar`: its
+    /// top row doubles as the window's title bar (nothing is drawn above it).
+    pub fn render(&self, width: f32, titlebar: bool) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -2100,7 +2331,7 @@ impl Tiling {
         if width > 0. {
             cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
         }
-        div().size_full().relative().child(self.tile(tree, true, true, &cx))
+        div().size_full().relative().child(self.tile(tree, titlebar, true, &cx))
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -2154,7 +2385,7 @@ impl Tiling {
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}"))
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
@@ -2524,14 +2755,6 @@ fn focus_soon(pane: u32) {
     host::set_timer(250, &format!("tile-focus:{pane}:again"));
 }
 
-/// Give the keyboard to what pane `pane` shows, or to its picker field if
-/// it's empty.
-fn give_keyboard(pane: u32) {
-    match pane_view(pane) {
-        Some(view) => host::focus_view(view),
-        None => focus_soon(pane),
-    }
-}
 
 /// The field that takes the keys while ⌘P's ghost is about.
 const GHOST_INPUT: &str = "tile-ghost";
@@ -2539,15 +2762,14 @@ const GHOST_INPUT: &str = "tile-ghost";
 const GHOST_GLASS: &str = "tile-ghost-glass";
 const GHOST_RADIUS: f32 = 14.;
 
-/// The id of pane `pane`'s picker field.
-/// The view mounted in pane `pane`'s slot, if it shows one (an empty pane
-/// shows our picker instead).
-fn pane_view(pane: u32) -> Option<u64> {
-    let views = host::views();
-    let layout = views.iter().find(|v| v.slot == "layout" && v.plugin == crate::ID)?.id;
-    let slot = format!("pane-{pane}");
-    views.iter().find(|v| v.parent == Some(layout) && v.slot == slot).map(|v| v.id)
+/// The slot a pane mounts what it shows in. The sidebar's is the same in
+/// every workspace, so switching keeps its one view (scroll position and
+/// all); only one workspace is drawn at a time.
+fn slot_of(pane: &Pane) -> String {
+    if pane.show == SIDEBAR { SIDEBAR_SLOT.to_owned() } else { format!("pane-{}", pane.id) }
 }
+
+const SIDEBAR_SLOT: &str = "sidebar";
 
 /// The pane in `rects` next to `from` in direction `dir`: of those wholly on
 /// that side and lined up with it, the nearest, then the most overlapping.
@@ -2829,6 +3051,9 @@ impl Persist for Tiling {
         let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
             next_id: root.max_id() + 1,
+            // The workspace sets it (`rebase`); trees from before workspaces start at 0.
+            base: 0,
+            project: None,
             focused,
             recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
             root,

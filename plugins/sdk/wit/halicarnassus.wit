@@ -1410,6 +1410,23 @@ interface host {
     /// The view the user last clicked in or typed into (the innermost one).
     /// Changes arrive as `host-event::focus-changed`.
     focused-view: func() -> option<u64>;
+    /// Layouts: what you show in places that aren't on screen now, such as
+    /// the panes of a workspace in another tab. Each call replaces the
+    /// list. Only the current layout's list counts. The host treats those
+    /// references as shown: an empty thread there survives a restart,
+    /// `new-pane-thread` won't reuse it, and the views of slots showing them
+    /// are kept (scroll position and all) until they're back on screen.
+    /// Plugins hear `host-event::views-changed` when it changes.
+    set-offscreen: func(references: list<reference>);
+    /// What the current layout shows off screen (`set-offscreen`), e.g. to
+    /// mark threads open in another workspace. `views` lists only what's
+    /// on screen.
+    offscreen: func() -> list<reference>;
+    /// The modifier keys held for the click that delivered the
+    /// `ui-event::action` you're handling ("cmd", "alt", "ctrl", "shift"),
+    /// e.g. ⌥-click to open something here rather than where it's shown.
+    /// Empty outside a click.
+    click-modifiers: func() -> list<string>;
     /// Give the keyboard to view `view`, whichever plugin drew it: to what
     /// last had focus in it or a view inside it (an input, a terminal, a
     /// file view), else to the first such thing there. Focus moves to that

@@ -531,7 +531,11 @@ Rules:
   declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
   `host::publish_catalog` lists things a pane can show (one entry per open item).
   `host::views()`/`focused_view()` say what's on screen and where focus is (with
-  `HostEvent::ViewsChanged`/`FocusChanged`). Mount another panel inside yours with
+  `HostEvent::ViewsChanged`/`FocusChanged`). Workspaces in other window tabs aren't on
+  screen: `host::offscreen()` lists what their panes show (a layout reports it with
+  `host::set_offscreen`), so count those too before closing something no view shows.
+  `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
+  Mount another panel inside yours with
   `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself

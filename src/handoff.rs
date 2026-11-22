@@ -358,11 +358,9 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
 
-    // Empty threads on screen or active survive the restart (with their drafts).
-    let mut keep: Vec<String> = cx
-        .try_global::<plugins::screen::Screen>()
-        .map(|s| s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect())
-        .unwrap_or_default();
+    // Empty threads shown or active survive the restart (with their drafts).
+    // Off screen too: another workspace's panes.
+    let mut keep: Vec<String> = plugins::screen::shown_threads(cx);
     keep.extend(app_state::get(cx).read(cx).active_id(cx));
     app_state::get(cx)
         .update(cx, |state, cx| state.save_now(&keep, cx))

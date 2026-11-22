@@ -283,10 +283,12 @@ impl Terminal {
         self.published = now;
     }
 
-    /// Whether a pane of its own shows this terminal.
+    /// Whether a pane of its own shows this terminal (in another workspace
+    /// too, so it's never drawn twice).
     fn in_own_pane(id: &str) -> bool {
         let reference = Ref::terminal(id).as_string();
         host::views().iter().any(|v| v.plugin == ID && v.surface == "single" && v.reference == reference)
+            || host::offscreen().contains(&reference)
     }
 
     /// One terminal (a `terminal:` reference), in a pane of its own.

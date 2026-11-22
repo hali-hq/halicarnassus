@@ -465,6 +465,18 @@ impl Host for HostState {
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
     }
 
+    fn set_offscreen(&mut self, references: Vec<String>) {
+        self.effects.push(Effect::SetOffscreen(references));
+    }
+
+    fn offscreen(&mut self) -> Vec<String> {
+        super::screen::offscreen(self.app())
+    }
+
+    fn click_modifiers(&mut self) -> Vec<String> {
+        self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
+    }
+
     fn focus_view(&mut self, view: u64) {
         self.effects.push(Effect::FocusView(view));
     }

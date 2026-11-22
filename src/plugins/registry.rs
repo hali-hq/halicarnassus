@@ -996,12 +996,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SelectThread(id) => state.update(cx, |s, cx| s.select_thread(&id, cx)),
             Effect::NewThread(cwd) => state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx)),
             Effect::NewPaneThread(cwd) => {
-                let on_screen: Vec<String> = cx
-                    .try_global::<super::screen::Screen>()
-                    .map(|s| {
-                        s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect()
-                    })
-                    .unwrap_or_default();
+                // Never one another workspace shows either.
+                let on_screen = super::screen::shown_threads(cx);
                 state.update(cx, |s, cx| s.new_pane_thread(cwd.map(PathBuf::from), &on_screen, cx));
             }
             Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
@@ -1194,6 +1190,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
+            Effect::SetOffscreen(references) => super::screen::set_offscreen(plugin_id, references, cx),
             Effect::Screenshot(path, max_width) => {
                 let Some(window) = cx.windows().first().copied() else {
                     eprintln!("[plugins] {plugin_id}: no window to capture");
