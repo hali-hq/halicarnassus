@@ -201,7 +201,7 @@ impl Tasks {
         }
         let place = self.shown();
         let (by, thread) = who::sign(&place, None);
-        let files = match cli::attach(&place, id, screenshot, &[]) {
+        let files = match cli::attach(&place, &place.checkout, id, screenshot, &[]) {
             Ok(files) => files,
             Err(err) => {
                 self.notice = Some(err);

@@ -56,8 +56,8 @@ fn git_user_name(place: &Place) -> Option<String> {
 }
 
 /// The home folder holding `path` (`/Users/<name>` or `/home/<name>`).
-/// Plugins aren't told it, and the paths they're given that live there
-/// come shortened to `~`, so a repository outside it has no global config.
+/// Plugins aren't told it, so it's inferred from the checkout's path, and
+/// a repository outside it has no global config.
 fn home(path: &str) -> Option<&str> {
     ["/Users/", "/home/"].iter().find_map(|prefix| {
         let rest = path.strip_prefix(prefix)?;
