@@ -286,8 +286,9 @@ impl Palette {
         host::visit(&key);
         host::close_modal();
         match target {
+            // The same rule as the ⌘↵ hint's.
+            t if choose && t.opens_in_pane() => host::open_choosing(&key),
             Target::Command(id) => host::run_command(id),
-            Target::Thread(_) | Target::Open(_) if choose => host::open_choosing(&key),
             Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
         }

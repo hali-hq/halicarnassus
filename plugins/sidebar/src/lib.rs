@@ -19,8 +19,8 @@ struct Sidebar {
     renaming: Option<Rename>,
     /// Showing archived threads instead of the projects.
     archive: Option<Archive>,
-    /// Plugin names by id, for the threads a plugin started (refreshed by
-    /// `render` only when one is listed).
+    /// Plugin names by id, for the threads a plugin started: refreshed by
+    /// each `render`, fetched only when some thread was started by a plugin.
     plugin_names: Vec<(String, String)>,
 }
 

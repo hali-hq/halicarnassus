@@ -71,10 +71,11 @@ struct Composer {
     tick_pending: bool,
     /// What send, queue and newline are bound to (Settings → Keybindings).
     keys: Keys,
-    /// The pane holding the last focused view that was in a pane (see
-    /// [`pane_of`]); its composer's card is outlined in the accent. Focus
-    /// moving outside the panes (a modal, the palette) leaves it as it was.
-    focused_pane: Option<u64>,
+    /// The pane holding the last focused view that was in a pane, by its
+    /// layout slot (see [`pane_of`]); its composer's card is outlined in the
+    /// accent. Focus moving outside the panes (a modal, the palette) leaves
+    /// it as it was.
+    focused_pane: Option<String>,
     /// `focused_pane` has been read from the host once.
     focus_loaded: bool,
     /// Absolute paths of files known to exist (picked, dropped or found in
@@ -992,17 +993,20 @@ fn thread_context(id: &str) -> Option<String> {
     ))
 }
 
-/// The pane `view` is in: its ancestor (or itself) mounted directly by the
-/// layout. None for views outside the layout (modals), not on screen, or in
-/// the sidebar: like the tiling layout's accent, a click there doesn't move
-/// the focused pane.
-fn pane_of(view: u64) -> Option<u64> {
+/// The pane `view` is in, by the slot its ancestor (or itself) has in the
+/// layout: `pane-3` for both `pane-3` and its header, `pane-3/header`. A slot
+/// outlives the views in it, which are mounted afresh when the pane shows
+/// something else. None for views outside the layout (modals), not on
+/// screen, or in the sidebar: like the tiling layout's accent, a click there
+/// doesn't move the focused pane.
+fn pane_of(view: u64) -> Option<String> {
     let views = host::views();
     let mut at = views.iter().find(|v| v.id == view)?;
     loop {
         let parent = views.iter().find(|w| Some(w.id) == at.parent)?;
         if parent.slot == "layout" && parent.parent.is_none() {
-            return (at.plugin != "hal.sidebar").then_some(at.id);
+            let pane = at.slot.split('/').next().unwrap_or_default();
+            return (at.plugin != "hal.sidebar").then(|| pane.to_owned());
         }
         at = parent;
     }
