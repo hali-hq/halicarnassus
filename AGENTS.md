@@ -17,7 +17,7 @@ per issue in `.tasks/`, committed with the code.
   ```json
   {
     "blocked-by": ["T-ab12"],
-    "comments": [{ "at": 1795310495, "by": "<thread title, or you>", "text": "…" }],
+    "comments": [{ "at": 1795310495, "by": "<git user.name>", "text": "…", "thread": "<thread title>" }],
     "created": 1795310495,
     "description": "Markdown: what, why, anything decided.",
     "id": "T-k3f9",
@@ -33,6 +33,8 @@ per issue in `.tasks/`, committed with the code.
   no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
   `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
   `blocked-by` lists the issues this one waits for; leave it out when there are none.
+  A comment's `by` is the person (git's `user.name`); `thread` is the title of the thread
+  Claude wrote it in, left out for a person's own. Older comments say `you` or `thread:<id>`.
   `size` is how much work it is: `xs`, `s`, `m`, `l` or `xl`; leave it out when unsized.
   Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
 

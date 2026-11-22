@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use hal_sdk::{Caller, host, json::Value};
 
-use crate::deps;
+use crate::{deps, who};
 use crate::store::{self, Claim, Comment, Issue, Place, Sort, Status};
 
 pub const SKILL_DESCRIPTION: &str = "Use when the user mentions a task or issue id like T-k3f9, \
@@ -154,10 +154,6 @@ impl Args {
     }
 }
 
-pub fn author(caller: &Caller) -> String {
-    caller.thread.as_ref().map_or_else(|| "you".to_owned(), |t| format!("thread:{t}"))
-}
-
 pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
     let args = Args::parse(args)?;
     let place = store::locate(&caller.cwd);
@@ -200,7 +196,8 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
             // Files go on a first comment, as comments are where attachments live.
             let files = attach(&place, &issue.id, args.has("screenshot"), &args.all("file"))?;
             if !files.is_empty() {
-                issue.comments.push(Comment { at: issue.created, by: author(caller), text: String::new(), files: files.clone() });
+                let (by, thread) = who::sign(&place, caller.thread.as_deref());
+                issue.comments.push(Comment { at: issue.created, by, thread, text: String::new(), files: files.clone() });
             }
             store::save(&dir, &issue)?;
             let mut out = format!("Created {}: {}", issue.id, issue.title);
@@ -254,9 +251,11 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                 });
             }
             let files = attach(&place, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            let (by, thread) = who::sign(&place, caller.thread.as_deref());
             issue.comments.push(Comment {
                 at: host::now(),
-                by: author(caller),
+                by,
+                thread,
                 text: text.trim().to_owned(),
                 files: files.clone(),
             });
@@ -514,7 +513,9 @@ pub fn show(place: &Place, issue: &Issue) -> String {
     if !issue.comments.is_empty() {
         out.push_str("\n## Comments\n");
         for c in &issue.comments {
-            out.push_str(&format!("\n**{}**, {}:\n", c.by, date_time(c.at)));
+            let (who, via) = who::label(c);
+            let via = via.map(|v| format!(" ({v})")).unwrap_or_default();
+            out.push_str(&format!("\n**{who}**{via}, {}:\n", date_time(c.at)));
             if !c.text.is_empty() {
                 out.push_str(&format!("{}\n", c.text));
             }

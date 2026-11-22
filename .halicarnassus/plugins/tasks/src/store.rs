@@ -214,8 +214,11 @@ impl Sort {
 pub struct Comment {
     /// Unix seconds.
     pub at: u64,
-    /// `thread:<id>` or `you`.
+    /// The person: git's `user.name`, else `you` (in the app) or `Claude`.
+    /// Older comments say `you` or `thread:<id>`.
     pub by: String,
+    /// When Claude wrote it in a thread: that thread's title at the time.
+    pub thread: Option<String>,
     pub text: String,
     /// Paths relative to `.tasks/`.
     pub files: Vec<String>,
@@ -284,6 +287,9 @@ impl Issue {
                 m.insert("at".into(), n(c.at));
                 m.insert("by".into(), s(&c.by));
                 m.insert("text".into(), s(&c.text));
+                if let Some(thread) = &c.thread {
+                    m.insert("thread".into(), s(thread));
+                }
                 if !c.files.is_empty() {
                     m.insert("files".into(), Value::Array(c.files.iter().map(|f| s(f)).collect()));
                 }
@@ -326,6 +332,7 @@ impl Issue {
                         .map(|c| Comment {
                             at: num(c, "at"),
                             by: str_of(c, "by"),
+                            thread: c.get("thread").and_then(Value::as_str).map(str::to_owned),
                             text: str_of(c, "text"),
                             files: strings(c, "files"),
                         })
@@ -539,6 +546,19 @@ mod tests {
         let plain = Issue::from_json(&Value::parse(r#"{"id": "T-dddd", "title": "D"}"#).unwrap()).unwrap();
         assert!(plain.blocked_by.is_empty());
         assert!(!plain.to_json().to_string().contains("blocked-by"));
+    }
+
+    #[test]
+    fn comment_threads_round_trip_and_old_comments_stay_as_they_were() {
+        let text = r#"{"id": "T-aaaa", "comments": [
+            {"at": 1, "by": "thread:abc", "text": "old"},
+            {"at": 2, "by": "Ada", "text": "new", "thread": "Fix it"}]}"#;
+        let issue = Issue::from_json(&Value::parse(text).unwrap()).unwrap();
+        assert_eq!(issue.comments[0].thread, None);
+        assert_eq!(issue.comments[1].thread.as_deref(), Some("Fix it"));
+        let json = issue.to_json().to_string();
+        assert!(json.contains(r#"{"at":1,"by":"thread:abc","text":"old"}"#), "{json}");
+        assert!(json.contains(r#"{"at":2,"by":"Ada","text":"new","thread":"Fix it"}"#), "{json}");
     }
 
     #[test]

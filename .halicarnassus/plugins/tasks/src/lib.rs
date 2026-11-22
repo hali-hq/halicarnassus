@@ -7,6 +7,7 @@
 mod cli;
 mod deps;
 mod store;
+mod who;
 
 use std::collections::BTreeMap;
 
@@ -199,6 +200,7 @@ impl Tasks {
             return;
         }
         let place = self.shown();
+        let (by, thread) = who::sign(&place, None);
         let files = match cli::attach(&place, id, screenshot, &[]) {
             Ok(files) => files,
             Err(err) => {
@@ -209,7 +211,7 @@ impl Tasks {
         self.comment.clear();
         host::set_input_text(COMMENT, "");
         self.update(id, |issue| {
-            issue.comments.push(Comment { at: host::now(), by: "you".into(), text, files })
+            issue.comments.push(Comment { at: host::now(), by, thread, text, files })
         });
     }
 
@@ -736,13 +738,7 @@ fn pick(label: &str, on: bool, action: String) -> El {
 }
 
 fn comment_view(c: &Comment, tasks_dir: &str) -> El {
-    let who = if c.by == "you" {
-        "You".to_owned()
-    } else if let Some(id) = c.by.strip_prefix("thread:") {
-        host::thread(id).and_then(|t| t.title).map_or_else(|| "A thread".to_owned(), |t| format!("“{t}”"))
-    } else {
-        c.by.clone()
-    };
+    let (who, via) = who::label(c);
     let mut out = div()
         .flex_col()
         .gap(6.)
@@ -756,6 +752,7 @@ fn comment_view(c: &Comment, tasks_dir: &str) -> El {
                 .flex_row()
                 .gap(6.)
                 .child(text(who).text_xs().semibold())
+                .when_some(via, |d, via| d.child(text(via).text_xs().text_color("text-muted")))
                 .child(text(cli::date_time(c.at)).text_xs().text_color("text-faint")),
         );
     if !c.text.is_empty() {
