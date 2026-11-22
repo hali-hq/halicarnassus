@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311392,
+  "description": "A message sent with `hal thread send` (from another thread) or by a plugin (`send`, `start-thread`: Tasks' Start, the orchestrator) looks exactly like one you typed. Show who sent it.\n\n- **Record the sender** on the user item when it's sent: `thread:<id>` (`hal` already passes `HAL_THREAD`), `plugin:<id>`, or nothing for you. Persist it in the thread file (serde default).\n- **Contract:** `item::user` is a tuple, so changing it would break every plugin. Add a host call (`item-sender(thread, item) -> option<string>`) or a new item case, additively.\n- **Conversation:** a small label above the bubble (\"From “Local JSON Task Tracker Plugin”\", \"From Tasks\"), styled apart from your own messages; clicking a thread opens it.\n- **Open question:** whether Claude should also be told (a short prefix such as `[from thread “…”]` in what it receives), so the recipient knows it's another agent and not you. Costs a few tokens; helps the recipient weigh the instruction.",
+  "id": "T-spsf",
+  "labels": [
+    "threads",
+    "host"
+  ],
+  "priority": 3,
+  "status": "todo",
+  "title": "Mark messages sent by another thread or a plugin",
+  "updated": 1795311392
+}
