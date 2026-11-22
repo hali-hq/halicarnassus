@@ -259,8 +259,12 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
   `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`). `hal thread send <id>
-  [--queue] <text…>` sends a message as if typed (while it works, the message steers: Claude
-  reads it at its next step; `--queue` holds it until the turn ends). `hal thread fork <id>`
+  [--queue] <text…>` sends a message (while it works, the message steers: Claude reads it at its
+  next step; `--queue` holds it until the turn ends). What you send this way, or with `new`, is
+  marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
+  the user]` above it, and the user sees who sent it. A message that starts with such a line
+  came from that thread (or `[From the “<name>” plugin …]`, a plugin), not from the user: answer
+  it with `hal thread send <id>`. `hal thread fork <id>`
   starts a new thread from its conversation so far. `hal thread wait <id>` waits until it's done (or
   needs the user) and prints its reply. `hal thread show <id>` and `hal thread list` read
   them. Start threads only when the user wants work handed off or run in parallel. Threads the

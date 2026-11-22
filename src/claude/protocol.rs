@@ -156,6 +156,10 @@ pub enum ClaudeEvent {
     UserEcho {
         text: String,
     },
+    /// Another Claude session's message (`SendMessage`), which the CLI took
+    /// in on its own: who sent it and what it said, without Claude Code's
+    /// envelope.
+    PeerMessage(PeerMessage),
     ToolResults {
         parent_tool_use_id: Option<String>,
         results: Vec<ToolResult>,
@@ -209,6 +213,70 @@ impl CacheUsage {
     }
 }
 
+/// A message from another Claude session (see [`ClaudeEvent::PeerMessage`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerMessage {
+    /// Its process id, when Claude Code checked it's a local session.
+    pub pid: Option<i32>,
+    /// Its address (`uds:/tmp/cc-socks/<pid>.sock`).
+    pub from: String,
+    /// The name Claude Code gave that session, if it said.
+    pub name: Option<String>,
+    pub body: String,
+}
+
+impl PeerMessage {
+    /// From a `user` line Claude Code wrote for a peer's message: its
+    /// `origin` says so (`{"kind":"peer","from":…,"verifiedPeerPid":…,
+    /// "name":…,"body":…}`). The body is cut out of the envelope when the
+    /// origin doesn't carry it.
+    fn parse(msg: &Value) -> Option<Self> {
+        let origin = msg.get("origin")?;
+        if origin.get("kind").and_then(Value::as_str) != Some("peer") {
+            return None;
+        }
+        let body = match str_field(origin, "body") {
+            Some(body) => body,
+            None => envelope_body(&user_text(msg.get("message")?.get("content")?)?)?,
+        };
+        Some(Self {
+            pid: origin
+                .get("verifiedPeerPid")
+                .and_then(Value::as_i64)
+                .and_then(|pid| i32::try_from(pid).ok()),
+            from: str_field(origin, "from").unwrap_or_default(),
+            name: str_field(origin, "name"),
+            body,
+        })
+    }
+}
+
+/// What's inside the first `<cross-session-message …>…</cross-session-message>`.
+fn envelope_body(text: &str) -> Option<String> {
+    const OPEN: &str = "<cross-session-message";
+    const CLOSE: &str = "</cross-session-message>";
+    let (_, tag) = text.split_once(OPEN)?;
+    let (_, inner) = tag.split_once('>')?;
+    let (body, _) = inner.split_once(CLOSE)?;
+    Some(body.trim_matches('\n').to_owned())
+}
+
+/// A user message's text: the string itself, or its text blocks joined.
+fn user_text(content: &Value) -> Option<String> {
+    match content.as_str() {
+        Some(text) => Some(text.to_owned()),
+        None => Some(
+            content
+                .as_array()?
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| str_field(b, "text"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
 /// Parse one stdout line. Returns `None` for messages the UI doesn't need.
 pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
     let msg: Value = serde_json::from_str(line).ok()?;
@@ -249,6 +317,15 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             })
         }
 
+        // Another session's message, which the CLI read on its own: not
+        // one of ours, so not an echo of what we wrote.
+        "user"
+            if parent.is_none()
+                && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("peer") =>
+        {
+            PeerMessage::parse(&msg).map(ClaudeEvent::PeerMessage)
+        }
+
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
         "user" if parent.is_none() && msg.get("message")?.get("content").is_some_and(|c| {
             c.as_array().is_some_and(|blocks| {
@@ -257,17 +334,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             }) || c.is_string()
         }) =>
         {
-            let content = msg.get("message")?.get("content")?;
-            let text = match content.as_str() {
-                Some(text) => text.to_owned(),
-                None => content
-                    .as_array()?
-                    .iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|b| str_field(b, "text"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+            let text = user_text(msg.get("message")?.get("content")?)?;
             Some(ClaudeEvent::UserEcho { text })
         }
 
@@ -605,6 +672,32 @@ mod tests {
     fn skips_subagent_stream_events() {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_1"}"#;
         assert!(parse_line(line).is_none());
+    }
+
+    #[test]
+    fn peer_messages_are_not_echoes() {
+        // As Claude Code 2.1 writes one SendMessage delivered to an idle session.
+        let line = r#"{"type":"user","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/cc-socks/6485.sock\" from-name=\"proj-67\" from-mode=\"prompting\">\nping\n</cross-session-message>\n\nThis came from another Claude session."},"parent_tool_use_id":null,"isReplay":true,"isSynthetic":true,"origin":{"kind":"peer","from":"uds:/tmp/cc-socks/6485.sock","verifiedPeerPid":6485,"name":"proj-67","body":"ping","verifiedLocal":true}}"#;
+        let expected = PeerMessage {
+            pid: Some(6485),
+            from: "uds:/tmp/cc-socks/6485.sock".into(),
+            name: Some("proj-67".into()),
+            body: "ping".into(),
+        };
+        let peer = |line: &str| match parse_line(line) {
+            Some(ClaudeEvent::PeerMessage(peer)) => peer,
+            other => panic!("expected a peer message, got {other:?}"),
+        };
+        assert_eq!(peer(line), expected);
+        // Without `body` in the origin, it's cut out of the envelope.
+        assert_eq!(peer(&line.replace(r#","body":"ping""#, "")), expected);
+    }
+
+    #[test]
+    fn envelope_bodies() {
+        assert_eq!(envelope_body("x <cross-session-message from=\"a\">\nhi\nthere\n</cross-session-message> y").as_deref(), Some("hi\nthere"));
+        assert_eq!(envelope_body("<cross-session-message from=\"a\">unclosed"), None);
+        assert_eq!(envelope_body("plain"), None);
     }
 
     #[test]

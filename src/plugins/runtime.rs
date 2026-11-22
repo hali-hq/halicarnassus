@@ -43,18 +43,23 @@ pub enum Effect {
     ArchiveThread(String),
     UnarchiveThread(String),
     OpenFolder,
+    /// `sender`: `None` when a built-in sends for the user.
     Send {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
+        sender: Option<crate::thread::Sender>,
     },
     Interrupt(String),
     QueueMessage {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
+        sender: Option<crate::thread::Sender>,
     },
     Unqueue(String, u64),
+    /// Send a queued message now: (thread, outbox id).
+    SendQueued(String, u64),
     ForkThread(String),
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
@@ -133,6 +138,7 @@ pub enum Effect {
         id: String,
         cwd: PathBuf,
         prompt: String,
+        sender: Option<crate::thread::Sender>,
         setup: Box<crate::app_state::NewThread>,
     },
     /// The user went somewhere (`host::visit`).
@@ -148,6 +154,8 @@ unsafe impl Send for AppPtr {}
 
 pub struct HostState {
     pub plugin_id: String,
+    /// Its manifest's name, for saying who sent a message.
+    pub plugin_name: String,
     wasi: WasiCtx,
     table: ResourceTable,
     stderr: MemoryOutputPipe,
@@ -258,6 +266,7 @@ impl Runtime {
             &self.engine,
             HostState {
                 plugin_id: String::new(),
+                plugin_name: String::new(),
                 wasi,
                 table: ResourceTable::new(),
                 stderr,
@@ -281,6 +290,7 @@ impl Runtime {
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
             .map_err(anyhow::Error::msg)?;
         instance.store.data_mut().plugin_id = manifest.id.clone();
+        instance.store.data_mut().plugin_name = manifest.name.clone();
         instance.store.data_mut().capabilities = manifest.capabilities.clone();
         Ok((instance, manifest))
     }

@@ -560,6 +560,12 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
                 if ours { ok("yes") } else { fail("no") }
             })
         }
+        // For `hal hook send-message` too: the line naming the calling thread
+        // that goes above its message to another thread.
+        (Some("message-header"), _) => cx.update(|cx| match super::cli_thread::caller_sender(thread.as_deref(), cx) {
+            Some(sender) => ok(sender.header()),
+            None => fail("Not run by one of the app's threads."),
+        }),
         (Some(verb @ ("grant" | "revoke")), Some(id)) => {
             let capability = arg(2).unwrap_or(crate::processes::CAPABILITY).to_owned();
             let allow = verb == "grant";
