@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795357231,
+      "by": "Paulius Imbrasas",
+      "text": "New host function open-choosing(reference), additive: the host calls the current layout plugin's call(\"open-choosing\", [reference]); tiling answers Ok and shows ⌘P's ghost carrying it; Err (or no such method) falls back to open(reference, beside). ⌘K ⌘Enter/⌘-click and the sidebar's ⌘-click and 'Open in a new pane' use it; the new-pane:<ref> command suffix and its escaping are gone. Old-SDK plugins still load. Worker thread ee76c4ab, branch ghost-channel (8715bb8), merged as 57972aa. Live after the next install.",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795354181,
   "description": "T-lopt (5571689) has the palette run `hal.layouts/new-pane:<reference>`, with `/` and `%` escaped. It relies on the host passing everything after the last `/` of a command id to the plugin unchecked, which the contract doesn't promise: if the host ever validates command names against manifests, ⌘Enter in ⌘K breaks. Replace it with something the contract states, additively: e.g. a `choose` placement for `host::open` (the layout starts its ghost for that reference), or a `run-command-with(id, arg)` host function. Then also use it for the sidebar's ⌘-click / \"Open in a new pane\", which T-lopt left alone because `plugins/sidebar` had someone else's uncommitted edits.",
   "id": "T-ju9x",
@@ -10,7 +17,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "A proper channel for ⌘K to start the ghost pane with a reference",
-  "updated": 1795354181
+  "updated": 1795357231
 }
