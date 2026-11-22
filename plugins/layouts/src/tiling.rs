@@ -8,6 +8,8 @@
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
 //! manager (see `move_ghost`); Enter puts it there and opens its picker.
 //! ⇧⌘P (Pane: Move) lifts the focused pane into the same ghost to move it.
+//! While choosing, the panes are drawn as Enter would leave them (see
+//! `chosen`), but the real tree doesn't change until Enter.
 //!
 //! `open` requests land here: a pane that already shows the reference is
 //! focused; otherwise it replaces what the last used pane shows (never a
@@ -125,8 +127,9 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
-    /// Where ⌘P's ghost would go while the arrow keys move it about. Only
-    /// drawn over the panes: they don't change until Enter puts it there.
+    /// Where ⌘P's ghost would go while the arrow keys move it about. The
+    /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
+    /// but `root` doesn't change until Enter.
     ghost: Option<Spot>,
     /// What Enter shows in the ghost's pane: a reference (⌘K's ⌘Enter), or
     /// "" for an empty pane with its picker open (⌘P).
@@ -432,15 +435,23 @@ pub const RESIZE_STEP: f32 = 0.04;
 /// The smallest share of the window a resize key leaves a tile.
 const MIN_SHARE: f32 = 0.06;
 
-/// The id ⌘P's ghost has in a preview of the tree (never a real pane's).
-const GHOST: u32 = u32::MAX;
-
 /// Where ⌘P's ghost would go: beside a pane, or along one of the window's
 /// edges (taking `share` of its width or height).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spot {
     Beside { target: u32, axis: Axis, before: bool },
     Edge { axis: Axis, before: bool, share: f32 },
+}
+
+/// The tree as Enter would leave it, with the ghost where it is: see
+/// [`Tiling::chosen`].
+struct Chosen {
+    tree: Tile,
+    next_id: u32,
+    /// The new pane, or the one being moved.
+    pane: u32,
+    /// Whether it differs from `root` (a move beside itself doesn't).
+    changed: bool,
 }
 
 impl Spot {
@@ -997,11 +1008,28 @@ impl Tiling {
         host::set_timer(250, "tile-focus-ghost:again");
     }
 
-    /// The tree as it would be with the ghost in it (as pane `GHOST`).
-    fn preview(&self) -> Option<Tile> {
+    /// What Enter would do with the ghost where it is, worked out afresh
+    /// from the untouched `root` each time, so going round in circles can't
+    /// drift: the tree with the new pane in the ghost's spot (or the moving
+    /// pane moved there). It's what's drawn while choosing, and what Enter
+    /// commits. `None` without a ghost, or when its spot is gone.
+    fn chosen(&self) -> Option<Chosen> {
+        let spot = self.ghost?;
         let mut tree = self.root.clone();
-        let mut next = self.next_id;
-        self.ghost?.apply(&mut tree, Pane::new(GHOST, ""), &mut next).then_some(tree)
+        let mut next_id = self.next_id;
+        if let Some(pane) = self.moving {
+            // Beside itself is where it is already: nothing moves.
+            let moved = !matches!(spot, Spot::Beside { target, .. } if target == pane || self.root.pane(target).is_none())
+                && tree.take(pane).is_some_and(|p| spot.apply(&mut tree, p, &mut next_id));
+            if !moved {
+                (tree, next_id) = (self.root.clone(), self.next_id);
+            }
+            return Some(Chosen { tree, next_id, pane, changed: moved });
+        }
+        let pane = next_id;
+        next_id += 1;
+        spot.apply(&mut tree, Pane::new(pane, &self.ghost_shows), &mut next_id)
+            .then_some(Chosen { tree, next_id, pane, changed: true })
     }
 
     /// Where `spot` would put a pane, as [x0, y0, x1, y1] in a unit square,
@@ -1033,7 +1061,7 @@ impl Tiling {
     /// ones in line with it. ← → go to left and right halves, ↑ ↓ to top and
     /// bottom ones: so from right of a pane, ↓ goes to its bottom half, and
     /// ↓ again out to span the bottom. At an edge with nothing further, it
-    /// spans that edge. The panes never change on the way. Returns whether
+    /// spans that edge. The real panes never change on the way. Returns whether
     /// it moved.
     fn move_ghost(&mut self, dir: Dir) -> bool {
         const EPS: f32 = 1e-3;
@@ -1115,36 +1143,27 @@ impl Tiling {
 
     /// Enter: a new pane where the ghost is, showing what the ghost was for
     /// (empty for ⌘P). Returns the pane, if there was a ghost.
+    /// For a move, the pane keeps its id, what it shows and its history: its
+    /// old place closes as if it had been closed; beside itself, nothing
+    /// moves (and this returns `None`). Exactly what was drawn while
+    /// choosing ([`Tiling::chosen`]).
     fn place_ghost(&mut self) -> Option<u32> {
-        let spot = self.ghost.take()?;
-        if let Some(pane) = self.moving.take() {
-            return self.move_to(pane, spot).then_some(pane);
+        let chosen = self.chosen();
+        self.ghost = None;
+        let moving = self.moving.take();
+        self.ghost_shows.clear();
+        let Chosen { tree, next_id, pane, changed } = chosen?;
+        if !changed {
+            return None;
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        let shows = std::mem::take(&mut self.ghost_shows);
-        self.add(Pane::new(id, &shows), |root, pane, next_id| spot.apply(root, pane, next_id)).then(|| {
-            self.focus(id);
-            id
-        })
-    }
-
-    /// Move `pane` to `spot`, keeping its id, what it shows and its history:
-    /// its old place closes as if it had been closed. Beside itself is where
-    /// it is already. Returns whether it moved.
-    fn move_to(&mut self, pane: u32, spot: Spot) -> bool {
-        if matches!(spot, Spot::Beside { target, .. } if target == pane || self.root.pane(target).is_none()) {
-            return false;
+        let before = self.shape();
+        (self.root, self.next_id) = (tree, next_id);
+        if moving.is_none() {
+            // A new pane: closing it straight away puts the sizes back.
+            self.added = Some(Added { pane, before, after: self.shape() });
         }
-        let mut tree = self.root.clone();
-        let mut next = self.next_id;
-        let Some(p) = tree.take(pane) else { return false };
-        if !spot.apply(&mut tree, p, &mut next) {
-            return false;
-        }
-        (self.root, self.next_id) = (tree, next);
         self.focus(pane);
-        true
+        Some(pane)
     }
 
     /// The ghost's keys: arrows move it, Enter puts it there, Escape forgets
@@ -1315,6 +1334,12 @@ impl Tiling {
     pub fn handle(&mut self, event: &UiEvent) -> bool {
         match event {
             UiEvent::SplitResized((id, sizes)) => {
+                // Dragged in the preview, whose splits aren't `root`'s:
+                // give up on the ghost and keep the panes as they were.
+                if self.ghost.take().is_some() {
+                    self.moving = None;
+                    return false;
+                }
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
                 id.is_some_and(|id| self.root.set_sizes(id, sizes))
             }
@@ -1550,6 +1575,9 @@ struct Ctx {
     active: OnceCell<Option<String>>,
     panes: usize,
     focused: u32,
+    /// The pane under the ghost's glass while choosing where it goes: the
+    /// new one (drawn as the ghost alone) or the one being moved.
+    ghost: Option<u32>,
 }
 
 impl Ctx {
@@ -1585,42 +1613,25 @@ impl Ctx {
 impl Tiling {
     pub fn render(&self) -> El {
         // The accent marks where ⌘D and ⌘W go.
-        let cx = Ctx {
+        let mut cx = Ctx {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
             panes: self.pane_count(),
             focused: self.command_pane(),
+            ghost: None,
         };
-        div()
-            .size_full()
-            .relative()
-            .child(self.tile(&self.root, true, true, &cx))
-            .when_some(self.ghost_overlay(), |d, ghost| d.child(ghost))
-    }
-
-    /// ⌘P's ghost, drawn over the panes where it would go, without moving
-    /// them. Fractions place it: rows and columns of spacers, since offsets
-    /// only come in pixels.
-    fn ghost_overlay(&self) -> Option<El> {
-        let tree = self.preview()?;
-        let (_, r) = tree.rects().into_iter().find(|(id, _)| *id == GHOST)?;
-        Some(
-            div()
-                .absolute()
-                .inset(0.)
-                .flex_col()
-                .child(div().w_full().h_frac(r[1]).flex_none())
-                .child(
-                    div()
-                        .w_full()
-                        .h_frac(r[3] - r[1])
-                        .flex_none()
-                        .flex_row()
-                        .child(div().h_full().w_frac(r[0]).flex_none())
-                        .child(Self::ghost().w_frac(r[2] - r[0]).h_full().flex_none()),
-                ),
-        )
+        // Choosing where a pane goes: the panes as Enter would leave them,
+        // with the ghost's glass on that pane.
+        let chosen = self.chosen();
+        let tree = match &chosen {
+            Some(chosen) => {
+                cx.ghost = Some(chosen.pane);
+                &chosen.tree
+            }
+            None => &self.root,
+        };
+        div().size_full().relative().child(self.tile(tree, true, true, &cx))
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -1641,10 +1652,16 @@ impl Tiling {
 
     fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
+        let ghost = cx.ghost == Some(id);
+        if ghost && self.moving.is_none() {
+            // The new pane: only the ghost until Enter.
+            return Self::ghost().size_full();
+        }
         let sidebarish = pane.show == SIDEBAR;
         div()
             .size_full()
             .flex_col()
+            .relative()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
@@ -1654,6 +1671,8 @@ impl Tiling {
             } else {
                 div().flex_1().min_h_0().child(mount(pane.show.as_str(), format!("pane-{id}"), "{}"))
             })
+            // The pane being moved, in its new place under the glass.
+            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the
@@ -2519,7 +2538,8 @@ mod tests {
 
     /// Where the ghost would be, as [x0, y0, x1, y1] rounded to hundredths.
     fn ghost_rect(t: &Tiling) -> [f32; 4] {
-        let (_, r) = t.preview().unwrap().rects().into_iter().find(|(p, _)| *p == GHOST).unwrap();
+        let c = t.chosen().unwrap();
+        let (_, r) = c.tree.rects().into_iter().find(|(p, _)| *p == c.pane).unwrap();
         r.map(|v| (v * 100.).round() / 100.)
     }
 
@@ -2729,6 +2749,136 @@ mod tests {
         assert_eq!(t.focused, id);
     }
 
+    /// Sidebar (2) · 3 · (10 over 11): the user's `AB / AC`.
+    fn a_column_split_in_two() -> Tiling {
+        let mut t = two_panes_and_a_ghost();
+        t.ghost = None;
+        let mut next = t.next_id;
+        t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
+        t.next_id = next;
+        t
+    }
+
+    /// The tree's shape and sizes, where each pane is, and what each shows.
+    type Snapshot = (Vec<Node>, Vec<(u32, [f32; 4])>, Vec<String>);
+
+    /// Everything Enter could change: see [`Snapshot`].
+    fn snapshot(root: &Tile) -> Snapshot {
+        let mut shape = Vec::new();
+        root.shape(&mut shape);
+        let mut ids = Vec::new();
+        root.pane_ids(&mut ids);
+        let shows = ids.iter().map(|id| root.pane(*id).unwrap().show.clone()).collect();
+        (shape, root.rects(), shows)
+    }
+
+    /// Escape, without the host: what `ghost_key` does to the state.
+    fn escape(t: &mut Tiling) {
+        t.ghost = None;
+        t.moving = None;
+    }
+
+    /// A fixed walk of arrow keys, `n` long, from `seed`.
+    fn walk(seed: u32, n: usize) -> Vec<Dir> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                [Dir::Left, Dir::Right, Dir::Up, Dir::Down][(x >> 16) as usize % 4]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moving_shows_the_result_while_choosing() {
+        // Move 11 right, out of the stack: the preview already has the four
+        // side by side, all full height, and Enter gives exactly that.
+        let mut t = a_column_split_in_two();
+        t.focus(11);
+        let original = snapshot(&t.root);
+        assert!(t.lift());
+        assert!(t.move_ghost(Dir::Right));
+        let chosen = t.chosen().unwrap();
+        assert_eq!(chosen.pane, 11);
+        let preview = snapshot(&chosen.tree);
+        assert!(preview.1.iter().all(|(_, r)| r[1] == 0. && r[3] == 1.), "{:?}", preview.1);
+        assert_eq!(preview.1.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [2, 3, 10, 11]);
+        // Nothing real changed yet.
+        assert_eq!(snapshot(&t.root), original);
+        assert_eq!(t.place_ghost(), Some(11));
+        assert_eq!(snapshot(&t.root), preview);
+    }
+
+    #[test]
+    fn escape_after_any_moves_leaves_the_panes_exactly() {
+        for seed in 0..40 {
+            let mut t = a_column_split_in_two();
+            t.focus([3, 10, 11][seed as usize % 3]);
+            let original = snapshot(&t.root);
+            let next_id = t.next_id;
+            if seed % 2 == 0 {
+                assert!(t.lift());
+            } else {
+                t.ghost = Some(Spot::Beside { target: t.command_pane(), axis: Axis::Horizontal, before: false });
+            }
+            for dir in walk(seed, 30) {
+                t.move_ghost(dir);
+                assert!(t.chosen().is_some());
+                assert_eq!(snapshot(&t.root), original, "seed {seed}");
+            }
+            escape(&mut t);
+            assert!(t.chosen().is_none());
+            assert_eq!(snapshot(&t.root), original, "seed {seed}");
+            assert_eq!(t.next_id, next_id);
+        }
+    }
+
+    #[test]
+    fn enter_gives_exactly_the_preview() {
+        for seed in 0..40 {
+            for moving in [true, false] {
+                let mut t = a_column_split_in_two();
+                t.focus([3, 10, 11][seed as usize % 3]);
+                if moving {
+                    assert!(t.lift());
+                } else {
+                    t.ghost = Some(Spot::Beside { target: t.command_pane(), axis: Axis::Horizontal, before: false });
+                }
+                for dir in walk(seed + 100, seed as usize % 9) {
+                    t.move_ghost(dir);
+                }
+                let chosen = t.chosen().unwrap();
+                let (preview, pane, changed) = (snapshot(&chosen.tree), chosen.pane, chosen.changed);
+                assert_eq!(t.place_ghost(), changed.then_some(pane), "seed {seed}");
+                assert_eq!(snapshot(&t.root), preview, "seed {seed}, moving {moving}");
+                assert_eq!(t.next_id, chosen.next_id);
+                assert_eq!(t.focused, pane);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_there_and_back_doesnt_drift() {
+        // Move 11 out to the right and back under 10, over and over: the
+        // sizes come back each time.
+        let mut t = a_column_split_in_two();
+        let original = snapshot(&t.root).1;
+        for _ in 0..20 {
+            t.focus(11);
+            assert!(t.lift());
+            t.ghost = Some(Spot::Edge { axis: Axis::Horizontal, before: false, share: 0.3 });
+            assert_eq!(t.place_ghost(), Some(11));
+            assert!(t.lift());
+            t.ghost = beside(10, Axis::Vertical, false);
+            assert_eq!(t.place_ghost(), Some(11));
+        }
+        let now = snapshot(&t.root).1;
+        for ((a, ra), (b, rb)) in original.iter().zip(&now) {
+            assert_eq!(a, b);
+            assert!(ra.iter().zip(rb).all(|(x, y)| (x - y).abs() < 1e-4), "{ra:?} {rb:?}");
+        }
+    }
+
     #[test]
     fn sidebar_hides_and_comes_back_at_its_width() {
         let mut t = Tiling::default();
@@ -2896,7 +3046,7 @@ mod tests {
 
     /// The header's own click (its root node, last in the wire format).
     fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3 };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3, ghost: None };
         let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
         nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
     }
@@ -3016,7 +3166,7 @@ mod tests {
 
     #[test]
     fn titles_never_show_bare_ids() {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 1, focused: 0 };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 1, focused: 0, ghost: None };
         assert_eq!(cx.title("terminal:term-2"), "Terminal");
         assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
         assert_eq!(cx.title("panel:hal.files/files"), "files");
