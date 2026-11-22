@@ -687,9 +687,13 @@ impl Composer {
                     host::set_effort(thread, Some(next));
                 }
             }
+            // Full access isn't in the cycle (as in Claude Code): it's picked
+            // from the menu on purpose, never landed on by pressing again.
             Switch::Mode => {
-                let at = MODES.iter().position(|(m, _, _)| *m == info.mode).unwrap_or(0);
-                host::set_mode(thread, MODES[(at + 1) % MODES.len()].0);
+                let cycle: Vec<PermissionMode> =
+                    MODES.iter().map(|(m, _, _)| *m).filter(|m| *m != PermissionMode::FullAccess).collect();
+                let at = cycle.iter().position(|m| *m == info.mode);
+                host::set_mode(thread, cycle[at.map_or(0, |i| (i + 1) % cycle.len())]);
             }
             Switch::Worktree => {
                 if is_fresh(&info) && can_use_worktree(&info) {
