@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795366801,
+      "by": "Paulius Imbrasas",
+      "text": "Merged (modal-focus, 29fa0dd). Root remembers what had the keyboard (widget and Screen.focused) when a modal opens (modal layer: ⌘K, window panels; or an approval card) and, one render after it closes, gives it back via screen::return_keyboard: the remembered widget if still drawn, else focus_view(remembered view); left alone if the modal's action moved the keyboard somewhere drawn; Screen.focused never stays on the gone modal. Host only, no contract change. Worker thread 28886c3d; reviewed by the coordinator. Live after the next install.",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795362726,
   "description": "Found by the T-qrw0 review (2026-11-22). When ⌘K closes, nothing gives the keyboard back to the input that had it before (usually the composer): the palette input's ancestors are gone, so `on_focus_lost` finds no target. On main nothing has focus afterwards (global shortcuts still work, typed text goes nowhere); since T-qrw0 the root's fallback takes the keyboard two renders later, so shortcuts and the hint work but typing still goes nowhere. Also `Screen.focused` keeps pointing at the closed modal's view.\n\n**Fix:** when a modal opens, remember the focused handle (and the focused view); when it closes, give the keyboard back to it if it's still rendered, else to the focused pane's view (`focus_view`), and update `Screen.focused`. Applies to every modal (⌘K, approval cards, window panels), not just the palette. Test: open and close ⌘K with the composer focused, then type: the text lands in the composer.",
   "id": "T-s09w",
@@ -9,7 +16,7 @@
   ],
   "priority": 2,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "After ⌘K (or any modal) closes, the keyboard doesn't go back to where it was",
-  "updated": 1795362726
+  "updated": 1795366801
 }
