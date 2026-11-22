@@ -1,0 +1,12 @@
+[package]
+name = "settings"
+description = "Settings: a window of sections that plugins contribute"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

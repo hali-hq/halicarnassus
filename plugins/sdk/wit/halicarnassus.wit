@@ -429,10 +429,25 @@ interface types {
 
     // ---- Manifest ------------------------------------------------------------
 
+    /// How a panel that opens as a window is shown, over the dimmed app.
+    /// The host draws the frame; your panel draws what's inside it.
+    enum window-size {
+        /// Narrow and near the top, as tall as your content (cap it
+        /// yourself), in a plain card (⌘K).
+        compact,
+        /// A large dialog with a title bar and a close button (Settings).
+        /// Your panel fills it.
+        dialog,
+    }
+
     record surface-info {
         name: string,
         title: string,
         description: string,
+        /// Set for a panel that opens as a window rather than in a pane:
+        /// `open(panel:…)` shows it over everything, and the catalog (so
+        /// pane pickers) leaves it out. Only for panels, not layouts.
+        window: option<window-size>,
     }
 
     /// A kind of reference a plugin can show, and the panel that shows it.
@@ -448,6 +463,16 @@ interface types {
         title: string,
         /// Default keybinding, e.g. "cmd-k", "escape", "cmd-shift-p".
         keys: option<string>,
+    }
+
+    /// A section your plugin adds to Settings: one of your panels, mounted
+    /// beside the section list when it's picked.
+    record settings-info {
+        /// One of your panels.
+        panel: string,
+        title: string,
+        /// An icon for the section list, e.g. "palette".
+        icon: string,
     }
 
     record manifest {
@@ -467,6 +492,8 @@ interface types {
         capabilities: list<string>,
         /// The kinds of reference your panels show (`thread`, `file`, …).
         viewers: list<viewer-info>,
+        /// Sections you add to Settings. Their panels aren't offered to panes.
+        settings: list<settings-info>,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -765,6 +792,17 @@ interface types {
         title: string,
         description: string,
         is-layout: bool,
+        /// How it opens, if it's a window (see `surface-info.window`).
+        window: option<window-size>,
+    }
+
+    /// A section of Settings, from some plugin's manifest.
+    record settings-section {
+        /// Qualified panel: "<plugin-id>/<panel>".
+        panel: string,
+        title: string,
+        icon: string,
+        plugin-name: string,
     }
 
     record process-read-result {
@@ -807,6 +845,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
+        settings-section,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info,
         file-info, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
     };
@@ -888,14 +927,19 @@ interface host {
     request-render: func();
     /// Fire `ui-event::timer(token)` after `ms` milliseconds.
     set-timer: func(ms: u32, token: string);
-    /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything.
+    /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,
+    /// mounted with `props`. A panel declared as a window gets its frame
+    /// (`surface-info.window`); `open(panel:…)` does the same without props.
+    /// Any other panel draws its own card, 640 px wide.
     open-modal: func(panel: string, props: string);
     close-modal: func();
 
     // ---- What's shown --------------------------------------------------------
     /// Ask for something to be shown. The current layout decides where
     /// (`ui-event::open-requested`); the tiling layout reveals a pane that
-    /// already shows it, else uses the pane you last used.
+    /// already shows it, else uses the pane you last used. A panel that's a
+    /// window opens over everything instead (see `open-modal`), and `close`
+    /// closes it.
     open: func(reference: reference, placement: placement);
     /// Ask for something to stop being shown: the layout closes the panes
     /// that show it (`ui-event::close-requested`). What they showed keeps
@@ -923,6 +967,8 @@ interface host {
     current-layout: func() -> string;
     set-layout: func(layout: string);
     surfaces: func() -> list<surface-ref>;
+    /// Every plugin's Settings sections, in load order.
+    settings-sections: func() -> list<settings-section>;
     commands: func() -> list<command-ref>;
     run-command: func(id: string);
     plugins: func() -> list<plugin-status>;
