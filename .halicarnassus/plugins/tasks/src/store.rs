@@ -91,6 +91,125 @@ pub fn parse_priority(s: &str) -> Option<u8> {
     }
 }
 
+/// Priority as a sort key: urgent first, no priority last.
+pub fn priority_rank(p: u8) -> u8 {
+    if p == 0 { 5 } else { p }
+}
+
+/// T-shirt sizes, how much work an issue is: 0 none, 1 XS … 5 XL.
+pub const SIZES: [u8; 5] = [1, 2, 3, 4, 5];
+
+/// How a size is written in issue files and on the command line.
+pub fn size_key(s: u8) -> &'static str {
+    match s {
+        1 => "xs",
+        2 => "s",
+        3 => "m",
+        4 => "l",
+        5 => "xl",
+        _ => "none",
+    }
+}
+
+/// "M", or "No size".
+pub fn size_title(s: u8) -> &'static str {
+    match s {
+        1 => "XS",
+        2 => "S",
+        3 => "M",
+        4 => "L",
+        5 => "XL",
+        _ => "No size",
+    }
+}
+
+/// "Medium": for tooltips.
+pub fn size_name(s: u8) -> &'static str {
+    match s {
+        1 => "Extra small",
+        2 => "Small",
+        3 => "Medium",
+        4 => "Large",
+        5 => "Extra large",
+        _ => "No size",
+    }
+}
+
+pub fn parse_size(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_'], "-").as_str() {
+        "" | "0" | "none" | "no" | "-" => Some(0),
+        "xs" | "extra-small" => Some(1),
+        "s" | "small" => Some(2),
+        "m" | "medium" | "med" => Some(3),
+        "l" | "large" => Some(4),
+        "xl" | "extra-large" => Some(5),
+        _ => None,
+    }
+}
+
+/// Size as a sort key: smallest first, unsized last.
+pub fn size_rank(s: u8) -> u8 {
+    if s == 0 { 6 } else { s }
+}
+
+/// How issues are ordered within each status group (the panel and `list`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    /// Most urgent first, then newest.
+    #[default]
+    Priority,
+    /// Smallest first (quick wins), then most urgent.
+    Size,
+    /// Newest first.
+    Created,
+    /// Most recently updated first.
+    Updated,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Priority, Sort::Size, Sort::Created, Sort::Updated];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Sort::Priority => "priority",
+            Sort::Size => "size",
+            Sort::Created => "created",
+            Sort::Updated => "updated",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Sort::Priority => "Priority",
+            Sort::Size => "Size",
+            Sort::Created => "Newest",
+            Sort::Updated => "Recently updated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Sort> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "newest" | "new" => Some(Sort::Created),
+            "recent" => Some(Sort::Updated),
+            other => Sort::ALL.into_iter().find(|s| s.key() == other),
+        }
+    }
+
+    /// Compare two issues in the same status group. Ties go to the newest.
+    pub fn compare(self, a: &Issue, b: &Issue) -> std::cmp::Ordering {
+        let newest = b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id));
+        match self {
+            Sort::Priority => priority_rank(a.priority).cmp(&priority_rank(b.priority)).then(newest),
+            Sort::Size => size_rank(a.size)
+                .cmp(&size_rank(b.size))
+                .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
+                .then(newest),
+            Sort::Created => newest,
+            Sort::Updated => b.updated.cmp(&a.updated).then(newest),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Comment {
     /// Unix seconds.
@@ -108,6 +227,8 @@ pub struct Issue {
     pub title: String,
     pub status: Status,
     pub priority: u8,
+    /// How much work it is (`SIZES`; 0 when nobody has said).
+    pub size: u8,
     pub labels: Vec<String>,
     /// Ids of the issues this one waits for (`blocked-by`; see `deps.rs`).
     pub blocked_by: Vec<String>,
@@ -125,6 +246,7 @@ impl Issue {
             title,
             status: Status::Todo,
             priority: 0,
+            size: 0,
             labels: Vec::new(),
             blocked_by: Vec::new(),
             created: now,
@@ -143,6 +265,10 @@ impl Issue {
         map.insert("status".into(), s(self.status.key()));
         map.insert("priority".into(), n(u64::from(self.priority)));
         map.insert("labels".into(), Value::Array(self.labels.iter().map(|l| s(l)).collect()));
+        // Left out when unset, like `blocked-by`.
+        if self.size != 0 {
+            map.insert("size".into(), s(size_key(self.size)));
+        }
         // Left out when empty, so files from before it existed don't change.
         if !self.blocked_by.is_empty() {
             map.insert("blocked-by".into(), Value::Array(self.blocked_by.iter().map(|b| s(b)).collect()));
@@ -186,6 +312,7 @@ impl Issue {
             title: str_of(v, "title"),
             status: v.get("status").and_then(Value::as_str).and_then(Status::parse).unwrap_or(Status::Todo),
             priority: u8::try_from(num(v, "priority").min(4)).unwrap_or(0),
+            size: v.get("size").and_then(Value::as_str).and_then(parse_size).unwrap_or(0),
             labels: strings(v, "labels"),
             blocked_by: strings(v, "blocked-by").iter().map(|b| normalize_id(b)).collect(),
             created: num(v, "created"),
@@ -412,5 +539,37 @@ mod tests {
         let plain = Issue::from_json(&Value::parse(r#"{"id": "T-dddd", "title": "D"}"#).unwrap()).unwrap();
         assert!(plain.blocked_by.is_empty());
         assert!(!plain.to_json().to_string().contains("blocked-by"));
+    }
+
+    #[test]
+    fn size_round_trips_and_is_left_out_when_unset() {
+        let v = Value::parse(r#"{"id": "T-aaaa", "title": "A", "size": "XL"}"#).unwrap();
+        let issue = Issue::from_json(&v).unwrap();
+        assert_eq!(issue.size, 5);
+        assert!(issue.to_json().to_string().contains(r#""size":"xl""#));
+        let plain = Issue::from_json(&Value::parse(r#"{"id": "T-bbbb", "title": "B"}"#).unwrap()).unwrap();
+        assert_eq!(plain.size, 0);
+        assert!(!plain.to_json().to_string().contains("size"));
+        // Unknown sizes read as none rather than failing the whole file.
+        let odd = Issue::from_json(&Value::parse(r#"{"id": "T-cccc", "size": "huge"}"#).unwrap()).unwrap();
+        assert_eq!(odd.size, 0);
+    }
+
+    fn issue(id: &str, priority: u8, size: u8, created: u64) -> Issue {
+        let v = Value::parse(&format!(r#"{{"id": "{id}", "priority": {priority}, "created": {created}}}"#)).unwrap();
+        Issue { size, ..Issue::from_json(&v).unwrap() }
+    }
+
+    #[test]
+    fn sorts_put_unset_values_last() {
+        let issues = [issue("T-a", 0, 3, 1), issue("T-b", 2, 0, 2), issue("T-c", 1, 5, 3), issue("T-d", 2, 1, 4)];
+        let order = |sort: Sort| {
+            let mut v: Vec<&Issue> = issues.iter().collect();
+            v.sort_by(|a, b| sort.compare(a, b));
+            v.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(Sort::Priority), ["T-c", "T-d", "T-b", "T-a"]);
+        assert_eq!(order(Sort::Size), ["T-d", "T-a", "T-c", "T-b"]);
+        assert_eq!(order(Sort::Created), ["T-d", "T-c", "T-b", "T-a"]);
     }
 }

@@ -8,7 +8,8 @@
     "host"
   ],
   "priority": 0,
+  "size": "xl",
   "status": "todo",
   "title": "Optional plugins: a marketplace installed from GitHub",
-  "updated": 1795314776
+  "updated": 1795316021
 }

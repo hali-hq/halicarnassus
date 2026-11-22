@@ -7,7 +7,8 @@
     "tasks"
   ],
   "priority": 0,
+  "size": "xs",
   "status": "todo",
   "title": "Tasks panel: focus the filter box when it opens",
-  "updated": 1795315529
+  "updated": 1795316016
 }

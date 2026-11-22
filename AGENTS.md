@@ -33,6 +33,7 @@ per issue in `.tasks/`, committed with the code.
   no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
   `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
   `blocked-by` lists the issues this one waits for; leave it out when there are none.
+  `size` is how much work it is: `xs`, `s`, `m`, `l` or `xl`; leave it out when unsized.
   Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
 
 How to use it:

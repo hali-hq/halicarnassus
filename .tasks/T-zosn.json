@@ -24,7 +24,8 @@
     "conversation"
   ],
   "priority": 0,
+  "size": "m",
   "status": "todo",
   "title": "Show hal calls as their own tool rows, not plain Bash",
-  "updated": 1795313779
+  "updated": 1795316021
 }

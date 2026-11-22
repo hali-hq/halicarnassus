@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use hal_sdk::*;
 
-use crate::store::{Claim, Comment, Issue, Place, Status};
+use crate::store::{Claim, Comment, Issue, Place, Sort, Status};
 
 const ID: &str = "halicarnassus.tasks";
 const FILTER: &str = "filter";
@@ -43,6 +43,10 @@ struct Tasks {
     edit_desc: String,
     comment: String,
     show_closed: bool,
+    /// How issues are ordered within each status group.
+    sort: Sort,
+    /// The sort menu is open.
+    sort_menu: bool,
     /// Something to say at the bottom (last action's error).
     notice: Option<String>,
     /// An action that failed while the user was being asked for access:
@@ -115,7 +119,7 @@ impl Tasks {
         cli::shown_status(issue, self.claims.get(&issue.id))
     }
 
-    /// Issues in the list, in display order (grouped by status, then priority).
+    /// Issues in the list, in display order (grouped by status, then `sort`).
     fn visible(&self) -> Vec<&Issue> {
         let q = self.filter.trim().to_lowercase();
         let mut rows: Vec<&Issue> = self
@@ -129,7 +133,7 @@ impl Tasks {
                     || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
             })
             .collect();
-        rows.sort_by_key(|i| (self.status_of(i), if i.priority == 0 { 5 } else { i.priority }));
+        rows.sort_by(|a, b| self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b)));
         rows
     }
 
@@ -274,12 +278,68 @@ impl Tasks {
                         .max_lines(1),
                 ),
             )
+            .child(self.sort_control())
             .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
             .child(
                 icon_button(if self.show_closed { "archive" } else { "unarchive" })
                     .tooltip(if self.show_closed { "Hide done and canceled" } else { "Show done and canceled" })
                     .on_click("toggle-closed"),
             )
+    }
+
+    /// "Priority ▾": what the list is sorted by, opening a menu to change it.
+    fn sort_control(&self) -> El {
+        let trigger = div()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(8.)
+            .py(3.)
+            .rounded(6.)
+            .text_xs()
+            .text_color("text-muted")
+            .cursor_pointer()
+            .hover(|h| h.bg("surface-hover").text_color("text"))
+            .when(self.sort_menu, |d| d.bg("surface-hover"))
+            .tooltip("Sort within each status")
+            .on_click("sort-menu")
+            .child(text(self.sort.title()).text_xs().flex_none())
+            .child(text("▾").text_xs().text_color("text-faint"));
+        let mut out = div().relative().flex_none().child(trigger);
+        if self.sort_menu {
+            let mut menu = overlay(OverlayAnchor::BelowRight)
+                .on_click_outside("sort-close")
+                .id("sort-menu")
+                .mt(4.)
+                .w(180.)
+                .flex_col()
+                .p(4.)
+                .rounded(10.)
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .shadow()
+                .child(text("Sort by").text_xs().text_color("text-faint").px(8.).py(4.));
+            for sort in Sort::ALL {
+                let on = sort == self.sort;
+                menu = menu.child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(8.)
+                        .py(5.)
+                        .rounded(6.)
+                        .cursor_pointer()
+                        .hover(|h| h.bg("surface-hover"))
+                        .on_click(format!("sort:{}", sort.key()))
+                        .child(text(if on { "✓" } else { "" }).text_xs().text_color("accent").w(12.).flex_none())
+                        .child(text(sort.title()).text_sm().text_color(if on { "text" } else { "text-muted" })),
+                );
+            }
+            out = out.child(menu);
+        }
+        out
     }
 
     fn row(&self, issue: &Issue, selected: bool) -> El {
@@ -297,6 +357,9 @@ impl Tasks {
             .child(priority_icon(issue.priority))
             .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint").flex_none())
             .child(text(issue.title.clone()).text_sm().truncate().flex_1().min_w_0());
+        if issue.size != 0 {
+            row = row.child(size_badge(issue.size));
+        }
         for label in issue.labels.iter().take(2) {
             row = row.child(chip(label));
         }
@@ -409,16 +472,18 @@ impl Tasks {
             body = body.child(sel_text(issue.title.clone()).text_lg().semibold());
         }
 
-        // Status and priority pickers.
-        let mut statuses = div().flex_row().flex_wrap().gap(4.);
-        for s in Status::ALL {
-            statuses = statuses.child(pick(s.title(), s == status, format!("status:{}", s.key())));
-        }
-        let mut priorities = div().flex_row().flex_wrap().gap(4.);
-        for p in [1u8, 2, 3, 4, 0] {
-            priorities = priorities.child(pick(store::priority_title(p), p == issue.priority, format!("priority:{p}")));
-        }
-        body = body.child(statuses).child(priorities);
+        // Status, priority and size pickers.
+        let statuses = Status::ALL.map(|s| pick(s.title(), s == status, format!("status:{}", s.key())));
+        let priorities = [1u8, 2, 3, 4, 0].map(|p| {
+            pick(store::priority_title(p), p == issue.priority, format!("priority:{p}"))
+        });
+        let sizes = store::SIZES.into_iter().chain([0]).map(|z| {
+            pick(store::size_title(z), z == issue.size, format!("size:{z}")).tooltip(store::size_name(z))
+        });
+        body = body
+            .child(field_row("Status", statuses))
+            .child(field_row("Priority", priorities))
+            .child(field_row("Size", sizes));
 
         let mut meta = div().flex_row().flex_wrap().items_center().gap(6.);
         for label in &issue.labels {
@@ -594,6 +659,34 @@ fn priority_icon(p: u8) -> El {
         .tooltip(store::priority_title(p))
 }
 
+/// "M" in a small outlined box: how big an issue is.
+fn size_badge(size: u8) -> El {
+    text(store::size_title(size))
+        .text_xs()
+        .mono()
+        .text_color("text-muted")
+        .px(5.)
+        .rounded(4.)
+        .border_1()
+        .border_color("border-strong")
+        .flex_none()
+        .tooltip(format!("Size: {}", store::size_name(size)))
+}
+
+/// A faint label, then a row of picks.
+fn field_row(label: &str, picks: impl IntoIterator<Item = El>) -> El {
+    let mut row = div().flex_row().flex_wrap().gap(4.).flex_1().min_w_0();
+    for p in picks {
+        row = row.child(p);
+    }
+    div()
+        .flex_row()
+        .items_start()
+        .gap(8.)
+        .child(text(label.to_owned()).text_xs().text_color("text-faint").w(52.).pt(4.).flex_none())
+        .child(row)
+}
+
 fn chip(label: &str) -> El {
     text(label.to_owned())
         .text_xs()
@@ -677,14 +770,21 @@ impl Plugin for Tasks {
             .build()
     }
 
+    /// The saved state: the open issue's id (or nothing), then on a second
+    /// line the sort. Older saves are just the id.
     fn init(&mut self, previous: Option<String>) {
-        if let Some(open) = previous.filter(|p| !p.is_empty()) {
-            self.open = Some(open);
+        let previous = previous.unwrap_or_default();
+        let mut lines = previous.lines();
+        if let Some(open) = lines.next().map(str::trim).filter(|o| !o.is_empty()) {
+            self.open = Some(open.to_owned());
+        }
+        if let Some(sort) = lines.next().and_then(Sort::parse) {
+            self.sort = sort;
         }
     }
 
     fn save_state(&self) -> Option<String> {
-        self.open.clone()
+        Some(format!("{}\n{}", self.open.as_deref().unwrap_or_default(), self.sort.key()))
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
@@ -792,6 +892,15 @@ impl Tasks {
             }
             "create" => self.create(),
             "toggle-closed" => self.show_closed = !self.show_closed,
+            "sort-menu" => self.sort_menu = !self.sort_menu,
+            "sort-close" => self.sort_menu = false,
+            "sort" => {
+                if let Some(sort) = Sort::parse(arg) {
+                    self.sort = sort;
+                    self.selected = 0;
+                }
+                self.sort_menu = false;
+            }
             "open" => {
                 self.open = Some(arg.to_owned());
                 self.editing = false;
@@ -836,6 +945,11 @@ impl Tasks {
             "priority" => {
                 if let Ok(p) = arg.parse::<u8>() {
                     self.update(&open, |i| i.priority = p.min(4));
+                }
+            }
+            "size" => {
+                if let Ok(z) = arg.parse::<u8>() {
+                    self.update(&open, |i| i.size = z.min(5));
                 }
             }
             "comment" => self.post_comment(arg, false),

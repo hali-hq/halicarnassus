@@ -7,7 +7,8 @@
     "layout"
   ],
   "priority": 0,
+  "size": "s",
   "status": "todo",
   "title": "Clicking a non-conversation pane's header doesn't focus the pane",
-  "updated": 1795315649
+  "updated": 1795316021
 }

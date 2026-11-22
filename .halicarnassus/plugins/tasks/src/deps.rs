@@ -132,6 +132,7 @@ mod tests {
             title: format!("Issue {id}"),
             status,
             priority: 0,
+            size: 0,
             labels: Vec::new(),
             blocked_by: blocked_by.iter().map(|&b| b.to_owned()).collect(),
             created: 0,

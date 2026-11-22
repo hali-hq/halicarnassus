@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use hal_sdk::{Caller, host, json::Value};
 
 use crate::deps;
-use crate::store::{self, Claim, Comment, Issue, Place, Status};
+use crate::store::{self, Claim, Comment, Issue, Place, Sort, Status};
 
 pub const SKILL_DESCRIPTION: &str = "Use when the user mentions a task or issue id like T-k3f9, \
 asks you to pick up, work on, file, comment on or finish a task, or to look at the project's task \
@@ -21,9 +21,12 @@ records who did what, and handles claims and screenshots.
 
 ## Methods
 
-- `hal call tasks list [--all] [--status <s>] [--label <l>] [--ready] [--json]`: open issues
-  (add `--all` for done and canceled ones too). `--ready`: only issues ready to pick up (see
-  below), most urgent first, then oldest. `--json`: for programs, see below.
+- `hal call tasks list [--all] [--status <s>] [--label <l>] [--ready] [--sort <by>] [--json]`:
+  open issues, grouped by status (add `--all` for done and canceled ones too). `--sort`:
+  `priority` (the default: most urgent first), `size` (smallest first), `created` (newest
+  first) or `updated` (most recently updated first). `--ready`: only issues ready to pick up
+  (see below), most urgent first, then oldest, unless `--sort` says otherwise. `--json`: for
+  programs, see below.
 - `hal call tasks show <id>`: everything about one issue, comments included. Attached
   screenshots are listed as absolute paths: read them with the Read tool to see them.
 - `hal call tasks claim <id>`: say you're working on it. Do this first when you pick one up.
@@ -33,8 +36,9 @@ records who did what, and handles claims and screenshots.
 - `hal call tasks done <id> "<closing comment>" [--screenshot] [--file <path>]…`: finish it.
   Say what changed and where (branch, commit).
 - `hal call tasks create "<title>" [--description "<markdown>"] [--priority urgent|high|medium|low]
-  [--label <l>]… [--status backlog|todo] [--blocked-by <id>]…`: file a new issue. Prints its id.
-- `hal call tasks edit <id> [--title …] [--description …] [--priority …] [--label <l>]…
+  [--size xs|s|m|l|xl] [--label <l>]… [--status backlog|todo] [--blocked-by <id>]…`: file a new
+  issue. Prints its id.
+- `hal call tasks edit <id> [--title …] [--description …] [--priority …] [--size …] [--label <l>]…
   [--unlabel <l>]… [--blocked-by <id>]… [--unblock <id>]…`: `--blocked-by` makes the issue
   wait for another one; `--unblock` stops it waiting. Both take several ids too
   (`--blocked-by T-aaaa,T-bbbb`).
@@ -43,6 +47,12 @@ records who did what, and handles claims and screenshots.
 
 Statuses: backlog, todo, in-progress, done, canceled. Priorities follow Linear: urgent, high,
 medium, low, or none.
+
+Sizes say how much work an issue is: `xs` a trivial change (a line or two, a doc fix); `s` a
+small, focused change in one place; `m` a feature or fix across a few files; `l` several
+parts, likely its own worktree and more than one session; `xl` too big to start as is: split
+it or design it first. `none` clears it. Give new issues a size when you can tell; when you
+pick one up and it turns out bigger or smaller, `edit --size` it.
 
 ## Blockers and ready work
 
@@ -58,7 +68,8 @@ canceled. `list --ready` lists those. When you're looking for something to do, t
 
 `list --json` prints one JSON object, `{"issues": [...], "errors": [...]}`, with the same
 filters. Each issue has `id`, `title`, `status` (as in its file: an open issue with a claim is
-still `todo` there), `priority` (0 none, 1 urgent … 4 low), `labels`, `blocked-by` (every
+still `todo` there), `priority` (0 none, 1 urgent … 4 low), `size` (`"xs"` … `"xl"`, or
+`null`), `labels`, `blocked-by` (every
 blocker), `open-blockers` (those still holding it up), `ready`, `claim` (`null`, or
 `{"thread", "at", "finished"}`; `finished` means done on a branch that isn't merged yet),
 `created` and `updated` (Unix seconds). `errors` lists issue files that couldn't be read.
@@ -260,6 +271,9 @@ fn apply_edits(issue: &mut Issue, args: &Args, dir: &str) -> Result<(), String> 
     if let Some(p) = args.get("priority") {
         issue.priority = store::parse_priority(p).ok_or_else(|| format!("Unknown priority {p}."))?;
     }
+    if let Some(z) = args.get("size") {
+        issue.size = store::parse_size(z).ok_or_else(|| format!("Unknown size {z}: use xs, s, m, l, xl or none."))?;
+    }
     for l in args.all("label") {
         if !issue.labels.iter().any(|x| x == l) {
             issue.labels.push(l.to_owned());
@@ -341,6 +355,10 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
     let want_status = args.get("status").map(|s| Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))).transpose()?;
     let label = args.get("label");
     let only_ready = args.has("ready");
+    let sort = args
+        .get("sort")
+        .map(|s| Sort::parse(s).ok_or_else(|| format!("Unknown sort {s}: use priority, size, created or updated.")))
+        .transpose()?;
     let mut rows: Vec<(Status, &Issue)> = issues
         .iter()
         .map(|i| (shown_status(i, claims.get(&i.id)), i))
@@ -348,12 +366,15 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
         .filter(|(_, i)| label.is_none_or(|l| i.labels.iter().any(|x| x == l)))
         .filter(|(_, i)| !only_ready || deps::ready(i, &issues, claims.contains_key(&i.id)))
         .collect();
-    let rank = |i: &Issue| if i.priority == 0 { 5 } else { i.priority };
-    if only_ready {
+    match sort {
+        // Ready issues are all todo: no groups.
+        Some(sort) if only_ready => rows.sort_by(|(_, a), (_, b)| sort.compare(a, b)),
         // The order work is handed out in: most urgent first, then oldest.
-        rows.sort_by_key(|(_, i)| (rank(i), i.created));
-    } else {
-        rows.sort_by_key(|(s, i)| (*s, rank(i)));
+        None if only_ready => rows.sort_by_key(|(_, i)| (store::priority_rank(i.priority), i.created)),
+        sort => {
+            let sort = sort.unwrap_or_default();
+            rows.sort_by(|(sa, a), (sb, b)| sa.cmp(sb).then_with(|| sort.compare(a, b)));
+        }
     }
     if args.has("json") {
         return Ok(list_json(&rows, &issues, &claims, &errors));
@@ -361,10 +382,11 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
     let mut out = String::new();
     for (status, issue) in &rows {
         out.push_str(&format!(
-            "{}  {:<11}  {:<11}  {}",
+            "{}  {:<11}  {:<11}  {:<7}  {}",
             issue.id,
             status.title(),
             store::priority_title(issue.priority),
+            store::size_title(issue.size),
             issue.title
         ));
         if !issue.labels.is_empty() {
@@ -411,6 +433,7 @@ fn list_json(rows: &[(Status, &Issue)], issues: &[Issue], claims: &BTreeMap<Stri
                 ("title".to_owned(), s(&issue.title)),
                 ("status".to_owned(), s(issue.status.key())),
                 ("priority".to_owned(), n(u64::from(issue.priority))),
+                ("size".to_owned(), if issue.size == 0 { Value::Null } else { s(store::size_key(issue.size)) }),
                 ("labels".to_owned(), strings(&issue.labels)),
                 ("blocked-by".to_owned(), strings(&issue.blocked_by)),
                 ("open-blockers".to_owned(), strings(&open)),
@@ -437,6 +460,9 @@ pub fn show(place: &Place, issue: &Issue) -> String {
         shown_status(issue, claim).title(),
         store::priority_title(issue.priority)
     ));
+    if issue.size != 0 {
+        out.push_str(&format!(" · Size: {}", store::size_title(issue.size)));
+    }
     if !issue.labels.is_empty() {
         out.push_str(&format!(" · Labels: {}", issue.labels.join(", ")));
     }

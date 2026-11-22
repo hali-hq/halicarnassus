@@ -14,7 +14,8 @@
     "host"
   ],
   "priority": 0,
+  "size": "xs",
   "status": "todo",
   "title": "Pane picker: conversations are grouped by project, not ordered by recency",
-  "updated": 1795315710
+  "updated": 1795316021
 }
