@@ -18,14 +18,14 @@
     }
   ],
   "created": 1795313563,
-  "description": "Calls to `hal` (e.g. `hal call tasks list`, `hal call tasks help`) show up in the conversation as ordinary Bash rows: the full `/Applications/Halicarnassus.app/Contents/MacOS/hal call tasks …` path, truncated, with a `>_ Bash` icon. That is noisy and hides what actually happened. See the attached screenshot.\n\nWanted: recognise Bash commands that invoke `hal` and render them as a dedicated row.\n\n- Drop the long binary path; show something like **Tasks · list** or **Tasks · create \"Title\"**, with the plugin's name/icon instead of the terminal icon.\n- Ideally render the result nicely too (e.g. a task list as a small table, a created task as a link/chip to its id) rather than raw stdout.\n- Handle the common shapes: `hal call <plugin> <method> …`, other `hal` subcommands (`build`, `restart`, `whoami`, `thread …`), and compound commands like `hal … 2>&1 | head -40; ls …` (fall back gracefully, or at least strip the path).\n- Could be a hook where plugins register how their `hal call` rows render, so Tasks owns its own visualisation (fits \"everything is a plugin\").",
+  "description": "Reshaped 2026-11-22 with the user (was: detect `hal` inside Bash commands and render them nicely; see the comments and screenshots for the original problem: long paths, `H=…/hal; $H` variables, chained calls, `2>&1 | head`).\n\n**Decision:** instead of parsing shell, threads in the app get **one MCP tool**, `hal`, whose input is the CLI's arguments as a list: `hal(args: [\"call\",\"tasks\",\"list\",\"--sort\",\"size\"])`, `hal(args: [\"thread\",\"send\",\"df91c9ed\",\"--queue\",\"…\"])`. CLI-like is the starting point because it's simplest; it may become less CLI-like later. Claude Code loads MCP tools lazily, so it costs about one line of context until used (verify for a server the app adds).\n\n**Parts:**\n1. **Server:** `hal mcp`, a stdio MCP server that forwards each call to the app socket exactly as the `hal` binary does (same code path; the reply text is the tool result; failures are tool errors). It knows the calling thread (HAL_THREAD), so the app sees who called.\n2. **Wiring:** the app adds it to every thread's Claude session automatically (e.g. `--mcp-config`), so there's nothing to set up. The CLI stays for terminals and scripts.\n3. **Permissions:** Claude Code rules are per tool, so per-command rules (e.g. a worker may not `thread send` or merge) move into the app: apply the thread's deny/ask options to `hal` tool calls by command. Keep Bash-pattern rules working for the CLI.\n4. **Skill:** teach the tool (prefer it to the CLI in app threads), keep the CLI documented.\n5. **Rendering (plugins/conversation):** an `mcp__hal__hal` call is drawn as its own row: **Tasks · list**, **Thread · send d7faea42**, **Build · hal.layouts**…, with the plugin's or command's icon, the rest of the args secondary, the result collapsible as today. A generic \"Plugin · method\" row for any `hal call`.\nAdditive contract only, if the plugin contract is touched at all.",
   "id": "T-zosn",
   "labels": [
     "conversation"
   ],
-  "priority": 0,
+  "priority": 2,
   "size": "m",
   "status": "todo",
-  "title": "Show hal calls as their own tool rows, not plain Bash",
-  "updated": 1795316021
+  "title": "One hal MCP tool for threads, with its calls shown as tidy rows",
+  "updated": 1795366654
 }
