@@ -8,6 +8,7 @@ mod app_state;
 mod attachments;
 mod claude;
 mod dev;
+mod git;
 mod handoff;
 mod instance;
 mod locations;

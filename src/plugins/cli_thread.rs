@@ -14,6 +14,7 @@ use super::cli::{Progress, Reply, fail, ok};
 use crate::{
     app_state,
     claude::PermissionMode,
+    git,
     store,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},
 };
@@ -27,6 +28,9 @@ pub const HELP: &str = "\
   hal thread delete <id>            delete an archived thread for good
   hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
                                     prints its id. Options: --cwd <dir> (default: here),
+                                    --worktree <name> (in a new git worktree of that repository,
+                                    <main checkout>/.claude/worktrees/<name>, on branch <name>:
+                                    new from the main checkout's HEAD, or the existing branch),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
@@ -193,6 +197,8 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
 #[derive(Default)]
 struct Options {
     cwd: Option<String>,
+    /// `--worktree <name>`: in a new git worktree of `cwd`'s repository.
+    worktree: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<PermissionMode>,
@@ -226,6 +232,7 @@ impl Options {
             };
             match arg.as_str() {
                 "--cwd" => opts.cwd = Some(value("--cwd")?),
+                "--worktree" => opts.worktree = Some(value("--worktree")?),
                 "--model" => opts.model = Some(value("--model")?),
                 "--effort" => opts.effort = Some(value("--effort")?),
                 "--mode" => {
@@ -468,6 +475,18 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         Ok(dir) if dir.is_dir() => dir,
         _ => return fail(format!("{} isn't a folder.", dir.display())),
     };
+    let dir = match opts.worktree.take() {
+        Some(name) => {
+            let Some(main) = git::checkout(&dir).and_then(|c| c.main) else {
+                return fail(format!("{} isn't in a git repository with a main checkout.", dir.display()));
+            };
+            match cx.background_executor().spawn(async move { git::add_worktree(&main, name.trim()) }).await {
+                Ok(path) => path,
+                Err(err) => return fail(err),
+            }
+        }
+        None => dir,
+    };
     let instructions = match (opts.instructions.take(), opts.instructions_file.take()) {
         (Some(_), Some(_)) => return fail("Give --instructions or --instructions-file, not both."),
         (Some(text), None) => Some(text),
@@ -645,6 +664,13 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         t.model.as_deref().unwrap_or("default model"),
         if t.total_cost > 0. { format!("  ·  ${:.4}", t.total_cost) } else { String::new() },
     );
+    if let Some(checkout) = &t.checkout {
+        let head = checkout.branch.as_deref().or(checkout.commit.as_deref()).unwrap_or("?");
+        let kind = if checkout.is_linked() { "worktree, " } else { "" };
+        out.push_str(&format!("\nworking in {} ({kind}branch {head})", t.work_dir().display()));
+    } else if t.work_dir.is_some() {
+        out.push_str(&format!("\nworking in {}", t.work_dir().display()));
+    }
     match &t.parent {
         Some(ThreadParent::Thread(id)) => out.push_str(&format!("\nstarted by thread {id}")),
         Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),

@@ -139,13 +139,33 @@ fn looks_like_config(dir: &Path) -> bool {
 }
 
 /// Where a session's transcript is in a config folder, if it's there.
-fn find_session(config: &Path, session_id: &str) -> Option<PathBuf> {
+/// The transcript of `session_id` in the config folder `config`, if it's there.
+pub fn find_session(config: &Path, session_id: &str) -> Option<PathBuf> {
     let file = format!("{session_id}.jsonl");
     std::fs::read_dir(config.join("projects"))
         .ok()?
         .flatten()
         .map(|project| project.path().join(&file))
         .find(|path| path.is_file())
+}
+
+/// The folder the session was last working in, from the end of its
+/// transcript: every entry records the session's `cwd`, which follows a `cd`
+/// or a move into a worktree. Reads only the last 128 KB; `None` if no whole
+/// entry fits in that (or the file can't be read).
+pub fn transcript_cwd(transcript: &Path) -> Option<PathBuf> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const TAIL: u64 = 128 * 1024;
+    let mut file = std::fs::File::open(transcript).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    // The first line may be cut off; it just won't parse.
+    tail.split(|b| *b == b'\n').rev().find_map(|line| {
+        let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+        entry.get("cwd")?.as_str().map(PathBuf::from)
+    })
 }
 
 /// What [`prepare_resume`] found.
@@ -240,6 +260,26 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_cwd_is_the_last_entrys() {
+        let dir = std::env::temp_dir().join(format!("hal-cwd-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("s.jsonl");
+        let big = "x".repeat(200 * 1024);
+        write(
+            &file,
+            &format!(
+                "{{\"cwd\":\"/a\"}}\n{{\"type\":\"user\",\"cwd\":\"/b\",\"text\":\"{big}\"}}\n\
+                 {{\"type\":\"last-prompt\"}}\n{{\"cwd\":\"/c\",\"message\":{{\"cwd\":\"/nested\"}}}}\n"
+            ),
+        );
+        assert_eq!(transcript_cwd(&file), Some(PathBuf::from("/c")));
+        // The last entry with a cwd is past the end of the tail: none found.
+        write(&file, &format!("{{\"cwd\":\"/a\",\"text\":\"{big}\"}}\n"));
+        assert_eq!(transcript_cwd(&file), None);
+        assert_eq!(transcript_cwd(&dir.join("missing.jsonl")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

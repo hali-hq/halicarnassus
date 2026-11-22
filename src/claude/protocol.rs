@@ -127,6 +127,8 @@ pub enum ClaudeEvent {
     /// The `system/init` message at the start of each turn.
     SystemInit {
         session_id: String,
+        /// The folder the session starts in.
+        cwd: Option<String>,
         model: Option<String>,
         permission_mode: Option<String>,
     },
@@ -290,6 +292,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
         "system" => match msg.get("subtype").and_then(Value::as_str) {
             Some("init") => Some(ClaudeEvent::SystemInit {
                 session_id: str_field(&msg, "session_id")?,
+                cwd: str_field(&msg, "cwd"),
                 model: str_field(&msg, "model"),
                 permission_mode: str_field(&msg, "permissionMode"),
             }),
