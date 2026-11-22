@@ -925,19 +925,22 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 thread,
                 text,
                 attachments,
+                sender,
             } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
-                with_thread(&thread, cx, |t, cx| t.send(text, attachments, cx));
+                with_thread(&thread, cx, |t, cx| t.send_from(text, attachments, sender, cx));
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
             Effect::QueueMessage {
                 thread,
                 text,
                 attachments,
+                sender,
             } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
-                with_thread(&thread, cx, |t, cx| t.queue(text, attachments, cx));
+                with_thread(&thread, cx, |t, cx| t.queue_from(text, attachments, sender, cx));
             }
+            Effect::SendQueued(id, item) => with_thread(&id, cx, |t, cx| t.send_queued(item, cx)),
             Effect::Unqueue(id, item) => with_thread(&id, cx, |t, cx| {
                 t.unqueue(item, cx);
             }),
@@ -1119,10 +1122,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
-            Effect::StartThread { id, cwd, prompt, setup } => {
+            Effect::StartThread { id, cwd, prompt, sender, setup } => {
                 let thread = state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {
-                    thread.update(cx, |t, cx| t.send(prompt, Vec::new(), cx));
+                    thread.update(cx, |t, cx| t.send_from(prompt, Vec::new(), sender, cx));
                 }
             }
             Effect::Visit(key) => super::recent::visit(&key, cx),

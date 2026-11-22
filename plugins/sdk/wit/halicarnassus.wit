@@ -606,7 +606,7 @@ interface types {
         /// Powers beyond the sandbox, which the user approves once per plugin.
         /// Known: "process" (spawn processes and terminals, as the user),
         /// "read-files", "write-files", and "threads" (drive Claude threads:
-        /// `send`, `queue-message`, `start-thread`, `answer-permission`,
+        /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
         /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
         /// Built-ins (and your copies of them) don't need to be approved
         /// for "threads".
@@ -757,6 +757,18 @@ interface types {
         /// How many attachments go with it.
         attachments: u32,
         state: outgoing-state,
+    }
+
+    /// Who sent a message the user didn't type (`host.item-sender`).
+    record message-sender {
+        /// `thread:<id>`: another thread's Claude (`hal thread send`, `hal
+        /// thread new`, `SendMessage`). `plugin:<id>`: a plugin, on its own
+        /// behalf. `session:<name>`: a Claude session outside the app.
+        reference: string,
+        /// What to call it: the thread's title (as it is now, if the thread is
+        /// still around; empty if it has none), the plugin's name, or the
+        /// session's name.
+        name: string,
     }
 
     record thread-info {
@@ -1139,7 +1151,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip,
+        input-span, input-chip, message-sender,
     };
 
     log: func(message: string);
@@ -1152,6 +1164,10 @@ interface host {
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
+    /// Who sent a `user` item, if the user didn't type it: another thread, a
+    /// plugin or another Claude session. Claude read it under a line naming
+    /// the sender, which the item's text leaves out.
+    item-sender: func(thread: string, item: u64) -> option<message-sender>;
     models: func() -> list<model-info>;
     cli-version: func() -> option<string>;
     slash-commands: func(cwd: string) -> list<slash-command>;
@@ -1182,9 +1198,14 @@ interface host {
     archived-threads: func() -> list<archived-thread>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
-    /// `send`, `queue-message`, `answer-permission`, `answer-question` and
-    /// `set-mode` (except to `ask` or `plan`) need the "threads" capability.
-    /// Without it they do nothing, log why, and ask the user the first time.
+    /// `send`, `queue-message`, `send-queued`, `answer-permission`,
+    /// `answer-question` and `set-mode` (except to `ask` or `plan`) need the
+    /// "threads" capability. Without it they do nothing, log why, and ask the
+    /// user the first time.
+    /// Messages a plugin sends (here and with `start-thread`) are from it: the
+    /// transcript says so (`item-sender`) and Claude reads a line naming it
+    /// above them. Built-ins (and your copies of them), such as the composer,
+    /// send for the user.
     /// Send a message. While a turn runs it steers: Claude reads it at its next
     /// step (it shows in `thread-info.outbox` until then).
     send: func(thread: string, text: string, attachments: list<attachment>);
@@ -1192,6 +1213,11 @@ interface host {
     queue-message: func(thread: string, text: string, attachments: list<attachment>);
     /// Take back a queued message (e.g. to edit it): its text and attachments.
     unqueue-message: func(thread: string, id: u64) -> option<tuple<string, list<attachment>>>;
+    /// Send a queued message now (it steers while a turn runs), still from
+    /// whoever sent it.
+    send-queued: func(thread: string, id: u64);
+    /// Who sent a message in `thread-info.outbox` (by its id), like `item-sender`.
+    outgoing-sender: func(thread: string, id: u64) -> option<message-sender>;
     /// Start a new thread from this one's conversation so far (it must be idle)
     /// and switch to it.
     fork-thread: func(thread: string);

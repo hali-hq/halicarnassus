@@ -122,6 +122,9 @@ pub enum ItemKind {
         text: String,
         #[serde(default)]
         attachments: Vec<Attachment>,
+        /// Who sent it, when the user didn't: `None` for what they typed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<Sender>,
     },
     Assistant {
         text: String,
@@ -158,6 +161,85 @@ pub struct Outgoing {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub state: OutgoingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
+}
+
+/// Who sent a message the user didn't type. Names are kept as they were when
+/// it was sent, so the message still says who wrote it once they change or go.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sender {
+    /// Another of the app's threads: `hal thread send`/`new` run by its
+    /// Claude, or its `SendMessage`.
+    Thread { id: String, title: Option<String> },
+    /// A plugin, on its own behalf (`send`, `queue-message`, `start-thread`).
+    Plugin { id: String, name: String },
+    /// A Claude session outside the app (`SendMessage`), by the name Claude
+    /// Code gave it.
+    Session { name: String },
+}
+
+/// How every [`Sender::header`] ends, so it can be recognized in what a peer
+/// sent (see [`Sender::strip_header`]).
+const HEADER_END: &str = ", not typed by the user]";
+
+impl Sender {
+    /// What it refers to: `thread:<id>`, `plugin:<id>` or `session:<name>`.
+    pub fn reference(&self) -> String {
+        match self {
+            Self::Thread { id, .. } => format!("thread:{id}"),
+            Self::Plugin { id, .. } => format!("plugin:{id}"),
+            Self::Session { name } => format!("session:{name}"),
+        }
+    }
+
+    /// What to call it in a label: the thread's title, the plugin's name or
+    /// the session's name.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Thread { title: Some(title), .. } => format!("“{title}”"),
+            Self::Thread { id, title: None } => format!("thread {}", id.get(..8).unwrap_or(id)),
+            Self::Plugin { name, .. } => name.clone(),
+            Self::Session { name } => format!("“{name}”"),
+        }
+    }
+
+    /// The line Claude reads above a message it sent, so the recipient knows
+    /// who's talking without having to work it out.
+    pub fn header(&self) -> String {
+        match self {
+            Self::Thread { id, title: Some(title) } => format!("[From thread “{title}” ({id}){HEADER_END}"),
+            Self::Thread { id, title: None } => format!("[From thread {id}{HEADER_END}"),
+            Self::Plugin { id, name } => format!("[From the “{name}” plugin ({id}){HEADER_END}"),
+            Self::Session { name } => format!("[From the Claude session “{name}”{HEADER_END}"),
+        }
+    }
+
+    /// `text` as Claude reads it: under this sender's header.
+    pub fn with_header(&self, text: &str) -> String {
+        if text.is_empty() {
+            self.header()
+        } else {
+            format!("{}\n\n{text}", self.header())
+        }
+    }
+
+    /// `text` without a header it starts with (one `hal hook send-message`
+    /// added to a peer message).
+    pub fn strip_header(text: &str) -> &str {
+        let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+        if first.starts_with("[From ") && first.ends_with(HEADER_END) {
+            rest.trim_start_matches('\n')
+        } else {
+            text
+        }
+    }
+}
+
+/// What Claude reads for a message: its text, under its sender's header.
+fn wire_text(text: &str, sender: Option<&Sender>) -> String {
+    sender.map_or_else(|| text.to_owned(), |s| s.with_header(text))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,15 +675,28 @@ impl Thread {
         .detach();
     }
 
-    /// Send a message. While a turn runs it steers instead: Claude reads it at
-    /// its next step (see [`Thread::steer`]).
+    /// Send a message the user wrote. While a turn runs it steers instead:
+    /// Claude reads it at its next step (see [`Thread::steer`]).
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.send_from(text, attachments, None, cx);
+    }
+
+    /// [`Thread::send`] for a message from `sender` (`None`: the user). Claude
+    /// reads it under the sender's [`Sender::header`]; the transcript keeps
+    /// the text as written and the sender beside it.
+    pub fn send_from(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        sender: Option<Sender>,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if self.is_running() {
-            self.steer(text, attachments, cx);
+            self.steer(text, attachments, sender, cx);
             return;
         }
         if self.title.is_none() {
@@ -613,7 +708,7 @@ impl Thread {
         }
         self.updated_at = store::now_unix();
 
-        let content = match message_content(&text, &attachments) {
+        let content = match message_content(&wire_text(&text, sender.as_ref()), &attachments) {
             Ok(content) => content,
             Err(err) => {
                 self.notice(err, true);
@@ -621,7 +716,7 @@ impl Thread {
                 return;
             }
         };
-        self.push(ItemKind::User { text, attachments });
+        self.push(ItemKind::User { text, attachments, sender });
 
         if self.session.is_none()
             && let Err(err) = self.start_session(cx)
@@ -653,11 +748,17 @@ impl Thread {
 
     /// Write a message to the CLI mid-turn. It waits in the outbox until the
     /// CLI echoes it (it read it), then joins the transcript at that point.
-    fn steer(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+    fn steer(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        sender: Option<Sender>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = &self.session else {
-            return self.queue(text, attachments, cx);
+            return self.queue_from(text, attachments, sender, cx);
         };
-        let written = message_content(&text, &attachments)
+        let written = message_content(&wire_text(&text, sender.as_ref()), &attachments)
             .and_then(|content| session.send_user_content(content).map_err(|err| format!("{err:#}")));
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
@@ -666,7 +767,7 @@ impl Thread {
         }
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering });
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering, sender });
         self.written.push_back(Some(id));
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -674,20 +775,42 @@ impl Thread {
     }
 
     /// Hold a message until the running turn ends (send it now if idle).
-    pub fn queue(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+    /// `sender`: as for [`Thread::send_from`].
+    pub fn queue_from(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        sender: Option<Sender>,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
         }
         if !self.is_running() {
-            return self.send(text, attachments, cx);
+            return self.send_from(text, attachments, sender, cx);
         }
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued });
+        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, sender });
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+    }
+
+    /// Send a queued message now (it steers while a turn runs), still from
+    /// whoever sent it.
+    pub fn send_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(ix) = self
+            .outbox
+            .iter()
+            .position(|o| o.id == id && o.state == OutgoingState::Queued)
+        else {
+            return;
+        };
+        let outgoing = self.outbox.remove(ix);
+        self.persist_dirty = true;
+        self.send_from(outgoing.text, outgoing.attachments, outgoing.sender, cx);
     }
 
     /// Take back a queued message (steered ones are already with Claude).
@@ -709,7 +832,7 @@ impl Thread {
         let Some(written) = self.written.pop_front() else { return };
         if let Some(id) = written {
             if let Some(o) = self.outbox.iter().find(|o| o.id == id)
-                && o.text.trim() != text.trim()
+                && wire_text(&o.text, o.sender.as_ref()).trim() != text.trim()
             {
                 eprintln!("[thread {}] echo doesn't match the oldest steered message", self.id);
             }
@@ -717,6 +840,44 @@ impl Thread {
         }
         if !self.is_running() {
             self.set_running(true, cx);
+        }
+    }
+
+    /// Another Claude session's message (`SendMessage`), which the CLI read
+    /// on its own: it joins the transcript, marked with who sent it. Read
+    /// while idle, it starts a turn.
+    fn peer_message(&mut self, peer: &protocol::PeerMessage, cx: &mut Context<Self>) {
+        let sender = Self::peer_sender(peer, cx);
+        let text = Sender::strip_header(&peer.body).trim().to_owned();
+        self.push(ItemKind::User { text, attachments: Vec::new(), sender: Some(sender) });
+        self.updated_at = store::now_unix();
+        self.persist_dirty = true;
+        if !self.is_running() {
+            self.set_running(true, cx);
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// The thread whose Claude sent a peer message, found by its process id
+    /// (which Claude Code checked); else the session by the name Claude Code
+    /// gave it.
+    fn peer_sender(peer: &protocol::PeerMessage, cx: &Context<Self>) -> Sender {
+        let me = cx.entity_id();
+        let thread = peer.pid.and_then(|pid| {
+            crate::app_state::get(cx)
+                .read(cx)
+                .all_threads()
+                .filter(|t| t.entity_id() != me)
+                .find(|t| t.read(cx).session_pid() == Some(pid))
+                .cloned()
+        });
+        match thread {
+            Some(thread) => {
+                let thread = thread.read(cx);
+                Sender::Thread { id: thread.id.clone(), title: thread.title.as_ref().map(ToString::to_string) }
+            }
+            None => Sender::Session { name: peer.name.clone().unwrap_or_else(|| peer.from.clone()) },
         }
     }
 
@@ -729,7 +890,11 @@ impl Thread {
     fn deliver(&mut self, id: u64) {
         if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
             let outgoing = self.outbox.remove(ix);
-            self.push(ItemKind::User { text: outgoing.text, attachments: outgoing.attachments });
+            self.push(ItemKind::User {
+                text: outgoing.text,
+                attachments: outgoing.attachments,
+                sender: outgoing.sender,
+            });
         }
     }
 
@@ -1254,6 +1419,7 @@ impl Thread {
                 }
             }
             ClaudeEvent::UserEcho { text } => self.user_echo(&text, cx),
+            ClaudeEvent::PeerMessage(peer) => self.peer_message(&peer, cx),
             ClaudeEvent::BlockStart { index, kind } => self.block_start(index, kind),
             ClaudeEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
             ClaudeEvent::BlockStop { index } => self.block_stop(index),
@@ -1382,7 +1548,7 @@ impl Thread {
                 {
                     let next = self.outbox.remove(ix);
                     self.persist_dirty = true;
-                    self.send(next.text, next.attachments, cx);
+                    self.send_from(next.text, next.attachments, next.sender, cx);
                 }
             }
             ClaudeEvent::Stderr(line) => {
@@ -1729,4 +1895,44 @@ fn make_title(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_name_the_sender_and_come_back_off() {
+        let thread = Sender::Thread { id: "t1".into(), title: Some("Fix it".into()) };
+        let plugin = Sender::Plugin { id: "x.tasks".into(), name: "Tasks".into() };
+        assert_eq!(thread.header(), "[From thread “Fix it” (t1), not typed by the user]");
+        assert_eq!(plugin.header(), "[From the “Tasks” plugin (x.tasks), not typed by the user]");
+        for sender in [thread, plugin, Sender::Thread { id: "t2".into(), title: None }] {
+            assert_eq!(Sender::strip_header(&sender.with_header("hi\nthere")), "hi\nthere");
+        }
+        // Only a header of ours comes off.
+        assert_eq!(Sender::strip_header("[From me]\n\nhi"), "[From me]\n\nhi");
+        assert_eq!(Sender::strip_header("hi"), "hi");
+        assert_eq!(wire_text("hi", None), "hi");
+    }
+
+    #[test]
+    fn senders_are_optional_on_disk() {
+        // Written before senders: the user's.
+        let item: ItemKind = serde_json::from_str(r#"{"User":{"text":"hi","attachments":[]}}"#).unwrap();
+        assert!(matches!(item, ItemKind::User { sender: None, .. }));
+        let outgoing: Outgoing = serde_json::from_str(r#"{"id":1,"text":"hi","state":"Queued"}"#).unwrap();
+        assert_eq!(outgoing.sender, None);
+        // And the user's are written as before.
+        let user = ItemKind::User { text: "hi".into(), attachments: Vec::new(), sender: None };
+        assert_eq!(serde_json::to_string(&user).unwrap(), r#"{"User":{"text":"hi","attachments":[]}}"#);
+        let from = ItemKind::User {
+            text: "hi".into(),
+            attachments: Vec::new(),
+            sender: Some(Sender::Plugin { id: "p".into(), name: "P".into() }),
+        };
+        let json = serde_json::to_string(&from).unwrap();
+        assert_eq!(json, r#"{"User":{"text":"hi","attachments":[],"sender":{"plugin":{"id":"p","name":"P"}}}}"#);
+        assert!(matches!(serde_json::from_str(&json).unwrap(), ItemKind::User { sender: Some(Sender::Plugin { .. }), .. }));
+    }
 }
