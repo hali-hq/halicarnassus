@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "`plugin-status` has no capabilities field, so the Plugins panel can't show or change approvals.\nToday it's only possible through `hal grant` / `hal revoke`. Needs a WIT field plus a\n`set-capability` host call.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-hvbt",
+  "labels": [
+    "plugins",
+    "settings"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Capabilities in the Plugins panel",
+  "updated": 1795311135
+}

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Plugins are matched to built-ins by crate folder name, not manifest id. The user's own\n`plugins/terminal` scaffold (`user.terminal`) was treated as a customized `hal.terminal` once\nthat built-in shipped. It hid the built-in, and at launch the app set up merge state for it\n(`plugin-bases/terminal`). Match on manifest id, or treat a differing id as a separate plugin.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-555h",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "A user plugin can be mistaken for a customized built-in",
+  "updated": 1795311135
+}

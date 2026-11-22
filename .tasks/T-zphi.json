@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "The huge-file viewer (`src/textfiles.rs`, `src/ui/file_view.rs`, used by `hal.files`) shipped\nread-only and minimal. Gaps, roughly in order of value:\n- **Search:** find text and jump between matches. Do it on the host, scanning in chunks off the\n  main thread with `memchr::memmem`, and report matches as line numbers. A multi-GB file can't be\n  scanned in one plugin call.\n- **Selection:** only a single clicked line can be copied (⌘C). Select ranges by dragging, and\n  copy them.\n- **Follow a growing file:** the size is fixed when the file opens, so a log being written isn't\n  followed until it's reopened. Watch for growth, extend the index, and offer a \"follow the end\"\n  mode (like `tail -f`). If the file shrinks or is replaced, reopen it.\n- **Room:** a file can now open in a pane of its own (`hal.files/file`, \"Open in a pane\"). That\n  viewer has no \"Go to line\" yet: the input id is plugin-wide, so two viewers would share it.\n- **`hal ui` can't see it:** `src/plugins/drive.rs` lists text from plugin nodes, but a\n  `file-view`'s lines are drawn natively, so tests can't read them.\n- **Keys right after ⌘⇧E:** in scripted runs, keys typed within about 2 s of the toggle were\n  sometimes lost, even though the filter showed focus. Check whether that also happens by hand.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-zphi",
+  "labels": [
+    "files"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "File viewer follow-ups",
+  "updated": 1795311135
+}

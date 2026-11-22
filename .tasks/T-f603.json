@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set\nits own inputs (`inputs::set_text` is keyed by plugin id), so this needs a host route. Options:\na host call to insert text into the active composer, or a cross-plugin message that the composer\nhandles.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-f603",
+  "labels": [
+    "files",
+    "composer"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Files panel: mention a file in the composer",
+  "updated": 1795311135
+}

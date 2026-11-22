@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Archive search (sidebar and `hal thread list --archived`) only matches the title, the first\n400 characters of the first message and the project, so a thread that drifted from its opening\nmessage is hard to find. Scan the archived thread files in the background instead (a few\nhundred files, tens of MB: well under a second, no index needed). Host function for plugins,\n`--full` (or default) in `hal thread list --archived`, and a matching snippet in the results.\nDecided: plain scanning, no index, until there are thousands of threads.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-7gua",
+  "labels": [
+    "threads",
+    "sidebar"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Full-text search over archived threads",
+  "updated": 1795311135
+}

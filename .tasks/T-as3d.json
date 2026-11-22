@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "There's no \"plugin removed\" path in the manager. Deleting a plugin's folder doesn't kill its\nprocesses or clear its session state; only disable, reset, revoke and quit do.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-as3d",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Clean up when a plugin is removed",
+  "updated": 1795311135
+}

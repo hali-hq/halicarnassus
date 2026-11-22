@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "`hal.terminal` tells \"waiting for approval\" from \"declined\" by matching the host's error text.\nA typed result (an error variant in the WIT) would be sturdier.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-hx08",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Typed capability errors",
+  "updated": 1795311135
+}

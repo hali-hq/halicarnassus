@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Terminals can show in two ways now: the tabbed Terminal panel (`hal.terminal/terminal`) and\nsingle-terminal panes (`terminal:<id>`, `hal.terminal/single`). They overlap. The tabbed\npanel shows a placeholder for a tab that's in its own pane, and ctrl-` opens a new terminal\nas its own pane. Decide whether the tabbed panel becomes a list of terminals (open, close,\nrestart), or goes away in favour of panes plus the catalog and ⌘K.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-6bo3",
+  "labels": [
+    "terminal"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "One terminal surface instead of two",
+  "updated": 1795311135
+}

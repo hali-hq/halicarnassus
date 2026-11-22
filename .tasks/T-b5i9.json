@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Claude's prompt cache expires 1 hour after the last request now that sessions use the long\nTTL by default (5 minutes if that setting is off). The next message after that pays to write the whole context again. A per-thread or\napp setting could run `/compact` shortly before the cache expires on an idle thread, so a long\nconversation stays cheap to come back to. Mostly unnecessary with the 1-hour default. Builds on the cache expiry the app now tracks (see\ntoday's history). Open: whether compacting is worth it (a compact also costs a request), and\nhow close to expiry to do it.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-b5i9",
+  "labels": [
+    "threads",
+    "settings"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Compact before the prompt cache expires (setting)",
+  "updated": 1795311135
+}

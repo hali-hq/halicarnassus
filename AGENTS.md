@@ -32,8 +32,8 @@ per issue in `.tasks/`, committed with the code.
   no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
   `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
   Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
-- **`docs/planned.md`** still holds older items until they're moved over. Read it too when
-  looking for work, but file new items in the tracker.
+- **`docs/planned.md`** is left over from before the tracker: it only keeps an item started
+  before the move, and goes once that lands. Don't add to it.
 
 How to use it:
 
