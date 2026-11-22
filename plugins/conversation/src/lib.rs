@@ -143,7 +143,8 @@ impl Plugin for Conversation {
                     .size_full()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(body))
-                    .child(div().flex_none().child(composer));
+                    .child(div().flex_none().child(composer))
+                    .when_some(thread.as_deref(), |d, thread| d.child(place_line(thread, view.width)));
                 let Some(thread) = thread else { return conversation };
                 // Wide enough, the drawer docks here; else the header hangs it
                 // from its button. The header asks which, so it draws again
@@ -1335,8 +1336,9 @@ fn aura() -> El {
 // ---- Header -----------------------------------------------------------------------
 
 impl Conversation {
-    /// Title, project and status. The model, session and cost live in a
-    /// "session details" popover: the info button or a right-click opens it.
+    /// Title and status. The model, session and cost live in a "session
+    /// details" popover: the info button or a right-click opens it. Where the
+    /// thread works is under the composer (`place_line`).
     fn header(&self, thread: Option<&str>, width: f32, line: f32) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
@@ -1365,11 +1367,6 @@ impl Conversation {
                     .when(open, |d| d.bg("surface-hover").text_color("text")),
             )
             .when(open, |d| d.child(session_details(&info)));
-        // The project it's in: a worktree's thread is in its main checkout's.
-        let project = host::projects()
-            .into_iter()
-            .find(|p| p.threads.contains(&info.id))
-            .map_or_else(|| project_name(&info.cwd), |p| p.name);
         // Hardly any room (a very narrow pane): the title, as much as fits,
         // and whether it's working. Details stay a right-click away.
         if width > 0. && width < TINY_HEADER_BELOW {
@@ -1382,45 +1379,8 @@ impl Conversation {
                 .when(running && !info.needs_input, |d| d.child(spinner()))
                 .when(open, |d| d.child(div().relative().child(session_details(&info))));
         }
-        let location = host::thread_location(&info.id);
-        // Too long for one line (a rough measure: the view only learns its
-        // width after a frame)? The chip goes on a second line rather than
-        // squeezing the title out; the pane's header grows to fit.
-        let branch_len = location.as_ref().and_then(|l| l.branch.as_ref().or(l.commit.as_ref())).map_or(0, |b| b.chars().count());
-        // The view is the header's own room: the pane's buttons are outside
-        // it. Beside the text: the chip's padding and icon, the gaps, the
-        // info button.
-        let needs = 7.5 * title.chars().count() as f32 + 6.5 * (project.chars().count() + branch_len) as f32 + 70.;
-        let place = place_chip(&project, location.as_ref(), &info.cwd);
-        let title = div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title);
-        if width > 0. && needs > width {
-            // The title line keeps the header's usual height, level with
-            // the pane's buttons; the chip gets a line of its own below.
-            let first = div()
-                .w_full()
-                .h(line)
-                .flex_row()
-                .items_center()
-                .gap(12.)
-                .child(title)
-                .when(info.needs_input, |d| {
-                    d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-                })
-                .when(running && !info.needs_input, |d| d.child(spinner()))
-                .child(div().flex_1())
-                .child(buttons(controls, trigger));
-            return div()
-                .w_full()
-                .flex_col()
-                .pb(8.)
-                .on_right_click(toggle)
-                .child(first)
-                .child(div().flex_row().min_w_0().child(place));
-        }
         row.on_right_click(toggle)
-            // The title keeps some room; the chip gives way first.
-            .child(title)
-            .child(place)
+            .child(div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title))
             .when(info.needs_input, |d| {
                 d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
             })
@@ -1777,50 +1737,63 @@ fn transcript_list(thread: &str) -> String {
 /// status.
 const TINY_HEADER_BELOW: f32 = 140.;
 
-/// Where the thread works, beside its title: the project and the branch
-/// (accented in a linked worktree, so it's plain which checkout Claude is
-/// changing). It truncates rather than push the title out; the header
-/// moves it to a line of its own when the two don't fit.
-fn place_chip(project: &str, loc: Option<&WorkLocation>, cwd: &str) -> El {
-    let branch = loc.and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
-    let worktree = loc.is_some_and(|l| l.worktree);
-    let mut tip = format!("{project}\nWorking in {}", loc.map_or(cwd, |l| l.dir.as_str()));
-    if let Some(loc) = loc {
+/// Where the thread works, under the composer: the project and the branch,
+/// in the accent color in a linked worktree, so it's plain which checkout
+/// Claude is changing. Lined up with the composer's box (its side padding);
+/// it sits in the composer's bottom padding.
+fn place_line(thread: &str, width: f32) -> El {
+    let Some(info) = host::thread(thread) else { return div() };
+    // The project it's in: a worktree's thread is in its main checkout's.
+    let project = host::projects()
+        .into_iter()
+        .find(|p| p.threads.contains(&info.id))
+        .map_or_else(|| project_name(&info.cwd), |p| p.name);
+    let loc = host::thread_location(&info.id);
+    let branch = loc.as_ref().and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
+    let worktree = loc.as_ref().is_some_and(|l| l.worktree);
+    let mut tip = format!("{project}\nWorking in {}", loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str()));
+    if let Some(loc) = &loc {
         if loc.worktree {
             tip.push_str("\nA linked git worktree");
         }
         if let (None, Some(commit)) = (&loc.branch, &loc.commit) {
             tip.push_str(&format!("\nDetached HEAD at {commit}"));
         }
-        if loc.dir != cwd {
-            tip.push_str(&format!("\nMoved there from {cwd}"));
+        if loc.dir != info.cwd {
+            tip.push_str(&format!("\nMoved there from {}", info.cwd));
         }
     }
+    // The composer's side padding, plus its box's inner padding.
+    let side = if width > 0. && width < 400. { 12. } else { 24. } + 12.;
     div()
-        .min_w_0()
-        .max_w(320.)
+        .flex_none()
+        .w_full()
+        .mt(-14.)
+        .pb(6.)
+        .px(side)
         .flex_row()
-        .items_center()
-        .gap(4.)
-        .px(6.)
-        .py(2.)
-        .rounded(6.)
-        .border_1()
-        .text_xs()
-        .when(worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
-        .when(!worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
-        .tooltip(tip)
         .child(
             div()
                 .min_w_0()
-                .truncate()
-                .when(branch.is_some(), |d| d.text_color("text-muted"))
-                .child(project.to_owned()),
+                .flex_row()
+                .items_center()
+                .gap(4.)
+                .text_xs()
+                .text_color("text-faint")
+                .tooltip(tip)
+                .child(div().min_w_0().truncate().child(project))
+                .when_some(branch, |d, branch| {
+                    d.child(icon("git-branch").size(11.).flex_none())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(worktree, |d| d.text_color("accent"))
+                                .child(branch),
+                        )
+                })
+                .when(worktree, |d| d.child(div().flex_none().text_color("text-faint").child("worktree"))),
         )
-        .when_some(branch, |d, branch| {
-            d.child(icon("git-branch").size(11.).flex_none())
-                .child(div().min_w_0().truncate().child(branch))
-        })
 }
 
 fn project_name(cwd: &str) -> String {
