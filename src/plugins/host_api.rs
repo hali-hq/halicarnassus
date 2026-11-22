@@ -313,6 +313,9 @@ impl Host for HostState {
     fn replace_input_range(&mut self, id: String, start: u32, end: u32, text: String) {
         self.effects.push(Effect::ReplaceInputRange(id, start, end, text));
     }
+    fn set_input_spans(&mut self, id: String, spans: Vec<t::InputSpan>) {
+        self.effects.push(Effect::SetInputSpans(id, spans));
+    }
     fn copy_to_clipboard(&mut self, text: String) {
         self.effects.push(Effect::Copy(text));
     }

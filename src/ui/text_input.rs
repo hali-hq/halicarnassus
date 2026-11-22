@@ -9,7 +9,7 @@ use std::ops::Range;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
     relative, size,
@@ -106,6 +106,27 @@ pub enum TextInputEvent {
     Blurred,
     /// A keystroke the owner asked to intercept (see `configure`).
     Key(String),
+    /// A chip was clicked: its action (see `set_spans`).
+    SpanClicked(String),
+}
+
+/// A range of the text drawn as a chip, which hands its `action` to the
+/// owner when clicked. The input keeps it on its text as the text around it
+/// changes, and drops it when its own text is edited.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Span {
+    /// Byte range in the content, on char boundaries.
+    pub range: Range<usize>,
+    /// Empty: not clickable.
+    pub action: String,
+}
+
+/// Which way to move an offset that falls inside a chip.
+#[derive(Clone, Copy)]
+enum Snap {
+    Start,
+    End,
+    Nearest,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -126,12 +147,27 @@ pub struct TextInput {
     /// Keystrokes delivered as `TextInputEvent::Key` instead of editing.
     intercept: Vec<String>,
     was_focused: bool,
+    /// Chips: sorted, non-overlapping, never empty.
+    spans: Vec<Span>,
+    /// The chip a mouse press landed on (its range): a release on the same
+    /// chip, without dragging, clicks it.
+    pressed_span: Option<Range<usize>>,
 }
 
 /// The last painted layout: one wrapped line per `\n`-separated paragraph.
 struct InputLayout {
     lines: Vec<LayoutLine>,
     line_height: Pixels,
+    /// Filled in by prepaint (empty while measuring).
+    chips: Vec<ChipRect>,
+}
+
+/// Where a chip was painted (local to the input), for hit-testing.
+struct ChipRect {
+    bounds: Bounds<Pixels>,
+    /// The chip's range when it was painted: the layout can lag a frame
+    /// behind the chips, so it's matched by range rather than by index.
+    range: Range<usize>,
 }
 
 struct LayoutLine {
@@ -198,7 +234,50 @@ impl TextInput {
             preferred_x: None,
             intercept: Vec::new(),
             was_focused: false,
+            spans: Vec::new(),
+            pressed_span: None,
         }
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    /// Replace the chips. Ranges that are empty, past the end, off a char
+    /// boundary or overlapping an earlier one are left out.
+    pub fn set_spans(&mut self, spans: Vec<Span>, cx: &mut Context<Self>) {
+        let valid = valid_spans(&self.content, spans);
+        if valid != self.spans {
+            self.spans = valid;
+            cx.notify();
+        }
+    }
+
+    /// Keep the chips on their text after `range` was replaced by `inserted`
+    /// bytes: shift the ones after it, drop the ones it touched. Text typed
+    /// right at a chip's edge stays outside it.
+    fn adjust_spans(&mut self, range: &Range<usize>, inserted: usize) {
+        adjust_spans(&mut self.spans, range, inserted);
+    }
+
+    /// Move an offset inside a chip to one of its edges: a chip is one unit.
+    fn snap(&self, offset: usize, snap: Snap) -> usize {
+        snap_offset(&self.spans, offset, snap)
+    }
+
+    /// The chip covering the grapheme in `range` (Backspace/Delete remove it whole).
+    fn span_covering(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        self.spans
+            .iter()
+            .find(|s| s.range.start <= range.start && range.end <= s.range.end)
+            .map(|s| s.range.clone())
+    }
+
+    /// The clickable chip painted under `position` (window coordinates).
+    fn chip_at(&self, position: Point<Pixels>) -> Option<&Span> {
+        let local = position - self.last_bounds?.origin;
+        let chip = self.layout.as_ref()?.chips.iter().find(|c| c.bounds.contains(&local))?;
+        self.spans.iter().find(|s| s.range == chip.range && !s.action.is_empty())
     }
 
     pub fn cursor(&self) -> usize {
@@ -216,6 +295,7 @@ impl TextInput {
         self.content = text;
         self.selected_range = at..at;
         self.selection_reversed = false;
+        self.spans.clear();
     }
 
     /// If `key` is intercepted, report it to the owner instead of handling it.
@@ -263,6 +343,7 @@ impl TextInput {
     ) {
         let range = self.clamp_offset(range.start)..self.clamp_offset(range.end);
         self.content.replace_range(range.clone(), text);
+        self.adjust_spans(&range, text.len());
         let cursor = range.start + text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -284,6 +365,7 @@ impl TextInput {
 
     pub fn set_text(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.content = text.into();
+        self.spans.clear();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -298,7 +380,8 @@ impl TextInput {
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+            let to = self.snap(self.previous_boundary(self.cursor_offset()), Snap::Start);
+            self.move_to(to, window, cx);
         } else {
             self.move_to(self.selected_range.start, window, cx)
         }
@@ -306,7 +389,8 @@ impl TextInput {
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
+            let to = self.snap(self.next_boundary(self.selected_range.end), Snap::End);
+            self.move_to(to, window, cx);
         } else {
             self.move_to(self.selected_range.end, window, cx)
         }
@@ -329,23 +413,23 @@ impl TextInput {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        self.select_to(self.snap(self.previous_boundary(self.cursor_offset()), Snap::Start), window, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+        self.select_to(self.snap(self.next_boundary(self.cursor_offset()), Snap::End), window, cx);
     }
 
     fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.previous_word_start(self.cursor_offset()), window, cx);
+        self.move_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
     }
 
     fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.next_word_end(self.cursor_offset()), window, cx);
+        self.move_to(self.snap(self.next_word_end(self.cursor_offset()), Snap::End), window, cx);
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_word_start(self.cursor_offset()), window, cx);
+        self.select_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
     }
 
     fn select_word_right(
@@ -354,7 +438,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(self.next_word_end(self.cursor_offset()), window, cx);
+        self.select_to(self.snap(self.next_word_end(self.cursor_offset()), Snap::End), window, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,18 +472,25 @@ impl TextInput {
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
+            let cursor = self.cursor_offset();
+            let prev = self.previous_boundary(cursor);
+            if cursor == prev {
                 return;
             }
-            self.select_to(prev, window, cx)
+            match self.span_covering(&(prev..cursor)) {
+                Some(chip) => {
+                    self.move_to(chip.start, window, cx);
+                    self.select_to(chip.end, window, cx);
+                }
+                None => self.select_to(prev, window, cx),
+            }
         }
         self.replace_text_in_range(None, "", window, cx)
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.select_to(self.previous_word_start(self.cursor_offset()), window, cx);
+            self.select_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -425,11 +516,18 @@ impl TextInput {
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
+            let cursor = self.cursor_offset();
+            let next = self.next_boundary(cursor);
+            if cursor == next {
                 return;
             }
-            self.select_to(next, window, cx)
+            match self.span_covering(&(cursor..next)) {
+                Some(chip) => {
+                    self.move_to(chip.start, window, cx);
+                    self.select_to(chip.end, window, cx);
+                }
+                None => self.select_to(next, window, cx),
+            }
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -498,7 +596,9 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
-        let offset = self.index_for_mouse_position(event.position);
+        let plain = event.click_count == 1 && !event.modifiers.shift;
+        self.pressed_span = self.chip_at(event.position).filter(|_| plain).map(|s| s.range.clone());
+        let offset = self.snap(self.index_for_mouse_position(event.position), Snap::Nearest);
         if event.click_count >= 2 {
             let (start, end) = (self.line_start(offset), self.line_end(offset));
             let (start, end) = if event.click_count == 2 {
@@ -515,13 +615,27 @@ impl TextInput {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
+        let Some(pressed) = self.pressed_span.take() else { return };
+        // A click, not a drag that started on the chip.
+        if !self.selected_range.is_empty() {
+            return;
+        }
+        if let Some(chip) = self.chip_at(event.position).filter(|s| s.range == pressed) {
+            cx.emit(TextInputEvent::SpanClicked(chip.action.clone()));
+        }
+    }
+
+    fn on_mouse_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+        self.pressed_span = None;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let offset = self.snap(self.index_for_mouse_position(event.position), Snap::Nearest);
+            self.select_to(offset, window, cx);
         }
     }
 
@@ -566,7 +680,7 @@ impl TextInput {
         } else {
             layout.offset_for_position(point(x, target_y))
         };
-        let target = self.clamp_offset(target);
+        let target = self.snap(self.clamp_offset(target), Snap::Nearest);
         if select {
             self.select_to(target, window, cx);
         } else {
@@ -657,6 +771,9 @@ impl TextInput {
     }
 
     fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        if let Some(chip) = self.spans.iter().find(|s| s.range.contains(&offset)) {
+            return (chip.range.start, chip.range.end);
+        }
         for (start, word) in self.content.split_word_bound_indices() {
             let end = start + word.len();
             if offset >= start && offset < end {
@@ -698,6 +815,55 @@ impl TextInput {
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+    }
+}
+
+/// `spans` sorted, without the ones that are empty, past the end of
+/// `content`, off a char boundary or overlapping an earlier one.
+fn valid_spans(content: &str, mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_by_key(|s| (s.range.start, s.range.end));
+    let mut valid: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let r = &span.range;
+        let fits = r.start < r.end
+            && r.end <= content.len()
+            && content.is_char_boundary(r.start)
+            && content.is_char_boundary(r.end)
+            && valid.last().is_none_or(|prev| prev.range.end <= r.start);
+        if fits {
+            valid.push(span);
+        }
+    }
+    valid
+}
+
+/// Keep chips on their text after `range` was replaced by `inserted` bytes:
+/// shift the ones after it, drop the ones it touched. Text typed right at a
+/// chip's edge stays outside it.
+fn adjust_spans(spans: &mut Vec<Span>, range: &Range<usize>, inserted: usize) {
+    spans.retain_mut(|span| {
+        if span.range.end <= range.start {
+            true
+        } else if span.range.start >= range.end {
+            span.range.start = span.range.start - range.len() + inserted;
+            span.range.end = span.range.end - range.len() + inserted;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// `offset`, moved to an edge of the chip it falls inside, if any.
+fn snap_offset(spans: &[Span], offset: usize, snap: Snap) -> usize {
+    let Some(span) = spans.iter().find(|s| s.range.start < offset && offset < s.range.end) else {
+        return offset;
+    };
+    match snap {
+        Snap::Start => span.range.start,
+        Snap::End => span.range.end,
+        Snap::Nearest if offset - span.range.start <= span.range.end - offset => span.range.start,
+        Snap::Nearest => span.range.end,
     }
 }
 
@@ -776,6 +942,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.content.replace_range(range.clone(), new_text);
+        self.adjust_spans(&range, new_text.len());
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -801,6 +968,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.content.replace_range(range.clone(), new_text);
+        self.adjust_spans(&range, new_text.len());
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
         let inserted_length_utf16 = new_text.encode_utf16().count();
@@ -896,7 +1064,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(InputElement {
                 input: cx.entity(),
@@ -914,6 +1082,8 @@ struct PrepaintState {
     layout: InputLayout,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
+    /// Clickable chips, for the pointing-hand cursor.
+    chip_hitboxes: Vec<Hitbox>,
 }
 
 /// Shape `text` into one wrapped line per paragraph.
@@ -948,41 +1118,72 @@ fn layout_text(
         top += height;
         start += paragraph.len() + 1;
     }
-    InputLayout { lines, line_height }
+    InputLayout { lines, line_height, chips: Vec::new() }
 }
 
-/// Build text runs for a slice of the content, underlining IME-marked text.
+/// Build text runs for a slice of the content, underlining IME-marked text
+/// and coloring chips' text.
 fn runs_for_range(
     range: Range<usize>,
     base: &TextRun,
     marked: Option<&Range<usize>>,
+    spans: &[Span],
 ) -> Vec<TextRun> {
-    let mut runs = Vec::new();
-    let mut push = |len: usize, underline: bool| {
-        if len > 0 {
-            runs.push(TextRun {
-                len,
+    let mut cuts = vec![range.start, range.end];
+    for r in marked.into_iter().chain(spans.iter().map(|s| &s.range)) {
+        cuts.extend([r.start, r.end].into_iter().filter(|&c| range.start < c && c < range.end));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let chip_color = theme::accent();
+    cuts.windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| {
+            let underline = marked.is_some_and(|m| m.start <= w[0] && w[1] <= m.end);
+            let chip = spans.iter().any(|s| s.range.start <= w[0] && w[1] <= s.range.end);
+            TextRun {
+                len: w[1] - w[0],
+                color: if chip { chip_color } else { base.color },
                 underline: underline.then(|| UnderlineStyle {
                     color: Some(base.color),
                     thickness: px(1.),
                     wavy: false,
                 }),
                 ..base.clone()
-            });
-        }
-    };
-    match marked {
-        Some(m) if m.start < range.end && m.end > range.start => {
-            let ms = m.start.max(range.start);
-            let me = m.end.min(range.end);
-            push(ms - range.start, false);
-            push(me - ms, true);
-            push(range.end - me, false);
-        }
-        _ => push(range.len(), false),
-    }
-    runs
+            }
+        })
+        .collect()
 }
+
+/// The rectangles (local to the input) a chip covers: one per visual row.
+fn chip_rows(layout: &InputLayout, content: &str, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+    let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new(); // (top, left, right)
+    let Some(chip_text) = content.get(range.clone()) else { return Vec::new() };
+    let boundaries = chip_text
+        .char_indices()
+        .map(|(i, _)| range.start + i)
+        .chain(std::iter::once(range.end));
+    for offset in boundaries {
+        let p = layout.position_for_offset(offset);
+        match rows.last_mut() {
+            Some((top, left, right)) if *top == p.y => {
+                *left = (*left).min(p.x);
+                *right = (*right).max(p.x);
+            }
+            _ => rows.push((p.y, p.x, p.x)),
+        }
+    }
+    let lh = layout.line_height;
+    rows.into_iter()
+        .filter(|(_, left, right)| right > left)
+        .map(|(top, left, right)| {
+            Bounds::from_corners(point(left - CHIP_PAD_X, top + px(1.)), point(right + CHIP_PAD_X, top + lh - px(1.)))
+        })
+        .collect()
+}
+
+/// How far a chip's pill reaches past its text on each side.
+const CHIP_PAD_X: Pixels = px(3.);
 
 impl Element for InputElement {
     type RequestLayoutState = ();
@@ -1026,7 +1227,7 @@ impl Element for InputElement {
                 underline: None,
                 strikethrough: None,
             };
-            let layout = layout_text(&text, |r| runs_for_range(r, &base, None), width, window);
+            let layout = layout_text(&text, |r| runs_for_range(r, &base, None, &[]), width, window);
             size(width.unwrap_or_default(), layout.height())
         });
         (layout_id, ())
@@ -1060,14 +1261,25 @@ impl Element for InputElement {
         let marked = input.marked_range.clone();
         let selected = input.selected_range.clone();
         let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
+        let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
 
-        let layout = layout_text(
+        let mut layout = layout_text(
             &text,
-            |r| runs_for_range(r, &base, marked.as_ref()),
+            |r| runs_for_range(r, &base, marked.as_ref(), &spans),
             Some(bounds.size.width),
             window,
         );
         let lh = layout.line_height;
+        let mut chip_hitboxes = Vec::new();
+        for span in &spans {
+            for rect in chip_rows(&layout, &text, &span.range) {
+                if !span.action.is_empty() {
+                    let on_screen = Bounds::new(bounds.origin + rect.origin, rect.size);
+                    chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
+                }
+                layout.chips.push(ChipRect { bounds: rect, range: span.range.clone() });
+            }
+        }
 
         let cursor = selected.is_empty().then(|| {
             let p = layout.position_for_offset(cursor_offset);
@@ -1108,6 +1320,7 @@ impl Element for InputElement {
             layout,
             cursor,
             selections,
+            chip_hitboxes,
         })
     }
 
@@ -1128,6 +1341,14 @@ impl Element for InputElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        let chip_bg = theme::accent_soft();
+        for chip in &state.layout.chips {
+            let rect = Bounds::new(bounds.origin + chip.bounds.origin, chip.bounds.size);
+            window.paint_quad(fill(rect, chip_bg).corner_radii(px(4.)));
+        }
+        for hitbox in &state.chip_hitboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
         for selection in state.selections {
             window.paint_quad(selection);
         }
@@ -1151,5 +1372,59 @@ impl Element for InputElement {
             input.layout = Some(state.layout);
             input.last_bounds = Some(bounds);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(range: Range<usize>) -> Span {
+        Span { range, action: "open".into() }
+    }
+
+    fn ranges(spans: &[Span]) -> Vec<Range<usize>> {
+        spans.iter().map(|s| s.range.clone()).collect()
+    }
+
+    #[test]
+    fn invalid_and_overlapping_spans_are_left_out() {
+        let content = "hi @é.rs and @b";
+        let spans = vec![span(14..16), span(3..9), span(5..7), span(4..5), span(9..9), span(15..20)];
+        // 4..5 splits "é"; 5..7 overlaps 3..9; 9..9 is empty; 15..20 runs past the end.
+        assert_eq!(ranges(&valid_spans(content, spans)), [3..9, 14..16]);
+    }
+
+    #[test]
+    fn spans_follow_edits_around_them_and_drop_when_edited() {
+        let mut spans = vec![span(3..8), span(10..12)];
+        // Typing before the first chip shifts both.
+        adjust_spans(&mut spans, &(0..0), 2);
+        assert_eq!(ranges(&spans), [5..10, 12..14]);
+        // Typing right at a chip's edges stays outside it.
+        adjust_spans(&mut spans, &(10..10), 1);
+        adjust_spans(&mut spans, &(5..5), 1);
+        assert_eq!(ranges(&spans), [6..11, 14..16]);
+        // Deleting text between them shifts the second only.
+        adjust_spans(&mut spans, &(11..13), 0);
+        assert_eq!(ranges(&spans), [6..11, 12..14]);
+        // Typing inside a chip drops it.
+        adjust_spans(&mut spans, &(8..8), 1);
+        assert_eq!(ranges(&spans), [13..15]);
+        // So does a deletion that reaches into it.
+        adjust_spans(&mut spans, &(10..14), 0);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn offsets_inside_a_chip_snap_to_its_edges() {
+        let spans = [span(4..10)];
+        assert_eq!(snap_offset(&spans, 4, Snap::End), 4);
+        assert_eq!(snap_offset(&spans, 10, Snap::Start), 10);
+        assert_eq!(snap_offset(&spans, 9, Snap::Start), 4);
+        assert_eq!(snap_offset(&spans, 5, Snap::End), 10);
+        assert_eq!(snap_offset(&spans, 6, Snap::Nearest), 4);
+        assert_eq!(snap_offset(&spans, 8, Snap::Nearest), 10);
+        assert_eq!(snap_offset(&spans, 2, Snap::Nearest), 2);
     }
 }

@@ -10,9 +10,12 @@
 //! written to session state as it changes, so it survives a crash and Reload,
 //! not just a clean hot reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use hal_sdk::*;
+use hal_sdk::{
+    mention::{self, MentionKind, slug},
+    *,
+};
 
 const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
@@ -43,7 +46,9 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 /// Threads offered in the `@` popup (ahead of files).
 const MAX_THREAD_ITEMS: usize = 4;
 /// Prefix of a thread mention: `@thread:<slug>`.
-const THREAD_MENTION: &str = "@thread:";
+const THREAD_MENTION: &str = mention::THREAD_PREFIX;
+/// Files whose existence is remembered for chips (see `Composer::file_exists`).
+const MAX_KNOWN_FILES: usize = 512;
 /// Cap on one mentioned thread's transcript; the most recent part is kept.
 const MAX_TRANSCRIPT_CHARS: usize = 40_000;
 
@@ -72,6 +77,9 @@ struct Composer {
     focused_pane: Option<u64>,
     /// `focused_pane` has been read from the host once.
     focus_loaded: bool,
+    /// Absolute paths of files known to exist (picked, dropped or found in
+    /// the project's index), for drawing their mentions as chips.
+    known_files: HashSet<String>,
 }
 persist!(Composer { threads });
 
@@ -134,6 +142,12 @@ struct ThreadState {
     /// Thread mentions picked from the popup: slug -> thread id. Hand-typed
     /// (or forgotten after a reload) slugs are resolved by title on send.
     mentions: HashMap<String, String>,
+    /// The chips last given to the input (`set-input-spans`).
+    spans: Vec<(u32, u32, String)>,
+    /// Retries of file mentions not found yet: the project's file index may
+    /// still be loading (it starts on the first search).
+    span_retries: u32,
+    span_retry_pending: bool,
 }
 persist!(ThreadState { attachments, text, cursor });
 
@@ -339,7 +353,9 @@ impl Composer {
                 let st = self.threads.entry(thread.to_owned()).or_default();
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
+                st.span_retries = 0;
                 self.update_completion(thread);
+                self.update_spans(thread);
             }
             UiEvent::InputSubmit(state) => {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
@@ -425,6 +441,11 @@ impl Composer {
                     self.tick_pending = false;
                 } else if let Some(thread) = token.strip_prefix("focus:") {
                     host::focus_input(&input_id(thread));
+                } else if let Some(thread) = token.strip_prefix("spans:") {
+                    if let Some(st) = self.threads.get_mut(thread) {
+                        st.span_retry_pending = false;
+                    }
+                    self.update_spans(thread);
                 } else if let Some(thread) = token.strip_prefix("complete:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.retry_pending = false;
@@ -453,6 +474,8 @@ impl Composer {
                     host::log(&format!("couldn't save new thread defaults: {err}"));
                 }
             }
+            // A mention chip was clicked: "open:<reference>".
+            "open" => open_mention(arg),
             "send" => self.submit(arg, false),
             "queue" => self.submit(arg, true),
             // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
@@ -610,6 +633,12 @@ impl Composer {
             mentions.push_str(&mention(relative_to(&path, &cwd)));
         }
         if !mentions.is_empty() {
+            for m in mention::parse(&mentions) {
+                if let MentionKind::File(path) = m.kind {
+                    self.remember_file(absolute(&cwd, path));
+                }
+            }
+            let st = self.threads.entry(thread.to_owned()).or_default();
             let mut at = st.cursor.min(st.text.len());
             while !st.text.is_char_boundary(at) {
                 at -= 1;
@@ -631,6 +660,11 @@ impl Composer {
             return;
         };
         if st.dismissed == Some(start) {
+            return;
+        }
+        // The cursor is at the end of a chip: it's finished, not being typed.
+        if st.spans.iter().any(|&(s, e, _)| (s as usize, e as usize) == (start, end)) {
+            st.completion = None;
             return;
         }
         let Some(cwd) = host::thread(thread).map(|t| t.cwd) else { return };
@@ -655,12 +689,108 @@ impl Composer {
         st.completion = Some(completion);
     }
 
+    /// Draw the input's mentions as chips that open what they name: files
+    /// that exist, and threads picked or found by title. The mention being
+    /// typed (its popup is open) waits until it's finished.
+    fn update_spans(&mut self, thread: &str) {
+        let Some(st) = self.threads.get(thread) else { return };
+        let typing = st.completion.as_ref().map(|c| c.start);
+        let found: Vec<(usize, usize, Result<String, String>)> = mention::parse(&st.text)
+            .into_iter()
+            .filter(|m| Some(m.range.start) != typing)
+            .map(|m| {
+                let kind = match m.kind {
+                    MentionKind::File(path) => Ok(path.to_owned()),
+                    MentionKind::Thread(slug) => Err(slug.to_owned()),
+                };
+                (m.range.start, m.range.end, kind)
+            })
+            .collect();
+        let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+        let mut all_threads: Option<Vec<ThreadSummary>> = None;
+        let mut spans = Vec::new();
+        let mut missing_files = false;
+        for (start, end, kind) in found {
+            let reference = match kind {
+                Ok(path) => {
+                    let abs = absolute(&cwd, &path);
+                    let exists = self.file_exists(&cwd, &path, &abs);
+                    missing_files |= !exists;
+                    exists.then(|| Ref::file(abs))
+                }
+                Err(token) => {
+                    let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
+                    picked
+                        .or_else(|| {
+                            let threads = all_threads.get_or_insert_with(|| {
+                                let mut threads = host::threads();
+                                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                                threads
+                            });
+                            threads
+                                .iter()
+                                .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
+                                .map(|t| t.id.clone())
+                        })
+                        .map(Ref::thread)
+                }
+            };
+            if let (Some(reference), Ok(start), Ok(end)) = (reference, u32::try_from(start), u32::try_from(end)) {
+                spans.push((start, end, format!("open:{reference}")));
+            }
+        }
+        let Some(st) = self.threads.get_mut(thread) else { return };
+        if missing_files && st.span_retries < MAX_RETRIES && !st.span_retry_pending {
+            st.span_retries += 1;
+            st.span_retry_pending = true;
+            host::set_timer(250, &action("spans", thread));
+        }
+        // Sent while there are any: the input moves them as text changes, but
+        // forgets them when its text is replaced.
+        if spans.is_empty() && st.spans.is_empty() {
+            return;
+        }
+        let wit: Vec<InputSpan> =
+            spans.iter().map(|(start, end, action)| InputSpan { start: *start, end: *end, action: action.clone() }).collect();
+        host::set_input_spans(&input_id(thread), &wit);
+        st.spans = spans;
+    }
+
+    /// Whether the mentioned file `path` (as written; `abs` resolved against
+    /// `cwd`) exists: picked or dropped before, or in the project's index.
+    fn file_exists(&mut self, cwd: &str, path: &str, abs: &str) -> bool {
+        if self.known_files.contains(abs) {
+            return true;
+        }
+        if path.starts_with('/') || cwd.is_empty() {
+            return false;
+        }
+        let found = host::search_files(cwd, path, 20).iter().any(|p| p == path);
+        if found {
+            self.remember_file(abs.to_owned());
+        }
+        found
+    }
+
+    fn remember_file(&mut self, abs: String) {
+        if self.known_files.len() >= MAX_KNOWN_FILES {
+            self.known_files.clear();
+        }
+        self.known_files.insert(abs);
+    }
+
     fn accept_completion(&mut self, thread: &str, ix: usize) {
         let Some(st) = self.threads.get_mut(thread) else { return };
         let Some(c) = st.completion.take() else { return };
         let Some(item) = c.items.get(ix) else { return };
         if let Some((token, mentioned)) = item.insert.trim_end().strip_prefix(THREAD_MENTION).zip(item.thread.clone()) {
             st.mentions.insert(token.to_owned(), mentioned);
+        }
+        if c.kind == CompletionKind::File
+            && let Some(MentionKind::File(path)) = mention::parse(&item.insert).first().map(|m| m.kind)
+            && let Some(cwd) = host::thread(thread).map(|t| t.cwd)
+        {
+            self.remember_file(absolute(&cwd, path));
         }
         let id = input_id(thread);
         host::replace_input_range(&id, c.start as u32, c.end as u32, &item.insert);
@@ -771,24 +901,6 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
-/// A title as a mention-safe slug: "Fix the build!" -> "fix-the-build".
-/// `hal thread` resolves these too (`title_slug` in src/plugins/cli_thread.rs): keep them alike.
-fn slug(title: &str) -> String {
-    let mut out = String::new();
-    for c in title.chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            out.push(c);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() { "untitled".into() } else { out }
-}
-
 /// Thread ids mentioned in `text` as `@thread:<slug>`, in order, deduplicated.
 fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str) -> Vec<String> {
     let mut threads: Vec<ThreadSummary> = host::threads();
@@ -888,6 +1000,27 @@ fn pane_of(view: u64) -> Option<u64> {
             return (at.plugin != "hal.sidebar").then_some(at.id);
         }
         at = parent;
+    }
+}
+
+/// Open what a mention chip names: a thread where `open` puts it (with the
+/// keyboard), a file beside the conversation unless it's on screen already.
+fn open_mention(reference: &str) {
+    let shown = host::views().iter().any(|v| v.reference == reference);
+    let placement = if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
+    host::open(reference, placement);
+    // Typing goes on in the thread switched to, once its composer is drawn.
+    if let Some(thread) = Ref::parse(reference).as_ref().and_then(|r| r.id_of(Ref::THREAD)) {
+        host::set_timer(30, &action("focus", thread));
+    }
+}
+
+/// `path` as written in a mention, made absolute against `cwd`.
+fn absolute(cwd: &str, path: &str) -> String {
+    if path.starts_with('/') || cwd.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{}/{path}", cwd.trim_end_matches('/'))
     }
 }
 

@@ -34,6 +34,8 @@ struct Style {
     code: bool,
     strike: bool,
     link: bool,
+    /// A link to something the app shows (see `app_reference`): drawn like a chip.
+    reference: bool,
 }
 
 #[derive(Debug, Default)]
@@ -173,8 +175,9 @@ fn parse(text: &str) -> Vec<Block> {
                 Tag::Strikethrough => style.strike = true,
                 Tag::Link { dest_url, .. } => {
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
-                    link_stack.push((start, dest_url.to_string()));
                     style.link = true;
+                    style.reference = app_reference(&dest_url).is_some();
+                    link_stack.push((start, dest_url.to_string()));
                 }
                 _ => {}
             },
@@ -245,6 +248,7 @@ fn parse(text: &str) -> Vec<Block> {
                         }
                     }
                     style.link = !link_stack.is_empty();
+                    style.reference = link_stack.last().is_some_and(|(_, url)| app_reference(url).is_some());
                 }
                 _ => {}
             },
@@ -442,6 +446,15 @@ fn render_block(block: &Block, ctx: &mut Ctx<'_>) -> AnyElement {
     }
 }
 
+/// A link to something the app shows in a pane, `thread:<id>` or
+/// `file:/absolute/path` (not a `file://` URL, which still opens outside):
+/// clicking it opens it in the app.
+fn app_reference(url: &str) -> Option<&str> {
+    let thread = url.strip_prefix("thread:").is_some_and(|id| !id.is_empty());
+    let file = url.starts_with("file:/") && !url.starts_with("file://");
+    (thread || file).then_some(url)
+}
+
 fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {
@@ -455,15 +468,21 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
         runs.push(TextRun {
             len,
             font: f,
-            color: if style.link {
+            color: if style.reference {
+                theme::accent()
+            } else if style.link {
                 theme::info()
             } else if style.code {
                 theme::accent_hover()
             } else {
                 color
             },
-            background_color: style.code.then(theme::surface_raised),
-            underline: style.link.then(|| UnderlineStyle {
+            background_color: if style.reference {
+                Some(theme::accent_soft())
+            } else {
+                style.code.then(theme::surface_raised)
+            },
+            underline: (style.link && !style.reference).then(|| UnderlineStyle {
                 color: Some(theme::info().opacity(0.4)),
                 thickness: px(1.),
                 wavy: false,
@@ -484,8 +503,10 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
     let urls: Rc<Vec<String>> = Rc::new(inline.links.iter().map(|(_, u)| u.clone()).collect());
     let interactive = InteractiveText::new(ctx.next_id(), text)
         .on_click(ranges, move |ix, _, cx| {
-            if let Some(url) = urls.get(ix) {
-                cx.open_url(url);
+            match urls.get(ix) {
+                Some(url) if app_reference(url).is_some() => crate::plugins::registry::open_link(url, cx),
+                Some(url) => cx.open_url(url),
+                None => {}
             }
         })
         .into_any_element();
@@ -576,6 +597,29 @@ mod tests {
         let Block::Paragraph(p) = &blocks[0] else { panic!() };
         assert_eq!(p.links.len(), 1);
         assert_eq!(&p.text[p.links[0].0.clone()], "docs");
+    }
+
+    #[test]
+    fn reference_links_are_drawn_as_chips() {
+        let blocks = parse("Read [@a b.rs](<file:/p/a b.rs>), [@t](thread:42) and [web](https://x.y)");
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        let urls: Vec<&str> = p.links.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(urls, ["file:/p/a b.rs", "thread:42", "https://x.y"]);
+        let chip_text: String = {
+            let mut at = 0;
+            let mut out = String::new();
+            for &(len, style) in &p.spans {
+                if style.reference {
+                    out.push_str(&p.text[at..at + len]);
+                    out.push('|');
+                }
+                at += len;
+            }
+            out
+        };
+        assert_eq!(chip_text, "@a b.rs|@t|");
+        assert!(app_reference("file:///etc/hosts").is_none());
+        assert!(app_reference("thread:").is_none());
     }
 
     #[test]

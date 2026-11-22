@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     attachments,
-    ui::text_input::{TextInput, TextInputEvent},
+    ui::text_input::{Span, TextInput, TextInputEvent},
 };
 
 struct InputEntry {
@@ -43,10 +43,16 @@ pub struct InputHandoff {
     pub id: String,
     pub text: String,
     pub cursor: usize,
+    /// Its chips (`set-input-spans`).
+    #[serde(default)]
+    pub spans: Vec<Span>,
 }
 
-/// (plugin id, input id) -> (text, cursor).
-type Restored = HashMap<(String, String), (String, usize)>;
+/// What an input held when the app restarted: text, cursor and chips.
+type Held = (String, usize, Vec<Span>);
+
+/// (plugin id, input id) -> what it held.
+type Restored = HashMap<(String, String), Held>;
 
 /// Texts handed over by the previous build, put back as each input is created.
 static RESTORED: LazyLock<Mutex<Restored>> = LazyLock::new(Default::default);
@@ -64,6 +70,7 @@ pub fn export(cx: &App) -> Vec<InputHandoff> {
                 id: id.clone(),
                 text: input.text().to_owned(),
                 cursor: input.cursor(),
+                spans: input.spans().to_vec(),
             })
         })
         .collect()
@@ -74,7 +81,7 @@ pub fn export(cx: &App) -> Vec<InputHandoff> {
 pub fn import(handed_over: Vec<InputHandoff>) {
     let mut restored = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for h in handed_over {
-        restored.insert((h.plugin, h.id), (h.text, h.cursor));
+        restored.insert((h.plugin, h.id), (h.text, h.cursor, h.spans));
     }
 }
 
@@ -98,8 +105,9 @@ pub fn get_or_create(
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
         input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
-        if let Some((text, cursor)) = handed_over {
+        if let Some((text, cursor, spans)) = handed_over {
             input.restore(text, cursor);
+            input.set_spans(spans, cx);
         }
         input
     });
@@ -148,6 +156,7 @@ fn on_input_event(
         }
         TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
         TextInputEvent::Key(key) => t::UiEvent::InputKey((state, key.clone())),
+        TextInputEvent::SpanClicked(action) => t::UiEvent::Action(action.clone()),
         TextInputEvent::PasteImage(image) => {
             let Some(media_type) = attachments::media_type_for_format(image.format) else {
                 return;
@@ -259,4 +268,16 @@ pub fn replace_range(plugin: &str, id: &str, range: Range<usize>, text: &str, cx
     with_window(cx, move |window, cx| {
         input.update(cx, |input, cx| input.replace_range(range, &text, window, cx));
     });
+}
+
+/// Draw ranges of an input's text as chips (`set-input-spans`).
+pub fn set_spans(plugin: &str, id: &str, spans: Vec<t::InputSpan>, cx: &mut App) {
+    let Some(input) = entity(plugin, id, cx) else {
+        return;
+    };
+    let spans = spans
+        .into_iter()
+        .map(|s| Span { range: s.start as usize..s.end as usize, action: s.action })
+        .collect();
+    input.update(cx, |input, cx| input.set_spans(spans, cx));
 }
