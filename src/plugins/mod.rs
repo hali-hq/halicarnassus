@@ -97,10 +97,9 @@ pub fn init(cx: &mut App) {
     // key bindings see them.
     cx.intercept_keystrokes(|event, window, cx| {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
-        // Settings is recording a shortcut: the keystroke is only that.
-        if keys::captured(&keys, cx) {
-            cx.stop_propagation();
-        } else if inputs::intercept(&keys, window, cx) {
+        // Settings recording a shortcut gets the keystroke first; it then
+        // does nothing else.
+        if keys::captured(&keys, cx) || inputs::intercept(&keys, window, cx) {
             cx.stop_propagation();
         } else if keys == "escape" && root::modal_open(cx) {
             // Esc closes the modal (Plugins, ⌘K…) before any plugin's
