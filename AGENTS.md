@@ -65,12 +65,16 @@ The user usually has several threads working on this repo at once.
 
 When the user says **merge and install**, do all of these:
 
-1. Commit the work on its branch.
-2. Merge it into `main` with `--no-ff`.
-3. Close out the docs: take the item out of `planned.md` and log it in today's history file.
-4. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
+1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
+   branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
+   tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
+   While the work is still on its branch and changing, the review can wait.
+2. Commit the work on its branch.
+3. Merge it into `main` with `--no-ff`.
+4. Close out the docs: take the item out of `planned.md` and log it in today's history file.
+5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
    Spotlight finds it. It refuses to run while the installed app is open, so ask the user to
    quit it first. Don't quit it yourself: other threads may be running in it.
-5. Remove the worktree and delete the merged branch.
+6. Remove the worktree and delete the merged branch.
 
-"Merge" on its own means steps 1–3 and 5.
+"Merge" on its own means steps 1–4 and 6.
