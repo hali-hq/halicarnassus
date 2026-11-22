@@ -237,10 +237,13 @@ impl AppState {
     }
 
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
+        let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
         let (id, dirty, len, status, pending) = thread.update(cx, |t, _| {
             let dirty = t.take_dirty();
-            // Only a change can add or settle a prompt.
-            let pending = dirty.map(|_| pending_prompts(t));
+            // Only a change can add or settle a prompt, but a thread seen for
+            // the first time may already be waiting (handed over by a
+            // restart in place mid-prompt).
+            let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
             (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending)
         });
         let entry = self.revs.entry(id.clone()).or_default();

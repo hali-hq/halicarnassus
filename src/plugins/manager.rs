@@ -687,6 +687,7 @@ fn swap_in(key: &str, origin: Origin, component: &wasmtime::component::Component
         Err(err) => return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx),
     };
     instance.state().kv = config::load_kv(&manifest.id);
+    instance.state().source = Some((origin, key.to_owned()));
     if old.is_none() {
         // First load after a restart in place: what the plugin saved before it.
         previous = HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&manifest.id);

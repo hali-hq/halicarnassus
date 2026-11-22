@@ -39,7 +39,10 @@ fn grant_all() -> bool {
 /// to …" in the errors. With `ask`, the first use puts the question to the
 /// user. Plugins match "Waiting for the user" in the error, so keep it.
 pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
-    if capability == THREADS && trusted_builtin(&host.plugin_id, host.app()) {
+    if capability == THREADS
+        && let Some((origin, key)) = &host.source
+        && trusted_builtin(&host.plugin_id, *origin, key, host.app())
+    {
         return Ok(());
     }
     if !host.capabilities.iter().any(|c| c == capability) {
@@ -66,28 +69,36 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
     }
 }
 
-/// Whether `plugin` is a built-in, or the user's copy of one (a plugin in
-/// their folder with a built-in's crate name and id, which is what
-/// Customize makes): those may drive threads without being asked. Not a
-/// project plugin, nor any other plugin of the user's: those are code from
-/// elsewhere, and a project's plugins are whatever its repository holds.
-/// The manifest doesn't have to ask either, so copies customized before
-/// "threads" existed keep working.
-pub fn trusted_builtin(plugin: &str, cx: &App) -> bool {
+/// Whether the plugin `id`, loaded from `origin` under crate `key`, is a
+/// built-in or the user's copy of one (a plugin in their folder with a
+/// built-in's crate name and id, which is what Customize makes): those may
+/// drive threads without being asked. Not a project plugin, nor any other
+/// plugin of the user's: those are code from elsewhere, and a project's
+/// plugins are whatever its repository holds. Decided from where the
+/// calling instance came from, never from the id alone: a project plugin
+/// can declare `hal.composer` too. The manifest doesn't have to ask either,
+/// so copies customized before "threads" existed keep working.
+pub fn trusted_builtin(id: &str, origin: plugins::Origin, key: &str, cx: &App) -> bool {
+    match origin {
+        plugins::Origin::Builtin => true,
+        plugins::Origin::User => cx.try_global::<PluginRegistry>().is_some_and(|registry| {
+            registry
+                .entries
+                .iter()
+                .any(|e| e.origin == plugins::Origin::Builtin && e.key == key && e.id() == Some(id))
+        }),
+        plugins::Origin::Project => false,
+    }
+}
+
+/// [`trusted_builtin`] for the plugin serving `id` now (for `hal status`).
+pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
     let (Some(registry), Some(config)) = (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>()) else {
         return false;
     };
-    let Some(entry) = registry.active(plugin, config) else {
-        return false;
-    };
-    match entry.origin {
-        plugins::Origin::Builtin => true,
-        plugins::Origin::User => registry
-            .entries
-            .iter()
-            .any(|e| e.origin == plugins::Origin::Builtin && e.key == entry.key && e.id() == Some(plugin)),
-        plugins::Origin::Project => false,
-    }
+    registry
+        .active(id, config)
+        .is_some_and(|entry| trusted_builtin(id, entry.origin, &entry.key, cx))
 }
 
 /// A question waiting for the user.

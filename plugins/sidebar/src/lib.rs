@@ -454,26 +454,35 @@ const MAX_DEPTH: usize = 4;
 /// right under it, in the same order, with its depth. A parent outside
 /// `rows` (another project, archived) leaves the thread at the top level.
 fn nest<'a>(rows: &[&'a ThreadSummary]) -> Vec<(&'a ThreadSummary, usize)> {
-    let parent_of = |t: &ThreadSummary| match &t.parent {
-        Some(ThreadParent::Thread(id)) if id != &t.id && rows.iter().any(|r| &r.id == id) => Some(id.clone()),
-        _ => None,
-    };
+    use std::collections::{HashMap, HashSet};
+    // Runs on every sidebar render: one pass to group, one to walk.
+    let ids: HashSet<&str> = rows.iter().map(|t| t.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&'a ThreadSummary>> = HashMap::new();
+    let mut roots = Vec::new();
+    for thread in rows {
+        match &thread.parent {
+            Some(ThreadParent::Thread(id)) if id != &thread.id && ids.contains(id.as_str()) => {
+                children.entry(id.as_str()).or_default().push(thread)
+            }
+            _ => roots.push(*thread),
+        }
+    }
     let mut out = Vec::with_capacity(rows.len());
-    let mut stack: Vec<(&ThreadSummary, usize)> =
-        rows.iter().rev().filter(|t| parent_of(t).is_none()).map(|t| (*t, 0)).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<(&'a ThreadSummary, usize)> = roots.iter().rev().map(|t| (*t, 0)).collect();
     while let Some((thread, depth)) = stack.pop() {
         // A cycle can't come from the host, but don't loop on one.
-        if out.iter().any(|(t, _): &(&ThreadSummary, usize)| t.id == thread.id) {
+        if !seen.insert(thread.id.as_str()) {
             continue;
         }
         out.push((thread, depth));
-        stack.extend(
-            rows.iter().rev().filter(|c| parent_of(c).as_deref() == Some(&thread.id)).map(|c| (*c, depth + 1)),
-        );
+        if let Some(kids) = children.get(thread.id.as_str()) {
+            stack.extend(kids.iter().rev().map(|c| (*c, depth + 1)));
+        }
     }
     // Threads in a cycle have no root: show them anyway.
     for thread in rows {
-        if !out.iter().any(|(t, _)| t.id == thread.id) {
+        if seen.insert(thread.id.as_str()) {
             out.push((thread, 0));
         }
     }

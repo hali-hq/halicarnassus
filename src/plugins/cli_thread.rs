@@ -410,15 +410,16 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut Asyn
         },
         (None, None) => None,
     };
-    // The thread running `hal` unless told otherwise; a caller that's gone
-    // (archived mid-turn) just means no parent.
+    // The thread running `hal`, if it's still here (not archived mid-turn).
+    let caller = caller.and_then(|id| cx.update(|cx| find(id, cx).ok()));
+    // The parent is the caller unless told otherwise.
     let parent = match opts.parent.take() {
         Some(p) if p == "none" => None,
         Some(p) => match cx.update(|cx| find(&p, cx)) {
             Ok(thread) => Some(cx.update(|cx| thread.read(cx).id.clone())),
             Err(err) => return fail(err),
         },
-        None => caller.and_then(|id| cx.update(|cx| find(id, cx).ok().map(|t| t.read(cx).id.clone()))),
+        None => caller.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone())),
     };
     let mut rules = crate::thread::PermissionRules {
         allow: std::mem::take(&mut opts.allow),
@@ -428,7 +429,7 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut Asyn
     // The calling thread's limits go along whatever the parent is (the
     // parent's own are added by `start_thread_with`): `--parent none` or
     // naming another thread must not be a way around them.
-    if let Some(caller) = caller.and_then(|id| cx.update(|cx| find(id, cx).ok())) {
+    if let Some(caller) = &caller {
         cx.update(|cx| {
             let limits = &caller.read(cx).rules;
             app_state::inherit(&mut rules.deny, &limits.deny);

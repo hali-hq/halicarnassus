@@ -551,7 +551,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             .iter()
             .map(|c| match crate::processes::is_allowed(id, c, cx) {
                 _ if c == crate::processes::grants::THREADS
-                    && crate::processes::grants::trusted_builtin(id, cx) =>
+                    && crate::processes::grants::active_is_trusted_builtin(id, cx) =>
                 {
                     format!("{c} (built-in: always allowed)")
                 }

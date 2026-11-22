@@ -148,6 +148,10 @@ pub struct HostState {
     pub kv_dirty: bool,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
+    /// Where this instance was loaded from: its origin and crate key. Set
+    /// right after it's instantiated. Trust decisions use this rather than
+    /// the manifest id, which any plugin can copy.
+    pub source: Option<(super::registry::Origin, String)>,
 }
 
 impl WasiView for HostState {
@@ -251,6 +255,7 @@ impl Runtime {
                 kv,
                 kv_dirty: false,
                 capabilities: Vec::new(),
+                source: None,
             },
         );
         store.epoch_deadline_trap();
