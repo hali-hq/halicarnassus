@@ -40,6 +40,14 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
 
 ## Next
 
+### A quit app's Claude sessions keep running, and the next launch resumes them twice
+Seen 2026-11-21 (thread "Threads API build plan"). The dev app (`target/release`, pid 11435)
+went away mid-turn and `/Applications/Halicarnassus.app` was launched. The thread's old
+`claude` process was not stopped: it was reparented to launchd and kept working. The new app
+started a second process with `--resume` on the same session, and the two edited the same
+worktree at once. Stop sessions when the app quits (or detect a live process for a session
+before resuming), and never resume a session another process still holds.
+
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
 has ⌘-click and a right-click menu for "open in a new pane"; ⌘K should match, e.g. ⌘Enter
