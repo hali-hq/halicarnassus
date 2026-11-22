@@ -1408,8 +1408,7 @@ impl Conversation {
                 })
                 .when(running && !info.needs_input, |d| d.child(spinner()))
                 .child(div().flex_1())
-                .child(controls)
-                .child(trigger);
+                .child(buttons(controls, trigger));
             return div()
                 .w_full()
                 .flex_col()
@@ -1427,9 +1426,14 @@ impl Conversation {
             })
             .when(running && !info.needs_input, |d| d.child(spinner()))
             .child(div().flex_1())
-            .child(controls)
-            .child(trigger)
+            .child(buttons(controls, trigger))
     }
+}
+
+/// The header's buttons (the drawer's, then session details), spaced like
+/// the pane's own buttons right after them, so they read as one row.
+fn buttons(controls: El, trigger: El) -> El {
+    div().flex_none().flex_row().items_center().gap(2.).child(controls).child(trigger)
 }
 
 /// The popover under the header's info button: model, session, cost, folder.
