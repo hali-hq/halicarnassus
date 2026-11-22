@@ -52,6 +52,7 @@ pub fn tool_summary(name: &str, input: &Value, cwd: &Path) -> String {
             .map(|t| format!("{} items", t.len())),
         "Skill" => s("skill").or(s("command")).map(str::to_owned),
         "ExitPlanMode" => Some("Plan ready for review".to_owned()),
+        "mcp__hal__hal" => hal_command_line(input),
         _ => input.as_object().and_then(|o| {
             o.values()
                 .find_map(Value::as_str)
@@ -63,6 +64,19 @@ pub fn tool_summary(name: &str, input: &Value, cwd: &Path) -> String {
         summary = summary.chars().take(160).collect::<String>() + "…";
     }
     summary
+}
+
+/// The `hal` tool's input (`{"args": [...]}`) as the command it runs:
+/// `hal call tasks list`, with words that need it quoted for the shell.
+pub fn hal_command_line(input: &Value) -> Option<String> {
+    let args = input.get("args")?.as_array()?;
+    let words = args.iter().map(|arg| {
+        let word = arg.as_str().map_or_else(|| arg.to_string(), str::to_owned);
+        let plain = !word.is_empty()
+            && word.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%{}".contains(c));
+        if plain { word } else { format!("'{}'", word.replace('\'', "'\\''")) }
+    });
+    Some(std::iter::once("hal".to_owned()).chain(words).collect::<Vec<_>>().join(" ").replace('\n', " "))
 }
 
 fn relative_path(path: &str, cwd: &Path) -> String {
@@ -83,5 +97,10 @@ mod tests {
         assert_eq!(tool_summary("Bash", &json!({"command": "ls -la\necho"}), cwd), "ls -la");
         assert_eq!(tool_summary("Read", &json!({"file_path": "/repo/src/a.rs"}), cwd), "src/a.rs");
         assert_eq!(tool_summary("Grep", &json!({"pattern": "foo", "path": "/repo/src"}), cwd), "foo  in src");
+        assert_eq!(
+            tool_summary("mcp__hal__hal", &json!({"args": ["thread", "send", "ab", "--queue", "it's done\nok"]}), cwd),
+            "hal thread send ab --queue 'it'\\''s done ok'"
+        );
+        assert_eq!(tool_summary("mcp__hal__hal", &json!({"args": ["keys", "{enter}", ""]}), cwd), "hal keys {enter} ''");
     }
 }

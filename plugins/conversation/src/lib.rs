@@ -13,6 +13,8 @@ use hal_sdk::{
 };
 use hal_sdk::json::Value;
 
+mod hal_call;
+
 const CONTENT_MAX_W: f32 = 760.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
 const LIVE_SUBAGENT_STEPS: usize = 4;
@@ -896,6 +898,15 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         None
     };
 
+    // A `hal` tool call reads as what it does (`hal_call`).
+    let (row_icon, row_name, row_summary) =
+        match (tool.name == hal_call::TOOL).then(|| hal_call::words(&input)).flatten() {
+            Some(words) => {
+                let call = hal_call::describe_in_app(&words);
+                (call.icon, call.title, call.detail)
+            }
+            None => (tool_icon(&tool.name), tool_display_name(&tool.name), tool.summary.clone()),
+        };
     let steps = tool.subagent.len();
     let header = div()
         .id(format!("tool-{slot}"))
@@ -908,8 +919,8 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         .text_sm()
         .hover(|s| s.bg("surface"))
         .on_click(action("toggle", &slot))
-        .child(icon(tool_icon(&tool.name)).size(14.).text_color("text-faint"))
-        .child(div().flex_none().medium().text_color("text-muted").child(tool_display_name(&tool.name)))
+        .child(icon(row_icon).size(14.).text_color("text-faint"))
+        .child(div().flex_none().medium().text_color("text-muted").child(row_name))
         .child(
             div()
                 .flex_1()
@@ -918,7 +929,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                 .mono()
                 .text_size(12.)
                 .text_color("text-faint")
-                .child(tool.summary.clone()),
+                .child(row_summary),
         )
         .when(steps > 0, |d| {
             d.child(
@@ -1278,6 +1289,9 @@ fn tool_input(name: &str, input: &Value) -> Option<El> {
         "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent" | "AskUserQuestion" => {
             return None;
         }
+        hal_call::TOOL if let Some(words) = hal_call::words(input) => mono_block()
+            .text_color("text")
+            .child(sel_text(util::truncate_lines(&hal_call::command_line(&words), OUTPUT_PREVIEW_LINES))),
         _ if input.is_null() => return None,
         _ => mono_block().child(sel_text(util::truncate_lines(
             &input.pretty(),
@@ -1351,27 +1365,35 @@ fn subagent_steps(steps: &[SubStep], tail: Option<usize>) -> El {
                 .text_sm()
                 .text_color("text-muted")
                 .child(markdown(util::truncate_lines(text.trim(), 12))),
-            SubStep::Tool(sub) => div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .text_xs()
-                .child(icon(tool_icon(&sub.name)).size(12.).text_color("text-faint"))
-                .child(div().flex_none().text_color("text-muted").child(tool_display_name(&sub.name)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .mono()
-                        .text_color("text-faint")
-                        .child(sub.summary.clone()),
-                )
-                .child(match sub.status {
-                    SubStatus::Running => spinner(),
-                    SubStatus::Done => icon("check").size(12.).text_color("success"),
-                    SubStatus::Failed => icon("x").size(12.).text_color("danger"),
-                }),
+            SubStep::Tool(sub) => {
+                let (sub_icon, sub_name, sub_summary) = if sub.name == hal_call::TOOL {
+                    let call = hal_call::describe_in_app(&hal_call::words_from_summary(&sub.summary));
+                    (call.icon, call.title, call.detail)
+                } else {
+                    (tool_icon(&sub.name), tool_display_name(&sub.name), sub.summary.clone())
+                };
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .text_xs()
+                    .child(icon(sub_icon).size(12.).text_color("text-faint"))
+                    .child(div().flex_none().text_color("text-muted").child(sub_name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .mono()
+                            .text_color("text-faint")
+                            .child(sub_summary),
+                    )
+                    .child(match sub.status {
+                        SubStatus::Running => spinner(),
+                        SubStatus::Done => icon("check").size(12.).text_color("success"),
+                        SubStatus::Failed => icon("x").size(12.).text_color("danger"),
+                    })
+            }
         }))
 }
 
@@ -1508,6 +1530,7 @@ fn permission_verb(name: &str) -> String {
         "WebFetch" => "fetch a URL".into(),
         "WebSearch" => "search the web".into(),
         "ExitPlanMode" => "start implementing this plan".into(),
+        hal_call::TOOL => "run a Halicarnassus command".into(),
         other => format!("use {}", tool_display_name(other)),
     }
 }

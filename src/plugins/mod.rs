@@ -16,6 +16,7 @@
 //! - `upstream`: merging app updates into the user's copies of built-ins
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to
+//! - `hal_rules`: thread permission rules for `hal` commands (the `hal` MCP tool)
 
 mod build_info;
 pub mod cli;
@@ -23,6 +24,7 @@ mod cli_thread;
 pub mod config;
 pub mod drive;
 pub mod fs;
+pub mod hal_rules;
 pub mod hint;
 mod host_api;
 pub mod inputs;

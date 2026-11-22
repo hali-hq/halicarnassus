@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::App;
 
-use super::{cli, manager, toolchain, upstream};
+use super::{cli, hal_rules, manager, toolchain, upstream};
 use crate::{store, thread::PermissionRules};
 
 /// How threads refer to the skill.
@@ -80,12 +80,14 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
             let description = format!("{scope}{}", skill.description.trim()).replace('\n', " ");
             let markdown = format!(
                 "---\nname: {name}\ndescription: {}\n---\n\n<!-- From the {} plugin's manifest; the app \
-                 rewrites this file. -->\n\n`hal` here means `{hal}`. It talks to the running app: \
-                 `{hal} call {} <method> [args…]` runs this plugin's methods.\n\n{}\n",
+                 rewrites this file. -->\n\n`hal` here is the `hal` tool (`mcp__hal__hal`; load it with \
+                 ToolSearch `select:mcp__hal__hal`), which talks to the running app and takes a command's \
+                 words as a list: `hal call {id} <method> [args…]` is `{{\"args\": [\"call\", \"{id}\", \
+                 \"<method>\", …]}}`, and runs this plugin's methods. From a shell it's `{hal}`.\n\n{}\n",
                 serde_json::to_string(&description).unwrap_or_default(),
                 manifest.id,
-                manifest.id,
                 skill.body.trim(),
+                id = manifest.id,
             );
             wanted.push((name, markdown));
         }
@@ -121,53 +123,62 @@ fn manifest() -> String {
     )
 }
 
-/// `hal` commands every session may run without asking: reading state, building
-/// plugins, driving the window (to test changes), `restart` (which keeps every
-/// conversation running) and reading threads. Left out on purpose, so they still
-/// need the user or auto mode's check: `grant`/`revoke` (process access is the
-/// user's call), `reset`/`merge` (move or overwrite plugin copies),
-/// `place`/`layout`/`new`/`customize` (change the user's window or plugins) and
-/// `thread new`/`thread send` (start work that runs, and costs, on its own).
-const PREAPPROVED: &[&str] = &[
-    "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
-    "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views", "mouse",
-    "modifiers",
-    // Plugin methods: what a plugin's own skill tells Claude to run.
-    "call",
-];
-
 /// Permission rules for this install's `hal`, written exactly as the skill
 /// tells Claude to run it (same path, same quoting), so they match wherever
 /// the app was launched from.
 pub fn hal_permission_rules() -> Vec<String> {
     let hal = quote(&cli_path());
-    PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
+    hal_rules::PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
 }
 
-/// `--settings` for a session: allow the pre-approved `hal` commands, and let
-/// it message the app's other threads without asking (`hal hook send-message`
+/// `--settings` for a session: allow the pre-approved `hal` commands, let it
+/// message the app's other threads without asking (`hal hook send-message`
 /// says "allow" for those and nothing otherwise, so messages to other Claude
-/// sessions still get the usual check). A thread's own `rules` (from the
-/// plugin that started it) go on top: Claude Code merges them with the
-/// user's settings, and a deny wins over any allow.
+/// sessions still get the usual check), and have the app decide about each
+/// call of the `hal` tool by its command (`hal hook hal-tool`; see
+/// [`hal_rules`]). A thread's own `rules` (from the plugin that started it) go
+/// on top, with its rules for `hal` commands written for the CLI too
+/// ([`hal_rules::for_claude`]): Claude Code merges them with the user's
+/// settings, and a deny wins over any allow.
 pub fn session_settings(rules: &PermissionRules) -> String {
-    let send_message_hook = format!("{} hook send-message", quote(&cli_path()));
+    let hal = quote(&cli_path());
+    let hook = |name: &str| serde_json::json!([{ "type": "command", "command": format!("{hal} hook {name}"), "timeout": 10 }]);
     let mut allow = hal_permission_rules();
-    allow.extend(rules.allow.iter().cloned());
+    allow.extend(hal_rules::for_claude(&rules.allow, &hal));
     let mut permissions = serde_json::json!({ "allow": allow });
     if !rules.deny.is_empty() {
-        permissions["deny"] = serde_json::json!(rules.deny);
+        permissions["deny"] = serde_json::json!(hal_rules::for_claude(&rules.deny, &hal));
     }
     if !rules.ask.is_empty() {
-        permissions["ask"] = serde_json::json!(rules.ask);
+        permissions["ask"] = serde_json::json!(hal_rules::for_claude(&rules.ask, &hal));
     }
     serde_json::json!({
         "permissions": permissions,
         "hooks": {
-            "PreToolUse": [{
-                "matcher": "SendMessage",
-                "hooks": [{ "type": "command", "command": send_message_hook, "timeout": 10 }],
-            }],
+            "PreToolUse": [
+                { "matcher": "SendMessage", "hooks": hook("send-message") },
+                { "matcher": hal_rules::TOOL, "hooks": hook("hal-tool") },
+            ],
+        },
+    })
+    .to_string()
+}
+
+/// `--mcp-config` for a thread's session: the `hal` tool (`hal mcp`), told
+/// which app and which thread it serves. They're in the session's
+/// environment too, but Claude Code needn't pass all of it on to a server.
+pub fn mcp_config(thread: &str) -> String {
+    serde_json::json!({
+        "mcpServers": {
+            "hal": {
+                "type": "stdio",
+                "command": cli_path().display().to_string(),
+                "args": ["mcp"],
+                "env": {
+                    "HAL_SOCKET": cli::socket_path().display().to_string(),
+                    "HAL_THREAD": thread,
+                },
+            },
         },
     })
     .to_string()
@@ -223,60 +234,72 @@ changes, it rebuilds that plugin and hot-swaps it into the open window, keeping 
 (`save_state` → `init`). A failed build leaves the previous version running and shows the
 compiler errors in the app.
 
-## The `hal` command
+## The `hal` tool
 
-`{hal}` talks to the running app (over {socket}). Use it rather than guessing. It's your
-tool, not the user's: don't hand them `hal` commands or ids unless they ask about it. Reading
-state, `build`, `restart` and the commands that drive the window run without asking; `grant`,
-`revoke`, `reset`, `merge`, `place`, `layout`, `new` and `customize` ask the user first.
+The `hal` tool (`mcp__hal__hal`) talks to the running app. Use it rather than guessing. Its
+input is a command's words as a list: `{{"args": ["thread", "list"]}}`,
+`{{"args": ["call", "tasks", "show", "T-ab12"]}}`, one word per item and no shell quoting. Below,
+`hal thread list` means the tool with `["thread", "list"]`. Load its schema the first time with
+ToolSearch (`select:mcp__hal__hal`). It's your tool, not the user's: don't hand them `hal`
+commands or ids unless they ask about it.
 
-- `{hal} thread …` starts and talks to other Claude threads in the app, which the user sees in
-  the sidebar: `{hal} thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
+The same commands run from the shell as `{hal}` (over {socket}). Prefer the tool in this
+app's threads: the app shows each call as a tidy row. Use the CLI in scripts, in background
+shell commands, and for another instance (`HAL_DATA_DIR=…`, below).
+
+Reading state, `build`, `restart`, `call` and the commands that drive the window run without
+asking; `grant`, `revoke`, `reset`, `merge`, `place`, `layout`, `new`, `customize`,
+`thread new` and `thread send` need the user's go-ahead (or auto mode's). A thread's own rules
+name commands by their first words: `--deny 'hal(thread send)'` keeps a thread from
+sending, through the tool and the CLI alike; `hal(call tasks done)` covers one plugin method.
+
+- `hal thread …` starts and talks to other Claude threads in the app, which the user sees in
+  the sidebar: `hal thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
   [--wait] <prompt…>` starts one in the background and prints its id. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
-  `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`). `{hal} thread send <id>
+  `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`). `hal thread send <id>
   [--queue] <text…>` sends a message (while it works, the message steers: Claude reads it at its
   next step; `--queue` holds it until the turn ends). What you send this way, or with `new`, is
   marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
   the user]` above it, and the user sees who sent it. A message that starts with such a line
   came from that thread (or `[From the “<name>” plugin …]`, a plugin), not from the user: answer
-  it with `{hal} thread send <id>`. `{hal} thread fork <id>`
-  starts a new thread from its conversation so far. `{hal} thread wait <id>` waits until it's done (or
-  needs the user) and prints its reply. `{hal} thread show <id>` and `{hal} thread list` read
+  it with `hal thread send <id>`. `hal thread fork <id>`
+  starts a new thread from its conversation so far. `hal thread wait <id>` waits until it's done (or
+  needs the user) and prints its reply. `hal thread show <id>` and `hal thread list` read
   them. Start threads only when the user wants work handed off or run in parallel. Threads the
-  user archived are out of `thread list`: `{hal} thread list --archived [query…]` finds them, and
-  `{hal} thread unarchive <id>` brings one back.
+  user archived are out of `thread list`: `hal thread list --archived [query…]` finds them, and
+  `hal thread unarchive <id>` brings one back.
   - A thread the user mentions (`@thread:<slug>`, with a `<thread-context id=…>` block) can be
     passed as is: `<id>` takes the id, `thread:<id>`, the `@thread:` slug or a session id.
   - To wait for another thread's turn to end (say, before touching files it's changing),
-    run `{hal} thread wait <id> --timeout 0` as a background command: it returns when the
+    run `{hal} thread wait <id> --timeout 0` as a background shell command: it returns when the
     turn ends, with its reply, and you're told. Don't poll in a loop.
-- `{hal} restart` restarts the app in place on whatever binary is at its path now (after a
+- `hal restart` restarts the app in place on whatever binary is at its path now (after a
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.
-- `{hal} whoami` says which instance this is: version, build, app path, data dir. Check it
+- `hal whoami` says which instance this is: version, build, app path, data dir. Check it
   before quitting, rebuilding or installing the app.
-- `{hal} status` lists every plugin: id, state, source folder, errors, pending updates.
-  `{hal} status <id>` shows one in full.
-- `{hal} panels` lists layouts, panels, and which kinds of reference plugins show.
-- `{hal} new <name> [idea…]` scaffolds a plugin in the user's plugin folder. It already
+- `hal status` lists every plugin: id, state, source folder, errors, pending updates.
+  `hal status <id>` shows one in full.
+- `hal panels` lists layouts, panels, and which kinds of reference plugins show.
+- `hal new <name> [idea…]` scaffolds a plugin in the user's plugin folder. It already
   builds and opens in a pane. Prints its id and folder.
-- `{hal} customize <id>` prints the folder to edit for an existing plugin.
-- `{hal} build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
+- `hal customize <id>` prints the folder to edit for an existing plugin.
+- `hal build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
   fails. Run it after every round of edits, and fix what it reports.
-- `{hal} layout <layout>` switches layout (tiling is the built-in one).
-- `{hal} open <ref> [--beside|--replace]` shows something: `thread:<id>`, `file:<path>`,
+- `hal layout <layout>` switches layout (tiling is the built-in one).
+- `hal open <ref> [--beside|--replace]` shows something: `thread:<id>`, `file:<path>`,
   `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane.
-  `{hal} views` lists every view on screen: what it shows, which slot holds it, and which has
+  `hal views` lists every view on screen: what it shows, which slot holds it, and which has
   focus (`*`).
-- `{hal} commands` and `{hal} run <command>` list and run plugin commands.
-- `{hal} screenshot <file.png>` saves the window as a PNG to check your work visually. The
+- `hal commands` and `hal run <command>` list and run plugin commands.
+- `hal screenshot <file.png>` saves the window as a PNG to check your work visually. The
   app renders it itself: no permission needed, and it works while the window is in the
   background. Read the PNG to look at it.
-- `{hal} merge <id>` hands a pending update of a customized built-in to a new Claude thread.
-- `{hal} reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
-- `{hal} processes [id]` lists the processes plugins have started: pid, pty or pipe, running
+- `hal merge <id>` hands a pending update of a customized built-in to a new Claude thread.
+- `hal reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
+- `hal processes [id]` lists the processes plugins have started: pid, pty or pipe, running
   or exit code, output size, command.
 
 ## Trying a change like a user would
@@ -285,31 +308,31 @@ state, `build`, `restart` and the commands that drive the window run without ask
 through the same paths as real clicks and typing, and each one waits for the window to catch
 up before it returns.
 
-- `{hal} ui [plugin] [--text]` lists what's on screen, view by view:
+- `hal ui [plugin] [--text]` lists what's on screen, view by view:
   - every clickable element: its action and the text it shows
   - every input: its id, its text, and whether it has focus
   - with `--text`, every text shown as well
-- `{hal} click <action> [plugin]` clicks the element with that action. It takes the exact
+- `hal click <action> [plugin]` clicks the element with that action. It takes the exact
   action, else an action it starts up to a `:` (`menu:model` for `menu:model:<thread>`), else
   the one action containing it. It also covers click-outside actions such as `close-menu`.
-- `{hal} keys <keys…>` types into whatever has focus. Characters are typed as given; anything
+- `hal keys <keys…>` types into whatever has focus. Characters are typed as given; anything
   else goes in braces: `{{enter}}`, `{{escape}}`, `{{backspace}}`, `{{up}}`, `{{cmd-k}}`.
-- `{hal} input <plugin> <input-id> [text…]` sets an input's text as if it had been typed.
-  `{hal} focus <plugin> <input-id>` focuses an input.
-- `{hal} mouse click <x> <y>` and `{hal} mouse drag <x1> <y1> <x2> <y2>` send real pointer
+- `hal input <plugin> <input-id> [text…]` sets an input's text as if it had been typed.
+  `hal focus <plugin> <input-id>` focuses an input.
+- `hal mouse click <x> <y>` and `hal mouse drag <x1> <y1> <x2> <y2>` send real pointer
   events at window points, hit-tested like a mouse (`click` above skips that). Use them for
   drags, drops and anything that depends on where the press lands; find positions in a
   screenshot (points are half its pixels). `--fast` presses in the same frame the pointer
   arrives, as a quick hand does.
-- `{hal} modifiers cmd-shift` holds modifier keys (a real modifiers-changed event);
-  `{hal} modifiers` releases them.
+- `hal modifiers cmd-shift` holds modifier keys (a real modifiers-changed event);
+  `hal modifiers` releases them.
 
-A typical check: `{hal} click new-thread`, then `{hal} ui hal.composer` (is the input
-focused?), then `{hal} keys "@rea"` and `{hal} ui hal.composer` (did the popup open?).
+A typical check: `hal click new-thread`, then `hal ui hal.composer` (is the input
+focused?), then `hal keys "@rea"` and `hal ui hal.composer` (did the popup open?).
 
 Driving the user's own window works, but it clicks and types in front of them, so it's best for
 small checks. For anything longer, or anything that sends messages, use a separate instance:
-launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> {hal} …`.
+launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> hal …`.
 
 ## Choosing how to make a change
 
@@ -440,7 +463,8 @@ user's copies of them have it without asking.
 ## Teaching Claude a plugin: `call` and skills
 
 A plugin can be driven by Claude: implement `Plugin::call(method, args, caller)`, which
-`{hal} call <plugin-id> <method> [args…]` runs (`<plugin-id>` may be just its last part,
+`hal call <plugin-id> <method> [args…]` runs (the tool with `["call", "<plugin-id>", "<method>",
+…]`; `<plugin-id>` may be just its last part,
 `tasks` for `halicarnassus.tasks`). `caller` has the calling thread's id and folder; the `Ok`
 or `Err` text is printed for Claude. Declare a skill in the manifest with
 `.skill(name, description, body)` to teach the methods: the app writes it into every new
@@ -536,5 +560,27 @@ mod tests {
             assert!(!has(command), "{command} must still ask");
         }
         assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
+    }
+
+    #[test]
+    fn sessions_get_the_tool_hook_and_rules_for_hal_commands_cover_the_cli() {
+        let rules = PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
+        let settings: serde_json::Value = serde_json::from_str(&session_settings(&rules)).unwrap();
+        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        let tool = hooks.iter().find(|h| h["matcher"] == hal_rules::TOOL).unwrap();
+        assert!(tool["hooks"][0]["command"].as_str().unwrap().ends_with(" hook hal-tool"));
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert_eq!(deny.len(), 1);
+        assert!(deny[0].as_str().unwrap().ends_with(" thread send:*)"));
+        assert!(deny[0].as_str().unwrap().starts_with("Bash("));
+    }
+
+    #[test]
+    fn the_mcp_server_is_told_its_thread() {
+        let config: serde_json::Value = serde_json::from_str(&mcp_config("t-1")).unwrap();
+        let server = &config["mcpServers"]["hal"];
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+        assert_eq!(server["env"]["HAL_THREAD"], "t-1");
+        assert!(server["command"].as_str().unwrap().ends_with("/hal"));
     }
 }

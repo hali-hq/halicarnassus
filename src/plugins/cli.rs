@@ -27,6 +27,7 @@ use gpui::{App, AppContext as _, AsyncApp};
 
 use super::{
     config::UiConfig,
+    hal_rules::{self, Decision},
     manager,
     registry::{self, PluginRegistry},
     runtime::{Effect, t},
@@ -42,6 +43,8 @@ struct Request {
     cwd: PathBuf,
     /// The app thread whose Claude ran `hal` (`HAL_THREAD`), if any.
     thread: Option<String>,
+    /// From the `hal` MCP tool (`"tool": true`): the thread's rules apply.
+    tool: bool,
     progress: Progress,
     reply: oneshot::Sender<Reply>,
 }
@@ -122,7 +125,16 @@ pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(request) = rx.next().await {
             cx.spawn(async move |cx| {
-                let reply = run(&request.args, &request.cwd, request.thread, &request.progress, cx).await;
+                // The permission hook has asked already; this holds if it didn't run.
+                let refused = request
+                    .tool
+                    .then(|| cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx)))
+                    .flatten()
+                    .filter(|decision| matches!(decision, Decision::Deny(_)));
+                let reply = match refused {
+                    Some(decision) => fail(decision.reason()),
+                    None => run(&request.args, &request.cwd, request.thread, &request.progress, cx).await,
+                };
                 let _ = request.reply.send(reply);
             })
             .detach();
@@ -151,6 +163,7 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
                 .unwrap_or_default();
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
             let thread = value["thread"].as_str().map(str::to_owned);
+            let tool = value["tool"].as_bool() == Some(true);
             let (reply_tx, reply_rx) = oneshot::channel();
             let (progress_tx, progress_rx) = if value["resume"].as_bool() == Some(true) {
                 let (tx, rx) = mpsc::unbounded();
@@ -163,6 +176,7 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
                     args,
                     cwd,
                     thread,
+                    tool,
                     progress: Progress(progress_tx),
                     reply: reply_tx,
                 })
@@ -202,6 +216,16 @@ async fn relay(
         }
     }
     reply.await
+}
+
+/// What the calling thread's rules (or the pre-approved commands) say about
+/// running `hal <command…>` through the `hal` tool. `None`: no opinion.
+fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<Decision> {
+    let rules = thread
+        .and_then(|id| app_state::get(cx).read(cx).thread(id, cx))
+        .map(|t| t.read(cx).rules.clone())
+        .unwrap_or_default();
+    hal_rules::decide(&rules, command, &|name| registry::resolve_id(name, cx).ok())
 }
 
 const HELP: &str = "\
@@ -305,14 +329,9 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     {
         return reply;
     }
-    // Options are checked: the first `--` has done its job (`thread` and
-    // `call` keep theirs, and read it themselves).
-    let args: Vec<String> = match args.iter().position(|a| a == "--") {
-        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => {
-            args.iter().enumerate().filter(|&(i, _)| i != ix).map(|(_, a)| a.clone()).collect()
-        }
-        _ => args.to_vec(),
-    };
+    // Options are checked: the first `--` has done its job. Rules for the
+    // `hal` tool judge the command after this same step.
+    let args = hal_rules::without_options_end(args);
     let args = args.as_slice();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
@@ -517,6 +536,21 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        // For `hal hook hal-tool` (not in the help: sessions ask it): what to
+        // do about a call of the `hal` tool, given as a JSON list of words.
+        (Some("hal-tool-permission"), Some(command)) => {
+            let Ok(command) = serde_json::from_str::<Vec<String>>(command) else {
+                return fail(format!("Not a JSON list of words: {command}"));
+            };
+            cx.update(|cx| {
+                let decision = tool_decision(&command, thread.as_deref(), cx);
+                ok(serde_json::json!({
+                    "decision": decision.as_ref().map(Decision::name),
+                    "reason": decision.as_ref().map(Decision::reason),
+                })
+                .to_string())
+            })
+        }
         // For `hal hook send-message` (not in the help: sessions ask it,
         // people don't): whether a Claude process is one of our threads'.
         (Some("peer-is-thread"), Some(pid)) => {

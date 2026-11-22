@@ -680,7 +680,7 @@ fn entry(item: &Item) -> Option<String> {
         }
         ItemKind::Assistant { text, .. } if !text.trim().is_empty() => truncate(text.trim(), 4000),
         ItemKind::Tool(tool) => {
-            let mut s = format!("[{}] {}", tool.name, truncate(&tool_summary(&tool.input), 160));
+            let mut s = format!("[{}] {}", tool.name, truncate(&tool_summary(&tool.name, &tool.input), 160));
             match &tool.permission {
                 Some(PermissionState::Pending(_)) => s.push_str("  ← waiting for the user to allow it"),
                 Some(PermissionState::Denied) => s.push_str("  (denied)"),
@@ -711,7 +711,12 @@ fn entry(item: &Item) -> Option<String> {
 }
 
 /// The most telling field of a tool's input.
-fn tool_summary(input: &serde_json::Value) -> String {
+fn tool_summary(name: &str, input: &serde_json::Value) -> String {
+    if name == super::hal_rules::TOOL
+        && let Some(command) = crate::ui::hal_command_line(input)
+    {
+        return command;
+    }
     for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
         if let Some(value) = input.get(key).and_then(|v| v.as_str()) {
             return value.replace('\n', " ");
@@ -829,8 +834,12 @@ mod tests {
 
     #[test]
     fn tool_summary_picks_the_telling_field() {
-        assert_eq!(tool_summary(&serde_json::json!({"command": "ls\n-la", "description": "x"})), "ls -la");
-        assert_eq!(tool_summary(&serde_json::json!({"file_path": "/a"})), "/a");
-        assert_eq!(tool_summary(&serde_json::Value::Null), "");
+        assert_eq!(tool_summary("Bash", &serde_json::json!({"command": "ls\n-la", "description": "x"})), "ls -la");
+        assert_eq!(tool_summary("Read", &serde_json::json!({"file_path": "/a"})), "/a");
+        assert_eq!(tool_summary("X", &serde_json::Value::Null), "");
+        // Only the `hal` tool's `args` are a `hal` command.
+        let args = serde_json::json!({"args": ["thread", "list"]});
+        assert_eq!(tool_summary("mcp__hal__hal", &args), "hal thread list");
+        assert_eq!(tool_summary("mcp__other__run", &args), r#"{"args":["thread","list"]}"#);
     }
 }
