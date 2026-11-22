@@ -90,6 +90,8 @@ pub struct SessionConfig {
     pub plugin_dirs: Vec<PathBuf>,
     /// Extra settings as JSON (`--settings`), e.g. permission rules.
     pub settings: Option<String>,
+    /// MCP servers as JSON (`--mcp-config`), on top of the user's own.
+    pub mcp_config: Option<String>,
     /// Extra environment for the CLI (and so for its tools).
     pub env: Vec<(String, String)>,
 }
@@ -235,6 +237,10 @@ impl ClaudeSession {
         }
         if let Some(settings) = &config.settings {
             cmd.args(["--settings", settings]);
+        }
+        if let Some(mcp) = &config.mcp_config {
+            // It takes several values: `=` keeps it to this one.
+            cmd.arg(format!("--mcp-config={mcp}"));
         }
         super::config_dir::apply_env(&mut cmd);
         // The setting decides either way, over whatever the app inherited.

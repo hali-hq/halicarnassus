@@ -5,9 +5,14 @@
 //! the reply. `hal help` lists the commands. One thing it does itself: when
 //! the app restarts in place while it's waiting on a thread (`thread wait`,
 //! `--wait`), it reconnects and waits again.
+//!
+//! `hal mcp` serves the same commands as one MCP tool (see [`mcp`]), which
+//! the app gives every thread's Claude session.
 
+mod hal_tool_hook;
 #[path = "../../locations.rs"]
 mod locations;
+mod mcp;
 mod send_message_hook;
 
 use std::{
@@ -25,10 +30,22 @@ const RECONNECT_EVERY: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Claude Code hooks (not in `hal help`: sessions run them, people don't).
-    if args == ["hook", "send-message"] {
-        send_message_hook::run();
-        return ExitCode::SUCCESS;
+    // Claude Code hooks and the MCP server (not in `hal help`: sessions run
+    // them, people don't).
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["hook", "send-message"] => {
+            send_message_hook::run();
+            return ExitCode::SUCCESS;
+        }
+        ["hook", "hal-tool"] => {
+            hal_tool_hook::run();
+            return ExitCode::SUCCESS;
+        }
+        ["mcp"] => {
+            mcp::run();
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     match ask(&args) {
         Ok((true, output)) => {
@@ -53,17 +70,27 @@ fn main() -> ExitCode {
 /// replied. A wait on a thread (`thread wait`, `--wait`) that loses the app
 /// (it restarted in place) waits again once it's back.
 pub fn ask(args: &[String]) -> Result<(bool, String), String> {
-    // An explicit data dir names an instance (a test one, usually), so it wins
-    // over the `HAL_SOCKET` a thread inherits from the app it runs in.
-    let socket = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
-        (None, Some(socket)) => PathBuf::from(socket),
-        _ => locations::socket_path(&locations::data_dir()),
-    };
-    ask_at(&socket, args)
+    ask_at(&socket(), args, false)
 }
 
-/// [`ask`] the app listening on `socket`.
-fn ask_at(socket: &Path, args: &[String]) -> Result<(bool, String), String> {
+/// [`ask`], for the `hal` MCP tool: the app applies the calling thread's
+/// rules for `hal` commands (it refuses what they deny).
+pub fn ask_as_tool(args: &[String]) -> Result<(bool, String), String> {
+    ask_at(&socket(), args, true)
+}
+
+/// The socket of the app to talk to.
+fn socket() -> PathBuf {
+    // An explicit data dir names an instance (a test one, usually), so it wins
+    // over the `HAL_SOCKET` a thread inherits from the app it runs in.
+    match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
+        (None, Some(socket)) => PathBuf::from(socket),
+        _ => locations::socket_path(&locations::data_dir()),
+    }
+}
+
+/// [`ask`] the app listening on `socket`; `tool`: for the MCP tool.
+fn ask_at(socket: &Path, args: &[String], tool: bool) -> Result<(bool, String), String> {
     let mut request = args.to_vec();
     // The wait in progress: its thread, its deadline (`None`: no limit), and
     // what the command had said before it (the reply starts with that).
@@ -71,7 +98,7 @@ fn ask_at(socket: &Path, args: &[String]) -> Result<(bool, String), String> {
     // When the app went away, while we try to reach it again.
     let mut lost: Option<(Instant, String)> = None;
     loop {
-        let why = match exchange(socket, &request) {
+        let why = match exchange(socket, &request, tool) {
             Exchange::Replied { ok, output } => {
                 let before = waiting.as_ref().filter(|_| request != args).map(|(_, _, before)| before.as_str());
                 return Ok(match before {
@@ -123,7 +150,7 @@ enum Exchange {
     Unreachable(String),
 }
 
-fn exchange(socket: &Path, args: &[String]) -> Exchange {
+fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
     let mut stream = match UnixStream::connect(socket) {
         Ok(stream) => stream,
         Err(err) => {
@@ -138,7 +165,10 @@ fn exchange(socket: &Path, args: &[String]) -> Exchange {
     // Set in each thread's Claude session, so plugins know who's calling.
     let thread = std::env::var("HAL_THREAD").ok();
     // `resume`: tell us when a wait starts, so we can pick it back up.
-    let request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread, "resume": true });
+    let mut request = serde_json::json!({ "args": args, "cwd": cwd, "thread": thread, "resume": true });
+    if tool {
+        request["tool"] = true.into();
+    }
     if let Err(err) = writeln!(stream, "{request}").and_then(|()| stream.flush()) {
         return Exchange::Dropped { waiting: None, why: format!("couldn't talk to it: {err}") };
     }
@@ -210,7 +240,7 @@ mod tests {
             assert!((1..=600).contains(&left), "{left}");
             writeln!(stream, r#"{{"ok":true,"output":"t1 is done."}}"#).unwrap();
         });
-        let reply = ask_at(&path, &args(&["thread", "new", "hi", "--wait"]));
+        let reply = ask_at(&path, &args(&["thread", "new", "hi", "--wait"]), false);
         server.join().unwrap();
         assert_eq!(reply, Ok((true, "Started t1.\nt1 is done.".to_owned())));
         let _ = std::fs::remove_file(&path);
@@ -218,7 +248,7 @@ mod tests {
 
     #[test]
     fn no_app_and_no_wait_under_way_fails_straight_away() {
-        let reply = ask_at(&socket("absent"), &args(&["views"]));
+        let reply = ask_at(&socket("absent"), &args(&["views"]), false);
         assert!(reply.is_err_and(|e| e.starts_with("Halicarnassus isn't running")));
     }
 
@@ -227,7 +257,7 @@ mod tests {
         let path = socket("dropped");
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || drop(accept(&listener)));
-        let reply = ask_at(&path, &args(&["views"]));
+        let reply = ask_at(&path, &args(&["views"]), false);
         server.join().unwrap();
         assert!(reply.as_ref().is_err_and(|e| e.starts_with("Halicarnassus went away before replying")), "{reply:?}");
         let _ = std::fs::remove_file(&path);

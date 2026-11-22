@@ -1002,6 +1002,8 @@ impl Thread {
                 .collect(),
             // The app's own `hal` commands that are safe to run unasked.
             settings: Some(crate::plugins::skill::session_settings(&self.rules)),
+            // The `hal` tool, for this thread.
+            mcp_config: Some(crate::plugins::skill::mcp_config(&self.id)),
             env: {
                 let mut env = crate::instance::env();
                 // So `hal call` can tell plugins which thread is calling.
