@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795313578,
+  "description": "`hal call tasks create \"…\" --file <path>` creates the issue but silently drops the attachment: no error, no file under `.tasks/files/`. `comment --file` works. Either support `--file` (and `--screenshot`) on `create`, or reject unknown flags with an error. Found while filing T-zosn.",
+  "id": "T-zkrm",
+  "labels": [
+    "tasks"
+  ],
+  "priority": 4,
+  "status": "todo",
+  "title": "Tasks: create ignores --file",
+  "updated": 1795313578
+}

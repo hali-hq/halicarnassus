@@ -1,0 +1,30 @@
+{
+  "comments": [
+    {
+      "at": 1795313574,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "files": [
+        "files/T-zosn/1795313574-784c-1.png"
+      ],
+      "text": "Screenshot: how hal calls look today, as plain Bash rows with the full binary path."
+    },
+    {
+      "at": 1795313779,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "files": [
+        "files/T-zosn/1795313779-8321-2.png"
+      ],
+      "text": "Another common shape (screenshot): Claude aliases the binary to a shell variable first, e.g. `H=/Applications/Halicarnassus.app/Contents/MacOS/hal; $H thread new --help 2>&1 | head`, then chains several calls with `&&` / `;` (`$H thread archive d7faea42 && $H …`). Detection has to cover at least:\n\n- the full path: `/Applications/Halicarnassus.app/Contents/MacOS/hal …`\n- bare `hal …` (if on PATH)\n- a variable alias: `X=<path to hal>; $X …` / `\"$X\" …` / `${X} …`\n- several hal calls in one command, joined by `;`, `&&`, `||`, or pipes, possibly mixed with non-hal commands (`ls`, `grep`, `head`)\n- `2>&1`, `| head`, `| grep` and similar plumbing around the call, which should be hidden or shown as secondary\n\nFor commands with several hal calls, consider one row listing each call (e.g. **Thread · archive d7faea42**, **Thread · …**) instead of picking only the first. Rather than regex on the raw string, parse the command into simple commands (handle quoting and assignments) and resolve variables that were assigned to the hal path earlier in the same command."
+    }
+  ],
+  "created": 1795313563,
+  "description": "Calls to `hal` (e.g. `hal call tasks list`, `hal call tasks help`) show up in the conversation as ordinary Bash rows: the full `/Applications/Halicarnassus.app/Contents/MacOS/hal call tasks …` path, truncated, with a `>_ Bash` icon. That is noisy and hides what actually happened. See the attached screenshot.\n\nWanted: recognise Bash commands that invoke `hal` and render them as a dedicated row.\n\n- Drop the long binary path; show something like **Tasks · list** or **Tasks · create \"Title\"**, with the plugin's name/icon instead of the terminal icon.\n- Ideally render the result nicely too (e.g. a task list as a small table, a created task as a link/chip to its id) rather than raw stdout.\n- Handle the common shapes: `hal call <plugin> <method> …`, other `hal` subcommands (`build`, `restart`, `whoami`, `thread …`), and compound commands like `hal … 2>&1 | head -40; ls …` (fall back gracefully, or at least strip the path).\n- Could be a hook where plugins register how their `hal call` rows render, so Tasks owns its own visualisation (fits \"everything is a plugin\").",
+  "id": "T-zosn",
+  "labels": [
+    "conversation"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Show hal calls as their own tool rows, not plain Bash",
+  "updated": 1795313779
+}
