@@ -269,8 +269,7 @@ impl Plugin for Composer {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            // Maybe the keybindings changed.
-            HostEvent::PluginsChanged => self.keys = Keys::load(),
+            HostEvent::KeybindingsChanged => self.keys = Keys::load(),
             HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
             // "New thread" reuses an empty thread instead of creating one: focus it too.
             HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
@@ -327,8 +326,8 @@ impl Composer {
                     match action {
                         Some("newline") => {
                             // Insert it ourselves: the input hands these keys over.
-                            let at = (state.cursor as usize).min(state.text.len());
-                            host::replace_input_range(&state.id, at as u32, at as u32, "\n");
+                            let at = state.cursor.min(u32::try_from(state.text.len()).unwrap_or(u32::MAX));
+                            host::replace_input_range(&state.id, at, at, "\n");
                         }
                         Some(how) => {
                             st.text = state.text;

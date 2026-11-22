@@ -416,6 +416,10 @@ pub fn open(host: &mut HostState, path: &str) -> Result<u32, String> {
     Ok(handle)
 }
 
+/// Entries `read-folder` returns at most: it runs on the main thread, and a
+/// `stat` per entry adds up.
+const MAX_FOLDER_ENTRIES: usize = 5_000;
+
 pub fn read_folder(host: &mut HostState, path: &str) -> Result<Vec<t::FolderEntry>, String> {
     gate(host, true)?;
     list_folder(Path::new(path)).map_err(|err| format!("{path}: {err}"))
@@ -433,7 +437,7 @@ fn list_folder(dir: &Path) -> io::Result<Vec<t::FolderEntry>> {
         .map(|e| e.file_name().to_owned())
         .collect();
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in std::fs::read_dir(dir)?.take(MAX_FOLDER_ENTRIES) {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         // Follow links (a link to a folder is a folder); a dangling one is a file.

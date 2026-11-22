@@ -23,10 +23,18 @@ pub const HOST_KEYS: [(&str, &str, &str); 3] = [
 /// A capture with no keystroke for this long has been forgotten (say its
 /// plugin crashed): it ends rather than leave the app without a keyboard.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest shortcut text, and the most keystrokes in a chord, accepted.
+const MAX_KEYS_LEN: usize = 80;
+const MAX_STROKES: usize = 4;
 
 /// Write keys the host's way ("shift-cmd-K" → "cmd-shift-k"); `None` if any
 /// keystroke doesn't parse. Chords keep their spaces.
 pub fn normalize(keys: &str) -> Option<String> {
+    // GPUI parses only `&'static str`, so each new string is interned for
+    // good: refuse anything that can't be a shortcut before that.
+    if keys.len() > MAX_KEYS_LEN || keys.split_whitespace().count() > MAX_STROKES {
+        return None;
+    }
     let strokes: Option<Vec<String>> = keys
         .split_whitespace()
         .map(|k| Keystroke::parse(super::registry::intern(k)).ok().map(|k| k.unparse(gpui::OperatingSystem::Mac)))
@@ -118,8 +126,9 @@ pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), Stri
             c.keybindings.remove(id);
         }
     });
-    // Rebinds, and plugins re-read their keys (`plugins-changed`).
-    super::registry::plugins_changed(cx);
+    super::registry::rebind_keys(cx);
+    super::registry::broadcast(t::HostEvent::KeybindingsChanged, cx);
+    cx.refresh_windows();
     Ok(())
 }
 
@@ -188,5 +197,6 @@ mod tests {
         assert_eq!(normalize("shift-cmd-p"), normalize("cmd-shift-p"));
         assert_eq!(normalize("cmd-k  cmd-s").as_deref(), Some("cmd-k cmd-s"));
         assert_eq!(normalize(""), None);
+        assert_eq!(normalize(&"a ".repeat(10)), None);
     }
 }

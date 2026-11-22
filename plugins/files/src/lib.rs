@@ -90,6 +90,8 @@ struct Files {
     tree: Dir,
     /// The tree came from `read_folder` (else from the index).
     listed: bool,
+    /// List the tree again at the next fetch even if the index didn't change.
+    relist: bool,
     /// Setting: show entries git ignores.
     show_ignored: bool,
     /// Keys of the rows on screen (see `render_item`).
@@ -250,11 +252,15 @@ impl Plugin for Files {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             // Claude just finished changing things: look again soon.
-            HostEvent::TurnFinished(_) => self.fetched_at = 0,
+            HostEvent::TurnFinished(_) => {
+                self.fetched_at = 0;
+                self.relist = true;
+            }
             // Maybe the user answered the "read files" question: try again.
             HostEvent::PluginsChanged => {
                 self.waiting = false;
                 self.fetched_at = 0;
+                self.relist = true;
             }
             HostEvent::ViewsChanged => self.close_unshown(),
             _ => {}
@@ -407,7 +413,10 @@ impl Files {
                 }
                 self.save_view();
             }
-            "refresh" => self.fetch(),
+            "refresh" => {
+                self.relist = true;
+                self.fetch();
+            }
             "open-current" => {
                 if let Some(path) = self.view.open.clone().and_then(|rel| self.absolute(&rel)) {
                     host::open_url(&file_url(&path));
@@ -476,7 +485,11 @@ impl Files {
         self.fetches = self.fetches.saturating_add(1);
         let files = host::search_files(&root, "", MAX_FILES);
         let fingerprint = fingerprint(&files);
-        if fingerprint != self.fingerprint || files.len() != self.files.len() {
+        // Listing reads the disk on the main thread, so the timer re-lists
+        // only when the index saw files come or go (and on the first fetch).
+        // Expanding a folder, Refresh and a finished turn list right away.
+        let changed = fingerprint != self.fingerprint || files.len() != self.files.len();
+        if changed {
             self.fingerprint = fingerprint;
             if !self.listed {
                 self.tree = Dir::build(&files);
@@ -484,7 +497,10 @@ impl Files {
             self.files = files;
             self.rows_dirty = true;
         }
-        self.list_tree();
+        if changed || !self.listed || self.relist {
+            self.relist = false;
+            self.list_tree();
+        }
         if !self.filter.is_empty() {
             self.refresh_matches();
         }

@@ -251,10 +251,10 @@ impl Keybindings {
             "kb-unbind" => {
                 let Some((ix, id)) = arg.split_once('|') else { return true };
                 if let (Ok(ix), Some(b)) = (ix.parse::<usize>(), find(id)) {
-                    let mut keys = b.keys.clone();
+                    let mut keys = b.keys;
                     if ix < keys.len() {
                         keys.remove(ix);
-                        self.set(id, Some(keys));
+                        self.set(id, Some(&keys));
                     }
                 }
             }
@@ -264,7 +264,7 @@ impl Keybindings {
                     for (other, _) in &c.with {
                         if let Some(b) = find(other) {
                             let keys: Vec<String> = b.keys.into_iter().filter(|k| *k != c.keys).collect();
-                            self.set(other, Some(keys));
+                            self.set(other, Some(&keys));
                         }
                     }
                     self.add(&c.id, &c.keys);
@@ -274,6 +274,15 @@ impl Keybindings {
             _ => return false,
         }
         true
+    }
+
+    /// Stop recording (Settings moved to another section or a search hit):
+    /// the keys must go back to typing.
+    pub fn cancel(&mut self) {
+        if self.recording.take().is_some() {
+            host::capture_keys(false);
+        }
+        self.conflict = None;
     }
 
     pub fn input_changed(&mut self, text: String) {
@@ -340,11 +349,11 @@ impl Keybindings {
         if !list.iter().any(|k| k == keys) {
             list.push(keys.to_owned());
         }
-        self.set(id, Some(list));
+        self.set(id, Some(&list));
     }
 
-    fn set(&mut self, id: &str, keys: Option<Vec<String>>) {
-        self.error = host::set_keybinding(id, keys.as_deref()).err();
+    fn set(&mut self, id: &str, keys: Option<&[String]>) {
+        self.error = host::set_keybinding(id, keys).err();
     }
 }
 

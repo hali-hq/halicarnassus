@@ -145,7 +145,7 @@ impl Plugin for Settings {
                 return;
             }
             UiEvent::Timer(t) if t.starts_with("kb-done:") => {
-                self.kb.timer(&t["kb-done:".len()..]);
+                self.kb.timer(t.strip_prefix("kb-done:").unwrap_or_default());
                 return;
             }
             _ => return,
@@ -156,6 +156,7 @@ impl Plugin for Settings {
         }
         match name {
             "section" => {
+                self.kb.cancel();
                 self.section = arg.to_owned();
                 self.highlight = None;
                 if !self.query.is_empty() {
@@ -352,6 +353,7 @@ impl Settings {
     /// Open the section a hit belongs to, at its setting.
     fn pick(&mut self, ix: usize) {
         let Some(hit) = self.hits(&Self::sections()).into_iter().nth(ix) else { return };
+        self.kb.cancel();
         self.section = hit.panel;
         self.highlight = hit.setting;
         self.query.clear();
