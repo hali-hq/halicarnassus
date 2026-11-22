@@ -141,10 +141,9 @@ fn on_input_event(
             let inputs = cx.default_global::<Inputs>();
             inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
             // Keyboard focus (⌘L, a click) moves view focus to the input's view.
-            let view = inputs.map.get(&(plugin.to_owned(), input_id.to_owned())).and_then(|e| e.view.as_ref()).map(|v| v.id);
-            if let Some(view) = view {
-                cx.defer(move |cx| super::screen::focus(Some(view), cx));
-            }
+            let drew = inputs.map.get(&(plugin.to_owned(), input_id.to_owned())).and_then(|e| e.view.as_ref()).map(|v| v.id);
+            let handle = entity.focus_handle(cx);
+            cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
         }
         TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
@@ -220,14 +219,18 @@ pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
     }
 }
 
+/// Give an input the keyboard, and move view focus to the view that drew it.
+/// Moving keyboard focus alone isn't enough: when the input already has it
+/// (focus moved to another view without taking the keyboard, e.g. a click on
+/// something that isn't focusable), there's no `Focused` event to do it.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) {
-    let Some(input) = entity(plugin, id, cx) else {
+    let Some(entry) = cx.default_global::<Inputs>().map.get(&(plugin.to_owned(), id.to_owned())) else {
         return;
     };
-    with_window(cx, |window, cx| {
-        let handle = input.focus_handle(cx);
-        window.focus(&handle, cx);
-    });
+    let (input, drew) = (entry.entity.clone(), entry.view.as_ref().map(|v| v.id));
+    let handle = input.focus_handle(cx);
+    with_window(cx, |window, cx| window.focus(&handle, cx));
+    super::screen::focus_widget(&handle, drew, cx);
 }
 
 /// Focus the input the user typed in last (when typing lands elsewhere).
