@@ -88,14 +88,16 @@ The user usually has several threads working on this repo at once.
   from the app you run in. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
 - **Updating the app you're running in:** never quit, kill or relaunch it; other threads run
-  in it. When the user asks for a host change to go live, rebuild with `scripts/bundle.sh`,
-  then run `hal restart`. The app restarts in place on the new build. Every conversation keeps
+  in it. To put a host change live, rebuild with `scripts/bundle.sh`, then run
+  `hal restart`; restarting in place is safe, so you don't need to ask first. The app restarts in place on the new build. Every conversation keeps
   running, turns in progress included (yours too), and so do terminals. Run `hal whoami` first
   to check which instance you're talking to.
 
 ## "Merge and install"
 
-When the user says **merge and install**, do all of these:
+When the user says **merge and install**, do all of these. You don't need to wait for those
+words: once work is finished and tested, go through these steps yourself, install included.
+Restarting in place keeps every conversation and terminal running, so it needs no permission.
 
 1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
@@ -112,4 +114,4 @@ When the user says **merge and install**, do all of these:
    app keeps building plugins from the tree it came from.
 6. Remove the worktree and delete the merged branch.
 
-"Merge" on its own means steps 1–4 and 6.
+"Merge" on its own means steps 1–4 and 6. Skip the install only when the user says so.
