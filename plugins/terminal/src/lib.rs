@@ -11,8 +11,17 @@ use hal_sdk::*;
 const ID: &str = "hal.terminal";
 /// The tabbed panel, as a reference.
 const PANEL: &str = "panel:hal.terminal/terminal";
+const SETTINGS_PANEL: &str = "panel:hal.terminal/settings";
 /// Session-state key for the tab list.
 const STATE_KEY: &str = "tabs";
+/// Settings, saved with `host::kv_*`: the shell command (empty: the login
+/// shell) and the font size in px.
+const SHELL_KEY: &str = "shell";
+const FONT_KEY: &str = "font-size";
+const SHELL_INPUT: &str = "shell";
+/// Font sizes offered in Settings; the host's default is 12.5.
+const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
+const DEFAULT_FONT_SIZE: f32 = 12.5;
 
 #[derive(Default, Clone)]
 struct Tab {
@@ -49,8 +58,13 @@ struct Terminal {
     /// Whether the tabbed panel was on screen at the last `views-changed`,
     /// so opening it (by any route) can start a shell when it has none.
     panel_open: bool,
-    /// What we last put in the catalog: (id, title, running).
-    published: Vec<(String, String, bool)>,
+    /// What we last put in the catalog: (id, title, exit state as in `Tab::exited`).
+    published: Vec<(String, String, Option<Option<i32>>)>,
+    /// Settings (see [`SHELL_KEY`]).
+    shell: String,
+    font_size: f32,
+    /// Whether Settings → Terminal was on screen at the last `views-changed`.
+    settings_open: bool,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -60,6 +74,9 @@ impl Plugin for Terminal {
             .description("Terminals in tabs, in the folder of the thread you're in")
             .panel("terminal", "Terminal")
             .panel("single", "Terminal (one)")
+            .settings("settings", "Terminal", "terminal")
+            .setting("shell", "Shell", "zsh bash fish login command program")
+            .setting("font-size", "Terminal font size", "text size")
             .viewer(Ref::TERMINAL, "single")
             .command("new-terminal", "New terminal", Some("ctrl-`"))
             .command("toggle", "Toggle terminal", None)
@@ -72,6 +89,8 @@ impl Plugin for Terminal {
         if let Some(saved) = util::restore::<Terminal>(previous) {
             *self = saved;
         }
+        self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
+        self.font_size = host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -80,8 +99,10 @@ impl Plugin for Terminal {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.attach();
-        if view.surface == "single" {
-            return self.single(view);
+        match view.surface.as_str() {
+            "single" => return self.single(view),
+            "settings" => return self.settings(highlighted_setting(view).as_deref()),
+            _ => {}
         }
         div()
             .size_full()
@@ -109,10 +130,21 @@ impl Terminal {
         self.attach();
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
+            UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
+                self.shell = state.text.trim().to_owned();
+                host::kv_set(SHELL_KEY, Some(&self.shell).filter(|s| !s.is_empty()).map(String::as_str));
+                return;
+            }
             _ => return,
         };
         let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
         match name {
+            "font-size" => {
+                if let Ok(size) = arg.parse::<f32>() {
+                    self.font_size = size;
+                    host::kv_set(FONT_KEY, Some(&size.to_string()));
+                }
+            }
             "new" => self.new_tab(),
             // A new shell in a pane of its own.
             "new-terminal" => {
@@ -175,6 +207,13 @@ impl Terminal {
             // The view index now says where the moved tab is.
             HostEvent::ViewsChanged => {
                 self.moving_out = None;
+                // Settings → Terminal just appeared: its shell field starts
+                // with what's saved (inputs have no initial text).
+                let settings_open = shown(SETTINGS_PANEL);
+                if settings_open && !self.settings_open {
+                    host::set_input_text(SHELL_INPUT, &self.shell);
+                }
+                self.settings_open = settings_open;
                 let open = shown(PANEL);
                 // Just opened with nothing in it: start a shell rather than
                 // showing an empty panel. Not after closing the last tab
@@ -214,7 +253,7 @@ impl Terminal {
     /// Put each terminal in the catalog, so a pane can show it. Only when
     /// they changed (never from `render`: publishing re-renders).
     fn publish(&mut self) {
-        let now: Vec<(String, String, bool)> = self
+        let now: Vec<(String, String, Option<Option<i32>>)> = self
             .tabs
             .iter()
             .map(|t| {
@@ -222,7 +261,7 @@ impl Terminal {
                     Some(n) => format!("{} {n}", tab_title(t)),
                     None => tab_title(t),
                 };
-                (t.id.clone(), title, t.exited.is_none())
+                (t.id.clone(), title, t.exited)
             })
             .collect();
         if now == self.published {
@@ -231,12 +270,13 @@ impl Terminal {
         let entries: Vec<CatalogEntry> = now
             .iter()
             .zip(&self.tabs)
-            .map(|((id, title, running), tab)| CatalogEntry {
+            .map(|((id, title, exited), tab)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
                 detail: Some(tab.cwd.clone()),
-                busy: *running,
+                busy: exited.is_none(),
+                status: exited.map(exit_status),
             })
             .collect();
         host::publish_catalog(&entries);
@@ -253,7 +293,7 @@ impl Terminal {
     fn single(&self, view: &ViewInfo) -> El {
         let id = Ref::of(view).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned)).unwrap_or_default();
         let body = match self.tabs.iter().find(|t| t.id == id) {
-            Some(tab) => Self::terminal_body(tab),
+            Some(tab) => self.terminal_body(tab),
             None => div()
                 .flex_1()
                 .min_h_0()
@@ -341,8 +381,8 @@ impl Terminal {
         let id = format!("term-{}", self.next);
         self.next += 1;
         let opts = SpawnOptions {
-            // The user's login shell.
-            command: Vec::new(),
+            // The shell from Settings, else the user's login shell (empty).
+            command: self.shell.split_whitespace().map(str::to_owned).collect(),
             cwd: cwd.to_owned(),
             env: vec![
                 ("TERM".into(), "xterm-256color".into()),
@@ -586,10 +626,67 @@ impl Terminal {
                 .text_color("text-faint")
                 .child("Showing in its own pane");
         }
-        Self::terminal_body(tab)
+        self.terminal_body(tab)
     }
 
-    fn terminal_body(tab: &Tab) -> El {
+    /// Settings → Terminal.
+    fn settings(&self, hl: Option<&str>) -> El {
+        let sizes = FONT_SIZES.iter().map(|&size| {
+            let on = (size - self.font_size).abs() < 0.01;
+            div()
+                .px(10.)
+                .py(4.)
+                .rounded(6.)
+                .text_sm()
+                .when(on, |d| d.bg("surface-hover").text_color("text").medium())
+                .when(!on, |d| d.text_color("text-muted"))
+                .hover(|d| d.text_color("text"))
+                .on_click(action("font-size", size))
+                .child(format!("{size}"))
+        });
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Shell", hl == Some("shell")))
+            .child(
+                text(
+                    "The program new terminals run, with its arguments. Leave it empty for your \
+                     login shell. Terminals already open keep theirs.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(
+                div()
+                    .px(10.)
+                    .py(8.)
+                    .rounded(8.)
+                    .bg("surface")
+                    .border_1()
+                    .border_color("border-strong")
+                    .text_sm()
+                    .mono()
+                    .child(text_input(SHELL_INPUT, "Your login shell, or e.g. /opt/homebrew/bin/fish -l").max_lines(1)),
+            )
+            .child(div().h(6.))
+            .child(settings_heading("Font size", hl == Some("font-size")))
+            .child(
+                div()
+                    .flex_row()
+                    .p(2.)
+                    .gap(2.)
+                    .rounded(8.)
+                    .border_1()
+                    .border_color("border")
+                    .self_start()
+                    .children(sizes),
+            )
+    }
+
+    fn terminal_body(&self, tab: &Tab) -> El {
         div()
             .flex_1()
             .min_h_0()
@@ -597,6 +694,7 @@ impl Terminal {
             .child(
                 // Keyed by process, so switching tabs swaps terminals.
                 terminal(&tab.id)
+                    .terminal_font_size(self.font_size)
                     .id(format!("terminal-{}", tab.id))
                     .flex_1()
                     .min_h_0()
@@ -682,6 +780,15 @@ fn home_dir() -> String {
             Some(format!("/Users/{user}"))
         })
         .unwrap_or_else(|| "/".into())
+}
+
+/// How an exited terminal reads in lists: red unless it exited cleanly.
+fn exit_status(code: Option<i32>) -> EntryStatus {
+    match code {
+        Some(0) => EntryStatus { kind: StatusKind::Info, label: "Exited".into() },
+        Some(code) => EntryStatus { kind: StatusKind::Failed, label: format!("Exited {code}") },
+        None => EntryStatus { kind: StatusKind::Failed, label: "Killed".into() },
+    }
 }
 
 export_plugin!(Terminal);

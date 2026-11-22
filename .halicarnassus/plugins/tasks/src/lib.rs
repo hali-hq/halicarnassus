@@ -31,6 +31,8 @@ struct Tasks {
     errors: Vec<String>,
     /// Why nothing can be shown (e.g. waiting for file access).
     blocked: Option<String>,
+    /// The shown checkout has a `.tasks/` folder (checked on reload).
+    has_tracker: bool,
     filter: String,
     selected: usize,
     /// The issue open in the detail view.
@@ -67,17 +69,19 @@ impl Tasks {
     fn reload(&mut self) {
         let Some(place) = self.place.clone() else {
             self.issues.clear();
+            self.has_tracker = false;
             return;
         };
         // The main checkout: worktrees' changes show once merged.
         let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
-        match host::read_dir(&place.main) {
+        match host::read_folder(&place.main) {
             Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
                 self.blocked = Some(err);
                 return;
             }
             _ => self.blocked = None,
         }
+        self.has_tracker = store::exists(&shown);
         let (issues, errors) = store::load_all(&shown.tasks());
         self.issues = issues;
         self.errors = errors;
@@ -608,9 +612,7 @@ impl Plugin for Tasks {
         if self.place.is_none() {
             self.sync_place();
         }
-        let has_tracker = self.blocked.is_none()
-            && self.place.as_ref().is_some_and(|p| host::read_dir(&format!("{}/{}", p.main, store::DIR)).is_ok());
-        if !has_tracker {
+        if self.blocked.is_some() || !self.has_tracker {
             return self.empty_view();
         }
         match self.open.clone() {

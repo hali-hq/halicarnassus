@@ -24,13 +24,21 @@ plugin loaded from a project. Decided (history 2026-11-21, "Task tracker: design
   thread. List grouped by status, keyboard-first.
 - **Then:** move `planned.md`'s items into `.tasks/` and point AGENTS.md at the tracker.
 
-## Next
+### Threads API for plugins (orchestrator groundwork)
+Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`, branch
+`threads-api` (from `tasks`). The first three items of the Ideas entry "Orchestrator plugin":
+- **A gate on driving threads.** Any plugin can send messages, answer permission prompts and
+  switch to full access, and a trusted project's plugins are code from that repo. A
+  `threads` capability for `send`, `queue-message`, `start-thread`, `answer-permission`,
+  `answer-question` and `set-mode`, with the same approval card and grants as `process`.
+- **Thread options and lineage.** `start-thread` with model, mode, effort, title, extra
+  instructions and permission rules (a worker that can't push or merge), and a parent or
+  owner on the thread, so the sidebar nests workers under the orchestrator rather than
+  listing each worktree as a project (`ensure_project` matches exact paths today).
+- **Events.** A thread needs input (permission prompt, question), its status changed, and
+  items added. Today only turn started/finished, so a plugin polls `threads()`.
 
-### Settings: customizable keybindings
-A **Keybindings** section in Settings: every shortcut customizable, including plugin commands,
-the host's base keys, and the composer's (send, steer, queue). Today plugin keys are only the
-manifest's defaults (`registry::rebind_keys`) and there are no user overrides. Store the
-overrides in `ui.json` and apply them in `rebind_keys`. Split out of the Settings rework.
+## Next
 
 ### ⌘K: open in a new pane
 The palette always opens with the open rules (reveal, else the pane used last). The sidebar
@@ -60,14 +68,6 @@ app setting could run `/compact` shortly before the cache expires on an idle thr
 conversation stays cheap to come back to. Mostly unnecessary with the 1-hour default. Builds on the cache expiry the app now tracks (see
 today's history). Open: whether compacting is worth it (a compact also costs a request), and
 how close to expiry to do it.
-
-### Model menu shows family aliases again ("Opus", not "Opus 5.5")
-Found 2026-11-21 while testing UI driving. With the current CLI catalog each entry's display
-name is just the family ("Opus", "Sonnet", "Haiku") and the version is only in its
-description ("Opus 5.5 · Best for everyday…"). The composer's `family_version` parses the
-display name, so `model_id` falls back to the alias: the menu lists "Opus" and picking it
-sends `model:opus`. That breaks the decision that models are always named and pinned exactly.
-Parse the version from the description too.
 
 ### Reorder projects and threads in the thread list
 Drag projects, and threads within a project, into the order you want.
@@ -122,14 +122,6 @@ Today it's only possible through `hal grant` / `hal revoke`. Needs a WIT field p
 ### Clean up when a plugin is removed
 There's no "plugin removed" path in the manager. Deleting a plugin's folder doesn't kill its
 processes or clear its session state; only disable, reset, revoke and quit do.
-
-### Files panel: a read-folder host function
-`hal.files` builds its tree from the project index (`host::search_files` with an empty query),
-since plugins can't read the disk. So gitignored files and empty folders don't show, and it
-stops at 30,000 files. A host call that lists one folder (name, kind, size, modified time) would
-fix all three and let the tree load folders lazily as they're opened. Needs a WIT function and
-an implementation in `src/plugins/host_api.rs`. Decide whether it's limited to project folders
-or needs a capability.
 
 ### Files panel: mention a file in the composer
 Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set
@@ -190,6 +182,26 @@ if it's still blocked, the approach needs rethinking. A Claude Code update chang
 detail makes the hook silently fall back to the usual check.
 
 ## Ideas
+
+### Orchestrator plugin, and what the plugin system lacks for it
+Raised 2026-11-21 (thread "Local JSON Task Tracker Plugin"). One orchestrator Claude thread reads
+the task tracker, starts worker threads in worktrees, hears back from them, tells them what's
+next, and merges finished work in order; a panel draws agents, tasks and their links as a graph.
+Builds on the `tasks` branch (`hal call`, plugin skills, `start-thread`, file writing).
+Missing, most important first:
+- The `threads` capability, thread options and lineage, and thread events moved to In
+  progress ("Threads API for plugins").
+- **Deferred `call` replies.** `call` must answer within the 1.5 s budget; a worker asking
+  "what's next?" and waiting for the orchestrator needs the plugin to answer later
+  (`call-reply(token, result)`, with `hal` waiting). Report-and-stop works without it.
+- **Plugin-to-plugin calls** (orchestrator → tasks) instead of reading another plugin's files.
+  Also wanted by "Files panel: mention a file in the composer".
+- **Graphs.** A vector node (lines, polylines, béziers with arrowheads, rects, circles,
+  theme colors) and a pan/zoom canvas (scrolls both ways, scales). Boxes can be placed with
+  `absolute`, but nothing draws the edges. The usage plugin idea needs the same node.
+- **Notifications:** a toast or system notification when the orchestrator needs the user.
+- Not host work: `blocked-by` on tasks, git worktree and merge steps through the `process`
+  capability, layout (a layered DAG) in the plugin.
 
 ### Real glass behind the ⌘K palette and menus
 `backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native

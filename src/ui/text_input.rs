@@ -222,7 +222,8 @@ impl TextInput {
     /// (Called from an app-wide keystroke interceptor, which runs before key
     /// bindings: a plain key-down listener would be too late for e.g. enter.)
     pub fn intercept_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if self.intercept.iter().any(|k| k == key) {
+        // Mid-composition (an IME), keys like Enter belong to the IME.
+        if self.marked_range.is_none() && self.intercept.iter().any(|k| k == key) {
             cx.emit(TextInputEvent::Key(key.to_owned()));
             true
         } else {

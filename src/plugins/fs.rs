@@ -1,5 +1,5 @@
-//! Small files for plugins: reading and writing whole files, listing folders,
-//! and watching paths for changes.
+//! Small files for plugins: reading and writing whole files, and watching
+//! paths for changes. (Listing a folder is `read-folder`, in `host_api`.)
 //!
 //! Reading needs the "read-files" capability (the same one `file-open` uses,
 //! see `crate::textfiles`), writing needs "write-files". Both are approved by
@@ -67,27 +67,6 @@ pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
         ));
     }
     std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
-}
-
-pub fn read_dir(host: &mut HostState, path: &str) -> Result<Vec<t::DirEntry>, String> {
-    gate_read(host)?;
-    let path = absolute(path)?;
-    let entries = std::fs::read_dir(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let mut out: Vec<t::DirEntry> = entries
-        .flatten()
-        .map(|entry| {
-            // Follows symlinks, so a linked folder lists as a folder.
-            let meta = std::fs::metadata(entry.path()).ok();
-            t::DirEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                is_dir: meta.as_ref().is_some_and(std::fs::Metadata::is_dir),
-                size: meta.as_ref().map_or(0, std::fs::Metadata::len),
-                modified: meta.and_then(|m| m.modified().ok()).map_or(0, millis),
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
 }
 
 pub fn write_file(host: &mut HostState, path: &str, data: &[u8]) -> Result<(), String> {

@@ -106,6 +106,10 @@ pub enum Effect {
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.
     SetBlur(f32),
+    /// `set-keybinding` (already checked).
+    SetKeybinding(String, Option<Vec<String>>),
+    /// `capture-keys`.
+    CaptureKeys(bool),
     /// Show a reference; the layout decides where.
     Open(String, t::Placement),
     /// Stop showing a reference.
@@ -116,6 +120,8 @@ pub enum Effect {
     Screenshot(PathBuf, u32),
     /// `start-thread`: a background thread with this id, and its first message.
     StartThread { id: String, cwd: PathBuf, prompt: String },
+    /// The user went somewhere (`host::visit`).
+    Visit(String),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

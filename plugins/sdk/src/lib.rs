@@ -206,6 +206,7 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         settings: Vec::new(),
         skills: Vec::new(),
         app_wide: false,
+        keys: Vec::new(),
     })
 }
 
@@ -267,7 +268,18 @@ impl ManifestBuilder {
             panel: panel.into(),
             title: title.into(),
             icon: icon.into(),
+            items: Vec::new(),
         });
+        self
+    }
+    /// A setting in the section declared last with [`Self::settings`], so
+    /// Settings' search finds it by `title` or `keywords`. Picking it opens
+    /// the section with `{"setting": "<id>"}` in its props (see
+    /// [`highlighted_setting`]).
+    pub fn setting(mut self, id: &str, title: &str, keywords: &str) -> Self {
+        if let Some(section) = self.0.settings.last_mut() {
+            section.items.push(SettingsItem { id: id.into(), title: title.into(), keywords: keywords.into() });
+        }
         self
     }
     /// A whole-window layout the user can switch to.
@@ -277,6 +289,18 @@ impl ManifestBuilder {
             title: title.into(),
             description: description.into(),
             window: None,
+        });
+        self
+    }
+    /// A key you handle yourself rather than a command (the composer's
+    /// "send"), bound to `defaults` until the user changes it in Settings.
+    /// Ask what it's bound to with `host::keys_for(name)` and intercept those
+    /// keystrokes. Single keystrokes, no chords.
+    pub fn key(mut self, name: &str, title: &str, defaults: &[&str]) -> Self {
+        self.0.keys.push(KeyInfo {
+            name: name.into(),
+            title: title.into(),
+            defaults: defaults.iter().map(|k| (*k).to_owned()).collect(),
         });
         self
     }
@@ -299,7 +323,7 @@ impl ManifestBuilder {
     /// your plugin. Known: `"process"` (run programs and terminals, see
     /// [`process`]), `"read-files"` (open text files of any size with
     /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
-    /// `read_dir`, `watch`) and `"write-files"` (`host::write_file`,
+    /// `read_folder`, `watch`) and `"write-files"` (`host::write_file`,
     /// `copy_file`, `remove_file`, `screenshot`).
     pub fn capability(mut self, capability: &str) -> Self {
         if !self.0.capabilities.iter().any(|c| c == capability) {
@@ -366,6 +390,18 @@ pub const SETTINGS: &str = "hal.settings/settings";
 /// it was last.
 pub fn open_settings(section: Option<&str>) {
     host::open_modal(SETTINGS, &props(&[("section", section.unwrap_or_default())]));
+}
+
+/// In a Settings section: the setting Settings' search opened it at, to
+/// highlight (see [`ManifestBuilder::setting`]).
+pub fn highlighted_setting(view: &ViewInfo) -> Option<String> {
+    prop(view, "setting").filter(|s| !s.is_empty())
+}
+
+/// A Settings heading: small and faint, or in the accent color when
+/// Settings' search opened the section at it.
+pub fn settings_heading(label: &str, highlighted: bool) -> El {
+    text(label).text_xs().semibold().text_color(if highlighted { "accent" } else { "text-faint" })
 }
 
 /// Whether any view on screen shows this reference (see [`host::views`]),

@@ -18,6 +18,14 @@ pub struct Settings {
     /// (`ENABLE_PROMPT_CACHING_1H`). On by default.
     #[serde(default = "yes")]
     pub prompt_cache_1h: bool,
+    /// What new threads start with. `None`: carried over, i.e. the model and
+    /// effort of the thread you're in and the mode you picked last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_thread_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_thread_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_thread_mode: Option<crate::claude::PermissionMode>,
 }
 
 fn yes() -> bool {
@@ -26,7 +34,13 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { claude_config_dir: None, prompt_cache_1h: true }
+        Self {
+            claude_config_dir: None,
+            prompt_cache_1h: true,
+            new_thread_model: None,
+            new_thread_effort: None,
+            new_thread_mode: None,
+        }
     }
 }
 
