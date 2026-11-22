@@ -1141,7 +1141,8 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
     div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
 }
 
-/// "Let's build", and where.
+/// The app icon, "Let's build", and where. (The icon has a transparent
+/// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
         Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
@@ -1151,8 +1152,6 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
         .flex_col()
         .items_center()
         .gap(8.)
-        // The app icon has a transparent margin, so it's drawn a little larger
-        // than it looks.
         .child(icon("halicarnassus").size(88.))
         .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(div().text_sm().text_color("text-muted").child(subtitle))
