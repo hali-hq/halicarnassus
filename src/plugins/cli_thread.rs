@@ -380,15 +380,20 @@ fn status(thread: &Thread) -> &'static str {
     }
 }
 
-/// Who a message `hal` sends is from: the thread whose Claude ran it (its id
-/// as `HAL_THREAD` gave it), or nobody, the user, when run from elsewhere.
+/// Who a message `hal` sends is from: the thread whose Claude ran it (its
+/// exact id, as `HAL_THREAD` gave it), or nobody, the user, when run from
+/// elsewhere. One archived mid-turn is still the sender, under its last
+/// title. An id the app doesn't know counts only if it is one (a uuid): it's
+/// read back to Claude in the header, so it can't be any text.
 pub fn caller_sender(caller: Option<&str>, cx: &App) -> Option<Sender> {
-    let id = caller?;
-    Some(match find(id, cx) {
-        Ok(thread) => thread_sender(thread.read(cx)),
-        // Archived mid-turn: still the sender, by id.
-        Err(_) => Sender::Thread { id: id.to_owned(), title: None },
-    })
+    let id = caller?.trim();
+    let state = app_state::get(cx).read(cx);
+    if let Some(thread) = state.thread(id, cx) {
+        return Some(thread_sender(thread.read(cx)));
+    }
+    let title = state.archived.iter().find(|a| a.id == id).map(|a| a.title.clone());
+    (title.is_some() || uuid::Uuid::parse_str(id).is_ok())
+        .then(|| Sender::Thread { id: id.to_owned(), title: title.flatten() })
 }
 
 fn thread_sender(thread: &Thread) -> Sender {
@@ -472,6 +477,8 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         },
         (None, None) => None,
     };
+    // What the prompt is from: the thread running `hal` (see `caller_sender`).
+    let sender = cx.update(|cx| caller_sender(caller, cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
     let caller = caller.and_then(|id| cx.update(|cx| find(id, cx).ok()));
     // The parent is the caller unless told otherwise.
@@ -508,7 +515,6 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         parent: parent.map(ThreadParent::Thread),
     };
     let prompt = opts.text();
-    let sender = cx.update(|cx| caller.as_ref().map(|t| thread_sender(t.read(cx))));
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
         let thread = state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx));
