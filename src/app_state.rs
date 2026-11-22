@@ -168,10 +168,18 @@ impl AppState {
     }
 
     fn restore(&mut self, index: &Index, cx: &mut Context<Self>) {
+        // Projects made for a worktree folder that's gone since (by mistake:
+        // a worktree belongs to its repository's project), to fold into that.
+        let mut folded = Vec::new();
         for entry in &index.projects {
-            if !entry.path.is_dir() {
-                continue;
-            }
+            let fold_into = if entry.path.is_dir() {
+                None
+            } else {
+                match gone_worktree_main(&entry.path) {
+                    Some(main) => Some(main),
+                    None => continue,
+                }
+            };
             let mut threads = Vec::new();
             for id in &entry.threads {
                 let Some(snapshot) = store::load_thread(id) else {
@@ -189,11 +197,24 @@ impl AppState {
                 self.register_thread(&thread, cx);
                 threads.push(thread);
             }
-            self.projects.push(Project {
-                name: project_name(&entry.path),
-                path: entry.path.clone(),
-                threads,
-            });
+            match fold_into {
+                Some(main) => folded.push((main, threads)),
+                None => self.projects.push(Project {
+                    name: project_name(&entry.path),
+                    path: entry.path.clone(),
+                    threads,
+                }),
+            }
+        }
+        for (main, threads) in folded {
+            match self.projects.iter_mut().find(|p| same_path(&p.path, &main)) {
+                Some(project) => project.threads.extend(threads),
+                None => self.projects.push(Project {
+                    name: project_name(&main),
+                    path: main,
+                    threads,
+                }),
+            }
         }
     }
 
@@ -322,21 +343,19 @@ impl AppState {
         }
     }
 
-    /// A new thread in `cwd`'s project (or the active thread's), reusing an
-    /// untouched one rather than piling up empty threads.
+    /// A new thread in `cwd`'s project (or the active thread's, in its
+    /// folder rather than the worktree the active thread may be in), reusing
+    /// an untouched one rather than piling up empty threads.
     pub fn new_thread(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
-        let path = cwd.or_else(|| self.active.as_ref().map(|t| t.read(cx).cwd.clone()));
-        match path {
-            Some(path) => self.add_project(path, cx),
-            None => {
-                if let Some(path) = self.projects.first().map(|p| p.path.clone()) {
-                    self.add_project(path, cx)
-                }
-            }
+        if let Some(path) = cwd.or_else(|| self.default_folder()) {
+            self.add_project(path, cx);
         }
     }
 
+    /// A new thread in `path` (or where to go instead if it's gone: see
+    /// [`AppState::live_folder`]), in its project, added if need be.
     pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = self.live_folder(path);
         let ix = self.ensure_project(path.clone());
         self.new_thread_in(ix, Some(path), &[], cx);
     }
@@ -344,13 +363,25 @@ impl AppState {
     /// Like `new_thread`, for a pane of its own: an untouched thread is only
     /// reused if it isn't one of `on_screen` (ids of threads a view shows).
     pub fn new_pane_thread(&mut self, cwd: Option<PathBuf>, on_screen: &[String], cx: &mut Context<Self>) {
-        let path = cwd
-            .or_else(|| self.active.as_ref().map(|t| t.read(cx).cwd.clone()))
-            .or_else(|| self.projects.first().map(|p| p.path.clone()));
-        if let Some(path) = path {
+        if let Some(path) = cwd.or_else(|| self.default_folder()) {
+            let path = self.live_folder(path);
             let ix = self.ensure_project(path.clone());
             self.new_thread_in(ix, Some(path), on_screen, cx);
         }
+    }
+
+    /// Where a new thread goes when nothing says: the active thread's
+    /// project, else the first one.
+    fn default_folder(&self) -> Option<PathBuf> {
+        self.active
+            .as_ref()
+            .and_then(|t| self.project_of(t))
+            .or_else(|| self.projects.first().map(|p| p.path.clone()))
+    }
+
+    /// [`live_folder`], falling back to the first project.
+    fn live_folder(&self, path: PathBuf) -> PathBuf {
+        live_folder(path, self.projects.first().map(|p| p.path.as_path()))
     }
 
     /// Index of the project at `path` (through symlinks: `/tmp` is
@@ -463,6 +494,7 @@ impl AppState {
         setup: NewThread,
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
+        let cwd = self.live_folder(cwd);
         let ix = self.ensure_project(cwd.clone());
         self.start_thread_at(ix, cwd, id, setup, cx)
     }
@@ -492,7 +524,7 @@ impl AppState {
         }
         let ix = self.ensure_project(main.clone());
         let thread = self.start_thread_at(ix, main, id, setup, cx);
-        thread.update(cx, |t, cx| t.move_to_new_worktree(name, true, cx))?;
+        thread.update(cx, |t, cx| t.move_to_new_worktree(name, cx))?;
         Ok(thread)
     }
 
@@ -880,6 +912,32 @@ fn pending_prompts(thread: &Thread) -> Vec<Pending> {
     pending
 }
 
+/// `path`, if it's a folder. If it's gone (a worktree removed after merging,
+/// say), its repository's main checkout, found by walking up; outside git,
+/// `fallback`, else the nearest folder that's left. A thread can't start in a
+/// folder that isn't there, and a project shouldn't be named after one.
+fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
+    if path.is_dir() {
+        return path;
+    }
+    git::checkout(&path)
+        .and_then(|c| c.main)
+        .filter(|main| main.is_dir())
+        .or_else(|| fallback.map(Path::to_path_buf))
+        .or_else(|| path.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf))
+        .unwrap_or(path)
+}
+
+/// The main checkout of the repository a gone folder was a worktree of:
+/// `path` was in `<main>/.claude/worktrees/`, and `main` is still a main
+/// checkout.
+fn gone_worktree_main(path: &Path) -> Option<PathBuf> {
+    let main = path.ancestors().find(|a| a.ends_with(".claude/worktrees"))?.parent()?.parent()?;
+    git::checkout(main)
+        .filter(|c| c.root == main && !c.is_linked())
+        .map(|_| main.to_path_buf())
+}
+
 /// Where the project for `path` would be if `path` is in a linked git
 /// worktree: the same folder in the main checkout, then the main checkout
 /// itself. Empty if it isn't in a linked worktree.
@@ -949,6 +1007,31 @@ mod tests {
         assert!(worktree_project_candidates(&main).is_empty());
         assert!(worktree_project_candidates(&main.join("sub")).is_empty());
         assert!(same_path(&main, &main_c));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_gone_worktree_leads_back_to_its_repository() {
+        let tmp = std::env::temp_dir().join(format!("hal-gone-{}", uuid::Uuid::new_v4()));
+        let main = tmp.join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        let gone = main.join(".claude/worktrees/merged");
+        let elsewhere = tmp.join("other");
+
+        // Its repository, not a project named after the dead folder.
+        assert_eq!(live_folder(gone.clone(), Some(&elsewhere)), main);
+        assert_eq!(live_folder(gone.join("sub"), None), main);
+        assert_eq!(gone_worktree_main(&gone), Some(main.clone()));
+        assert_eq!(gone_worktree_main(&gone.join("sub")), Some(main.clone()));
+        // Folders that are there stay; gone ones outside git take the fallback.
+        assert_eq!(live_folder(main.clone(), Some(&elsewhere)), main);
+        let outside = std::env::temp_dir().join(format!("hal-none-{}/x", uuid::Uuid::new_v4()));
+        assert_eq!(live_folder(outside.clone(), Some(&elsewhere)), elsewhere);
+        assert_eq!(live_folder(outside.clone(), None), std::env::temp_dir());
+        assert_eq!(gone_worktree_main(&outside), None);
+        // Only a folder under `.claude/worktrees/` of a main checkout folds.
+        assert_eq!(gone_worktree_main(&main.join("gone")), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

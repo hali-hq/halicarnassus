@@ -250,10 +250,10 @@ impl Host for HostState {
         let main = git::checkout(&t.cwd)
             .and_then(|c| c.main)
             .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", t.cwd.display()))?;
-        let name = git::free_worktree_name(&main, &git::name_from(&text));
-        let path = git::worktree_path(&main, &name);
-        self.effects.push(Effect::MoveToWorktree { thread, name });
-        Ok(path.display().to_string())
+        // Its name comes with the title, later: the folder it goes in.
+        let folder = git::worktrees_folder(&main);
+        self.effects.push(Effect::MoveToWorktree { thread, text });
+        Ok(folder.display().to_string())
     }
     fn new_worktree_thread(&mut self, cwd: String, name: String, prompt: String) -> Result<String, String> {
         if !prompt.trim().is_empty() {
