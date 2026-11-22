@@ -686,6 +686,9 @@ fn entry(item: &Item) -> Option<String> {
 
 /// The most telling field of a tool's input.
 fn tool_summary(input: &serde_json::Value) -> String {
+    if let Some(command) = crate::ui::hal_command_line(input) {
+        return command;
+    }
     for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
         if let Some(value) = input.get(key).and_then(|v| v.as_str()) {
             return value.replace('\n', " ");
