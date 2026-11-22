@@ -232,7 +232,7 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
 }
 
 fn screenshot(window: WindowHandle<Root>, path: &str, cx: &mut AsyncApp) {
-    match capture(window.into(), std::path::Path::new(path), cx) {
+    match capture(window.into(), std::path::Path::new(path), 0, cx) {
         Ok(()) => eprintln!("[dev] saved screenshot {path}"),
         Err(err) => eprintln!("[dev] screenshot {path}: {err}"),
     }
@@ -240,23 +240,56 @@ fn screenshot(window: WindowHandle<Root>, path: &str, cx: &mut AsyncApp) {
 
 /// Save what the app draws in `window` as a PNG, rendered by the app itself
 /// (no Screen Recording permission; works when the window is covered). The
-/// traffic lights are macOS's, so they're not in it.
+/// traffic lights are macOS's, so they're not in it. `max_width` (0: none)
+/// scales it down to fit. Encodes on the calling thread: plugins' screenshots
+/// use [`render_window`] and [`save_png`] to encode in the background.
+pub fn capture(
+    window: gpui::AnyWindowHandle,
+    path: &std::path::Path,
+    max_width: u32,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    save_png(render_window(window, cx)?, path, max_width)
+}
+
+/// Draw a fresh frame of `window` and return it. Main thread only.
 #[cfg(feature = "window-capture")]
-pub fn capture(window: gpui::AnyWindowHandle, path: &std::path::Path, cx: &mut AsyncApp) -> Result<(), String> {
+pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {
     // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
     // capture uses the last drawn frame.
-    let image = window
+    window
         .update(cx, |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
             window.render_to_image()
         })
         .map_err(|_| "The window is gone.".to_owned())?
-        .map_err(|err| format!("Couldn't render the window: {err:#}"))?;
-    image.save(path).map_err(|err| format!("Couldn't save {}: {err}", path.display()))
+        .map_err(|err| format!("Couldn't render the window: {err:#}"))
 }
 
 #[cfg(not(feature = "window-capture"))]
-pub fn capture(_: gpui::AnyWindowHandle, _: &std::path::Path, _: &mut AsyncApp) -> Result<(), String> {
+pub fn render_window(_: gpui::AnyWindowHandle, _: &mut AsyncApp) -> Result<image::RgbaImage, String> {
     Err("This build can't render its window (built without the window-capture feature).".into())
+}
+
+/// Scale `image` to at most `max_width` wide (0: as is), encode it as PNG and
+/// write it atomically, so watchers never see half a file. Slow for a big
+/// window: keep it off the main thread where you can.
+pub fn save_png(image: image::RgbaImage, path: &std::path::Path, max_width: u32) -> Result<(), String> {
+    let image = if max_width > 0 && image.width() > max_width {
+        let height = (u64::from(image.height()) * u64::from(max_width) / u64::from(image.width())).max(1);
+        image::imageops::resize(
+            &image,
+            max_width,
+            u32::try_from(height).unwrap_or(u32::MAX),
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        image
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|err| format!("Couldn't encode the screenshot: {err}"))?;
+    crate::plugins::fs::write_atomic(path, png.get_ref())
 }

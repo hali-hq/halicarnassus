@@ -75,7 +75,9 @@ When the user says **merge and install**, do all of these:
 5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
    Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
    swaps the bundle and restarts that app in place, so every conversation keeps running. Never
-   quit the app yourself: other threads may be running in it.
+   quit the app yourself: other threads may be running in it. Run it from the main checkout on
+   `main`, after merging; it refuses from a worktree or another branch, because the installed
+   app keeps building plugins from the tree it came from.
 6. Remove the worktree and delete the merged branch.
 
 "Merge" on its own means steps 1–4 and 6.

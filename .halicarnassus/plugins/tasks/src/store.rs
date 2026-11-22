@@ -1,0 +1,382 @@
+//! Issues on disk: one JSON file per issue in `<checkout>/.tasks/`, plus
+//! claims in `<main checkout>/.tasks/.claims.json` (gitignored).
+//!
+//! Issue files are committed with the work, so a branch's "done" lands when
+//! it merges. Claims aren't: they say which thread is on an issue right now,
+//! for every thread on this machine, and would only conflict in git.
+
+use std::collections::{BTreeMap, hash_map::RandomState};
+use std::hash::{BuildHasher, Hasher};
+
+use hal_sdk::{host, json::Value};
+
+pub const DIR: &str = ".tasks";
+const CLAIMS: &str = ".claims.json";
+const GITIGNORE: &str = "# Who's working on what right now: local, not shared.\n/.claims.json\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    InProgress,
+    Todo,
+    Backlog,
+    Done,
+    Canceled,
+}
+
+impl Status {
+    pub const ALL: [Status; 5] = [Status::InProgress, Status::Todo, Status::Backlog, Status::Done, Status::Canceled];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Status::Backlog => "backlog",
+            Status::Todo => "todo",
+            Status::InProgress => "in-progress",
+            Status::Done => "done",
+            Status::Canceled => "canceled",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Status::Backlog => "Backlog",
+            Status::Todo => "Todo",
+            Status::InProgress => "In progress",
+            Status::Done => "Done",
+            Status::Canceled => "Canceled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Status> {
+        match s.to_ascii_lowercase().replace([' ', '_'], "-").as_str() {
+            "in-progress" | "inprogress" | "doing" | "started" => Some(Status::InProgress),
+            "cancelled" => Some(Status::Canceled),
+            other => Status::ALL.into_iter().find(|st| st.key() == other),
+        }
+    }
+
+    pub fn closed(self) -> bool {
+        matches!(self, Status::Done | Status::Canceled)
+    }
+}
+
+/// Linear's scale: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+pub fn priority_title(p: u8) -> &'static str {
+    match p {
+        1 => "Urgent",
+        2 => "High",
+        3 => "Medium",
+        4 => "Low",
+        _ => "No priority",
+    }
+}
+
+pub fn parse_priority(s: &str) -> Option<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "0" | "none" | "no" => Some(0),
+        "1" | "urgent" => Some(1),
+        "2" | "high" => Some(2),
+        "3" | "medium" | "med" => Some(3),
+        "4" | "low" => Some(4),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Comment {
+    /// Unix seconds.
+    pub at: u64,
+    /// `thread:<id>` or `you`.
+    pub by: String,
+    pub text: String,
+    /// Paths relative to `.tasks/`.
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Issue {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub priority: u8,
+    pub labels: Vec<String>,
+    pub created: u64,
+    pub updated: u64,
+    pub description: String,
+    pub comments: Vec<Comment>,
+}
+
+impl Issue {
+    pub fn new(id: String, title: String) -> Self {
+        let now = host::now();
+        Issue {
+            id,
+            title,
+            status: Status::Todo,
+            priority: 0,
+            labels: Vec::new(),
+            created: now,
+            updated: now,
+            description: String::new(),
+            comments: Vec::new(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let s = |v: &str| Value::String(v.to_owned());
+        let n = |v: u64| Value::Number(v as f64);
+        let mut map = BTreeMap::new();
+        map.insert("id".into(), s(&self.id));
+        map.insert("title".into(), s(&self.title));
+        map.insert("status".into(), s(self.status.key()));
+        map.insert("priority".into(), n(u64::from(self.priority)));
+        map.insert("labels".into(), Value::Array(self.labels.iter().map(|l| s(l)).collect()));
+        map.insert("created".into(), n(self.created));
+        map.insert("updated".into(), n(self.updated));
+        map.insert("description".into(), s(&self.description));
+        let comments = self
+            .comments
+            .iter()
+            .map(|c| {
+                let mut m = BTreeMap::new();
+                m.insert("at".into(), n(c.at));
+                m.insert("by".into(), s(&c.by));
+                m.insert("text".into(), s(&c.text));
+                if !c.files.is_empty() {
+                    m.insert("files".into(), Value::Array(c.files.iter().map(|f| s(f)).collect()));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        map.insert("comments".into(), Value::Array(comments));
+        Value::Object(map)
+    }
+
+    fn from_json(v: &Value) -> Option<Issue> {
+        let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.) as u64;
+        let strings = |v: &Value, k: &str| -> Vec<String> {
+            v.get(k)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
+        };
+        let id = str_of(v, "id");
+        if id.is_empty() {
+            return None;
+        }
+        Some(Issue {
+            id,
+            title: str_of(v, "title"),
+            status: v.get("status").and_then(Value::as_str).and_then(Status::parse).unwrap_or(Status::Todo),
+            priority: u8::try_from(num(v, "priority").min(4)).unwrap_or(0),
+            labels: strings(v, "labels"),
+            created: num(v, "created"),
+            updated: num(v, "updated"),
+            description: str_of(v, "description"),
+            comments: v
+                .get("comments")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|c| Comment {
+                            at: num(c, "at"),
+                            by: str_of(c, "by"),
+                            text: str_of(c, "text"),
+                            files: strings(c, "files"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// Who claimed an issue, and when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claim {
+    pub thread: String,
+    pub at: u64,
+    /// Finished on a branch: still in progress here until the branch merges.
+    pub finished: bool,
+}
+
+/// Where a folder's issues live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// The checkout the folder is in (a worktree, or the main one).
+    pub checkout: String,
+    /// The repository's main checkout (where claims are kept).
+    pub main: String,
+}
+
+impl Place {
+    pub fn tasks(&self) -> String {
+        format!("{}/{DIR}", self.checkout)
+    }
+    pub fn main_tasks(&self) -> String {
+        format!("{}/{DIR}", self.main)
+    }
+    pub fn is_worktree(&self) -> bool {
+        self.checkout != self.main
+    }
+}
+
+fn parent(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    let ix = trimmed.rfind('/')?;
+    Some(if ix == 0 { "/" } else { &trimmed[..ix] })
+}
+
+/// The checkout holding `cwd`, and its repository's main checkout: found by
+/// walking up to `.git`. A worktree's `.git` is a file pointing into the
+/// main checkout's `.git/worktrees/<name>`. Not in git: the folder itself.
+pub fn locate(cwd: &str) -> Place {
+    let mut dir = cwd.trim_end_matches('/').to_owned();
+    if dir.is_empty() {
+        dir = "/".into();
+    }
+    loop {
+        let git = format!("{dir}/.git");
+        // A `.git` folder (it has a HEAD): this is a main checkout.
+        match host::read_file(&format!("{git}/HEAD")) {
+            Ok(_) => return Place { checkout: dir.clone(), main: dir },
+            Err(_) => {
+                if let Ok(bytes) = host::read_file(&git) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let main = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("gitdir:"))
+                        .map(str::trim)
+                        .and_then(|gitdir| gitdir.split_once("/.git/worktrees/").map(|(main, _)| main.to_owned()))
+                        .unwrap_or_else(|| dir.clone());
+                    return Place { checkout: dir, main };
+                }
+            }
+        }
+        match parent(&dir) {
+            Some(up) if up != dir => dir = up.to_owned(),
+            _ => return Place { checkout: cwd.to_owned(), main: cwd.to_owned() },
+        }
+    }
+}
+
+/// Whether the folder has a tracker.
+pub fn exists(place: &Place) -> bool {
+    host::read_folder(&place.tasks()).is_ok()
+}
+
+/// Start a tracker in the checkout.
+pub fn init(place: &Place) -> Result<(), String> {
+    host::write_file(&format!("{}/.gitignore", place.tasks()), GITIGNORE.as_bytes())
+}
+
+fn issue_path(dir: &str, id: &str) -> String {
+    format!("{dir}/{id}.json")
+}
+
+/// Every issue in a `.tasks` folder, newest first. Unreadable files are
+/// reported in the second list.
+pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
+    let mut issues = Vec::new();
+    let mut errors = Vec::new();
+    let Ok(entries) = host::read_folder(dir) else { return (issues, errors) };
+    for entry in entries {
+        if entry.is_dir || !entry.name.ends_with(".json") || entry.name.starts_with('.') {
+            continue;
+        }
+        let path = format!("{dir}/{}", entry.name);
+        match host::read_file(&path) {
+            Ok(bytes) => match Value::parse(&String::from_utf8_lossy(&bytes)).as_ref().and_then(Issue::from_json) {
+                Some(issue) => issues.push(issue),
+                None => errors.push(format!("{}: not a valid issue (bad JSON, or a merge conflict?)", entry.name)),
+            },
+            Err(err) => errors.push(err),
+        }
+    }
+    issues.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+    (issues, errors)
+}
+
+pub fn load(dir: &str, id: &str) -> Result<Issue, String> {
+    let bytes = host::read_file(&issue_path(dir, id)).map_err(|_| format!("There's no issue {id} in {dir}."))?;
+    Value::parse(&String::from_utf8_lossy(&bytes))
+        .as_ref()
+        .and_then(Issue::from_json)
+        .ok_or_else(|| format!("{id}.json isn't a valid issue (bad JSON, or a merge conflict?)."))
+}
+
+pub fn save(dir: &str, issue: &Issue) -> Result<(), String> {
+    let mut text = issue.to_json().pretty();
+    text.push('\n');
+    host::write_file(&issue_path(dir, &issue.id), text.as_bytes())
+}
+
+/// A new id no issue in `dir` has: `T-` and four base-36 characters.
+pub fn new_id(dir: &str) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    loop {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(host::now());
+        let mut n = hasher.finish();
+        let mut id = String::from("T-");
+        for _ in 0..4 {
+            id.push(DIGITS[(n % 36) as usize] as char);
+            n /= 36;
+        }
+        if host::read_file(&issue_path(dir, &id)).is_err() {
+            return id;
+        }
+    }
+}
+
+/// A short random name for an attached file.
+pub fn file_stamp() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(host::now());
+    format!("{}-{:04x}", host::now(), hasher.finish() & 0xffff)
+}
+
+// ---- Claims ---------------------------------------------------------------------------
+
+pub fn load_claims(place: &Place) -> BTreeMap<String, Claim> {
+    let Ok(bytes) = host::read_file(&format!("{}/{CLAIMS}", place.main_tasks())) else {
+        return BTreeMap::new();
+    };
+    let Some(Value::Object(map)) = Value::parse(&String::from_utf8_lossy(&bytes)) else {
+        return BTreeMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(id, v)| {
+            Some((
+                id,
+                Claim {
+                    thread: v.get("thread")?.as_str()?.to_owned(),
+                    at: v.get("at").and_then(Value::as_f64).unwrap_or(0.) as u64,
+                    finished: v.get("finished").and_then(Value::as_bool).unwrap_or(false),
+                },
+            ))
+        })
+        .collect()
+}
+
+pub fn save_claims(place: &Place, claims: &BTreeMap<String, Claim>) -> Result<(), String> {
+    let map = claims
+        .iter()
+        .map(|(id, c)| {
+            let mut m = BTreeMap::new();
+            m.insert("thread".to_owned(), Value::String(c.thread.clone()));
+            m.insert("at".to_owned(), Value::Number(c.at as f64));
+            if c.finished {
+                m.insert("finished".to_owned(), Value::Bool(true));
+            }
+            (id.clone(), Value::Object(m))
+        })
+        .collect();
+    let dir = place.main_tasks();
+    if host::read_file(&format!("{dir}/.gitignore")).is_err() {
+        host::write_file(&format!("{dir}/.gitignore"), GITIGNORE.as_bytes())?;
+    }
+    let mut text = Value::Object(map).pretty();
+    text.push('\n');
+    host::write_file(&format!("{dir}/{CLAIMS}"), text.as_bytes())
+}

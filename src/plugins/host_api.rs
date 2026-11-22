@@ -599,6 +599,34 @@ impl Host for HostState {
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)
     }
+
+    fn read_file(&mut self, path: String) -> Result<Vec<u8>, String> {
+        super::fs::read_file(self, &path)
+    }
+    fn watch(&mut self, path: String, on: bool) -> Result<(), String> {
+        super::fs::watch(self, &path, on)
+    }
+    fn write_file(&mut self, path: String, data: Vec<u8>) -> Result<(), String> {
+        super::fs::write_file(self, &path, &data)
+    }
+    fn copy_file(&mut self, src: String, dst: String) -> Result<(), String> {
+        super::fs::copy_file(self, &src, &dst)
+    }
+    fn remove_file(&mut self, path: String) -> Result<(), String> {
+        super::fs::remove_file(self, &path)
+    }
+    fn screenshot(&mut self, path: String, max_width: u32) -> Result<(), String> {
+        super::fs::screenshot(self, &path, max_width)
+    }
+    fn start_thread(&mut self, cwd: String, prompt: String) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.effects.push(Effect::StartThread {
+            id: id.clone(),
+            cwd: PathBuf::from(cwd),
+            prompt,
+        });
+        id
+    }
 }
 
 // ---- Conversions ---------------------------------------------------------------------

@@ -957,7 +957,12 @@ impl Thread {
                 .collect(),
             // The app's own `hal` commands that are safe to run unasked.
             settings: Some(crate::plugins::skill::session_settings()),
-            env: crate::instance::env(),
+            env: {
+                let mut env = crate::instance::env();
+                // So `hal call` can tell plugins which thread is calling.
+                env.push(("HAL_THREAD".into(), self.id.clone()));
+                env
+            },
         };
         let (session, events) = ClaudeSession::spawn(&config)?;
         self.process_cost = 0.;

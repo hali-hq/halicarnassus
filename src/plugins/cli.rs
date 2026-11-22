@@ -32,6 +32,8 @@ pub fn socket_path() -> PathBuf {
 struct Request {
     args: Vec<String>,
     cwd: PathBuf,
+    /// The app thread whose Claude ran `hal` (`HAL_THREAD`), if any.
+    thread: Option<String>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -88,7 +90,7 @@ pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(request) = rx.next().await {
             cx.spawn(async move |cx| {
-                let reply = run(&request.args, &request.cwd, cx).await;
+                let reply = run(&request.args, &request.cwd, request.thread, cx).await;
                 let _ = request.reply.send(reply);
             })
             .detach();
@@ -114,11 +116,13 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
                 })
                 .unwrap_or_default();
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
+            let thread = value["thread"].as_str().map(str::to_owned);
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx
                 .unbounded_send(Request {
                     args,
                     cwd,
+                    thread,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -171,13 +175,26 @@ hal: drive the running Halicarnassus app.
   hal grant <id> [capability]       allow a plugin a capability (default: process)
   hal revoke <id> [capability]      decline it (stops the plugin's processes)";
 
-async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut AsyncApp) -> Reply {
     let arg = |i: usize| args.get(i).map(String::as_str);
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, cx).await,
+        (Some("call"), Some(plugin)) => {
+            let Some(method) = arg(2) else {
+                return fail(format!("Usage: hal call {plugin} <method> [args…]"));
+            };
+            let caller = super::runtime::t::Caller {
+                thread,
+                cwd: cwd.display().to_string(),
+            };
+            cx.update(|cx| match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
+                Ok(out) => ok(out),
+                Err(err) => fail(err),
+            })
+        }
         (Some("restart"), _) => cx.update(|cx| match crate::handoff::restart(cx) {
             Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
             Err(err) => fail(err),
@@ -367,7 +384,9 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             let capability = arg(2).unwrap_or(crate::processes::CAPABILITY).to_owned();
             let allow = verb == "grant";
             cx.update(|cx| {
-                let known = cx.global::<PluginRegistry>().entries.iter().any(|e| e.id() == Some(id));
+                // Trusting a project's plugins names the project's folder.
+                let known = capability == super::manager::TRUST
+                    || cx.global::<PluginRegistry>().entries.iter().any(|e| e.id() == Some(id));
                 if !known {
                     return fail(format!("There's no plugin {id}. `hal status` lists them."));
                 }
@@ -382,7 +401,7 @@ async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
         (
             Some(
                 command @ ("new" | "customize" | "build" | "layout" | "mouse" | "run" | "screenshot" | "merge"
-                | "reset" | "grant" | "revoke" | "open"),
+                | "reset" | "grant" | "revoke" | "open" | "call"),
             ),
             None,
         ) => {
@@ -467,6 +486,8 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             "built-in, customized"
         } else if p.builtin {
             "built-in"
+        } else if p.source_dir.as_deref().is_some_and(|d| d.contains("/.halicarnassus/plugins/")) {
+            "project"
         } else {
             "user"
         }
@@ -611,7 +632,7 @@ async fn screenshot(path: &Path, cx: &mut AsyncApp) -> Reply {
         let Some(window) = cx.update(|cx| cx.windows().first().copied()) else {
             return fail("There's no Halicarnassus window to capture.");
         };
-        return match crate::dev::capture(window, path, cx) {
+        return match crate::dev::capture(window, path, 0, cx) {
             Ok(()) => ok(format!("Saved {}", path.display())),
             Err(err) => fail(err),
         };

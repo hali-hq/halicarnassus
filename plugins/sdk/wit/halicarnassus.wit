@@ -453,6 +453,10 @@ interface types {
         focus-changed(option<u64>),
         /// A plugin published a new catalog, or threads or panels changed.
         catalog-changed,
+        /// Something you `watch` changed: a file written, created or
+        /// removed, or anything inside a watched folder. Carries the watched
+        /// path. Checked about twice a second.
+        path-changed(string),
         /// The user changed a keybinding: re-read your keys (`keys-for`).
         keybindings-changed,
     }
@@ -549,8 +553,35 @@ interface types {
         viewers: list<viewer-info>,
         /// Sections you add to Settings. Their panels aren't offered to panes.
         settings: list<settings-info>,
+        /// Skills you teach Claude (see `skill-info`).
+        skills: list<skill-info>,
+        /// For a plugin loaded from a project (`<repo>/.halicarnassus/plugins/`):
+        /// work in every project, not only its own. Ignored for other plugins.
+        app-wide: bool,
         /// Keys you handle yourself (see `key-info`).
         keys: list<key-info>,
+    }
+
+    /// A skill your plugin teaches Claude. It's written into the app's
+    /// session-only Claude Code plugin as `halicarnassus:<name>`, so only
+    /// `description` is in a session's context until a conversation needs
+    /// the rest. Use it to teach your `call` methods (`hal call <id> …`).
+    /// New sessions see it; running ones pick it up when they restart.
+    record skill-info {
+        /// Lowercase letters, digits and dashes.
+        name: string,
+        /// When to use it, in a line or two (Claude decides from this alone).
+        description: string,
+        /// Markdown.
+        body: string,
+    }
+
+    /// Who ran `hal call` (see the `call` export).
+    record caller {
+        /// The app's thread whose Claude ran it, if any.
+        thread: option<string>,
+        /// The folder it ran in.
+        cwd: string,
     }
 
     // ---- App data ------------------------------------------------------------
@@ -1222,10 +1253,37 @@ interface host {
     /// `backdrop-blur` glass. For everyone; the Themes panel sets it.
     set-blur: func(radius: f32);
     file-close: func(handle: u32);
+
+    // ---- Small files: reading needs "read-files", writing "write-files" ---------
+
+    /// A whole file's bytes, up to 16 MB (use `file-open` for bigger ones).
+    read-file: func(path: string) -> result<list<u8>, string>;
+    /// Get `path-changed` when `path` (a file, or anything under a folder)
+    /// changes; `on: false` stops. Watches belong to your plugin id.
+    watch: func(path: string, on: bool) -> result<_, string>;
+    /// Replace a file's contents atomically (written beside it, then renamed
+    /// over it), creating missing folders.
+    write-file: func(path: string, data: list<u8>) -> result<_, string>;
+    /// Copy a file (also needs "read-files"), creating missing folders.
+    copy-file: func(src: string, dst: string) -> result<_, string>;
+    /// Delete a file, or an empty folder.
+    remove-file: func(path: string) -> result<_, string>;
+    /// Save the app window as a PNG at `path`, scaled to at most `max-width`
+    /// pixels wide (0: full size). Needs "write-files". The file is written
+    /// just after this call returns, once the window has drawn; `watch` it
+    /// to know when.
+    screenshot: func(path: string, max-width: u32) -> result<_, string>;
+
+    // ---- Starting work ----------------------------------------------------------
+
+    /// Start a thread in `cwd`'s project in the background (the window stays
+    /// where it is), send it `prompt` unless it's empty, and return its id.
+    /// Show it with `open(thread:<id>)`.
+    start-thread: func(cwd: string, prompt: string) -> string;
 }
 
 world plugin {
-    use types.{manifest, node, view-info, ui-event, host-event};
+    use types.{manifest, node, view-info, ui-event, host-event, caller};
     import host;
 
     export manifest: func() -> manifest;
@@ -1238,4 +1296,8 @@ world plugin {
     export handle: func(view: option<view-info>, event: ui-event);
     export on-host-event: func(event: host-event);
     export save-state: func() -> option<string>;
+    /// `hal call <your-id> <method> [args…]`: usually Claude, taught by your
+    /// skill. `Ok` text is printed for the caller; `Err` text too, and `hal`
+    /// exits non-zero.
+    export call: func(method: string, args: list<string>, caller: caller) -> result<string, string>;
 }

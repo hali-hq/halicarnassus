@@ -6,8 +6,25 @@
 # target/release (which bundle.sh rebuilds): its bundle is swapped, then it
 # restarts in place on the new build (`hal restart`). Conversations, turns in
 # progress and terminals keep running.
+#
+# It installs main from the main checkout only: the installed app is the
+# everyday one, and it keeps building its plugins from the source tree it was
+# installed from, so a worktree's copy would follow that branch (and break
+# when the worktree goes). Test branches on a separate instance (AGENTS.md).
+# `--force` installs from anywhere.
 set -eu
 cd "$(dirname "$0")/.."
+if [ "${1:-}" != "--force" ]; then
+    branch=$(git symbolic-ref --short -q HEAD || echo "a detached HEAD")
+    if [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
+        echo "This is a worktree ($PWD). Install from the main checkout, or pass --force." >&2
+        exit 1
+    fi
+    if [ "$branch" != "main" ]; then
+        echo "This checkout is on $branch, not main. Install main, or pass --force." >&2
+        exit 1
+    fi
+fi
 dest=/Applications/Halicarnassus.app
 dev="$PWD/target/release/Halicarnassus.app"
 ./scripts/bundle.sh

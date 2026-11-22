@@ -52,6 +52,65 @@ pub fn write(cx: &App) {
             eprintln!("[skill] couldn't write {}: {err}", path.display());
         }
     }
+    write_plugin_skills(&dir, cx);
+}
+
+/// Marks a skill folder as written from a plugin's manifest, so it's removed
+/// when the plugin stops declaring it.
+const FROM_PLUGIN: &str = ".from-plugin";
+
+/// Write the skills loaded plugins declare (`manifest.skills`) as
+/// `skills/<name>/SKILL.md`, and remove those no plugin declares any more.
+fn write_plugin_skills(dir: &Path, cx: &App) {
+    let skills_dir = dir.join("skills");
+    let hal = quote(&cli_path());
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for (manifest, root) in super::registry::loaded_manifests(cx) {
+        for skill in &manifest.skills {
+            let name: String = skill
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect();
+            if name.is_empty() || name == "ui-plugins" || wanted.iter().any(|(n, _)| *n == name) {
+                eprintln!("[skill] {}: skipping skill {:?} (empty or taken)", manifest.id, skill.name);
+                continue;
+            }
+            let scope = root.as_ref().map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
+            let description = format!("{scope}{}", skill.description.trim()).replace('\n', " ");
+            let markdown = format!(
+                "---\nname: {name}\ndescription: {}\n---\n\n<!-- From the {} plugin's manifest; the app \
+                 rewrites this file. -->\n\n`hal` here means `{hal}`. It talks to the running app: \
+                 `{hal} call {} <method> [args…]` runs this plugin's methods.\n\n{}\n",
+                serde_json::to_string(&description).unwrap_or_default(),
+                manifest.id,
+                manifest.id,
+                skill.body.trim(),
+            );
+            wanted.push((name, markdown));
+        }
+    }
+    for (name, markdown) in &wanted {
+        let folder = skills_dir.join(name);
+        let path = folder.join("SKILL.md");
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == *markdown) {
+            continue;
+        }
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join(FROM_PLUGIN), ""))
+            .and_then(|()| std::fs::write(&path, markdown));
+        if let Err(err) = written {
+            eprintln!("[skill] couldn't write {}: {err}", path.display());
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&skills_dir) else { return };
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if folder.join(FROM_PLUGIN).exists() && !wanted.iter().any(|(n, _)| *n == name) {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
 }
 
 fn manifest() -> String {
@@ -72,6 +131,8 @@ fn manifest() -> String {
 const PREAPPROVED: &[&str] = &[
     "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
     "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views", "mouse",
+    // Plugin methods: what a plugin's own skill tells Claude to run.
+    "call",
 ];
 
 /// Permission rules for this install's `hal`, written exactly as the skill
@@ -309,6 +370,37 @@ can open text files of any size and list folders:
   scrolling, the scrollbar and keys. `host::file_view_scroll(handle, line)` jumps to a line.
 - Handles belong to the plugin id (they survive hot reloads); `host::file_close` when done.
   `hal.files` (the Files panel) is the example.
+- Small files whole: `host::read_file(path)` (bytes, up to 16 MB).
+  `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
+  under the folder, changes (checked about twice a second).
+
+## Writing files, screenshots, starting threads
+
+With the "write-files" capability: `host::write_file(path, bytes)` (atomic, makes folders),
+`host::copy_file(src, dst)` (needs "read-files" too), `host::remove_file(path)`, and
+`host::screenshot(path, max_width)`, which saves the app window as a PNG just after the call
+returns (watch the path to know when). Paths are absolute. `host::start_thread(cwd, prompt)`
+starts a background thread, sends it the prompt and returns its id (`host::open` it to show it).
+
+## Teaching Claude a plugin: `call` and skills
+
+A plugin can be driven by Claude: implement `Plugin::call(method, args, caller)`, which
+`{hal} call <plugin-id> <method> [args…]` runs (`<plugin-id>` may be just its last part,
+`tasks` for `halicarnassus.tasks`). `caller` has the calling thread's id and folder; the `Ok`
+or `Err` text is printed for Claude. Declare a skill in the manifest with
+`.skill(name, description, body)` to teach the methods: the app writes it into every new
+session as `halicarnassus:<name>`, and only the description sits in context until it's used.
+Keep the description to when it applies.
+
+## Plugins in a project
+
+A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.
+The app asks once whether to trust a project's plugins, then builds and loads them like your
+own. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
+`[workspace]`; `.halicarnassus/sdk` is a link to the app's SDK that the app makes (and
+gitignores). They're scoped to that project: their panels, commands and `call` work only in
+threads inside it, unless the manifest says `.app_wide()`. The task tracker in the
+Halicarnassus repo (`.halicarnassus/plugins/tasks`) is the example.
 
 Rules:
 

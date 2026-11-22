@@ -1,0 +1,782 @@
+//! Tasks: a lightweight issue tracker kept in the repo, for you and Claude.
+//!
+//! The panel shows the active thread's repository (its main checkout, plus
+//! who has claimed what). Claude works through `hal call tasks …` (see
+//! `cli.rs`), taught by a skill this plugin declares. Data layout: `store.rs`.
+
+mod cli;
+mod store;
+
+use std::collections::BTreeMap;
+
+use hal_sdk::*;
+
+use crate::store::{Claim, Comment, Issue, Place, Status};
+
+const ID: &str = "halicarnassus.tasks";
+const FILTER: &str = "filter";
+const COMMENT: &str = "comment";
+const EDIT_TITLE: &str = "edit-title";
+const EDIT_DESC: &str = "edit-desc";
+const ROWS: &str = "rows";
+
+#[derive(Default)]
+struct Tasks {
+    /// The repository shown: from the active thread's folder.
+    place: Option<Place>,
+    /// Paths being watched for changes.
+    watched: Vec<String>,
+    issues: Vec<Issue>,
+    claims: BTreeMap<String, Claim>,
+    errors: Vec<String>,
+    /// Why nothing can be shown (e.g. waiting for file access).
+    blocked: Option<String>,
+    /// The shown checkout has a `.tasks/` folder (checked on reload).
+    has_tracker: bool,
+    filter: String,
+    selected: usize,
+    /// The issue open in the detail view.
+    open: Option<String>,
+    editing: bool,
+    edit_title: String,
+    edit_desc: String,
+    comment: String,
+    show_closed: bool,
+    /// Something to say at the bottom (last action's error).
+    notice: Option<String>,
+    /// An action that failed while the user was being asked for access:
+    /// run again once they answer (`plugins-changed`).
+    retry: Option<String>,
+}
+
+impl Tasks {
+    /// Follow the active thread's repository; reload if it changed.
+    fn sync_place(&mut self) {
+        let cwd = host::active_thread()
+            .and_then(|id| host::thread(&id))
+            .map(|t| t.cwd)
+            .or_else(|| host::projects().into_iter().next().map(|p| p.path));
+        let place = cwd.map(|cwd| store::locate(&cwd));
+        if place != self.place {
+            // The first time (after loading) keeps the issue a reload restored.
+            if self.place.is_some() {
+                self.open = None;
+            }
+            self.place = place;
+            self.editing = false;
+            self.selected = 0;
+            self.reload();
+        }
+    }
+
+    fn reload(&mut self) {
+        let Some(place) = self.place.clone() else {
+            self.issues.clear();
+            self.has_tracker = false;
+            return;
+        };
+        // The main checkout: worktrees' changes show once merged.
+        let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
+        // Also how we learn that file access isn't allowed (yet).
+        match host::read_folder(&shown.tasks()) {
+            Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
+                self.blocked = Some(err);
+                return;
+            }
+            result => {
+                self.blocked = None;
+                self.has_tracker = result.is_ok();
+            }
+        }
+        let (issues, errors) = store::load_all(&shown.tasks());
+        self.issues = issues;
+        self.errors = errors;
+        self.claims = store::load_claims(&shown);
+        let want = vec![shown.tasks()];
+        if want != self.watched {
+            for path in &self.watched {
+                let _ = host::watch(path, false);
+            }
+            // Watch the checkout's .tasks even before it exists: `init` makes it.
+            for path in &want {
+                let _ = host::watch(path, true);
+            }
+            self.watched = want;
+        }
+    }
+
+    fn shown(&self) -> Place {
+        let main = self.place.as_ref().map(|p| p.main.clone()).unwrap_or_default();
+        Place { checkout: main.clone(), main }
+    }
+
+    fn status_of(&self, issue: &Issue) -> Status {
+        cli::shown_status(issue, self.claims.get(&issue.id))
+    }
+
+    /// Issues in the list, in display order (grouped by status, then priority).
+    fn visible(&self) -> Vec<&Issue> {
+        let q = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&Issue> = self
+            .issues
+            .iter()
+            .filter(|i| self.show_closed || !self.status_of(i).closed())
+            .filter(|i| {
+                q.is_empty()
+                    || i.title.to_lowercase().contains(&q)
+                    || i.id.to_lowercase().contains(&q)
+                    || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
+            })
+            .collect();
+        rows.sort_by_key(|i| (self.status_of(i), if i.priority == 0 { 5 } else { i.priority }));
+        rows
+    }
+
+    fn issue(&self, id: &str) -> Option<&Issue> {
+        self.issues.iter().find(|i| i.id == id)
+    }
+
+    fn act(&mut self, result: Result<(), String>) {
+        self.notice = result.err();
+        self.reload();
+    }
+
+    fn create(&mut self) {
+        let title = self.filter.trim().to_owned();
+        if title.is_empty() {
+            self.notice = Some("Type a title in the box, then ⌘⏎ to create it.".into());
+            host::focus_input(FILTER);
+            return;
+        }
+        let dir = self.shown().tasks();
+        let issue = Issue::new(store::new_id(&dir), title);
+        let id = issue.id.clone();
+        let result = store::save(&dir, &issue);
+        if result.is_ok() {
+            self.filter.clear();
+            host::set_input_text(FILTER, "");
+            self.open = Some(id);
+        }
+        self.act(result);
+    }
+
+    fn update(&mut self, id: &str, f: impl FnOnce(&mut Issue)) {
+        let dir = self.shown().tasks();
+        let result = store::load(&dir, id).and_then(|mut issue| {
+            f(&mut issue);
+            issue.updated = host::now();
+            store::save(&dir, &issue)?;
+            if issue.status.closed() {
+                cli::unclaim(&self.shown(), id)?;
+            }
+            Ok(())
+        });
+        self.act(result);
+    }
+
+    fn post_comment(&mut self, id: &str, screenshot: bool) {
+        let text = self.comment.trim().to_owned();
+        if text.is_empty() && !screenshot {
+            return;
+        }
+        let place = self.shown();
+        let files = match cli::attach(&place, id, screenshot, &[]) {
+            Ok(files) => files,
+            Err(err) => {
+                self.notice = Some(err);
+                return;
+            }
+        };
+        self.comment.clear();
+        host::set_input_text(COMMENT, "");
+        self.update(id, |issue| {
+            issue.comments.push(Comment { at: host::now(), by: "you".into(), text, files })
+        });
+    }
+
+    /// Start a thread on the issue, claimed for it, and show it.
+    fn start(&mut self, id: &str) {
+        let Some(issue) = self.issue(id).cloned() else { return };
+        let place = self.shown();
+        let prompt = format!(
+            "Work on task {}: {}. Start with `hal call tasks show {}` (the halicarnassus:tasks skill \
+             explains the tracker), and finish with `hal call tasks done`.",
+            issue.id, issue.title, issue.id
+        );
+        let thread = host::start_thread(&place.main, &prompt);
+        let mut issue = issue;
+        let result = cli::claim(&place, &mut issue, &thread);
+        host::open(&Ref::thread(thread).to_string(), Placement::Auto);
+        self.act(result);
+    }
+
+    // ---- Rendering --------------------------------------------------------------------
+
+    fn list_view(&mut self) -> El {
+        let count = self.visible().len();
+        self.selected = self.selected.min(count.saturating_sub(1));
+        let rows = self.visible();
+        let mut body = div().id(ROWS).flex_col().scroll_y().flex_1().min_h_0().pb(8.);
+        let mut last: Option<Status> = None;
+        for (ix, issue) in rows.iter().enumerate() {
+            let status = self.status_of(issue);
+            if last != Some(status) {
+                let count = rows.iter().filter(|i| self.status_of(i) == status).count();
+                body = body.child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(12.)
+                        .pt(10.)
+                        .pb(4.)
+                        .child(status_dot(status))
+                        .child(text(status.title()).text_xs().semibold().text_color("text-muted"))
+                        .child(text(count.to_string()).text_xs().text_color("text-faint")),
+                );
+                last = Some(status);
+            }
+            body = body.child(self.row(issue, ix == self.selected));
+        }
+        if rows.is_empty() {
+            let hint = if self.issues.is_empty() {
+                "No issues yet. Type a title above and press ⌘⏎."
+            } else {
+                "Nothing matches."
+            };
+            body = body.child(text(hint).text_sm().text_color("text-faint").p(16.));
+        }
+        div()
+            .flex_col()
+            .size_full()
+            .child(self.toolbar())
+            .child(body)
+            .child(self.footer())
+    }
+
+    fn toolbar(&self) -> El {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .p(8.)
+            .border_b(1.)
+            .border_color("border")
+            .child(
+                div().flex_1().min_w_0().child(
+                    text_input(FILTER, "Filter, or type a title and ⌘⏎ to create")
+                        .intercept(&["up", "down", "enter", "cmd-enter", "escape"])
+                        .max_lines(1),
+                ),
+            )
+            .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
+            .child(
+                icon_button(if self.show_closed { "archive" } else { "unarchive" })
+                    .tooltip(if self.show_closed { "Hide done and canceled" } else { "Show done and canceled" })
+                    .on_click("toggle-closed"),
+            )
+    }
+
+    fn row(&self, issue: &Issue, selected: bool) -> El {
+        let mut row = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(12.)
+            .py(5.)
+            .mx(4.)
+            .rounded(6.)
+            .cursor_pointer()
+            .on_click(format!("open:{}", issue.id))
+            .hover(|h| h.bg("surface-hover"))
+            .child(priority_icon(issue.priority))
+            .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint").flex_none())
+            .child(text(issue.title.clone()).text_sm().truncate().flex_1().min_w_0());
+        for label in issue.labels.iter().take(2) {
+            row = row.child(chip(label));
+        }
+        if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
+            let (color, tip) = if claim.finished {
+                ("success", "Done on its branch: shows as done once merged")
+            } else {
+                ("accent", "Claimed by a thread")
+            };
+            row = row.child(icon("bot").text_color(color).tooltip(tip));
+        }
+        if !issue.comments.is_empty() {
+            row = row.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(2.)
+                    .child(icon("message").text_color("text-faint"))
+                    .child(text(issue.comments.len().to_string()).text_xs().text_color("text-faint")),
+            );
+        }
+        row.when(selected, |r| r.bg("selection"))
+    }
+
+    fn footer(&self) -> El {
+        let place = self.place.as_ref();
+        let mut out = div()
+            .flex_col()
+            .gap(4.)
+            .px(12.)
+            .py(6.)
+            .border_t(1.)
+            .border_color("border");
+        if let Some(notice) = &self.notice {
+            out = out.child(text(notice.clone()).text_xs().text_color("danger"));
+        }
+        for e in &self.errors {
+            out = out.child(text(e.clone()).text_xs().text_color("warning"));
+        }
+        let mut line = div().flex_row().items_center().gap(6.);
+        if let Some(place) = place {
+            line = line.child(
+                text(format!("{}/.tasks", place.main.rsplit('/').next().unwrap_or(&place.main)))
+                    .text_xs()
+                    .text_color("text-faint")
+                    .tooltip(place.main.clone()),
+            );
+            if place.is_worktree() {
+                line = line.child(
+                    text("· this thread's worktree shows here once merged")
+                        .text_xs()
+                        .text_color("text-faint"),
+                );
+            }
+        }
+        out.child(line)
+    }
+
+    fn detail_view(&self, id: &str) -> El {
+        let Some(issue) = self.issue(id) else {
+            return div()
+                .p(16.)
+                .flex_col()
+                .gap(8.)
+                .child(text(format!("{id} is gone (deleted, or not on this branch).")).text_sm())
+                .child(button("Back").on_click("back"));
+        };
+        let status = self.status_of(issue);
+        let tasks_dir = self.shown().tasks();
+        let header = div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .p(8.)
+            .border_b(1.)
+            .border_color("border")
+            .child(ghost_button("‹ All issues").on_click("back"))
+            .child(text(issue.id.clone()).text_xs().mono().text_color("text-faint"))
+            .child(div().flex_1())
+            .child(
+                ghost_button("Start in a new thread")
+                    .tooltip("Opens a thread that works on this issue, claimed for it")
+                    .on_click(format!("start:{}", issue.id)),
+            )
+            .child(icon_button("pencil").tooltip("Edit").on_click("edit"));
+
+        let mut body = div().id("detail").flex_col().gap(12.).p(14.).scroll_y().flex_1().min_h_0();
+        if self.editing {
+            body = body
+                .child(text_input(EDIT_TITLE, "Title").max_lines(2))
+                .child(text_input(EDIT_DESC, "Description (markdown)").max_lines(16))
+                .child(
+                    div()
+                        .flex_row()
+                        .gap(6.)
+                        .child(primary_button("Save").on_click("save"))
+                        .child(button("Cancel").on_click("cancel-edit")),
+                );
+        } else {
+            body = body.child(sel_text(issue.title.clone()).text_lg().semibold());
+        }
+
+        // Status and priority pickers.
+        let mut statuses = div().flex_row().flex_wrap().gap(4.);
+        for s in Status::ALL {
+            statuses = statuses.child(pick(s.title(), s == status, format!("status:{}", s.key())));
+        }
+        let mut priorities = div().flex_row().flex_wrap().gap(4.);
+        for p in [1u8, 2, 3, 4, 0] {
+            priorities = priorities.child(pick(store::priority_title(p), p == issue.priority, format!("priority:{p}")));
+        }
+        body = body.child(statuses).child(priorities);
+
+        let mut meta = div().flex_row().flex_wrap().items_center().gap(6.);
+        for label in &issue.labels {
+            meta = meta.child(chip(label));
+        }
+        meta = meta.child(
+            text(format!("Created {} · updated {}", cli::date(issue.created), cli::date(issue.updated)))
+                .text_xs()
+                .text_color("text-faint"),
+        );
+        body = body.child(meta);
+        if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
+            let title = host::thread(&claim.thread)
+                .and_then(|t| t.title)
+                .unwrap_or_else(|| "a thread".into());
+            body = body.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(icon("bot").text_color("accent"))
+                    .child(
+                        text(if claim.finished {
+                            format!("Done on its branch by “{title}”: shows as done once merged")
+                        } else {
+                            format!("Claimed by “{title}”")
+                        })
+                        .text_sm(),
+                    )
+                    .child(ghost_button("Open").on_click(format!("thread:{}", claim.thread)))
+                    .child(ghost_button("Unclaim").on_click(format!("unclaim:{}", issue.id))),
+            );
+        }
+        if !self.editing && !issue.description.trim().is_empty() {
+            body = body.child(markdown(issue.description.clone()));
+        }
+
+        body = body.child(text("Activity").text_xs().semibold().text_color("text-muted").pt(6.));
+        for c in &issue.comments {
+            body = body.child(comment_view(c, &tasks_dir));
+        }
+        body = body.child(
+            div()
+                .flex_col()
+                .gap(6.)
+                .child(text_input(COMMENT, "Leave a comment… (⏎ to post)"))
+                .child(
+                    div()
+                        .flex_row()
+                        .gap(6.)
+                        .child(button("Comment").on_click(format!("comment:{}", issue.id)))
+                        .child(
+                            ghost_button("Comment with a screenshot")
+                                .tooltip("Attaches a picture of the app window as it is now")
+                                .on_click(format!("screenshot:{}", issue.id)),
+                        ),
+                ),
+        );
+        div()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .child(body)
+            .when_some(self.notice.clone(), |el, n| {
+                el.child(text(n).text_xs().text_color("danger").px(12.).py(6.))
+            })
+    }
+
+    fn empty_view(&self) -> El {
+        let mut out = div().flex_col().gap(10.).p(16.);
+        if let Some(blocked) = &self.blocked {
+            return out
+                .child(text("Tasks needs to read and write files in your projects.").text_sm())
+                .child(text(blocked.clone()).text_xs().text_color("text-faint"));
+        }
+        let Some(place) = &self.place else {
+            return out.child(text("Open a thread in a project to see its tasks.").text_sm());
+        };
+        out = out
+            .child(text(format!("{} has no task tracker yet.", place.main)).text_sm())
+            .child(
+                text("Issues are kept in .tasks/, one JSON file each, committed with the code.")
+                    .text_xs()
+                    .text_color("text-faint"),
+            )
+            .child(primary_button("Start tracking tasks here").on_click("init"));
+        out.when_some(self.notice.clone(), |el, n| el.child(text(n).text_xs().text_color("danger")))
+    }
+}
+
+fn status_dot(status: Status) -> El {
+    let color = match status {
+        Status::InProgress => "warning",
+        Status::Todo => "text-muted",
+        Status::Backlog => "text-faint",
+        Status::Done => "success",
+        Status::Canceled => "text-faint",
+    };
+    div().size(8.).rounded_full().bg(color)
+}
+
+fn priority_icon(p: u8) -> El {
+    let (label, color) = match p {
+        1 => ("!!", "danger"),
+        2 => ("▲", "warning"),
+        3 => ("■", "text-muted"),
+        4 => ("▼", "text-faint"),
+        _ => ("·", "text-faint"),
+    };
+    text(label)
+        .text_xs()
+        .bold()
+        .text_color(color)
+        .w(14.)
+        .flex_none()
+        .tooltip(store::priority_title(p))
+}
+
+fn chip(label: &str) -> El {
+    text(label.to_owned())
+        .text_xs()
+        .px(6.)
+        .py(1.)
+        .rounded_full()
+        .bg("surface-raised")
+        .text_color("text-muted")
+        .flex_none()
+}
+
+fn pick(label: &str, on: bool, action: String) -> El {
+    text(label.to_owned())
+        .text_xs()
+        .px(8.)
+        .py(3.)
+        .rounded_full()
+        .border_1()
+        .border_color(if on { "accent" } else { "border" })
+        .when(on, |el| el.bg("accent-soft"))
+        .cursor_pointer()
+        .hover(|h| h.bg("surface-hover"))
+        .on_click(action)
+}
+
+fn comment_view(c: &Comment, tasks_dir: &str) -> El {
+    let who = if c.by == "you" {
+        "You".to_owned()
+    } else if let Some(id) = c.by.strip_prefix("thread:") {
+        host::thread(id).and_then(|t| t.title).map_or_else(|| "A thread".to_owned(), |t| format!("“{t}”"))
+    } else {
+        c.by.clone()
+    };
+    let mut out = div()
+        .flex_col()
+        .gap(6.)
+        .p(10.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .child(
+            div()
+                .flex_row()
+                .gap(6.)
+                .child(text(who).text_xs().semibold())
+                .child(text(cli::date_time(c.at)).text_xs().text_color("text-faint")),
+        );
+    if !c.text.is_empty() {
+        out = out.child(markdown(c.text.clone()));
+    }
+    for f in &c.files {
+        let path = format!("{tasks_dir}/{f}");
+        out = out.child(
+            div()
+                .rounded(6.)
+                .overflow_hidden()
+                .border_1()
+                .border_color("border")
+                .max_w(640.)
+                .cursor_pointer()
+                .on_click(format!("file:{path}"))
+                .tooltip("Open")
+                .child(image(path)),
+        );
+    }
+    out
+}
+
+impl Plugin for Tasks {
+    fn manifest(&self) -> Manifest {
+        manifest(ID, "Tasks")
+            .description("Issues kept in the repo (.tasks/), for you and Claude")
+            .panel("tasks", "Tasks")
+            .command("open", "Tasks: Open", Some("cmd-shift-i"))
+            .capability("read-files")
+            .capability("write-files")
+            .skill("tasks", cli::SKILL_DESCRIPTION, cli::SKILL)
+            .app_wide()
+            .build()
+    }
+
+    fn init(&mut self, previous: Option<String>) {
+        if let Some(open) = previous.filter(|p| !p.is_empty()) {
+            self.open = Some(open);
+        }
+    }
+
+    fn save_state(&self) -> Option<String> {
+        self.open.clone()
+    }
+
+    fn render(&mut self, _view: &ViewInfo) -> El {
+        if self.place.is_none() {
+            self.sync_place();
+        }
+        if self.blocked.is_some() || !self.has_tracker {
+            return self.empty_view();
+        }
+        match self.open.clone() {
+            Some(id) => self.detail_view(&id),
+            None => self.list_view(),
+        }
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::Command(c) if c == "open" => {
+                host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
+                host::focus_input(FILTER);
+            }
+            UiEvent::InputChanged(s) => match s.id.as_str() {
+                FILTER => {
+                    self.filter = s.text;
+                    self.selected = 0;
+                }
+                COMMENT => self.comment = s.text,
+                EDIT_TITLE => self.edit_title = s.text,
+                EDIT_DESC => self.edit_desc = s.text,
+                _ => {}
+            },
+            UiEvent::InputSubmit(s) if s.id == COMMENT => {
+                self.comment = s.text;
+                if let Some(id) = self.open.clone() {
+                    self.post_comment(&id, false);
+                }
+            }
+            UiEvent::InputKey((_, key)) => {
+                let count = self.visible().len();
+                match key.as_str() {
+                    "up" => self.selected = self.selected.saturating_sub(1),
+                    "down" => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
+                    "enter" => {
+                        let id = self.visible().get(self.selected).map(|i| i.id.clone());
+                        if id.is_some() {
+                            self.open = id;
+                        } else {
+                            self.create();
+                        }
+                    }
+                    "cmd-enter" => self.create(),
+                    "escape" => {
+                        self.filter.clear();
+                        host::set_input_text(FILTER, "");
+                    }
+                    _ => {}
+                }
+                host::scroll_to_child(ROWS, self.selected as u32);
+            }
+            UiEvent::Action(a) => self.action(&a),
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::ActiveThreadChanged(_) => self.sync_place(),
+            HostEvent::PluginsChanged => {
+                // Perhaps the user just answered an access prompt.
+                if let Some(action) = self.retry.take() {
+                    self.notice = None;
+                    self.action(&action);
+                }
+                self.reload();
+            }
+            HostEvent::PathChanged(_) => self.reload(),
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        let result = cli::run(method, args, caller);
+        self.reload();
+        result
+    }
+}
+
+impl Tasks {
+    fn action(&mut self, a: &str) {
+        self.run_action(a);
+        // Asked for access mid-action: say so plainly, and retry when answered.
+        if self.notice.as_deref().is_some_and(|n| n.contains("Waiting for the user")) {
+            self.notice = Some("Allow Tasks to read and write files in the prompt; it carries on by itself.".into());
+            self.retry = Some(a.to_owned());
+        }
+    }
+
+    fn run_action(&mut self, a: &str) {
+        let (verb, arg) = a.split_once(':').unwrap_or((a, ""));
+        let open = self.open.clone().unwrap_or_default();
+        match verb {
+            "init" => {
+                let result = store::init(&self.shown());
+                self.act(result);
+            }
+            "create" => self.create(),
+            "toggle-closed" => self.show_closed = !self.show_closed,
+            "open" => {
+                self.open = Some(arg.to_owned());
+                self.editing = false;
+                self.notice = None;
+            }
+            "back" => {
+                self.open = None;
+                self.editing = false;
+                self.notice = None;
+                host::focus_input(FILTER);
+            }
+            "edit" => {
+                if let Some((title, desc)) = self.issue(&open).map(|i| (i.title.clone(), i.description.clone())) {
+                    self.edit_title = title;
+                    self.edit_desc = desc;
+                    host::set_input_text(EDIT_TITLE, &self.edit_title);
+                    host::set_input_text(EDIT_DESC, &self.edit_desc);
+                    self.editing = true;
+                    host::focus_input(EDIT_TITLE);
+                }
+            }
+            "cancel-edit" => self.editing = false,
+            "save" => {
+                let (title, desc) = (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
+                self.editing = false;
+                self.update(&open, |i| {
+                    if !title.is_empty() {
+                        i.title = title;
+                    }
+                    i.description = desc;
+                });
+            }
+            "status" => {
+                if let Some(status) = Status::parse(arg) {
+                    // Picking "In progress" doesn't claim; leaving it clears a claim.
+                    if status != Status::InProgress {
+                        let _ = cli::unclaim(&self.shown(), &open);
+                    }
+                    self.update(&open, |i| i.status = status);
+                }
+            }
+            "priority" => {
+                if let Ok(p) = arg.parse::<u8>() {
+                    self.update(&open, |i| i.priority = p.min(4));
+                }
+            }
+            "comment" => self.post_comment(arg, false),
+            "screenshot" => self.post_comment(arg, true),
+            "start" => self.start(arg),
+            "unclaim" => {
+                let result = cli::unclaim(&self.shown(), arg);
+                self.act(result);
+            }
+            "thread" => host::open(&Ref::thread(arg).to_string(), Placement::Auto),
+            "file" => host::open(&Ref::file(arg).to_string(), Placement::Beside),
+            _ => {}
+        }
+    }
+}
+
+export_plugin!(Tasks);

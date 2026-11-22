@@ -120,6 +120,14 @@ pub trait Plugin: Default + 'static {
     fn save_state(&self) -> Option<String> {
         None
     }
+
+    /// `hal call <your-id> <method> [args…]`, usually run by Claude after
+    /// reading your [`ManifestBuilder::skill`]. Return the text to print:
+    /// `Ok` for success, `Err` and `hal` exits non-zero.
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        let _ = (args, caller);
+        Err(format!("This plugin has no method \"{method}\"."))
+    }
 }
 
 /// Export a [`Plugin`] type as this component's implementation.
@@ -150,6 +158,9 @@ macro_rules! export_plugin {
             }
             fn save_state() -> Option<String> {
                 $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::save_state(p))
+            }
+            fn call(method: String, args: Vec<String>, caller: $crate::Caller) -> Result<String, String> {
+                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::call(p, &method, args, &caller))
             }
         }
 
@@ -193,6 +204,8 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
         capabilities: Vec::new(),
         viewers: Vec::new(),
         settings: Vec::new(),
+        skills: Vec::new(),
+        app_wide: false,
         keys: Vec::new(),
     })
 }
@@ -309,12 +322,32 @@ impl ManifestBuilder {
     }
     /// Ask for a power beyond the sandbox. The user approves it once for
     /// your plugin. Known: `"process"` (run programs and terminals, see
-    /// [`process`]) and `"read-files"` (open text files of any size with
-    /// `host::file_open` and show them with [`file_view`]).
+    /// [`process`]), `"read-files"` (open text files of any size with
+    /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
+    /// `read_folder`, `watch`) and `"write-files"` (`host::write_file`,
+    /// `copy_file`, `remove_file`, `screenshot`).
     pub fn capability(mut self, capability: &str) -> Self {
         if !self.0.capabilities.iter().any(|c| c == capability) {
             self.0.capabilities.push(capability.into());
         }
+        self
+    }
+    /// Teach Claude something, usually your [`Plugin::call`] methods: the
+    /// skill `halicarnassus:<name>` in every new session. Only `description`
+    /// (say when to use it) is in context until Claude reads `body`
+    /// (markdown).
+    pub fn skill(mut self, name: &str, description: &str, body: &str) -> Self {
+        self.0.skills.push(SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            body: body.into(),
+        });
+        self
+    }
+    /// For a plugin in a project's `.halicarnassus/plugins/`: work in every
+    /// project, not only that one.
+    pub fn app_wide(mut self) -> Self {
+        self.0.app_wide = true;
         self
     }
     pub fn build(self) -> Manifest {

@@ -1,0 +1,22 @@
+[package]
+name = "tasks"
+description = "A lightweight issue tracker kept in the repo (.tasks/), for you and Claude"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# `.halicarnassus/sdk` is a link to the app's plugin SDK, made by the app (and gitignored).
+hal-sdk = { path = "../../sdk" }
+
+# Its own workspace, not the repo's.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+codegen-units = 16
+debug = false
+strip = true
