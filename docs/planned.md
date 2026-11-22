@@ -22,9 +22,9 @@ Owner: thread "Threads API build plan", worktree `.claude/worktrees/threads-api`
 ## Next
 
 ### Move planned.md into the task tracker
-The tracker (`.halicarnassus/plugins/tasks`, issues in `.tasks/`) is merged and has its first
-issues. What's left of the plan: move this file's items into `.tasks/` (`hal call tasks create`)
-and point AGENTS.md's "Plans" section at the tracker, keeping `docs/history/` as it is. Also
+The tracker (`.halicarnassus/plugins/tasks`, issues in `.tasks/`) is merged, and AGENTS.md now
+files new work there. What's left: move this file's items into `.tasks/` (`hal call tasks
+create`), then delete this file and its mention in AGENTS.md. Also
 open: comments are signed `you` or `thread:<id>`, which mean nothing on another machine;
 record the person (git `user.name`) and the thread's title.
 
