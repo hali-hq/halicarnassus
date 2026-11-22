@@ -27,6 +27,20 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_KEYS_LEN: usize = 80;
 const MAX_STROKES: usize = 4;
 
+/// The key context of the window's root element. Global plugin commands are
+/// bound in it rather than in no context, which GPUI ranks as deep as the
+/// focused element: so a command a plugin scoped to its views (bound in its
+/// views' context, deeper than the root) wins over a global one with the
+/// same keys while one of those views has the keyboard.
+pub const ROOT_CONTEXT: &str = "Halicarnassus";
+
+/// The key context entry naming a plugin's views: `plugin == <this>`. GPUI
+/// context names allow only letters, digits, `_` and `-`, so the id's other
+/// characters (its dots) become `_`.
+pub fn plugin_context(plugin: &str) -> String {
+    plugin.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
 /// Write keys the host's way ("shift-cmd-K" → "cmd-shift-k"); `None` if any
 /// keystroke doesn't parse. Chords keep their spaces.
 pub fn normalize(keys: &str) -> Option<String> {

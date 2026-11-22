@@ -60,6 +60,7 @@ impl Keybindings {
             }
         }
         let all = host::keybindings();
+        let scoped = host::scoped_commands();
         let query = self.filter.trim().to_lowercase();
         let shown: Vec<&Keybinding> = all
             .iter()
@@ -115,11 +116,12 @@ impl Keybindings {
                     .flex_col()
                     .pt(6.)
                     .child(text(owner).text_xs().semibold().text_color("text-faint").pb(4.))
-                    .children(list.into_iter().map(|b| self.row(b)))
+                    .children(list.into_iter().map(|b| self.row(b, scoped.contains(&b.id))))
             }))
     }
 
-    fn row(&self, b: &Keybinding) -> El {
+    /// One binding; `scoped`: it works only in its plugin's panes.
+    fn row(&self, b: &Keybinding, scoped: bool) -> El {
         let recording = self.recording.as_ref().filter(|r| r.id == b.id);
         let highlighted = self.highlight.as_deref() == Some(b.id.as_str());
         let changed = b.keys != b.defaults;
@@ -160,14 +162,7 @@ impl Keybindings {
                     .py(5.)
                     .rounded(8.)
                     .hover(|d| d.bg("surface-hover"))
-                    .child(
-                        text(b.title.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(if highlighted { "accent" } else { "text" }),
-                    )
+                    .child(title(b, highlighted, scoped))
                     .child(div().flex_row().flex_wrap().gap(4.).children(chips))
                     .when_some(recording, |d, r| {
                         d.child(
@@ -332,9 +327,14 @@ impl Keybindings {
             return;
         }
         let keys = r.strokes.join(" ");
+        // Only bindings in the same place clash: a command scoped to its
+        // plugin's panes wins there over a global one with the same keys.
+        let scoped = host::scoped_commands();
+        let scope = |id: &str| scoped.iter().any(|s| s == id).then(|| id.split('/').next().unwrap_or_default().to_owned());
+        let mine = scope(&r.id);
         let with: Vec<(String, String)> = host::keybindings()
             .into_iter()
-            .filter(|b| b.id != r.id && b.keys.contains(&keys))
+            .filter(|b| b.id != r.id && b.keys.contains(&keys) && scope(&b.id) == mine)
             .map(|b| (b.id, format!("{} ({})", b.title, b.owner)))
             .collect();
         if with.is_empty() {
@@ -360,4 +360,30 @@ impl Keybindings {
 
 fn find(id: &str) -> Option<Keybinding> {
     host::keybindings().into_iter().find(|b| b.id == id)
+}
+
+/// A binding's title, and where it works if only in its plugin's panes.
+fn title(b: &Keybinding, highlighted: bool, scoped: bool) -> El {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .child(
+            text(b.title.clone())
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(if highlighted { "accent" } else { "text" }),
+        )
+        .when(scoped, |d| {
+            d.child(
+                text(format!("in {} panes", b.owner))
+                    .flex_none()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .tooltip("Works only while one of its panes has the keyboard, where it wins over the same keys elsewhere"),
+            )
+        })
 }

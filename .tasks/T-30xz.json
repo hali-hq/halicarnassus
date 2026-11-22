@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795390845,
+  "description": "Commands can now belong to their plugin's panes (`host::scope_commands` in `init`): their keys work only while one of the plugin's views has the keyboard, and win there over the same keys elsewhere. The viewer uses it (⌘L Go to line, ⌘F Find…).\n\nThe user wants every plugin/pane to have its own shortcuts. Go through the other built-in plugins (Files, Tasks, Terminal, Conversation, Composer, Settings, layouts…) and scope the commands that are about what their pane shows, so they stop working (and stop taking keys) everywhere else. Keep app-wide ones (toggle a panel, new thread, ⌘K) global.\n\nAlso worth a look: the Shortcut helper (`hal.key-helper`) could show a pane's own keys first when that pane has the keyboard.",
+  "id": "T-30xz",
+  "labels": [
+    "plugins",
+    "keys"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Scope pane-specific commands in the other built-in plugins",
+  "updated": 1795390845
+}
