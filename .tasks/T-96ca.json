@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795372456,
+      "by": "Paulius Imbrasas",
+      "text": "Merged in 1fcc3b7 (branch layout-presets). Layout: Equalize pane sizes (cmd-ctrl-=) gives panes in a row the same room, counting nested panes and leaving the sidebar's width alone. Also Pane: Flip split (side by side ↔ stacked; no default key). plugins/layouts/src/tiling.rs.",
+      "thread": "Next-task triage"
+    }
+  ],
   "created": 1795310496,
   "description": "Commands to equalize pane sizes, plus other ways of fitting panes.",
   "id": "T-96ca",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Tiling commands: equalize sizes and other fitting algorithms",
-  "updated": 1795318980
+  "updated": 1795372456
 }

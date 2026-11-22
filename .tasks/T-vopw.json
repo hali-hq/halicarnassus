@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795372461,
+  "description": "Found while building the layout presets (T-743r). When a layout mounts `panel:hal.terminal/terminal` in a pane (e.g. a preset), the tabbed panel doesn't start a shell: its views-changed auto-start doesn't fire. The \"Conversation with a terminal below\" preset works around it by running `hal.terminal/new-terminal` and routing that terminal into the bottom pane (`awaiting_terminal` in plugins/layouts/src/tiling.rs). Fix the auto-start in plugins/terminal so a mounted panel always has a shell, then the workaround can go.",
+  "id": "T-vopw",
+  "labels": [
+    "terminal"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Tabbed Terminal panel doesn't start a shell when a layout mounts it",
+  "updated": 1795372461
+}
