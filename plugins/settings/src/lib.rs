@@ -257,7 +257,8 @@ impl Settings {
                             .border_1()
                             .border_color("border-strong")
                             .text_sm()
-                            .child(icon("search").size(13.).text_color("text-faint"))
+                            // Up 2px: centred on the text's capitals, not its line box.
+                            .child(icon("search").size(13.).text_color("text-faint").mb(4.))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     text_input(SEARCH_INPUT, "Search settings")

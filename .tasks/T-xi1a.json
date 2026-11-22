@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320573,
+      "by": "Paulius Imbrasas",
+      "text": "The search icon sat about 2px below the text's capitals: the input centres its line box by font metrics, so the caps ride high. The icon is now nudged up 2px (mb(4.)) in both Settings fields, the section search (plugins/settings/src/lib.rs) and the Keybindings filter (plugins/settings/src/keys.rs). Other plugins' search fields (files, palette) have the same small offset and were left alone.",
+      "thread": "Small UI tasks: composer, settings, palette"
+    }
+  ],
   "created": 1795310496,
   "description": "",
   "id": "T-xi1a",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "Settings: search field isn't aligned with its icon",
-  "updated": 1795318980
+  "updated": 1795320573
 }

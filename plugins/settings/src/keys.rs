@@ -103,7 +103,8 @@ impl Keybindings {
                     .border_1()
                     .border_color("border-strong")
                     .text_sm()
-                    .child(icon("search").size(13.).text_color("text-faint"))
+                    // Up 2px: centred on the text's capitals, not its line box.
+                    .child(icon("search").size(13.).text_color("text-faint").mb(4.))
                     .child(div().flex_1().min_w_0().child(text_input(FILTER_INPUT, "Filter shortcuts").max_lines(1))),
             )
             .when_some(self.error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
