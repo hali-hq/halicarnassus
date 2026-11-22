@@ -13,7 +13,7 @@ mod send_message_hook;
 use std::{
     io::{BufRead as _, BufReader, Write as _},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -53,6 +53,17 @@ fn main() -> ExitCode {
 /// replied. A wait on a thread (`thread wait`, `--wait`) that loses the app
 /// (it restarted in place) waits again once it's back.
 pub fn ask(args: &[String]) -> Result<(bool, String), String> {
+    // An explicit data dir names an instance (a test one, usually), so it wins
+    // over the `HAL_SOCKET` a thread inherits from the app it runs in.
+    let socket = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
+        (None, Some(socket)) => PathBuf::from(socket),
+        _ => locations::socket_path(&locations::data_dir()),
+    };
+    ask_at(&socket, args)
+}
+
+/// [`ask`] the app listening on `socket`.
+fn ask_at(socket: &Path, args: &[String]) -> Result<(bool, String), String> {
     let mut request = args.to_vec();
     // The wait in progress: its thread, its deadline (`None`: no limit), and
     // what the command had said before it (the reply starts with that).
@@ -60,7 +71,7 @@ pub fn ask(args: &[String]) -> Result<(bool, String), String> {
     // When the app went away, while we try to reach it again.
     let mut lost: Option<(Instant, String)> = None;
     loop {
-        let why = match exchange(&request) {
+        let why = match exchange(socket, &request) {
             Exchange::Replied { ok, output } => {
                 let before = waiting.as_ref().filter(|_| request != args).map(|(_, _, before)| before.as_str());
                 return Ok(match before {
@@ -112,14 +123,8 @@ enum Exchange {
     Unreachable(String),
 }
 
-fn exchange(args: &[String]) -> Exchange {
-    // An explicit data dir names an instance (a test one, usually), so it wins
-    // over the `HAL_SOCKET` a thread inherits from the app it runs in.
-    let socket = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HAL_SOCKET")) {
-        (None, Some(socket)) => PathBuf::from(socket),
-        _ => locations::socket_path(&locations::data_dir()),
-    };
-    let mut stream = match UnixStream::connect(&socket) {
+fn exchange(socket: &Path, args: &[String]) -> Exchange {
+    let mut stream = match UnixStream::connect(socket) {
         Ok(stream) => stream,
         Err(err) => {
             return Exchange::Unreachable(format!(
@@ -157,4 +162,74 @@ fn exchange(args: &[String]) -> Exchange {
         return Exchange::Replied { ok: reply["ok"].as_bool().unwrap_or(false), output };
     }
     Exchange::Dropped { waiting, why: "it closed the connection without replying".to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ask_at;
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        os::unix::net::{UnixListener, UnixStream},
+        path::PathBuf,
+    };
+
+    /// A socket path of its own for each test.
+    fn socket(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("hal-test-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Accept one connection on `listener` and return its request's args.
+    fn accept(listener: &UnixListener) -> (UnixStream, Vec<String>) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let args = request["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_owned()).collect();
+        (stream, args)
+    }
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|&w| w.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_wait_cut_off_by_a_restart_waits_again_and_keeps_what_was_said() {
+        let path = socket("resume");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, asked) = accept(&listener);
+            assert_eq!(asked, args(&["thread", "new", "hi", "--wait"]));
+            writeln!(stream, r#"{{"waiting":"t1","output":"Started t1.","timeout":600}}"#).unwrap();
+            drop(stream);
+            // The app's back: the client waits on the same thread, for what's left.
+            let (mut stream, asked) = accept(&listener);
+            assert_eq!(asked[..4], args(&["thread", "wait", "t1", "--timeout"]));
+            let left: u64 = asked[4].parse().unwrap();
+            assert!((1..=600).contains(&left), "{left}");
+            writeln!(stream, r#"{{"ok":true,"output":"t1 is done."}}"#).unwrap();
+        });
+        let reply = ask_at(&path, &args(&["thread", "new", "hi", "--wait"]));
+        server.join().unwrap();
+        assert_eq!(reply, Ok((true, "Started t1.\nt1 is done.".to_owned())));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn no_app_and_no_wait_under_way_fails_straight_away() {
+        let reply = ask_at(&socket("absent"), &args(&["views"]));
+        assert!(reply.is_err_and(|e| e.starts_with("Halicarnassus isn't running")));
+    }
+
+    #[test]
+    fn going_away_outside_a_wait_fails_without_retrying() {
+        let path = socket("dropped");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || drop(accept(&listener)));
+        let reply = ask_at(&path, &args(&["views"]));
+        server.join().unwrap();
+        assert!(reply.as_ref().is_err_and(|e| e.starts_with("Halicarnassus went away before replying")), "{reply:?}");
+        let _ = std::fs::remove_file(&path);
+    }
 }

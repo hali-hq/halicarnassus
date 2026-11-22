@@ -47,8 +47,9 @@ pub const HELP: &str = "\
   <id> is a thread id or any unique prefix of one (`list` shows 8 characters), and can also
   be given as `thread:<id>`, as an `@thread:<title-slug>` mention, or by its Claude session
   id (the `session` in a mention's <thread-context>).
-  Text that starts with `--` goes after a `--` (`hal thread send <id> -- --x`); other words
-  starting with `--` are refused as unknown options. `--help` shows a subcommand's usage.";
+  Text that starts with `--`, or is `-h`, goes after a `--` (`hal thread send <id> -- --x`);
+  other words starting with `--` are refused as unknown options. `--help` (or `-h`) shows a
+  subcommand's usage.";
 
 /// `hal thread <sub> --help`: that subcommand's lines of [`HELP`] (and what
 /// `<id>` can be, when its usage line takes one). All of it for an unknown one.
