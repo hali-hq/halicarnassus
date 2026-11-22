@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795372729,
+      "by": "Paulius Imbrasas",
+      "text": "Merged in 289bf22 (branch composer-mentions). Files: \"Mention in composer\" in the row menu, a footer button, a ⌘K command, and a rebindable key (alt-enter in the filter) put @path into the active thread's composer at the cursor. Route: new WIT call-plugin (deferred, fire-and-forget) running the composer's call methods insert/mention; also hal call composer mention <path>. A plain click still opens the viewer.",
+      "thread": "Next-task triage"
+    }
+  ],
   "created": 1795311135,
   "description": "Clicking a file in `hal.files` should insert `@path` into the composer. A plugin can only set\nits own inputs (`inputs::set_text` is keyed by plugin id), so this needs a host route. Options:\na host call to insert text into the active composer, or a cross-plugin message that the composer\nhandles.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-f603",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Files panel: mention a file in the composer",
-  "updated": 1795318980
+  "updated": 1795372729
 }

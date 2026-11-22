@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Skipped (needs a host + WIT change, and a small product decision). The composer's / list is host::slash_commands(cwd), which comes from the CLI's initialize response (src/claude/protocol.rs parses its `commands`); each entry keeps only name, description and argumentHint, so skills, which the CLI lists among those commands, can't be told apart from other commands in a plugin. Needed: (1) host: keep a kind per command, or read the skills list the CLI reports, and carry it into ProjectInfo (src/project.rs); (2) WIT: a `kind` on slash-command, or a `skills(cwd)` function; (3) decide what `$name` sends. Claude Code runs a skill as /name, so either insert /name from the $ popup (simplest) or keep $name in the text and rewrite it on send. Once (1) and (2) exist, the composer side is small: a third CompletionKind triggered by $ at a word start, like @.",
       "thread": "Small UI tasks: composer, settings, palette"
+    },
+    {
+      "at": 1795372729,
+      "by": "Paulius Imbrasas",
+      "text": "Merged in 289bf22 (branch composer-mentions). $ at the start of a word opens a Skills popup and inserts /name. The CLI doesn't tag skills among its commands, so: the probe asks reload_skills after initialize, and live sessions take system/init.skills each turn (project.rs ProjectInfo.skills; WIT skills(cwd)). Caveat: Claude Code only runs a skill when /name starts the message; mid-message it's a hint.",
+      "thread": "Next-task triage"
     }
   ],
   "created": 1795310496,
@@ -15,7 +21,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Use $ to mention skills in the composer",
-  "updated": 1795321007
+  "updated": 1795372729
 }
