@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795316794,
+  "description": "`hal thread new --help` (and any unknown leading `--option`) is taken as the prompt, so it starts a real Claude thread whose first message is \"--help\". Threads reach for `--help` to learn a command's options, so this happens by accident. It happened at least twice on 2026-11-21: a \"CLI Help Request\" thread, and one from the thread \"Visualising Hal task tool calls\". `hal thread wait --help` instead fails with \"No thread “--help”\".\n\nFix: in the `hal` CLI, make `--help`/`-h` print that subcommand's usage for every subcommand, and refuse unknown `--options` before the prompt rather than sending them as text. If a prompt really needs to start with `--`, require `--` as a separator.",
+  "id": "T-lb57",
+  "labels": [
+    "host"
+  ],
+  "priority": 3,
+  "size": "xs",
+  "status": "todo",
+  "title": "hal thread new --help starts a thread instead of printing usage",
+  "updated": 1795316794
+}
