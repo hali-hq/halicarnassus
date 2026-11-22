@@ -49,8 +49,8 @@ struct Terminal {
     /// Whether the tabbed panel was on screen at the last `views-changed`,
     /// so opening it (by any route) can start a shell when it has none.
     panel_open: bool,
-    /// What we last put in the catalog: (id, title, running).
-    published: Vec<(String, String, bool)>,
+    /// What we last put in the catalog: (id, title, exit state as in `Tab::exited`).
+    published: Vec<(String, String, Option<Option<i32>>)>,
 }
 persist!(Terminal { tabs, active, next, closing, pending });
 
@@ -214,7 +214,7 @@ impl Terminal {
     /// Put each terminal in the catalog, so a pane can show it. Only when
     /// they changed (never from `render`: publishing re-renders).
     fn publish(&mut self) {
-        let now: Vec<(String, String, bool)> = self
+        let now: Vec<(String, String, Option<Option<i32>>)> = self
             .tabs
             .iter()
             .map(|t| {
@@ -222,7 +222,7 @@ impl Terminal {
                     Some(n) => format!("{} {n}", tab_title(t)),
                     None => tab_title(t),
                 };
-                (t.id.clone(), title, t.exited.is_none())
+                (t.id.clone(), title, t.exited)
             })
             .collect();
         if now == self.published {
@@ -231,12 +231,13 @@ impl Terminal {
         let entries: Vec<CatalogEntry> = now
             .iter()
             .zip(&self.tabs)
-            .map(|((id, title, running), tab)| CatalogEntry {
+            .map(|((id, title, exited), tab)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
                 detail: Some(tab.cwd.clone()),
-                busy: *running,
+                busy: exited.is_none(),
+                status: exited.map(exit_status),
             })
             .collect();
         host::publish_catalog(&entries);
@@ -682,6 +683,15 @@ fn home_dir() -> String {
             Some(format!("/Users/{user}"))
         })
         .unwrap_or_else(|| "/".into())
+}
+
+/// How an exited terminal reads in lists: red unless it exited cleanly.
+fn exit_status(code: Option<i32>) -> EntryStatus {
+    match code {
+        Some(0) => EntryStatus { kind: StatusKind::Info, label: "Exited".into() },
+        Some(code) => EntryStatus { kind: StatusKind::Failed, label: format!("Exited {code}") },
+        None => EntryStatus { kind: StatusKind::Failed, label: "Killed".into() },
+    }
 }
 
 export_plugin!(Terminal);

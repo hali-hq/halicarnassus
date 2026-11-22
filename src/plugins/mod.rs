@@ -10,6 +10,7 @@
 //! - `root`: the window root (layout, modal, native fallbacks)
 //! - `session_store`: per-plugin state that survives reloads and crashes
 //! - `config`: the user's layout and disabled-plugin choices
+//! - `recent`: where the user went lately (`visit` / `recent`)
 //! - `upstream`: merging app updates into the user's copies of built-ins
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to
@@ -21,6 +22,7 @@ pub mod drive;
 mod host_api;
 pub mod inputs;
 pub mod manager;
+pub mod recent;
 pub mod registry;
 pub mod root;
 pub mod runtime;
@@ -108,8 +110,15 @@ pub fn init(cx: &mut App) {
         };
         // Threads are in the catalog.
         let catalog = matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
+        let visited = match &event {
+            H::ActiveThreadChanged(Some(id)) => Some(format!("thread:{id}")),
+            _ => None,
+        };
         // Not mid-update of the app state: plugins may read it.
         cx.defer(move |cx| {
+            if let Some(visited) = visited {
+                recent::visit(&visited, cx);
+            }
             registry::broadcast(event, cx);
             if catalog {
                 registry::broadcast(H::CatalogChanged, cx);
@@ -118,6 +127,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
+    recent::init(cx);
     crate::processes::init(cx);
     toolchain::init(cx);
     skill::write(cx);
