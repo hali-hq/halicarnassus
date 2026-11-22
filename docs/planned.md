@@ -191,6 +191,33 @@ detail makes the hook silently fall back to the usual check.
 
 ## Ideas
 
+### Orchestrator plugin, and what the plugin system lacks for it
+Raised 2026-11-21 (thread "Local JSON Task Tracker Plugin"). One orchestrator Claude thread reads
+the task tracker, starts worker threads in worktrees, hears back from them, tells them what's
+next, and merges finished work in order; a panel draws agents, tasks and their links as a graph.
+Builds on the `tasks` branch (`hal call`, plugin skills, `start-thread`, file writing).
+Missing, most important first:
+- **A gate on driving threads.** Any plugin can send messages, answer permission prompts and
+  switch to full access, and a trusted project's plugins are code from that repo. A
+  `threads` capability for `send`, `start-thread`, `answer-permission` and `set-mode`.
+- **Thread options and lineage.** `start-thread` with model, mode, effort, title, extra
+  instructions and permission rules (a worker that can't push or merge), and a parent or
+  owner on the thread, so the sidebar nests workers under the orchestrator rather than
+  listing each worktree as a project (`ensure_project` matches exact paths today).
+- **Events.** A thread needs input (permission prompt, question), its status changed, and
+  items added. Today only turn started/finished, so a plugin polls `threads()`.
+- **Deferred `call` replies.** `call` must answer within the 1.5 s budget; a worker asking
+  "what's next?" and waiting for the orchestrator needs the plugin to answer later
+  (`call-reply(token, result)`, with `hal` waiting). Report-and-stop works without it.
+- **Plugin-to-plugin calls** (orchestrator → tasks) instead of reading another plugin's files.
+  Also wanted by "Files panel: mention a file in the composer".
+- **Graphs.** A vector node (lines, polylines, béziers with arrowheads, rects, circles,
+  theme colors) and a pan/zoom canvas (scrolls both ways, scales). Boxes can be placed with
+  `absolute`, but nothing draws the edges. The usage plugin idea needs the same node.
+- **Notifications:** a toast or system notification when the orchestrator needs the user.
+- Not host work: `blocked-by` on tasks, git worktree and merge steps through the `process`
+  capability, layout (a layered DAG) in the plugin.
+
 ### Real glass behind the ⌘K palette and menus
 `backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native
 glass, so a palette or menu on it would be blurred too. That's why ⌘P's legend is drawn
