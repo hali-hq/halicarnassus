@@ -293,25 +293,34 @@ fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
     Some(t::EntryStatus { kind, label: label.into() })
 }
 
-/// Everything a pane can show: the host's threads and panels, then what
-/// loaded plugins published.
+/// Every project's threads, each with its project, in one list: most
+/// recently updated first across projects, not project by project.
+fn newest_first<P: Copy, T>(
+    projects: impl IntoIterator<Item = (P, impl IntoIterator<Item = T>)>,
+    updated_at: impl Fn(&T) -> u64,
+) -> Vec<(P, T)> {
+    let mut all: Vec<(P, T)> =
+        projects.into_iter().flat_map(|(project, threads)| threads.into_iter().map(move |t| (project, t))).collect();
+    all.sort_by_key(|(_, t)| std::cmp::Reverse(updated_at(t)));
+    all
+}
+
+/// Everything a pane can show: the host's threads (most recently updated
+/// first) and panels, then what loaded plugins published.
 pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
     let state = app_state::get(cx).read(cx);
     let mut out = Vec::new();
-    for project in &state.projects {
-        let mut threads: Vec<_> = project.threads.iter().map(|t| t.read(cx)).collect();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        for thread in threads {
-            out.push(host(t::CatalogEntry {
-                reference: format!("thread:{}", thread.id),
-                title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
-                icon: Some("message".into()),
-                detail: Some(project.name.to_string()),
-                busy: thread.is_running(),
-                status: thread_status(thread),
-            }));
-        }
+    let projects = state.projects.iter().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
+    for (project, thread) in newest_first(projects, |t| t.updated_at) {
+        out.push(host(t::CatalogEntry {
+            reference: format!("thread:{}", thread.id),
+            title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
+            icon: Some("message".into()),
+            detail: Some(project.to_string()),
+            busy: thread.is_running(),
+            status: thread_status(thread),
+        }));
     }
     let registry = cx.global::<PluginRegistry>();
     let config = cx.global::<super::config::UiConfig>();
@@ -350,6 +359,14 @@ pub fn forget_plugin(plugin: &str, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_are_newest_first_across_projects() {
+        // (id, updated_at); two projects whose threads interleave in time.
+        let projects = [("a", vec![("a1", 10), ("a2", 30)]), ("b", vec![("b1", 40), ("b2", 20)])];
+        let order: Vec<_> = newest_first(projects, |&(_, at)| at).into_iter().map(|(p, (id, _))| (p, id)).collect();
+        assert_eq!(order, [("b", "b1"), ("a", "a2"), ("b", "b2"), ("a", "a1")]);
+    }
 
     fn view(id: u64, parent: Option<u64>, reference: &str) -> ViewRecord {
         ViewRecord {
