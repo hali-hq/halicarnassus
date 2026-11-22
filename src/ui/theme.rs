@@ -1,5 +1,6 @@
 //! Dark palette loosely modeled on T3 Code: neutral zinc surfaces, quiet
-//! borders, and a single blue accent for primary actions and what's selected.
+//! borders, and a single sand accent (the app icon's lit stone) for primary
+//! actions and what's selected.
 //! Other themes (light, OLED black) are plugins (`hal.themes`) that override
 //! these tokens.
 
@@ -77,10 +78,11 @@ colors! {
     text_muted = rgb(0xa1a1aa);
     text_faint = rgb(0x6b6b76);
 
-    accent = rgb(0x6ea8fe);
-    accent_hover = rgb(0x8bbafe);
-    accent_soft = rgba(0x6ea8fe2a);
-    selection = rgba(0x6ea8fe3d);
+    // Sand, from the app icon's lit stone.
+    accent = rgb(0xd8bc8c);
+    accent_hover = rgb(0xe4cda5);
+    accent_soft = rgba(0xd8bc8c2a);
+    selection = rgba(0xd8bc8c3d);
 
     success = rgb(0x4ade80);
     danger = rgb(0xf87171);
@@ -137,6 +139,6 @@ mod tests {
         assert_eq!(token("accent"), Some(rgba(0x7dd3fcff).into()));
         assert_eq!(accent(), Hsla::from(rgba(0x7dd3fcff)));
         set_overrides(Vec::new());
-        assert_eq!(accent(), Hsla::from(rgb(0x6ea8fe)));
+        assert_eq!(accent(), Hsla::from(rgb(0xd8bc8c)));
     }
 }
