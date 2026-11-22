@@ -157,7 +157,7 @@ impl Root {
     /// asked for): what's focused is checked against the last frame drawn,
     /// so something focused just before it first paints keeps it.
     fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus.contains_focused(window, cx) {
+        if window.focused(cx).is_some_and(|f| f.is_rendered(window)) {
             self.focus_lost = false;
         } else if std::mem::replace(&mut self.focus_lost, true) {
             self.focus_lost = false;
@@ -594,11 +594,14 @@ impl Render for Root {
             .text_color(theme::text())
             .text_size(px(14.))
             .font_family(theme::UI_FONT)
-            .track_focus(&self.focus)
             // Watching only, for the modifier hint: modifiers and presses go
             // on to do what they always do.
             .on_modifiers_changed(|event, window, cx| hint::modifiers_changed(event.modifiers, window, cx))
             .capture_any_mouse_down(|event, _, cx| hint::interrupted(event.modifiers, cx))
+            // The keyboard's fallback holder (see `keep_keyboard`): inside the
+            // root, so key events reach its listeners, and without size, so
+            // a click is never taken as a request to focus it.
+            .child(div().absolute().size_0().track_focus(&self.focus))
             .child(body)
             .children(drag_strip)
             .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))

@@ -61,7 +61,11 @@ pub fn set(plugin: &str, panel: Option<String>, delay_ms: u32, cx: &mut App) {
     match panel {
         Some(panel) => {
             let delay = Duration::from_millis(u64::from(delay_ms)).min(MAX_DELAY);
-            hint.owner = Some(Owner { plugin: plugin.to_owned(), panel, delay });
+            hint.owner = Some(Owner {
+                plugin: plugin.to_owned(),
+                panel,
+                delay,
+            });
             hint.shown = None;
         }
         None => forget(plugin, cx),
@@ -70,7 +74,9 @@ pub fn set(plugin: &str, panel: Option<String>, delay_ms: u32, cx: &mut App) {
 
 /// Stop showing `plugin`'s hint, if it has one (it reloaded, or said so).
 pub fn forget(plugin: &str, cx: &mut App) {
-    let Some(hint) = cx.try_global::<ModifierHint>() else { return };
+    let Some(hint) = cx.try_global::<ModifierHint>() else {
+        return;
+    };
     if hint.owner.as_ref().is_some_and(|o| o.plugin == plugin) {
         let hint = cx.global_mut::<ModifierHint>();
         hint.owner = None;
@@ -94,7 +100,9 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
     if hint.spent {
         return;
     }
-    let Some(delay) = hint.owner.as_ref().map(|o| o.delay) else { return };
+    let Some(delay) = hint.owner.as_ref().map(|o| o.delay) else {
+        return;
+    };
     if hint.shown.is_some() {
         // Already up: show the new set at once.
         show(window, cx);
@@ -106,7 +114,10 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
         cx.background_executor().timer(delay).await;
         handle
             .update(cx, |_, window, cx| {
-                if cx.try_global::<ModifierHint>().is_some_and(|h| h.generation == generation) {
+                if cx
+                    .try_global::<ModifierHint>()
+                    .is_some_and(|h| h.generation == generation)
+                {
                     show(window, cx);
                 }
             })
@@ -119,7 +130,9 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
 /// goes, and stays away until they're all released. What was pressed does
 /// what it always does.
 pub fn interrupted(modifiers: Modifiers, cx: &mut App) {
-    let Some(hint) = cx.try_global::<ModifierHint>() else { return };
+    let Some(hint) = cx.try_global::<ModifierHint>() else {
+        return;
+    };
     // A key typed with no modifier held (most typing) changes nothing.
     if !modifiers.modified() && hint.shown.is_none() {
         return;
@@ -132,7 +145,9 @@ pub fn interrupted(modifiers: Modifiers, cx: &mut App) {
 
 /// The window lost focus: whatever is held is no longer ours to hint at.
 pub fn deactivated(cx: &mut App) {
-    let Some(hint) = cx.try_global::<ModifierHint>() else { return };
+    let Some(hint) = cx.try_global::<ModifierHint>() else {
+        return;
+    };
     if hint.held.modified() || hint.shown.is_some() {
         let hint = cx.global_mut::<ModifierHint>();
         hint.held = Modifiers::default();
@@ -145,7 +160,11 @@ pub fn deactivated(cx: &mut App) {
 /// Drop the hint if something now in the way showed up since (a modal
 /// opened from a timer, the plugin went away). Called from `Root::render`.
 pub fn check(window: &Window, cx: &mut App) {
-    if cx.try_global::<ModifierHint>().is_some_and(|h| h.shown.is_some()) && !allowed(window, cx) {
+    if cx
+        .try_global::<ModifierHint>()
+        .is_some_and(|h| h.shown.is_some())
+        && !allowed(window, cx)
+    {
         hide(cx);
     }
 }
@@ -155,16 +174,20 @@ fn show(window: &Window, cx: &mut App) {
     if !allowed(window, cx) {
         return hide(cx);
     }
-    let hint = cx.global_mut::<ModifierHint>();
+    let hint = cx.global::<ModifierHint>();
     let Some(owner) = &hint.owner else { return };
     let shown = Some((qualified(owner), props(hint.held)));
+    // Only a change notifies the root (taking the global mutably does).
     if hint.shown != shown {
-        hint.shown = shown;
+        cx.global_mut::<ModifierHint>().shown = shown;
     }
 }
 
 fn hide(cx: &mut App) {
-    if cx.try_global::<ModifierHint>().is_some_and(|h| h.shown.is_some()) {
+    if cx
+        .try_global::<ModifierHint>()
+        .is_some_and(|h| h.shown.is_some())
+    {
         cx.global_mut::<ModifierHint>().shown = None;
     }
 }
@@ -174,14 +197,19 @@ fn hide(cx: &mut App) {
 /// shortcut being recorded, a glass with a key legend such as ⌘P's ghost,
 /// a question asking the user to allow something).
 fn allowed(window: &Window, cx: &App) -> bool {
-    let Some(owner) = cx.try_global::<ModifierHint>().and_then(|h| h.owner.as_ref()) else {
+    let Some(owner) = cx
+        .try_global::<ModifierHint>()
+        .and_then(|h| h.owner.as_ref())
+    else {
         return false;
     };
     registry::instance(&owner.plugin, cx).is_some()
         && registry::has_surface(&qualified(owner), cx)
         && (window.is_window_active() || crate::dev::assume_focused())
         && !super::root::modal_open(cx)
-        && cx.try_global::<PendingApprovals>().is_none_or(|p| p.0.is_empty())
+        && cx
+            .try_global::<PendingApprovals>()
+            .is_none_or(|p| p.0.is_empty())
         && !super::keys::capturing(cx)
         && !legend_shown()
 }
@@ -224,7 +252,12 @@ mod tests {
 
     #[test]
     fn props_list_the_held_modifiers_in_order() {
-        let held = Modifiers { platform: true, shift: true, control: true, ..Modifiers::default() };
+        let held = Modifiers {
+            platform: true,
+            shift: true,
+            control: true,
+            ..Modifiers::default()
+        };
         assert_eq!(props(held), r#"{"modifiers":["ctrl","shift","cmd"]}"#);
         assert_eq!(props(Modifiers::default()), r#"{"modifiers":[]}"#);
     }

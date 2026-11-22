@@ -60,7 +60,12 @@ impl KeyHelper {
                 .when(on, |d| d.bg("accent-soft"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(action("enabled", value))
-                .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+                .child(
+                    icon("check")
+                        .size(14.)
+                        .text_color("accent")
+                        .when(!on, |d| d.opacity(0.)),
+                )
                 .child(text(label.to_owned()).text_sm())
         };
         div()
@@ -105,7 +110,11 @@ impl KeyHelper {
             _ => 1.,
         };
         let total = entries.len();
-        let cells: Vec<El> = entries.into_iter().take(MAX_ENTRIES).map(|e| cell(e, columns)).collect();
+        let cells: Vec<El> = entries
+            .into_iter()
+            .take(MAX_ENTRIES)
+            .map(|e| cell(e, columns))
+            .collect();
         // "cmd-shift-" (no key): just the modifiers, "⇧⌘".
         let held_label = util::pretty_keys(&format!("{}-", held.join("-")));
         div()
@@ -126,7 +135,11 @@ impl KeyHelper {
                     .pt(10.)
                     .pb(6.)
                     .child(keycap(held_label, true))
-                    .child(text("Shortcuts you can press now").text_xs().text_color("text-faint"))
+                    .child(
+                        text("Shortcuts you can press now")
+                            .text_xs()
+                            .text_color("text-faint"),
+                    )
                     .when(total > MAX_ENTRIES, |d| {
                         d.child(
                             div()
@@ -144,7 +157,11 @@ impl KeyHelper {
 
 /// One shortcut: its key in a keycap, then what it does.
 fn cell(entry: Entry, columns: f32) -> El {
-    let key = if entry.chord { format!("{} …", entry.key) } else { entry.key };
+    let key = if entry.chord {
+        format!("{} …", entry.key)
+    } else {
+        entry.key
+    };
     div()
         .w_frac(1. / columns)
         .min_w(0.)
@@ -154,8 +171,23 @@ fn cell(entry: Entry, columns: f32) -> El {
         .px(6.)
         .py(4.)
         .tooltip(&entry.owner)
-        .child(div().flex_none().w(34.).flex_row().justify_end().child(keycap(key, false)))
-        .child(div().flex_1().min_w(0.).truncate().text_sm().text_color("text").child(entry.title))
+        .child(
+            div()
+                .flex_none()
+                .w(34.)
+                .flex_row()
+                .justify_end()
+                .child(keycap(key, false)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(0.)
+                .truncate()
+                .text_sm()
+                .text_color("text")
+                .child(entry.title),
+        )
 }
 
 fn keycap(label: String, strong: bool) -> El {
@@ -204,7 +236,11 @@ fn split_keystroke(stroke: &str) -> (Vec<String>, &str) {
         None if stroke == "-" => ("", "-"),
         None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
     };
-    let mut mods: Vec<String> = mods.split('-').filter(|m| !m.is_empty()).map(canonical_modifier).collect();
+    let mut mods: Vec<String> = mods
+        .split('-')
+        .filter(|m| !m.is_empty())
+        .map(canonical_modifier)
+        .collect();
     mods.sort();
     (mods, key)
 }
@@ -225,7 +261,9 @@ fn entries(held: &[String], bindings: &[Keybinding], commands: &[CommandRef]) ->
         }
         for keys in &binding.keys {
             let mut strokes = keys.split_whitespace();
-            let Some(first) = strokes.next() else { continue };
+            let Some(first) = strokes.next() else {
+                continue;
+            };
             let (mods, key) = split_keystroke(first);
             if mods != held || key.is_empty() {
                 continue;
@@ -241,7 +279,11 @@ fn entries(held: &[String], bindings: &[Keybinding], commands: &[CommandRef]) ->
             }
         }
     }
-    out.sort_by(|a, b| key_rank(&a.key).cmp(&key_rank(&b.key)).then_with(|| a.title.cmp(&b.title)));
+    out.sort_by(|a, b| {
+        key_rank(&a.key)
+            .cmp(&key_rank(&b.key))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     out
 }
 
@@ -264,7 +306,11 @@ impl Plugin for KeyHelper {
             .description("Hold modifier keys to see the shortcuts they start")
             .panel(CARD, "Shortcut helper")
             .settings("settings", "Shortcut helper", "command")
-            .setting("enabled", "Show shortcuts while holding modifiers", "keys keyboard modifiers hint cheat sheet help")
+            .setting(
+                "enabled",
+                "Show shortcuts while holding modifiers",
+                "keys keyboard modifiers hint cheat sheet help",
+            )
             .build()
     }
 
@@ -310,12 +356,20 @@ mod tests {
     }
 
     fn command(id: &str) -> CommandRef {
-        CommandRef { id: id.into(), title: String::new(), keys: None, plugin_name: String::new() }
+        CommandRef {
+            id: id.into(),
+            title: String::new(),
+            keys: None,
+            plugin_name: String::new(),
+        }
     }
 
     #[test]
     fn splits_keystrokes() {
-        assert_eq!(split_keystroke("cmd-shift-k"), (vec!["cmd".into(), "shift".into()], "k"));
+        assert_eq!(
+            split_keystroke("cmd-shift-k"),
+            (vec!["cmd".into(), "shift".into()], "k")
+        );
         assert_eq!(split_keystroke("cmd--"), (vec!["cmd".into()], "-"));
         assert_eq!(split_keystroke("escape"), (vec![], "escape"));
         assert_eq!(split_keystroke("-"), (vec![], "-"));
@@ -323,7 +377,10 @@ mod tests {
 
     #[test]
     fn reads_the_held_modifiers() {
-        assert_eq!(held_modifiers(r#"{"modifiers":["ctrl","cmd"]}"#), vec!["ctrl", "cmd"]);
+        assert_eq!(
+            held_modifiers(r#"{"modifiers":["ctrl","cmd"]}"#),
+            vec!["ctrl", "cmd"]
+        );
         assert!(held_modifiers("{}").is_empty());
         assert!(held_modifiers("not json").is_empty());
     }
@@ -339,12 +396,26 @@ mod tests {
             binding("hal/quit", "Quit", &["cmd-q"], false),
             binding("p/digit", "Go to 1", &["cmd-1"], false),
         ];
-        let commands = [command("p/new"), command("p/move"), command("p/split"), command("p/digit")];
+        let commands = [
+            command("p/new"),
+            command("p/move"),
+            command("p/split"),
+            command("p/digit"),
+        ];
         let cmd = entries(&["cmd".into()], &bindings, &commands);
-        let shown: Vec<(&str, bool, &str)> = cmd.iter().map(|e| (e.key.as_str(), e.chord, e.title.as_str())).collect();
+        let shown: Vec<(&str, bool, &str)> = cmd
+            .iter()
+            .map(|e| (e.key.as_str(), e.chord, e.title.as_str()))
+            .collect();
         assert_eq!(
             shown,
-            [("D", false, "Split right"), ("K", true, "Split right"), ("N", false, "New thread"), ("Q", false, "Quit"), ("1", false, "Go to 1")]
+            [
+                ("D", false, "Split right"),
+                ("K", true, "Split right"),
+                ("N", false, "New thread"),
+                ("Q", false, "Quit"),
+                ("1", false, "Go to 1")
+            ]
         );
         // Order of the held modifiers doesn't matter; extra ones don't match.
         let cmd_shift = entries(&["shift".into(), "cmd".into()], &bindings, &commands);

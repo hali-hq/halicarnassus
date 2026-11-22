@@ -1244,7 +1244,7 @@ interface host {
     /// Show your panel `panel` (unqualified) at the bottom of the window
     /// while the user holds modifier keys and nothing else, e.g. to list the
     /// shortcuts they start. It appears once the same modifiers have been
-    /// held for `delay-ms` milliseconds, and is mounted with the props
+    /// held for `delay-ms` milliseconds (at most 10 s), and is mounted with the props
     /// `{"modifiers": ["cmd", "shift"]}`: those held, of "ctrl", "alt",
     /// "shift", "cmd" and "fn", in that order. Adding or releasing one while
     /// it shows mounts it again with the new set. It goes away when every
