@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "Claimed in worktree let-s-start-work-on. Decided with the user: syntect (TextMate/Sublime grammars, line-by-line state checkpointed every 256 lines) plus two-face's extra syntaxes, in the host, not per-language plugins (plugins run on the main thread; grammars stay data). Theme tokens syntax-*, additive WIT to set or read a view's language, and conversation code blocks highlighted with the same engine. Plugin workers filed separately as T-sumu.",
       "thread": "File viewer follow-ups"
+    },
+    {
+      "at": 1795390047,
+      "by": "Paulius Imbrasas",
+      "text": "Done. `src/highlight.rs`: syntect + two-face grammars (fancy-regex), scopes mapped to 11 kinds coloured by `syntax-*` theme tokens. File views highlight 256-line blocks on a background thread with saved states (fresh start 2 blocks above after a far jump); conversation code blocks are coloured too (≤16 KB, resumed while streaming). WIT (additive): `file-view-language`, `set-file-view-language`, `languages`; the viewer's header has a language menu. Left over from the keyboard half: `line:col` in Go to line and ⌘L, not done.",
+      "thread": "File viewer follow-ups"
     }
   ],
   "created": 1795315132,
@@ -21,7 +27,7 @@
   ],
   "priority": 0,
   "size": "l",
-  "status": "in-progress",
+  "status": "done",
   "title": "File viewer: syntax highlighting",
-  "updated": 1795388732
+  "updated": 1795390047
 }

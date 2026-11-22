@@ -53,6 +53,7 @@ fn main() {
     application().with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
         set_dock_icon();
+        highlight::warm_up();
         let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));

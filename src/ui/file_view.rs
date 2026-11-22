@@ -299,10 +299,11 @@ impl Global for Store {}
 fn sweep(cx: &mut App) {
     let store = cx.global::<Store>();
     let gone = |(plugin, handle): &(String, u32)| textfiles::get(plugin, *handle).is_none();
-    if store.views.keys().any(gone) || store.pending.keys().any(gone) {
+    if store.views.keys().any(gone) || store.pending.keys().any(gone) || store.languages.keys().any(gone) {
         let store = cx.global_mut::<Store>();
         store.views.retain(|key, _| !gone(key));
         store.pending.retain(|key, _| !gone(key));
+        store.languages.retain(|key, _| !gone(key));
     }
 }
 
@@ -369,6 +370,8 @@ pub struct FileView {
     highlights: Option<FileHighlights>,
     /// `Auto` has guessed (from the first line too, once there is one).
     guessed: bool,
+    /// Redraws once the blocks asked for are highlighted.
+    highlight_wait: Option<gpui::Task<()>>,
 }
 
 impl FileView {
@@ -395,6 +398,7 @@ impl FileView {
             choice: Choice::Auto,
             highlights: None,
             guessed: false,
+            highlight_wait: None,
         }
     }
 
@@ -646,6 +650,30 @@ impl FileView {
         }
     }
 
+    /// Blocks on screen are being highlighted: redraw once they're done.
+    fn wait_for_highlights(&mut self, cx: &mut Context<Self>) {
+        let Some(highlights) = &self.highlights else { return };
+        if self.highlight_wait.is_some() || !highlights.pending() {
+            return;
+        }
+        self.highlight_wait = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INDEX_POLL).await;
+                let done = this.update(cx, |view, _| !view.highlights.as_ref().is_some_and(FileHighlights::pending));
+                match done {
+                    Ok(false) => {}
+                    // Done, or the view is gone.
+                    Ok(true) | Err(_) => break,
+                }
+            }
+            this.update(cx, |view, cx| {
+                view.highlight_wait = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Re-render while the file is being indexed or searched, so the line
     /// count, scrollbar and matches keep up; after that, whenever the file
     /// grows (checked every [`GROWTH_POLL`] for as long as the view lives).
@@ -654,9 +682,7 @@ impl FileView {
             return;
         }
         self.polling = true;
-        let busy = !self.file.is_indexed()
-            || find.is_some_and(|f| !f.info().done)
-            || self.highlights.as_ref().is_some_and(FileHighlights::pending);
+        let busy = !self.file.is_indexed() || find.is_some_and(|f| !f.info().done);
         let file = self.file.clone();
         let lines = file.line_count();
         cx.spawn(async move |this, cx| {
@@ -688,7 +714,8 @@ impl FileView {
         let colours: Vec<(Range<usize>, HighlightStyle)> = spans
             .into_iter()
             .flatten()
-            .filter(|(r, _)| r.end <= text.len())
+            // Spans come from another thread; never split a character.
+            .filter(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
             .map(|(r, kind)| (r.clone(), HighlightStyle { color: Some(kind.color()), ..HighlightStyle::default() }))
             .collect();
         let text = SharedString::from(text);
@@ -782,6 +809,7 @@ impl Render for FileView {
             lines.push(self.row(line, text, find.as_deref(), spans).into_any_element());
         }
         self.poll(find.as_deref(), cx);
+        self.wait_for_highlights(cx);
 
         let this = cx.entity();
         let height = self.bounds.map_or(0., |b| f32::from(b.size.height));

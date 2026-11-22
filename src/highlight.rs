@@ -10,8 +10,9 @@
 //! start of every [`STRIDE`]-line block it has passed, highlights the blocks
 //! a view asks for on a background thread, and caches them. A block far from
 //! any saved state (a jump deep into a big file) starts from a fresh state a
-//! couple of blocks above it, so colours there can be off inside a long
-//! comment or string; everything reached by scrolling is exact.
+//! couple of blocks above it, so colours there (and below, as that state
+//! is carried on) can be off inside a long comment or string. Scrolling
+//! from the top, or within a few blocks of a saved state, is exact.
 //!
 //! Colours aren't syntect's: scopes map to a handful of kinds ([`Kind`]),
 //! each a theme token (`syntax-keyword`…), so code follows the app's theme.
@@ -43,8 +44,9 @@ use crate::{
 /// Lines longer than this aren't highlighted (minified code, data): plain,
 /// and the state carries on as if they were empty.
 const MAX_LINE: usize = 4 << 10;
-/// Code blocks bigger than this stay plain.
-const MAX_BLOCK_TEXT: usize = 32 << 10;
+/// Code blocks bigger than this stay plain: they're done on the main
+/// thread, once (about 25 ms for 16 KB).
+const MAX_BLOCK_TEXT: usize = 16 << 10;
 /// Code blocks remembered, so re-rendering a message doesn't redo them.
 const CACHED_TEXTS: usize = 64;
 /// Blocks of a file kept highlighted.
@@ -153,6 +155,21 @@ const SCOPES: &[(&str, Kind)] = &[
     ),
     ("variable.parameter, variable.other.member", Kind::Variable),
 ];
+
+/// Load the grammars on a background thread, so the first code block or
+/// file view doesn't wait for them.
+pub fn warm_up() {
+    let spawned = std::thread::Builder::new()
+        .name("highlight-load".into())
+        .spawn(|| {
+            syntaxes();
+            highlighter();
+        });
+    // Not fatal: they load on first use instead.
+    if let Err(err) = spawned {
+        eprintln!("[highlight] couldn't load the grammars in the background: {err}");
+    }
+}
 
 /// The grammars, loaded on first use (tens of ms).
 fn syntaxes() -> &'static SyntaxSet {
@@ -280,7 +297,8 @@ impl Lines {
         owned.push_str(text);
         owned.push('\n');
         let Ok(ops) = self.parse.parse_line(&owned, syntaxes()) else {
-            // A grammar the regex engine can't run: plain from here on.
+            // A rule the regex engine can't run: this line stays plain, and
+            // the next is parsed with whatever state is left.
             return;
         };
         for (style, _, range) in
@@ -311,7 +329,7 @@ impl Lines {
 struct Text {
     language: &'static str,
     text: String,
-    spans: Spans,
+    spans: Arc<Spans>,
     /// Where the last line starts, the state there and the spans before it:
     /// a text that starts with everything before the last line carries on
     /// from here.
@@ -336,23 +354,21 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
     });
     let mut entry = match found.and_then(|ix| texts.remove(ix)) {
         Some(entry) if entry.text == text => {
-            let spans = Arc::new(entry.spans.clone());
+            let spans = entry.spans.clone();
             texts.push_back(entry);
             return Some(spans);
         }
-        Some(mut entry) => {
-            entry.spans.truncate(entry.resume.2);
-            entry
-        }
+        Some(entry) => entry,
         None => Text {
             language: language.name(),
             text: String::new(),
-            spans: Vec::new(),
+            spans: Arc::default(),
             resume: (0, Lines::new(language), 0),
         },
     };
-    let (mut at, mut lines, _) = entry.resume.clone();
-    let mut spans = std::mem::take(&mut entry.spans);
+    let (mut at, mut lines, before) = entry.resume.clone();
+    let mut spans = Arc::unwrap_or_clone(std::mem::take(&mut entry.spans));
+    spans.truncate(before);
     // `at` and `end` are always just after or at a line break (ASCII), or
     // the text's ends, so slicing there never splits a character.
     loop {
@@ -369,8 +385,8 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
         at = end + 1;
     }
     entry.text = text.to_owned();
-    entry.spans = spans;
-    let result = Arc::new(entry.spans.clone());
+    entry.spans = Arc::new(spans);
+    let result = entry.spans.clone();
     texts.push_back(entry);
     if texts.len() > CACHED_TEXTS {
         texts.pop_front();
@@ -390,22 +406,34 @@ pub struct FileHighlights {
 
 #[derive(Default)]
 struct Inner {
-    /// The state at the start of block `n`, for blocks passed so far.
+    /// The state at the start of block `n`, for blocks passed so far (at
+    /// most [`MAX_STATES`], the ones nearest the last block asked for).
     states: BTreeMap<u64, Lines>,
     /// Highlighted blocks: spans per line, and how many lines the block had
     /// (a block at the end of a growing file is done again once it has more).
     blocks: HashMap<u64, (usize, Arc<Vec<Spans>>)>,
     /// Least recently used first, for evicting.
     order: VecDeque<u64>,
-    /// Blocks asked for and not done yet.
+    /// Blocks asked for and not done yet, the latest last; only the last
+    /// few are kept, so a fast scroll doesn't queue every block it passed.
     wanted: Vec<u64>,
     /// A thread is working through `wanted`.
     working: bool,
-    /// The file's reopen count and generation when this was filled.
+    /// Bumped when what's cached is dropped (the file grew or was
+    /// reopened): the worker throws away a result from before.
+    epoch: u64,
+    /// The file's `changes()` when the cache was last checked.
     seen: (u64, u64),
-    /// Lines the file had then.
-    lines: u64,
+    /// Lines the cached blocks cover (the end of the furthest one).
+    covered: u64,
+    /// The view is gone: the worker stops.
+    dropped: bool,
 }
+
+/// Blocks waiting to be highlighted, at most.
+const MAX_WANTED: usize = 4;
+/// Saved states kept, at most (each is a few KB).
+const MAX_STATES: usize = 2048;
 
 impl FileHighlights {
     pub fn new(language: Language, file: Arc<TextFile>) -> FileHighlights {
@@ -438,9 +466,10 @@ impl FileHighlights {
             inner.order.push_back(n);
             return Some(spans);
         }
-        if !inner.wanted.contains(&n) {
-            inner.wanted.push(n);
-        }
+        inner.wanted.retain(|b| *b != n);
+        inner.wanted.push(n);
+        let excess = inner.wanted.len().saturating_sub(MAX_WANTED);
+        inner.wanted.drain(..excess);
         if !inner.working {
             inner.working = true;
             let (language, file, shared) = (self.language, self.file.clone(), self.inner.clone());
@@ -460,45 +489,61 @@ impl FileHighlights {
         !self.inner.lock().unwrap().wanted.is_empty()
     }
 
-    /// The file grew (blocks from its old end on are done again) or was
+    /// The file grew (the block its old last line was in, and those after,
+    /// are done again: that line may have been partly written) or was
     /// reopened (everything is).
     fn forget_stale(&self, inner: &mut Inner) {
         let now = self.file.changes();
         if now == inner.seen {
             return;
         }
-        let lines = self.file.line_count();
-        if now.0 != inner.seen.0 {
+        if now.0 == inner.seen.0 {
+            let last = inner.covered.saturating_sub(1) / STRIDE;
+            inner.states.retain(|b, _| *b <= last);
+            inner.blocks.retain(|b, _| *b < last);
+            inner.order.retain(|b| *b < last);
+            inner.covered = inner.covered.min(last * STRIDE);
+        } else {
             inner.states.clear();
             inner.blocks.clear();
             inner.order.clear();
-        } else {
-            let from = inner.lines / STRIDE;
-            inner.states.retain(|b, _| *b <= from);
-            inner.blocks.retain(|b, _| *b < from);
-            inner.order.retain(|b| *b < from);
+            inner.covered = 0;
         }
         inner.seen = now;
-        inner.lines = lines;
+        inner.epoch += 1;
     }
 }
 
-/// The background thread: highlight the blocks asked for, newest first.
+impl Drop for FileHighlights {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.dropped = true;
+        inner.wanted.clear();
+    }
+}
+
+/// The background thread: highlight the blocks asked for, latest first.
 fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
     loop {
-        let (n, start, mut lines) = {
+        let (n, start, mut lines, epoch) = {
             let mut inner = shared.lock().unwrap();
-            let Some(n) = inner.wanted.pop() else {
+            let next = if inner.dropped {
+                None
+            } else {
+                inner.wanted.last().copied()
+            };
+            let Some(n) = next else {
                 inner.working = false;
                 return;
             };
             // From the nearest saved state if it's close, else fresh a
             // little above (the colours may be off until it settles).
-            match inner.states.range(..=n).next_back() {
-                Some((&k, state)) if n - k <= CATCH_UP_BLOCKS => (n, k, state.clone()),
-                _ if n <= CATCH_UP_BLOCKS => (n, 0, Lines::new(language)),
-                _ => (n, n - FRESH_BLOCKS, Lines::new(language)),
-            }
+            let (start, lines) = match inner.states.range(..=n).next_back() {
+                Some((&k, state)) if n - k <= CATCH_UP_BLOCKS => (k, state.clone()),
+                _ if n <= CATCH_UP_BLOCKS => (0, Lines::new(language)),
+                _ => (n - FRESH_BLOCKS, Lines::new(language)),
+            };
+            (n, start, lines, inner.epoch)
         };
         for b in start..=n {
             let texts = file.block(b);
@@ -509,9 +554,16 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
                 spans.push(line);
             }
             let mut inner = shared.lock().unwrap();
+            // The file changed meanwhile (or the view went): drop this one.
+            if inner.epoch != epoch || inner.dropped {
+                inner.wanted.retain(|x| *x != n);
+                break;
+            }
             if texts.len() as u64 == STRIDE {
                 inner.states.insert(b + 1, lines.clone());
+                trim_states(&mut inner.states, n);
             }
+            inner.covered = inner.covered.max(b * STRIDE + texts.len() as u64);
             inner.blocks.insert(b, (texts.len(), Arc::new(spans)));
             inner.order.retain(|x| *x != b);
             inner.order.push_back(b);
@@ -522,6 +574,23 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
             }
             inner.wanted.retain(|x| *x != b);
         }
+    }
+}
+
+/// Keep at most [`MAX_STATES`] saved states: those nearest block `near`.
+fn trim_states(states: &mut BTreeMap<u64, Lines>, near: u64) {
+    while states.len() > MAX_STATES {
+        let (Some((&first, _)), Some((&last, _))) =
+            (states.first_key_value(), states.last_key_value())
+        else {
+            return;
+        };
+        let far = if near.abs_diff(first) >= near.abs_diff(last) {
+            first
+        } else {
+            last
+        };
+        states.remove(&far);
     }
 }
 
@@ -537,6 +606,8 @@ pub fn expand_tabs(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     fn kinds(text: &str, spans: &Spans) -> Vec<(String, Kind)> {
@@ -613,6 +684,97 @@ mod tests {
         assert_eq!(Language::named("TOML").map(Language::name), Some("TOML"));
         assert!(Language::named("klingon").is_none());
         assert!(Language::all().contains(&"Rust"));
+    }
+
+    fn temp(name: &str, contents: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hal-highlight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// Wait for `f` to give something (indexing and highlighting are on
+    /// other threads; the file watch checks every half second).
+    fn eventually<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
+        for _ in 0..500 {
+            if let Some(t) = f() {
+                return t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{what} didn't happen");
+    }
+
+    fn kinds_of(spans: &Spans, text: &str) -> Vec<(String, Kind)> {
+        kinds(text, spans)
+    }
+
+    #[test]
+    fn highlights_a_file_in_blocks() {
+        let mut text = String::new();
+        for i in 0..600 {
+            text.push_str(if i % 2 == 0 {
+                "// note\n"
+            } else {
+                "let x = 1;\n"
+            });
+        }
+        let file = TextFile::open(&temp("blocks.rs", &text)).unwrap();
+        eventually("indexing", || file.is_indexed().then_some(()));
+        let language = Language::detect(file.path(), "").unwrap();
+        let highlights = FileHighlights::new(language, file);
+        let first = eventually("block 0", || highlights.block(0));
+        assert_eq!(first.len(), STRIDE as usize);
+        assert_eq!(
+            kinds_of(&first[0], "// note"),
+            [("// note".to_owned(), Kind::Comment)]
+        );
+        assert!(kinds_of(&first[1], "let x = 1;").contains(&("let".to_owned(), Kind::Keyword)));
+        // The last block: 600 - 512 lines.
+        let last = eventually("block 2", || highlights.block(2));
+        assert_eq!(last.len(), 88);
+        assert!(!highlights.pending());
+    }
+
+    #[test]
+    fn redoes_the_end_of_a_growing_file() {
+        let path = temp("grow.rs", "fn a() {}\n/* open");
+        let file = TextFile::open(&path).unwrap();
+        eventually("indexing", || file.is_indexed().then_some(()));
+        let highlights = FileHighlights::new(Language::named("rust").unwrap(), file);
+        let before = eventually("block 0", || highlights.block(0));
+        assert_eq!(before.len(), 2);
+        // The comment closes, and a line after it is code again.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b" ed */\nfn b() {}\n")
+            .unwrap();
+        let after = eventually("the grown block", || {
+            highlights.block(0).filter(|b| b.len() == 3)
+        });
+        assert_eq!(
+            kinds_of(&after[1], "/* open ed */"),
+            [("/* open ed */".to_owned(), Kind::Comment)]
+        );
+        assert!(
+            kinds_of(&after[2], "fn b() {}").contains(&("fn".to_owned(), Kind::Keyword)),
+            "{:?}",
+            after[2]
+        );
+    }
+
+    #[test]
+    fn keeps_the_states_near_where_it_works() {
+        let lines = Lines::new(Language::named("rust").unwrap());
+        let mut states: BTreeMap<u64, Lines> = (0..MAX_STATES as u64 + 10)
+            .map(|b| (b, lines.clone()))
+            .collect();
+        trim_states(&mut states, 5);
+        assert_eq!(states.len(), MAX_STATES);
+        assert!(states.contains_key(&0) && !states.contains_key(&(MAX_STATES as u64 + 9)));
     }
 
     #[test]
