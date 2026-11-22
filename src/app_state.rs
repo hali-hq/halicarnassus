@@ -468,18 +468,17 @@ impl AppState {
     }
 
     /// Start a thread in a new git worktree called `name` of the repository
-    /// `from` is in (see [`git::add_worktree`]), in the main checkout's
-    /// project. The thread is there at once; `then` runs on it once git has
-    /// made the worktree (e.g. to send its first message). If git fails, the
-    /// thread says why. Errors (without making a thread) if `from` isn't in a
-    /// git repository with a main checkout, or the name won't do.
+    /// `from` is in (see [`Thread::move_to_new_worktree`]), in the main
+    /// checkout's project. The thread is there at once; messages sent to it
+    /// wait until git has made the worktree. Errors (without making a thread)
+    /// if `from` isn't in a git repository with a main checkout, or the name
+    /// won't do.
     pub fn start_in_worktree(
         &mut self,
         from: &Path,
         name: &str,
         id: Option<String>,
         setup: NewThread,
-        then: impl FnOnce(&mut Thread, &mut Context<Thread>) + 'static,
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
         let name = name.trim();
@@ -492,21 +491,8 @@ impl AppState {
             return Err(format!("{} already exists.", path.display()));
         }
         let ix = self.ensure_project(main.clone());
-        let thread = self.start_thread_at(ix, path, id, setup, cx);
-        let name = name.to_owned();
-        let task = cx.background_spawn(async move { git::add_worktree(&main, &name) });
-        let weak = thread.downgrade();
-        cx.spawn(async move |_, cx| {
-            let made = task.await;
-            let _ = weak.update(cx, |thread, cx| match made {
-                Ok(_) => {
-                    thread.refresh_location(cx);
-                    then(thread, cx);
-                }
-                Err(err) => thread.report_error(format!("Couldn't make the worktree: {err}"), cx),
-            });
-        })
-        .detach();
+        let thread = self.start_thread_at(ix, main, id, setup, cx);
+        thread.update(cx, |t, cx| t.move_to_new_worktree(name, true, cx))?;
         Ok(thread)
     }
 

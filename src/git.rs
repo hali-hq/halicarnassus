@@ -119,6 +119,47 @@ pub fn check_worktree_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A branch name made from the start of a message: its first few words,
+/// lowercase, joined by dashes ("Fix the sidebar's scroll jump" →
+/// "fix-the-sidebar-s-scroll"). "thread" if nothing's left.
+pub fn name_from(text: &str) -> String {
+    const MAX_WORDS: usize = 5;
+    const MAX_LEN: usize = 32;
+    let mut name = String::new();
+    let words = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(MAX_WORDS);
+    for word in words {
+        if !name.is_empty() && name.len() + 1 + word.len() > MAX_LEN {
+            break;
+        }
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.extend(word.chars().take(MAX_LEN).map(|c| c.to_ascii_lowercase()));
+    }
+    if name.is_empty() { "thread".to_owned() } else { name }
+}
+
+/// Whether the repository with main checkout `main` has a branch `name`
+/// (loose or packed). Reads files only.
+fn branch_exists(main: &Path, name: &str) -> bool {
+    let git = main.join(".git");
+    git.join("refs/heads").join(name).is_file()
+        || std::fs::read_to_string(git.join("packed-refs"))
+            .is_ok_and(|refs| refs.lines().any(|l| l.split_once(' ').is_some_and(|(_, r)| r == format!("refs/heads/{name}"))))
+}
+
+/// `base`, or `base-2`, `base-3`… : the first that's free as both a worktree
+/// folder and a branch, so a new worktree never takes over existing work.
+pub fn free_worktree_name(main: &Path, base: &str) -> String {
+    (1..)
+        .map(|n| if n == 1 { base.to_owned() } else { format!("{base}-{n}") })
+        .find(|name| !worktree_path(main, name).exists() && !branch_exists(main, name))
+        .unwrap_or_else(|| base.to_owned())
+}
+
 /// Make the worktree `name` of the repository whose main checkout is `main`,
 /// at [`worktree_path`], on branch `name`: a new branch from the main
 /// checkout's HEAD, or the existing branch of that name. Runs `git`, so call
@@ -302,6 +343,23 @@ mod tests {
     fn outside_git() {
         let tmp = tmp();
         assert_eq!(checkout(&tmp.0), None);
+    }
+
+    #[test]
+    fn names_from_messages() {
+        assert_eq!(name_from("Fix the sidebar's scroll jump, please"), "fix-the-sidebar-s-scroll");
+        assert_eq!(name_from("  ✨ "), "thread");
+        assert_eq!(name_from("Supercalifragilisticexpialidocious-and-more words"), "supercalifragilisticexpialidocio");
+        assert!(check_worktree_name(&name_from("a/b: c?")).is_ok());
+
+        let (_tmp, main) = repo();
+        assert_eq!(free_worktree_name(&main, "main"), "main-2");
+        assert_eq!(free_worktree_name(&main, "fresh"), "fresh");
+        add_worktree(&main, "fresh").unwrap();
+        assert_eq!(free_worktree_name(&main, "fresh"), "fresh-2");
+        git(&main, &["branch", "packed"]);
+        git(&main, &["pack-refs", "--all"]);
+        assert_eq!(free_worktree_name(&main, "packed"), "packed-2");
     }
 
     #[test]

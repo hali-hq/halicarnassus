@@ -315,6 +315,10 @@ pub struct Thread {
     pub checkout: Option<git::Checkout>,
     /// The session's transcript file, once found.
     transcript: Option<PathBuf>,
+    /// Git is making the worktree this thread moved into
+    /// ([`Thread::move_to_new_worktree`]): the folder it was in before.
+    /// Messages wait in the outbox until the worktree is there.
+    worktree_pending: Option<PathBuf>,
     /// Selected model alias; `None` means the CLI default.
     pub model: Option<String>,
     /// Selected effort level; `None` means the CLI default.
@@ -452,6 +456,7 @@ impl Thread {
             cwd,
             work_dir: None,
             transcript: None,
+            worktree_pending: None,
             model,
             effort,
             mode,
@@ -720,13 +725,6 @@ impl Thread {
         ix
     }
 
-    /// Show an error in the transcript (something outside the session went
-    /// wrong, e.g. making its worktree).
-    pub fn report_error(&mut self, text: String, cx: &mut Context<Self>) {
-        self.notice(text, true);
-        cx.notify();
-    }
-
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.push(ItemKind::Notice {
             text: text.into(),
@@ -781,6 +779,9 @@ impl Thread {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
+        }
+        if self.worktree_pending.is_some() {
+            return self.hold(text, attachments, sender, cx);
         }
         if self.is_running() {
             self.steer(text, attachments, sender, cx);
@@ -874,13 +875,92 @@ impl Thread {
         if text.is_empty() && attachments.is_empty() {
             return;
         }
-        if !self.is_running() {
+        if !self.is_running() && self.worktree_pending.is_none() {
             return self.send_from(text, attachments, sender, cx);
         }
+        self.hold(text, attachments, sender, cx);
+    }
+
+    /// Put a message in the outbox as queued, to go out later.
+    fn hold(&mut self, text: String, attachments: Vec<Attachment>, sender: Option<Sender>, cx: &mut Context<Self>) {
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, sender });
         self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Before its first message, move the thread into a new git worktree of
+    /// its repository, made in the background (see [`git::add_worktree`]):
+    /// `<main checkout>/.claude/worktrees/<name>` on branch `<name>`. With
+    /// `exact`, `name` is used as given (an existing branch of that name is
+    /// checked out); otherwise it's made from `name` as text (the first
+    /// message, say) and kept clear of existing branches and folders.
+    /// Messages sent meanwhile wait in the outbox and go out once git is
+    /// done. If git fails, the thread goes back to its folder, says why, and
+    /// keeps them queued. Returns the worktree's folder.
+    pub fn move_to_new_worktree(&mut self, name: &str, exact: bool, cx: &mut Context<Self>) -> Result<PathBuf, String> {
+        if !self.items.is_empty() || self.session_id.is_some() || self.worktree_pending.is_some() {
+            return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
+        }
+        let main = git::checkout(&self.cwd)
+            .and_then(|c| c.main)
+            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", self.cwd.display()))?;
+        let name = if exact {
+            let name = name.trim().to_owned();
+            git::check_worktree_name(&name)?;
+            name
+        } else {
+            git::free_worktree_name(&main, &git::name_from(name))
+        };
+        let path = git::worktree_path(&main, &name);
+        if path.exists() {
+            return Err(format!("{} already exists.", path.display()));
+        }
+        self.worktree_pending = Some(std::mem::replace(&mut self.cwd, path.clone()));
+        self.work_dir = None;
+        self.persist_dirty = true;
+        // What it will be, so the branch shows while git works.
+        self.checkout = Some(git::Checkout {
+            root: path.clone(),
+            branch: Some(name.clone()),
+            commit: None,
+            main: Some(main.clone()),
+        });
+        let task = cx.background_spawn(async move { git::add_worktree(&main, &name) });
+        cx.spawn(async move |this, cx| {
+            let made = task.await;
+            let _ = this.update(cx, |thread, cx| thread.worktree_made(made, cx));
+        })
+        .detach();
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        Ok(path)
+    }
+
+    /// Git is done making the worktree: send what waited, or go back.
+    fn worktree_made(&mut self, made: Result<PathBuf, String>, cx: &mut Context<Self>) {
+        let Some(before) = self.worktree_pending.take() else { return };
+        match made {
+            Ok(_) => {
+                self.refresh_location(cx);
+                // The first waiting message starts the turn; any others wait
+                // for it to end, as queued messages do.
+                if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
+                    let next = self.outbox.remove(ix);
+                    self.persist_dirty = true;
+                    self.send_from(next.text, next.attachments, next.sender, cx);
+                }
+            }
+            Err(err) => {
+                self.cwd = before;
+                self.persist_dirty = true;
+                self.update_checkout(true, cx);
+                let waiting = if self.outbox.is_empty() { "" } else { " Your message is still queued: send it from here, or take it back to edit." };
+                self.notice(format!("Couldn't make the worktree: {err}.{waiting}"), true);
+            }
+        }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
     }
