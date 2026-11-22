@@ -1570,7 +1570,9 @@ struct ListChanges {
 
 /// Compare keys by common prefix and suffix, then pair the rows in between
 /// by position: pairs whose key differs are re-measured, and the rows left
-/// over (inserted or removed) are spliced in after them.
+/// over (inserted or removed) are spliced in after them. Lists that share
+/// no row at either end are new contents (a filter typed, another folder):
+/// all spliced, which puts the scroll back at the top.
 fn list_changes(old: &[String], new: &[String]) -> ListChanges {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let max_suffix = old.len().min(new.len()) - prefix;
@@ -1581,6 +1583,9 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
         .take(max_suffix)
         .take_while(|(a, b)| a == b)
         .count();
+    if prefix == 0 && suffix == 0 {
+        return ListChanges { remeasure: Vec::new(), splice: Some((0..old.len(), new.len())) };
+    }
     let (old_mid, new_mid) = (old.len() - prefix - suffix, new.len() - prefix - suffix);
     let paired = old_mid.min(new_mid);
     let remeasure = (prefix..prefix + paired).filter(|&i| old[i] != new[i]).collect();
@@ -1599,6 +1604,13 @@ mod tests {
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
         let c = list_changes(&keys(old), &keys(new));
         (c.remeasure, c.splice)
+    }
+
+    #[test]
+    fn a_list_sharing_no_row_at_either_end_is_replaced() {
+        // Typing in a filter: the scroll goes back to the top.
+        assert_eq!(changes("a b c d", "m1 m2"), (vec![], Some((0..4, 2))));
+        assert_eq!(changes("", "a b"), (vec![], Some((0..0, 2))));
     }
 
     #[test]

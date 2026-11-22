@@ -241,8 +241,8 @@ hal: drive the running Halicarnassus app.
                                     also read-files, write-files, threads)
   hal revoke <id> [capability]      decline it (stops the plugin's processes)
 
-`hal <command> --help` shows one command's usage. Options start with `--`; put `--` before
-text that starts with `--` itself (`hal keys -- --x`).";
+`hal <command> --help` (or `-h`) shows one command's usage. Options start with `--`; put `--`
+before text that starts with `--` itself, or is `-h` (`hal keys -- --x`).";
 
 /// The lines of `help` about `command` (`"hal open"`, `"hal thread new"`):
 /// each entry that starts with it, with its continuation lines. `None` if
@@ -547,7 +547,8 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             ),
             None,
         ) => {
-            fail(format!("`hal {command}` needs an argument.\n\n{HELP}"))
+            let usage = usage(HELP, &format!("hal {command}")).unwrap_or_else(|| HELP.to_owned());
+            fail(format!("`hal {command}` needs an argument.\n\n{usage}"))
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
     }
