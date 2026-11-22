@@ -982,8 +982,8 @@ impl PluginView {
             let handle = div()
                 .id(SharedString::from(format!("split-{}-{ix}", spec.id)))
                 .absolute()
-                .when(self.divider_lit(&spec.id, ix), |s| s.bg(theme::accent().opacity(0.35)))
-                .hover(|s| s.bg(theme::accent().opacity(0.35)))
+                .when(self.divider_lit(&spec.id, ix), |s| s.bg(divider_highlight()))
+                .hover(|s| s.bg(divider_highlight()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
@@ -1079,7 +1079,7 @@ impl PluginView {
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
                     .cursor(CursorStyle::Crosshair)
-                    .when(lit, |s| s.bg(theme::accent().opacity(0.35)))
+                    .when(lit, |s| s.bg(divider_highlight()))
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1594,6 +1594,12 @@ struct SplitBounds {
     root: Point<Pixels>,
     /// By split id: the splits drawn last render.
     splits: HashMap<String, Bounds<Pixels>>,
+}
+
+/// A divider (or junction) under the pointer or being dragged: a neutral
+/// tint, so it doesn't read as the accent's "selected".
+fn divider_highlight() -> Hsla {
+    theme::text_muted().opacity(0.45)
 }
 
 /// Junction handles are this square, centered where the dividers meet.
