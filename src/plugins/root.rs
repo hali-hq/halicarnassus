@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::{
-    hint, manager,
+    hint, manager, quit,
     registry::{self, PluginRegistry, RenderEpoch},
     runtime::t,
     view::{Mount, PluginView},
@@ -83,6 +83,7 @@ impl Root {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();
         cx.default_global::<hint::ModifierHint>();
+        cx.default_global::<quit::QuitPrompt>();
         // The focused widget stopped being drawn (an input a plugin took
         // away): the view around it takes the keyboard, so its keys and
         // scrolling still work.
@@ -108,6 +109,7 @@ impl Root {
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
                 cx.observe_global::<hint::ModifierHint>(|_, cx| cx.notify()),
+                cx.observe_global::<quit::QuitPrompt>(|_, cx| cx.notify()),
                 cx.observe_window_activation(window, |_, window, cx| {
                     if !window.is_window_active() {
                         hint::deactivated(cx);
@@ -668,6 +670,7 @@ impl Render for Root {
             .child(body)
             .children(drag_strip)
             .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))
+            .children(quit::notice(cx).map(quit_notice))
             .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
@@ -696,6 +699,28 @@ fn hint_layer(view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>) -> 
             .child(div().w((viewport.width - px(32.)).min(px(720.)).max(px(0.))).child(view.clone())),
     )
     .priority(2)
+    .into_any_element()
+}
+
+/// "Press ⌘Q again to quit": a pill at the top centre, over everything but
+/// approval cards, while the first press of the quit key waits for a second.
+fn quit_notice(text: String) -> AnyElement {
+    deferred(
+        div().absolute().top(px(48.)).left_0().right_0().flex().justify_center().child(
+            div()
+                .px_4()
+                .py_2()
+                .rounded_full()
+                .bg(theme::surface_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(text),
+        ),
+    )
+    .priority(4)
     .into_any_element()
 }
 
