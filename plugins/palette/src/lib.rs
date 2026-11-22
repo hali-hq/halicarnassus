@@ -56,7 +56,7 @@ impl Target {
         }
     }
 
-    /// Whether it opens in a pane (so ⌘Enter can put it beside).
+    /// Whether it opens in a pane (so ⌘Enter can choose which).
     fn opens_in_pane(&self) -> bool {
         matches!(self, Target::Thread(_) | Target::Open(_))
     }
@@ -274,10 +274,10 @@ impl Palette {
     }
 
     /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
-    /// `beside` (⌘Enter, ⌘-click) opens a thread or catalog entry in a new
-    /// pane beside the one used last, as the sidebar's ⌘-click does;
-    /// commands and layouts run as usual.
-    fn run(&mut self, ix: usize, beside: bool) {
+    /// `choose` (⌘Enter, ⌘-click) opens a thread or catalog entry in a new
+    /// pane the user places with ⌘P's ghost; commands and layouts run as
+    /// usual.
+    fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {
             self.fill();
         }
@@ -287,9 +287,8 @@ impl Palette {
         host::close_modal();
         match target {
             Target::Command(id) => host::run_command(id),
-            Target::Thread(_) | Target::Open(_) => {
-                host::open(&key, if beside { Placement::Beside } else { Placement::Auto });
-            }
+            Target::Thread(_) | Target::Open(_) if choose => open_choosing(&key),
+            Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
         }
     }
@@ -389,13 +388,33 @@ impl Plugin for Palette {
                 let Ok(ix) = ix.parse::<usize>() else { return };
                 match name {
                     "run" => self.run(ix, false),
-                    "run-beside" => self.run(ix, true),
+                    "run-choosing" => self.run(ix, true),
                     _ => {}
                 }
             }
             _ => {}
         }
     }
+}
+
+/// The tiling layout, whose ⌘P ghost places what ⌘Enter opens.
+const TILING: &str = "hal.layouts/tiling";
+
+/// Open `reference` in a new pane the user places: the tiling layout's ⌘P
+/// ghost, carrying it (`hal.layouts/new-pane:<reference>`; the host takes
+/// what's after the last `/` as the command, so `/` and `%` are escaped).
+/// Another layout has no ghost: it goes beside the pane used last.
+fn open_choosing(reference: &str) {
+    if host::current_layout() == TILING {
+        host::run_command(&format!("hal.layouts/new-pane:{}", escape(reference)));
+    } else {
+        host::open(reference, Placement::Beside);
+    }
+}
+
+/// `/` and `%` as `%2F` and `%25`, so a reference fits in a command's name.
+fn escape(reference: &str) -> String {
+    reference.replace('%', "%25").replace('/', "%2F")
 }
 
 /// Where row `ix` sits among the rows box's children, given which rows are
@@ -411,7 +430,7 @@ fn row_child(recent: &[bool], ix: usize) -> u32 {
 }
 
 /// Row `ix`. `opens` says it opens in a pane: selected, it shows the ⌘↵
-/// hint for opening it beside, and ⌘-click does that too.
+/// hint for choosing which, and ⌘-click does that too.
 fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
     div()
         .flex_row()
@@ -424,7 +443,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
         .when(selected, |d| d.bg("accent-soft"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("run", ix))
-        .when(opens, |d| d.on_cmd_click(action("run-beside", ix)))
+        .when(opens, |d| d.on_cmd_click(action("run-choosing", ix)))
         .child(icon(&entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
         .child(div().flex_none().text_color("text").child(entry.title))
         .child(
@@ -450,7 +469,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
             )
         })
         .when(selected && opens, |d| {
-            d.child(div().flex_none().text_xs().text_color("text-faint").child("⌘↵ new pane"))
+            d.child(div().flex_none().text_xs().text_color("text-faint").child("⌘↵ choose pane"))
         })
         .when_some(entry.keys, |d, keys| {
             d.child(
@@ -485,5 +504,10 @@ mod tests {
         assert_eq!((0..4).map(|ix| row_child(&recent, ix)).collect::<Vec<_>>(), vec![0, 2, 3, 5]);
         // Nothing recent: no headings.
         assert_eq!(row_child(&[false, false], 1), 1);
+    }
+
+    #[test]
+    fn escaped_references_have_no_slashes() {
+        assert_eq!(escape("file:/tmp/a%2F.rs"), "file:%2Ftmp%2Fa%252F.rs");
     }
 }

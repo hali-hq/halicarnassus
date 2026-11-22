@@ -187,6 +187,11 @@ impl Plugin for Layouts {
                     "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
                     "new-pane" => self.command(tiling::Tiling::new_pane),
+                    // ⌘P's ghost for a reference (⌘Enter in ⌘K): see `unescape`.
+                    name if name.starts_with("new-pane:") => {
+                        let reference = unescape(&name["new-pane:".len()..]);
+                        self.command(|t| t.new_pane_showing(&reference));
+                    }
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
@@ -235,4 +240,20 @@ impl Plugin for Layouts {
     }
 }
 
+/// The reference in a `new-pane:<reference>` command, which other plugins
+/// run as `hal.layouts/new-pane:<reference>` (⌘K's ⌘Enter does). The host
+/// takes what's after the last `/` as the command, so the reference comes
+/// with `%` and `/` written as `%25` and `%2F`.
+fn unescape(s: &str) -> String {
+    s.replace("%2F", "/").replace("%25", "%")
+}
+
 export_plugin!(Layouts);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unescape_undoes_the_escaping() {
+        assert_eq!(super::unescape("file:%2Ftmp%2Fa%252F.rs"), "file:/tmp/a%2F.rs");
+    }
+}

@@ -127,6 +127,9 @@ pub struct Tiling {
     /// Where ⌘P's ghost would go while the arrow keys move it about. Only
     /// drawn over the panes: they don't change until Enter puts it there.
     ghost: Option<Spot>,
+    /// What Enter shows in the ghost's pane: a reference (⌘K's ⌘Enter), or
+    /// "" for an empty pane with its picker open (⌘P).
+    ghost_shows: String,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
     /// The last pane added, with the tree's shape just before and just after:
@@ -168,6 +171,7 @@ impl Default for Tiling {
             picked: 0,
             awaiting_thread: None,
             ghost: None,
+            ghost_shows: String::new(),
             sidebar_share: None,
             added: None,
         }
@@ -857,8 +861,7 @@ impl Tiling {
             host::select_thread(thread);
         }
         // Give the keyboard to what it shows now, once it's mounted.
-        host::set_timer(30, &format!("tile-focus-view:{pane}"));
-        host::set_timer(250, &format!("tile-focus-view:{pane}:again"));
+        focus_view_soon(pane);
         true
     }
 
@@ -925,6 +928,13 @@ impl Tiling {
     /// about. Nothing changes until Enter puts a pane there (and opens its
     /// picker); Escape forgets it.
     pub fn new_pane(&mut self) {
+        self.new_pane_showing("");
+    }
+
+    /// ⌘P's ghost, for `reference` (⌘Enter in ⌘K): Enter puts a pane
+    /// showing it where the ghost is. "" is ⌘P's empty pane.
+    pub fn new_pane_showing(&mut self, reference: &str) {
+        self.ghost_shows = reference.to_owned();
         if self.ghost.is_none() {
             let target = self.command_pane();
             self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
@@ -938,7 +948,7 @@ impl Tiling {
                 rim: Some(faded("accent", 0.7)),
                 cutout: None,
                 // Drawn by the host above the blur, so it stays sharp.
-                title: Some("New pane".into()),
+                title: Some(if reference.is_empty() { "New pane" } else { "Open in a new pane" }.into()),
                 hints: [("← ↑ → ↓", "move it"), ("Enter", "put it here"), ("Esc", "cancel")]
                     .map(|(keys, what)| (keys.to_owned(), what.to_owned()))
                     .to_vec(),
@@ -1061,13 +1071,14 @@ impl Tiling {
         true
     }
 
-    /// Enter: a new, empty pane where the ghost is, with its picker open.
-    /// Returns the pane, if there was a ghost.
+    /// Enter: a new pane where the ghost is, showing what the ghost was for
+    /// (empty for ⌘P). Returns the pane, if there was a ghost.
     fn place_ghost(&mut self) -> Option<u32> {
         let spot = self.ghost.take()?;
         let id = self.next_id;
         self.next_id += 1;
-        self.add(Pane::new(id, ""), |root, pane, next_id| spot.apply(root, pane, next_id)).then(|| {
+        let shows = std::mem::take(&mut self.ghost_shows);
+        self.add(Pane::new(id, &shows), |root, pane, next_id| spot.apply(root, pane, next_id)).then(|| {
             self.focus(id);
             id
         })
@@ -1081,13 +1092,23 @@ impl Tiling {
             return false;
         }
         match key {
-            "enter" => match self.place_ghost() {
-                Some(id) => {
-                    self.start_picking(id);
-                    true
+            "enter" => {
+                let shows = self.ghost_shows.clone();
+                match self.place_ghost() {
+                    Some(id) if shows.is_empty() => self.start_picking(id),
+                    Some(id) => {
+                        // Shown like any `open`: a thread becomes the active one.
+                        if let Some(thread) = shows.strip_prefix("thread:").filter(|t| !t.is_empty())
+                            && host::active_thread().as_deref() != Some(thread)
+                        {
+                            host::select_thread(thread);
+                        }
+                        focus_view_soon(id);
+                    }
+                    None => return false,
                 }
-                None => false,
-            },
+                true
+            }
             "escape" => {
                 self.ghost = None;
                 false
@@ -1886,6 +1907,12 @@ impl Tiling {
     }
 }
 
+/// Give the keyboard to what pane `pane` shows, once it's mounted.
+fn focus_view_soon(pane: u32) {
+    host::set_timer(30, &format!("tile-focus-view:{pane}"));
+    host::set_timer(250, &format!("tile-focus-view:{pane}:again"));
+}
+
 /// Focus pane `pane`'s field once it's drawn. A second try later covers a
 /// slow render (the field doesn't exist until then).
 fn focus_soon(pane: u32) {
@@ -2207,6 +2234,7 @@ impl Persist for Tiling {
             picked: 0,
             awaiting_thread: None,
             ghost: None,
+            ghost_shows: String::new(),
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             added: None,
         })
@@ -2451,6 +2479,17 @@ mod tests {
         }
         assert_eq!(layout(&t), panes);
         assert_eq!(t.pane_count(), 3);
+    }
+
+    #[test]
+    fn a_ghost_for_a_reference_places_a_pane_showing_it() {
+        let mut t = two_panes_and_a_ghost();
+        t.ghost_shows = "thread:t7".into();
+        let id = t.place_ghost().unwrap();
+        assert_eq!(t.root.pane(id).unwrap().show, "thread:t7");
+        assert_eq!(t.focused, id);
+        // The next ⌘P ghost is an empty pane again.
+        assert!(t.ghost_shows.is_empty());
     }
 
     fn beside(target: u32, axis: Axis, before: bool) -> Option<Spot> {
