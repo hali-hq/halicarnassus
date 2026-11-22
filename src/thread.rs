@@ -1886,6 +1886,7 @@ impl Thread {
             ClaudeEvent::Task(event) => {
                 let running = self.tasks.running_in_background();
                 if self.tasks.apply(event) {
+                    self.resolve_task_calls();
                     self.persist_dirty = true;
                     // The sidebar marks threads with work still running.
                     if running != self.tasks.running_in_background() {
@@ -2197,12 +2198,21 @@ impl Thread {
     }
 
     pub fn find_tool(&self, id: &str) -> Option<usize> {
-        if id.is_empty() {
-            return None;
+        find_tool_in(&self.items, id)
+    }
+
+    /// Note each task's tool call (item and tool name), the first time it
+    /// can be found, so the task list never has to search the transcript.
+    fn resolve_task_calls(&mut self) {
+        let items = &self.items;
+        for task in self.tasks.unresolved() {
+            let Some(ix) = task.tool_use_id.as_deref().and_then(|id| find_tool_in(items, id)) else {
+                continue;
+            };
+            if let ItemKind::Tool(tool) = &items[ix].kind {
+                task.call = Some((items[ix].id, tool.name.clone()));
+            }
         }
-        self.items
-            .iter()
-            .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
     }
 }
 
@@ -2320,4 +2330,14 @@ mod tests {
         let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
         assert!(!json.contains("worktree_pending"));
     }
+}
+
+/// The newest tool call with this id (see [`Thread::find_tool`]).
+fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
 }

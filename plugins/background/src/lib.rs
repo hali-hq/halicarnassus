@@ -217,7 +217,6 @@ impl Background {
             return;
         };
         match name {
-            "select" => {}
             "stop" => host::stop_task(thread, &task.id),
             "output" => {
                 if let Some(file) = &task.output_file {
@@ -229,6 +228,7 @@ impl Background {
                     host::call_plugin("hal.conversation", "reveal", &[thread.to_owned(), item.to_string()]);
                 }
             }
+            // "select": picked above.
             _ => {}
         }
     }
@@ -249,11 +249,9 @@ impl Background {
                 return self.action(&format!("{other}:{thread}|{id}"));
             }
         };
-        if let Some(next) = here.checked_add_signed(step).and_then(|ix| tasks.get(ix)) {
-            let id = next.id.clone();
-            self.select(&thread, &id);
-            host::scroll_to_child(ROWS, (here as isize + step) as u32);
-        }
+        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < tasks.len()) else { return };
+        self.select(&thread, &tasks[next].id);
+        host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
 }
 

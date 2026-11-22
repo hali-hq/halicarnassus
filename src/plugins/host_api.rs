@@ -97,23 +97,18 @@ impl Host for HostState {
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
             return Vec::new();
         };
-        let thread = entity.read(cx);
-        thread
+        entity
+            .read(cx)
             .tasks
             .all()
             .iter()
             .map(|task| {
-                let call = task.tool_use_id.as_deref().and_then(|id| thread.find_tool(id));
-                let tool = call.and_then(|ix| match &thread.items[ix].kind {
-                    ItemKind::Tool(tool) => Some((thread.items[ix].id, tool.name.clone())),
-                    _ => None,
-                });
                 let progress = task.progress.as_ref();
                 t::BackgroundTask {
                     id: task.id.clone(),
                     kind: task.kind.clone(),
-                    tool: tool.as_ref().map(|(_, name)| name.clone()),
-                    item: tool.map(|(item, _)| item),
+                    tool: task.call.as_ref().map(|(_, name)| name.clone()),
+                    item: task.call.as_ref().map(|(item, _)| *item),
                     description: task.description.clone(),
                     background: task.background,
                     status: task.status.as_str().to_owned(),

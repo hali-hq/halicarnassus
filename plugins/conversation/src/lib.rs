@@ -222,7 +222,7 @@ impl Plugin for Conversation {
 
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match method {
-            "reveal" => self.reveal(&args),
+            "reveal" => reveal(&args),
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
@@ -333,20 +333,6 @@ impl Conversation {
         if self.drawers.remove(thread).is_none() {
             self.drawers.insert(thread.to_owned(), String::new());
         }
-    }
-
-    /// `reveal <thread> <item>`: scroll the transcript to that item (the
-    /// drawer's sections use it to go to the tool call that started
-    /// something).
-    fn reveal(&mut self, args: &[String]) -> Result<String, String> {
-        let [thread, item] = args else { return Err("Usage: reveal <thread> <item>".into()) };
-        let item: u64 = item.parse().map_err(|_| format!("Not an item id: {item}"))?;
-        let row = host::thread_items(thread)
-            .iter()
-            .position(|key| key.id == item)
-            .ok_or_else(|| format!("Thread {thread} has no item {item}."))?;
-        host::scroll_to_child(&transcript_list(thread), row as u32);
-        Ok(format!("Scrolled to item {item}."))
     }
 
     fn bump(&mut self, slot: &str) {
@@ -1648,6 +1634,20 @@ fn parse_other_input(id: &str) -> Option<(String, usize)> {
     let rest = id.strip_prefix("q-other|")?;
     let (slot, qi) = rest.rsplit_once('|')?;
     Some((slot.to_owned(), qi.parse().ok()?))
+}
+
+/// `reveal <thread> <item>`: scroll the transcript to that item (the
+/// drawer's sections use it to go to the tool call that started
+/// something).
+fn reveal(args: &[String]) -> Result<String, String> {
+    let [thread, item] = args else { return Err("Usage: reveal <thread> <item>".into()) };
+    let item: u64 = item.parse().map_err(|_| format!("Not an item id: {item}"))?;
+    let row = host::thread_items(thread)
+        .iter()
+        .position(|key| key.id == item)
+        .ok_or_else(|| format!("Thread {thread} has no item {item}."))?;
+    host::scroll_to_child(&transcript_list(thread), row as u32);
+    Ok(format!("Scrolled to item {item}."))
 }
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the

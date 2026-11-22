@@ -62,6 +62,10 @@ pub struct BackgroundTask {
     /// The tool call that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    /// That call's transcript item and tool name, once found (see
+    /// [`Tasks::unresolved`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<(u64, String)>,
     /// It runs in the background; otherwise the turn is waiting for it.
     pub background: bool,
     pub status: TaskStatus,
@@ -86,6 +90,7 @@ impl BackgroundTask {
             kind,
             description,
             tool_use_id: None,
+            call: None,
             background: false,
             status: TaskStatus::Running,
             started_at: store::now_unix(),
@@ -129,55 +134,72 @@ impl Tasks {
         self.0.iter().find(|t| t.id == id)
     }
 
-    fn entry(&mut self, id: &str, kind: &str, description: &str) -> &mut BackgroundTask {
-        let ix = match self.0.iter().position(|t| t.id == id) {
-            Some(ix) => ix,
-            None => {
-                self.0.push(BackgroundTask::new(id.to_owned(), kind.to_owned(), description.to_owned()));
-                self.0.len() - 1
+    /// Tasks whose tool call hasn't been found in the transcript yet: set
+    /// [`BackgroundTask::call`] once it is, so readers never search for it.
+    pub fn unresolved(&mut self) -> impl Iterator<Item = &mut BackgroundTask> {
+        self.0.iter_mut().filter(|t| t.call.is_none() && t.tool_use_id.is_some())
+    }
+
+    /// Change task `id` (made with `kind` and `description` if it's new).
+    /// Whether that changed anything.
+    fn update(&mut self, id: &str, kind: &str, description: &str, f: impl FnOnce(&mut BackgroundTask)) -> bool {
+        match self.0.iter_mut().find(|t| t.id == id) {
+            Some(task) => {
+                let before = task.clone();
+                f(task);
+                *task != before
             }
-        };
-        &mut self.0[ix]
+            None => {
+                let mut task = BackgroundTask::new(id.to_owned(), kind.to_owned(), description.to_owned());
+                f(&mut task);
+                self.0.push(task);
+                true
+            }
+        }
     }
 
     /// Take in what the CLI reported. Returns whether anything changed.
     pub fn apply(&mut self, event: TaskEvent) -> bool {
-        let before = self.0.clone();
-        match event {
+        let changed = match event {
             TaskEvent::Started {
                 id,
                 tool_use_id,
                 description,
                 kind,
                 background,
-            } => {
-                let task = self.entry(&id, &kind, &description);
-                task.tool_use_id = tool_use_id.or(task.tool_use_id.take());
+            } => self.update(&id, &kind, &description, |task| {
+                if tool_use_id.is_some() {
+                    task.tool_use_id = tool_use_id;
+                }
                 task.background |= background;
-            }
+            }),
             TaskEvent::Background(running) => {
+                let mut changed = false;
                 for brief in &running {
-                    let task = self.entry(&brief.id, &brief.kind, &brief.description);
-                    task.background = true;
-                    if !brief.description.is_empty() {
-                        task.description.clone_from(&brief.description);
-                    }
+                    changed |= self.update(&brief.id, &brief.kind, &brief.description, |task| {
+                        task.background = true;
+                        if !brief.description.is_empty() {
+                            task.description.clone_from(&brief.description);
+                        }
+                    });
                 }
                 // The list is the truth: one missing from it has ended, even
                 // if its notification hasn't come (it says how, when it does).
                 for task in &mut self.0 {
                     if task.background && task.is_running() && !running.iter().any(|b| b.id == task.id) {
                         task.end(TaskStatus::Completed);
+                        changed = true;
                     }
                 }
+                changed
             }
             TaskEvent::Status { id, status } => {
-                if let Some(task) = self.0.iter_mut().find(|t| t.id == id) {
-                    match TaskStatus::from_cli(&status) {
+                let known = self.get(&id).is_some();
+                known
+                    && self.update(&id, "", "", |task| match TaskStatus::from_cli(&status) {
                         TaskStatus::Running => task.status = TaskStatus::Running,
                         ended => task.end(ended),
-                    }
-                }
+                    })
             }
             TaskEvent::Ended {
                 id,
@@ -185,8 +207,7 @@ impl Tasks {
                 status,
                 output_file,
                 summary,
-            } => {
-                let task = self.entry(&id, "", "");
+            } => self.update(&id, "", "", |task| {
                 if task.tool_use_id.is_none() {
                     task.tool_use_id = tool_use_id;
                 }
@@ -197,15 +218,14 @@ impl Tasks {
                 if summary.is_some() {
                     task.summary = summary;
                 }
-            }
+            }),
             TaskEvent::Progress {
                 id,
                 tool_use_id,
                 tokens,
                 tool_uses,
                 last_tool,
-            } => {
-                let task = self.entry(&id, "local_agent", "");
+            } => self.update(&id, "local_agent", "", |task| {
                 if task.tool_use_id.is_none() {
                     task.tool_use_id = tool_use_id;
                 }
@@ -214,10 +234,10 @@ impl Tasks {
                     tool_uses,
                     last_tool,
                 });
-            }
-        }
+            }),
+        };
         self.trim();
-        self.0 != before
+        changed
     }
 
     /// A tool call's result came in: a task it started says there where its
@@ -311,6 +331,19 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Stopped);
         assert!(task.ended_at.is_some());
         assert_eq!(tasks.running_in_background(), 0);
+    }
+
+    #[test]
+    fn tool_calls_are_looked_up_until_found() {
+        let mut tasks = Tasks::default();
+        tasks.apply(started("b1"));
+        assert_eq!(tasks.unresolved().count(), 1);
+        for task in tasks.unresolved() {
+            task.call = Some((7, "Bash".into()));
+        }
+        assert_eq!(tasks.unresolved().count(), 0);
+        // Hearing about it again changes nothing.
+        assert!(!tasks.apply(started("b1")));
     }
 
     #[test]
