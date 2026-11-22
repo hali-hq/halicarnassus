@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795381558,
+  "description": "Let the user change a theme's colors from Settings → Appearance instead of them being hard-coded: the accent (focused-pane underline, selection, buttons), highlights such as split dividers while dragged, and the other theme tokens.\n\nToday the palette is fixed: defaults in `src/ui/theme.rs`, and each theme in `plugins/themes` overrides tokens with hex constants. The accent was just changed from coral to blue by editing those constants (see docs/history/2026-11-22.md, \"Accent: blue instead of coral\").\n\nIdeas: a color picker per token (or a few key ones: accent, highlight, backgrounds) on top of the chosen theme, saved in the themes plugin's settings and applied as token overrides. Maybe give the divider highlight its own token (now `text-muted` at 45% via `divider_highlight()` in `src/plugins/view.rs`) so it can be customized too.",
+  "id": "T-vgxf",
+  "labels": [
+    "theme"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Customize theme colors in Settings",
+  "updated": 1795381558
+}
