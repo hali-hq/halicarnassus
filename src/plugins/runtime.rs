@@ -118,8 +118,14 @@ pub enum Effect {
     PublishCatalog(Vec<t::CatalogEntry>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
-    /// `start-thread`: a background thread with this id, and its first message.
-    StartThread { id: String, cwd: PathBuf, prompt: String },
+    /// `start-thread(-with)`: a background thread with this id, set up as
+    /// asked, and its first message.
+    StartThread {
+        id: String,
+        cwd: PathBuf,
+        prompt: String,
+        setup: Box<crate::app_state::NewThread>,
+    },
     /// The user went somewhere (`host::visit`).
     Visit(String),
 }
@@ -142,6 +148,10 @@ pub struct HostState {
     pub kv_dirty: bool,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
+    /// Where this instance was loaded from: its origin and crate key. Set
+    /// right after it's instantiated. Trust decisions use this rather than
+    /// the manifest id, which any plugin can copy.
+    pub source: Option<(super::registry::Origin, String)>,
 }
 
 impl WasiView for HostState {
@@ -245,6 +255,7 @@ impl Runtime {
                 kv,
                 kv_dirty: false,
                 capabilities: Vec::new(),
+                source: None,
             },
         );
         store.epoch_deadline_trap();

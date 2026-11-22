@@ -53,6 +53,9 @@ impl Plugin for Conversation {
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
+            // Answers permission prompts and questions. Built-ins have it
+            // without asking; declared so the manifest says what it does.
+            .capability("threads")
             .build()
     }
 

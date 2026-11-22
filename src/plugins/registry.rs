@@ -888,8 +888,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
-            Effect::StartThread { id, cwd, prompt } => {
-                let thread = state.update(cx, |s, cx| s.start_thread_as(cwd, Some(id), cx));
+            Effect::StartThread { id, cwd, prompt, setup } => {
+                let thread = state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {
                     thread.update(cx, |t, cx| t.send(prompt, Vec::new(), cx));
                 }

@@ -15,7 +15,7 @@ use crate::{
     app_state,
     claude::PermissionMode,
     store,
-    thread::{Item, ItemKind, PermissionState, Thread},
+    thread::{Item, ItemKind, PermissionState, Thread, ThreadParent},
 };
 
 pub const HELP: &str = "\
@@ -28,7 +28,14 @@ pub const HELP: &str = "\
   hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
                                     prints its id. Options: --cwd <dir> (default: here),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
-                                    --focus (show it in the window), --wait (until it's done)
+                                    --title <t>, --instructions <text> or --instructions-file
+                                    <path> (added to its system prompt), --allow/--deny/--ask
+                                    <rule> (repeatable, Claude Code rule syntax such as
+                                    'Bash(git push:*)'), --parent <id>|none (default: the
+                                    thread running `hal`, which it nests under). It keeps the
+                                    deny and ask rules of its parent and of the thread running
+                                    `hal`. --focus (show it in the window), --wait
+                                    (until it's done)
   hal thread send <id> [--queue] [--wait] <text…>  send a message, as if typed. While it's
                                     working the message steers (Claude reads it at its next
                                     step); --queue holds it until the turn ends instead
@@ -44,7 +51,8 @@ pub const HELP: &str = "\
 /// How long `--wait` and `wait` wait by default.
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
-pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+/// `caller`: the app thread whose Claude ran `hal`, if any.
+pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
     let mut opts = match Options::parse(args.get(1..).unwrap_or_default()) {
         Ok(opts) => opts,
         Err(err) => return fail(format!("{err}\n\n{HELP}")),
@@ -92,7 +100,7 @@ pub async fn run(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
                 ok(format!("Deleted {id}."))
             })
         }
-        Some("new") => new(&mut opts, cwd, cx).await,
+        Some("new") => new(&mut opts, cwd, caller, cx).await,
         Some("send") => send(&mut opts, cx).await,
         Some("fork") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
@@ -155,6 +163,14 @@ struct Options {
     queue: bool,
     timeout: Option<u64>,
     last: Option<usize>,
+    title: Option<String>,
+    instructions: Option<String>,
+    instructions_file: Option<String>,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    ask: Vec<String>,
+    /// A thread id, or "none".
+    parent: Option<String>,
     /// Everything that isn't an option, in order.
     words: Vec<String>,
 }
@@ -182,6 +198,13 @@ impl Options {
                         _ => return Err(format!("Unknown mode `{mode}` (auto, ask, edits, plan, full).")),
                     });
                 }
+                "--title" => opts.title = Some(value("--title")?),
+                "--instructions" => opts.instructions = Some(value("--instructions")?),
+                "--instructions-file" => opts.instructions_file = Some(value("--instructions-file")?),
+                "--allow" => opts.allow.push(value("--allow")?),
+                "--deny" => opts.deny.push(value("--deny")?),
+                "--ask" => opts.ask.push(value("--ask")?),
+                "--parent" => opts.parent = Some(value("--parent")?),
                 "--focus" => opts.focus = true,
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
@@ -372,30 +395,63 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
     ok(rows.join("\n"))
 }
 
-async fn new(opts: &mut Options, cwd: &Path, cx: &mut AsyncApp) -> Reply {
+async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
     let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let dir = match dir.canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
         _ => return fail(format!("{} isn't a folder.", dir.display())),
     };
+    let instructions = match (opts.instructions.take(), opts.instructions_file.take()) {
+        (Some(_), Some(_)) => return fail("Give --instructions or --instructions-file, not both."),
+        (Some(text), None) => Some(text),
+        (None, Some(path)) => match std::fs::read_to_string(cwd.join(&path)) {
+            Ok(text) => Some(text),
+            Err(err) => return fail(format!("Couldn't read {path}: {err}")),
+        },
+        (None, None) => None,
+    };
+    // The thread running `hal`, if it's still here (not archived mid-turn).
+    let caller = caller.and_then(|id| cx.update(|cx| find(id, cx).ok()));
+    // The parent is the caller unless told otherwise.
+    let parent = match opts.parent.take() {
+        Some(p) if p == "none" => None,
+        Some(p) => match cx.update(|cx| find(&p, cx)) {
+            Ok(thread) => Some(cx.update(|cx| thread.read(cx).id.clone())),
+            Err(err) => return fail(err),
+        },
+        None => caller.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone())),
+    };
+    let mut rules = crate::thread::PermissionRules {
+        allow: std::mem::take(&mut opts.allow),
+        deny: std::mem::take(&mut opts.deny),
+        ask: std::mem::take(&mut opts.ask),
+    };
+    // The calling thread's limits go along whatever the parent is (the
+    // parent's own are added by `start_thread_with`): `--parent none` or
+    // naming another thread must not be a way around them.
+    if let Some(caller) = &caller {
+        cx.update(|cx| {
+            let limits = &caller.read(cx).rules;
+            app_state::inherit(&mut rules.deny, &limits.deny);
+            app_state::inherit(&mut rules.ask, &limits.ask);
+        });
+    }
+    let setup = app_state::NewThread {
+        model: opts.model.take(),
+        effort: opts.effort.take(),
+        mode: opts.mode,
+        title: opts.title.take(),
+        instructions,
+        rules,
+        parent: parent.map(ThreadParent::Thread),
+    };
     let prompt = opts.text();
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
-        let thread = state.update(cx, |state, cx| state.start_thread(dir.clone(), cx));
-        thread.update(cx, |t, cx| {
-            if let Some(model) = opts.model.take() {
-                t.set_model(Some(model), cx);
-            }
-            if let Some(effort) = opts.effort.take() {
-                t.set_effort(Some(effort), cx);
-            }
-            if let Some(mode) = opts.mode {
-                t.set_mode(mode, cx);
-            }
-            if !prompt.trim().is_empty() {
-                t.send(prompt.clone(), Vec::new(), cx);
-            }
-        });
+        let thread = state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx));
+        if !prompt.trim().is_empty() {
+            thread.update(cx, |t, cx| t.send(prompt.clone(), Vec::new(), cx));
+        }
         if opts.focus {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
@@ -516,6 +572,16 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         t.model.as_deref().unwrap_or("default model"),
         if t.total_cost > 0. { format!("  ·  ${:.4}", t.total_cost) } else { String::new() },
     );
+    match &t.parent {
+        Some(ThreadParent::Thread(id)) => out.push_str(&format!("\nstarted by thread {id}")),
+        Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
+        None => {}
+    }
+    for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)] {
+        if !rules.is_empty() {
+            out.push_str(&format!("\n{kind}: {}", rules.join(", ")));
+        }
+    }
     let entries: Vec<String> = t.items.iter().filter_map(entry).collect();
     let skip = entries.len().saturating_sub(last);
     if skip > 0 {
@@ -618,6 +684,23 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn new_thread_setup_options() {
+        let opts = Options::parse(&args(
+            "--title Worker --deny Bash(git_push:*) --deny Bash(git_merge:*) --ask WebFetch \
+             --allow Edit --parent none --instructions-file notes.md fix the bug",
+        ))
+        .unwrap();
+        assert_eq!(opts.title.as_deref(), Some("Worker"));
+        assert_eq!(opts.deny, ["Bash(git_push:*)", "Bash(git_merge:*)"]);
+        assert_eq!(opts.ask, ["WebFetch"]);
+        assert_eq!(opts.allow, ["Edit"]);
+        assert_eq!(opts.parent.as_deref(), Some("none"));
+        assert_eq!(opts.instructions_file.as_deref(), Some("notes.md"));
+        assert_eq!(opts.text(), "fix the bug");
+        assert!(Options::parse(&args("--deny")).is_err());
     }
 
     #[test]

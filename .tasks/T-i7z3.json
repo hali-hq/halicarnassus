@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311345,
+  "description": "A thread's own rules (`start-thread-with` / `hal thread new --deny …`) stop its Claude from running a command, and threads it starts keep its deny and ask rules. But it can still ask another, unrestricted thread to do it: `hal thread send`, or SendMessage, which threads in the app may use without asking (`hal hook send-message`). An orchestrator that needs a hard limit has to deny those to its workers too, and then workers report back with `hal call`.\n\nOptions if it should become a boundary: refuse `hal thread send` and the SendMessage hook's \"allow\" from a thread with rules to a thread with fewer; or have `thread-options` offer an \"isolated\" flag that denies both. Raised while building `hal thread new` options (thread \"Threads API build plan\").",
+  "id": "T-i7z3",
+  "labels": [
+    "threads"
+  ],
+  "priority": 4,
+  "status": "backlog",
+  "title": "Thread permission rules are guardrails, not a boundary",
+  "updated": 1795311345
+}

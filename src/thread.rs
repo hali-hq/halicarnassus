@@ -183,6 +183,34 @@ impl CacheState {
     }
 }
 
+/// Who started a thread (`start-thread-with`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadParent {
+    /// Another thread, by id: the sidebar nests this one under it.
+    Thread(String),
+    /// A plugin, by id, on its own behalf.
+    Plugin(String),
+}
+
+/// A thread's own permission rules, in Claude Code's settings syntax, on top
+/// of the user's settings (see [`crate::plugins::skill::session_settings`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRules {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask: Vec<String>,
+}
+
+impl PermissionRules {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty() && self.ask.is_empty()
+    }
+}
+
 pub enum ThreadEvent {
     /// The thread's title, status or settings changed (sidebar should refresh).
     MetadataChanged,
@@ -214,6 +242,12 @@ pub struct Thread {
     /// Editing this plugin's source (a Customize thread): gets the plugin
     /// authoring system prompt.
     pub plugin_source: Option<String>,
+    /// Who started it, if a thread or plugin did.
+    pub parent: Option<ThreadParent>,
+    /// Appended to the system prompt of every session it starts.
+    pub instructions: Option<String>,
+    /// Its own permission rules, passed to every session it starts.
+    pub rules: PermissionRules,
     pub created_at: u64,
     /// Last activity (unix seconds), for sidebar ordering and ages.
     pub updated_at: u64,
@@ -334,6 +368,9 @@ impl Thread {
             turn_started: None,
             total_cost: 0.,
             plugin_source: None,
+            parent: None,
+            instructions: None,
+            rules: PermissionRules::default(),
             created_at: now,
             updated_at: now,
             context: None,
@@ -379,6 +416,9 @@ impl Thread {
         thread.total_cost = snapshot.total_cost;
         thread.created_at = snapshot.created_at;
         thread.plugin_source = snapshot.plugin_source;
+        thread.parent = snapshot.parent;
+        thread.instructions = snapshot.instructions;
+        thread.rules = snapshot.rules;
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
         thread.claude_config_dir = snapshot.claude_config_dir;
@@ -433,6 +473,9 @@ impl Thread {
             created_at: self.created_at,
             updated_at: self.updated_at,
             plugin_source: self.plugin_source.as_deref(),
+            parent: self.parent.as_ref(),
+            instructions: self.instructions.as_deref(),
+            rules: &self.rules,
             context: self.context.as_ref(),
             claude_config_dir: self.claude_config_dir.as_deref(),
             outbox: &self.outbox,
@@ -939,7 +982,8 @@ impl Thread {
             permission_mode: self.mode,
             resume: self.session_id.clone(),
             fork_session: self.fork_pending && self.session_id.is_some(),
-            // Which app this is, then (for Customize threads) the plugin brief.
+            // Which app this is, then (for Customize threads) the plugin
+            // brief, then whatever the plugin that started it asked for.
             append_system_prompt: Some(
                 std::iter::once(crate::instance::prompt())
                     .chain(
@@ -947,6 +991,7 @@ impl Thread {
                             .as_deref()
                             .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
                     )
+                    .chain(self.instructions.clone().filter(|i| !i.trim().is_empty()))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
@@ -956,7 +1001,7 @@ impl Thread {
                 .into_iter()
                 .collect(),
             // The app's own `hal` commands that are safe to run unasked.
-            settings: Some(crate::plugins::skill::session_settings()),
+            settings: Some(crate::plugins::skill::session_settings(&self.rules)),
             env: {
                 let mut env = crate::instance::env();
                 // So `hal call` can tell plugins which thread is calling.

@@ -1,6 +1,13 @@
 //! Capability approval: a plugin's manifest asks for a capability ("process",
-//! "read-files"), the user allows or declines it once per plugin id, and the
-//! answer is saved in `ui.json` (`UiConfig::capabilities`).
+//! "read-files", "write-files", "threads"), the user allows or declines it
+//! once per plugin id, and the answer is saved in `ui.json`
+//! (`UiConfig::capabilities`).
+//!
+//! "threads" (driving Claude threads: sending, answering prompts, full
+//! access) is the one exception: built-ins, and the user's own copies of
+//! them, have it without asking (see [`trusted_builtin`]). The composer and
+//! the conversation can't work without it, and they are the app's own UI;
+//! asking would only teach the user to click Allow.
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -19,6 +26,10 @@ use crate::plugins::{
 /// The capability processes need.
 pub const CAPABILITY: &str = "process";
 
+/// The capability driving threads needs (`send`, `start-thread`,
+/// `answer-permission`, `set-mode`…; see `src/plugins/host_api.rs`).
+pub const THREADS: &str = "threads";
+
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
 }
@@ -28,6 +39,12 @@ fn grant_all() -> bool {
 /// to …" in the errors. With `ask`, the first use puts the question to the
 /// user. Plugins match "Waiting for the user" in the error, so keep it.
 pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
+    if capability == THREADS
+        && let Some((origin, key)) = &host.source
+        && trusted_builtin(&host.plugin_id, *origin, key, host.app())
+    {
+        return Ok(());
+    }
     if !host.capabilities.iter().any(|c| c == capability) {
         return Err(format!(
             "This needs the \"{capability}\" capability: add `.capability(\"{capability}\")` to your manifest."
@@ -50,6 +67,38 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
             ))
         }
     }
+}
+
+/// Whether the plugin `id`, loaded from `origin` under crate `key`, is a
+/// built-in or the user's copy of one (a plugin in their folder with a
+/// built-in's crate name and id, which is what Customize makes): those may
+/// drive threads without being asked. Not a project plugin, nor any other
+/// plugin of the user's: those are code from elsewhere, and a project's
+/// plugins are whatever its repository holds. Decided from where the
+/// calling instance came from, never from the id alone: a project plugin
+/// can declare `hal.composer` too. The manifest doesn't have to ask either,
+/// so copies customized before "threads" existed keep working.
+pub fn trusted_builtin(id: &str, origin: plugins::Origin, key: &str, cx: &App) -> bool {
+    match origin {
+        plugins::Origin::Builtin => true,
+        plugins::Origin::User => cx.try_global::<PluginRegistry>().is_some_and(|registry| {
+            registry
+                .entries
+                .iter()
+                .any(|e| e.origin == plugins::Origin::Builtin && e.key == key && e.id() == Some(id))
+        }),
+        plugins::Origin::Project => false,
+    }
+}
+
+/// [`trusted_builtin`] for the plugin serving `id` now (for `hal status`).
+pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
+    let (Some(registry), Some(config)) = (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>()) else {
+        return false;
+    };
+    registry
+        .active(id, config)
+        .is_some_and(|entry| trusted_builtin(id, entry.origin, &entry.key, cx))
 }
 
 /// A question waiting for the user.

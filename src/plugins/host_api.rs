@@ -60,6 +60,7 @@ impl Host for HostState {
                     updated_at: t.updated_at,
                     needs_input: t.has_pending_permission(),
                     plugin_source: t.plugin_source.clone(),
+                    parent: t.parent.as_ref().map(to_wit_parent),
                 }
             })
             .collect()
@@ -214,6 +215,9 @@ impl Host for HostState {
         self.effects.push(Effect::OpenFolder);
     }
     fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
+        if self.drive_threads("send messages to Claude threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::Send {
             thread,
             text,
@@ -221,6 +225,9 @@ impl Host for HostState {
         });
     }
     fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
+        if self.drive_threads("send messages to Claude threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::QueueMessage {
             thread,
             text,
@@ -255,9 +262,17 @@ impl Host for HostState {
         self.effects.push(Effect::SetEffort(thread, effort));
     }
     fn set_mode(&mut self, thread: String, mode: t::PermissionMode) {
+        // Asking more often never needs permission.
+        let tightens = matches!(mode, t::PermissionMode::Ask | t::PermissionMode::Plan);
+        if !tightens && self.drive_threads("change what Claude threads may do unasked").is_err() {
+            return;
+        }
         self.effects.push(Effect::SetMode(thread, mode));
     }
     fn answer_permission(&mut self, thread: String, tool_id: String, allow: bool, always: bool) {
+        if self.drive_threads("answer Claude's permission prompts").is_err() {
+            return;
+        }
         self.effects.push(Effect::AnswerPermission {
             thread,
             tool: tool_id,
@@ -266,6 +281,9 @@ impl Host for HostState {
         });
     }
     fn answer_question(&mut self, thread: String, tool_id: String, answers: Vec<(String, String)>) {
+        if self.drive_threads("answer Claude's questions").is_err() {
+            return;
+        }
         self.effects.push(Effect::AnswerQuestion {
             thread,
             tool: tool_id,
@@ -619,22 +637,100 @@ impl Host for HostState {
         super::fs::screenshot(self, &path, max_width)
     }
     fn start_thread(&mut self, cwd: String, prompt: String) -> String {
+        let options = t::ThreadOptions {
+            model: None,
+            mode: None,
+            effort: None,
+            title: None,
+            instructions: None,
+            rules: t::PermissionRules {
+                allow: Vec::new(),
+                deny: Vec::new(),
+                ask: Vec::new(),
+            },
+            parent: None,
+        };
+        self.start_thread_with(cwd, prompt, options).unwrap_or_default()
+    }
+    fn start_thread_with(&mut self, cwd: String, prompt: String, options: t::ThreadOptions) -> Result<String, String> {
+        self.drive_threads("start Claude threads")?;
+        let cwd = PathBuf::from(cwd);
+        if !cwd.is_dir() {
+            return Err(format!("{} isn't a folder.", cwd.display()));
+        }
+        let parent = match options.parent {
+            Some(id) => {
+                let cx = self.app();
+                if app_state::get(cx).read(cx).thread(&id, cx).is_none() {
+                    return Err(format!("There's no thread {id} to be the parent."));
+                }
+                thread::ThreadParent::Thread(id)
+            }
+            None => thread::ThreadParent::Plugin(self.plugin_id.clone()),
+        };
         let id = uuid::Uuid::new_v4().to_string();
         self.effects.push(Effect::StartThread {
             id: id.clone(),
-            cwd: PathBuf::from(cwd),
+            cwd,
             prompt,
+            setup: Box::new(app_state::NewThread {
+                model: options.model.filter(|m| !m.trim().is_empty()),
+                effort: options.effort.filter(|e| !e.trim().is_empty()),
+                mode: options.mode.map(from_wit_mode),
+                title: options.title,
+                instructions: options.instructions,
+                rules: from_wit_rules(options.rules),
+                parent: Some(parent),
+            }),
         });
-        id
+        Ok(id)
+    }
+}
+
+impl HostState {
+    /// The "threads" capability, for calls that drive threads. Calls that
+    /// can't return an error drop the request; the reason goes to the log.
+    fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
+        crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true).inspect_err(|err| {
+            eprintln!("[plugin {}] {err}", self.plugin_id);
+        })
     }
 }
 
 // ---- Conversions ---------------------------------------------------------------------
 
-fn status(status: &ThreadStatus) -> t::ThreadStatus {
+pub fn status(status: &ThreadStatus) -> t::ThreadStatus {
     match status {
         ThreadStatus::Idle => t::ThreadStatus::Idle,
         ThreadStatus::Running => t::ThreadStatus::Running,
+    }
+}
+
+fn to_wit_parent(parent: &thread::ThreadParent) -> t::ThreadParent {
+    match parent {
+        thread::ThreadParent::Thread(id) => t::ThreadParent::Thread(id.clone()),
+        thread::ThreadParent::Plugin(id) => t::ThreadParent::Plugin(id.clone()),
+    }
+}
+
+fn to_wit_rules(rules: &thread::PermissionRules) -> t::PermissionRules {
+    t::PermissionRules {
+        allow: rules.allow.clone(),
+        deny: rules.deny.clone(),
+        ask: rules.ask.clone(),
+    }
+}
+
+/// Blank rules are dropped: an empty string would match nothing anyway, but
+/// the CLI may refuse the settings over it.
+fn from_wit_rules(rules: t::PermissionRules) -> thread::PermissionRules {
+    let clean = |list: Vec<String>| -> Vec<String> {
+        list.into_iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect()
+    };
+    thread::PermissionRules {
+        allow: clean(rules.allow),
+        deny: clean(rules.deny),
+        ask: clean(rules.ask),
     }
 }
 
@@ -730,6 +826,9 @@ fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
             .collect(),
         cache_expires_at: t.cache.map(|c| c.expires_at()),
         cache_ttl: t.cache.map(|c| c.ttl_secs),
+        parent: t.parent.as_ref().map(to_wit_parent),
+        instructions: t.instructions.clone(),
+        rules: to_wit_rules(&t.rules),
     }
 }
 

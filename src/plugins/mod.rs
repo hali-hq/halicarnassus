@@ -123,6 +123,23 @@ pub fn init(cx: &mut App) {
             AppEvent::TurnFinished(id) => H::TurnFinished(id),
             AppEvent::ThreadCreated(id) => H::ThreadCreated(id),
             AppEvent::ThreadDeleted(id) => H::ThreadDeleted(id),
+            AppEvent::ThreadInput(change) => H::ThreadInput(runtime::t::ThreadInputEvent {
+                thread: change.thread,
+                tool_id: change.tool_id,
+                item: change.item,
+                question: change.question,
+                pending: change.pending,
+            }),
+            AppEvent::StatusChanged {
+                thread,
+                status,
+                needs_input,
+            } => H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
+                thread,
+                status: host_api::status(&status),
+                needs_input,
+            }),
+            AppEvent::ItemsChanged(thread, count) => return items_changed(thread, count, cx),
         };
         // Threads are in the catalog, and the active thread's project
         // decides which project plugins are in scope.
@@ -155,4 +172,31 @@ pub fn init(cx: &mut App) {
     skill::write(cx);
     cli::start(cx);
     manager::start(cx);
+}
+
+/// Threads whose items changed since plugins last heard: thread → item
+/// count. Flushed a frame after the first change, so a streaming message
+/// costs plugins one `thread-items-changed` per frame, not one per delta.
+#[derive(Default)]
+struct PendingItems(Option<std::collections::BTreeMap<String, u64>>);
+
+impl gpui::Global for PendingItems {}
+
+fn items_changed(thread: String, count: u64, cx: &mut App) {
+    let pending = cx.default_global::<PendingItems>();
+    if let Some(waiting) = &mut pending.0 {
+        waiting.insert(thread, count);
+        return;
+    }
+    pending.0 = Some(std::collections::BTreeMap::from([(thread, count)]));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+        cx.update(|cx| {
+            let changed = cx.default_global::<PendingItems>().0.take().unwrap_or_default();
+            for (thread, count) in changed {
+                registry::broadcast(runtime::t::HostEvent::ThreadItemsChanged((thread, count)), cx);
+            }
+        });
+    })
+    .detach();
 }

@@ -172,7 +172,8 @@ hal: drive the running Halicarnassus app.
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
-  hal grant <id> [capability]       allow a plugin a capability (default: process)
+  hal grant <id> [capability]       allow a plugin a capability (default: process;
+                                    also read-files, write-files, threads)
   hal revoke <id> [capability]      decline it (stops the plugin's processes)";
 
 async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut AsyncApp) -> Reply {
@@ -181,7 +182,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
-        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, cx).await,
+        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), cx).await,
         (Some("call"), Some(plugin)) => {
             let Some(method) = arg(2) else {
                 return fail(format!("Usage: hal call {plugin} <method> [args…]"));
@@ -549,6 +550,11 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         let described: Vec<String> = asks
             .iter()
             .map(|c| match crate::processes::is_allowed(id, c, cx) {
+                _ if c == crate::processes::grants::THREADS
+                    && crate::processes::grants::active_is_trusted_builtin(id, cx) =>
+                {
+                    format!("{c} (built-in: always allowed)")
+                }
                 Some(true) => format!("{c} (allowed)"),
                 Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
                 None if crate::processes::grants::is_pending(id, c, cx) => {

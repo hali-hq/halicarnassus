@@ -339,6 +339,12 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
             "write files".to_owned(),
             "wants to create, change and delete files on this Mac that you can change.",
         )
+    } else if question.capability == crate::processes::grants::THREADS {
+        (
+            "drive Claude threads".to_owned(),
+            "wants to start Claude threads, send them messages, answer their permission prompts \
+             and switch them to full access. Those threads can then do whatever Claude may do.",
+        )
     } else {
         (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
     };

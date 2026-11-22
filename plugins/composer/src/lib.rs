@@ -227,6 +227,9 @@ impl Plugin for Composer {
             .key("send", "Send (steers while Claude works)", &["enter"])
             .key("queue", "Queue until Claude is done", &["cmd-enter"])
             .key("newline", "New line", &["shift-enter", "alt-enter"])
+            // Sends, queues and switches modes. Built-ins have it without
+            // asking; declared so the manifest says what it does.
+            .capability("threads")
             .build()
     }
 

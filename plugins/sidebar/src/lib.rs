@@ -105,9 +105,10 @@ impl Plugin for Sidebar {
                     ),
             );
             if !collapsed {
-                for thread in rows {
+                for (thread, depth) in nest(&rows) {
                     let active = active.as_deref() == Some(&thread.id);
-                    group = group.child(self.thread_row(thread, active, open.contains(&thread.id), now));
+                    let worktree = (thread.cwd != project.path).then_some(thread.cwd.as_str());
+                    group = group.child(self.thread_row(thread, depth, worktree, active, open.contains(&thread.id), now));
                 }
             }
             list = list.child(group);
@@ -337,8 +338,19 @@ impl Plugin for Sidebar {
 
 impl Sidebar {
     /// `active`: the thread you're in; `open`: showing in a pane.
-    fn thread_row(&self, thread: &ThreadSummary, active: bool, open: bool, now: u64) -> El {
+    /// `depth`: how many parents up (nested rows indent). `worktree`: its
+    /// folder, when that isn't the project's (a git worktree of it).
+    fn thread_row(
+        &self,
+        thread: &ThreadSummary,
+        depth: usize,
+        worktree: Option<&str>,
+        active: bool,
+        open: bool,
+        now: u64,
+    ) -> El {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
+        let indent = INDENT * depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
@@ -348,7 +360,7 @@ impl Sidebar {
             .flex_row()
             .items_center()
             .gap(8.)
-            .pl(28.)
+            .pl(28. + indent)
             .pr(6.)
             .py(5.)
             .rounded(6.)
@@ -360,7 +372,7 @@ impl Sidebar {
                 d.child(
                     div()
                         .absolute()
-                        .left(15.)
+                        .left(15. + indent)
                         .top(12.)
                         .size(5.)
                         .rounded_full()
@@ -385,7 +397,12 @@ impl Sidebar {
                     .on_click_outside(action("rename-done", &thread.id))
                     .child(text_input(RENAME, "Thread title").max_lines(1).intercept(&["escape"]))
             } else {
-                div().flex_1().min_w_0().truncate().child(title)
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(worktree, |d, path| d.tooltip(format!("In {path}")))
+                    .child(title)
             })
             .child(if renaming {
                 div()
@@ -426,6 +443,50 @@ impl Sidebar {
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| d.child(row_menu(thread)))
     }
+}
+
+/// How far each level of nesting indents a thread row.
+const INDENT: f32 = 14.;
+/// Deeper threads indent no further.
+const MAX_DEPTH: usize = 4;
+
+/// `rows` (already in order) with each thread started by another one moved
+/// right under it, in the same order, with its depth. A parent outside
+/// `rows` (another project, archived) leaves the thread at the top level.
+fn nest<'a>(rows: &[&'a ThreadSummary]) -> Vec<(&'a ThreadSummary, usize)> {
+    use std::collections::{HashMap, HashSet};
+    // Runs on every sidebar render: one pass to group, one to walk.
+    let ids: HashSet<&str> = rows.iter().map(|t| t.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&'a ThreadSummary>> = HashMap::new();
+    let mut roots = Vec::new();
+    for thread in rows {
+        match &thread.parent {
+            Some(ThreadParent::Thread(id)) if id != &thread.id && ids.contains(id.as_str()) => {
+                children.entry(id.as_str()).or_default().push(thread)
+            }
+            _ => roots.push(*thread),
+        }
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<(&'a ThreadSummary, usize)> = roots.iter().rev().map(|t| (*t, 0)).collect();
+    while let Some((thread, depth)) = stack.pop() {
+        // A cycle can't come from the host, but don't loop on one.
+        if !seen.insert(thread.id.as_str()) {
+            continue;
+        }
+        out.push((thread, depth));
+        if let Some(kids) = children.get(thread.id.as_str()) {
+            stack.extend(kids.iter().rev().map(|c| (*c, depth + 1)));
+        }
+    }
+    // Threads in a cycle have no root: show them anyway.
+    for thread in rows {
+        if seen.insert(thread.id.as_str()) {
+            out.push((thread, 0));
+        }
+    }
+    out
 }
 
 /// Right-click on a thread: where to open it, and what else to do with it.
@@ -635,3 +696,51 @@ fn footer_button(icon_name: &str, label: &str, act: &str) -> El {
 }
 
 export_plugin!(Sidebar);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, parent: Option<ThreadParent>) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            title: None,
+            cwd: "/p".into(),
+            status: ThreadStatus::Idle,
+            updated_at: 0,
+            needs_input: false,
+            plugin_source: None,
+            parent,
+        }
+    }
+
+    #[test]
+    fn children_follow_their_parent() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            thread("w2", child("o")),
+            thread("a", None),
+            thread("o", None),
+            thread("w1", child("o")),
+            thread("sub", child("w1")),
+            thread("elsewhere", child("gone")),
+            thread("p", Some(ThreadParent::Plugin("tasks".into()))),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let order: Vec<(&str, usize)> = nest(&rows).iter().map(|(t, d)| (t.id.as_str(), *d)).collect();
+        assert_eq!(
+            order,
+            [("a", 0), ("o", 0), ("w2", 1), ("w1", 1), ("sub", 2), ("elsewhere", 0), ("p", 0)]
+        );
+    }
+
+    #[test]
+    fn a_cycle_still_shows() {
+        let all = [
+            thread("x", Some(ThreadParent::Thread("y".into()))),
+            thread("y", Some(ThreadParent::Thread("x".into()))),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        assert_eq!(nest(&rows).len(), 2);
+    }
+}

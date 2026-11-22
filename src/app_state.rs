@@ -2,7 +2,11 @@
 //! active thread, and persistence. Plugins read and change it through the
 //! host API (see `plugins::host_api`).
 
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Global, PathPromptOptions, SharedString,
@@ -12,7 +16,7 @@ use gpui::{
 use crate::{
     claude::PermissionMode,
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
-    thread::{Thread, ThreadEvent, ThreadStatus},
+    thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
 };
 
 pub struct Project {
@@ -30,15 +34,55 @@ pub enum AppEvent {
     TurnFinished(String),
     ThreadCreated(String),
     ThreadDeleted(String),
+    /// A permission prompt or question appeared (`pending`) or settled.
+    ThreadInput(InputChange),
+    /// Running/idle or needs-input changed.
+    StatusChanged {
+        thread: String,
+        status: ThreadStatus,
+        needs_input: bool,
+    },
+    /// Items were added or changed: (thread, item count). Plugins get these
+    /// coalesced (`plugins::init`).
+    ItemsChanged(String, u64),
 }
 
+/// See [`AppEvent::ThreadInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputChange {
+    pub thread: String,
+    pub tool_id: String,
+    pub item: u64,
+    pub question: bool,
+    pub pending: bool,
+}
+
+/// A permission prompt or question waiting on a thread: (tool id, item id,
+/// is a question).
+type Pending = (String, u64, bool);
+
 impl EventEmitter<AppEvent> for AppState {}
+
+/// How a thread is set up before its first message (`start_thread_with`).
+/// Unset fields are as for any new thread.
+#[derive(Debug, Default)]
+pub struct NewThread {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<PermissionMode>,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
+    pub rules: PermissionRules,
+    pub parent: Option<ThreadParent>,
+}
 
 /// Per-thread item revisions, so plugin list rows can be cached by key.
 #[derive(Default)]
 struct Revs {
     revs: Vec<u64>,
     status: Option<ThreadStatus>,
+    /// Prompts waiting, as last told to plugins.
+    pending: Vec<Pending>,
 }
 
 pub struct AppState {
@@ -193,28 +237,67 @@ impl AppState {
     }
 
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
-        let (id, dirty, len, status) = thread.update(cx, |t, _| {
-            (t.id.clone(), t.take_dirty(), t.items.len(), t.status.clone())
+        let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
+        let (id, dirty, len, status, pending) = thread.update(cx, |t, _| {
+            let dirty = t.take_dirty();
+            // Only a change can add or settle a prompt, but a thread seen for
+            // the first time may already be waiting (handed over by a
+            // restart in place mid-prompt).
+            let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
+            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending)
         });
         let entry = self.revs.entry(id.clone()).or_default();
+        let first_sync = entry.status.is_none();
         // Everything from the first touched item on gets a fresh revision.
         let from = dirty.unwrap_or(entry.revs.len()).min(entry.revs.len());
-        if from < len || entry.revs.len() != len {
+        let items_changed = from < len || entry.revs.len() != len;
+        if items_changed {
             let rev = self.next_rev;
             self.next_rev += 1;
             entry.revs.truncate(from.min(len));
             entry.revs.resize(len, rev);
         }
 
+        let mut events = Vec::new();
+        let had_input = !entry.pending.is_empty();
+        if let Some(pending) = pending
+            && pending != entry.pending
+        {
+            if !first_sync {
+                let change = |(tool_id, item, question): &Pending, pending: bool| {
+                    AppEvent::ThreadInput(InputChange {
+                        thread: id.clone(),
+                        tool_id: tool_id.clone(),
+                        item: *item,
+                        question: *question,
+                        pending,
+                    })
+                };
+                events.extend(entry.pending.iter().filter(|p| !pending.contains(p)).map(|p| change(p, false)));
+                events.extend(pending.iter().filter(|p| !entry.pending.contains(p)).map(|p| change(p, true)));
+            }
+            entry.pending = pending;
+        }
+        let needs_input = !entry.pending.is_empty();
+
         let previous = entry.status.replace(status.clone());
-        match (previous, status) {
-            (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
-                cx.emit(AppEvent::TurnStarted(id))
-            }
-            (Some(ThreadStatus::Running), ThreadStatus::Idle) => {
-                cx.emit(AppEvent::TurnFinished(id))
-            }
+        match (&previous, &status) {
+            (Some(ThreadStatus::Idle), ThreadStatus::Running) => events.push(AppEvent::TurnStarted(id.clone())),
+            (Some(ThreadStatus::Running), ThreadStatus::Idle) => events.push(AppEvent::TurnFinished(id.clone())),
             _ => {}
+        }
+        if !first_sync && (previous.as_ref() != Some(&status) || had_input != needs_input) {
+            events.push(AppEvent::StatusChanged {
+                thread: id.clone(),
+                status,
+                needs_input,
+            });
+        }
+        if items_changed && !first_sync {
+            events.push(AppEvent::ItemsChanged(id, len as u64));
+        }
+        for event in events {
+            cx.emit(event);
         }
     }
 
@@ -250,8 +333,8 @@ impl AppState {
     }
 
     pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let ix = self.ensure_project(path);
-        self.new_thread_in(ix, &[], cx);
+        let ix = self.ensure_project(path.clone());
+        self.new_thread_in(ix, Some(path), &[], cx);
     }
 
     /// Like `new_thread`, for a pane of its own: an untouched thread is only
@@ -261,14 +344,27 @@ impl AppState {
             .or_else(|| self.active.as_ref().map(|t| t.read(cx).cwd.clone()))
             .or_else(|| self.projects.first().map(|p| p.path.clone()));
         if let Some(path) = path {
-            let ix = self.ensure_project(path);
-            self.new_thread_in(ix, on_screen, cx);
+            let ix = self.ensure_project(path.clone());
+            self.new_thread_in(ix, Some(path), on_screen, cx);
         }
     }
 
-    /// Index of the project at `path`, adding it (at the top) if needed.
+    /// Index of the project at `path` (through symlinks: `/tmp` is
+    /// `/private/tmp`), adding it (at the top) if needed. A folder in a git
+    /// worktree of a known project's repository belongs to that project
+    /// (its threads keep the worktree as their cwd).
     fn ensure_project(&mut self, path: PathBuf) -> usize {
-        match self.projects.iter().position(|p| p.path == path) {
+        let known = self
+            .projects
+            .iter()
+            .position(|p| p.path == path)
+            .or_else(|| self.projects.iter().position(|p| same_path(&p.path, &path)))
+            .or_else(|| {
+                worktree_project_candidates(&path)
+                    .iter()
+                    .find_map(|candidate| self.projects.iter().position(|p| same_path(&p.path, candidate)))
+            });
+        match known {
             Some(ix) => ix,
             None => {
                 self.projects.insert(
@@ -284,14 +380,28 @@ impl AppState {
         }
     }
 
-    /// A new thread in a project, reusing an untouched one that isn't in `skip`.
-    fn new_thread_in(&mut self, project_ix: usize, skip: &[String], cx: &mut Context<Self>) -> Entity<Thread> {
+    /// A new thread in a project, in `cwd` (the project's folder unless
+    /// given: it may be a worktree of it), reusing an untouched one there
+    /// that isn't in `skip`.
+    fn new_thread_in(
+        &mut self,
+        project_ix: usize,
+        cwd: Option<PathBuf>,
+        skip: &[String],
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
+        let path = cwd.unwrap_or_else(|| self.projects[project_ix].path.clone());
         if let Some(existing) = self.projects[project_ix]
             .threads
             .iter()
             .find(|t| {
                 let t = t.read(cx);
-                t.items.is_empty() && t.plugin_source.is_none() && !skip.contains(&t.id)
+                // Not one a plugin set up for its own use.
+                t.items.is_empty()
+                    && t.plugin_source.is_none()
+                    && t.parent.is_none()
+                    && t.cwd == path
+                    && !skip.contains(&t.id)
             })
             .cloned()
         {
@@ -304,7 +414,6 @@ impl AppState {
             return existing;
         }
         let (model, effort, mode) = self.new_thread_settings(cx);
-        let path = self.projects[project_ix].path.clone();
         let thread = cx.new(|_| Thread::new(path, model, effort, mode));
         self.register_thread(&thread, cx);
         self.projects[project_ix].threads.insert(0, thread.clone());
@@ -336,20 +445,43 @@ impl AppState {
 
     /// A new thread in `cwd`'s project (added if needed), created in the
     /// background: the window stays where it is, and an untouched thread is
-    /// never reused (the user may be about to type into it). For `hal thread new`.
-    pub fn start_thread(&mut self, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<Thread> {
-        self.start_thread_as(cwd, None, cx)
-    }
-
-    /// `start_thread`, with the id chosen up front (a plugin's
-    /// `start-thread` returns it before the thread exists).
-    pub fn start_thread_as(&mut self, cwd: PathBuf, id: Option<String>, cx: &mut Context<Self>) -> Entity<Thread> {
+    /// never reused (the user may be about to type into it). `id` is chosen
+    /// up front when given (a plugin's `start-thread` returns it before the
+    /// thread exists). Set up with `setup` before anything is sent.
+    pub fn start_thread_with(
+        &mut self,
+        cwd: PathBuf,
+        id: Option<String>,
+        setup: NewThread,
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
         let ix = self.ensure_project(cwd.clone());
         let (model, effort, mode) = self.new_thread_settings(cx);
-        let mut new = Thread::new(cwd, model, effort, mode);
+        let model = setup.model.or(model);
+        // An effort the model may not take is the CLI's to refuse; the
+        // composer offers the model's levels.
+        let effort = setup.effort.or(effort);
+        // A thread started by another keeps what that one may not do: a
+        // worker barred from pushing can't hand the push to a thread of its
+        // own, through `hal thread new` or a plugin. (Not its mode: an
+        // orchestrator in auto mode may want workers in full access, and
+        // starting one is a command the parent's own mode already checks.)
+        let mut rules = setup.rules;
+        if let Some(ThreadParent::Thread(parent)) = &setup.parent
+            && let Some(parent) = self.thread(parent, cx)
+        {
+            let parent = &parent.read(cx).rules;
+            inherit(&mut rules.deny, &parent.deny);
+            inherit(&mut rules.ask, &parent.ask);
+        }
+        let mut new = Thread::new(cwd, model, effort, setup.mode.unwrap_or(mode));
         if let Some(id) = id {
             new.id = id;
         }
+        new.title = setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
+        new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
+        new.rules = rules;
+        new.parent = setup.parent;
         let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
         self.projects[ix].threads.insert(0, thread.clone());
@@ -495,7 +627,7 @@ impl AppState {
             match self.projects[pix].threads.first().cloned() {
                 Some(next) => self.activate(next, cx),
                 None => {
-                    self.new_thread_in(pix, &[], cx);
+                    self.new_thread_in(pix, None, &[], cx);
                 }
             }
         }
@@ -529,7 +661,7 @@ impl AppState {
         first_message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let pix = self.ensure_project(dir);
+        let pix = self.ensure_project(dir.clone());
         let existing = self.projects[pix]
             .threads
             .iter()
@@ -542,7 +674,7 @@ impl AppState {
                 thread
             }
             None => {
-                let thread = self.new_thread_in(pix, &[], cx);
+                let thread = self.new_thread_in(pix, Some(dir), &[], cx);
                 thread.update(cx, |t, cx| {
                     t.set_plugin_source(Some(plugin_id.to_owned()), cx);
                     if t.title.is_none() {
@@ -606,8 +738,13 @@ impl AppState {
                 let mut orphan = None;
                 thread.update(cx, |thread, _| {
                     // Untouched threads aren't worth keeping, except plugin
-                    // threads (they're how you get back to a plugin's source).
-                    if thread.items.is_empty() && thread.plugin_source.is_none() && !keep.contains(&thread.id) {
+                    // threads (they're how you get back to a plugin's source)
+                    // and threads a plugin started and set up.
+                    if thread.items.is_empty()
+                        && thread.plugin_source.is_none()
+                        && thread.parent.is_none()
+                        && !keep.contains(&thread.id)
+                    {
                         // Saved over a restart (see `save_now`): drop the file now.
                         orphan = store::thread_path(&thread.id).exists().then(|| thread.id.clone());
                         return;
@@ -662,4 +799,131 @@ pub fn project_name(path: &std::path::Path) -> SharedString {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
         .into()
+}
+
+/// Add the parent's rules a child doesn't already have, after its own.
+pub fn inherit(child: &mut Vec<String>, parent: &[String]) {
+    for rule in parent {
+        if !child.contains(rule) {
+            child.push(rule.clone());
+        }
+    }
+}
+
+/// The permission prompts and questions waiting on `thread`, oldest first
+/// (only recent items can be waiting, as in `has_pending_permission`).
+fn pending_prompts(thread: &Thread) -> Vec<Pending> {
+    let mut pending: Vec<Pending> = thread
+        .items
+        .iter()
+        .rev()
+        .take(50)
+        .filter_map(|item| match &item.kind {
+            crate::thread::ItemKind::Tool(tool)
+                if matches!(tool.permission, Some(crate::thread::PermissionState::Pending(_))) =>
+            {
+                Some((tool.id.clone(), item.id, tool.name == "AskUserQuestion"))
+            }
+            _ => None,
+        })
+        .collect();
+    pending.reverse();
+    pending
+}
+
+/// Where the project for `path` would be if `path` is in a linked git
+/// worktree: the same folder in the main checkout, then the main checkout
+/// itself. Empty if it isn't in a linked worktree. Reads `.git` files only
+/// (no `git` process): a worktree's `.git` is a file naming
+/// `<repo>/.git/worktrees/<name>`, whose `commondir` leads back to
+/// `<repo>/.git`.
+fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
+    let Some(root) = path.ancestors().find(|dir| dir.join(".git").exists()) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(root.join(".git")) else {
+        // A folder: the main checkout itself (or not readable).
+        return Vec::new();
+    };
+    let Some(gitdir) = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
+        return Vec::new();
+    };
+    let gitdir = root.join(gitdir);
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) => gitdir.join(rel.trim()),
+        // Older git: `<repo>/.git/worktrees/<name>`.
+        Err(_) => match gitdir.parent().and_then(Path::parent) {
+            Some(common) => common.to_path_buf(),
+            None => return Vec::new(),
+        },
+    };
+    let common = common.canonicalize().unwrap_or(common);
+    // A bare repository has no main checkout to belong to.
+    if common.file_name().is_none_or(|n| n != ".git") {
+        return Vec::new();
+    }
+    let Some(main) = common.parent() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    if let Ok(rel) = path.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+    {
+        candidates.push(main.join(rel));
+    }
+    candidates.push(main.to_path_buf());
+    candidates
+}
+
+/// Whether two folders are the same, through symlinks (`/tmp` and
+/// `/private/tmp`) when they exist.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn children_keep_their_parents_rules() {
+        let mut deny = vec!["Bash(rm:*)".to_owned()];
+        inherit(&mut deny, &["Bash(git push:*)".to_owned(), "Bash(rm:*)".to_owned()]);
+        assert_eq!(deny, ["Bash(rm:*)", "Bash(git push:*)"]);
+    }
+
+    #[test]
+    fn worktree_belongs_to_its_main_checkout() {
+        let tmp = std::env::temp_dir().join(format!("hal-wt-{}", uuid::Uuid::new_v4()));
+        let main = tmp.join("repo");
+        std::fs::create_dir_all(main.join("sub")).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        let wt = main.join(".claude/worktrees/w");
+        git(&main, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
+        let main_c = main.canonicalize().unwrap();
+
+        assert_eq!(worktree_project_candidates(&wt), vec![main_c.clone()]);
+        assert_eq!(worktree_project_candidates(&wt.join("sub")), vec![main_c.join("sub"), main_c.clone()]);
+        // The main checkout and folders outside git aren't worktrees.
+        assert!(worktree_project_candidates(&main).is_empty());
+        assert!(worktree_project_candidates(&main.join("sub")).is_empty());
+        assert!(same_path(&main, &main_c));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

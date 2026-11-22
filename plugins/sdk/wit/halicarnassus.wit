@@ -459,6 +459,37 @@ interface types {
         path-changed(string),
         /// The user changed a keybinding: re-read your keys (`keys-for`).
         keybindings-changed,
+        /// A thread's permission prompt or question appeared, or was
+        /// answered (or withdrawn: the turn was interrupted or ended).
+        thread-input(thread-input-event),
+        /// A thread started or finished working, or started or stopped
+        /// waiting on input (`needs-input`).
+        thread-status-changed(thread-status-event),
+        /// Items were added to a thread or changed (a message streaming in,
+        /// a tool finishing): (thread, how many items it has now). Compare
+        /// `thread-items` revisions to see which. Coalesced: at most about
+        /// one per thread per frame.
+        thread-items-changed(tuple<string, u64>),
+    }
+
+    /// See `host-event::thread-input`.
+    record thread-input-event {
+        thread: string,
+        /// The tool call asking (read it with `thread-item`).
+        tool-id: string,
+        item: u64,
+        /// An AskUserQuestion (answer with `answer-question`) rather than a
+        /// permission prompt (`answer-permission`).
+        question: bool,
+        /// True when it appeared, false once it's settled.
+        pending: bool,
+    }
+
+    /// See `host-event::thread-status-changed`.
+    record thread-status-event {
+        thread: string,
+        status: thread-status,
+        needs-input: bool,
     }
 
     // ---- Manifest ------------------------------------------------------------
@@ -547,7 +578,12 @@ interface types {
         /// Theme token overrides: (token, 0xRRGGBBAA). Later plugins win.
         theme: list<tuple<string, u32>>,
         /// Powers beyond the sandbox, which the user approves once per plugin.
-        /// Known: "process" (spawn processes and terminals, as the user).
+        /// Known: "process" (spawn processes and terminals, as the user),
+        /// "read-files", "write-files", and "threads" (drive Claude threads:
+        /// `send`, `queue-message`, `start-thread`, `answer-permission`,
+        /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
+        /// Built-ins (and your copies of them) don't need to be approved
+        /// for "threads".
         capabilities: list<string>,
         /// The kinds of reference your panels show (`thread`, `file`, …).
         viewers: list<viewer-info>,
@@ -607,6 +643,46 @@ interface types {
         needs-input: bool,
         /// Editing a plugin's source (a Customize thread).
         plugin-source: option<string>,
+        /// Who started it, if a thread or plugin did (`start-thread-with`).
+        parent: option<thread-parent>,
+    }
+
+    /// Who started a thread.
+    variant thread-parent {
+        /// Another thread (by id): the sidebar nests it under that one.
+        thread(string),
+        /// A plugin (by id), on its own behalf.
+        plugin(string),
+    }
+
+    /// Permission rules for one thread, in Claude Code's settings syntax
+    /// (`Bash(git push:*)`, `Edit(src/**)`, `WebFetch`), on top of the
+    /// user's own settings. `deny` holds in every mode, full access too.
+    record permission-rules {
+        allow: list<string>,
+        deny: list<string>,
+        /// Always ask, even where a mode or rule would allow it.
+        ask: list<string>,
+    }
+
+    /// How `start-thread-with` sets a thread up, before its first message.
+    /// Unset fields are as for a new thread: the active thread's model and
+    /// effort, the last permission mode the user picked.
+    record thread-options {
+        /// A model alias or id (`models` lists them).
+        model: option<string>,
+        mode: option<permission-mode>,
+        effort: option<string>,
+        /// Otherwise it's named from its first message.
+        title: option<string>,
+        /// Appended to the system prompt of every session the thread runs
+        /// (kept with the thread, so a restart keeps them too).
+        instructions: option<string>,
+        rules: permission-rules,
+        /// The thread to nest it under, by id, e.g. the `caller.thread` of
+        /// a `call`. The new thread keeps that thread's `deny` and `ask`
+        /// rules on top of `rules`. None: your plugin is its parent.
+        parent: option<string>,
     }
 
     /// A thread put away with `archive-thread`: out of its project's list,
@@ -686,6 +762,11 @@ interface types {
         /// None until a request has used the cache.
         cache-expires-at: option<u64>,
         cache-ttl: option<u32>,
+        /// Who started it (see `thread-summary.parent`).
+        parent: option<thread-parent>,
+        /// Its `thread-options.instructions` and `rules`.
+        instructions: option<string>,
+        rules: permission-rules,
     }
 
     record item-key {
@@ -974,6 +1055,7 @@ interface types {
 interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
+        thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, surface-ref, command-ref,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
@@ -1020,6 +1102,9 @@ interface host {
     archived-threads: func() -> list<archived-thread>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
+    /// `send`, `queue-message`, `answer-permission`, `answer-question` and
+    /// `set-mode` (except to `ask` or `plan`) need the "threads" capability.
+    /// Without it they do nothing, log why, and ask the user the first time.
     /// Send a message. While a turn runs it steers: Claude reads it at its next
     /// step (it shows in `thread-info.outbox` until then).
     send: func(thread: string, text: string, attachments: list<attachment>);
@@ -1274,12 +1359,18 @@ interface host {
     /// to know when.
     screenshot: func(path: string, max-width: u32) -> result<_, string>;
 
-    // ---- Starting work ----------------------------------------------------------
+    // ---- Starting work (needs "threads") ----------------------------------------
 
     /// Start a thread in `cwd`'s project in the background (the window stays
     /// where it is), send it `prompt` unless it's empty, and return its id.
-    /// Show it with `open(thread:<id>)`.
+    /// Show it with `open(thread:<id>)`. Returns "" if "threads" isn't
+    /// allowed (`start-thread-with` says why).
     start-thread: func(cwd: string, prompt: string) -> string;
+    /// `start-thread`, set up with `options` before `prompt` is sent. A
+    /// `cwd` inside a git worktree of a project the app knows joins that
+    /// project. Errors if "threads" isn't allowed, `cwd` isn't a folder, or
+    /// `options.parent` isn't a thread.
+    start-thread-with: func(cwd: string, prompt: string, options: thread-options) -> result<string, string>;
 }
 
 world plugin {
