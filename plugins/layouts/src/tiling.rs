@@ -129,6 +129,24 @@ pub struct Tiling {
     ghost: Option<Spot>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
+    /// The last pane added, with the tree's shape just before and just after:
+    /// closing it while the tree still looks like `after` (nothing resized,
+    /// moved or added since) puts every split's sizes back as in `before`.
+    added: Option<Added>,
+}
+
+struct Added {
+    pane: u32,
+    before: Vec<Node>,
+    after: Vec<Node>,
+}
+
+/// One tile of a tree's shape, in reading order: a pane, or a split and its
+/// sizes. What it shows doesn't count.
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Pane(u32),
+    Split(u32, Vec<f32>),
 }
 
 impl Default for Tiling {
@@ -151,6 +169,7 @@ impl Default for Tiling {
             awaiting_thread: None,
             ghost: None,
             sidebar_share: None,
+            added: None,
         }
     }
 }
@@ -184,6 +203,16 @@ impl Tile {
             Tile::Pane(p) => p.id,
             Tile::Split { id, children, .. } => {
                 children.iter().map(Tile::max_id).fold(*id, u32::max)
+            }
+        }
+    }
+
+    fn shape(&self, out: &mut Vec<Node>) {
+        match self {
+            Tile::Pane(p) => out.push(Node::Pane(p.id)),
+            Tile::Split { id, sizes, children, .. } => {
+                out.push(Node::Split(*id, sizes.clone()));
+                children.iter().for_each(|c| c.shape(out));
             }
         }
     }
@@ -437,6 +466,29 @@ fn normalized(sizes: &[f32]) -> Vec<f32> {
 // ---- Commands -------------------------------------------------------------------------
 
 impl Tiling {
+    fn shape(&self) -> Vec<Node> {
+        let mut out = Vec::new();
+        self.root.shape(&mut out);
+        out
+    }
+
+    /// Add `pane` to the tree with `put`, remembering the sizes from before
+    /// so closing it straight away puts them back. Returns whether it went in.
+    fn add(&mut self, pane: Pane, put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool) -> bool {
+        let id = pane.id;
+        let before = self.shape();
+        if !put(&mut self.root, pane, &mut self.next_id) {
+            return false;
+        }
+        self.added = Some(Added { pane: id, before, after: self.shape() });
+        true
+    }
+
+    /// A pane's own `beside`, `axis`-wise after it: see [`Tiling::add`].
+    fn add_beside(&mut self, beside: u32, pane: Pane, axis: Axis, before: bool) -> bool {
+        self.add(pane, |root, pane, next_id| root.insert(beside, pane, axis, before, next_id))
+    }
+
     fn pane_count(&self) -> usize {
         let mut ids = Vec::new();
         self.root.pane_ids(&mut ids);
@@ -544,7 +596,7 @@ impl Tiling {
                 let pane = Pane::new(self.next_id, reference);
                 self.next_id += 1;
                 let id = pane.id;
-                if self.root.insert(beside, pane, self.longer_side(beside), false, &mut self.next_id) {
+                if self.add_beside(beside, pane, self.longer_side(beside), false) {
                     self.focus(id);
                 }
             }
@@ -645,7 +697,7 @@ impl Tiling {
         let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
         let id = pane.id;
-        if self.root.insert(beside, pane, self.longer_side(beside), false, &mut self.next_id) {
+        if self.add_beside(beside, pane, self.longer_side(beside), false) {
             self.focus(id);
             self.awaiting_thread = Some(id);
             host::new_pane_thread(cwd.as_deref());
@@ -773,6 +825,24 @@ impl Tiling {
         true
     }
 
+    /// Put back the sizes `before` had, if the tree has its shape again.
+    fn restore_sizes(&mut self, before: &[Node]) {
+        let now = self.shape();
+        let same = now.len() == before.len()
+            && now.iter().zip(before).all(|(a, b)| match (a, b) {
+                (Node::Pane(a), Node::Pane(b)) => a == b,
+                (Node::Split(a, x), Node::Split(b, y)) => a == b && x.len() == y.len(),
+                _ => false,
+            });
+        if same {
+            for node in before {
+                if let Node::Split(id, sizes) = node {
+                    self.root.set_sizes(*id, sizes);
+                }
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Tiling::default();
     }
@@ -783,7 +853,7 @@ impl Tiling {
         let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
         let new_id = pane.id;
-        if self.root.insert(target, pane, axis, false, &mut self.next_id) {
+        if self.add_beside(target, pane, axis, false) {
             self.focus(new_id);
             self.start_picking(new_id);
         }
@@ -935,7 +1005,7 @@ impl Tiling {
         let spot = self.ghost.take()?;
         let id = self.next_id;
         self.next_id += 1;
-        spot.apply(&mut self.root, Pane::new(id, ""), &mut self.next_id).then(|| {
+        self.add(Pane::new(id, ""), |root, pane, next_id| spot.apply(root, pane, next_id)).then(|| {
             self.focus(id);
             id
         })
@@ -966,7 +1036,11 @@ impl Tiling {
 
     fn close(&mut self, pane: u32) {
         let order = self.pane_ids();
+        let undo = self.added.take().filter(|a| a.pane == pane && a.after == self.shape());
         if self.root.take(pane).is_some() {
+            if let Some(undo) = undo {
+                self.restore_sizes(&undo.before);
+            }
             self.recent.retain(|&id| id != pane);
             if self.focused == pane {
                 // Focus the pane used before it, else the one before it in reading order.
@@ -1071,7 +1145,10 @@ impl Tiling {
         let pane = Pane::new(self.next_id, SIDEBAR);
         self.next_id += 1;
         let share = self.sidebar_share.filter(|s| *s > 0.05 && *s < 0.6).unwrap_or(SIDEBAR_SHARE);
-        dock(&mut self.root, pane, Axis::Horizontal, true, share, &mut self.next_id);
+        self.add(pane, |root, pane, next_id| {
+            dock(root, pane, Axis::Horizontal, true, share, next_id);
+            true
+        });
     }
 
     /// Handle a tiling event. Returns whether the tree changed (and so needs saving).
@@ -1242,7 +1319,7 @@ impl Tiling {
         let pane = Pane::new(self.next_id, reference);
         self.next_id += 1;
         let id = pane.id;
-        if self.root.insert(target, pane, axis, before, &mut self.next_id) {
+        if self.add_beside(target, pane, axis, before) {
             self.focus(id);
         }
         true
@@ -2069,6 +2146,7 @@ impl Persist for Tiling {
             awaiting_thread: None,
             ghost: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
+            added: None,
         })
     }
 }
@@ -2096,6 +2174,50 @@ mod tests {
         assert_eq!(children.len(), 3);
         assert!((sizes[1] - 0.4).abs() < 1e-5 && (sizes[2] - 0.4).abs() < 1e-5);
         assert_eq!(ids(&t), vec![2, 3, 10]);
+    }
+
+    fn sizes(t: &Tiling) -> Vec<Vec<f32>> {
+        t.shape()
+            .into_iter()
+            .filter_map(|n| match n {
+                Node::Split(_, s) => Some(s),
+                Node::Pane(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closing_a_new_pane_straight_away_puts_the_sizes_back() {
+        let mut t = Tiling::default();
+        t.root.set_sizes(1, &[0.25, 0.75]);
+        let start = sizes(&t);
+        // Same axis (a sibling), across (a nested split), and ⌘P's ghost.
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let new = t.next_id;
+            t.next_id += 1;
+            assert!(t.add_beside(3, conv(new), axis, false));
+            assert_ne!(sizes(&t), start);
+            t.close(new);
+            assert_eq!(sizes(&t), start);
+        }
+        t.ghost = Some(Spot::Edge { axis: Axis::Horizontal, before: false, share: 0.3 });
+        let new = t.place_ghost().unwrap();
+        t.close(new);
+        assert_eq!(sizes(&t), start);
+
+        // Resized in between: the new sizes stand.
+        t.add_beside(3, conv(20), Axis::Horizontal, false);
+        let new = 20;
+        t.root.set_sizes(1, &[0.2, 0.5, 0.3]);
+        t.close(new);
+        assert_ne!(sizes(&t), start);
+
+        // Another pane added since: closing the first one doesn't restore.
+        let mut t = Tiling::default();
+        t.add_beside(3, conv(20), Axis::Horizontal, false);
+        t.add_beside(3, conv(21), Axis::Horizontal, false);
+        t.close(20);
+        assert_ne!(sizes(&t), sizes(&Tiling::default()));
     }
 
     #[test]
