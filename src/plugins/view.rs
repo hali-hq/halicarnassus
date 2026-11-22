@@ -92,6 +92,9 @@ pub struct PluginView {
     pub reference: String,
     /// As tall as its content rather than filling its box (a compact window).
     pub fit_height: bool,
+    /// Never becomes the focused view when pressed (the modifier hint,
+    /// which goes away on any press).
+    pub passive: bool,
     view_id: u64,
     /// Where it's mounted: the view whose slot holds it, and that slot's id.
     parent: Option<u64>,
@@ -162,6 +165,7 @@ impl PluginView {
             props: mount.props,
             reference: mount.reference,
             fit_height: false,
+            passive: false,
             view_id,
             parent: mount.parent,
             slot: mount.slot,
@@ -1210,7 +1214,7 @@ impl Render for PluginView {
             .track_focus(&self.focus_handle)
             // Capture phase: outer views first, so the innermost one ends up focused,
             // even when an element inside stops the press from bubbling.
-            .capture_any_mouse_down(move |_, _, cx| screen::press(view_id, cx))
+            .when(!self.passive, |d| d.capture_any_mouse_down(move |_, _, cx| screen::press(view_id, cx)))
             .on_action(cx.listener(Self::copy_selection))
             .on_key_down(cx.listener(Self::redirect_typing))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))

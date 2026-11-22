@@ -1,0 +1,12 @@
+[package]
+name = "key-helper"
+description = "Hold modifier keys to see the shortcuts they start"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

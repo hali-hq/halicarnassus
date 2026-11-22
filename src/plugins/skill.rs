@@ -131,6 +131,7 @@ fn manifest() -> String {
 const PREAPPROVED: &[&str] = &[
     "whoami", "status", "panels", "commands", "processes", "ui", "build", "restart", "click", "keys",
     "input", "focus", "run", "screenshot", "thread list", "thread show", "thread wait", "views", "mouse",
+    "modifiers",
     // Plugin methods: what a plugin's own skill tells Claude to run.
     "call",
 ];
@@ -296,6 +297,8 @@ up before it returns.
   drags, drops and anything that depends on where the press lands; find positions in a
   screenshot (points are half its pixels). `--fast` presses in the same frame the pointer
   arrives, as a quick hand does.
+- `{hal} modifiers cmd-shift` holds modifier keys (a real modifiers-changed event);
+  `{hal} modifiers` releases them.
 
 A typical check: `{hal} click new-thread`, then `{hal} ui hal.composer` (is the input
 focused?), then `{hal} keys "@rea"` and `{hal} ui hal.composer` (did the popup open?).
@@ -467,6 +470,10 @@ Rules:
   don't draw your own card. `host::open("panel:<plugin-id>/<name>")` shows it, ⌘K lists it,
   Esc or a click outside closes it (`host::close_modal()` from code); pass props with
   `host::open_modal(panel, props)`.
+- A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
+  `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
+  bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
+  and takes it away on release, any key or click; it draws its own card.
 - Things on screen are named by references: `thread:<id>`, `file:<path>`, `terminal:<id>`,
   `panel:<plugin-id>/<panel>`, or your own kind (`<plugin-id>:…`); `hal_sdk::Ref` builds them.
   `host::open(ref, placement)` asks the layout to show one; `host::close(ref)` takes it away;

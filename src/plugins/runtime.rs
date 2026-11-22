@@ -87,6 +87,8 @@ pub enum Effect {
     SetTimer(u32, String),
     OpenModal(String, String),
     CloseModal,
+    /// `set-modifier-hint`: (panel, delay in ms).
+    SetModifierHint(Option<String>, u32),
     SetLayout(String),
     RunCommand(String),
     ReloadPlugin(String),

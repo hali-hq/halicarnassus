@@ -28,6 +28,13 @@ name = "hal-sdk"
 version = "0.1.0"
 
 [[package]]
+name = "key-helper"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "layouts"
 version = "0.1.0"
 dependencies = [

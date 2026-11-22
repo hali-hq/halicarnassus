@@ -350,9 +350,15 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     // Viewers need a reference, and Settings sections live in Settings.
     let mut hidden = registry.viewer_panels(config);
     hidden.extend(registry.settings_panels(config));
+    // A modifier hint shows itself, while modifiers are held.
+    let hint = cx.try_global::<super::hint::ModifierHint>();
     for surface in registry.surfaces_with(config) {
         // Windows don't go in panes either.
-        if !surface.is_layout && surface.window.is_none() && !hidden.contains(&surface.id) {
+        if !surface.is_layout
+            && surface.window.is_none()
+            && !hidden.contains(&surface.id)
+            && !hint.is_some_and(|h| h.is_hint_panel(&surface.id))
+        {
             out.push(host(t::CatalogEntry {
                 reference: format!("panel:{}", surface.id),
                 title: surface.title,

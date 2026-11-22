@@ -301,6 +301,31 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
     ))
 }
 
+/// `hal modifiers <spec>`: hold modifier keys, as a real modifiers-changed
+/// event ("cmd-shift"; "" or "none" releases them all).
+pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
+    use gpui::{Modifiers, ModifiersChangedEvent, PlatformInput};
+    let mut modifiers = Modifiers::default();
+    for name in spec.split(['-', '+', ' ']).filter(|n| !n.is_empty() && *n != "none") {
+        match name {
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "cmd" | "command" | "platform" => modifiers.platform = true,
+            "fn" | "function" => modifiers.function = true,
+            other => return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn).")),
+        }
+    }
+    let window = any_window(cx).ok_or("There's no window to send it to.")?;
+    let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .map_err(|e| format!("The window is gone: {e}"))?;
+    Ok(if modifiers.modified() { format!("Holding {spec}.") } else { "Released the modifiers.".into() })
+}
+
 /// `hal input <plugin> <input-id> <text>`: replace an input's text (the plugin
 /// gets `input-changed`, as if it had been typed).
 pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<String, String> {

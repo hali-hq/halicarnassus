@@ -315,6 +315,12 @@ pub fn set_window_blur(window: &Window, radius: f32) {
     }
 }
 
+/// Whether a glass with a card of keys is showing (⌘P's ghost): something
+/// that takes the keys is up.
+pub fn legend_shown() -> bool {
+    SHOWN.with_borrow(|shown| shown.values().any(|s| s.glass.card.is_some()))
+}
+
 /// Take the glass called `key` away, if it's there.
 pub fn hide(key: &str) {
     if let Some(shown) = SHOWN.with_borrow_mut(|shown| shown.remove(key)) {

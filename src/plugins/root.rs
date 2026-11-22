@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::{
-    manager,
+    hint, manager,
     registry::{self, PluginRegistry, RenderEpoch},
     runtime::t,
     view::{Mount, PluginView},
@@ -49,6 +49,15 @@ pub fn modal_open(cx: &App) -> bool {
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
     modal: Option<(String, String, Entity<PluginView>)>,
+    /// The modifier hint showing (`set-modifier-hint`): panel, props, view.
+    hint: Option<(String, String, Entity<PluginView>)>,
+    /// Holds the keyboard when nothing else does, so key events (modifier
+    /// changes included) still travel through the root's listeners: GPUI
+    /// sends them along the focused element's path, which is otherwise
+    /// empty.
+    focus: gpui::FocusHandle,
+    /// The last render found the keyboard with nothing on screen.
+    focus_lost: bool,
     /// Plugin errors the user closed: (plugin key, error).
     dismissed: HashSet<(String, String)>,
     /// The window's see-through state: whether it is (while the theme's
@@ -58,17 +67,26 @@ pub struct Root {
 }
 
 impl Root {
-    /// The layout's view and the open modal's, for `hal ui` / `hal click`.
+    /// The layout's view, the open modal's and the modifier hint's, for
+    /// `hal ui` / `hal click`.
     pub fn top_views(&self) -> Vec<Entity<PluginView>> {
-        self.layout.iter().map(|(_, v)| v.clone()).chain(self.modal.iter().map(|(_, _, v)| v.clone())).collect()
+        self.layout
+            .iter()
+            .map(|(_, v)| v.clone())
+            .chain(self.modal.iter().chain(&self.hint).map(|(_, _, v)| v.clone()))
+            .collect()
     }
 
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();
+        cx.default_global::<hint::ModifierHint>();
         Root {
             layout: None,
             modal: None,
+            hint: None,
+            focus: cx.focus_handle(),
+            focus_lost: false,
             dismissed: HashSet::new(),
             glass: (false, 0.),
             _subscriptions: vec![
@@ -76,6 +94,12 @@ impl Root {
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
+                cx.observe_global::<hint::ModifierHint>(|_, cx| cx.notify()),
+                cx.observe_window_activation(window, |_, window, cx| {
+                    if !window.is_window_active() {
+                        hint::deactivated(cx);
+                    }
+                }),
             ],
         }
     }
@@ -108,6 +132,41 @@ impl Root {
                     view
                 });
                 Some((panel, props, view))
+            });
+        }
+        let hint = cx.global::<hint::ModifierHint>().shown().cloned();
+        let current = self.hint.as_ref().map(|(p, props, _)| (p.clone(), props.clone()));
+        if current != hint {
+            self.hint = hint.and_then(|(panel, props)| {
+                let (plugin, surface) = registry::split_qualified(&panel)?;
+                let (plugin, surface, view_props) = (plugin.to_owned(), surface.to_owned(), props.clone());
+                let view = cx.new(|cx| {
+                    let mut view = PluginView::new(plugin, surface, Mount::top("hint", view_props), cx);
+                    view.fit_height = true;
+                    view.passive = true;
+                    view
+                });
+                Some((panel, props, view))
+            });
+        }
+    }
+
+    /// When nothing on screen has the keyboard (nothing was focused, or
+    /// what was is gone, like a closed modal's input), the root takes it.
+    /// Only on the second render in a row that finds it so (one more is
+    /// asked for): what's focused is checked against the last frame drawn,
+    /// so something focused just before it first paints keeps it.
+    fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.contains_focused(window, cx) {
+            self.focus_lost = false;
+        } else if std::mem::replace(&mut self.focus_lost, true) {
+            self.focus_lost = false;
+            window.focus(&self.focus, cx);
+        } else {
+            let handle = window.window_handle();
+            // Not while drawing, when a refresh would be dropped.
+            cx.defer(move |cx| {
+                handle.update(cx, |_, window, _| window.refresh()).ok();
             });
         }
     }
@@ -494,6 +553,8 @@ impl Render for Root {
             crate::ui::backdrop::set_window_blur(window, blur);
             self.glass = (see_through, blur);
         }
+        self.keep_keyboard(window, cx);
+        hint::check(window, cx);
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
         let curtain = crate::handoff::curtain(ready);
@@ -533,8 +594,14 @@ impl Render for Root {
             .text_color(theme::text())
             .text_size(px(14.))
             .font_family(theme::UI_FONT)
+            .track_focus(&self.focus)
+            // Watching only, for the modifier hint: modifiers and presses go
+            // on to do what they always do.
+            .on_modifiers_changed(|event, window, cx| hint::modifiers_changed(event.modifiers, window, cx))
+            .capture_any_mouse_down(|event, _, cx| hint::interrupted(event.modifiers, cx))
             .child(body)
             .children(drag_strip)
+            .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))
             .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
@@ -545,6 +612,25 @@ impl Render for Root {
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
     }
+}
+
+/// The modifier hint: a plugin's panel at the bottom of the window, in a
+/// column at most 720 px wide, over the app but under any modal. It takes no
+/// clicks (nothing in it occludes) and never takes focus.
+fn hint_layer(view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
+    deferred(
+        div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(viewport.width)
+            .pb(px(16.))
+            .flex()
+            .justify_center()
+            .child(div().w((viewport.width - px(32.)).min(px(720.)).max(px(0.))).child(view.clone())),
+    )
+    .priority(2)
+    .into_any_element()
 }
 
 /// The modal layer: the app dimmed, and the open panel over it. A panel

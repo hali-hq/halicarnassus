@@ -162,6 +162,11 @@ pub fn capture(plugin: &str, on: bool, cx: &mut App) {
     }
 }
 
+/// Whether a plugin is recording a shortcut (every keystroke goes to it).
+pub fn capturing(cx: &App) -> bool {
+    cx.try_global::<Capture>().is_some_and(|c| c.0.is_some())
+}
+
 /// End any capture (the window it was for closed).
 pub fn end_capture(cx: &mut App) {
     if let Some(capture) = cx.try_global::<Capture>()

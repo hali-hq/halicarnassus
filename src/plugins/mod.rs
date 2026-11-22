@@ -8,7 +8,8 @@
 //! - `build_info`: where each plugin's source is (git checkout, changes)
 //! - `view`: turning a plugin's nodes into GPUI elements
 //! - `inputs`: native text inputs owned by plugins
-//! - `root`: the window root (layout, modal, native fallbacks)
+//! - `root`: the window root (layout, modal, modifier hint, native fallbacks)
+//! - `hint`: a plugin's panel shown while modifier keys are held
 //! - `session_store`: per-plugin state that survives reloads and crashes
 //! - `config`: the user's layout and disabled-plugin choices
 //! - `recent`: where the user went lately (`visit` / `recent`)
@@ -22,6 +23,7 @@ mod cli_thread;
 pub mod config;
 pub mod drive;
 pub mod fs;
+pub mod hint;
 mod host_api;
 pub mod inputs;
 pub mod keys;
@@ -102,6 +104,8 @@ pub fn init(cx: &mut App) {
     // key bindings see them.
     cx.intercept_keystrokes(|event, window, cx| {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
+        // A key ends a modifier hint; the key itself goes on as usual.
+        hint::interrupted(event.keystroke.modifiers, cx);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
         if keys::captured(&keys, cx) || inputs::intercept(&keys, window, cx) {
