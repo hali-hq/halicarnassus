@@ -426,7 +426,8 @@ can open text files of any size and list folders:
 - To show one, render `file_view(handle)`: the host draws only the visible lines and handles
   scrolling, the scrollbar and keys. `host::file_view_scroll(handle, line)` jumps to a line.
 - Handles belong to the plugin id (they survive hot reloads); `host::file_close` when done.
-  `hal.files` (the Files panel) is the example.
+  `hal.viewer` (the app's viewer for `file:` references) is the example; `hal.files` lists
+  folders.
 - Small files whole: `host::read_file(path)` (bytes, up to 16 MB).
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
   under the folder, changes (checked about twice a second).

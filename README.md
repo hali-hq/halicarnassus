@@ -26,7 +26,8 @@ and watch the window update while you keep working.
 │  hal.palette   ⌘K over every plugin's commands  (window, compact)         │
 │  hal.settings  ⌘, Settings: sections any plugin adds; Claude section      │
 │  hal.plugins   Settings → Plugins (customize, create) and Layout          │
-│  hal.files     file tree, huge-file viewer      (panel, ⌘⇧E)              │
+│  hal.files     file tree                        (panel, ⌘⇧E)              │
+│  hal.viewer    shows file: references, any size (panes, ctrl-G)           │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  …your own                                                                │
@@ -192,7 +193,7 @@ export_plugin!(Counter);
 The built-in plugins in [`plugins/`](plugins) cover every feature: virtual lists with
 key-based row caching (`conversation`), inputs with intercepted keys and popups (`composer`),
 overlays, splits and drops (`layouts`), modals (`palette`), plugin management
-(`plugin-manager`), Settings sections from other plugins (`settings`), viewers and the catalog (`terminal`, `files`), switching the theme at
+(`plugin-manager`), Settings sections from other plugins (`settings`), viewers and the catalog (`terminal`, `viewer`), switching the theme at
 runtime (`themes`).
 
 ## Features

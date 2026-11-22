@@ -183,6 +183,8 @@ impl Plugin for Layouts {
     /// `open-choosing` (the host's, for `host::open_choosing`): ⌘P's ghost
     /// carrying the reference, so the user places its pane. `open-in-tab`
     /// (`host::open_in_tab`): a new tab in the pane last used.
+    /// `show-instead <old> <new>` (the Files panel's click): `new` in the
+    /// pane showing `old`, else beside.
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
             ("open-choosing", [reference]) if Self::showing() => {
@@ -197,9 +199,18 @@ impl Plugin for Layouts {
                 self.save();
                 Ok(String::new())
             }
+            // The Files panel: `new` in the pane showing `old` (a preview).
+            ("show-instead", [old, new]) if Self::showing() => {
+                self.load();
+                self.tiling().show_instead(old, new);
+                self.save();
+                Ok(String::new())
+            }
             // Another layout is shown: the host opens it beside instead.
             ("open-choosing" | "open-in-tab", [_]) => Err("The tiling layout isn't shown.".into()),
+            ("show-instead", [_, _]) => Err("The tiling layout isn't shown.".into()),
             ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
+            ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
             _ => Err(format!("No method \"{method}\".")),
         }
     }
