@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::{
     attachments::{self, Attachment},
+    git,
     claude::{
         CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
         PermissionRequest, SessionConfig, SessionHandoff,
@@ -307,6 +308,13 @@ pub struct Thread {
     pub id: String,
     pub title: Option<SharedString>,
     pub cwd: PathBuf,
+    /// Where the session is working now, if not `cwd`: Claude can move
+    /// (`cd`, a worktree), and the transcript says where to.
+    pub work_dir: Option<PathBuf>,
+    /// The git checkout `work_dir()` is in (see [`Thread::refresh_location`]).
+    pub checkout: Option<git::Checkout>,
+    /// The session's transcript file, once found.
+    transcript: Option<PathBuf>,
     /// Selected model alias; `None` means the CLI default.
     pub model: Option<String>,
     /// Selected effort level; `None` means the CLI default.
@@ -438,7 +446,10 @@ impl Thread {
         Thread {
             id: uuid::Uuid::new_v4().to_string(),
             title: None,
+            checkout: git::checkout(&cwd),
             cwd,
+            work_dir: None,
+            transcript: None,
             model,
             effort,
             mode,
@@ -504,6 +515,10 @@ impl Thread {
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
         thread.claude_config_dir = snapshot.claude_config_dir;
+        if snapshot.work_dir.is_some() {
+            thread.work_dir = snapshot.work_dir;
+            thread.checkout = git::checkout(thread.work_dir());
+        }
         thread.items = snapshot.items;
         thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
         thread.outbox = snapshot.outbox;
@@ -560,10 +575,50 @@ impl Thread {
             rules: &self.rules,
             context: self.context.as_ref(),
             claude_config_dir: self.claude_config_dir.as_deref(),
+            work_dir: self.work_dir.as_deref(),
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
             items: &self.items,
+        }
+    }
+
+    /// Where the session is working now: `cwd` unless Claude moved.
+    pub fn work_dir(&self) -> &Path {
+        self.work_dir.as_deref().unwrap_or(&self.cwd)
+    }
+
+    /// Catch up with where the session is working (the end of its
+    /// transcript) and that folder's branch, which a tool call may have
+    /// changed. Cheap: a small read from the end of the transcript and two
+    /// small `.git` files.
+    pub fn refresh_location(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = &self.session_id
+            && self.transcript.as_ref().is_none_or(|t| !t.is_file())
+        {
+            let config = self.claude_config_dir.clone().unwrap_or_else(config_dir::current);
+            self.transcript = config_dir::find_session(&config, session_id);
+        }
+        match self.transcript.as_deref().and_then(config_dir::transcript_cwd) {
+            Some(dir) => self.set_work_dir(dir, cx),
+            None => self.update_checkout(cx),
+        }
+    }
+
+    fn set_work_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let dir = (dir != self.cwd).then_some(dir);
+        if dir != self.work_dir {
+            self.work_dir = dir;
+            self.persist_dirty = true;
+        }
+        self.update_checkout(cx);
+    }
+
+    fn update_checkout(&mut self, cx: &mut Context<Self>) {
+        let checkout = git::checkout(self.work_dir());
+        if checkout != self.checkout {
+            self.checkout = checkout;
+            cx.emit(ThreadEvent::MetadataChanged);
         }
     }
 
@@ -638,6 +693,13 @@ impl Thread {
         self.next_item_id += 1;
         self.mark_dirty(ix);
         ix
+    }
+
+    /// Show an error in the transcript (something outside the session went
+    /// wrong, e.g. making its worktree).
+    pub fn report_error(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice(text, true);
+        cx.notify();
     }
 
     fn notice(&mut self, text: impl Into<String>, error: bool) {
@@ -1391,6 +1453,7 @@ impl Thread {
             }
             ClaudeEvent::SystemInit {
                 session_id,
+                cwd,
                 model,
                 permission_mode,
             } => {
@@ -1398,6 +1461,10 @@ impl Thread {
                     self.persist_dirty = true;
                     // A fork's first turn: it has a session of its own now.
                     self.fork_pending = false;
+                    self.transcript = None;
+                }
+                if let Some(cwd) = cwd {
+                    self.set_work_dir(PathBuf::from(cwd), cx);
                 }
                 self.session_id = Some(session_id);
                 self.resolved_model = model;
@@ -1463,6 +1530,7 @@ impl Thread {
                         self.mark_dirty(ix);
                     }
                 }
+                self.refresh_location(cx);
                 // A process that doesn't echo what it reads (started before
                 // `--replay-user-messages`): it folds steered messages in with
                 // the next tool results, so they're read now.
@@ -1526,6 +1594,7 @@ impl Thread {
                     self.notice(text, true);
                 }
                 self.updated_at = store::now_unix();
+                self.refresh_location(cx);
                 self.push(ItemKind::TurnEnd { result, turn_cost });
                 self.resolve_pending_permissions(false);
                 let succeeded = !result_failed;

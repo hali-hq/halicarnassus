@@ -2,6 +2,8 @@
 
 use hal_sdk::*;
 
+mod worktree;
+
 /// The title editor shown in place of a thread's title while renaming.
 const RENAME: &str = "rename";
 /// The archive's search field.
@@ -22,6 +24,8 @@ struct Sidebar {
     /// Plugin names by id, for the threads a plugin started: refreshed by
     /// each `render`, fetched only when some thread was started by a plugin.
     plugin_names: Vec<(String, String)>,
+    /// "New thread in a worktree…", while its window is open.
+    worktree: worktree::Form,
 }
 
 #[derive(Default)]
@@ -46,6 +50,8 @@ impl Plugin for Sidebar {
             .description("Projects and their threads")
             .panel("threads", "Threads")
             .command("new-thread", "New thread", Some("cmd-n"))
+            .command("new-worktree-thread", "New thread in a worktree…", Some("cmd-alt-n"))
+            .window(worktree::PANEL, "New thread in a worktree", WindowSize::Compact)
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
             .build()
@@ -61,7 +67,10 @@ impl Plugin for Sidebar {
         util::save(&self.collapsed)
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == worktree::PANEL {
+            return self.worktree.render(view);
+        }
         if let Some(archive) = &self.archive {
             return self.render_archive(archive);
         }
@@ -106,6 +115,12 @@ impl Plugin for Sidebar {
                     .child(icon(if collapsed { "folder" } else { "folder-open" }).size(13.))
                     .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
                     .child(
+                        icon_button("git-branch")
+                            .size(18.)
+                            .tooltip("New thread in a worktree…")
+                            .on_click(action("new-worktree-in", &project.path)),
+                    )
+                    .child(
                         icon_button("plus")
                             .size(18.)
                             .tooltip("New thread in this project")
@@ -115,8 +130,8 @@ impl Plugin for Sidebar {
             if !collapsed {
                 for (thread, depth) in nest(&rows) {
                     let active = active.as_deref() == Some(&thread.id);
-                    let worktree = (thread.cwd != project.path).then_some(thread.cwd.as_str());
-                    group = group.child(self.thread_row(thread, depth, worktree, active, open.contains(&thread.id), now));
+                    let location = host::thread_location(&thread.id);
+                    group = group.child(self.thread_row(thread, depth, location.as_ref(), active, open.contains(&thread.id), now));
                 }
             }
             list = list.child(group);
@@ -190,6 +205,9 @@ impl Plugin for Sidebar {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        if self.worktree.handle(&event) {
+            return;
+        }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::Timer(t) if t == "focus-rename" => {
@@ -250,6 +268,8 @@ impl Plugin for Sidebar {
             "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
             "new-in" => host::new_thread(Some(arg)),
+            "new-worktree-thread" => worktree::open(""),
+            "new-worktree-in" => worktree::open(arg),
             "select" => {
                 self.menu = None;
                 host::open(&Ref::thread(arg).as_string(), Placement::Auto);
@@ -351,7 +371,7 @@ impl Sidebar {
         &self,
         thread: &ThreadSummary,
         depth: usize,
-        worktree: Option<&str>,
+        location: Option<&WorkLocation>,
         active: bool,
         open: bool,
         now: u64,
@@ -413,9 +433,27 @@ impl Sidebar {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when_some(worktree, |d, path| d.tooltip(format!("In {path}")))
+                    .when_some(location, |d, loc| d.tooltip(format!("In {}", loc.dir)))
                     .child(title)
             })
+            // In a linked worktree: its branch, quietly after the title.
+            .when_some(
+                location.filter(|l| l.worktree && !renaming).and_then(|l| l.branch.clone().or_else(|| l.commit.clone())),
+                |d, branch| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .max_w(90.)
+                            .flex_row()
+                            .items_center()
+                            .gap(3.)
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child(icon("git-branch").size(10.))
+                            .child(div().min_w_0().truncate().child(branch)),
+                    )
+                },
+            )
             .when_some(started_by.filter(|_| !renaming), |d, name| {
                 d.child(
                     div()

@@ -13,6 +13,7 @@ use crate::{
     app_state,
     attachments::{self, Attachment},
     claude::{ContextKind, PermissionMode},
+    git,
     project,
     thread::{
         self, ItemKind, ModelCatalog, PermissionState, SubStatus, SubStep, Thread, ThreadStatus,
@@ -75,6 +76,20 @@ impl Host for HostState {
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
         Some(thread_info(thread.read(cx), cx))
+    }
+
+    fn thread_location(&mut self, id: String) -> Option<t::WorkLocation> {
+        let cx = self.app();
+        let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
+        let thread = thread.read(cx);
+        let checkout = thread.checkout.as_ref();
+        Some(t::WorkLocation {
+            dir: thread.work_dir().display().to_string(),
+            checkout: checkout.map(|c| c.root.display().to_string()),
+            branch: checkout.and_then(|c| c.branch.clone()),
+            commit: checkout.and_then(|c| c.commit.clone()),
+            worktree: checkout.is_some_and(git::Checkout::is_linked),
+        })
     }
 
     fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
@@ -224,6 +239,31 @@ impl Host for HostState {
     }
     fn open_folder(&mut self) {
         self.effects.push(Effect::OpenFolder);
+    }
+    fn new_worktree_thread(&mut self, cwd: String, name: String, prompt: String) -> Result<String, String> {
+        if !prompt.trim().is_empty() {
+            self.drive_threads("send messages to Claude threads")?;
+        }
+        let cwd = PathBuf::from(cwd);
+        let name = name.trim().to_owned();
+        git::check_worktree_name(&name)?;
+        let main = git::checkout(&cwd)
+            .and_then(|c| c.main)
+            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", cwd.display()))?;
+        let path = git::worktree_path(&main, &name);
+        if path.exists() {
+            return Err(format!("{} already exists.", path.display()));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let sender = self.sender();
+        self.effects.push(Effect::WorktreeThread {
+            id: id.clone(),
+            cwd,
+            name,
+            prompt,
+            sender,
+        });
+        Ok(id)
     }
     fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
         if self.drive_threads("send messages to Claude threads").is_err() {

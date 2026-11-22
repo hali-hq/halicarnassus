@@ -99,6 +99,9 @@ pub struct ThreadSnapshot {
     /// is there). `None` for threads saved before this was recorded.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// Where the session was last working, if it moved from `cwd`.
+    #[serde(default)]
+    pub work_dir: Option<PathBuf>,
     /// Messages steered or queued and not yet in the transcript.
     #[serde(default)]
     pub outbox: Vec<Outgoing>,
@@ -133,6 +136,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,
     pub claude_config_dir: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<&'a Path>,
     pub outbox: &'a [Outgoing],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,

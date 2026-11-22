@@ -132,6 +132,15 @@ pub enum Effect {
     PublishCatalog(Vec<t::CatalogEntry>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
+    /// `new-worktree-thread`: a thread with this id in a new worktree
+    /// `name` of `cwd`'s repository, made active, and its first message.
+    WorktreeThread {
+        id: String,
+        cwd: PathBuf,
+        name: String,
+        prompt: String,
+        sender: Option<crate::thread::Sender>,
+    },
     /// `start-thread(-with)`: a background thread with this id, set up as
     /// asked, and its first message.
     StartThread {

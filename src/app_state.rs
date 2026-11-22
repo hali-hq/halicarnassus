@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::{
     claude::PermissionMode,
+    git,
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
     thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
 };
@@ -354,19 +355,23 @@ impl AppState {
 
     /// Index of the project at `path` (through symlinks: `/tmp` is
     /// `/private/tmp`), adding it (at the top) if needed. A folder in a git
-    /// worktree of a known project's repository belongs to that project
-    /// (its threads keep the worktree as their cwd).
+    /// worktree belongs to the project of its repository's main checkout
+    /// (its threads keep the worktree as their cwd), which is added if it
+    /// isn't known yet.
     fn ensure_project(&mut self, path: PathBuf) -> usize {
+        let candidates = worktree_project_candidates(&path);
         let known = self
             .projects
             .iter()
             .position(|p| p.path == path)
             .or_else(|| self.projects.iter().position(|p| same_path(&p.path, &path)))
             .or_else(|| {
-                worktree_project_candidates(&path)
+                candidates
                     .iter()
                     .find_map(|candidate| self.projects.iter().position(|p| same_path(&p.path, candidate)))
             });
+        // A worktree of a repository not open yet: its main checkout.
+        let path = candidates.last().cloned().unwrap_or(path);
         match known {
             Some(ix) => ix,
             None => {
@@ -459,6 +464,61 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
         let ix = self.ensure_project(cwd.clone());
+        self.start_thread_at(ix, cwd, id, setup, cx)
+    }
+
+    /// Start a thread in a new git worktree called `name` of the repository
+    /// `from` is in (see [`git::add_worktree`]), in the main checkout's
+    /// project. The thread is there at once; `then` runs on it once git has
+    /// made the worktree (e.g. to send its first message). If git fails, the
+    /// thread says why. Errors (without making a thread) if `from` isn't in a
+    /// git repository with a main checkout, or the name won't do.
+    pub fn start_in_worktree(
+        &mut self,
+        from: &Path,
+        name: &str,
+        id: Option<String>,
+        setup: NewThread,
+        then: impl FnOnce(&mut Thread, &mut Context<Thread>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
+        let name = name.trim();
+        git::check_worktree_name(name)?;
+        let main = git::checkout(from)
+            .and_then(|c| c.main)
+            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", from.display()))?;
+        let path = git::worktree_path(&main, name);
+        if path.exists() {
+            return Err(format!("{} already exists.", path.display()));
+        }
+        let ix = self.ensure_project(main.clone());
+        let thread = self.start_thread_at(ix, path, id, setup, cx);
+        let name = name.to_owned();
+        let task = cx.background_spawn(async move { git::add_worktree(&main, &name) });
+        let weak = thread.downgrade();
+        cx.spawn(async move |_, cx| {
+            let made = task.await;
+            let _ = weak.update(cx, |thread, cx| match made {
+                Ok(_) => {
+                    thread.refresh_location(cx);
+                    then(thread, cx);
+                }
+                Err(err) => thread.report_error(format!("Couldn't make the worktree: {err}"), cx),
+            });
+        })
+        .detach();
+        Ok(thread)
+    }
+
+    /// [`AppState::start_thread_with`] in the project at `ix`.
+    fn start_thread_at(
+        &mut self,
+        ix: usize,
+        cwd: PathBuf,
+        id: Option<String>,
+        setup: NewThread,
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
         let (model, effort, mode) = self.new_thread_settings(cx);
         let model = setup.model.or(model);
         // An effort the model may not take is the CLI's to refuse; the
@@ -836,45 +896,21 @@ fn pending_prompts(thread: &Thread) -> Vec<Pending> {
 
 /// Where the project for `path` would be if `path` is in a linked git
 /// worktree: the same folder in the main checkout, then the main checkout
-/// itself. Empty if it isn't in a linked worktree. Reads `.git` files only
-/// (no `git` process): a worktree's `.git` is a file naming
-/// `<repo>/.git/worktrees/<name>`, whose `commondir` leads back to
-/// `<repo>/.git`.
+/// itself. Empty if it isn't in a linked worktree.
 fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
-    let Some(root) = path.ancestors().find(|dir| dir.join(".git").exists()) else {
+    let Some(checkout) = crate::git::checkout(path).filter(crate::git::Checkout::is_linked) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(root.join(".git")) else {
-        // A folder: the main checkout itself (or not readable).
-        return Vec::new();
-    };
-    let Some(gitdir) = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
-        return Vec::new();
-    };
-    let gitdir = root.join(gitdir);
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(rel) => gitdir.join(rel.trim()),
-        // Older git: `<repo>/.git/worktrees/<name>`.
-        Err(_) => match gitdir.parent().and_then(Path::parent) {
-            Some(common) => common.to_path_buf(),
-            None => return Vec::new(),
-        },
-    };
-    let common = common.canonicalize().unwrap_or(common);
-    // A bare repository has no main checkout to belong to.
-    if common.file_name().is_none_or(|n| n != ".git") {
-        return Vec::new();
-    }
-    let Some(main) = common.parent() else {
+    let Some(main) = checkout.main else {
         return Vec::new();
     };
     let mut candidates = Vec::new();
-    if let Ok(rel) = path.strip_prefix(root)
+    if let Ok(rel) = path.strip_prefix(&checkout.root)
         && !rel.as_os_str().is_empty()
     {
         candidates.push(main.join(rel));
     }
-    candidates.push(main.to_path_buf());
+    candidates.push(main);
     candidates
 }
 

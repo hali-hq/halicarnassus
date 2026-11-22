@@ -1164,8 +1164,18 @@ impl Conversation {
                     .text_xs()
                     .text_color("text-muted")
                     .tooltip(info.cwd.clone())
-                    .child(project_name(&info.cwd)),
+                    .child(
+                        // The project it's in: a worktree's thread is in its
+                        // main checkout's (the branch chip says which worktree).
+                        host::projects()
+                            .into_iter()
+                            .find(|p| p.threads.contains(&info.id))
+                            .map_or_else(|| project_name(&info.cwd), |p| p.name),
+                    ),
             )
+            .when_some(host::thread_location(&info.id).and_then(|loc| branch_chip(&loc, &info.cwd)), |d, chip| {
+                d.child(chip)
+            })
             .when(info.needs_input, |d| {
                 d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
             })
@@ -1490,6 +1500,42 @@ fn parse_other_input(id: &str) -> Option<(String, usize)> {
     let rest = id.strip_prefix("q-other|")?;
     let (slot, qi) = rest.rsplit_once('|')?;
     Some((slot.to_owned(), qi.parse().ok()?))
+}
+
+/// The branch the thread is working on, beside the project chip: accented
+/// in a linked worktree, so it's plain which checkout Claude is changing.
+/// `None` outside git.
+fn branch_chip(loc: &WorkLocation, cwd: &str) -> Option<El> {
+    let label = loc.branch.clone().or_else(|| loc.commit.clone())?;
+    let mut tip = format!("Working in {}", loc.dir);
+    if loc.worktree {
+        tip.push_str("\nA linked git worktree");
+    }
+    if loc.branch.is_none() {
+        tip.push_str("\nDetached HEAD");
+    }
+    if loc.dir != cwd {
+        tip.push_str(&format!("\nMoved there from {cwd}"));
+    }
+    Some(
+        div()
+            .flex_none()
+            .min_w_0()
+            .max_w(220.)
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(6.)
+            .py(2.)
+            .rounded(6.)
+            .border_1()
+            .text_xs()
+            .when(loc.worktree, |d| d.bg("accent-soft").border_color("accent").text_color("accent"))
+            .when(!loc.worktree, |d| d.bg("surface").border_color("border").text_color("text-muted"))
+            .tooltip(tip)
+            .child(icon("git-branch").size(11.))
+            .child(div().min_w_0().truncate().child(label)),
+    )
 }
 
 fn project_name(cwd: &str) -> String {

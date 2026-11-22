@@ -1122,6 +1122,25 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
+            Effect::WorktreeThread {
+                id,
+                cwd,
+                name,
+                prompt,
+                sender,
+            } => {
+                let send = move |t: &mut crate::thread::Thread, cx: &mut gpui::Context<crate::thread::Thread>| {
+                    t.send_from(prompt, Vec::new(), sender, cx);
+                };
+                let made = state.update(cx, |s, cx| {
+                    let thread = s.start_in_worktree(&cwd, &name, Some(id), Default::default(), send, cx)?;
+                    s.activate(thread, cx);
+                    Ok::<_, String>(())
+                });
+                if let Err(err) = made {
+                    eprintln!("[plugins] new-worktree-thread: {err}");
+                }
+            }
             Effect::StartThread { id, cwd, prompt, sender, setup } => {
                 let thread = state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {

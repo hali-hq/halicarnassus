@@ -807,6 +807,23 @@ interface types {
         rules: permission-rules,
     }
 
+    /// Where a thread is working now (`thread-location`).
+    record work-location {
+        /// The folder its session is in: the thread's `cwd`, unless Claude
+        /// moved (`cd`, a worktree). Brought up to date after every tool call.
+        dir: string,
+        /// The top folder of the git checkout `dir` is in; none outside git.
+        checkout: option<string>,
+        /// The branch checked out there; none when HEAD is detached (see
+        /// `commit`) or outside git.
+        branch: option<string>,
+        /// The short commit id, when HEAD is detached.
+        commit: option<string>,
+        /// The checkout is a linked worktree (`git worktree add`), not the
+        /// repository's main checkout.
+        worktree: bool,
+    }
+
     record item-key {
         id: u64,
         /// Changes whenever the item does.
@@ -1151,7 +1168,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip, message-sender,
+        input-span, input-chip, message-sender, work-location,
     };
 
     log: func(message: string);
@@ -1161,6 +1178,8 @@ interface host {
     threads: func() -> list<thread-summary>;
     active-thread: func() -> option<string>;
     thread: func(id: string) -> option<thread-info>;
+    /// Where a thread is working now: its folder and git branch.
+    thread-location: func(id: string) -> option<work-location>;
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
@@ -1198,6 +1217,17 @@ interface host {
     archived-threads: func() -> list<archived-thread>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
+    /// Start a thread in a new git worktree called `name` of the repository
+    /// `cwd` is in, and make it the active thread. The worktree goes in
+    /// `<main checkout>/.claude/worktrees/<name>`, on branch `name`: made
+    /// from the main checkout's HEAD, or the existing branch of that name.
+    /// The thread joins the main checkout's project and shows at once; git
+    /// runs in the background, and if it fails the thread says why.
+    /// `prompt`, unless empty, is its first message, sent once the worktree
+    /// is ready (needs "threads", as `send` does). Returns the thread's id.
+    /// Errors if `cwd` isn't in a git repository, the name won't do as a
+    /// branch, or the folder exists.
+    new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
     /// `send`, `queue-message`, `send-queued`, `answer-permission`,
     /// `answer-question` and `set-mode` (except to `ask` or `plan`) need the
     /// "threads" capability. Without it they do nothing, log why, and ask the
