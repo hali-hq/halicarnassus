@@ -5,21 +5,6 @@ logged in `docs/history/`.
 
 ## In progress
 
-### Settings: a window with sections plugins contribute, and window panels
-Owner: thread "Plugin window and settings redesign", worktree `.claude/worktrees/settings`
-(branch `settings`). The ⌘, panel was the plugin manager, organised around plugins and layouts,
-which was confusing as the app's settings. Decided (2026-11-21):
-- **Plugins contribute sections.** A manifest declares `.settings(panel, title, icon)`; the
-  panel is kept out of the pane catalog and listed by `settings-sections()`.
-- **`hal.settings`** draws the frame (section list, the chosen section mounted beside it) and
-  owns ⌘, and a **Claude** section (config folder, prompt cache).
-- `hal.plugins` contributes **Plugins** (with New plugin, toolchain) and **Layout**;
-  `hal.themes` contributes **Appearance** (its standalone panel goes).
-- Keybindings are a follow-up (see Next).
-- Then **windows** (same branch): a manifest says a panel opens as a window, as an in-app
-  overlay (not a macOS window), with a size hint (compact like ⌘K, or a dialog). The host
-  draws the frame; ⌘K and Settings move onto it.
-
 ## Next
 
 ### Settings: customizable keybindings
