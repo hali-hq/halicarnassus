@@ -4,6 +4,11 @@
       "at": 1795315710,
       "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
       "text": "Screenshot: the picker's Conversations section, grouped by project (conversation, example-web, halicarnassus). The working thread sits below older ones. ⌘K (plugins/palette) reads the same catalog, so check it too."
+    },
+    {
+      "at": 1795317844,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "The host catalog now sorts every project's threads by updated_at in one list (newest_first in src/plugins/screen.rs), so the pane picker's Conversations section is newest first across projects, and each row still names its project. ⌘K and the plugin manager are unaffected. Test: threads_are_newest_first_across_projects; checked on a test instance with two projects interleaved. Worker thread 8cde4bb3, branch picker-recency (e92aad4), merged into main as 1a1a278 by \"Visualising Hal task tool calls\". Live after the next install."
     }
   ],
   "created": 1795315701,
@@ -15,7 +20,7 @@
   ],
   "priority": 0,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "Pane picker: conversations are grouped by project, not ordered by recency",
-  "updated": 1795316021
+  "updated": 1795317844
 }

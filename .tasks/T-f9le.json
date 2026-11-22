@@ -1,5 +1,11 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795317844,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "inputs::focus now also records the view that drew the input as focused (screen::focus_widget), so hal views' *, focused-view, FocusChanged and the layout's accent follow a plugin's focus_input. When several views draw the same input, focus stays on the focused view if it's one of them. It's a no-op when focus is already there (screen::focus returns early), so it can't loop. The Focused-event path uses the same function. Test: a_focused_widget_moves_focus_to_the_view_that_drew_it; reproduced and fixed on a test instance. Worker thread 76ea5e0c, branch focus-input-record (e21390d), merged into main as f17b097. Live after the next install."
+    }
+  ],
   "created": 1795316476,
   "description": "A plugin's `host::focus_input(id)` moves keyboard focus (`inputs::focus` → `window.focus`), but unlike `focus_view` (`screen::focus_view` → `screen::focus(Some(owner))`) it doesn't update the host's record of the focused view. So `hal views` (the `*`), `focused-view`, `FocusChanged` and the layout's focused-pane accent can still point at the previous view (often the layout) while the input really has focus (`hal ui` shows it `[focused]`). Found while testing T-ww6y: the Tasks filter had focus but `hal views` said `hal.layouts/tiling`.\n\nFix: in `inputs::focus` (`src/plugins/inputs.rs`), also call `screen::focus` with the view that drew the input. Related: T-nscd (pane header clicks not focusing the pane).",
   "id": "T-f9le",
@@ -8,7 +14,7 @@
   ],
   "priority": 4,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "focus_input doesn't update the host's focused view",
-  "updated": 1795316476
+  "updated": 1795317844
 }
