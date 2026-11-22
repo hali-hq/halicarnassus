@@ -487,6 +487,8 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             "built-in, customized"
         } else if p.builtin {
             "built-in"
+        } else if p.source_dir.as_deref().is_some_and(|d| d.contains("/.halicarnassus/plugins/")) {
+            "project"
         } else {
             "user"
         }
