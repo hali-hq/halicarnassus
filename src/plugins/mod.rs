@@ -32,6 +32,7 @@ mod host_api;
 pub mod inputs;
 pub mod keys;
 pub mod manager;
+pub mod quit;
 pub mod recent;
 pub mod registry;
 pub mod root;
@@ -52,7 +53,7 @@ use crate::{
     ui::text_input,
 };
 
-actions!(hal, [Quit, ReloadPlugins, RestartInPlace]);
+actions!(hal, [Quit, QuitNow, ReloadPlugins, RestartInPlace]);
 
 /// Run a plugin command ("<plugin-id>/<name>"); bound to commands' keys.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
@@ -94,7 +95,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(registry::PluginRegistry::default());
     cx.set_global(inputs::Inputs::default());
 
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // The quit key asks twice (see quit.rs); the menu's Quit doesn't.
+    cx.on_action(|_: &Quit, cx| quit::pressed(cx));
+    cx.on_action(|_: &QuitNow, cx| cx.quit());
     cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
     cx.on_action(|_: &RestartInPlace, cx| {
         if let Err(err) = crate::handoff::restart(cx) {

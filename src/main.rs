@@ -65,7 +65,7 @@ fn main() {
         }
         plugins::init(cx);
         handoff::mark("plugins started");
-        cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::Quit)])]);
+        cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::QuitNow)])]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
