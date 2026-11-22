@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795315529,
+  "description": "When the Tasks panel opens (toggled, opened in a pane, or switched to), the filter/search box at the top (\"Filter, or type a title and ⌘⏎ to create\") should have keyboard focus, so you can start typing to filter or create right away. Today you have to click it first.\n\nWhere: `.halicarnassus/plugins/tasks/src/lib.rs`. The input is `FILTER`, and `host::focus_input(FILTER)` is only called when ⌘⏎ is pressed with an empty title (`create`). Call it when the panel is shown/mounted. It probably needs a \"panel became visible\" event, or focus on first render, if the SDK has one. Don't steal focus when the panel is merely re-rendered (e.g. after a reload or while editing a comment) or when it's visible in a layout the user didn't just switch to. After closing an open issue (back to the list), return focus to the filter too.",
+  "id": "T-ww6y",
+  "labels": [
+    "tasks"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Tasks panel: focus the filter box when it opens",
+  "updated": 1795315529
+}
