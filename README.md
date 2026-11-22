@@ -238,8 +238,8 @@ src/
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load
     cli.rs             the socket `hal` talks to, and its commands
-  bin/hal.rs           the `hal` CLI (a thin client of cli.rs)
-  locations.rs         data folder and socket path (shared with bin/hal.rs)
+  bin/hal/             the `hal` CLI (a thin client of cli.rs; also the sessions' hooks)
+  locations.rs         data folder and socket path (shared with bin/hal/)
   ui/                  primitives: text_input, markdown, selection, icons, theme,
                        terminal, file_view (the huge-file viewer)
   dev.rs               env-driven test hooks

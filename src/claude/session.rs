@@ -337,6 +337,12 @@ impl ClaudeSession {
         self.reader.pause.store(false, Ordering::Release);
     }
 
+    /// The CLI's process id. Claude Code names the session's cross-session
+    /// socket after it (`uds:/tmp/cc-socks/<pid>.sock`).
+    pub fn pid(&self) -> i32 {
+        self.child.pid
+    }
+
     /// Paused and every event sent has been handled.
     pub fn is_quiet(&self) -> bool {
         self.reader.parked.load(Ordering::Acquire)
