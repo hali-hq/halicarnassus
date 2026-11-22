@@ -1,9 +1,29 @@
-//! A tiny embedded icon set (24×24 stroke SVGs, tinted at render time).
+//! A tiny embedded icon set (24×24 stroke SVGs, tinted at render time), plus
+//! the app icon itself.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::Result;
-use gpui::{AssetSource, SharedString, Svg, prelude::*, svg};
+use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
+
+/// The app icon (`assets/icon.png`): the Dock's for a bare binary, and what
+/// plugins get for `icon("halicarnassus")`.
+pub static APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// The icon name plugins use for the app icon. It's drawn in its own colors,
+/// not tinted like the rest.
+pub const APP_ICON: &str = "halicarnassus";
+
+/// The app icon as a GPUI image, built once (GPUI caches the decoded pixels
+/// by the image's id).
+pub fn app_icon() -> Arc<Image> {
+    static IMAGE: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())));
+    Arc::clone(&IMAGE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
