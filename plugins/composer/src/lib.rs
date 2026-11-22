@@ -377,6 +377,12 @@ impl Composer {
                             st.cursor = state.cursor as usize;
                             self.submit(thread, how == "queue");
                         }
+                        // Up in an empty input: bring back the last message.
+                        None if key == "up" && state.text.is_empty() && st.completion.is_none() => {
+                            if let Some(text) = last_sent(thread) {
+                                host::set_input_text(&state.id, &text);
+                            }
+                        }
                         None => self.on_key(thread, &key),
                     }
                 }
@@ -807,6 +813,20 @@ fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str
     ids
 }
 
+/// The text of the last message sent in `thread`, without the mentioned
+/// threads' context `submit` added to it.
+fn last_sent(thread: &str) -> Option<String> {
+    host::thread_items(thread).iter().rev().find_map(|key| match host::thread_item(thread, key.id) {
+        Some(Item::User((text, _))) => Some(without_thread_context(&text).to_owned()),
+        _ => None,
+    })
+}
+
+/// `text` up to the first `<thread-context …>` block `submit` appended.
+fn without_thread_context(text: &str) -> &str {
+    text.find("\n\n<thread-context ").map_or(text, |at| &text[..at]).trim_end()
+}
+
 /// A mentioned thread's conversation, condensed for Claude: messages and
 /// one line per tool call; thinking and notices are left out.
 fn thread_context(id: &str) -> Option<String> {
@@ -907,6 +927,11 @@ impl Composer {
             intercept.extend(COMPLETION_KEYS.iter().map(|k| (*k).to_owned()));
         } else if open.is_some() {
             intercept.push("escape".into());
+        }
+        // Up in an empty input recalls the last message (`last_sent`);
+        // otherwise it moves the cursor.
+        if st.text.is_empty() && st.completion.is_none() {
+            intercept.push("up".into());
         }
         let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
@@ -1806,6 +1831,15 @@ mod tests {
         assert_eq!(model_id(&m("Opus 5.5", "anything")), "claude-opus-5-5");
         // A description about something else doesn't count.
         assert_eq!(model_id(&m("Opus", "Sonnet 5.5 · …")), "opus");
+    }
+
+    #[test]
+    fn recalled_messages_drop_thread_context() {
+        assert_eq!(without_thread_context("fix it"), "fix it");
+        assert_eq!(
+            without_thread_context("see @thread:x\n\n<thread-context id=\"1\">\nUser: hi\n</thread-context>"),
+            "see @thread:x"
+        );
     }
 
     #[test]

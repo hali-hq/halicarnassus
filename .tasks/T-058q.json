@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320967,
+      "by": "Paulius Imbrasas",
+      "text": "Up in an empty composer puts the last message sent in that thread back in the input (its text only, without the @thread context the composer appended; images aren't restored). Sending it sends a new message. Up is only intercepted while the input is empty, so it still moves the cursor in a draft. plugins/composer/src/lib.rs (last_sent, without_thread_context, + test).",
+      "thread": "Small UI tasks: composer, settings, palette"
+    }
+  ],
   "created": 1795310496,
   "description": "Press up to edit the message you sent, especially after interrupting Claude.",
   "id": "T-058q",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Edit the last message by pressing up",
-  "updated": 1795318980
+  "updated": 1795320967
 }
