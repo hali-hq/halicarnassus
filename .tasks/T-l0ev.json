@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795357803,
+      "by": "Paulius Imbrasas",
+      "text": "While choosing (⌘P, Pane: Move, ⌘K ⌘Enter, sidebar ⌘-click) the panes are drawn as Enter would leave them: Tiling::chosen derives the tree from the untouched root plus the spot on each render, and Enter commits that same tree. The new pane shows as the ghost's glass; a moved pane keeps its id and view under the glass. The real tree never changes until Enter, so Escape restores it exactly and round trips don't drift. Dragging a divider while choosing gives up on the ghost. Tests: preview == Enter, Escape after random walks, no drift on round trips. plugins/layouts/src/tiling.rs, 9a9adca.",
+      "thread": "T-l0ev: ghost previews the final layout"
+    }
+  ],
   "created": 1795357455,
   "description": "From the user (2026-11-22): the ghost should preview the **final result** and revert on cancel. Example: panes `AB / AC` (A left, B over C on the right); moving C so the result is `A B C` side by side. Today C stays in place and only a glass ghost shows the target until Enter. Instead, while choosing, the layout should already show A, B and C side by side (C marked as the one being moved), and Escape restores the original exactly.\n\n**How, without bringing back the old drift:** 2026-11-21 (\"⌘P's ghost is now a preview\") stopped the ghost from resizing real panes, because applying each step to the real tree shrank panes when going round in circles. Keep that guarantee: never mutate the real tree while choosing. On each step, derive a preview tree from the untouched original plus the spot (for a move: remove the pane and insert it at the spot, as Enter would), and render that. Enter commits the same derived tree; Escape or focusing elsewhere drops it. Panes keep their ids, so their views stay mounted (no reload). Do the same for ⌘P: the preview shows the real split with the new empty pane in place, styled as the ghost (glass, title, key hints), instead of glass over unchanged panes. Tests: preview equals what Enter produces; the original is unchanged after any sequence of moves plus Escape; round trips don't drift.",
   "id": "T-l0ev",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Ghost pane previews the final layout (Pane: Move and ⌘P)",
-  "updated": 1795357455
+  "updated": 1795357803
 }
