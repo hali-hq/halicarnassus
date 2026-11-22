@@ -20,6 +20,9 @@
 //!   always meant for the CLI now holds for the tool too. Without a
 //!   wildcard (`:*`, ` *`) it's the exact command, as in Claude Code.
 //!
+//! A `*` right after a word lets that word go on: `hal(thread se*)` covers
+//! `thread send`, as `Bash(hal thread se*)` does in Claude Code.
+//!
 //! `thread ls`/`rm` count as `thread list`/`delete`, and a plugin in `call`
 //! counts by its full id, so a rule can't be dodged by another spelling.
 
@@ -90,16 +93,48 @@ impl Decision {
 #[derive(Debug, PartialEq, Eq)]
 struct HalRule {
     words: Vec<String>,
-    exact: bool,
+    reach: Reach,
+}
+
+/// How far a rule's words reach, from the wildcard it ends with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// No wildcard (`Bash(hal whoami)`): that command, as it's written.
+    Exact,
+    /// `:*` or ` *`, or any `hal(…)` rule: commands starting with the words.
+    Words,
+    /// A `*` right after the last word (`thread se*`): that word may go on,
+    /// as Claude Code reads it, so `send` is covered.
+    Text,
 }
 
 impl HalRule {
     fn matches(&self, command: &[String]) -> bool {
-        if self.exact {
-            command == self.words.as_slice()
-        } else {
-            command.starts_with(&self.words)
+        match (self.reach, self.words.split_last()) {
+            (Reach::Exact, _) => command == self.words.as_slice(),
+            (Reach::Words, _) | (Reach::Text, None) => command.starts_with(&self.words),
+            (Reach::Text, Some((last, before))) => {
+                command.starts_with(before)
+                    && command
+                        .get(before.len())
+                        .is_some_and(|word| word.starts_with(last.as_str()))
+            }
         }
+    }
+}
+
+/// A rule's text without its trailing wildcard, and how far it reaches.
+fn wildcard(inner: &str) -> (&str, Reach) {
+    let inner = inner.trim();
+    if let Some(prefix) = inner
+        .strip_suffix(":*")
+        .or_else(|| inner.strip_suffix(" *"))
+    {
+        (prefix, Reach::Words)
+    } else if let Some(prefix) = inner.strip_suffix('*') {
+        (prefix, Reach::Text)
+    } else {
+        (inner, Reach::Exact)
     }
 }
 
@@ -109,7 +144,7 @@ fn parse(rule: &str) -> Option<HalRule> {
     if rule == "hal" || rule == TOOL {
         return Some(HalRule {
             words: Vec::new(),
-            exact: false,
+            reach: Reach::Words,
         });
     }
     if let Some(inner) = ["hal(", "mcp__hal__hal("]
@@ -117,25 +152,22 @@ fn parse(rule: &str) -> Option<HalRule> {
         .find_map(|prefix| rule.strip_prefix(prefix))
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        let inner = inner.trim().trim_end_matches('*').trim_end_matches(':');
+        let (inner, reach) = wildcard(inner);
         return Some(HalRule {
             words: words(inner),
-            exact: false,
+            reach: if reach == Reach::Exact {
+                Reach::Words
+            } else {
+                reach
+            },
         });
     }
-    let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?.trim();
-    let (inner, exact) = match inner
-        .strip_suffix(":*")
-        .or_else(|| inner.strip_suffix(" *"))
-    {
-        Some(prefix) => (prefix, false),
-        None => (inner, true),
-    };
+    let (inner, reach) = wildcard(rule.strip_prefix("Bash(")?.strip_suffix(')')?);
     let (program, rest) = first_word(inner);
     let hal = program == "hal" || program.ends_with("/hal");
     hal.then(|| HalRule {
         words: words(rest),
-        exact,
+        reach,
     })
 }
 
@@ -247,6 +279,7 @@ pub fn for_claude(rules: &[String], hal: &str) -> Vec<String> {
     for rule in rules {
         let trimmed = rule.trim();
         let is_tool_rule = trimmed == "hal"
+            || trimmed == TOOL
             || trimmed.starts_with("hal(")
             || trimmed.starts_with("mcp__hal__hal(");
         match parse(trimmed) {
@@ -255,7 +288,8 @@ pub fn for_claude(rules: &[String], hal: &str) -> Vec<String> {
                 out.push(format!("Bash({hal}:*)"));
             }
             Some(parsed) if is_tool_rule => {
-                out.push(format!("Bash({hal} {}:*)", parsed.words.join(" ")))
+                let wildcard = if parsed.reach == Reach::Text { "*" } else { ":*" };
+                out.push(format!("Bash({hal} {}{wildcard})", parsed.words.join(" ")));
             }
             _ => {
                 out.push(rule.clone());
@@ -301,7 +335,7 @@ mod tests {
         let prefix = |w: &str| {
             Some(HalRule {
                 words: s(w),
-                exact: false,
+                reach: Reach::Words,
             })
         };
         assert_eq!(parse("hal(thread send)"), prefix("thread send"));
@@ -322,7 +356,7 @@ mod tests {
             parse("Bash(hal whoami)"),
             Some(HalRule {
                 words: s("whoami"),
-                exact: true
+                reach: Reach::Exact,
             })
         );
         assert_eq!(parse("Bash(git push:*)"), None);
@@ -432,6 +466,33 @@ mod tests {
     }
 
     #[test]
+    fn a_star_after_a_word_lets_it_go_on() {
+        let text = |w: &str| {
+            Some(HalRule {
+                words: s(w),
+                reach: Reach::Text,
+            })
+        };
+        assert_eq!(parse("Bash(hal thread se*)"), text("thread se"));
+        assert_eq!(parse("hal(thread send*)"), text("thread send"));
+        assert_eq!(parse("Bash(hal*)"), text(""));
+        let r = rules(&[], &["Bash(hal thread se*)"], &[]);
+        assert!(matches!(
+            decide_for(&r, "thread send ab hi"),
+            Some(Decision::Deny(_))
+        ));
+        assert!(matches!(
+            decide_for(&r, "thread show ab"),
+            Some(Decision::Allow(_))
+        ));
+        let r = rules(&[], &["Bash(hal thread send*)"], &[]);
+        assert!(matches!(
+            decide_for(&r, "thread send"),
+            Some(Decision::Deny(_))
+        ));
+    }
+
+    #[test]
     fn a_bare_hal_rule_covers_every_command() {
         let r = rules(&[], &["hal"], &[]);
         assert!(matches!(decide_for(&r, "whoami"), Some(Decision::Deny(_))));
@@ -446,6 +507,8 @@ mod tests {
             "Bash(hal merge:*)",
             "Bash(git push:*)",
             "mcp__hal__hal(grant)",
+            "mcp__hal__hal",
+            "hal(thread se*)",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -459,6 +522,9 @@ mod tests {
                 "Bash(/A/hal merge:*)",
                 "Bash(git push:*)",
                 "Bash(/A/hal grant:*)",
+                "mcp__hal__hal",
+                "Bash(/A/hal:*)",
+                "Bash(/A/hal thread se*)",
             ]
         );
         // On PATH as plain `hal`: nothing to add.
