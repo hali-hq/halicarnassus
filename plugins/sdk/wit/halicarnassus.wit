@@ -165,6 +165,16 @@ interface types {
         max-lines: u32,
     }
 
+    /// A range of an input's text drawn as a chip (see `host.set-input-spans`).
+    record input-span {
+        /// Byte range in the input's text.
+        start: u32,
+        end: u32,
+        /// Sent back to you as `ui-event::action` when the chip is clicked.
+        /// Empty: the chip isn't clickable.
+        action: string,
+    }
+
     record list-spec {
         /// Identity of the list within the view.
         id: string,
@@ -1113,6 +1123,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
+        input-span,
     };
 
     log: func(message: string);
@@ -1189,6 +1200,14 @@ interface host {
     set-input-text: func(id: string, text: string);
     /// Replace a byte range of an input's text; the cursor lands after it.
     replace-input-range: func(id: string, start: u32, end: u32, text: string);
+    /// Draw these ranges of an input's text as chips (replacing the ones set
+    /// before), e.g. for @-mentions. The input keeps each chip on its text as
+    /// the user types around it; editing a chip's own text drops it, and
+    /// Backspace or Delete next to one removes all of its text. Arrow keys and
+    /// clicks step over chips. A click on a chip sends you its `action`.
+    /// `set-input-text` clears them. Ranges must be on char boundaries;
+    /// invalid or overlapping ones are ignored.
+    set-input-spans: func(id: string, spans: list<input-span>);
     copy-to-clipboard: func(text: string);
     open-url: func(url: string);
     /// Re-render all your views.

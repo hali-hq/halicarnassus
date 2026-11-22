@@ -534,6 +534,21 @@ pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App
     to_layout(t::UiEvent::OpenRequested(request), cx);
 }
 
+/// A markdown link to a `thread:` or `file:` reference was clicked: show it.
+/// A thread goes where `open` puts it; a file opens beside the pane last
+/// used, unless it's on screen already, so the transcript stays in view.
+pub fn open_link(reference: &str, cx: &mut App) {
+    let shown = cx
+        .try_global::<super::screen::Screen>()
+        .is_some_and(|s| s.views.iter().any(|v| v.reference == reference));
+    let placement = if reference.starts_with("file:") && !shown {
+        t::Placement::Beside
+    } else {
+        t::Placement::Auto
+    };
+    open(reference.to_owned(), placement, "hal", cx);
+}
+
 /// Stop showing a reference: close the window if it's the one open, else
 /// ask the layout.
 pub fn close(reference: String, cx: &mut App) {
@@ -926,6 +941,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ReplaceInputRange(id, start, end, text) => {
                 inputs::replace_range(plugin_id, &id, start as usize..end as usize, &text, cx)
             }
+            Effect::SetInputSpans(id, spans) => inputs::set_spans(plugin_id, &id, spans, cx),
             Effect::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Effect::OpenUrl(url) => cx.open_url(&url),
             Effect::RequestRender => {}

@@ -76,6 +76,7 @@ pub mod rt;
 
 mod el;
 pub mod json;
+pub mod mention;
 mod reference;
 pub mod process;
 pub mod session;

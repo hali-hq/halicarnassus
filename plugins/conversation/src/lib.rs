@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use hal_sdk::*;
+use hal_sdk::{
+    mention::{self, MentionKind, slug},
+    *,
+};
 use hal_sdk::json::Value;
 
 const CONTENT_MAX_W: f32 = 760.;
@@ -112,7 +115,7 @@ impl Plugin for Conversation {
             return div();
         };
         let content = match item {
-            Item::User((text, attachments)) => user_message(text, &attachments),
+            Item::User((text, attachments)) => user_message(thread, text, &attachments),
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
             Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
@@ -217,6 +220,11 @@ impl Conversation {
             }
             "details-close" => {
                 self.details = None;
+                return;
+            }
+            // A mention in a sent message: "open:<reference>".
+            "open" => {
+                open_mention(arg);
                 return;
             }
             _ => {}
@@ -497,33 +505,46 @@ impl Conversation {
 
 // ---- Rows ---------------------------------------------------------------------------
 
-/// Split the `<thread-context title="…">…</thread-context>` blocks the
-/// composer appends for `@thread:` mentions off a user message: (text, titles).
-fn split_thread_contexts(text: &str) -> (String, Vec<String>) {
+/// A thread whose conversation the composer sent along with a message.
+struct SentThread {
+    title: String,
+    /// None in blocks written before they carried it.
+    id: Option<String>,
+}
+
+/// Split the `<thread-context id="…" title="…">…</thread-context>` blocks the
+/// composer appends for `@thread:` mentions off a user message.
+fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     const OPEN: &str = "<thread-context";
     const CLOSE: &str = "</thread-context>";
     let mut rest = text;
     let mut kept = String::new();
-    let mut titles = Vec::new();
+    let mut threads = Vec::new();
     while let Some(start) = rest.find(OPEN) {
         let Some(len) = rest[start..].find(CLOSE) else { break };
         let block = &rest[start..start + len];
         let header = &block[..block.find('>').unwrap_or(block.len())];
-        let title = header
-            .split_once("title=\"")
-            .and_then(|(_, t)| t.split_once('"'))
-            .map(|(t, _)| t.to_owned())
-            .unwrap_or_else(|| "Thread".into());
-        titles.push(title);
+        let attr = |name: &str| {
+            header
+                .split_once(&format!(" {name}=\""))
+                .and_then(|(_, t)| t.split_once('"'))
+                .map(|(t, _)| t.to_owned())
+        };
+        threads.push(SentThread { title: attr("title").unwrap_or_else(|| "Thread".into()), id: attr("id") });
         kept.push_str(&rest[..start]);
         rest = &rest[start + len + CLOSE.len()..];
     }
     kept.push_str(rest);
-    (kept.trim_end().to_owned(), titles)
+    (kept.trim_end().to_owned(), threads)
 }
 
-fn user_message(message: String, attachments: &[Attachment]) -> El {
+fn user_message(thread: &str, message: String, attachments: &[Attachment]) -> El {
     let (body, threads) = split_thread_contexts(&message);
+    let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+    let body_el = match mentions_markdown(&body, |m| resolve_mention(m, &cwd, &threads)) {
+        Some(source) => markdown(source),
+        None => sel_text(body.clone()),
+    };
     div()
         .flex_col()
         .items_end()
@@ -546,8 +567,8 @@ fn user_message(message: String, attachments: &[Attachment]) -> El {
             )
         })
         .when(!threads.is_empty(), |d| {
-            d.child(div().flex_row().flex_wrap().justify_end().gap(6.).children(threads.into_iter().map(|title| {
-                div()
+            d.child(div().flex_row().flex_wrap().justify_end().gap(6.).children(threads.into_iter().map(|sent| {
+                let chip = div()
                     .flex_row()
                     .items_center()
                     .gap(6.)
@@ -561,7 +582,16 @@ fn user_message(message: String, attachments: &[Attachment]) -> El {
                     .text_color("text-muted")
                     .tooltip("This thread's conversation was sent with the message")
                     .child(icon("message").size(12.).text_color("text-faint"))
-                    .child(text(title).nowrap())
+                    .child(text(sent.title).nowrap());
+                // Clicking opens the thread, when it's known and still around.
+                match sent.id.filter(|id| host::thread(id).is_some()) {
+                    Some(id) => chip
+                        .id(format!("sent-thread-{id}"))
+                        .cursor(CursorStyle::Pointer)
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .on_click(action("open", Ref::thread(id).as_string())),
+                    None => chip,
+                }
             })))
         })
         .when(!body.is_empty(), |d| {
@@ -575,9 +605,112 @@ fn user_message(message: String, attachments: &[Attachment]) -> El {
                     .border_1()
                     .border_color("border")
                     .text_color("text")
-                    .child(sel_text(body)),
+                    .child(body_el),
             )
         })
+}
+
+/// What a mention in a sent message names: a file (in the thread's folder,
+/// unless absolute), or a thread (one sent along with the message, or found
+/// by title). Files aren't looked up: rows are drawn once, and the project's
+/// file index may still be loading then (right after launch).
+fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Option<Ref> {
+    match kind {
+        MentionKind::Thread(token) => sent
+            .iter()
+            .find(|t| t.id.is_some() && slug(&t.title) == token)
+            .and_then(|t| t.id.clone())
+            .or_else(|| {
+                let mut threads = host::threads();
+                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                threads.into_iter().find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token)).map(|t| t.id)
+            })
+            .map(Ref::thread),
+        MentionKind::File(path) if !looks_like_path(path) => None,
+        MentionKind::File(path) if path.starts_with('/') => Some(Ref::file(path)),
+        MentionKind::File(path) if !cwd.is_empty() => Some(Ref::file(format!("{}/{path}", cwd.trim_end_matches('/')))),
+        MentionKind::File(_) => None,
+    }
+}
+
+/// A mention that names a file rather than someone: it has a folder or an
+/// extension (`@src/a`, `@notes.md`, `@.env`, not `@alice`).
+fn looks_like_path(path: &str) -> bool {
+    path.contains('/') || path.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty())
+}
+
+/// `text` as markdown that shows it verbatim, with each mention `resolve`
+/// knows as a link to its reference (the host draws those as chips and
+/// opens them in the app). None when no mention resolves: show it as text.
+fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Option<Ref>) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut at = 0;
+    let mut linked = false;
+    for m in mention::parse(text) {
+        let Some(reference) = resolve(m.kind) else { continue };
+        let reference = reference.as_string();
+        // `<…>` destinations can't hold these.
+        if reference.contains(['<', '>', '\n']) {
+            continue;
+        }
+        out.push_str(&escape_markdown(&text[at..m.range.start], at == 0));
+        out.push('[');
+        out.push_str(&escape_markdown(&text[m.range.clone()], false));
+        out.push_str("](<");
+        out.push_str(&reference);
+        out.push_str(">)");
+        at = m.range.end;
+        linked = true;
+    }
+    if !linked {
+        return None;
+    }
+    out.push_str(&escape_markdown(&text[at..], at == 0));
+    Some(out)
+}
+
+/// Plain text as markdown that renders it as is: punctuation escaped, line
+/// breaks kept (blank lines start paragraphs), leading spaces kept as
+/// no-break spaces so they don't make code blocks. `line_start`: `text`
+/// begins a line.
+fn escape_markdown(text: &str, line_start: bool) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut at_line_start = line_start;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => {
+                // A backslash before a newline is a hard break, but not at a
+                // paragraph's end (it would show).
+                let blank_before = out.is_empty() || out.ends_with('\n');
+                let blank_after = chars.peek().is_none_or(|&n| n == '\n');
+                if !blank_before && !blank_after {
+                    out.push('\\');
+                }
+                out.push('\n');
+                at_line_start = true;
+                continue;
+            }
+            ' ' | '\t' if at_line_start => out.push('\u{a0}'),
+            c if c.is_ascii_punctuation() => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+        if c != ' ' && c != '\t' {
+            at_line_start = false;
+        }
+    }
+    out
+}
+
+/// Open what a mention names: a thread where `open` puts it, a file beside
+/// the conversation unless it's on screen already.
+fn open_mention(reference: &str) {
+    let shown = host::views().iter().any(|v| v.reference == reference);
+    let placement = if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
+    host::open(reference, placement);
 }
 
 fn thinking(thread: &str, id: u64, text: String, streaming: bool, expanded: bool) -> El {
@@ -1375,4 +1508,39 @@ fn pretty_model_id(id: &str) -> String {
         name.push(nums.join("."));
     }
     if name.is_empty() { id.to_owned() } else { name.join(" ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_become_links_and_the_rest_stays_verbatim() {
+        let text = "Look at @src/a.rs and @nope, *not* bold\n    indented # 1. x\n\nnew para";
+        let md = mentions_markdown(text, |m| match m {
+            MentionKind::File("src/a.rs") => Some(Ref::file("/p/src/a.rs")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            md,
+            "Look at [\\@src\\/a\\.rs](<file:/p/src/a.rs>) and \\@nope\\, \\*not\\* bold\\\n\u{a0}\u{a0}\u{a0}\u{a0}indented \\# 1\\. x\n\nnew para"
+        );
+        assert!(mentions_markdown("no @mentions here", |_| None).is_none());
+    }
+
+    #[test]
+    fn file_mentions_look_like_paths() {
+        assert!(looks_like_path("src/a") && looks_like_path("notes.md") && looks_like_path(".env"));
+        assert!(!looks_like_path("alice") && !looks_like_path("v."));
+    }
+
+    #[test]
+    fn sent_threads_carry_their_ids() {
+        let (body, threads) = split_thread_contexts(
+            "Hi @thread:fix\n\n<thread-context id=\"t1\" title=\"Fix\" cwd=\"/p\">\nUser: x\n</thread-context>",
+        );
+        assert_eq!(body, "Hi @thread:fix");
+        assert_eq!((threads[0].title.as_str(), threads[0].id.as_deref()), ("Fix", Some("t1")));
+    }
 }
