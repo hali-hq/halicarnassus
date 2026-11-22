@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795375115,
+  "description": "Plugins can now offer things to @-mention in the composer (`host.set-mentionables`; Tasks offers `@task:<id>`). In the composer they're chips that run the plugin's `open-method` on click, but in a sent message the bubble shows plain `@task:T-ab12`.\n\n**Why it's not done:** the conversation draws mentions as markdown links to an app reference, which the host opens. A task has no reference kind, and a click on a plugin mention needs to reach the plugin's open method. This is the same gap as T-lpc6 (plugin reference kinds a plugin handles).\n\n**Shape:** once a plugin can register a reference kind it handles (T-lpc6 part 1), the conversation resolves `@<kind>:<token>` through `host::mentionables` (label for the link text) and links it to that reference. Or, smaller: let the markdown renderer take a `call:<plugin>:<method>:<arg>` link.",
+  "id": "T-f1jx",
+  "labels": [
+    "composer"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Plugin mentions (@task:…) show as chips in sent messages",
+  "updated": 1795375115
+}
