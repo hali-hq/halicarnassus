@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Asked 2026-11-21 what MoonBit would buy us. Assessment: not worth it now. The gains would be a\nsmaller toolchain (well under Rust's ~425 MB), smaller `.wasm` files (ours are 165–350 KB), and\nbuilds fast enough to preview a plugin as you type. The costs: a second SDK to write and maintain\n(El builder, styles, json/persist, manifest), every WIT change regenerated twice, a young language\nthat Claude writes far less reliably than Rust, and an extra `wasm-tools` step to make components.\nThe host needs no changes, so it can be added later. Worth revisiting if people who don't write\nRust start making plugins, or if live-as-you-type plugin editing becomes a feature.\n\n_Moved from docs/planned.md (Ideas)._",
+  "id": "T-2l9b",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "MoonBit as a second plugin language",
+  "updated": 1795311135
+}

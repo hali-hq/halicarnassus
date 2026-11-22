@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "A `blocked-by` list of issue ids, set with `edit --blocked-by/--unblock`, shown in the panel and in `show`. `list --ready`: open, unclaimed issues whose blockers are all done. The orchestrator hands out only ready work.",
+  "id": "T-ji7l",
+  "labels": [
+    "tasks",
+    "orchestrator"
+  ],
+  "priority": 2,
+  "status": "todo",
+  "title": "Tasks: blocked-by dependencies and list --ready",
+  "updated": 1795311062
+}

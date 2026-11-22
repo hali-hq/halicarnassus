@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311345,
+  "description": "Grants in ui.json (process, read-files, write-files, threads) are stored and checked by manifest id. A project plugin (or any user plugin) that declares a built-in's id, say `hal.files`, inherits the user's grant for that built-in, and `hal grant`/`hal revoke` can't tell the two apart. Its `init` always runs (`manager::swap_in`), so it gets at least that far.\n\nFound reviewing branch `threads-api` (thread \"Threads API build plan\"), where the same problem in the new `threads` exemption was fixed by deciding from where the calling instance was loaded (`HostState::source`: origin and crate key) instead of its id. Grants want the same: key them by origin + key (+ project folder for project plugins), or refuse to load a plugin whose id is already taken by another origin. Related: the older \"A user plugin can be mistaken for a customized built-in\" issue.",
+  "id": "T-n1rc",
+  "labels": [
+    "plugins",
+    "security"
+  ],
+  "priority": 2,
+  "status": "todo",
+  "title": "Capability grants are keyed by plugin id, which any plugin can copy",
+  "updated": 1795311345
+}

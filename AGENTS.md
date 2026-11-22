@@ -32,8 +32,6 @@ per issue in `.tasks/`, committed with the code.
   no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
   `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
   Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
-- **`docs/planned.md`** still holds older items until they're moved over. Read it too when
-  looking for work, but file new items in the tracker.
 
 How to use it:
 
@@ -73,7 +71,7 @@ The user usually has several threads working on this repo at once.
     hold each thread's title, cwd and items; if the last item is a `TurnEnd`, the thread is idle.
 - **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
   first when the user asks you to.
-- **Docs edits in worktrees:** issues, `planned.md` and history files get edited on several branches,
+- **Docs edits in worktrees:** issues and history files get edited on several branches,
   so only append or edit your own entries. When merging, keep both sides.
 
 ## Testing changes
@@ -100,8 +98,7 @@ When the user says **merge and install**, do all of these:
    While the work is still on its branch and changing, the review can wait.
 2. Commit the work on its branch.
 3. Merge it into `main` with `--no-ff`.
-4. Close out the docs: mark the issue done (or take the item out of `planned.md`) and log it
-   in today's history file.
+4. Close out the docs: mark the issue done and log it in today's history file.
 5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
    Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
    swaps the bundle and restarts that app in place, so every conversation keeps running. Never

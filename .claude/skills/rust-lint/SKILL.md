@@ -51,7 +51,7 @@ reliable until it does.
   changes that touch lines in scope. Format those lines if you like, but leave the rest of the
   file alone: mass reformatting buries the real diff and conflicts with other threads' branches.
 - **Add a `[lints]` table, `clippy.toml` or `rustfmt.toml` to the repo** unless the user asks.
-  That's a project decision (it's an idea in `docs/planned.md`).
+  That's a project decision (task T-tvex in `.tasks/`).
   The `clippy.toml` in this skill only applies to the script's runs: it lets tests unwrap,
   expect and panic.
 - **Run `cargo clippy --fix`** over the tree. It touches code outside the change.

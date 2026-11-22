@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Neither workspace is rustfmt-clean (most files would change), and there's no `[lints]` table or\n`clippy.toml`. Clippy's defaults are almost clean, with 1 host warning and 2 in the plugins.\nIf the user wants it:\n- one formatting commit per workspace, landed when no other branches are open, since it\n  conflicts with everything;\n- a `[workspace.lints]` table built from the `rust-lint` skill's review tier (see its\n  `lints.md`), with `needless_pass_by_ref_mut` and `future_not_send` allowed for GPUI.\nUntil then the lint skill reports only on changed lines and never reformats whole files.\n\n_Moved from docs/planned.md (Ideas)._",
+  "id": "T-tvex",
+  "labels": [
+    "tooling"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "Adopt rustfmt and a clippy lint policy",
+  "updated": 1795311135
+}

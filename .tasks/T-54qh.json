@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Forking (⌘K \"Fork thread\", the sidebar's fork button) copies the whole conversation and needs the\nthread idle. Forking from an earlier message would need the Claude session cut at that point:\n`--fork-session` forks from the session's end. Options: resume with a cut-down session file, or\n`--resume-session-at`, if the CLI grows one. Also open: showing forks nested under their\nparent in the sidebar.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-54qh",
+  "labels": [
+    "threads"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Fork from any message",
+  "updated": 1795311135
+}

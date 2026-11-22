@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "`backdrop-blur` frosts what's behind a node, but anything GPUI draws ends up under the native\nglass, so a palette or menu on it would be blurred too. That's why ⌘P's legend is drawn\nnatively. Options: draw small surfaces like menus natively, or give GPUI a backdrop-blur\nprimitive (a renderer change in the vendored GPUI). With see-through on, they already float\nover the blurred desktop, just not over a blurred app.\n\n_Moved from docs/planned.md (Ideas)._",
+  "id": "T-h82b",
+  "labels": [
+    "palette",
+    "host"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "Real glass behind the ⌘K palette and menus",
+  "updated": 1795311135
+}

@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Drag projects, and threads within a project, into the order you want.\n- **Today:** projects follow the app's saved order, and threads are sorted most recent first\n  in `plugins/sidebar/src/lib.rs` (`sort_by_key(updated_at)`), so a manual order would fight\n  that sort. Decide: manual order replaces recency, or pinned threads stay on top in your\n  order and the rest stay by recency.\n- **Where the order lives:** either the sidebar keeps it in its own plugin storage (no host\n  change), or the host gets `move-project` / `move-thread` calls, so the order is the app's\n  and other plugins (⌘K) see it too. The second is the more consistent choice.\n- **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-0f0e",
+  "labels": [
+    "sidebar"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Reorder projects and threads in the thread list",
+  "updated": 1795311135
+}

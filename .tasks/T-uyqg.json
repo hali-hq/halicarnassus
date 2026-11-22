@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "The composer's \"no Auto effort, pin `high`\" change ended up inside `a1f0d04` (the plugin\ncontract commit) by accident.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-uyqg",
+  "labels": [
+    "git"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Move the pinned-effort change into its own commit (optional)",
+  "updated": 1795311135
+}

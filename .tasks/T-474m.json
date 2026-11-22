@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "A toast in the window and/or a macOS notification, so a plugin can say \"a worker needs you\" or \"merge conflict\" when you're looking elsewhere.",
+  "id": "T-474m",
+  "labels": [
+    "host",
+    "plugins"
+  ],
+  "priority": 3,
+  "status": "todo",
+  "title": "Notifications from plugins",
+  "updated": 1795311062
+}

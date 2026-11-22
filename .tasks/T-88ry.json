@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "A short summary per thread (what was done, decisions, files and branches touched), made by\nHaiku like titles are. Generate when a thread has been idle ~10 min and changed since its last\nsummary; archiving makes sure it's current. Record how far into the transcript the summary goes\nand summarize only what's new. Stored in the thread file, copied into the archive index so\nsearch never loads transcripts. A setting turns it off (background model calls cost money);\non by default. Also useful for archive and sidebar previews, `@thread` mentions and handoffs\n(pass the summary, not the transcript), and cheap context via `hal`.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-88ry",
+  "labels": [
+    "threads"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Thread summaries by Haiku, on idle",
+  "updated": 1795311135
+}

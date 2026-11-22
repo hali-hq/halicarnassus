@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "The threads capability covers send, queue, start, answering prompts and loosening the mode. interrupt-thread, archive-thread and delete-thread are still open to any plugin; deleting is destructive. Decide which belong behind the gate (the orchestrator will use all three).",
+  "id": "T-90gc",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "status": "todo",
+  "title": "Gate interrupt, archive and delete behind the threads capability",
+  "updated": 1795311062
+}

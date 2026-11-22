@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311062,
+  "description": "Threads whose parent is a plugin (thread-options.parent) nest under nothing and look like any other thread. Show which plugin started them.",
+  "id": "T-5rqc",
+  "labels": [
+    "sidebar"
+  ],
+  "priority": 4,
+  "status": "todo",
+  "title": "Mark threads a plugin started in the sidebar",
+  "updated": 1795311062
+}

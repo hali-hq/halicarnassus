@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "The hook relies on two undocumented Claude Code behaviours: local addresses look like\n`uds:<dir>/<pid>.sock` with the `claude` pid, and a `PreToolUse` \"allow\" skips auto mode's\ncheck. The second was never seen against an actual denial (the test replies were allowed\nanyway). Reproduce a blocked reply (like the \"go, commit my work\" one) with the hook installed;\nif it's still blocked, the approach needs rethinking. A Claude Code update changing either\ndetail makes the hook silently fall back to the usual check.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-v0i3",
+  "labels": [
+    "threads",
+    "testing"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Thread-to-thread messages: confirm a hook \"allow\" beats an auto-mode denial",
+  "updated": 1795311135
+}

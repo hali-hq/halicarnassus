@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "Seen 2026-11-21 (thread \"Threads API build plan\"). The dev app (`target/release`, pid 11435)\nwent away mid-turn and `/Applications/Halicarnassus.app` was launched. The thread's old\n`claude` process was not stopped: it was reparented to launchd and kept working. The new app\nstarted a second process with `--resume` on the same session, and the two edited the same\nworktree at once. Stop sessions when the app quits (or detect a live process for a session\nbefore resuming), and never resume a session another process still holds.\n\n_Moved from docs/planned.md (Next)._",
+  "id": "T-l4o2",
+  "labels": [
+    "host",
+    "threads"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "A quit app's Claude sessions keep running, and the next launch resumes them twice",
+  "updated": 1795311135
+}

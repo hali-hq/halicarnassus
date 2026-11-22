@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795311135,
+  "description": "With tiling the only layout, a few starting arrangements could help: one conversation, two\nside by side, a conversation with a terminal below, a conversation with Files beside. Pick one\nfrom ⌘K or the pane menu (\"Layout: Reset panes\" only restores the default today). The old\n\"remove the legacy layouts\" item suggested this.\n\n_Moved from docs/planned.md (Ideas)._",
+  "id": "T-743r",
+  "labels": [
+    "layout"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "Layout presets",
+  "updated": 1795311135
+}
