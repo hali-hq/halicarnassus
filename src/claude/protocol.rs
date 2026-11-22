@@ -126,6 +126,14 @@ pub enum ClaudeEvent {
         commands: Vec<CommandInfo>,
         version: Option<String>,
     },
+    /// The CLI compacted the conversation (`system/compact_boundary`): by
+    /// `/compact` (`manual`) or on its own near the context limit (`auto`).
+    Compacted {
+        trigger: Option<String>,
+        /// The context's size before and after, in tokens.
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+    },
     /// The `system/init` message at the start of each turn.
     SystemInit {
         session_id: String,
@@ -303,6 +311,15 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                 permission_mode: str_field(&msg, "permissionMode"),
                 skills: names(msg.get("skills")),
             }),
+            Some("compact_boundary") => {
+                let meta = msg.get("compact_metadata");
+                let n = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_u64);
+                Some(ClaudeEvent::Compacted {
+                    trigger: meta.and_then(|m| str_field(m, "trigger")),
+                    pre_tokens: n("pre_tokens"),
+                    post_tokens: n("post_tokens"),
+                })
+            }
             _ => None,
         },
 
@@ -776,6 +793,16 @@ mod tests {
         };
         assert_eq!(r.duration_ms, Some(1200));
         assert_eq!(r.output_tokens, Some(9));
+    }
+
+    #[test]
+    fn reads_a_compact_boundary() {
+        let line = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u","compact_metadata":{"trigger":"manual","pre_tokens":22819,"post_tokens":6164,"duration_ms":3795}}"#;
+        let Some(ClaudeEvent::Compacted { trigger, pre_tokens, post_tokens }) = parse_line(line) else {
+            panic!("expected a compact boundary");
+        };
+        assert_eq!(trigger.as_deref(), Some("manual"));
+        assert_eq!((pre_tokens, post_tokens), (Some(22819), Some(6164)));
     }
 
     #[test]

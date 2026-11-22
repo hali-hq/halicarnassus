@@ -43,19 +43,19 @@ pub enum Effect {
     ArchiveThread(String),
     UnarchiveThread(String),
     OpenFolder,
-    /// `sender`: `None` when a built-in sends for the user.
+    /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
-        sender: Option<crate::thread::Sender>,
+        envelope: crate::thread::Envelope,
     },
     Interrupt(String),
     QueueMessage {
         thread: String,
         text: String,
         attachments: Vec<t::Attachment>,
-        sender: Option<crate::thread::Sender>,
+        envelope: crate::thread::Envelope,
     },
     Unqueue(String, u64),
     /// Send a queued message now: (thread, outbox id).

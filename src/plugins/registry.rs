@@ -1031,20 +1031,20 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 thread,
                 text,
                 attachments,
-                sender,
+                envelope,
             } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
-                with_thread(&thread, cx, |t, cx| t.send_from(text, attachments, sender, cx));
+                with_thread(&thread, cx, |t, cx| t.send_with(text, attachments, envelope, cx));
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
             Effect::QueueMessage {
                 thread,
                 text,
                 attachments,
-                sender,
+                envelope,
             } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
-                with_thread(&thread, cx, |t, cx| t.queue_from(text, attachments, sender, cx));
+                with_thread(&thread, cx, |t, cx| t.queue_with(text, attachments, envelope, cx));
             }
             Effect::SendQueued(id, item) => with_thread(&id, cx, |t, cx| t.send_queued(item, cx)),
             Effect::Unqueue(id, item) => with_thread(&id, cx, |t, cx| {

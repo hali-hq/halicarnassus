@@ -131,6 +131,18 @@ impl Host for HostState {
         }
     }
 
+    fn item_meta(&mut self, thread: String, item: u64) -> Vec<(String, String)> {
+        let cx = self.app();
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return Vec::new();
+        };
+        let thread = entity.read(cx);
+        match thread.item_index(item).map(|ix| &thread.items[ix].kind) {
+            Some(ItemKind::User { meta, .. }) => meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn models(&mut self) -> Vec<t::ModelInfo> {
         let cx = self.app();
         cx.try_global::<ModelCatalog>()
@@ -284,24 +296,42 @@ impl Host for HostState {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
-        let sender = self.sender();
+        let envelope = self.sender().into();
         self.effects.push(Effect::Send {
             thread,
             text,
             attachments,
-            sender,
+            envelope,
+        });
+    }
+    fn send_with(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>, options: t::SendOptions) {
+        if self.drive_threads("send messages to Claude threads").is_err() {
+            return;
+        }
+        let (sender, trusted) = if options.as_plugin {
+            (Some(self.plugin_sender()), self.is_trusted_builtin())
+        } else {
+            (self.sender(), false)
+        };
+        let meta = options.meta.into_iter().filter(|(key, _)| !key.starts_with("hal.")).collect();
+        let envelope = thread::Envelope { sender, meta, trusted, quiet: options.quiet };
+        self.effects.push(Effect::Send {
+            thread,
+            text,
+            attachments,
+            envelope,
         });
     }
     fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
-        let sender = self.sender();
+        let envelope = self.sender().into();
         self.effects.push(Effect::QueueMessage {
             thread,
             text,
             attachments,
-            sender,
+            envelope,
         });
     }
     fn unqueue_message(&mut self, thread: String, id: u64) -> Option<(String, Vec<t::Attachment>)> {
@@ -326,7 +356,7 @@ impl Host for HostState {
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let outgoing = entity.read(cx).outbox.iter().find(|o| o.id == id)?;
-        outgoing.sender.as_ref().map(|sender| to_wit_sender(sender, cx))
+        outgoing.envelope.sender.as_ref().map(|sender| to_wit_sender(sender, cx))
     }
     fn fork_thread(&mut self, thread: String) {
         self.effects.push(Effect::ForkThread(thread));
@@ -833,14 +863,22 @@ impl HostState {
     /// built-in (or the user's copy of one), like the composer, which sends
     /// what the user wrote.
     fn sender(&self) -> Option<thread::Sender> {
-        let builtin = self
-            .source
+        (!self.is_trusted_builtin()).then(|| self.plugin_sender())
+    }
+
+    /// A built-in (or the user's copy of one), which sends for the user.
+    fn is_trusted_builtin(&self) -> bool {
+        self.source
             .as_ref()
-            .is_some_and(|(origin, key)| crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app()));
-        (!builtin).then(|| thread::Sender::Plugin {
+            .is_some_and(|(origin, key)| crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app()))
+    }
+
+    /// This plugin, as the sender of a message on its own behalf.
+    fn plugin_sender(&self) -> thread::Sender {
+        thread::Sender::Plugin {
             id: self.plugin_id.clone(),
             name: self.plugin_name.clone(),
-        })
+        }
     }
 
     /// The "threads" capability, for calls that drive threads. Calls that

@@ -334,7 +334,7 @@ impl ManifestBuilder {
     /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
     /// `read_folder`, `watch`), `"write-files"` (`host::write_file`,
     /// `copy_file`, `remove_file`, `screenshot`) and `"threads"` (drive
-    /// Claude threads: `host::send`, `queue_message`, `start_thread(_with)`,
+    /// Claude threads: `host::send(_with)`, `queue_message`, `start_thread(_with)`,
     /// `answer_permission`, `answer_question`, and `set_mode` to anything
     /// but `Ask`/`Plan`).
     pub fn capability(mut self, capability: &str) -> Self {
