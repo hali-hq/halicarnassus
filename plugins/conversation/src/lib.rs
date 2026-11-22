@@ -1151,17 +1151,10 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
         .flex_col()
         .items_center()
         .gap(8.)
-        .child(
-            div()
-                .size(40.)
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(12.)
-                .bg("accent-soft")
-                .child(icon("sparkle").size(20.).text_color("accent")),
-        )
-        .child(div().mt(8.).text_xl().semibold().text_color("text").child("Let's build"))
+        // The app icon has a transparent margin, so it's drawn a little larger
+        // than it looks.
+        .child(icon("halicarnassus").size(88.))
+        .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(div().text_sm().text_color("text-muted").child(subtitle))
 }
 
