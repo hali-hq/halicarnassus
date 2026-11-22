@@ -9,7 +9,9 @@
 //!
 //! - the focusable widgets each view draws (inputs, terminals, file views),
 //!   and which one had keyboard focus last in each view's subtree, so
-//!   `focus-view` can hand the keyboard to any view, whoever drew it.
+//!   `focus-view` can hand the keyboard to any view, whoever drew it;
+//! - each view's own focus handle, which has the keyboard when the view
+//!   itself does rather than a widget in it (`focus-view-itself`).
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
@@ -68,6 +70,11 @@ pub struct Screen {
     focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The widget that last had keyboard focus in each view or below it.
     last_focused: HashMap<u64, FocusHandle>,
+    /// Each view's own focus handle and what it rendered as, in the frame
+    /// being drawn.
+    drawing_own: HashMap<u64, (FocusHandle, t::ViewInfo)>,
+    /// The same, as of the last finished frame.
+    own: HashMap<u64, (FocusHandle, t::ViewInfo)>,
 }
 
 impl Global for Screen {}
@@ -78,7 +85,36 @@ pub fn begin_frame(window: &Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
     screen.drawing.clear();
     screen.drawing_focusables.clear();
+    screen.drawing_own.clear();
     window.defer(cx, end_frame);
+}
+
+/// View `view` drew itself this frame, with its own focus handle.
+pub fn own_handle(view: u64, handle: &FocusHandle, info: t::ViewInfo, cx: &mut App) {
+    cx.default_global::<Screen>().drawing_own.insert(view, (handle.clone(), info));
+}
+
+/// The view that has the keyboard itself, not a widget in it: its plugin
+/// and what it rendered as.
+pub fn focused_itself(window: &Window, cx: &App) -> Option<(String, t::ViewInfo)> {
+    let screen = cx.try_global::<Screen>()?;
+    let (id, (_, info)) = screen.own.iter().find(|(_, (handle, _))| handle.is_focused(window))?;
+    let plugin = screen.views.iter().find(|v| v.id == *id)?.plugin.clone();
+    Some((plugin, info.clone()))
+}
+
+/// Whether `handle` was drawn in the last frame, by any view.
+pub fn is_drawn(handle: &FocusHandle, cx: &App) -> bool {
+    cx.try_global::<Screen>().is_some_and(|s| s.focusables.values().any(|hs| hs.contains(handle)))
+}
+
+/// Give the keyboard to view `view` itself (`host::focus-view-itself`).
+pub fn focus_view_itself(view: u64, window: &mut Window, cx: &mut App) {
+    let Some((handle, _)) = cx.default_global::<Screen>().own.get(&view).cloned() else {
+        return;
+    };
+    window.focus(&handle, cx);
+    focus(Some(view), cx);
 }
 
 /// View `view` drew a focusable widget (in tree order).
@@ -100,6 +136,7 @@ fn end_frame(window: &mut Window, cx: &mut App) {
     let focused = window.focused(cx);
     let screen = cx.default_global::<Screen>();
     screen.focusables = std::mem::take(&mut screen.drawing_focusables);
+    screen.own = std::mem::take(&mut screen.drawing_own);
     // Remember the focused widget for its view and every view around it.
     let owner = focused.as_ref().and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {

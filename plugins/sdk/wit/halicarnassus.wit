@@ -1274,6 +1274,21 @@ interface host {
     /// file view), else to the first such thing there. Focus moves to that
     /// view (`host-event::focus-changed`).
     focus-view: func(view: u64);
+    /// Give the keyboard to view `view` itself, not to an input inside it,
+    /// e.g. after opening something to read. A view of yours then gets the
+    /// keys you asked for with `set-view-keys`. Arrows, page up/down and
+    /// home/end (⌘↑/⌘↓) scroll its biggest `scroll-y` box. A view also gets
+    /// the keyboard when the user clicks in it outside an input, or when the
+    /// input that had it is no longer drawn.
+    focus-view-itself: func(view: u64);
+    /// Keystrokes your views take while one of them has the keyboard itself
+    /// (see `focus-view-itself`), e.g. ["escape", "e", "shift-s"]. Each
+    /// arrives as `ui-event::input-key` with an empty input id, ahead of
+    /// keybindings and the default scrolling. Ask again whenever what you
+    /// want changes (say, between a list and a detail screen); an empty list
+    /// takes none. Forgotten when your plugin reloads. Not from `init` if
+    /// they come from `keys-for`, which is empty then: on first render is fine.
+    set-view-keys: func(keys: list<string>);
     /// Replace your entries in the catalog of things a pane can show, e.g.
     /// one per terminal or open file. Publish again whenever they change.
     publish-catalog: func(entries: list<catalog-entry>);

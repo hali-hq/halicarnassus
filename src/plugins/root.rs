@@ -63,9 +63,17 @@ impl Root {
         self.layout.iter().map(|(_, v)| v.clone()).chain(self.modal.iter().map(|(_, _, v)| v.clone())).collect()
     }
 
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();
+        // The focused widget stopped being drawn (an input a plugin took
+        // away): the view around it takes the keyboard, so its keys and
+        // scrolling still work.
+        let focus_lost = cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(handle) = window.focus_lost_restore_target(cx) {
+                window.focus(&handle, cx);
+            }
+        });
         Root {
             layout: None,
             modal: None,
@@ -76,6 +84,7 @@ impl Root {
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
+                focus_lost,
             ],
         }
     }

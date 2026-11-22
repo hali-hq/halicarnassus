@@ -104,7 +104,10 @@ pub fn init(cx: &mut App) {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
-        if keys::captured(&keys, cx) || inputs::intercept(&keys, window, cx) {
+        if keys::captured(&keys, cx)
+            || inputs::intercept(&keys, window, cx)
+            || registry::intercept_view_key(&keys, window, cx)
+        {
             cx.stop_propagation();
         } else if keys == "escape" && root::modal_open(cx) {
             // Esc closes the modal (Plugins, ⌘K…) before any plugin's
