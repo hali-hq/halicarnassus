@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795358581,
+  "description": "Rework of T-xqk8 from the user (2026-11-22): ⌃⌘arrows meant \"grow/shrink the focused pane\", so on a right-hand pane ⌃⌘← made it smaller when you wanted it wider; the same with up/down.\n\n**New rule (both axes):** the arrow moves one of the focused pane's boundaries in the arrow's direction.\n- If the pane has a neighbour on the arrow's side, move **that** edge outward: the pane grows that way (right-hand pane + ← → wider; bottom pane + ↑ → taller).\n- Otherwise (the window edge is on that side) move the **opposite** edge in the arrow's direction: the pane shrinks (right-hand pane + → → narrower; top pane + ↑ → shorter).\n- A middle pane grows either way; you shrink it by growing a neighbour (no ⇧ variant for now).\n- Same step and minimum as today (4% of the window, 6% minimum). The edge is the one in the innermost split along that axis that actually has a neighbour, so nested splits move the boundary you see next to the pane.\n- Briefly highlight the divider that moved (a short accent flash), so it's clear which boundary the arrow grabbed.\n- Rename the commands to say what they do (e.g. \"Pane: Move boundary left/right/up/down\"), same keys.",
+  "id": "T-i2d4",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Keyboard resize moves a boundary in the arrow's direction",
+  "updated": 1795358581
+}

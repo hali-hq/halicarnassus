@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "User (2026-11-22): a bit unintuitive, but keep it as is until they decide how resizing by keyboard should work.",
       "thread": "Visualising Hal task tool calls"
+    },
+    {
+      "at": 1795358581,
+      "by": "Paulius Imbrasas",
+      "text": "Superseded by T-i2d4: the user found grow/shrink unintuitive (← shrank a right-hand pane); the arrow now moves a boundary in its direction.",
+      "thread": "Visualising Hal task tool calls"
     }
   ],
   "created": 1795310495,
@@ -23,5 +29,5 @@
   "size": "s",
   "status": "done",
   "title": "Resize panes with keybindings",
-  "updated": 1795353653
+  "updated": 1795358581
 }
