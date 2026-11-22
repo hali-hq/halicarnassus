@@ -467,6 +467,19 @@ impl Tiling {
         self.recent.truncate(32);
     }
 
+    /// The user went to `pane` (clicked its header): it becomes the focused,
+    /// most recent pane, and a ghost being placed is given up on. Returns
+    /// whether that changed anything.
+    fn focus_pane(&mut self, pane: u32) -> bool {
+        if self.root.pane(pane).is_none() {
+            return false;
+        }
+        let gave_up = self.ghost.take().is_some();
+        let changed = gave_up || self.focused != pane || self.recent.first() != Some(&pane);
+        self.focus(pane);
+        changed
+    }
+
     /// Where `open` puts something: the pane used last that isn't a fixed
     /// panel, else the first such pane.
     fn target_pane(&self) -> Option<u32> {
@@ -698,10 +711,7 @@ impl Tiling {
             return false;
         };
         self.focus(to);
-        match pane_view(to) {
-            Some(view) => host::focus_view(view),
-            None => focus_soon(to),
-        }
+        give_keyboard(to);
         true
     }
 
@@ -1164,8 +1174,13 @@ impl Tiling {
                 None => {}
             },
             "escape" => {
-                self.menu = None;
+                let closed_menu = self.menu.take() == Some(pane);
                 self.query = None;
+                // The title menu's field had the keyboard: give it back to
+                // what the pane shows.
+                if closed_menu {
+                    give_keyboard(pane);
+                }
             }
             _ => {}
         }
@@ -1219,8 +1234,18 @@ impl Tiling {
                 self.focus(id);
                 if self.menu.is_some() {
                     self.start_picking(id);
+                } else {
+                    // Closed again: the keyboard goes back to the pane.
+                    self.query = None;
+                    give_keyboard(id);
                 }
                 false
+            }
+            // A click on a pane's header, off its buttons, grip and title.
+            ("tile-focus-pane", Some(id)) => {
+                let changed = self.focus_pane(id);
+                give_keyboard(id);
+                changed
             }
             ("tile-split-right", Some(id)) => {
                 self.menu = None;
@@ -1539,7 +1564,7 @@ impl Tiling {
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
-        div()
+        let row = div()
             .h(height)
             .flex_none()
             .flex_row()
@@ -1569,7 +1594,17 @@ impl Tiling {
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the session details button…) jumped about.
-            .child(self.tools(pane, cx))
+            .child(self.tools(pane, cx));
+        // A click anywhere else on the header focuses the pane (a
+        // conversation's header is a view in the pane, so the host already
+        // says so: `focus_view`). The buttons, grip and title stop the press
+        // before it gets here. It's on a node around the row, not the row: the
+        // host stops a clicked node's press, which would keep the row's
+        // window drag from starting; this way the drag sees it first.
+        match thread {
+            Some(_) => row,
+            None => div().flex_none().on_click(action("tile-focus-pane", id)).child(row),
+        }
     }
 
     fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
@@ -1685,6 +1720,15 @@ impl Tiling {
 fn focus_soon(pane: u32) {
     host::set_timer(30, &format!("tile-focus:{pane}"));
     host::set_timer(250, &format!("tile-focus:{pane}:again"));
+}
+
+/// Give the keyboard to what pane `pane` shows, or to its picker field if
+/// it's empty.
+fn give_keyboard(pane: u32) {
+    match pane_view(pane) {
+        Some(view) => host::focus_view(view),
+        None => focus_soon(pane),
+    }
 }
 
 /// The field that takes the keys while ⌘P's ghost is about.
@@ -2384,6 +2428,43 @@ mod tests {
         only.root.take(3);
         only.focus(2);
         assert_eq!(only.command_pane(), 2);
+    }
+
+    #[test]
+    fn clicking_a_header_focuses_its_pane() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+        t.next_id = next;
+        t.focus(3);
+        t.ghost = Some(Spot::Beside { target: 3, axis: Axis::Horizontal, before: false });
+        assert!(t.focus_pane(10));
+        assert_eq!((t.focused, t.recent.first(), t.ghost.is_none()), (10, Some(&10), true));
+        // Again: nothing changes. A pane that's gone isn't focused.
+        assert!(!t.focus_pane(10));
+        assert!(!t.focus_pane(99));
+        assert_eq!(t.focused, 10);
+    }
+
+    /// The header's own click (its root node, last in the wire format).
+    fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3 };
+        let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
+        nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
+    }
+
+    #[test]
+    fn headers_of_panes_that_arent_conversations_take_clicks() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+        t.root.insert(3, Pane::new(11, ""), Axis::Vertical, false, &mut next);
+        assert_eq!(header_click(&t, 10, false).as_deref(), Some("tile-focus-pane:10"));
+        assert_eq!(header_click(&t, 11, false).as_deref(), Some("tile-focus-pane:11"));
+        // Along the window's top too, where the row inside drags the window.
+        assert_eq!(header_click(&t, 10, true).as_deref(), Some("tile-focus-pane:10"));
+        // A conversation's header view tells the host itself.
+        assert_eq!(header_click(&t, 3, false), None);
     }
 
     fn item(reference: &str, title: &str) -> CatalogItem {

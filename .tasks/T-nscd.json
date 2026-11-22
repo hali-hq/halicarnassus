@@ -1,5 +1,11 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795317243,
+      "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
+      "text": "Clicking a pane header anywhere off its buttons, grip and title menu now focuses the pane (accent, most recent pane) and gives the keyboard to its content view, or to the picker field if it's empty. Escape on the title menu, or closing it by clicking the title, also hands the keyboard back. The click sits on a wrapper around the header row so the top row's window drag still sees the press first. Conversation headers are unchanged (the host already handles them). plugins/layouts/src/tiling.rs, 2 new tests (31 pass). Done by worker thread 8b6c152d, reviewed and committed on main by \"Visualising Hal task tool calls\". Still to check by hand: dragging the window by a top-row panel header."
+    }
+  ],
   "created": 1795315649,
   "description": "Clicking the header of the Tasks pane (or any pane that isn't a conversation: files, terminal, plugin panels) doesn't focus that pane. A conversation pane's header does.\n\n**Why** (`plugins/layouts/src/tiling.rs`, `header()`): it is a normal tiling pane, but the header is drawn differently.\n- A conversation header is a mounted view, `hal.conversation/header` in slot `pane-N/header`. A click in it moves host focus into a view under `pane-N`, the host sends `FocusChanged`, and `focus_view` focuses the pane (and selects its thread).\n- Any other pane gets a header drawn inline by the layout plugin in its own view. A click there isn't inside any `pane-N` view, so no `FocusChanged` maps to the pane. The header row has no click handler of its own. Only the title has one (`tile-menu`), and it opens the \"change what this pane shows\" picker, which takes keyboard focus into the picker's field rather than the panel.\n\n**Fix:** clicking anywhere on a pane's header (except its buttons, the grip and the title menu) focuses the pane: the accent border moves to it, it becomes the most recent pane, and keyboard focus goes into the panel (for Tasks, its filter box; see T-ww6y). Probably an `on_click(action(\"tile-focus\", id))` on the header row that calls `focus(id)`, re-renders, and hands focus to the pane's content view (as `tile-focus-view:` timers already do). Check that closing the title menu with escape also returns focus to the panel.",
   "id": "T-nscd",
@@ -8,7 +14,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Clicking a non-conversation pane's header doesn't focus the pane",
-  "updated": 1795316021
+  "updated": 1795317243
 }
