@@ -35,6 +35,11 @@ const HEADER: &str = "hal.conversation/header";
 /// Panels that only make sense as part of a conversation pane.
 const CONVERSATION_PARTS: [&str; 4] =
     ["hal.conversation/header", "hal.conversation/transcript", "hal.conversation/thread", "hal.composer/composer"];
+/// Below this width (px) a pane's header drops its split buttons (⌘D and ⇧⌘D
+/// still split it).
+const CRAMPED_BELOW: f32 = 240.;
+/// Below this width (px) a pane's header keeps only its ✕.
+const SLIVER_BELOW: f32 = 80.;
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
 const MIN_PANE: f32 = 160.;
@@ -2021,9 +2026,25 @@ struct Ctx {
     /// The pane under the ghost's glass while choosing where it goes: the
     /// new one (drawn as the ghost alone) or the one being moved.
     ghost: Option<u32>,
+    /// Each pane's width in px, as the window is now (none before the
+    /// layout knows its own width).
+    widths: Vec<(u32, f32)>,
 }
 
 impl Ctx {
+    /// Whether pane `id` is too narrow for its split buttons: then its header
+    /// keeps only the grip, the title (as much as fits) and ✕.
+    fn cramped(&self, id: u32) -> bool {
+        self.widths.iter().any(|(p, w)| *p == id && *w < CRAMPED_BELOW)
+    }
+
+    /// Whether pane `id` is so narrow that only ✕ fits in its header (the
+    /// grip goes too; the pane still moves by keys and ⌘-drag from the
+    /// sidebar).
+    fn sliver(&self, id: u32) -> bool {
+        self.widths.iter().any(|(p, w)| *p == id && *w < SLIVER_BELOW)
+    }
+
     fn recent(&self) -> &[String] {
         self.recent.get_or_init(host::recent)
     }
@@ -2054,7 +2075,8 @@ impl Ctx {
 }
 
 impl Tiling {
-    pub fn render(&self) -> El {
+    /// The layout, `width` px wide (0 until it's known).
+    pub fn render(&self, width: f32) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -2063,6 +2085,7 @@ impl Tiling {
             panes: self.pane_count(),
             focused: self.command_pane(),
             ghost: None,
+            widths: Vec::new(),
         };
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
@@ -2074,6 +2097,9 @@ impl Tiling {
             }
             None => &self.root,
         };
+        if width > 0. {
+            cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
+        }
         div().size_full().relative().child(self.tile(tree, true, true, &cx))
     }
 
@@ -2285,7 +2311,7 @@ impl Tiling {
             // A conversation's header: title, status, model…
             // In a narrow pane it may add a second line under this one (`line`
             // is this one's height): the row grows to fit.
-            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().child(mount(
+            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
                 Ref::panel(HEADER),
                 format!("pane-{id}/header"),
                 if thread.is_empty() {
@@ -2323,18 +2349,19 @@ impl Tiling {
         // traffic lights in the top row); a conversation's header may add a
         // second line under it.
         let first_line = |el: El| div().h(height).flex_none().flex_row().items_center().child(el);
+        let sliver = cx.sliver(id);
         let row = div()
             .min_h(height)
             .flex_none()
             .flex_row()
             .items_start()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
-            .pr(8.)
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 6. })
+            .pr(if sliver { 2. } else { 8. })
             .border_b(1.)
             .border_color(if focused { "accent" } else { "border" })
             .when(top, |d| d.window_drag())
-            .child(first_line(
+            .when(!sliver, |d| d.child(first_line(
                 div()
                     .flex_none()
                     .flex_row()
@@ -2349,7 +2376,7 @@ impl Tiling {
                     .tooltip("Drag to move this pane")
                     .draggable(action("pane", id))
                     .child(icon("grip").size(14.)),
-            ))
+            )))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the session details button…) jumped about.
@@ -2370,7 +2397,7 @@ impl Tiling {
         let id = pane.id;
         // Fixed panels (the sidebar…) are often narrow and rarely split: their
         // split buttons are in the menu their title opens, so the header fits.
-        let splits = !pane.is_fixed();
+        let splits = !pane.is_fixed() && !cx.cramped(id);
         div()
             .flex_none()
             .flex_row()
@@ -3149,6 +3176,24 @@ mod tests {
     }
 
     #[test]
+    fn narrow_panes_are_cramped() {
+        let cx = Ctx {
+            catalog: Vec::new(),
+            recent: OnceCell::new(),
+            active: OnceCell::new(),
+            panes: 2,
+            focused: 3,
+            ghost: None,
+            widths: vec![(2, 200.), (3, 900.)],
+        };
+        assert!(cx.cramped(2));
+        assert!(!cx.cramped(3));
+        assert!(!cx.sliver(2));
+        // Unknown width (before the first layout): not cramped.
+        assert!(!cx.cramped(7));
+    }
+
+    #[test]
     fn rects_follow_the_sizes() {
         let t = Tiling::default();
         assert_eq!(rect(&t, 2), [0., 0., 0.2, 1.]);
@@ -3790,7 +3835,7 @@ mod tests {
 
     /// The header's own click (its root node, last in the wire format).
     fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3, ghost: None };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new() };
         let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
         nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
     }
@@ -3910,7 +3955,7 @@ mod tests {
 
     #[test]
     fn titles_never_show_bare_ids() {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 1, focused: 0, ghost: None };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new() };
         assert_eq!(cx.title("terminal:term-2"), "Terminal");
         assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
         assert_eq!(cx.title("panel:hal.files/files"), "files");

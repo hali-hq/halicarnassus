@@ -181,7 +181,7 @@ impl Plugin for Layouts {
         }
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
         self.active = host::active_thread();
         let mut changed = self.tiling.fix_threads();
@@ -195,7 +195,7 @@ impl Plugin for Layouts {
         if changed {
             self.save();
         }
-        self.tiling.render()
+        self.tiling.render(view.width)
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {

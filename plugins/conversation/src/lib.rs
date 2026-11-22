@@ -1194,6 +1194,18 @@ impl Conversation {
             .into_iter()
             .find(|p| p.threads.contains(&info.id))
             .map_or_else(|| project_name(&info.cwd), |p| p.name);
+        // Hardly any room (a very narrow pane): the title, as much as fits,
+        // and whether it's working. Details stay a right-click away.
+        if width > 0. && width < TINY_HEADER_BELOW {
+            return row
+                .on_right_click(toggle)
+                .child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
+                .when(info.needs_input, |d| {
+                    d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+                })
+                .when(running && !info.needs_input, |d| d.child(spinner()))
+                .when(open, |d| d.child(div().relative().child(session_details(&info))));
+        }
         let location = host::thread_location(&info.id);
         // Too long for one line (a rough measure: the view only learns its
         // width after a frame)? The chip goes on a second line rather than
@@ -1558,6 +1570,10 @@ fn parse_other_input(id: &str) -> Option<(String, usize)> {
     let (slot, qi) = rest.rsplit_once('|')?;
     Some((slot.to_owned(), qi.parse().ok()?))
 }
+
+/// Below this width (px) a conversation's header shows only its title and
+/// status.
+const TINY_HEADER_BELOW: f32 = 140.;
 
 /// Where the thread works, beside its title: the project and the branch
 /// (accented in a linked worktree, so it's plain which checkout Claude is
