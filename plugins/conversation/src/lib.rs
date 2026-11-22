@@ -1238,9 +1238,9 @@ fn tool_input(name: &str, input: &Value) -> Option<El> {
         "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch" | "Task" | "Agent" | "AskUserQuestion" => {
             return None;
         }
-        hal_call::TOOL if hal_call::words(input).is_some() => mono_block()
+        hal_call::TOOL if let Some(words) = hal_call::words(input) => mono_block()
             .text_color("text")
-            .child(sel_text(hal_call::command_line(&hal_call::words(input).unwrap_or_default()))),
+            .child(sel_text(util::truncate_lines(&hal_call::command_line(&words), OUTPUT_PREVIEW_LINES))),
         _ if input.is_null() => return None,
         _ => mono_block().child(sel_text(util::truncate_lines(
             &input.pretty(),
