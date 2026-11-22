@@ -1,0 +1,16 @@
+{
+  "comments": [],
+  "created": 1795316516,
+  "description": "Notarization requires the hardened runtime. Under it, wasmtime can only run plugin code with the right entitlement, and the app's plugin cache needs a small code change.\n\n**Tested 2026-11-21** with a small test binary on the app's wasmtime 51 config (`Config::new()`, component model, epoch interruption), ad-hoc signed with `-o runtime` and different entitlements. Every path compiles or loads code and then runs it. The disk-cache paths used a real plugin (`composer.wasm`). Test project: `/tmp/jit-test` (gone after a reboot; the table below is what matters).\n\n| Entitlements | Compile + run | Deserialize from memory + run | `deserialize_file` (mmap) + run |\n|---|---|---|---|\n| no hardened runtime (control) | ok | ok | ok |\n| none | SIGKILL | SIGKILL | \"unable to make memory executable\" (EACCES) |\n| `allow-jit` | SIGKILL | SIGKILL | EACCES |\n| `allow-unsigned-executable-memory` | ok | ok | EACCES |\n| `disable-executable-page-protection` | ok | ok | EACCES |\n| `allow-unsigned-executable-memory` + `disable-library-validation` | ok | ok | ok |\n| `allow-unsigned-executable-memory`, cache read into memory, then `deserialize` | – | ok | (not used) |\n\nFindings:\n- **`allow-jit` does nothing for us.** It only covers `MAP_JIT` memory, and wasmtime 51 never uses `MAP_JIT`. It maps memory RW and then `mprotect`s it to RX (`wasmtime/src/runtime/vm/sys/unix/mmap.rs`). Recheck if a later wasmtime adds `MAP_JIT` support.\n- **The kill happens on first execution, not on load.** A load-only test passes even with no entitlement, so any test must run guest code.\n- **`deserialize_file` needs `disable-library-validation`.** macOS treats a file mapped executable like loading a library. That entitlement is far broader (the process could load any unsigned dylib), so don't take it.\n\n**Do:**\n1. In `Runtime::compile` (`src/plugins/runtime.rs`, the cache-hit branch), replace `Component::deserialize_file(&engine, &cached)` with `std::fs::read(&cached)` + `Component::deserialize(&engine, &bytes)`. Cost: one extra copy of about 1 MB per plugin at load. Update the SAFETY comment.\n2. Ship one entitlement, `com.apple.security.cs.allow-unsigned-executable-memory`, when the bundle is signed (that's the release task's job).\n3. Check a hardened build of the real app: launch it on its own `HAL_DATA_DIR`, with a cold cache and then a warm one, and confirm every plugin loads and runs.\n\n**Why this doesn't undercut the plugin model:** plugin isolation comes from the Wasm sandbox and WIT grants, not from code signing. Plugins can't generate machine code or change page permissions; only wasmtime (host code) does that. What we lose is defense in depth if the host or wasmtime itself has a memory-safety bug. Browsers, Electron apps and the JVM make the same trade. The alternative, Pulley (wasmtime's interpreter), needs no entitlement but runs plugins several times slower; rejected for now.",
+  "id": "T-a0wk",
+  "labels": [
+    "host",
+    "plugins",
+    "security"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "todo",
+  "title": "Hardened runtime: load cached plugin code from memory and use only allow-unsigned-executable-memory",
+  "updated": 1795316516
+}

@@ -1,4 +1,7 @@
 {
+  "blocked-by": [
+    "T-r5a4"
+  ],
   "comments": [],
   "created": 1795314897,
   "description": "The app should update itself. It checks GitHub for a newer build, downloads it, and restarts in place.\n\n**Two channels, chosen in Settings:**\n- **Stable:** the latest GitHub Release (not pre-releases). Compare its version with the running build's.\n- **Dev:** a new build every time `main` is pushed. CI builds the bundle on each push and publishes it, e.g. as a rolling `dev` pre-release whose asset is replaced, tagged with the commit. The app compares that commit with its own (`hal whoami` already reports the build commit).\n\n**Flow:** check on launch and every few hours (plus a \"Check for updates\" command / `hal update --check`). Show \"Halicarnassus X is available\" with release notes (or for dev, the commit log since the running build). On confirm: download, verify, swap the bundle and restart in place, keeping every conversation and terminal running. That is the same mechanism `scripts/install.sh` + `hal restart` already use, so reuse it rather than building a second path.\n\n**Needed:**\n- CI (there is no `.github/workflows/` yet): build and package the macOS bundle; publish stable releases on tags and the rolling dev build on every push to `main`.\n- Code signing and notarization, or Gatekeeper will block the downloaded bundle. Verify a checksum/signature before swapping.\n- Customised built-in plugins: a new app version brings new built-ins, which go through the existing three-way merge (\"When the app updates a plugin you customized\" in the README). For updates that need a Claude merge, show it clearly after the update.\n- Built plugins depend on the source tree the app came from (install.sh refuses outside `main` for this reason). A downloaded app has no checkout, so it needs to ship plugin sources/SDK inside the bundle, or prebuilt plugins. Coordinate with T-gkjf (optional plugins from GitHub), which has the same problem.\n- A source checkout running its own build (dev setups like this one): show \"you're running from source\" and leave updating to git and install.sh, or offer to pull and rebuild. Decide which.",
@@ -10,5 +13,5 @@
   "size": "xl",
   "status": "todo",
   "title": "App updates: stable releases and a dev channel",
-  "updated": 1795316021
+  "updated": 1795316521
 }
