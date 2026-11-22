@@ -237,8 +237,8 @@ pub fn locate(cwd: &str) -> Place {
     }
     loop {
         let git = format!("{dir}/.git");
-        match host::read_folder(&git) {
-            // A folder: this is a main checkout.
+        // A `.git` folder (it has a HEAD): this is a main checkout.
+        match host::read_file(&format!("{git}/HEAD")) {
             Ok(_) => return Place { checkout: dir.clone(), main: dir },
             Err(_) => {
                 if let Ok(bytes) = host::read_file(&git) {

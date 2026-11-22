@@ -77,14 +77,17 @@ impl Tasks {
         };
         // The main checkout: worktrees' changes show once merged.
         let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
-        match host::read_folder(&place.main) {
+        // Also how we learn that file access isn't allowed (yet).
+        match host::read_folder(&shown.tasks()) {
             Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
                 self.blocked = Some(err);
                 return;
             }
-            _ => self.blocked = None,
+            result => {
+                self.blocked = None;
+                self.has_tracker = result.is_ok();
+            }
         }
-        self.has_tracker = store::exists(&shown);
         let (issues, errors) = store::load_all(&shown.tasks());
         self.issues = issues;
         self.errors = errors;

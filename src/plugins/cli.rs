@@ -190,8 +190,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
                 thread,
                 cwd: cwd.display().to_string(),
             };
-            let call_args = args[3..].to_vec();
-            cx.update(|cx| match super::registry::call_method(plugin, method, call_args, caller, cx) {
+            cx.update(|cx| match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
                 Ok(out) => ok(out),
                 Err(err) => fail(err),
             })

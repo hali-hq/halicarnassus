@@ -506,8 +506,8 @@ pub fn resolve_id(name: &str, cx: &App) -> Result<String, String> {
 pub fn call_method(
     name: &str,
     method: &str,
-    args: Vec<String>,
-    caller: t::Caller,
+    args: &[String],
+    caller: &t::Caller,
     cx: &mut App,
 ) -> Result<String, String> {
     let id = resolve_id(name, cx)?;
@@ -519,7 +519,7 @@ pub fn call_method(
             entry.project_root().map_or_else(String::new, |p| p.display().to_string())
         ));
     }
-    let result = call(&id, cx, |p, s| p.call_call(s, method, &args, &caller))?;
+    let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller))?;
     bump_epoch(cx);
     result
 }
@@ -873,7 +873,16 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 // no window is borrowed.
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                    if let Err(err) = crate::dev::capture(window, &path, max_width, cx) {
+                    // Render here (main thread), encode in the background.
+                    let saved = match crate::dev::render_window(window, cx) {
+                        Ok(image) => {
+                            let target = path.clone();
+                            gpui::AppContext::background_spawn(cx, async move { crate::dev::save_png(image, &target, max_width) })
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = saved {
                         eprintln!("[plugins] {plugin}: screenshot {}: {err}", path.display());
                     }
                 })
@@ -894,4 +903,54 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         }
     }
     bump_epoch(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project_entry(app_wide: bool) -> PluginEntry {
+        let mut entry = PluginEntry::new(
+            "tasks".into(),
+            Origin::Project,
+            Some(PathBuf::from("/repo/.halicarnassus/plugins/tasks")),
+            PathBuf::from("/target/tasks.wasm"),
+        );
+        entry.manifest = Some(t::Manifest {
+            id: "me.tasks".into(),
+            name: "Tasks".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            panels: Vec::new(),
+            layouts: Vec::new(),
+            commands: Vec::new(),
+            theme: Vec::new(),
+            capabilities: Vec::new(),
+            viewers: Vec::new(),
+            settings: Vec::new(),
+            skills: Vec::new(),
+            app_wide,
+            keys: Vec::new(),
+        });
+        entry
+    }
+
+    #[test]
+    fn project_plugins_serve_their_own_project_unless_app_wide() {
+        let scoped = project_entry(false);
+        assert_eq!(scoped.project_root(), Some(Path::new("/repo")));
+        assert!(scoped.serves(Path::new("/repo")));
+        assert!(scoped.serves(Path::new("/repo/.claude/worktrees/x")), "its worktrees count");
+        assert!(!scoped.serves(Path::new("/repository")), "a sibling with a longer name doesn't");
+        assert!(!scoped.serves(Path::new("/elsewhere")));
+        assert!(project_entry(true).serves(Path::new("/elsewhere")));
+    }
+
+    #[test]
+    fn other_plugins_serve_everywhere() {
+        let user = PluginEntry::new("x".into(), Origin::User, Some(PathBuf::from("/data/plugins/x")), PathBuf::new());
+        assert!(!user.scoped());
+        assert_eq!(user.project_root(), None);
+        assert!(user.serves(Path::new("/anywhere")));
+    }
 }

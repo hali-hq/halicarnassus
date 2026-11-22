@@ -98,8 +98,18 @@ pub fn copy_file(host: &mut HostState, src: &str, dst: &str) -> Result<(), Strin
     gate_read(host)?;
     gate_write(host)?;
     let (src, dst) = (absolute(src)?, absolute(dst)?);
-    let data = std::fs::read(&src).map_err(|err| format!("{}: {err}", src.display()))?;
-    write_atomic(&dst, &data)
+    let describe = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
+    let dir = dst.parent().ok_or_else(|| format!("{}: no parent folder.", dst.display()))?;
+    std::fs::create_dir_all(dir).map_err(|err| describe(dir, err))?;
+    // Copied beside the destination, then renamed over it. `fs::copy` clones
+    // the file on APFS, so even a big one is quick and never held in memory.
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    if let Err(err) = std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(describe(&src, err));
+    }
+    Ok(())
 }
 
 pub fn remove_file(host: &mut HostState, path: &str) -> Result<(), String> {
@@ -123,8 +133,9 @@ pub fn screenshot(host: &mut HostState, path: &str, max_width: u32) -> Result<()
 
 // ---- Watching ------------------------------------------------------------------------
 
-/// (plugin id, path) → the signature it had when last checked.
-type Watches = HashMap<(String, PathBuf), u64>;
+/// (plugin id, path) → the signature it had when last checked; `None` until
+/// the first check (which never counts as a change).
+type Watches = HashMap<(String, PathBuf), Option<u64>>;
 
 fn watches() -> &'static Mutex<Watches> {
     static WATCHES: OnceLock<Mutex<Watches>> = OnceLock::new();
@@ -139,8 +150,9 @@ pub fn watch(host: &mut HostState, path: &str, on: bool) -> Result<(), String> {
         return Ok(());
     }
     gate_read(host)?;
-    let sig = signature(&key.1);
-    watches().lock().unwrap().insert(key, sig);
+    // The first signature is taken by the watch loop, off the main thread: a
+    // big folder takes a while to walk.
+    watches().lock().unwrap().entry(key).or_insert(None);
     Ok(())
 }
 
@@ -160,19 +172,21 @@ pub fn init(cx: &mut App) {
             }
             let changed: Vec<(String, PathBuf)> = cx
                 .background_spawn(async move {
-                    let now: Vec<_> = paths.into_iter().map(|key| {
-                        let sig = signature(&key.1);
-                        (key, sig)
-                    }).collect();
+                    let now: Vec<_> = paths
+                        .into_iter()
+                        .map(|key| {
+                            let sig = signature(&key.1);
+                            (key, sig)
+                        })
+                        .collect();
                     let mut watches = watches().lock().unwrap();
                     now.into_iter()
                         .filter_map(|(key, sig)| {
                             // Unwatched meanwhile: drop it.
                             let old = watches.get_mut(&key)?;
-                            (*old != sig).then(|| {
-                                *old = sig;
-                                key
-                            })
+                            let changed = old.is_some_and(|old| old != sig);
+                            *old = Some(sig);
+                            changed.then_some(key)
                         })
                         .collect()
                 })
@@ -228,4 +242,44 @@ fn walk(path: &Path, rel: &Path, hasher: &mut impl Hasher, seen: &mut usize) {
 fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hal-fs-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_atomic_makes_folders_replaces_and_leaves_no_temp_file() {
+        let dir = scratch("write");
+        let path = dir.join("a/b/c.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["c.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_changes_with_contents_and_names_only() {
+        let dir = scratch("sig");
+        std::fs::write(dir.join("x"), "1").unwrap();
+        let first = signature(&dir);
+        assert_eq!(signature(&dir), first, "nothing changed");
+        std::fs::write(dir.join("x"), "22").unwrap();
+        let resized = signature(&dir);
+        assert_ne!(resized, first, "a file changed size");
+        std::fs::rename(dir.join("x"), dir.join("y")).unwrap();
+        assert_ne!(signature(&dir), resized, "a file was renamed");
+        let missing = dir.join("nope");
+        assert_eq!(signature(&missing), signature(&missing), "a missing path is stable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
