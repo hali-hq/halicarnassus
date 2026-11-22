@@ -214,6 +214,7 @@ pub fn reveal(plugin: &str, handle: u32, line: u64, cx: &mut App) {
             v.cursor = Some(line);
             if line < v.top || line >= v.top + v.page() {
                 v.top = line.saturating_sub(v.page() / 3);
+                v.shift = 0.;
             }
             cx.notify();
         }),
@@ -346,8 +347,10 @@ pub struct FileView {
     line_numbers: bool,
     /// The first line on screen.
     top: u64,
-    /// Wheel distance (in lines) not yet turned into whole lines.
-    carry: f32,
+    /// How far `top` is scrolled up out of view, px (`0 ≤ shift <
+    /// line_h`): the trackpad scrolls smoothly; keys and code go to whole
+    /// lines (zero).
+    shift: f32,
     /// Horizontal scroll, px.
     left: f32,
     /// The cursor line: clicked, moved with the keys, or scrolled to.
@@ -384,7 +387,7 @@ impl FileView {
             font_size: DEFAULT_FONT_SIZE,
             line_numbers: true,
             top: 0,
-            carry: 0.,
+            shift: 0.,
             left: 0.,
             cursor: None,
             anchor: None,
@@ -420,6 +423,12 @@ impl FileView {
 
     fn set_top(&mut self, top: u64) {
         self.top = top.min(self.max_top());
+        self.shift = 0.;
+    }
+
+    /// Scroll by `dy` px (down when positive), smoothly.
+    fn scroll_px(&mut self, dy: f32) {
+        (self.top, self.shift) = scrolled(self.top, self.shift, dy, self.line_h, self.max_top());
     }
 
     fn scroll_by(&mut self, lines: i64) {
@@ -430,6 +439,7 @@ impl FileView {
         self.cursor = Some(line);
         self.anchor = None;
         self.top = line.saturating_sub(CONTEXT_ABOVE);
+        self.shift = 0.;
         // Clamped at the next render, once the size and line count are known.
     }
 
@@ -451,10 +461,13 @@ impl FileView {
         }
         self.cursor = Some(line);
         let page = self.page();
-        if line < self.top {
+        // A line partly scrolled out at the top counts as out of view.
+        if line < self.top || (line == self.top && self.shift > 0.) {
             self.top = line;
+            self.shift = 0.;
         } else if line >= self.top + page {
             self.top = line + 1 - page;
+            self.shift = 0.;
         }
     }
 
@@ -525,12 +538,7 @@ impl FileView {
         let delta = event.delta.pixel_delta(px(self.line_h));
         cx.stop_propagation();
         self.left = (self.left - f32::from(delta.x)).max(0.);
-        self.carry -= f32::from(delta.y) / self.line_h;
-        let lines = self.carry.trunc();
-        self.carry -= lines;
-        if lines != 0. {
-            self.scroll_by(lines as i64);
-        }
+        self.scroll_px(-f32::from(delta.y));
         cx.notify();
     }
 
@@ -556,7 +564,7 @@ impl FileView {
 
     /// The line at `y` px from the top of the text, clamped to the file.
     fn line_at(&self, y: f32) -> u64 {
-        let rows = (y / self.line_h).floor();
+        let rows = ((y + self.shift) / self.line_h).floor();
         let line = if rows < 0. { self.top.saturating_sub((-rows) as u64) } else { self.top + rows as u64 };
         line.min(self.last_line())
     }
@@ -615,6 +623,7 @@ impl FileView {
         let track = (height - thumb).max(1.);
         let fraction = ((y - thumb / 2.) / track).clamp(0., 1.);
         self.top = (fraction as f64 * self.max_top() as f64).round() as u64;
+        self.shift = 0.;
     }
 
     /// The thumb's height and top for a view `height` px tall.
@@ -623,7 +632,8 @@ impl FileView {
         let page = self.page() as f64;
         let thumb = ((page / total) as f32 * height).clamp(MIN_THUMB.min(height), height);
         let max_top = self.max_top();
-        let at = if max_top == 0 { 0. } else { self.top as f64 / max_top as f64 };
+        let top = self.top as f64 + f64::from(self.shift / self.line_h);
+        let at = if max_top == 0 { 0. } else { (top / max_top as f64).min(1.) };
         (thumb, (height - thumb) * at as f32)
     }
 
@@ -782,7 +792,10 @@ impl Render for FileView {
         if follow {
             self.top = max_top;
         }
-        self.top = self.top.min(max_top);
+        if self.top >= max_top {
+            self.top = max_top;
+            self.shift = 0.;
+        }
         // Only once indexed: a file opened while it's indexed isn't at its
         // end just because the lines found so far fit.
         self.following = if indexed { (self.top >= max_top).then_some(self.top) } else { follow.then_some(self.top) };
@@ -791,8 +804,8 @@ impl Render for FileView {
 
         let find = self.file.current_find();
         self.pick_language(total);
-        // One more than fits, for the partly visible row at the bottom.
-        let rows = self.page() + 1;
+        // Two more than fit: the partly visible rows at the top and bottom.
+        let rows = self.page() + 2;
         let end = self.top.saturating_add(rows).min(total);
         let mut lines = Vec::with_capacity(usize::try_from(end.saturating_sub(self.top)).unwrap_or(0));
         type Block = (u64, Arc<Vec<String>>, Option<Arc<Vec<Spans>>>);
@@ -852,7 +865,7 @@ impl Render for FileView {
                 .absolute()
                 .size_full(),
             )
-            .child(div().flex().flex_col().children(lines))
+            .child(div().flex().flex_col().mt(px(-self.shift)).children(lines))
             .when(scrollable && height > 0., |d| {
                 d.child(
                     div()
@@ -878,6 +891,25 @@ impl Render for FileView {
                 )
             })
     }
+}
+
+/// Where (`top`, `shift`) ends up scrolled by `dy` px: whole lines move the
+/// top line, the rest is the shift (`0 ≤ shift < line_h`). It stops on a
+/// whole line at either end (`max_top` is the last top line).
+fn scrolled(top: u64, shift: f32, dy: f32, line_h: f32, max_top: u64) -> (u64, f32) {
+    if dy == 0. || !dy.is_finite() || line_h <= 0. {
+        return (top, shift);
+    }
+    let at = shift + dy;
+    let whole = (at / line_h).floor();
+    let rest = (at - whole * line_h).clamp(0., line_h);
+    // Saturating: a huge fling can't wrap.
+    let lines = whole as i64;
+    if lines < 0 && lines.unsigned_abs() > top {
+        return (0, 0.);
+    }
+    let top = offset(top, lines);
+    if top >= max_top { (max_top, 0.) } else { (top, rest) }
 }
 
 /// `from` moved by `delta` lines, not below 0.
@@ -960,6 +992,19 @@ mod tests {
         for (key, _) in DEFAULT_KEYS {
             assert_eq!(keys::normalize(key).as_deref(), Some(key), "{key}");
         }
+    }
+
+    #[test]
+    fn scrolls_by_pixels() {
+        // 20 px lines: 30 px down from line 10 is line 11, 10 px into it.
+        assert_eq!(scrolled(10, 0., 30., 20., 100), (11, 10.));
+        // Back up past the start of line 11 and into line 10.
+        assert_eq!(scrolled(11, 10., -15., 20., 100), (10, 15.));
+        // Stops on whole lines at the ends.
+        assert_eq!(scrolled(1, 5., -100., 20., 100), (0, 0.));
+        assert_eq!(scrolled(99, 5., 100., 20., 100), (100, 0.));
+        assert_eq!(scrolled(5, 3., f32::NAN, 20., 100), (5, 3.));
+        assert_eq!(scrolled(5, 0., -1e30, 20., 100), (0, 0.));
     }
 
     #[test]
