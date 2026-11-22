@@ -89,7 +89,7 @@ impl Layouts {
 
 impl Plugin for Layouts {
     fn manifest(&self) -> Manifest {
-        manifest(ID, "Layouts")
+        let manifest = manifest(ID, "Layouts")
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
@@ -110,6 +110,11 @@ impl Plugin for Layouts {
             .command("boundary-up", "Pane: Move boundary up", Some("cmd-ctrl-up"))
             .command("boundary-down", "Pane: Move boundary down", Some("cmd-ctrl-down"))
             .command("reset-tiling", "Layout: Reset panes", None)
+            .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
+            .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None);
+        tiling::Preset::ALL
+            .iter()
+            .fold(manifest, |m, (_, name, title)| m.command(name, &format!("Layout: {title}"), None))
             .build()
     }
 
@@ -216,6 +221,15 @@ impl Plugin for Layouts {
                         t.go(true);
                     }),
                     "reset-tiling" => self.command(tiling::Tiling::reset),
+                    "equalize" => self.command(|t| {
+                        t.equalize();
+                    }),
+                    "flip-split" => self.command(|t| {
+                        t.flip_split();
+                    }),
+                    c if let Some(preset) = tiling::Preset::from_command(c) => {
+                        self.command(|t| t.apply_preset(preset));
+                    }
                     // ⌃⌘ + arrow.
                     c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
                         self.command(|t| {
