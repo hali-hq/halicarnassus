@@ -180,6 +180,9 @@ impl Plugin for Composer {
             .description("Write messages to Claude: @files, /commands, images, model and mode")
             .panel("composer", "Composer")
             .command("focus", "Focus composer", Some("cmd-l"))
+            // Sends, queues and switches modes. Built-ins have it without
+            // asking; declared so the manifest says what it does.
+            .capability("threads")
             .build()
     }
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claude::{ContextUsage, PermissionMode},
-    thread::{CacheState, Item, Outgoing},
+    thread::{CacheState, Item, Outgoing, PermissionRules, ThreadParent},
 };
 
 pub fn data_dir() -> PathBuf {
@@ -83,6 +83,15 @@ pub struct ThreadSnapshot {
     /// A Customize thread: the id of the plugin whose source it edits.
     #[serde(default)]
     pub plugin_source: Option<String>,
+    /// Who started it (`start-thread-with`).
+    #[serde(default)]
+    pub parent: Option<ThreadParent>,
+    /// Appended to every session's system prompt.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// The thread's own permission rules.
+    #[serde(default)]
+    pub rules: PermissionRules,
     /// Last known context-window usage, so the meter shows before resuming.
     #[serde(default)]
     pub context: Option<ContextUsage>,
@@ -116,6 +125,12 @@ pub struct ThreadSnapshotRef<'a> {
     pub created_at: u64,
     pub updated_at: u64,
     pub plugin_source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<&'a ThreadParent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "PermissionRules::is_empty")]
+    pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,
     pub claude_config_dir: Option<&'a Path>,
     pub outbox: &'a [Outgoing],

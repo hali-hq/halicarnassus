@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use super::{cli, manager, toolchain, upstream};
-use crate::store;
+use crate::{store, thread::PermissionRules};
 
 /// How threads refer to the skill.
 pub const SKILL: &str = "halicarnassus:ui-plugins";
@@ -146,11 +146,22 @@ pub fn hal_permission_rules() -> Vec<String> {
 /// `--settings` for a session: allow the pre-approved `hal` commands, and let
 /// it message the app's other threads without asking (`hal hook send-message`
 /// says "allow" for those and nothing otherwise, so messages to other Claude
-/// sessions still get the usual check).
-pub fn session_settings() -> String {
+/// sessions still get the usual check). A thread's own `rules` (from the
+/// plugin that started it) go on top: Claude Code merges them with the
+/// user's settings, and a deny wins over any allow.
+pub fn session_settings(rules: &PermissionRules) -> String {
     let send_message_hook = format!("{} hook send-message", quote(&cli_path()));
+    let mut allow = hal_permission_rules();
+    allow.extend(rules.allow.iter().cloned());
+    let mut permissions = serde_json::json!({ "allow": allow });
+    if !rules.deny.is_empty() {
+        permissions["deny"] = serde_json::json!(rules.deny);
+    }
+    if !rules.ask.is_empty() {
+        permissions["ask"] = serde_json::json!(rules.ask);
+    }
     serde_json::json!({
-        "permissions": { "allow": hal_permission_rules() },
+        "permissions": permissions,
         "hooks": {
             "PreToolUse": [{
                 "matcher": "SendMessage",
@@ -372,13 +383,35 @@ can open text files of any size:
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
   under the folder, changes (checked about twice a second).
 
-## Writing files, screenshots, starting threads
+## Writing files, screenshots
 
 With the "write-files" capability: `host::write_file(path, bytes)` (atomic, makes folders),
 `host::copy_file(src, dst)` (needs "read-files" too), `host::remove_file(path)`, and
 `host::screenshot(path, max_width)`, which saves the app window as a PNG just after the call
-returns (watch the path to know when). Paths are absolute. `host::start_thread(cwd, prompt)`
-starts a background thread, sends it the prompt and returns its id (`host::open` it to show it).
+returns (watch the path to know when). Paths are absolute.
+
+## Driving threads
+
+Sending messages (`host::send`, `queue_message`), answering prompts (`answer_permission`,
+`answer_question`), loosening a thread's mode (`set_mode` to anything but `Ask`/`Plan`) and
+starting threads need the "threads" capability, approved by the user like "process". Without it
+the calls that return nothing do nothing (the reason is in the app's log). Built-ins and the
+user's copies of them have it without asking.
+
+- `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a background thread set
+  up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to
+  its system prompt, kept with the thread), `rules` (`PermissionRules {{ allow, deny, ask }}` in
+  Claude Code's syntax, e.g. `deny: vec!["Bash(git push:*)".into()]`; deny holds in every mode)
+  and `parent` (a thread id, e.g. `caller.thread` in `call`; the sidebar nests the new thread
+  under it; none makes your plugin the parent). It returns the id or why not (`host::open` the
+  id to show it). `ThreadOptions::default()` sets nothing. `host::start_thread(cwd, prompt)` is
+  the short form. A `cwd` in a git worktree of a known project joins that project.
+- `thread-summary.parent`/`thread-info.parent` say who started a thread.
+- Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
+  question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
+  needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
+  about once a frame per thread; compare `host::thread_items` revisions), plus `TurnStarted`/
+  `TurnFinished`.
 
 ## Teaching Claude a plugin: `call` and skills
 

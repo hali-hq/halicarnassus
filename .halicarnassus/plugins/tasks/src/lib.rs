@@ -193,7 +193,11 @@ impl Tasks {
              explains the tracker), and finish with `hal call tasks done`.",
             issue.id, issue.title, issue.id
         );
-        let thread = host::start_thread(&place.main, &prompt);
+        let options = ThreadOptions { title: Some(format!("{}: {}", issue.id, issue.title)), ..Default::default() };
+        let thread = match host::start_thread_with(&place.main, &prompt, &options) {
+            Ok(thread) => thread,
+            Err(err) => return self.act(Err(err)),
+        };
         let mut issue = issue;
         let result = cli::claim(&place, &mut issue, &thread);
         host::open(&Ref::thread(thread).to_string(), Placement::Auto);
@@ -589,6 +593,7 @@ impl Plugin for Tasks {
             .command("open", "Tasks: Open", Some("cmd-shift-i"))
             .capability("read-files")
             .capability("write-files")
+            .capability("threads")
             .skill("tasks", cli::SKILL_DESCRIPTION, cli::SKILL)
             .app_wide()
             .build()

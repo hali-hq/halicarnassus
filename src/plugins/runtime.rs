@@ -114,8 +114,14 @@ pub enum Effect {
     PublishCatalog(Vec<t::CatalogEntry>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
-    /// `start-thread`: a background thread with this id, and its first message.
-    StartThread { id: String, cwd: PathBuf, prompt: String },
+    /// `start-thread(-with)`: a background thread with this id, set up as
+    /// asked, and its first message.
+    StartThread {
+        id: String,
+        cwd: PathBuf,
+        prompt: String,
+        setup: Box<crate::app_state::NewThread>,
+    },
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

@@ -299,8 +299,11 @@ impl ManifestBuilder {
     /// your plugin. Known: `"process"` (run programs and terminals, see
     /// [`process`]), `"read-files"` (open text files of any size with
     /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
-    /// `read_dir`, `watch`) and `"write-files"` (`host::write_file`,
-    /// `copy_file`, `remove_file`, `screenshot`).
+    /// `read_dir`, `watch`), `"write-files"` (`host::write_file`,
+    /// `copy_file`, `remove_file`, `screenshot`) and `"threads"` (drive
+    /// Claude threads: `host::send`, `queue_message`, `start_thread(_with)`,
+    /// `answer_permission`, `answer_question`, and `set_mode` to anything
+    /// but `Ask`/`Plan`).
     pub fn capability(mut self, capability: &str) -> Self {
         if !self.0.capabilities.iter().any(|c| c == capability) {
             self.0.capabilities.push(capability.into());
@@ -331,6 +334,28 @@ impl ManifestBuilder {
 }
 
 // ---- Small conveniences ------------------------------------------------------
+
+/// Nothing set: a thread like any new one (see `host::start_thread_with`).
+/// `ThreadOptions { title: Some(…), ..Default::default() }`.
+impl Default for ThreadOptions {
+    fn default() -> Self {
+        ThreadOptions {
+            model: None,
+            mode: None,
+            effort: None,
+            title: None,
+            instructions: None,
+            rules: PermissionRules::default(),
+            parent: None,
+        }
+    }
+}
+
+impl Default for PermissionRules {
+    fn default() -> Self {
+        PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() }
+    }
+}
 
 /// Read a string field from a view's JSON props (`{"thread": "…"}`).
 pub fn prop(view: &ViewInfo, key: &str) -> Option<String> {
