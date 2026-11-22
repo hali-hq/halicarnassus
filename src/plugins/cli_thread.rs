@@ -681,6 +681,15 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
             out.push_str(&format!("\n{kind}: {}", rules.join(", ")));
         }
     }
+    let running: Vec<_> = t.tasks.all().iter().filter(|task| task.background && task.is_running()).collect();
+    if !running.is_empty() {
+        out.push_str(&format!("\nrunning in the background ({}):", running.len()));
+        let now = crate::store::now_unix();
+        for task in running {
+            let secs = now.saturating_sub(task.started_at);
+            out.push_str(&format!("\n  {}  {}  ({}, {}m {:02}s)", task.id, task.description, task.kind, secs / 60, secs % 60));
+        }
+    }
     let entries: Vec<String> = t.items.iter().filter_map(entry).collect();
     let skip = entries.len().saturating_sub(last);
     if skip > 0 {

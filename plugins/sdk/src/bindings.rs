@@ -19537,6 +19537,7 @@ pub mod hal {
             /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
             /// takes to show its `child`-th child (0-based), when it next draws. For
             /// lists navigated with the keyboard: call it when the highlight moves.
+            /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
             #[allow(async_fn_in_trait)]
             pub fn scroll_to_child(id: &str, child: u32) -> () {
                 unsafe {

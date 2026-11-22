@@ -13,6 +13,7 @@ use hal_sdk::{
 };
 use hal_sdk::json::Value;
 
+mod drawer;
 mod hal_call;
 
 const CONTENT_MAX_W: f32 = 760.;
@@ -34,8 +35,14 @@ struct Conversation {
     live: HashMap<String, (u64, bool)>,
     /// The thread whose session details popover is open (not persisted).
     details: Option<String>,
+    /// Threads whose drawer is open → the section picked there (a
+    /// qualified panel; empty: the first).
+    drawers: HashMap<String, String>,
+    /// Per thread: whether its conversation view was wide enough to dock
+    /// the drawer, when it last drew (the header hangs it otherwise).
+    docked: HashMap<String, bool>,
 }
-persist!(Conversation { drafts, counter });
+persist!(Conversation { drafts, counter, drawers });
 
 /// Answers being put together for one AskUserQuestion card.
 #[derive(Default, Clone)]
@@ -58,6 +65,7 @@ impl Plugin for Conversation {
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
+            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"))
             // Answers permission prompts and questions. Built-ins have it
             // without asking; declared so the manifest says what it does.
             .capability("threads")
@@ -108,11 +116,27 @@ impl Plugin for Conversation {
                     Some(thread) => self.transcript(thread),
                     None => empty_state(None),
                 };
-                div()
+                let conversation = div()
                     .size_full()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(body))
-                    .child(div().flex_none().child(composer))
+                    .child(div().flex_none().child(composer));
+                let Some(thread) = thread else { return conversation };
+                // Wide enough, the drawer docks here; else the header hangs it
+                // from its button. The header asks which, so it draws again
+                // when that changes.
+                let docked = view.width >= drawer::DOCK_MIN_W;
+                if view.width > 0. && self.docked.insert(thread.clone(), docked) != Some(docked) {
+                    host::request_render();
+                }
+                match self.drawers.get(&thread) {
+                    Some(picked) if docked => div()
+                        .size_full()
+                        .flex_row()
+                        .child(div().flex_1().min_w_0().h_full().child(conversation))
+                        .child(drawer::docked(&thread, picked)),
+                    _ => conversation,
+                }
             }
             _ => match thread {
                 Some(thread) => self.transcript(&thread),
@@ -167,6 +191,11 @@ impl Plugin for Conversation {
                     host::fork_thread(&thread);
                 }
             }
+            UiEvent::Command(c) if c == "drawer" => {
+                if let Some(thread) = host::active_thread() {
+                    self.toggle_drawer(&thread);
+                }
+            }
             UiEvent::Command(c) if c == "interrupt" => {
                 if let Some(thread) = host::active_thread()
                     && host::thread(&thread).is_some_and(|t| t.status == ThreadStatus::Running)
@@ -190,6 +219,13 @@ impl Plugin for Conversation {
             _ => {}
         }
     }
+
+    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        match method {
+            "reveal" => self.reveal(&args),
+            _ => Err(format!("The conversation has no method \"{method}\".")),
+        }
+    }
 }
 
 // ---- Transcript ------------------------------------------------------------------
@@ -204,7 +240,7 @@ impl Conversation {
         let mut keys: Vec<String> = items.iter().map(|k| self.row_key(thread, k, running)).collect();
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
-        div().size_full().child(list("transcript", keys, true))
+        div().size_full().child(list(transcript_list(thread), keys, true))
     }
 
     fn row_key(&mut self, thread: &str, key: &ItemKey, running: bool) -> String {
@@ -244,6 +280,18 @@ impl Conversation {
                 self.details = None;
                 return;
             }
+            "drawer" => return self.toggle_drawer(arg),
+            "drawer-close" => {
+                self.drawers.remove(arg);
+                return;
+            }
+            // "drawer-open:<thread>|<section panel>"
+            "drawer-open" => {
+                if let Some((thread, section)) = arg.split_once('|') {
+                    self.drawers.insert(thread.to_owned(), section.to_owned());
+                }
+                return;
+            }
             // A mention in a sent message: "open:<reference>".
             "open" => {
                 open_mention(arg);
@@ -279,6 +327,26 @@ impl Conversation {
             }
             _ => {}
         }
+    }
+
+    fn toggle_drawer(&mut self, thread: &str) {
+        if self.drawers.remove(thread).is_none() {
+            self.drawers.insert(thread.to_owned(), String::new());
+        }
+    }
+
+    /// `reveal <thread> <item>`: scroll the transcript to that item (the
+    /// drawer's sections use it to go to the tool call that started
+    /// something).
+    fn reveal(&mut self, args: &[String]) -> Result<String, String> {
+        let [thread, item] = args else { return Err("Usage: reveal <thread> <item>".into()) };
+        let item: u64 = item.parse().map_err(|_| format!("Not an item id: {item}"))?;
+        let row = host::thread_items(thread)
+            .iter()
+            .position(|key| key.id == item)
+            .ok_or_else(|| format!("Thread {thread} has no item {item}."))?;
+        host::scroll_to_child(&transcript_list(thread), row as u32);
+        Ok(format!("Scrolled to item {item}."))
     }
 
     fn bump(&mut self, slot: &str) {
@@ -1179,6 +1247,15 @@ impl Conversation {
         let running = info.status == ThreadStatus::Running;
         let open = self.details.as_deref() == Some(info.id.as_str());
         let toggle = format!("details:{}", info.id);
+        // The drawer: its button and the sections' summaries, and the drawer
+        // itself hanging from them when the pane is too narrow to dock it.
+        let drawer_open = self.drawers.get(&info.id);
+        let docked = self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
+        let controls = div()
+            .relative()
+            .flex_none()
+            .child(drawer::header_controls(&info.id, drawer_open.is_some(), line))
+            .when_some(drawer_open.filter(|_| !docked), |d, picked| d.child(drawer::floating(&info.id, picked)));
         let trigger = div()
             .relative()
             .flex_none()
@@ -1232,6 +1309,7 @@ impl Conversation {
                 })
                 .when(running && !info.needs_input, |d| d.child(spinner()))
                 .child(div().flex_1())
+                .child(controls)
                 .child(trigger);
             return div()
                 .w_full()
@@ -1250,6 +1328,7 @@ impl Conversation {
             })
             .when(running && !info.needs_input, |d| d.child(spinner()))
             .child(div().flex_1())
+            .child(controls)
             .child(trigger)
     }
 }
@@ -1569,6 +1648,12 @@ fn parse_other_input(id: &str) -> Option<(String, usize)> {
     let rest = id.strip_prefix("q-other|")?;
     let (slot, qi) = rest.rsplit_once('|')?;
     Some((slot.to_owned(), qi.parse().ok()?))
+}
+
+/// The transcript's list: one per thread, so `scroll_to_child` reaches the
+/// view showing that thread.
+fn transcript_list(thread: &str) -> String {
+    format!("transcript:{thread}")
 }
 
 /// Below this width (px) a conversation's header shows only its title and

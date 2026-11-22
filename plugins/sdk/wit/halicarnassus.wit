@@ -1704,6 +1704,7 @@ interface host {
     /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.
+    /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
     scroll-to-child: func(id: string, child: u32);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything

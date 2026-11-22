@@ -38,8 +38,8 @@ struct ScrollRequests(HashMap<(String, String), u32>);
 
 impl Global for ScrollRequests {}
 
-/// `scroll-to-child`: scroll the plugin's box `id` to show child `child`
-/// when it next draws (whichever of the plugin's views has it).
+/// `scroll-to-child`: scroll the plugin's box or list `id` to show child (or
+/// row) `child` when it next draws (whichever of the plugin's views has it).
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.default_global::<ScrollRequests>().0.insert((plugin.to_owned(), id), child);
     cx.refresh_windows();
@@ -422,6 +422,11 @@ impl PluginView {
             }
             t::NodeKind::List(spec) => {
                 let state = self.sync_list(spec);
+                // `scroll-to-child` on a list: bring that row into view.
+                let key = (self.plugin.clone(), spec.id.clone());
+                if let Some(row) = cx.default_global::<ScrollRequests>().0.remove(&key) {
+                    state.scroll_to_reveal_item(row as usize);
+                }
                 let list_id = spec.id.clone();
                 el = el.child(
                     list(
