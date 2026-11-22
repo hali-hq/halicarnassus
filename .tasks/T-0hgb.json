@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795320893,
+      "by": "Paulius Imbrasas",
+      "text": "Clicked through on a test instance (worker thread f0f845b0): switching the Claude folder in Settings dropped the idle thread's process within ~0.3 s; the running thread kept its process until its turn ended (~15 s), with the full reply; models and commands were probed again against the new folder; the idle thread resumed in the new folder with its session copied and its context intact. No bugs found, no code changed.",
+      "thread": "Visualising Hal task tool calls"
+    }
+  ],
   "created": 1795311135,
   "description": "Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been\nclicked through. In that path, idle threads drop their process, running turns finish first,\nand models and commands are probed again. Do it once UI driving (`hal click`) exists, or by\nhand.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-0hgb",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Click through a live Claude folder switch",
-  "updated": 1795318980
+  "updated": 1795320893
 }
