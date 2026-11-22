@@ -165,7 +165,9 @@ struct InputLayout {
 /// Where a chip was painted (local to the input), for hit-testing.
 struct ChipRect {
     bounds: Bounds<Pixels>,
-    span: usize,
+    /// The chip's range when it was painted: the layout can lag a frame
+    /// behind the chips, so it's matched by range rather than by index.
+    range: Range<usize>,
 }
 
 struct LayoutLine {
@@ -275,7 +277,7 @@ impl TextInput {
     fn chip_at(&self, position: Point<Pixels>) -> Option<&Span> {
         let local = position - self.last_bounds?.origin;
         let chip = self.layout.as_ref()?.chips.iter().find(|c| c.bounds.contains(&local))?;
-        self.spans.get(chip.span).filter(|s| !s.action.is_empty())
+        self.spans.iter().find(|s| s.range == chip.range && !s.action.is_empty())
     }
 
     pub fn cursor(&self) -> usize {
@@ -1156,7 +1158,8 @@ fn runs_for_range(
 /// The rectangles (local to the input) a chip covers: one per visual row.
 fn chip_rows(layout: &InputLayout, content: &str, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new(); // (top, left, right)
-    let boundaries = content[range.clone()]
+    let Some(chip_text) = content.get(range.clone()) else { return Vec::new() };
+    let boundaries = chip_text
         .char_indices()
         .map(|(i, _)| range.start + i)
         .chain(std::iter::once(range.end));
@@ -1268,13 +1271,13 @@ impl Element for InputElement {
         );
         let lh = layout.line_height;
         let mut chip_hitboxes = Vec::new();
-        for (ix, span) in spans.iter().enumerate() {
+        for span in &spans {
             for rect in chip_rows(&layout, &text, &span.range) {
                 if !span.action.is_empty() {
                     let on_screen = Bounds::new(bounds.origin + rect.origin, rect.size);
                     chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
                 }
-                layout.chips.push(ChipRect { bounds: rect, span: ix });
+                layout.chips.push(ChipRect { bounds: rect, range: span.range.clone() });
             }
         }
 

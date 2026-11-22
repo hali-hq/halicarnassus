@@ -115,7 +115,7 @@ impl Plugin for Conversation {
             return div();
         };
         let content = match item {
-            Item::User((text, attachments)) => user_message(thread, text, &attachments),
+            Item::User((text, attachments)) => user_message(thread, id, text, &attachments),
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
             Item::Thinking((text, streaming, _)) if !streaming && text.trim().is_empty() => {
@@ -538,7 +538,7 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     (kept.trim_end().to_owned(), threads)
 }
 
-fn user_message(thread: &str, message: String, attachments: &[Attachment]) -> El {
+fn user_message(thread: &str, item: u64, message: String, attachments: &[Attachment]) -> El {
     let (body, threads) = split_thread_contexts(&message);
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
     let body_el = match mentions_markdown(&body, |m| resolve_mention(m, &cwd, &threads)) {
@@ -586,7 +586,7 @@ fn user_message(thread: &str, message: String, attachments: &[Attachment]) -> El
                 // Clicking opens the thread, when it's known and still around.
                 match sent.id.filter(|id| host::thread(id).is_some()) {
                     Some(id) => chip
-                        .id(format!("sent-thread-{id}"))
+                        .id(format!("sent-thread-{thread}-{item}-{id}"))
                         .cursor(CursorStyle::Pointer)
                         .hover(|s| s.bg("surface-hover").text_color("text"))
                         .on_click(action("open", Ref::thread(id).as_string())),

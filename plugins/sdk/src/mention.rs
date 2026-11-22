@@ -8,6 +8,7 @@ use std::ops::Range;
 /// Prefix of a thread mention: `@thread:<slug>`.
 pub const THREAD_PREFIX: &str = "@thread:";
 
+/// What a [`Mention`] names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MentionKind<'a> {
     /// A path as written: relative to the thread's folder, or absolute.
@@ -16,6 +17,7 @@ pub enum MentionKind<'a> {
     Thread(&'a str),
 }
 
+/// One `@`-mention found by [`parse`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mention<'a> {
     /// Byte range of the whole mention, `@` and any quotes included.
