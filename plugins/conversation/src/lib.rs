@@ -77,7 +77,11 @@ impl Plugin for Conversation {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
         match view.surface.as_str() {
-            "header" => self.header(thread.as_deref(), view.width),
+            "header" => {
+                // The height of the pane header's first line (the layout says).
+                let line = prop(view, "line").and_then(|l| l.parse().ok()).unwrap_or(34.);
+                self.header(thread.as_deref(), view.width, line)
+            }
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
             "thread" => {
@@ -95,9 +99,9 @@ impl Plugin for Conversation {
                         .items_center()
                         .justify_center()
                         .gap(20.)
-                        .px(24.)
                         .pb(48.)
-                        .child(greeting(Some(&info)))
+                        // The composer pads its own sides.
+                        .child(div().px(24.).child(greeting(Some(&info))))
                         .child(div().w_full().max_w(760.).child(composer));
                 }
                 let body = match &thread {
@@ -1166,7 +1170,7 @@ fn greeting(thread: Option<&ThreadInfo>) -> El {
 impl Conversation {
     /// Title, project and status. The model, session and cost live in a
     /// "session details" popover: the info button or a right-click opens it.
-    fn header(&self, thread: Option<&str>, width: f32) -> El {
+    fn header(&self, thread: Option<&str>, width: f32, line: f32) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
             return row;
@@ -1195,12 +1199,18 @@ impl Conversation {
         // width after a frame)? The chip goes on a second line rather than
         // squeezing the title out; the pane's header grows to fit.
         let branch_len = location.as_ref().and_then(|l| l.branch.as_ref().or(l.commit.as_ref())).map_or(0, |b| b.chars().count());
-        let needs = 7.5 * title.chars().count() as f32 + 6.5 * (project.chars().count() + branch_len) as f32 + 110.;
+        // The view is the header's own room: the pane's buttons are outside
+        // it. Beside the text: the chip's padding and icon, the gaps, the
+        // info button.
+        let needs = 7.5 * title.chars().count() as f32 + 6.5 * (project.chars().count() + branch_len) as f32 + 70.;
         let place = place_chip(&project, location.as_ref(), &info.cwd);
         let title = div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title);
         if width > 0. && needs > width {
+            // The title line keeps the header's usual height, level with
+            // the pane's buttons; the chip gets a line of its own below.
             let first = div()
                 .w_full()
+                .h(line)
                 .flex_row()
                 .items_center()
                 .gap(12.)
@@ -1214,9 +1224,7 @@ impl Conversation {
             return div()
                 .w_full()
                 .flex_col()
-                .justify_center()
-                .gap(2.)
-                .py(4.)
+                .pb(8.)
                 .on_right_click(toggle)
                 .child(first)
                 .child(div().flex_row().min_w_0().child(place));
