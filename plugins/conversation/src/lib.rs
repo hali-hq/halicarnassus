@@ -557,6 +557,8 @@ fn user_message(
         None => sel_text(body.clone()),
     };
     let from = sender.is_some();
+    // Everything sits on the sender's side: the user's right, others' left.
+    let side = if from { Justify::Start } else { Justify::End };
     div()
         .flex_col()
         .with(Style::Items(if from { Align::Start } else { Align::End }))
@@ -565,7 +567,7 @@ fn user_message(
         .when_some(sender, |d, sender| d.child(sender_label(thread, item, sender)))
         .when(!attachments.is_empty(), |d| {
             d.child(
-                div().flex_row().flex_wrap().justify_end().gap(8.).children(attachments.iter().map(|att| {
+                div().flex_row().flex_wrap().with(Style::Justify(side)).gap(8.).children(attachments.iter().map(|att| {
                     image(&att.path)
                         .object_cover()
                         .w(240.)
@@ -580,7 +582,7 @@ fn user_message(
             )
         })
         .when(!threads.is_empty(), |d| {
-            d.child(div().flex_row().flex_wrap().justify_end().gap(6.).children(threads.into_iter().map(|sent| {
+            d.child(div().flex_row().flex_wrap().with(Style::Justify(side)).gap(6.).children(threads.into_iter().map(|sent| {
                 let chip = div()
                     .flex_row()
                     .items_center()
