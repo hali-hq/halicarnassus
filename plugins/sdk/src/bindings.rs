@@ -8048,7 +8048,8 @@ pub mod hal {
                 pub instructions: ::core::option::Option<_rt::String>,
                 pub rules: PermissionRules,
                 /// The thread to nest it under, by id, e.g. the `caller.thread` of
-                /// a `call`. None: your plugin is its parent.
+                /// a `call`. The new thread keeps that thread's `deny` and `ask`
+                /// rules on top of `rules`. None: your plugin is its parent.
                 pub parent: ::core::option::Option<_rt::String>,
             }
             impl ::core::fmt::Debug for ThreadOptions {

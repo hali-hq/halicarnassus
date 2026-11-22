@@ -182,7 +182,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
-        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, cx).await,
+        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), cx).await,
         (Some("call"), Some(plugin)) => {
             let Some(method) = arg(2) else {
                 return fail(format!("Usage: hal call {plugin} <method> [args…]"));

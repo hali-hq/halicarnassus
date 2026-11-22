@@ -431,19 +431,9 @@ impl AppState {
 
     /// A new thread in `cwd`'s project (added if needed), created in the
     /// background: the window stays where it is, and an untouched thread is
-    /// never reused (the user may be about to type into it). For `hal thread new`.
-    pub fn start_thread(&mut self, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<Thread> {
-        self.start_thread_as(cwd, None, cx)
-    }
-
-    /// `start_thread`, with the id chosen up front (a plugin's
-    /// `start-thread` returns it before the thread exists).
-    pub fn start_thread_as(&mut self, cwd: PathBuf, id: Option<String>, cx: &mut Context<Self>) -> Entity<Thread> {
-        self.start_thread_with(cwd, id, NewThread::default(), cx)
-    }
-
-    /// `start_thread_as`, set up with `setup` (a plugin's
-    /// `start-thread-with`) before anything is sent.
+    /// never reused (the user may be about to type into it). `id` is chosen
+    /// up front when given (a plugin's `start-thread` returns it before the
+    /// thread exists). Set up with `setup` before anything is sent.
     pub fn start_thread_with(
         &mut self,
         cwd: PathBuf,
@@ -464,13 +454,26 @@ impl AppState {
         // An effort the model may not take is the CLI's to refuse; the
         // composer offers the model's levels.
         let effort = setup.effort.or(effort);
+        // A thread started by another keeps what that one may not do: a
+        // worker barred from pushing can't hand the push to a thread of its
+        // own, through `hal thread new` or a plugin. (Not its mode: an
+        // orchestrator in auto mode may want workers in full access, and
+        // starting one is a command the parent's own mode already checks.)
+        let mut rules = setup.rules;
+        if let Some(ThreadParent::Thread(parent)) = &setup.parent
+            && let Some(parent) = self.thread(parent, cx)
+        {
+            let parent = &parent.read(cx).rules;
+            inherit(&mut rules.deny, &parent.deny);
+            inherit(&mut rules.ask, &parent.ask);
+        }
         let mut new = Thread::new(cwd, model, effort, setup.mode.unwrap_or(self.last_mode));
         if let Some(id) = id {
             new.id = id;
         }
         new.title = setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
-        new.rules = setup.rules;
+        new.rules = rules;
         new.parent = setup.parent;
         let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
@@ -791,6 +794,15 @@ pub fn project_name(path: &std::path::Path) -> SharedString {
         .into()
 }
 
+/// Add the parent's rules a child doesn't already have, after its own.
+pub fn inherit(child: &mut Vec<String>, parent: &[String]) {
+    for rule in parent {
+        if !child.contains(rule) {
+            child.push(rule.clone());
+        }
+    }
+}
+
 /// The permission prompts and questions waiting on `thread`, oldest first
 /// (only recent items can be waiting, as in `has_pending_permission`).
 fn pending_prompts(thread: &Thread) -> Vec<Pending> {
@@ -879,6 +891,13 @@ mod tests {
             .status()
             .expect("git runs");
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn children_keep_their_parents_rules() {
+        let mut deny = vec!["Bash(rm:*)".to_owned()];
+        inherit(&mut deny, &["Bash(git push:*)".to_owned(), "Bash(rm:*)".to_owned()]);
+        assert_eq!(deny, ["Bash(rm:*)", "Bash(git push:*)"]);
     }
 
     #[test]

@@ -228,7 +228,10 @@ state, `build`, `restart` and the commands that drive the window run without ask
 
 - `{hal} thread …` starts and talks to other Claude threads in the app, which the user sees in
   the sidebar: `{hal} thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
-  [--wait] <prompt…>` starts one in the background and prints its id. `{hal} thread send <id>
+  [--wait] <prompt…>` starts one in the background and prints its id. It nests under your thread
+  (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
+  `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
+  `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`). `{hal} thread send <id>
   [--queue] <text…>` sends a message as if typed (while it works, the message steers: Claude
   reads it at its next step; `--queue` holds it until the turn ends). `{hal} thread fork <id>`
   starts a new thread from its conversation so far. `{hal} thread wait <id>` waits until it's done (or
@@ -403,7 +406,7 @@ user's copies of them have it without asking.
   its system prompt, kept with the thread), `rules` (`PermissionRules {{ allow, deny, ask }}` in
   Claude Code's syntax, e.g. `deny: vec!["Bash(git push:*)".into()]`; deny holds in every mode)
   and `parent` (a thread id, e.g. `caller.thread` in `call`; the sidebar nests the new thread
-  under it; none makes your plugin the parent). It returns the id or why not (`host::open` the
+  under it, and it keeps that thread's deny and ask rules; none makes your plugin the parent). It returns the id or why not (`host::open` the
   id to show it). `ThreadOptions::default()` sets nothing. `host::start_thread(cwd, prompt)` is
   the short form. A `cwd` in a git worktree of a known project joins that project.
 - `thread-summary.parent`/`thread-info.parent` say who started a thread.

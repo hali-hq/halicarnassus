@@ -632,7 +632,8 @@ interface types {
         instructions: option<string>,
         rules: permission-rules,
         /// The thread to nest it under, by id, e.g. the `caller.thread` of
-        /// a `call`. None: your plugin is its parent.
+        /// a `call`. The new thread keeps that thread's `deny` and `ask`
+        /// rules on top of `rules`. None: your plugin is its parent.
         parent: option<string>,
     }
 
