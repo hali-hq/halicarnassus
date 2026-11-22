@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{App, AsyncApp, Entity};
 
-use super::cli::{Reply, fail, ok};
+use super::cli::{Progress, Reply, fail, ok};
 use crate::{
     app_state,
     claude::PermissionMode,
@@ -46,18 +46,50 @@ pub const HELP: &str = "\
                                     Default 600 s; --timeout 0 waits as long as it takes
   <id> is a thread id or any unique prefix of one (`list` shows 8 characters), and can also
   be given as `thread:<id>`, as an `@thread:<title-slug>` mention, or by its Claude session
-  id (the `session` in a mention's <thread-context>).";
+  id (the `session` in a mention's <thread-context>).
+  Text that starts with `--` goes after a `--` (`hal thread send <id> -- --x`); other words
+  starting with `--` are refused as unknown options. `--help` shows a subcommand's usage.";
+
+/// `hal thread <sub> --help`: that subcommand's lines of [`HELP`] (and what
+/// `<id>` can be, when its usage line takes one). All of it for an unknown one.
+fn usage(sub: Option<&str>) -> String {
+    let sub = match sub {
+        Some("ls") => "list",
+        Some("rm") => "delete",
+        Some(sub) => sub,
+        None => return HELP.to_owned(),
+    };
+    let Some(lines) = super::cli::usage(HELP, &format!("hal thread {sub}")) else {
+        return HELP.to_owned();
+    };
+    match HELP.find("  <id> is ").and_then(|ix| HELP.get(ix..)) {
+        Some(note) if lines.lines().next().is_some_and(|first| first.contains("<id>")) => {
+            format!("{lines}\n{note}")
+        }
+        _ => lines,
+    }
+}
 
 /// How long `--wait` and `wait` wait by default.
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
 /// `caller`: the app thread whose Claude ran `hal`, if any.
-pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+/// `progress`: told when a command starts waiting on a thread, so a client
+/// that loses the app mid-wait can pick it back up.
+pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+    let sub = args.first().map(String::as_str);
+    if matches!(sub, Some("-h" | "--help" | "help")) {
+        return ok(HELP);
+    }
     let mut opts = match Options::parse(args.get(1..).unwrap_or_default()) {
         Ok(opts) => opts,
-        Err(err) => return fail(format!("{err}\n\n{HELP}")),
+        Err(err) => return fail(format!("{err}\n\n{}", usage(sub))),
     };
-    match args.first().map(String::as_str) {
+    // Before anything runs: `new --help` used to start a thread saying "--help".
+    if opts.help {
+        return ok(usage(sub));
+    }
+    match sub {
         Some("list" | "ls") if opts.archived => cx.update(|cx| list_archived(&opts.text(), cx)),
         Some("list" | "ls") => cx.update(list),
         Some("archive") => {
@@ -100,8 +132,8 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut Asy
                 ok(format!("Deleted {id}."))
             })
         }
-        Some("new") => new(&mut opts, cwd, caller, cx).await,
-        Some("send") => send(&mut opts, cx).await,
+        Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
+        Some("send") => send(&mut opts, progress, cx).await,
         Some("fork") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
             cx.update(|cx| {
@@ -140,7 +172,11 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, cx: &mut Asy
         Some("wait") => {
             let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread wait <id>`") };
             match cx.update(|cx| find(&id, cx)) {
-                Ok(thread) => wait(&thread, opts.timeout(), cx).await,
+                Ok(thread) => {
+                    let id = cx.update(|cx| thread.read(cx).id.clone());
+                    progress.waiting(&id, "", opts.timeout());
+                    wait(&thread, opts.timeout(), cx).await
+                }
                 Err(err) => fail(err),
             }
         }
@@ -171,6 +207,8 @@ struct Options {
     ask: Vec<String>,
     /// A thread id, or "none".
     parent: Option<String>,
+    /// `--help` or `-h`: show the usage instead.
+    help: bool,
     /// Everything that isn't an option, in order.
     words: Vec<String>,
 }
@@ -209,6 +247,7 @@ impl Options {
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
                 "--archived" => opts.archived = true,
+                "--help" | "-h" => opts.help = true,
                 "--timeout" => {
                     let v = value("--timeout")?;
                     opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
@@ -220,6 +259,11 @@ impl Options {
                 "--" => {
                     opts.words.extend(it.by_ref().cloned());
                     break;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!(
+                        "Unknown option `{other}`. (Put `--` before text that starts with `--`.)"
+                    ));
                 }
                 _ => opts.words.push(arg.clone()),
             }
@@ -395,7 +439,7 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
     ok(rows.join("\n"))
 }
 
-async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let dir = match dir.canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
@@ -466,13 +510,14 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, cx: &mut Asyn
     }
     let header = format!("Started thread {id} in {}.", dir.display());
     if opts.wait && !prompt.trim().is_empty() {
+        progress.waiting(&id, &header, opts.timeout());
         let reply = wait(&thread, opts.timeout(), cx).await;
         return Reply { output: format!("{header}\n{}", reply.output), ..reply };
     }
     ok(header)
 }
 
-async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
+async fn send(opts: &mut Options, progress: &Progress, cx: &mut AsyncApp) -> Reply {
     let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread send <id> <text…>`") };
     let text = opts.text();
     if text.trim().is_empty() {
@@ -501,8 +546,10 @@ async fn send(opts: &mut Options, cx: &mut AsyncApp) -> Reply {
     });
     match result {
         Ok(id) if opts.wait => {
+            let header = format!("Sent to {id}.");
+            progress.waiting(&id, &header, opts.timeout());
             let reply = wait(&thread, opts.timeout(), cx).await;
-            Reply { output: format!("Sent to {id}.\n{}", reply.output), ..reply }
+            Reply { output: format!("{header}\n{}", reply.output), ..reply }
         }
         Ok(id) => ok(format!("Sent to {id}.")),
         Err(err) => fail(err),
@@ -704,6 +751,20 @@ mod tests {
     }
 
     #[test]
+    fn subcommand_usage() {
+        let new = usage(Some("new"));
+        assert!(new.starts_with("  hal thread new [options]") && new.contains("(until it's done)"), "{new}");
+        assert!(!new.contains("hal thread send"), "{new}");
+        // It takes no <id>, so no note about them; `wait` does.
+        assert!(!new.contains("<id> is"));
+        let wait = usage(Some("wait"));
+        assert!(wait.starts_with("  hal thread wait") && wait.contains("<id> is a thread id"), "{wait}");
+        // Aliases, and both `list` entries.
+        assert_eq!(usage(Some("ls")).matches("hal thread list").count(), 2);
+        assert_eq!(usage(Some("nope")), HELP);
+    }
+
+    #[test]
     fn slugs_match_mentions() {
         assert_eq!(title_slug("Let's build a few new themes for the app, add li…"), "let-s-build-a-few-new-themes-for-the-app-add-li");
         assert_eq!(title_slug("Fix the build!"), "fix-the-build");
@@ -731,6 +792,11 @@ mod tests {
         assert!(!o.wait);
         assert_eq!(o.words, args("abcd --wait is text"));
         assert!(Options::parse(&args("--mode yolo")).is_err());
+        // Unknown options aren't text: they'd become a prompt.
+        assert!(Options::parse(&args("abcd --bogus")).is_err());
+        assert!(Options::parse(&args("abcd -- --bogus")).is_ok());
+        assert!(Options::parse(&args("--help")).unwrap().help);
+        assert!(Options::parse(&args("abcd -h")).unwrap().help);
         assert!(Options::parse(&args("--model")).is_err());
     }
 

@@ -4,16 +4,24 @@
 //! answered with `{"ok": bool, "output": "..."}`. Connections are read on
 //! their own threads; commands run on the app's main thread like any other
 //! UI action, so `hal` sees and changes exactly what the window shows.
+//!
+//! A client that can pick a wait back up after the app restarts in place
+//! adds `"resume": true`. It may then get [`Progress`] lines before the
+//! reply: `{"waiting": "<thread id>", "output": "...", "timeout": secs|null}`
+//! when a command starts waiting on a thread. A reply with `"shutdown": true`
+//! means the app went away before the command finished.
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use futures::{
     StreamExt as _,
     channel::{mpsc, oneshot},
+    future::{self, Either},
 };
 use gpui::{App, AppContext as _, AsyncApp};
 
@@ -34,7 +42,31 @@ struct Request {
     cwd: PathBuf,
     /// The app thread whose Claude ran `hal` (`HAL_THREAD`), if any.
     thread: Option<String>,
+    progress: Progress,
     reply: oneshot::Sender<Reply>,
+}
+
+/// Lines a command sends its client before the reply, if the client asked
+/// for them (`"resume": true`); otherwise nothing.
+#[derive(Clone, Default)]
+pub(super) struct Progress(Option<mpsc::UnboundedSender<serde_json::Value>>);
+
+impl Progress {
+    /// About to wait on `thread`: if the connection drops now (the app
+    /// restarted in place), the client can reconnect and wait on it again,
+    /// for what's left of `timeout` (`None`: no limit). `output`: what the
+    /// command has to say so far, which the reply would have started with.
+    pub fn waiting(&self, thread: &str, output: &str, timeout: Option<Duration>) {
+        if let Some(tx) = &self.0 {
+            let line = serde_json::json!({
+                "waiting": thread,
+                "output": output,
+                "timeout": timeout.map(|t| t.as_secs()),
+            });
+            // The client hung up: nobody to tell.
+            let _ = tx.unbounded_send(line);
+        }
+    }
 }
 
 pub(super) struct Reply {
@@ -90,7 +122,7 @@ pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(request) = rx.next().await {
             cx.spawn(async move |cx| {
-                let reply = run(&request.args, &request.cwd, request.thread, cx).await;
+                let reply = run(&request.args, &request.cwd, request.thread, &request.progress, cx).await;
                 let _ = request.reply.send(reply);
             })
             .detach();
@@ -105,6 +137,8 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
     if BufReader::new(read).read_line(&mut line).is_err() {
         return;
     }
+    let mut stream = stream;
+    let mut shutdown = false;
     let reply = match serde_json::from_str::<serde_json::Value>(&line) {
         Ok(value) => {
             let args = value["args"]
@@ -118,26 +152,56 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
             let thread = value["thread"].as_str().map(str::to_owned);
             let (reply_tx, reply_rx) = oneshot::channel();
+            let (progress_tx, progress_rx) = if value["resume"].as_bool() == Some(true) {
+                let (tx, rx) = mpsc::unbounded();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             if tx
                 .unbounded_send(Request {
                     args,
                     cwd,
                     thread,
+                    progress: Progress(progress_tx),
                     reply: reply_tx,
                 })
                 .is_err()
             {
                 return;
             }
-            futures::executor::block_on(reply_rx)
-                .unwrap_or_else(|_| fail("The app is shutting down."))
+            match futures::executor::block_on(relay(&mut stream, progress_rx, reply_rx)) {
+                Ok(reply) => reply,
+                Err(oneshot::Canceled) => {
+                    shutdown = true;
+                    fail("The app is shutting down.")
+                }
+            }
         }
         Err(err) => fail(format!("Bad request: {err}")),
     };
-    let json = serde_json::json!({ "ok": reply.ok, "output": reply.output });
-    let mut stream = stream;
+    let json = serde_json::json!({ "ok": reply.ok, "output": reply.output, "shutdown": shutdown });
     let _ = writeln!(stream, "{json}");
     let _ = stream.flush();
+}
+
+/// Wait for the reply, passing progress lines on to the client meanwhile.
+async fn relay(
+    stream: &mut UnixStream,
+    mut progress: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
+    mut reply: oneshot::Receiver<Reply>,
+) -> Result<Reply, oneshot::Canceled> {
+    while let Some(lines) = progress.as_mut() {
+        match future::select(lines.next(), &mut reply).await {
+            Either::Left((Some(line), _)) => {
+                // A client that's gone finds out from the reply's write too.
+                let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
+            }
+            Either::Left((None, _)) => progress = None,
+            Either::Right((reply, _)) => return reply,
+        }
+    }
+    reply.await
 }
 
 const HELP: &str = "\
@@ -147,6 +211,7 @@ hal: drive the running Halicarnassus app.
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
+  hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
   hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
@@ -174,15 +239,88 @@ hal: drive the running Halicarnassus app.
   hal processes [id]                processes plugins have started (all, or one plugin's)
   hal grant <id> [capability]       allow a plugin a capability (default: process;
                                     also read-files, write-files, threads)
-  hal revoke <id> [capability]      decline it (stops the plugin's processes)";
+  hal revoke <id> [capability]      decline it (stops the plugin's processes)
 
-async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut AsyncApp) -> Reply {
+`hal <command> --help` shows one command's usage. Options start with `--`; put `--` before
+text that starts with `--` itself (`hal keys -- --x`).";
+
+/// The lines of `help` about `command` (`"hal open"`, `"hal thread new"`):
+/// each entry that starts with it, with its continuation lines. `None` if
+/// none does.
+pub(super) fn usage(help: &str, command: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut taking = false;
+    for line in help.lines() {
+        let entry = line.trim_start();
+        // Entries are indented by two; their continuations by more.
+        if line.len() - entry.len() <= 2 {
+            taking = entry
+                .strip_prefix(command)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        }
+        if taking {
+            out.push(line);
+        }
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+/// The `--options` each command takes. Any other argument starting with `--`
+/// (before a `--`) is refused, rather than taken as a name or text.
+fn known_options(command: &str) -> &'static [&'static str] {
+    match command {
+        "open" => &["--beside", "--replace"],
+        "ui" => &["--text"],
+        "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
+        _ => &[],
+    }
+}
+
+/// What `hal <command> <args…>` should answer before it runs: its usage for
+/// `--help`/`-h`, or a refusal for an option it doesn't take. Plugins'
+/// methods (`call`) and `thread` read their own options.
+fn check_options(command: &str, args: &[String]) -> Option<Reply> {
+    if matches!(command, "call" | "thread") {
+        return None;
+    }
+    let usage = usage(HELP, &format!("hal {command}"))?;
+    for arg in args.iter().take_while(|a| *a != "--") {
+        if arg == "--help" || arg == "-h" {
+            return Some(ok(usage));
+        }
+        if arg.starts_with("--") && !known_options(command).contains(&arg.as_str()) {
+            return Some(fail(format!(
+                "`hal {command}` has no option `{arg}`. (Put `--` before text that starts with `--`.)\n\n{usage}"
+            )));
+        }
+    }
+    None
+}
+
+async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+    if let Some((command, rest)) = args.split_first()
+        && let Some(reply) = check_options(command, rest)
+    {
+        return reply;
+    }
+    // Options are checked: the first `--` has done its job (`thread` and
+    // `call` keep theirs, and read it themselves).
+    let args: Vec<String> = match args.iter().position(|a| a == "--") {
+        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => {
+            args.iter().enumerate().filter(|&(i, _)| i != ix).map(|(_, a)| a.clone()).collect()
+        }
+        _ => args.to_vec(),
+    };
+    let args = args.as_slice();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
         (Some("whoami"), _) => ok(crate::instance::describe()),
-        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), cx).await,
+        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
+        (Some("call"), None | Some("-h" | "--help")) => {
+            ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
+        }
         (Some("call"), Some(plugin)) => {
             let Some(method) = arg(2) else {
                 return fail(format!("Usage: hal call {plugin} <method> [args…]"));
@@ -405,7 +543,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, cx: &mut Async
         (
             Some(
                 command @ ("new" | "customize" | "build" | "layout" | "mouse" | "run" | "screenshot" | "merge"
-                | "reset" | "grant" | "revoke" | "open" | "call"),
+                | "reset" | "grant" | "revoke" | "open"),
             ),
             None,
         ) => {
@@ -842,6 +980,51 @@ mod tests {
             commit: "1a2b3c4".into(),
             uncommitted,
         }
+    }
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn usage_picks_a_commands_entries() {
+        assert_eq!(
+            usage(HELP, "hal build").as_deref(),
+            Some("  hal build <id>                    build now and wait; prints compiler errors, fails if it fails")
+        );
+        // Continuation lines come along; every `hal mouse …` entry does.
+        let mouse = usage(HELP, "hal mouse").unwrap();
+        assert!(mouse.contains("--right: right button") && mouse.contains("hal mouse drag"), "{mouse}");
+        // A prefix of another command's name isn't that command.
+        assert!(usage(HELP, "hal re").is_none());
+        assert!(!usage(HELP, "hal reset").unwrap().contains("restart"));
+        assert!(usage(HELP, "hal nonsense").is_none());
+    }
+
+    #[test]
+    fn help_and_unknown_options_are_answered_before_running() {
+        let check = |line: &str| {
+            let a = args(line);
+            check_options(&a[0], &a[1..]).map(|r| (r.ok, r.output))
+        };
+        // `--help` and `-h` anywhere among the options: the usage, nothing run.
+        let (ok, out) = check("restart --help").unwrap();
+        assert!(ok && out.starts_with("  hal restart"), "{out}");
+        assert!(check("open thread:abc -h").unwrap().0);
+        // Unknown options are refused, known ones pass.
+        let (ok, out) = check("open thread:abc --besides").unwrap();
+        assert!(!ok && out.contains("no option `--besides`"), "{out}");
+        assert!(check("open thread:abc --beside").is_none());
+        assert!(check("mouse move -5 10 --pressed").is_none());
+        assert!(check("keys --verbose").is_some());
+        // After `--`, it's text.
+        assert!(check("keys -- --help").is_none());
+        assert!(check("input hal.palette palette -- --x").is_none());
+        // Plugins' methods and `thread` read their own options.
+        assert!(check("call tasks list --all").is_none());
+        assert!(check("thread new --help").is_none());
+        // Unknown commands are left to say so themselves.
+        assert!(check("frobnicate --help").is_none());
     }
 
     #[test]
