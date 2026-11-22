@@ -329,14 +329,9 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     {
         return reply;
     }
-    // Options are checked: the first `--` has done its job (`thread` and
-    // `call` keep theirs, and read it themselves).
-    let args: Vec<String> = match args.iter().position(|a| a == "--") {
-        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => {
-            args.iter().enumerate().filter(|&(i, _)| i != ix).map(|(_, a)| a.clone()).collect()
-        }
-        _ => args.to_vec(),
-    };
+    // Options are checked: the first `--` has done its job. Rules for the
+    // `hal` tool judge the command after this same step.
+    let args = hal_rules::without_options_end(args);
     let args = args.as_slice();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();

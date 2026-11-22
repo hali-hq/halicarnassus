@@ -155,10 +155,27 @@ fn first_word(s: &str) -> (&str, &str) {
     s.split_once(char::is_whitespace).unwrap_or((s, ""))
 }
 
-/// A command as rules see it: aliases spelled out, and the plugin in `call`
-/// as `resolve` names it (its full id).
+/// The words `hal` runs once its options are checked: the first `--` has done
+/// its job and goes, except in `thread` and `call`, which read their own. The
+/// CLI runs exactly this, so rules see the command that runs: `-- thread send`
+/// is `thread send`.
+pub fn without_options_end(args: &[String]) -> Vec<String> {
+    match args.iter().position(|a| a == "--") {
+        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => args
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != ix)
+            .map(|(_, a)| a.clone())
+            .collect(),
+        _ => args.to_vec(),
+    }
+}
+
+/// A command as rules see it: as the CLI runs it ([`without_options_end`]),
+/// aliases spelled out, and the plugin in `call` as `resolve` names it (its
+/// full id).
 fn canonical(command: &[String], resolve: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
-    let mut command = command.to_vec();
+    let mut command = without_options_end(command);
     match command.as_mut_slice() {
         [first, sub, ..] if first == "thread" => match sub.as_str() {
             "ls" => *sub = "list".to_owned(),
@@ -384,6 +401,24 @@ mod tests {
             decide_for(&r, "call hal.tasks list"),
             Some(Decision::Deny(_))
         ));
+    }
+
+    #[test]
+    fn a_leading_options_end_doesnt_dodge_a_rule() {
+        // The CLI drops the first `--` outside `thread` and `call`, so
+        // `-- thread send` runs `thread send`.
+        let r = rules(&[], &["hal(thread send)", "hal(merge)"], &[]);
+        for command in ["-- thread send ab hi", "-- merge x", "merge -- x"] {
+            assert!(
+                matches!(decide_for(&r, command), Some(Decision::Deny(_))),
+                "{command}"
+            );
+        }
+        // `thread` and `call` keep theirs: what follows is their text.
+        assert_eq!(
+            without_options_end(&s("thread send ab -- --x")),
+            s("thread send ab -- --x")
+        );
     }
 
     #[test]
