@@ -1,5 +1,5 @@
 //! Dark palette loosely modeled on T3 Code: neutral zinc surfaces, quiet
-//! borders, and a single warm accent (Claude's coral) for primary actions.
+//! borders, and a single blue accent for primary actions and what's selected.
 //! Other themes (light, OLED black) are plugins (`hal.themes`) that override
 //! these tokens.
 
@@ -77,10 +77,10 @@ colors! {
     text_muted = rgb(0xa1a1aa);
     text_faint = rgb(0x6b6b76);
 
-    accent = rgb(0xd97757);
-    accent_hover = rgb(0xe48a6c);
-    accent_soft = rgba(0xd977572a);
-    selection = rgba(0xd977573d);
+    accent = rgb(0x6ea8fe);
+    accent_hover = rgb(0x8bbafe);
+    accent_soft = rgba(0x6ea8fe2a);
+    selection = rgba(0x6ea8fe3d);
 
     success = rgb(0x4ade80);
     danger = rgb(0xf87171);
@@ -90,8 +90,8 @@ colors! {
     info = rgb(0x7dd3fc);
 
     // Categorical series (context breakdown), distinct on the dark surfaces.
-    series_1 = rgb(0xd97757);
-    series_2 = rgb(0x7dd3fc);
+    series_1 = rgb(0x6ea8fe);
+    series_2 = rgb(0xa3e635);
     series_3 = rgb(0xc084fc);
     series_4 = rgb(0xfbbf24);
     series_5 = rgb(0x4ade80);
@@ -137,6 +137,6 @@ mod tests {
         assert_eq!(token("accent"), Some(rgba(0x7dd3fcff).into()));
         assert_eq!(accent(), Hsla::from(rgba(0x7dd3fcff)));
         set_overrides(Vec::new());
-        assert_eq!(accent(), Hsla::from(rgb(0xd97757)));
+        assert_eq!(accent(), Hsla::from(rgb(0x6ea8fe)));
     }
 }
