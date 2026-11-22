@@ -33,6 +33,7 @@ struct Hit {
 const ORDER: &[&str] = &[
     "hal.themes/themes",
     "hal.settings/claude",
+    "hal.idle-compact/settings",
     "hal.composer/settings",
     "hal.terminal/settings",
     "hal.files/settings",
