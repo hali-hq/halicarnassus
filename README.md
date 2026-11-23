@@ -63,6 +63,8 @@ and watch the window update while you keep working.
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
+  Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
+  closes it again); in a text field, ⌘Z undoes typing first.
   A pane can hold **tabs** (⌘T, ⌃Tab to cycle, ⌘W closes one), each with its own history;
   drop something on the tab strip to open it in a new tab.
   **Workspaces** (⌘⇧T) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
@@ -254,7 +256,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
-`⌘⇧E` files · `⌘⇧T` new workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T` new workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Change any of them, the composer's send/queue/newline keys included, in **Settings →
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.

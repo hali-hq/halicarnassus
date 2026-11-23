@@ -22,7 +22,8 @@
 //! `tree` (inserting, taking, measuring), `focus` (which pane acts, the arrow
 //! keys), `open` (showing references, new threads, closing), `tabs`, `sizes`
 //! (resizing, the sidebar), `presets`, `ghost` (⌘P), `picker`, `events`
-//! (clicks, drags, the pane menu), `render`, `persist`. `tests/` follows suit.
+//! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
+//! `render`, `persist`. `tests/` follows suit.
 
 use std::cell::OnceCell;
 
@@ -46,9 +47,10 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod undo;
 
 pub use self::{focus::Dir, presets::Preset, render::title_of, sizes::RESIZE_STEP};
-use self::{focus::*, ghost::*, picker::*, render::*, sizes::*, tabs::*, tree::*};
+use self::{focus::*, ghost::*, picker::*, render::*, sizes::*, tabs::*, tree::*, undo::History};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
 
@@ -363,6 +365,9 @@ pub struct Tiling {
     /// Picked in a picker, but another workspace shows it: the workspaces
     /// go there ([`Tiling::take_jump`]).
     jump: Option<String>,
+    /// What the user closed, for ⌘Z, and what ⌘Z reopened, for ⌘⇧Z
+    /// (see `undo`). Not saved.
+    history: History,
 }
 
 struct Added {
@@ -423,6 +428,7 @@ impl Tiling {
             flash: None,
             elsewhere: Vec::new(),
             jump: None,
+            history: History::default(),
         }
     }
 
@@ -475,6 +481,7 @@ impl Tiling {
         self.next_id = base + 1 + ids.len() as u32;
         self.added = None;
         self.flash = None;
+        self.history = History::default();
     }
 
     fn shape(&self) -> Vec<Node> {

@@ -248,7 +248,7 @@ impl Tiling {
 
     /// Close a pane, unless something runs in what it shows (a turn, a
     /// process): then ask first, and close when asked again. The last pane
-    /// stays. Returns whether the tree changed.
+    /// stays. ⌘Z reopens it. Returns whether the tree changed.
     pub(super) fn request_close(&mut self, pane: u32) -> bool {
         self.menu = None;
         // A pane with tabs loses its shown tab; the last one closes the pane.
@@ -268,8 +268,8 @@ impl Tiling {
             let at = self.root.pane(pane).map_or(0, Pane::current_tab);
             return self.close_tab(pane, at);
         }
-        self.close(pane);
-        true
+        self.forget_redo();
+        self.close_undoably(pane)
     }
 
     /// `hal open --workspace/--pane`: show `reference` in pane `pane`, else
