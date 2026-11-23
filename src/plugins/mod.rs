@@ -120,7 +120,9 @@ pub fn init(cx: &mut App) {
         hint::interrupted(event.keystroke.modifiers, cx);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
-        if keys::captured(&keys, cx)
+        // An approval card covers everything: its keys come first.
+        if root::approval_key(&keys, cx)
+            || keys::captured(&keys, cx)
             || inputs::intercept(&keys, window, cx)
             || registry::intercept_view_key(&keys, window, cx)
         {

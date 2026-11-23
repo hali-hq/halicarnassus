@@ -605,8 +605,8 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(native_button("approval-deny", "Don't Allow", answer(false)))
-                        .child(native_button("approval-allow", "Allow", answer(true))),
+                        .child(keyed_button("approval-deny", "Don't Allow", DENY_KEY.1, answer(false)))
+                        .child(keyed_button("approval-allow", "Allow", ALLOW_KEY.1, answer(true))),
                 ),
         )
         .into_any_element()
@@ -623,11 +623,48 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// The approval card's keys, as (keystroke, how its button shows it). Fixed
+/// rather than rebindable: the card is the app's own and sits over
+/// everything, so nothing else can be waiting for these keys while it's up.
+const ALLOW_KEY: (&str, &str) = ("cmd-enter", "⌘⏎");
+const DENY_KEY: (&str, &str) = ("cmd-backspace", "⌘⌫");
+
+/// A key pressed while an approval card is up: ⌘⏎ answers Allow and ⌘⌫
+/// Don't Allow, before any binding or input sees the key. Returns whether it
+/// took the key.
+pub(super) fn approval_key(keys: &str, cx: &mut App) -> bool {
+    let allow = if keys == ALLOW_KEY.0 {
+        true
+    } else if keys == DENY_KEY.0 {
+        false
+    } else {
+        return false;
+    };
+    let Some(question) = cx.try_global::<PendingApprovals>().and_then(|p| p.0.first().cloned()) else {
+        return false;
+    };
+    crate::processes::grants::answer(&question, allow, cx);
+    true
+}
+
+/// A [`native_button`] that names its key after the label, faintly.
+fn keyed_button(
+    id: &'static str,
+    label: &'static str,
+    key: &'static str,
+    on_click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    native_button(id, label, on_click)
+        .flex()
+        .gap_2()
+        .child(div().text_color(theme::text_faint()).child(key))
+}
+
 fn native_button(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .self_start()
