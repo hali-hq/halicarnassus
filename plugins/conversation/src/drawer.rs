@@ -21,6 +21,8 @@ pub const DOCK_MIN_W: f32 = 880.;
 const DOCKED_W: f32 = 380.;
 const FLOATING_W: f32 = 380.;
 const FLOATING_H: f32 = 460.;
+/// A tab's height: what a named one would be (11px text, its line).
+const TAB_H: f32 = 26.;
 /// The docked card's gap from the island's edges (the gap between panes)
 /// and its corners.
 const CARD_INSET: f32 = 8.;
@@ -105,8 +107,9 @@ fn body(thread: &str, picked: &str) -> El {
             .flex_row()
             .items_center()
             .gap(6.)
+            // A set height: a tab with only an icon would be shorter.
+            .h(TAB_H)
             .px(8.)
-            .py(4.)
             .rounded(6.)
             .text_xs()
             .medium()
