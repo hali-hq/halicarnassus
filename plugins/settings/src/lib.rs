@@ -5,7 +5,15 @@
 //! sessions): app settings no other plugin owns. Under Prompt cache it mounts
 //! `hal.idle-compact`'s panel, which is about Claude's cache too.
 //!
-//! Open it at a section with `hal_sdk::open_settings(Some("<plugin>/<panel>"))`.
+//! Sections can be grouped: a section joins another as one of its tabs by
+//! mounting itself there (`host::extend` with `hal_sdk::settings_subsection`).
+//! The list on the left then shows the group, and the group shows its
+//! subsections as tabs above the panel. This plugin adds the Providers group
+//! (`hal_sdk::SETTINGS_PROVIDERS`), which Claude joins; other agent providers
+//! join it the same way.
+//!
+//! Open it at a section with `hal_sdk::open_settings(Some("<plugin>/<panel>"))`;
+//! a subsection opens in its group, at its tab.
 //!
 //! The search box finds sections by name and the settings they declare
 //! (`.setting(id, title, keywords)`); picking one opens its section with
@@ -18,6 +26,9 @@ use hal_sdk::*;
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 const SEARCH_INPUT: &str = "settings-search";
 const KEYBINDINGS: &str = "hal.settings/keybindings";
+/// Keys that move between a group's tabs (see `.key` in the manifest).
+const NEXT_TAB: &str = "next-tab";
+const PREVIOUS_TAB: &str = "previous-tab";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
@@ -39,6 +50,7 @@ struct Hit {
 /// Sections listed first, in this order; the rest follow in load order.
 const ORDER: &[&str] = &[
     "hal.themes/themes",
+    "hal.settings/providers",
     "hal.settings/claude",
     "hal.composer/settings",
     "hal.terminal/settings",
@@ -78,6 +90,7 @@ impl Plugin for Settings {
         manifest("hal.settings", "Settings")
             .description("Settings, with sections any plugin can add")
             .window("settings", "Settings", WindowSize::Dialog)
+            .settings("providers", "Providers", "bot")
             .settings("claude", "Claude", "sparkle")
             .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
@@ -91,6 +104,8 @@ impl Plugin for Settings {
             .settings("keybindings", "Keybindings", "command")
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
+            .key(NEXT_TAB, "Settings: Next tab in a group", &["ctrl-tab"])
+            .key(PREVIOUS_TAB, "Settings: Previous tab in a group", &["ctrl-shift-tab"])
             .build()
     }
 
@@ -98,6 +113,7 @@ impl Plugin for Settings {
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, "claude", "Claude", "sparkle", 0)]);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -108,6 +124,8 @@ impl Plugin for Settings {
         match view.surface.as_str() {
             "claude" => self.claude_section(highlighted_setting(view).as_deref()),
             "keybindings" => self.kb.render(view),
+            // Shown only while no provider has joined it.
+            "providers" => div().p(18.).child(note("No agent provider adds settings.")),
             _ => self.frame(view),
         }
     }
@@ -135,7 +153,15 @@ impl Plugin for Settings {
                 }
                 return;
             }
-            UiEvent::InputKey((state, key)) if state.id == SEARCH_INPUT => {
+            // From the search box, or from the view itself (an empty id).
+            UiEvent::InputKey((state, key)) if state.id == SEARCH_INPUT || state.id.is_empty() => {
+                if let Some(forward) = tab_step(&key) {
+                    self.step_tab(forward);
+                    return;
+                }
+                if state.id.is_empty() {
+                    return;
+                }
                 match key.as_str() {
                     "up" => self.selected = self.selected.saturating_sub(1),
                     "down" => self.selected += 1,
@@ -200,11 +226,21 @@ impl Plugin for Settings {
 }
 
 impl Settings {
-    /// Every section, the known ones first.
-    fn sections() -> Vec<SettingsSection> {
-        let mut sections = host::settings_sections();
-        sections.sort_by_key(|s| ORDER.iter().position(|p| *p == s.panel).unwrap_or(ORDER.len()));
-        sections
+    /// Show the next (or previous) of the shown group's tabs, wrapping around.
+    fn step_tab(&mut self, forward: bool) {
+        // The tabs aren't on screen while search results are.
+        if !self.query.trim().is_empty() {
+            return;
+        }
+        let sections = Sections::load();
+        let Some(shown) = sections.shown(&self.section) else { return };
+        let tabs = sections.tabs(sections.top_of(shown));
+        let Some(at) = tabs.iter().position(|t| t.panel == shown.panel) else { return };
+        let len = tabs.len();
+        let Some(next) = tabs.get((if forward { at + 1 } else { at + len - 1 }) % len) else { return };
+        self.kb.cancel();
+        self.section = next.panel.clone();
+        self.highlight = None;
     }
 
     fn frame(&mut self, view: &ViewInfo) -> El {
@@ -219,11 +255,17 @@ impl Settings {
             self.query.clear();
             host::set_timer(30, "focus-search");
         }
-        let sections = Self::sections();
-        let current = sections.iter().find(|s| s.panel == self.section).or(sections.first()).cloned();
+        let tab_keys = [host::keys_for(NEXT_TAB), host::keys_for(PREVIOUS_TAB)].concat();
+        host::set_view_keys(&tab_keys);
+        let intercept: Vec<&str> = ["up", "down", "enter"].into_iter().chain(tab_keys.iter().map(String::as_str)).collect();
+        let sections = Sections::load();
+        // The section shown, the entry on the left it's under, and its tabs.
+        let current = sections.shown(&self.section);
+        let top = current.map(|c| sections.top_of(c));
+        let tabs = top.map(|t| sections.tabs(t)).unwrap_or_default();
         let searching = !self.query.trim().is_empty();
-        let nav = sections.iter().map(|s| {
-            let on = !searching && current.as_ref().is_some_and(|c| c.panel == s.panel);
+        let nav = sections.top().map(|s| {
+            let on = !searching && top.is_some_and(|t| t.panel == s.panel);
             div()
                 .flex_row()
                 .items_center()
@@ -242,15 +284,36 @@ impl Settings {
         let (title, body) = if searching {
             ("Search".to_owned(), self.results(&sections))
         } else {
-            let body = match &current {
+            let body = match current {
                 Some(s) => {
                     let props = props(&[("setting", self.highlight.as_deref().unwrap_or_default())]);
                     mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
                 }
                 None => div().p(18.).child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
             };
-            (current.as_ref().map(|s| s.title.clone()).unwrap_or_default(), body)
+            (top.map(|s| s.title.clone()).unwrap_or_default(), body)
         };
+        // A group's subsections, as tabs under its title.
+        let tab_strip = (!searching && !tabs.is_empty()).then(|| {
+            div().flex_row().flex_wrap().gap(4.).mt(10.).children(tabs.iter().map(|t| {
+                let on = current.is_some_and(|c| c.panel == t.panel);
+                let general = top.is_some_and(|g| g.panel == t.panel);
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(10.)
+                    .py(5.)
+                    .rounded(6.)
+                    .text_sm()
+                    .when(on, |d| d.bg("surface-hover").text_color("text"))
+                    .when(!on, |d| d.text_color("text-muted"))
+                    .hover(|d| d.text_color("text"))
+                    .on_click(action("section", &t.panel))
+                    .child(icon(&t.icon).size(13.).text_color(if on { "accent" } else { "text-faint" }))
+                    .child(text(if general { "General".to_owned() } else { t.title.clone() }))
+            }))
+        });
         // The host draws the window around this (a dialog: card, title, ✕).
         div()
             .size_full()
@@ -283,7 +346,7 @@ impl Settings {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     text_input(SEARCH_INPUT, "Search settings")
-                                        .intercept(&["up", "down", "enter"])
+                                        .intercept(&intercept)
                                         .max_lines(1),
                                 ),
                             ),
@@ -296,29 +359,43 @@ impl Settings {
                     .min_w_0()
                     .h_full()
                     .flex_col()
-                    .child(div().flex_none().px(18.).pt(16.).pb(12.).child(text(title).text_base().semibold()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(18.)
+                            .pt(16.)
+                            .pb(12.)
+                            .child(text(title).text_base().semibold())
+                            .when_some(tab_strip, El::child),
+                    )
                     .child(div().flex_1().min_h_0().border_t(1.).border_color("border").child(body)),
             )
     }
 
     /// What matches the search: sections by name (and their plugin's), and
     /// the settings they declare by title and keywords. Best first.
-    fn hits(&self, sections: &[SettingsSection]) -> Vec<Hit> {
+    fn hits(&self, sections: &Sections) -> Vec<Hit> {
         let query = self.query.trim();
         let mut hits: Vec<(i32, Hit)> = Vec::new();
-        for s in sections {
-            if let Some(score) = match_score(query, &s.title, &s.plugin_name) {
-                hits.push((score + 1, Hit { panel: s.panel.clone(), setting: None, title: s.title.clone(), detail: "Section".into(), icon: s.icon.clone() }));
+        for s in &sections.all {
+            // A subsection is found by its group's name too, and says where it is.
+            let group = sections.group_of(s).map(|g| g.title.as_str());
+            let (detail, path) = match group {
+                Some(g) => (g.to_owned(), format!("{g} › {}", s.title)),
+                None => ("Section".to_owned(), s.title.clone()),
+            };
+            if let Some(score) = match_score(query, &s.title, &format!("{} {}", s.plugin_name, group.unwrap_or_default())) {
+                hits.push((score + 1, Hit { panel: s.panel.clone(), setting: None, title: s.title.clone(), detail, icon: s.icon.clone() }));
             }
             for item in &s.items {
-                if let Some(score) = match_score(query, &item.title, &format!("{} {}", item.keywords, s.title)) {
+                if let Some(score) = match_score(query, &item.title, &format!("{} {path}", item.keywords)) {
                     hits.push((
                         score,
                         Hit {
                             panel: s.panel.clone(),
                             setting: Some(item.id.clone()),
                             title: item.title.clone(),
-                            detail: s.title.clone(),
+                            detail: path.clone(),
                             icon: s.icon.clone(),
                         },
                     ));
@@ -326,7 +403,7 @@ impl Settings {
             }
         }
         // Shortcuts too: opening one shows it in Keybindings.
-        let keybindings = sections.iter().find(|s| s.panel == KEYBINDINGS);
+        let keybindings = sections.get(KEYBINDINGS);
         if let Some(section) = keybindings {
             for b in host::keybindings() {
                 let keys: Vec<String> = b.keys.iter().map(|k| util::pretty_keys(k)).collect();
@@ -348,7 +425,7 @@ impl Settings {
         hits.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect()
     }
 
-    fn results(&mut self, sections: &[SettingsSection]) -> El {
+    fn results(&mut self, sections: &Sections) -> El {
         let hits = self.hits(sections);
         self.selected = self.selected.min(hits.len().saturating_sub(1));
         if hits.is_empty() {
@@ -374,7 +451,7 @@ impl Settings {
 
     /// Open the section a hit belongs to, at its setting.
     fn pick(&mut self, ix: usize) {
-        let Some(hit) = self.hits(&Self::sections()).into_iter().nth(ix) else { return };
+        let Some(hit) = self.hits(&Sections::load()).into_iter().nth(ix) else { return };
         self.kb.cancel();
         self.section = hit.panel;
         self.highlight = hit.setting;
@@ -485,6 +562,102 @@ impl Settings {
     }
 }
 
+/// Settings' sections, and which of them are tabs in a group.
+struct Sections {
+    /// Every section, the known ones first. A subsection has the title and
+    /// icon it joined its group with.
+    all: Vec<SettingsSection>,
+    /// (group, subsection) panels, each group's in the order they joined in.
+    subs: Vec<(String, String)>,
+}
+
+impl Sections {
+    fn load() -> Self {
+        let mut all = host::settings_sections();
+        all.sort_by_key(|s| ORDER.iter().position(|p| *p == s.panel).unwrap_or(ORDER.len()));
+        let joined = all.iter().flat_map(|g| host::extensions(&g.panel).into_iter().map(|x| (g.panel.clone(), x))).collect();
+        Self::group(all, joined)
+    }
+
+    /// Nest the sections that joined another (`joined`: each group's panel
+    /// and what joined it, in order). One level only: a group stays on the
+    /// left even if it joined another, and a section that joined two groups
+    /// goes in the first.
+    fn group(mut all: Vec<SettingsSection>, joined: Vec<(String, ExtensionRef)>) -> Self {
+        let mut subs: Vec<(String, ExtensionRef)> = Vec::new();
+        for (group, x) in joined {
+            let known = all.iter().any(|s| s.panel == x.panel);
+            if known && x.panel != group && !subs.iter().any(|(_, s)| s.panel == x.panel) {
+                subs.push((group, x));
+            }
+        }
+        let groups: Vec<String> = subs.iter().map(|(g, _)| g.clone()).collect();
+        subs.retain(|(_, x)| !groups.contains(&x.panel));
+        for (_, x) in &subs {
+            if let Some(s) = all.iter_mut().find(|s| s.panel == x.panel) {
+                s.title.clone_from(&x.title);
+                if !x.icon.is_empty() {
+                    s.icon.clone_from(&x.icon);
+                }
+            }
+        }
+        Self { all, subs: subs.into_iter().map(|(g, x)| (g, x.panel)).collect() }
+    }
+
+    fn get(&self, panel: &str) -> Option<&SettingsSection> {
+        self.all.iter().find(|s| s.panel == panel)
+    }
+
+    /// The group `s` is a tab of, if any.
+    fn group_of(&self, s: &SettingsSection) -> Option<&SettingsSection> {
+        self.subs.iter().find(|(_, sub)| *sub == s.panel).and_then(|(g, _)| self.get(g))
+    }
+
+    /// The entry on the left `s` is under: its group, or itself.
+    fn top_of<'a>(&'a self, s: &'a SettingsSection) -> &'a SettingsSection {
+        self.group_of(s).unwrap_or(s)
+    }
+
+    /// The entries on the left: every section that isn't a tab in a group.
+    fn top(&self) -> impl Iterator<Item = &SettingsSection> {
+        self.all.iter().filter(|s| self.group_of(s).is_none())
+    }
+
+    /// A group's tabs: its own panel first ("General") if it declares
+    /// settings of its own, then its subsections. Empty if it isn't a group.
+    fn tabs<'a>(&'a self, group: &'a SettingsSection) -> Vec<&'a SettingsSection> {
+        let subs: Vec<&SettingsSection> =
+            self.subs.iter().filter(|(g, _)| *g == group.panel).filter_map(|(_, s)| self.get(s)).collect();
+        if subs.is_empty() || group.items.is_empty() {
+            return subs;
+        }
+        std::iter::once(group).chain(subs).collect()
+    }
+
+    /// The section to show when `panel` is picked: it (else the first entry
+    /// on the left), or for a group that isn't one of its own tabs, its first.
+    fn shown(&self, panel: &str) -> Option<&SettingsSection> {
+        let picked = self.get(panel).or_else(|| self.top().next())?;
+        let tabs = self.tabs(picked);
+        match tabs.first() {
+            Some(first) if !tabs.iter().any(|t| t.panel == picked.panel) => Some(first),
+            _ => Some(picked),
+        }
+    }
+}
+
+/// Whether a keystroke moves forward (or back) along a group's tabs, if it's
+/// one of their keys.
+fn tab_step(key: &str) -> Option<bool> {
+    if host::keys_for(NEXT_TAB).iter().any(|k| k == key) {
+        Some(true)
+    } else if host::keys_for(PREVIOUS_TAB).iter().any(|k| k == key) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// How well `query` matches: every word in it must start a word of `title`
 /// or `more` (else appear inside one). Words found in the title count most.
 /// `None`: no match.
@@ -543,7 +716,79 @@ export_plugin!(Settings);
 
 #[cfg(test)]
 mod tests {
-    use super::match_score;
+    use super::{match_score, Sections};
+    use hal_sdk::{ExtensionRef, SettingsItem, SettingsSection};
+
+    fn section(panel: &str, items: usize) -> SettingsSection {
+        SettingsSection {
+            panel: panel.into(),
+            title: panel.into(),
+            icon: "puzzle".into(),
+            plugin_name: String::new(),
+            items: (0..items)
+                .map(|i| SettingsItem { id: i.to_string(), title: String::new(), keywords: String::new() })
+                .collect(),
+        }
+    }
+
+    fn joined(group: &str, panel: &str, title: &str) -> (String, ExtensionRef) {
+        let x = ExtensionRef {
+            plugin: String::new(),
+            plugin_name: String::new(),
+            panel: panel.into(),
+            title: title.into(),
+            icon: String::new(),
+            summary: String::new(),
+            order: 0,
+        };
+        (group.into(), x)
+    }
+
+    fn panels(list: Vec<&SettingsSection>) -> Vec<&str> {
+        list.into_iter().map(|s| s.panel.as_str()).collect()
+    }
+
+    #[test]
+    fn subsections_leave_the_list_for_their_groups_tabs() {
+        let all = vec![section("p", 0), section("claude", 2), section("codex", 1), section("theme", 1)];
+        let s = Sections::group(all, vec![joined("p", "claude", "Claude"), joined("p", "codex", "Codex")]);
+        assert_eq!(panels(s.top().collect()), ["p", "theme"]);
+        let p = s.get("p").unwrap();
+        // No settings of its own: no General tab, and picking it shows the first.
+        assert_eq!(panels(s.tabs(p)), ["claude", "codex"]);
+        assert_eq!(s.shown("p").unwrap().panel, "claude");
+        assert_eq!(s.shown("codex").unwrap().panel, "codex");
+        assert_eq!(s.top_of(s.get("codex").unwrap()).panel, "p");
+        assert_eq!(s.get("claude").unwrap().title, "Claude");
+        assert!(s.tabs(s.get("theme").unwrap()).is_empty());
+        assert_eq!(s.shown("gone").unwrap().panel, "claude");
+    }
+
+    #[test]
+    fn a_group_with_settings_of_its_own_shows_them_first() {
+        let s = Sections::group(vec![section("p", 1), section("claude", 1)], vec![joined("p", "claude", "Claude")]);
+        assert_eq!(panels(s.tabs(s.get("p").unwrap())), ["p", "claude"]);
+        assert_eq!(s.shown("p").unwrap().panel, "p");
+    }
+
+    #[test]
+    fn one_level_and_known_sections_only() {
+        let all = vec![section("a", 0), section("b", 0), section("c", 0)];
+        let s = Sections::group(
+            all,
+            vec![
+                joined("a", "b", "B"),
+                joined("b", "c", "C"),
+                joined("a", "a", "self"),
+                joined("a", "missing", "M"),
+                joined("c", "b", "again"),
+            ],
+        );
+        // b has a tab of its own, so it stays on the left; c is b's.
+        assert_eq!(panels(s.top().collect()), ["a", "b"]);
+        assert!(s.tabs(s.get("a").unwrap()).is_empty());
+        assert_eq!(panels(s.tabs(s.get("b").unwrap())), ["c"]);
+    }
 
     #[test]
     fn matches_whole_words_title_first() {
