@@ -51,9 +51,10 @@ use objc2_foundation::{
     NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationType, WKSnapshotConfiguration, WKUIDelegate, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKOpenPanelParameters,
+    WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWindowFeatures,
 };
 
 use crate::plugins::runtime::{t, wit::hal::plugin::host::WebviewInfo};
@@ -80,6 +81,42 @@ enum Event {
     External(String),
     /// A snapshot for a covered page arrived.
     Snapshot(u32, Arc<RenderImage>),
+    /// A page wants files (`<input type=file>`): ask which.
+    PickFiles {
+        multiple: bool,
+        directories: bool,
+        reply: FilesReply,
+    },
+}
+
+/// WebKit's completion handler for an open panel. It's called exactly once:
+/// with the files picked by [`FilesReply::answer`], or with none (cancelled)
+/// when it's dropped unanswered, so a page is never left waiting.
+struct FilesReply(Option<RcBlock<dyn Fn(*mut NSArray<NSURL>)>>);
+
+impl FilesReply {
+    fn answer(mut self, paths: &[std::path::PathBuf]) {
+        let Some(done) = self.0.take() else { return };
+        if paths.is_empty() {
+            done.call((std::ptr::null_mut(),));
+            return;
+        }
+        let urls: Vec<Retained<NSURL>> = paths
+            .iter()
+            .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
+            .collect();
+        let urls = NSArray::from_retained_slice(&urls);
+        // WebKit takes what it needs from the array during the call.
+        done.call((Retained::as_ptr(&urls).cast_mut(),));
+    }
+}
+
+impl Drop for FilesReply {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done.call((std::ptr::null_mut(),));
+        }
+    }
 }
 
 struct DelegateIvars {
@@ -151,6 +188,22 @@ define_class!(
                 send(Event::NewWindow(self.ivars().handle, url));
             }
             None
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            // SAFETY: plain getters on live parameters, on the main thread.
+            let (multiple, directories) =
+                unsafe { (parameters.allowsMultipleSelection(), parameters.allowsDirectories()) };
+            // Answered once the user has picked; if the event goes nowhere
+            // (the app is shutting down), dropping it answers "none".
+            send(Event::PickFiles { multiple, directories, reply: FilesReply(Some(done.copy())) });
         }
     }
 
@@ -421,6 +474,11 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 }
             }
             Event::External(url) => cx.open_url(&url),
+            Event::PickFiles {
+                multiple,
+                directories,
+                reply,
+            } => pick_files(multiple, directories, reply, cx),
             Event::Snapshot(handle, image) => {
                 PAGES.with_borrow_mut(|pages| {
                     if let Some(page) = pages.get_mut(&handle) {
@@ -444,6 +502,28 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     for (plugin, action) in targets {
         crate::plugins::registry::dispatch(&plugin, None, t::UiEvent::Action(action), cx);
     }
+}
+
+/// Ask which files (or folders: `<input webkitdirectory>`) to give a page.
+fn pick_files(multiple: bool, directories: bool, reply: FilesReply, cx: &mut App) {
+    let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: !directories,
+        directories,
+        multiple,
+        prompt: Some("Choose".into()),
+    });
+    cx.spawn(async move |_| {
+        let paths = match picked.await {
+            Ok(Ok(Some(paths))) => paths,
+            Ok(Err(err)) => {
+                eprintln!("[webview] couldn't ask for files: {err:#}");
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        reply.answer(&paths);
+    })
+    .detach();
 }
 
 /// One profile per app data folder, kept by WebKit: test instances
