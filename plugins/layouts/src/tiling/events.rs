@@ -220,7 +220,7 @@ impl Tiling {
                 false
             }
             ("tile-show", Some(id)) if !rest.is_empty() => self.show_in(id, rest),
-            ("tile-new-thread", Some(id)) => self.new_thread_in(id, Some(rest).filter(|r| !r.is_empty())),
+            ("tile-new-thread", Some(id)) => self.new_thread_in(id),
             ("tab-go", Some(id)) => rest.parse().is_ok_and(|ix| self.show_tab(id, ix)),
             ("tab-close", Some(id)) => rest.parse().is_ok_and(|ix| self.close_tab(id, ix)),
             ("tab-new", Some(id)) => self.new_tab_in(id),

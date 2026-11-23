@@ -428,9 +428,6 @@ pub struct Tiling {
     query: Option<(u32, String)>,
     /// The highlighted entry in that picker.
     picked: usize,
-    /// The project that picker's "New thread" goes to, picked with Tab
-    /// (a path; else the usual one, see `picker::NewIn`).
-    new_project: Option<String>,
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
@@ -514,7 +511,6 @@ impl Tiling {
             confirm_close: None,
             query: None,
             picked: 0,
-            new_project: None,
             awaiting_thread: None,
             ghost: None,
             ghost_shows: String::new(),
