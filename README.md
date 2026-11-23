@@ -32,6 +32,7 @@ and watch the window update while you keep working.
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.idle-compact  /compact idle threads before their cache expires       │
+│  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```

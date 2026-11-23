@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "task-manager"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "terminal"
 version = "0.1.0"
 dependencies = [

@@ -22,6 +22,7 @@ mod store;
 mod textfiles;
 mod thread;
 mod ui;
+mod usage;
 
 use std::path::PathBuf;
 

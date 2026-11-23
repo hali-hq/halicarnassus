@@ -6,13 +6,13 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
 use gpui::App;
 use wasmtime::{
-    Config, Engine, Store,
+    Config, Engine, ResourceLimiter, Store,
     component::{Component, HasSelf, Linker, ResourceTable},
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
@@ -206,6 +206,39 @@ pub struct HostState {
     /// right after it's instantiated. Trust decisions use this rather than
     /// the manifest id, which any plugin can copy.
     pub source: Option<(super::registry::Origin, String)>,
+    /// What this instance has cost so far (the task manager shows it).
+    pub usage: Usage,
+}
+
+/// What one plugin instance has cost: its WebAssembly memory and the time
+/// spent in calls into it. Kept in the store, which tells it about every
+/// memory as it's made and grown.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    /// Bytes of linear memory, summed over the instance's memories. Memory
+    /// never shrinks, so this is also its peak.
+    pub memory: u64,
+    /// Time spent in calls into it (host functions it called included).
+    pub cpu: Duration,
+    pub calls: u64,
+}
+
+impl ResourceLimiter for Usage {
+    fn memory_growing(&mut self, current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+        // Both are multiples of the 64 KiB page size and fit in `usize`.
+        self.memory += desired.saturating_sub(current) as u64;
+        Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        // Counted in `memory_growing` already; growth failing is rare enough
+        // (out of address space) not to undo it.
+        Ok(())
+    }
+
+    fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
 }
 
 impl WasiView for HostState {
@@ -313,8 +346,10 @@ impl Runtime {
                 kv_dirty: false,
                 capabilities: Vec::new(),
                 source: None,
+                usage: Usage::default(),
             },
         );
+        store.limiter(|state| &mut state.usage);
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
         let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker)?;
@@ -349,6 +384,10 @@ impl Instance {
         self.poisoned.as_deref()
     }
 
+    pub fn usage(&self) -> Usage {
+        self.store.data().usage
+    }
+
     /// Scripted tests (`HAL_CRASH`): act as if the plugin had trapped.
     pub fn dev_poison(&mut self) {
         self.poisoned = Some("Simulated crash (HAL_CRASH)".into());
@@ -378,8 +417,12 @@ impl Instance {
         }
         self.store.data_mut().app = AppPtr(cx as *mut App);
         self.store.set_epoch_deadline(ticks);
+        let started = Instant::now();
         let result = f(&self.bindings, &mut self.store);
-        self.store.data_mut().app = AppPtr(std::ptr::null_mut());
+        let state = self.store.data_mut();
+        state.app = AppPtr(std::ptr::null_mut());
+        state.usage.cpu += started.elapsed();
+        state.usage.calls += 1;
         result.map_err(|err| {
             let message = describe_trap(&err, &self.store.data().stderr);
             self.poisoned = Some(message.clone());

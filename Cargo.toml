@@ -72,6 +72,8 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKUIDelegate", "WKWebsiteDataStore", "WKSnapshotConfiguration", "WKFrameInfo", "WKWindowFeatures", "WKPreferences", "WKFindConfiguration", "WKFindResult", "objc2-app-kit", "objc2-core-foundation", "block2"] }
 block2 = "0.6"
 raw-window-handle = "0.6"
+# Splitting the app's memory up by VM region for the task manager (`src/usage.rs`).
+mach2 = "0.6"
 
 [features]
 default = ["window-capture"]
