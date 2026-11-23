@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-nw97"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795404064,
+      "by": "Paulius Imbrasas",
+      "text": "Provider plugins are in the contract: agent-provider capability, agent-provide/agent-emit, agent.start/command/stop through call, providers()/thread-provider(), qualified model values, sdk::agent with shared JSON fixtures, plugin processes in the leftover list, composer groups models by provider. Merged to main in 012f3f6. Tested end to end with a throwaway provider plugin.",
+      "thread": "Implement task T-38xc"
+    }
+  ],
   "created": 1795401639,
   "description": "Phase 2 of T-38xc (docs/design/agent-providers.md). `agent-provider` capability, reserved `agent.*` calls through the `call` export, new import `agent-emit` (JSON events + consumed offset), `providers()`, `thread-provider()`, qualified model values (`codex:…`), leftover cleanup for plugin processes, SDK helpers (`sdk::agent`). Additive only.",
   "id": "T-8pmq",
@@ -11,7 +18,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Providers 2: provider plugins in the contract",
-  "updated": 1795401639
+  "updated": 1795404064
 }
