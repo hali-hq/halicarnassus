@@ -88,6 +88,96 @@ impl Inline {
     fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
     }
+
+    /// Turn bare web addresses in the text into links, as GitHub does.
+    /// CommonMark only links `<https://…>`, but Claude writes them bare.
+    /// Code and existing links are left alone. Runs once the text is
+    /// complete, because the parser can split one address over several text
+    /// events.
+    fn linkify(&mut self) {
+        // Runs of text that's neither code nor already a link.
+        let mut plain: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut at = 0;
+        for &(len, style) in &self.spans {
+            if !style.code && !style.link {
+                match plain.last_mut() {
+                    Some(run) if run.end == at => run.end += len,
+                    _ => plain.push(at..at + len),
+                }
+            }
+            at += len;
+        }
+        let found: Vec<_> = plain
+            .into_iter()
+            .flat_map(|run| bare_urls(&self.text[run.clone()]).into_iter().map(move |r| run.start + r.start..run.start + r.end))
+            .collect();
+        for range in found {
+            self.mark_link(range.clone());
+            let url = self.text[range.clone()].to_owned();
+            self.links.push(Link { range, url, title: String::new(), chip: false });
+        }
+        self.links.sort_by_key(|l| l.range.start);
+    }
+
+    /// Style `range` as a link, splitting the spans it starts or ends in.
+    fn mark_link(&mut self, range: std::ops::Range<usize>) {
+        let mut spans = Vec::with_capacity(self.spans.len() + 2);
+        let mut at = 0;
+        for &(len, style) in &self.spans {
+            let (start, end) = (at, at + len);
+            at = end;
+            let cuts = [start, range.start.clamp(start, end), range.end.clamp(start, end), end];
+            for pair in cuts.windows(2) {
+                if pair[1] > pair[0] {
+                    let inside = range.start <= pair[0] && pair[1] <= range.end;
+                    spans.push((pair[1] - pair[0], Style { link: style.link || inside, ..style }));
+                }
+            }
+        }
+        self.spans = spans;
+    }
+}
+
+/// Where bare `http://` and `https://` addresses are in `text`, following
+/// GitHub's autolink rules: an address starts at a word boundary and ends at
+/// whitespace or `<`, without the punctuation that ends a sentence after it
+/// or a `)` it didn't open.
+fn bare_urls(text: &str) -> Vec<std::ops::Range<usize>> {
+    // Same byte offsets as `text`. Every index below comes from `find`,
+    // `char_indices` or stepping over ASCII, so slices fall on characters.
+    let lower = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = lower[from..].find("http") {
+        let start = from + offset;
+        from = start + 4;
+        let after_word = text[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '/');
+        let scheme = ["https://", "http://"].into_iter().find(|s| lower[start..].starts_with(s));
+        let (Some(scheme), false) = (scheme, after_word) else {
+            continue;
+        };
+        let mut end = text[start..]
+            .char_indices()
+            .find(|&(_, c)| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`') || (!c.is_ascii() && !c.is_alphanumeric()))
+            .map_or(text.len(), |(i, _)| start + i);
+        loop {
+            let url = &text[start..end];
+            let trailing = match url.chars().next_back() {
+                Some('?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'') => true,
+                Some(')') => url.matches(')').count() > url.matches('(').count(),
+                _ => false,
+            };
+            if !trailing {
+                break;
+            }
+            end -= 1;
+        }
+        if text[start + scheme.len()..end].chars().any(|c| c.is_alphanumeric()) {
+            found.push(start..end);
+            from = end;
+        }
+    }
+    found
 }
 
 enum Container {
@@ -132,9 +222,10 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
 
     // Flush pending inline text as a paragraph (or heading).
     fn flush(stack: &mut [Container], inline: &mut Option<Inline>, heading: &mut Option<u8>) {
-        if let Some(text) = inline.take()
+        if let Some(mut text) = inline.take()
             && !text.is_blank()
         {
+            text.linkify();
             let block = match heading.take() {
                 Some(level) => Block::Heading(level, text),
                 None => Block::Paragraph(text),
@@ -260,7 +351,8 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     }
                 }
                 TagEnd::TableCell => {
-                    if let (Some(t), Some(cell)) = (&mut table, inline.take()) {
+                    if let (Some(t), Some(mut cell)) = (&mut table, inline.take()) {
+                        cell.linkify();
                         if t.in_head {
                             t.header.push(cell);
                         } else if let Some(row) = t.rows.last_mut() {
@@ -603,10 +695,10 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
                 None => cx.open_url(url),
             },
             // Web links open in the app's browser, if a plugin shows
-            // them; ⌥-click opens them in the default browser.
+            // them; ⌘-click (or ⌥-click) opens them in the default browser.
             Some(url)
                 if is_web(url)
-                    && !window.modifiers().alt
+                    && !(window.modifiers().platform || window.modifiers().alt)
                     && crate::plugins::registry::resolve_reference(url, cx).is_ok() =>
             {
                 crate::plugins::registry::open_link(url, cx)
@@ -774,6 +866,62 @@ mod tests {
         let Block::Paragraph(p) = &blocks[0] else { panic!() };
         assert_eq!(p.links.len(), 1);
         assert_eq!(&p.text[p.links[0].range.clone()], "docs");
+    }
+
+    /// Each link's text and URL in `p`, and whether its text is styled as one.
+    fn links(p: &Inline) -> Vec<(&str, &str, bool)> {
+        p.links
+            .iter()
+            .map(|l| {
+                let mut at = 0;
+                let styled = p.spans.iter().all(|&(len, style)| {
+                    let inside = l.range.start <= at && at + len <= l.range.end;
+                    let overlaps = at < l.range.end && l.range.start < at + len;
+                    at += len;
+                    !overlaps || (inside && style.link)
+                });
+                (&p.text[l.range.clone()], l.url.as_str(), styled)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bare_urls_are_links() {
+        let blocks = parse_plain(
+            "It's at http://web.x.localhost:1355 and its API is at **HTTPS://api.x/a_b?c=1**.\n\n\
+             See [docs](https://d.e) (or https://w.org/A_(b)), `https://code.x`, nothttps://no, https:// and https://x.y/end",
+        );
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        assert_eq!(
+            links(p),
+            [
+                ("http://web.x.localhost:1355", "http://web.x.localhost:1355", true),
+                ("HTTPS://api.x/a_b?c=1", "HTTPS://api.x/a_b?c=1", true),
+            ]
+        );
+        assert!(p.spans.iter().any(|&(_, s)| s.link && s.bold));
+        let Block::Paragraph(p) = &blocks[1] else { panic!() };
+        assert_eq!(
+            links(p),
+            [
+                ("docs", "https://d.e", true),
+                ("https://w.org/A_(b)", "https://w.org/A_(b)", true),
+                ("https://x.y/end", "https://x.y/end", true),
+            ]
+        );
+        let text = "見て🙂https://a.b/é。次 https://c.d—e";
+        let urls: Vec<&str> = bare_urls(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(urls, ["https://a.b/é", "https://c.d"]);
+    }
+
+    #[test]
+    fn bare_urls_in_lists_and_tables_are_links() {
+        let blocks = parse_plain("- at https://a.b.\n\n| u |\n|---|\n| https://c.d |\n");
+        let Block::List { items, .. } = &blocks[0] else { panic!() };
+        let Block::Paragraph(p) = &items[0][0] else { panic!() };
+        assert_eq!(links(p), [("https://a.b", "https://a.b", true)]);
+        let Block::Table { rows, .. } = &blocks[1] else { panic!() };
+        assert_eq!(links(&rows[0][0]), [("https://c.d", "https://c.d", true)]);
     }
 
     #[test]
