@@ -16248,6 +16248,11 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Replace your entries in the catalog of things a pane can show, e.g.
             /// one per terminal or open file. Publish again whenever they change.
+            /// An entry `<kind>:new` (titled "New terminal", say) is a launcher: a
+            /// new pane's picker lists it beside "New thread". When a pane is asked
+            /// to show it, your viewer starts the new thing and has the layout show
+            /// that instead (`call-plugin("hal.layouts", "show-instead", [launcher,
+            /// new reference])`); the layout keeps no history of the launcher.
             #[allow(async_fn_in_trait)]
             pub fn publish_catalog(entries: &[CatalogEntry]) -> () {
                 unsafe {

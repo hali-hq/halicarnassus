@@ -580,7 +580,10 @@ Rules:
   `host::open(ref, placement)` asks the layout to show one; `host::close(ref)` takes it away;
   `hal_sdk::shown(ref)` says whether it's on screen. A panel that shows a kind of reference
   declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
-  `host::publish_catalog` lists things a pane can show (one entry per open item).
+  `host::publish_catalog` lists things a pane can show (one entry per open item). An entry
+  `<kind>:new` ("New terminal") is a launcher in a new pane's picker: your viewer, asked to
+  show it, starts the new thing and calls `hal.layouts`' `show-instead [launcher, new ref]`
+  (`hal.terminal` and `hal.browser` do this).
   `host::views()`/`focused_view()` say what's on screen and where focus is (with
   `HostEvent::ViewsChanged`/`FocusChanged`). Pane tabs behind others and workspaces in
   other window tabs aren't on screen: `host::offscreen()` lists what they show (a layout

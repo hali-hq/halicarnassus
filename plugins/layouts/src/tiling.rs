@@ -214,9 +214,8 @@ impl Pane {
         }
         let old = std::mem::replace(&mut self.show, reference.to_owned());
         // An empty pane, one standing for the active thread, or a launcher
-        // (the browser's `about:new`, which swaps itself for a new page)
-        // isn't a place.
-        if !old.is_empty() && old != "thread:" && old != "about:new" {
+        // (`<kind>:new`, which swaps itself for the new thing) isn't a place.
+        if !old.is_empty() && old != "thread:" && !is_launcher(&old) {
             self.back.retain(|r| *r != old);
             self.back.push(old);
             if self.back.len() > MAX_HISTORY {
@@ -2610,6 +2609,7 @@ impl Tiling {
         let catalog = host::catalog();
         let recent = host::recent();
         let active = active_ref();
+        let catalog = with_files(catalog, self.query_for(pane));
         let rows = picker_items(&catalog, self.query_for(pane), &recent, active.as_deref());
         match key {
             "up" | "down" => {
@@ -3043,7 +3043,8 @@ impl Tiling {
     fn picker(&self, pane: &Pane, cx: &Ctx, fill: bool) -> El {
         let id = pane.id;
         let query = self.query_for(id);
-        let rows = picker_items(&cx.catalog, query, cx.recent(), cx.active());
+        let catalog = with_files(cx.catalog.clone(), query);
+        let rows = picker_items(&catalog, query, cx.recent(), cx.active());
         let searching = !query.trim().is_empty();
         let mut list = div()
             .id(picker_list_id(id))
@@ -3473,7 +3474,8 @@ enum Pick<'a> {
 /// Where a row is listed when nothing's typed, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
-    /// "New thread", above everything (no heading).
+    /// "New thread" and the plugins' launchers ("New web page"), above
+    /// everything (no heading).
     Actions,
     Recent,
     Panels,
@@ -3504,6 +3506,63 @@ struct PickRow<'a> {
 const SHOWN_CONVERSATIONS: usize = 30;
 
 /// The active thread's reference, which pickers list first.
+/// A launcher: a catalog entry `<kind>:new` ("New web page", "New
+/// terminal"). The plugin that shows its kind swaps a pane asked to show it
+/// for the new thing (`show-instead`), so it's never a place of its own.
+pub fn is_launcher(reference: &str) -> bool {
+    Ref::parse(reference).is_some_and(|r| r.id == "new")
+}
+
+/// How many of the project's files a search lists.
+const SHOWN_FILES: u32 = 12;
+
+thread_local! {
+    /// The last file search: (folder, query) and what it found. The layout
+    /// renders often (on every change anywhere), the query rarely changes.
+    static FILE_SEARCH: std::cell::RefCell<Option<((String, String), Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `catalog`, and while something is typed, the files of the active
+/// thread's project that match it (not already in the catalog), so a pane
+/// can open any file, not just the open ones.
+fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
+    let query = query.trim();
+    let Some(cwd) = (!query.is_empty()).then(host::active_thread).flatten().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+    else {
+        return catalog;
+    };
+    let key = (cwd.clone(), query.to_owned());
+    let found = FILE_SEARCH.with_borrow_mut(|last| match last {
+        Some((k, found)) if *k == key => found.clone(),
+        _ => {
+            let found = host::search_files(&cwd, query, SHOWN_FILES);
+            *last = Some((key, found.clone()));
+            found
+        }
+    });
+    for path in found {
+        let abs = format!("{}/{path}", cwd.trim_end_matches('/'));
+        let reference = Ref::file(abs).as_string();
+        if catalog.iter().any(|i| i.entry.reference == reference) {
+            continue;
+        }
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        catalog.push(CatalogItem {
+            plugin: "hal".into(),
+            entry: CatalogEntry {
+                reference,
+                title: name.to_owned(),
+                icon: Some("file".into()),
+                detail: Some(dir.to_owned()),
+                busy: false,
+                status: None,
+            },
+        });
+    }
+    catalog
+}
+
 fn active_ref() -> Option<String> {
     host::active_thread().map(|t| Ref::thread(t).as_string())
 }
@@ -3522,6 +3581,13 @@ fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, recent: &[String], 
     let query = query.trim();
     if query.is_empty() {
         let mut out = vec![PickRow { pick: Pick::NewThread, section: Section::Actions }];
+        out.extend(
+            usable
+                .clone()
+                .filter(|i| is_launcher(&i.entry.reference))
+                .map(|i| PickRow { pick: Pick::Item(i), section: Section::Actions }),
+        );
+        let usable = usable.filter(|i| !is_launcher(&i.entry.reference));
         let mut ranked: Vec<(usize, &CatalogItem)> = usable.clone().filter_map(|i| Some((rank(i)?, i))).collect();
         ranked.sort_by_key(|(r, _)| *r);
         let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
@@ -3562,11 +3628,12 @@ fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, recent: &[String], 
 
 /// Which section an item goes in when it isn't recent.
 fn section_of(item: &CatalogItem) -> Section {
+    if is_launcher(&item.entry.reference) {
+        return Section::Actions;
+    }
     match Ref::parse(&item.entry.reference).map(|r| r.kind).as_deref() {
         Some(Ref::THREAD) => Section::Conversations,
         Some(Ref::PANEL) => Section::Panels,
-        // A launcher (the browser's `about:new`) opens something new, like a panel.
-        Some("about") if item.entry.reference == "about:new" => Section::Panels,
         _ => Section::Open,
     }
 }
@@ -4937,6 +5004,27 @@ mod tests {
         assert_eq!(refs(&picker_items(&catalog, "zsh", &recent, None))[..2], ["terminal:term-2", "terminal:term-1"]);
         assert_eq!(refs(&picker_items(&catalog, "new thr", &recent, None))[0], "new");
         assert!(picker_items(&catalog, "composer", &recent, None).is_empty());
+    }
+
+    #[test]
+    fn launchers_follow_new_thread_and_are_never_places() {
+        let catalog = vec![
+            item("thread:t1", "Thread 1"),
+            item("terminal:term-1", "zsh"),
+            item("terminal:new", "New terminal"),
+            item("about:new", "New web page"),
+        ];
+        // Even if one was visited, it's listed as a launcher, not as recent.
+        let recent: Vec<String> = ["about:new", "terminal:term-1"].map(String::from).into();
+        let rows = picker_items(&catalog, "", &recent, None);
+        assert_eq!(refs(&rows)[..4], ["new", "terminal:new", "about:new", "terminal:term-1"]);
+        assert!(rows[..3].iter().all(|r| r.section == Section::Actions));
+        assert_eq!(refs(&picker_items(&catalog, "web page", &recent, None))[0], "about:new");
+        // A pane that showed one has no history of it.
+        let mut pane = Pane::new(1, "about:new");
+        pane.navigate("about:blank#1");
+        assert!(pane.back.is_empty());
+        assert!(is_launcher("terminal:new") && !is_launcher("terminal:term-1") && !is_launcher("new"));
     }
 
     #[test]
