@@ -140,6 +140,14 @@ interface types {
         /// A click with ⌘ held: you get `ui-event::action` with this action
         /// instead of the node's `click` action.
         cmd-click,
+        /// On a `markdown` node: its links that aren't web pages (`http:`,
+        /// `https:`) or the app's own references (`thread:`, `file:/…`) come
+        /// back to you as `ui-event::action` with this action followed by
+        /// the link's URL (`action` "link:" and `mention:task:T-k3f9` give
+        /// "link:mention:task:T-k3f9"), rather than opening outside the app.
+        /// They're drawn as chips, like the app's references. Open the ones
+        /// you don't handle with `host.open-url`.
+        link,
     }
 
     record handler {
@@ -228,6 +236,9 @@ interface types {
         detail: string,
         /// Drawn in place of the mention's text on its chip. Empty: the text.
         label: string,
+        /// Icon on its chip in sent messages and on its row in the popup,
+        /// e.g. one for the task's status. Empty: the source's `icon`.
+        icon: string,
         /// Sent to Claude after a message that mentions it, e.g. the task's
         /// description. Empty: nothing. `host.mentionables` leaves it out;
         /// read it with `host.mention-context`.
@@ -311,7 +322,11 @@ interface types {
         container,
         text(text-spec),
         /// GitHub-flavored markdown, rendered natively (selectable, code blocks
-        /// with copy buttons, links).
+        /// with copy buttons, links). A link's title (`[a](url "Title")`)
+        /// shows when it's hovered. `![alt](icon:<name>)` draws a built-in
+        /// icon in the line, in the text's color (unknown names: the alt
+        /// text), so a link can read `[![](icon:check) Done](url)`. Clicks on
+        /// links open them; a `link` handler gets the ones the app doesn't.
         markdown(string),
         /// A built-in icon by name (see the docs for the list).
         icon(string),
@@ -609,6 +624,10 @@ interface types {
         /// A notification was sent, replaced, withdrawn or dismissed: read
         /// them with `notifications`.
         notifications-changed,
+        /// A plugin offered different things to `@`-mention
+        /// (`set-mentionables`): re-read them with `mentionables` if you
+        /// draw them (chips for the mentions in sent messages, say).
+        mentionables-changed,
     }
 
     /// See `host-event::thread-input`.

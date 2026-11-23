@@ -28,7 +28,7 @@ use crate::ui::{
     icons::{self, Icon},
     markdown,
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
-    spinner, text_input, theme,
+    Tooltip, spinner, text_input, theme,
 };
 
 /// `scroll-to-child` requests waiting for their box to draw:
@@ -412,7 +412,24 @@ impl PluginView {
             }
             t::NodeKind::Markdown(source) => {
                 let id = format!("md-{}-{ix}", self.view_id);
-                el = el.child(markdown::render(id, source, sel));
+                let on_link = node.on.iter().find(|h| h.event == t::EventKind::Link).map(|h| {
+                    let prefix = h.action.clone();
+                    let view = cx.entity().downgrade();
+                    let on_link: markdown::LinkHandler = Rc::new(move |url, window, cx| {
+                        let action = format!("{prefix}{url}");
+                        let modifiers = modifier_names(window.modifiers());
+                        // The view may be gone by the time the click lands.
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |this, cx| {
+                                cx.set_global(ClickModifiers(modifiers));
+                                this.fire(t::UiEvent::Action(action), cx);
+                                cx.set_global(ClickModifiers::default());
+                            });
+                        }
+                    });
+                    on_link
+                });
+                el = el.child(markdown::render(id, source, sel, on_link));
             }
             t::NodeKind::Image(path) => {
                 let fit = if node.style.iter().any(|s| matches!(s, t::Style::ObjectCover)) {
@@ -652,7 +669,8 @@ impl PluginView {
                 }
                 // Drops: handled together below, as one node can take both kinds.
                 // A ⌘-click next to a click: part of the click's handler above.
-                t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick => el,
+                // `link` is the markdown's (see `NodeKind::Markdown` above).
+                t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick | t::EventKind::Link => el,
             };
         }
         let targets = DropTargets {
@@ -1782,23 +1800,6 @@ fn normalize_sizes(sizes: &[f32], count: usize) -> Vec<f32> {
 }
 
 // ---- Small native pieces --------------------------------------------------------------
-
-struct Tooltip(SharedString);
-
-impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme::surface_raised())
-            .border_1()
-            .border_color(theme::border_strong())
-            .text_xs()
-            .text_color(theme::text())
-            .child(self.0.clone())
-    }
-}
 
 /// In place of a slot whose reference nothing can show.
 fn unavailable(why: &str) -> AnyElement {

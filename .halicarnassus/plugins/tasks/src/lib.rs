@@ -160,6 +160,7 @@ impl Tasks {
                 title: issue.title.clone(),
                 detail: format!("{} · {} · {}", issue.id, status.title(), store::priority_title(issue.priority)),
                 label: chip_label(issue),
+                icon: status_icon(status).into(),
                 context: mention_context(issue, status),
             })
             .collect();
@@ -1003,6 +1004,18 @@ fn comment_view(c: &Comment, tasks_dir: &str) -> El {
         );
     }
     out
+}
+
+/// The icon for a status, on chips for the issue in sent messages and its
+/// row in the composer's `@` popup.
+fn status_icon(status: Status) -> &'static str {
+    match status {
+        Status::Backlog => "circle-dashed",
+        Status::Todo => "circle",
+        Status::InProgress => "circle-half",
+        Status::Done => "circle-check",
+        Status::Canceled => "circle-x",
+    }
 }
 
 /// A mention's chip: the id and the start of the title.

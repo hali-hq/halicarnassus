@@ -15,7 +15,8 @@
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
-//! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right. `glow` is a
+//! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right,
+//! circle, circle-dashed, circle-half, circle-check, circle-x (statuses). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
 //! app icon, drawn in its own colors (`text_color` doesn't tint it).
@@ -134,6 +135,14 @@ impl El {
 
     pub fn on_click(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Click, action).cursor_pointer()
+    }
+
+    /// On a [`markdown`](crate::markdown) element: links the app doesn't
+    /// open itself (not web pages, `thread:` or `file:`) come back as
+    /// `UiEvent::Action` with `action` and then the URL, and are drawn as
+    /// chips. Open the ones you don't handle with `host::open_url`.
+    pub fn on_link(self, action: impl Into<String>) -> Self {
+        self.on(EventKind::Link, action)
     }
     pub fn on_click_outside(self, action: impl Into<String>) -> Self {
         self.on(EventKind::ClickOutside, action)

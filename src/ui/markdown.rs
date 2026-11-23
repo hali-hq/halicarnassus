@@ -8,13 +8,26 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClipboardItem, ElementId, FontStyle, FontWeight, Hsla, InteractiveText,
-    SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, font, prelude::*,
-    px, relative,
+    AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, Hsla, InteractiveText,
+    SharedString, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window, div, font,
+    prelude::*, px, relative,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use crate::ui::{icons::Icon, selection::SelCtx, theme};
+use crate::ui::{
+    Tooltip,
+    icons::Icon,
+    selection::{InlineIcon, SelCtx},
+    theme,
+};
+
+/// What a markdown view does with a click on a link the app doesn't open
+/// itself (see `routed`): the URL, and the window the click was in.
+pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// Where an inline icon goes (`![](icon:<name>)`): a wide space that holds
+/// its place in the line, which the icon is drawn over.
+const ICON_SPACE: &str = "\u{2003}";
 
 #[derive(Debug)]
 enum Block {
@@ -34,8 +47,17 @@ struct Style {
     code: bool,
     strike: bool,
     link: bool,
-    /// A link to something the app shows (see `app_reference`): drawn like a chip.
+    /// A link to something the app shows (see `app_reference`), or one a
+    /// plugin handles (`routed`): drawn like a chip.
     reference: bool,
+}
+
+#[derive(Debug)]
+struct Link {
+    range: std::ops::Range<usize>,
+    url: String,
+    /// Shown when the link is hovered. Empty: nothing.
+    title: String,
 }
 
 #[derive(Debug, Default)]
@@ -43,7 +65,9 @@ struct Inline {
     text: String,
     /// Contiguous (len, style) spans covering `text`.
     spans: Vec<(usize, Style)>,
-    links: Vec<(std::ops::Range<usize>, String)>,
+    links: Vec<Link>,
+    /// Icons drawn over `ICON_SPACE`s, by the space's offset in `text`.
+    icons: Vec<(usize, Icon)>,
 }
 
 impl Inline {
@@ -89,7 +113,8 @@ struct TableState {
     in_head: bool,
 }
 
-fn parse(text: &str) -> Vec<Block> {
+/// `routed_links`: a plugin handles the links the app doesn't (see `routed`).
+fn parse(text: &str, routed_links: bool) -> Vec<Block> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut stack = vec![Container::Root(Vec::new())];
     let mut inline: Option<Inline> = None;
@@ -97,7 +122,10 @@ fn parse(text: &str) -> Vec<Block> {
     let mut code: Option<(Option<String>, String)> = None;
     let mut table: Option<TableState> = None;
     let mut style = Style::default();
-    let mut link_stack: Vec<(usize, String)> = Vec::new();
+    let mut link_stack: Vec<(usize, String, String)> = Vec::new();
+    // Inside an inline icon's `![…]`: its alt text isn't drawn.
+    let mut in_icon = false;
+    let chip = |url: &str| app_reference(url).is_some() || (routed_links && routed(url));
 
     // Flush pending inline text as a paragraph (or heading).
     fn flush(stack: &mut [Container], inline: &mut Option<Inline>, heading: &mut Option<u8>) {
@@ -113,6 +141,10 @@ fn parse(text: &str) -> Vec<Block> {
     }
 
     for event in Parser::new_ext(text, options) {
+        if in_icon {
+            in_icon = !matches!(event, Event::End(TagEnd::Image));
+            continue;
+        }
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -173,11 +205,20 @@ fn parse(text: &str) -> Vec<Block> {
                 Tag::Emphasis => style.italic = true,
                 Tag::Strong => style.bold = true,
                 Tag::Strikethrough => style.strike = true,
-                Tag::Link { dest_url, .. } => {
+                Tag::Link { dest_url, title, .. } => {
                     let start = inline.as_ref().map_or(0, |i| i.text.len());
                     style.link = true;
-                    style.reference = app_reference(&dest_url).is_some();
-                    link_stack.push((start, dest_url.to_string()));
+                    style.reference = chip(&dest_url);
+                    link_stack.push((start, dest_url.to_string(), title.to_string()));
+                }
+                // Other pictures read as their alt text.
+                Tag::Image { dest_url, .. } => {
+                    if let Some(icon) = dest_url.strip_prefix("icon:").and_then(Icon::from_name) {
+                        let inline = inline.get_or_insert_default();
+                        inline.icons.push((inline.text.len(), icon));
+                        inline.push(ICON_SPACE, style);
+                        in_icon = true;
+                    }
                 }
                 _ => {}
             },
@@ -241,14 +282,14 @@ fn parse(text: &str) -> Vec<Block> {
                 TagEnd::Strong => style.bold = false,
                 TagEnd::Strikethrough => style.strike = false,
                 TagEnd::Link => {
-                    if let (Some((start, url)), Some(inline)) = (link_stack.pop(), inline.as_mut()) {
+                    if let (Some((start, url, title)), Some(inline)) = (link_stack.pop(), inline.as_mut()) {
                         let end = inline.text.len();
                         if end > start {
-                            inline.links.push((start..end, url));
+                            inline.links.push(Link { range: start..end, url, title });
                         }
                     }
                     style.link = !link_stack.is_empty();
-                    style.reference = link_stack.last().is_some_and(|(_, url)| app_reference(url).is_some());
+                    style.reference = link_stack.last().is_some_and(|(_, url, _)| chip(url));
                 }
                 _ => {}
             },
@@ -321,6 +362,7 @@ struct Ctx<'a> {
     id: SharedString,
     counter: usize,
     sel: &'a mut SelCtx,
+    on_link: Option<LinkHandler>,
 }
 
 impl Ctx<'_> {
@@ -331,13 +373,16 @@ impl Ctx<'_> {
 }
 
 /// Render markdown text. `id` must be unique among siblings (e.g. the item id);
-/// all text is made selectable through `sel`.
-pub fn render(id: impl Into<SharedString>, text: &str, sel: &mut SelCtx) -> AnyElement {
-    let blocks = parse(text);
+/// all text is made selectable through `sel`. `on_link` gets clicks on the
+/// links the app doesn't open itself (see `routed`), which are drawn as
+/// chips; without it they open outside the app.
+pub fn render(id: impl Into<SharedString>, text: &str, sel: &mut SelCtx, on_link: Option<LinkHandler>) -> AnyElement {
+    let blocks = parse(text, on_link.is_some());
     let mut ctx = Ctx {
         id: id.into(),
         counter: 0,
         sel,
+        on_link,
     };
     div()
         .flex()
@@ -460,6 +505,12 @@ fn is_web(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// A link the app doesn't open itself, so a markdown view's `on_link` gets
+/// it: neither a web page nor one of the app's references.
+fn routed(url: &str) -> bool {
+    !is_web(url) && app_reference(url).is_none()
+}
+
 fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {
@@ -498,33 +549,67 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
             }),
         });
     }
+    // Icons take the color of the text they sit in.
+    let icons: Vec<InlineIcon> = inline
+        .icons
+        .iter()
+        .map(|&(at, icon)| {
+            let mut start = 0;
+            let style = inline.spans.iter().find_map(|&(len, style)| {
+                start += len;
+                (at < start).then_some(style)
+            });
+            let color = match style {
+                Some(s) if s.reference => theme::accent(),
+                Some(s) if s.link => theme::info(),
+                _ => color,
+            };
+            InlineIcon { range: at..at + ICON_SPACE.len(), path: icon.path(), color }
+        })
+        .collect();
     let source: SharedString = inline.text.clone().into();
     let text = StyledText::new(source.clone()).with_runs(runs);
     if inline.links.is_empty() {
-        return ctx.sel.styled(source, text).into_any_element();
+        return ctx.sel.styled(source, text).with_icons(icons).into_any_element();
     }
     let layout = text.layout().clone();
-    let ranges = inline.links.iter().map(|(r, _)| r.clone()).collect();
-    let urls: Rc<Vec<String>> = Rc::new(inline.links.iter().map(|(_, u)| u.clone()).collect());
-    let interactive = InteractiveText::new(ctx.next_id(), text)
-        .on_click(ranges, move |ix, window, cx| {
-            match urls.get(ix) {
-                Some(url) if app_reference(url).is_some() => crate::plugins::registry::open_link(url, cx),
-                // Web links open in the app's browser, if a plugin shows
-                // them; ⌥-click opens them in the default browser.
-                Some(url)
-                    if is_web(url)
-                        && !window.modifiers().alt
-                        && crate::plugins::registry::resolve_reference(url, cx).is_ok() =>
-                {
-                    crate::plugins::registry::open_link(url, cx)
-                }
-                Some(url) => cx.open_url(url),
-                None => {}
+    let ranges: Vec<_> = inline.links.iter().map(|l| l.range.clone()).collect();
+    let urls: Rc<Vec<String>> = Rc::new(inline.links.iter().map(|l| l.url.clone()).collect());
+    let titles: Vec<(std::ops::Range<usize>, SharedString)> = inline
+        .links
+        .iter()
+        .filter(|l| !l.title.trim().is_empty())
+        .map(|l| (l.range.clone(), l.title.clone().into()))
+        .collect();
+    let on_link = ctx.on_link.clone();
+    let mut interactive = InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
+        match urls.get(ix) {
+            Some(url) if app_reference(url).is_some() => crate::plugins::registry::open_link(url, cx),
+            Some(url) if routed(url) => match &on_link {
+                Some(on_link) => on_link(url, window, cx),
+                None => cx.open_url(url),
+            },
+            // Web links open in the app's browser, if a plugin shows
+            // them; ⌥-click opens them in the default browser.
+            Some(url)
+                if is_web(url)
+                    && !window.modifiers().alt
+                    && crate::plugins::registry::resolve_reference(url, cx).is_ok() =>
+            {
+                crate::plugins::registry::open_link(url, cx)
             }
-        })
-        .into_any_element();
-    ctx.sel.wrap(source, layout, interactive).into_any_element()
+            Some(url) => cx.open_url(url),
+            None => {}
+        }
+    });
+    if !titles.is_empty() {
+        interactive = interactive.tooltip(move |ix, _, cx| {
+            let (_, title) = titles.iter().find(|(range, _)| range.contains(&ix))?;
+            let title = title.clone();
+            Some(cx.new(|_| Tooltip(title)).into())
+        });
+    }
+    ctx.sel.wrap(source, layout, interactive.into_any_element()).with_icons(icons).into_any_element()
 }
 
 fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement {
@@ -602,9 +687,52 @@ pub fn copy_button(id: ElementId, text: String) -> impl IntoElement {
 mod tests {
     use super::*;
 
+    fn parse_plain(text: &str) -> Vec<Block> {
+        parse(text, false)
+    }
+
+    /// The text of each chip in `p`, `|`-terminated.
+    fn chip_text(p: &Inline) -> String {
+        let mut at = 0;
+        let mut out = String::new();
+        for &(len, style) in &p.spans {
+            if style.reference {
+                out.push_str(&p.text[at..at + len]);
+                out.push('|');
+            }
+            at += len;
+        }
+        out
+    }
+
+    #[test]
+    fn routed_links_are_chips_with_titles_and_icons() {
+        let text = "Do [![](icon:check) T-1 Fix](<mention:task:T-1> \"Fix · Done\"), [mail](mailto:a@b.c) and [web](https://x.y)";
+        let blocks = parse(text, true);
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        assert_eq!(p.text, format!("Do {ICON_SPACE} T-1 Fix, mail and web"));
+        assert_eq!(p.links[0].url, "mention:task:T-1");
+        assert_eq!(p.links[0].title, "Fix · Done");
+        assert_eq!(p.icons, [(3, Icon::Check)]);
+        assert_eq!(chip_text(p), format!("{ICON_SPACE} T-1 Fix|mail|"));
+        // Without a handler they're plain links, the icon still drawn.
+        let blocks = parse(text, false);
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        assert_eq!(chip_text(p), "");
+        assert_eq!(p.icons.len(), 1);
+    }
+
+    #[test]
+    fn unknown_icons_and_pictures_read_as_alt_text() {
+        let blocks = parse_plain("a ![nope](icon:no-such) ![pic](x.png) b");
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        assert_eq!(p.text, "a nope pic b");
+        assert!(p.icons.is_empty());
+    }
+
     #[test]
     fn parses_mixed_blocks() {
-        let blocks = parse("# Title\n\nSome **bold** and `code`.\n\n- a\n- b\n\n```rust\nfn x() {}\n```\n");
+        let blocks = parse_plain("# Title\n\nSome **bold** and `code`.\n\n- a\n- b\n\n```rust\nfn x() {}\n```\n");
         assert!(matches!(blocks[0], Block::Heading(1, _)));
         let Block::Paragraph(p) = &blocks[1] else { panic!() };
         assert_eq!(p.text, "Some bold and code.");
@@ -615,44 +743,32 @@ mod tests {
 
     #[test]
     fn handles_unterminated_code_fence_while_streaming() {
-        let blocks = parse("Here:\n\n```py\nprint(1)\n");
+        let blocks = parse_plain("Here:\n\n```py\nprint(1)\n");
         assert!(matches!(&blocks[1], Block::Code { text, .. } if text.contains("print(1)")));
     }
 
     #[test]
     fn records_links() {
-        let blocks = parse("See [docs](https://example.com) now");
+        let blocks = parse_plain("See [docs](https://example.com) now");
         let Block::Paragraph(p) = &blocks[0] else { panic!() };
         assert_eq!(p.links.len(), 1);
-        assert_eq!(&p.text[p.links[0].0.clone()], "docs");
+        assert_eq!(&p.text[p.links[0].range.clone()], "docs");
     }
 
     #[test]
     fn reference_links_are_drawn_as_chips() {
-        let blocks = parse("Read [@a b.rs](<file:/p/a b.rs>), [@t](thread:42) and [web](https://x.y)");
+        let blocks = parse_plain("Read [@a b.rs](<file:/p/a b.rs>), [@t](thread:42) and [web](https://x.y)");
         let Block::Paragraph(p) = &blocks[0] else { panic!() };
-        let urls: Vec<&str> = p.links.iter().map(|(_, u)| u.as_str()).collect();
+        let urls: Vec<&str> = p.links.iter().map(|l| l.url.as_str()).collect();
         assert_eq!(urls, ["file:/p/a b.rs", "thread:42", "https://x.y"]);
-        let chip_text: String = {
-            let mut at = 0;
-            let mut out = String::new();
-            for &(len, style) in &p.spans {
-                if style.reference {
-                    out.push_str(&p.text[at..at + len]);
-                    out.push('|');
-                }
-                at += len;
-            }
-            out
-        };
-        assert_eq!(chip_text, "@a b.rs|@t|");
+        assert_eq!(chip_text(p), "@a b.rs|@t|");
         assert!(app_reference("file:///etc/hosts").is_none());
         assert!(app_reference("thread:").is_none());
     }
 
     #[test]
     fn parses_tables() {
-        let blocks = parse("| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let blocks = parse_plain("| a | b |\n|---|---|\n| 1 | 2 |\n");
         assert!(matches!(&blocks[0], Block::Table { header, rows } if header.len() == 2 && rows.len() == 1));
     }
 }

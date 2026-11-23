@@ -15,8 +15,29 @@ pub mod webview;
 
 use std::{path::Path, time::Duration};
 
-use gpui::{Animation, AnimationExt, IntoElement, Styled, div, pulsating_between};
+use gpui::{
+    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
+    pulsating_between,
+};
 use serde_json::Value;
+
+/// A plain text tooltip, as `.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into())`.
+pub struct Tooltip(pub SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme::surface_raised())
+            .border_1()
+            .border_color(theme::border_strong())
+            .text_xs()
+            .text_color(theme::text())
+            .child(self.0.clone())
+    }
+}
 
 /// The pulsing activity dot.
 pub fn spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
