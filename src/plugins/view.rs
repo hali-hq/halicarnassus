@@ -2218,6 +2218,10 @@ struct DropTargets {
 }
 
 impl DropTargets {
+    /// The drop action `drag` would land on, if this target takes it. It
+    /// doesn't when the drag started inside it (a pane dragged by its own
+    /// header, a tab over itself): dropping there would leave it where it is,
+    /// so it shouldn't look like it does something.
     fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
         let (handler, axis) = if drag.reference() {
             self.reference?
@@ -2226,8 +2230,27 @@ impl DropTargets {
         } else {
             return None;
         };
+        if drag.plugin == self.plugin && holds_drag(&self.node.tree, self.node.ix, drag) {
+            return None;
+        }
         Some((self.node.action(handler), axis))
     }
+}
+
+/// Whether node `ix` of `tree`, or a node inside it, is where `drag` started.
+/// It goes by the drag's kind and payload rather than by node, since the
+/// plugin may have drawn a new tree since the drag began.
+fn holds_drag(tree: &Tree, ix: usize, drag: &NodeDrag) -> bool {
+    let source = &drag.node.node().on[drag.handler];
+    let mut stack = vec![ix];
+    while let Some(ix) = stack.pop() {
+        let Some(node) = tree.nodes.get(ix) else { continue };
+        if node.on.iter().any(|h| h.event == source.event && h.action == source.action) {
+            return true;
+        }
+        stack.extend(node.children.iter().map(|&child| child as usize));
+    }
+    false
 }
 
 /// Which `drop` target a drag would land on. Every target under the
@@ -2611,6 +2634,33 @@ mod tests {
         let chain: Vec<t::Node> =
             (0..MAX_TREE_DEPTH as u32 + 1).map(|ix| if ix == 0 { leaf() } else { parent(vec![ix - 1]) }).collect();
         assert!(refused(chain).contains("deep"));
+    }
+
+    #[test]
+    fn a_drop_target_refuses_a_drag_that_started_inside_it() {
+        let on = |event, action: &str| vec![t::Handler { event, action: action.into() }];
+        let with = |children: Vec<u32>, on| t::Node { children, ..node(t::NodeKind::Container, None, on) };
+        // Two panes, each a drop target holding a header whose name drags it.
+        let tree = Rc::new(
+            Tree::new(vec![
+                node(t::NodeKind::Container, None, on(t::EventKind::Drag, "pane:1")),
+                with(vec![0], on(t::EventKind::Drop, "tile-drop:1")),
+                node(t::NodeKind::Container, None, on(t::EventKind::Drag, "pane:2")),
+                with(vec![2], on(t::EventKind::Drop, "tile-drop:2")),
+                with(vec![1, 3], Vec::new()),
+            ])
+            .ok()
+            .flatten()
+            .expect("a tree"),
+        );
+        let at = |ix| NodeAt { tree: tree.clone(), ix };
+        let target = |ix| DropTargets { plugin: "layouts".into(), node: at(ix), own: Some((0, None)), reference: None };
+        let drag = |plugin: &str, ix| NodeDrag { plugin: plugin.to_owned().into(), node: at(ix), handler: 0, alive: Rc::new(()) };
+        // Pane 1 dragged over itself: nothing to show; over pane 2: it moves there.
+        assert!(target(1).action_for(&drag("layouts", 0)).is_none());
+        assert_eq!(target(3).action_for(&drag("layouts", 0)).map(|(a, _)| a), Some("tile-drop:2"));
+        // A drag that started on the target node itself (a tab over itself).
+        assert!(target(0).action_for(&drag("layouts", 0)).is_none());
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
