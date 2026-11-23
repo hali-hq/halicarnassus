@@ -11,7 +11,7 @@ use std::{
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Anchor, CursorStyle, Div, ElementId,
     Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, deferred, div, img, list,
     point, prelude::FluentBuilder, px, relative, Bounds, DispatchPhase, DragMoveEvent, Pixels, Point,
@@ -43,6 +43,21 @@ impl Global for ScrollRequests {}
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.default_global::<ScrollRequests>().0.set(plugin, id, Some(child));
     cx.refresh_windows();
+}
+
+/// Scroll a list the least it takes to show `row`. GPUI's
+/// `scroll_to_reveal_item` counts rows it hasn't measured yet as no height,
+/// so for a row past some (far below what was drawn, say a list's last row)
+/// it stops short. Such a row goes to the top instead.
+fn reveal_row(state: &ListState, row: usize) {
+    let top = state.logical_scroll_top().item_ix;
+    // Stops at the first unmeasured row.
+    let measured = row <= top || (top..=row).all(|i| state.bounds_for_item(i).is_some());
+    if measured {
+        state.scroll_to_reveal_item(row);
+    } else {
+        state.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+    }
 }
 
 /// `webview-show` requests: the page shown over a node.
@@ -597,7 +612,7 @@ impl PluginView {
                 let state = self.sync_list(spec);
                 // `scroll-to-child` on a list: bring that row into view.
                 if let Some(row) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, &spec.id) {
-                    state.scroll_to_reveal_item(row as usize);
+                    reveal_row(&state, row as usize);
                 }
                 let list_id = spec.id.clone();
                 el = el.child(

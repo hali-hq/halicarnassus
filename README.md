@@ -37,6 +37,7 @@ and watch the window update while you keep working.
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
+│  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
