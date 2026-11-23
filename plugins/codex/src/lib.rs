@@ -46,6 +46,8 @@ const ENABLED_KEY: &str = "enabled";
 /// The command that turns Codex on or off.
 const TOGGLE: &str = "toggle";
 const INSTALL_URL: &str = "https://developers.openai.com/codex";
+/// The composer: its `models` panel lists our models to tick or untick.
+const COMPOSER: &str = "hal.composer";
 
 /// Whether Codex can run threads, as Settings shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -726,6 +728,11 @@ impl Plugin for Codex {
                 "Use Codex",
                 "codex openai gpt provider enable disable turn on off models",
             )
+            .setting(
+                "models",
+                "Models in the picker",
+                "codex gpt hide show model list picker",
+            )
             .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
@@ -861,6 +868,14 @@ impl Codex {
             )
             .when(self.enabled, |d| {
                 d.child(div().h(6.)).child(self.status_row())
+            })
+            // Which models the picker lists: the composer's panel, which
+            // keeps that choice for every provider.
+            .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
+                let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
+                d.child(div().h(6.))
+                    .child(mount(panel, "models", props).h_auto().flex_none())
             })
     }
 
