@@ -30,14 +30,13 @@ pub(super) struct Ctx {
 
 impl Ctx {
     /// Whether pane `id` is too narrow for its split buttons: then its header
-    /// keeps only the grip, the title (as much as fits) and ✕.
+    /// keeps only the title (as much as fits) and ✕.
     pub(super) fn cramped(&self, id: u32) -> bool {
         self.widths.iter().any(|(p, w)| *p == id && *w < CRAMPED_BELOW)
     }
 
-    /// Whether pane `id` is so narrow that only ✕ fits in its header (the
-    /// grip goes too; the pane still moves by keys and ⌘-drag from the
-    /// sidebar).
+    /// Whether pane `id` is so narrow that its header keeps only a sliver of
+    /// padding, to leave room for the title and ✕.
     pub(super) fn sliver(&self, id: u32) -> bool {
         self.widths.iter().any(|(p, w)| *p == id && *w < SLIVER_BELOW)
     }
@@ -304,19 +303,44 @@ impl Tiling {
         let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
         let focused = cx.panes > 1 && cx.focused == id;
         let thread = pane.show.strip_prefix("thread:");
+        // Drag a pane by its name to move it. (The sidebar has none: it
+        // moves by keys.)
+        let name = || {
+            div()
+                .min_w_0()
+                .text_sm()
+                .medium()
+                .truncate()
+                .draggable(action("pane", id))
+                .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
+        };
         let title = match thread {
-            // A conversation's header: title, status, model…
-            // In a narrow pane it may add a second line under this one (`line`
-            // is this one's height): the row grows to fit.
-            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
-                Ref::panel(HEADER),
-                format!("pane-{id}/header"),
-                if thread.is_empty() {
-                    "{}".to_owned()
-                } else {
-                    props(&[("thread", thread), ("line", &height.to_string())])
-                },
-            )),
+            // A conversation's header: its title (ours, so it drags like any
+            // pane's), then the conversation's status and buttons.
+            // In a narrow pane those may add a second line under this one
+            // (`line` is this one's height): the row grows to fit.
+            Some(thread) => div()
+                .flex_1()
+                .min_w_0()
+                .min_h(height)
+                .flex_row()
+                .items_start()
+                .gap(12.)
+                .when(!thread.is_empty(), |d| {
+                    // A click on it focuses the pane, as on the rest of the
+                    // header (the drag stops the press before the host sees it).
+                    let name = name().text_color("text").on_click(action("tile-focus-pane", id));
+                    d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
+                })
+                .child(div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
+                    Ref::panel(HEADER),
+                    format!("pane-{id}/header"),
+                    if thread.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        props(&[("thread", thread), ("line", &height.to_string()), ("untitled", "1")])
+                    },
+                ))),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
             // Click the title to change what the pane shows.
@@ -328,17 +352,12 @@ impl Tiling {
                 .flex_row()
                 .items_center()
                 .child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .medium()
+                    name()
                         .text_color("text-muted")
-                        .truncate()
                         .cursor(CursorStyle::Pointer)
                         .hover(|s| s.text_color("text"))
-                        .tooltip("Change what this pane shows")
-                        .on_click(action("tile-menu", id))
-                        .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned)),
+                        .tooltip("Change what this pane shows, or drag to move it")
+                        .on_click(action("tile-menu", id)),
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
@@ -359,33 +378,17 @@ impl Tiling {
             .flex_row()
             .items_start()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 6. })
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 10. })
             .pr(if sliver { 2. } else { 8. })
             .when(!cx.islands, |d| d.border_b(1.).border_color(if focused { "accent" } else { "border" }))
             .when(top, |d| d.window_drag())
-            .when(!sliver, |d| d.child(first_line(
-                div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .w(16.)
-                    .h(24.)
-                    .rounded(4.)
-                    .cursor(CursorStyle::Pointer)
-                    .text_color(if focused { "accent" } else { "text-faint" })
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("Drag to move this pane")
-                    .draggable(action("pane", id))
-                    .child(icon("grip").size(14.)),
-            )))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the session details button…) jumped about.
             .child(first_line(self.tools(pane, cx)));
         // A click anywhere else on the header focuses the pane (a
         // conversation's header is a view in the pane, so the host already
-        // says so: `focus_view`). The buttons, grip and title stop the press
+        // says so: `focus_view`). The buttons and title stop the press
         // before it gets here. It's on a node around the row, not the row: the
         // host stops a clicked node's press, which would keep the row's
         // window drag from starting; this way the drag sees it first.

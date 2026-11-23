@@ -168,7 +168,10 @@ impl Plugin for Conversation {
             "header" => {
                 // The height of the pane header's first line (the layout says).
                 let line = prop(view, "line").and_then(|l| l.parse().ok()).unwrap_or(34.);
-                self.header(thread.as_deref(), view.width, line)
+                // `untitled`: the layout draws the title itself (so the
+                // pane can be dragged by it).
+                let titled = prop(view, "untitled").is_none();
+                self.header(thread.as_deref(), view.width, line, titled)
             }
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
@@ -1781,8 +1784,9 @@ fn aura() -> El {
 impl Conversation {
     /// Title and status. The model, session and cost live in a "session
     /// details" popover: the info button or a right-click opens it. Where the
-    /// thread works is under the composer (`place_line`).
-    fn header(&self, thread: Option<&str>, width: f32, line: f32) -> El {
+    /// thread works is under the composer (`place_line`). Without `titled`,
+    /// everything but the title (the layout around it shows that).
+    fn header(&self, thread: Option<&str>, width: f32, line: f32, titled: bool) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
             return row;
@@ -1815,7 +1819,7 @@ impl Conversation {
         if width > 0. && width < TINY_HEADER_BELOW {
             return row
                 .on_right_click(toggle)
-                .child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
+                .when(titled, |d| d.child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title)))
                 .when(info.needs_input, |d| {
                     d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
                 })
@@ -1823,7 +1827,7 @@ impl Conversation {
                 .when(open, |d| d.child(div().relative().child(session_details(&info))));
         }
         row.on_right_click(toggle)
-            .child(div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title))
+            .when(titled, |d| d.child(div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title)))
             .when(info.needs_input, |d| {
                 d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
             })

@@ -2,7 +2,7 @@
 //!
 //! Each pane shows a reference: `thread:<id>` (a conversation), `panel:<id>`
 //! (any plugin's panel), or anything else a plugin can show (`file:`,
-//! `terminal:`…). Drag a pane's grip onto another pane's edge to move it
+//! `terminal:`…). Drag a pane by its name onto another pane's edge to move it
 //! there, or onto its center to swap the two; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
