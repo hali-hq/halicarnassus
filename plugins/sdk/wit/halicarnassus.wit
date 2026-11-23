@@ -1817,6 +1817,13 @@ interface host {
     /// e.g. ⌥-click to open something here rather than where it's shown.
     /// Empty outside a click.
     click-modifiers: func() -> list<string>;
+    /// How long ago, in ms, the user last clicked in the window or pressed a
+    /// key that moves about rather than types: one held with ⌘, ⌃ or ⌥, or
+    /// Enter, Escape, Tab, an arrow, Page Up/Down, Home or End. None before
+    /// the first. It tells what the user did from what a plugin or an agent
+    /// did: a `focus-changed` or `active-thread-changed` that follows such
+    /// input within a second or so came from the user.
+    user-input-age: func() -> option<u64>;
     /// Give the keyboard to view `view`, whichever plugin drew it: to what
     /// last had focus in it or a view inside it (an input, a terminal, a
     /// file view), else to the first such thing there. Focus moves to that

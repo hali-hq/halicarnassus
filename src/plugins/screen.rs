@@ -15,7 +15,10 @@
 //! - each view's own focus handle, which has the keyboard when the view
 //!   itself does rather than a widget in it (`focus-view-itself`);
 //! - the popups open (overlays with a `click-outside` handler), so Esc can
-//!   close the topmost one ([`close_top_popup`]).
+//!   close the topmost one ([`close_top_popup`]);
+//! - when the user last clicked or pressed a key that moves about
+//!   ([`note_user_input`]), so plugins can tell what the user did from what
+//!   a plugin or an agent did (`user-input-age`).
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
@@ -120,6 +123,8 @@ pub struct Screen {
     drawing_popups: Vec<Popup>,
     /// The same, as of the last finished frame.
     popups: Vec<Popup>,
+    /// When the user last clicked or pressed a key that moves about.
+    user_input: Option<Instant>,
 }
 
 /// An overlay drawn with `click-outside` handlers: a menu, a popover.
@@ -272,6 +277,27 @@ pub fn press(id: u64, cx: &mut App) {
             }
         });
     }
+}
+
+/// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
+const MOVING_KEYS: [&str; 11] = ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
+
+/// The user clicked (`keystroke` is none) or pressed `keystroke`: note it if
+/// it moves about rather than types (see `user-input-age`).
+pub fn note_user_input(keystroke: Option<&gpui::Keystroke>, cx: &mut App) {
+    if keystroke.is_none_or(moves_about) {
+        cx.default_global::<Screen>().user_input = Some(Instant::now());
+    }
+}
+
+fn moves_about(keystroke: &gpui::Keystroke) -> bool {
+    let m = keystroke.modifiers;
+    m.platform || m.control || m.alt || MOVING_KEYS.contains(&keystroke.key.as_str())
+}
+
+/// How long ago the user last clicked or pressed a key that moves about.
+pub fn user_input_age(cx: &App) -> Option<Duration> {
+    cx.try_global::<Screen>()?.user_input.map(|at| at.elapsed())
 }
 
 /// Move focus to a view (or none). Plugins hear `focus-changed`, and the

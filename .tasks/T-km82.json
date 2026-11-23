@@ -1,4 +1,12 @@
 {
+  "comments": [
+    {
+      "at": 1795450710,
+      "by": "Paulius Imbrasas",
+      "text": "Working on it in worktree .claude/worktrees/files-per-pane, branch files-per-pane. Decided with the user: each Files pane opens on the thread you were last really in (focused in a pane, not one an agent opened) and stays on it; expansion, selection, filter and scroll are per pane, even on the same folder; commands without a pane act on the focused Files pane, else the last used one.",
+      "thread": "Pane file selection jumps"
+    }
+  ],
   "created": 1795449493,
   "description": "Raised by the user (2026-11-23): Files can now show in two panes (the picker no longer jumps to the pane that shows it), but both copies share one state, so they mirror each other. The use case: two threads side by side, each with a Files pane showing that thread's work (its worktree).\n\n**Today:** `plugins/files` keeps one `View` (pinned folder, expanded folders, selection, last opened file) and one `root`, which follows the active thread's folder unless pinned. Every mounted copy renders that same state.\n\n**What it would take:** key Files' state per mounted view. The host already gives a panel mounted twice two ids (`ViewInfo::id`), but those don't survive a restart, so persisted state probably wants the pane's slot id (`host::views()`) or something the reference/props carry. List, input and filter ids (`FILTER`, the rows list) would need to be per view too.\n\n**To decide:** which folder each copy follows. Options: each follows the thread it was opened from (stored with the pane), the thread in the pane next to it, or the active thread until you pin it, with pinning per pane. Possibly a reference per folder (`files:<folder>`), so the picker can list \"Files: <thread>\" for each open thread.",
   "id": "T-km82",
@@ -10,5 +18,5 @@
   "size": "m",
   "status": "todo",
   "title": "Files: each pane showing Files keeps its own state (folder, expansion, selection)",
-  "updated": 1795449493
+  "updated": 1795450710
 }
