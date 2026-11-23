@@ -411,6 +411,10 @@ pub struct StartRequest {
     /// With `resume`: start a new session from that one's history.
     #[serde(default)]
     pub fork_session: bool,
+    /// Start a new session in a new git worktree of this name, as Claude
+    /// Code's `--worktree` does; never set with `resume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// Add this to the agent's system prompt (or its first message).
     #[serde(default)]
     pub append_system_prompt: Option<String>,
@@ -653,6 +657,7 @@ mod tests {
                 permission_mode: PermissionMode::Ask,
                 resume: None,
                 fork_session: false,
+                worktree: None,
                 append_system_prompt: Some("hi".into()),
                 env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
                 hal: HalTools {
@@ -889,6 +894,7 @@ mod tests {
             permission_mode: PermissionMode::Ask,
             resume: Some("s".into()),
             fork_session: true,
+            worktree: None,
             append_system_prompt: Some("hi".into()),
             env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
             hal: HalTools {

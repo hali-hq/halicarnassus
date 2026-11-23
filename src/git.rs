@@ -176,12 +176,23 @@ fn branch_exists(main: &Path, name: &str) -> bool {
         })
 }
 
-/// `base`, or `base-2`, `base-3`… : the first that's free as both a worktree
-/// folder and a branch, so a new worktree never takes over existing work.
+/// The branch Claude Code puts the worktree it makes for `--worktree name`
+/// on (or `EnterWorktree`).
+pub fn claude_branch(name: &str) -> String {
+    format!("worktree-{name}")
+}
+
+/// `base`, or `base-2`, `base-3`… : the first that's free as a worktree
+/// folder and as a branch, both the app's (`name`) and Claude Code's
+/// ([`claude_branch`]), so a new worktree never takes over existing work.
 pub fn free_worktree_name(main: &Path, base: &str) -> String {
     (1..)
         .map(|n| if n == 1 { base.to_owned() } else { format!("{base}-{n}") })
-        .find(|name| !worktree_path(main, name).exists() && !branch_exists(main, name))
+        .find(|name| {
+            !worktree_path(main, name).exists()
+                && !branch_exists(main, name)
+                && !branch_exists(main, &claude_branch(name))
+        })
         .unwrap_or_else(|| base.to_owned())
 }
 
@@ -401,6 +412,9 @@ mod tests {
         assert_eq!(free_worktree_name(&main, "packed"), "packed-2");
         assert_eq!(free_worktree_name(&main, "nested"), "nested-2");
         assert_eq!(free_worktree_name(&main, "pack"), "pack");
+        // Left by Claude Code's own worktree (`worktree-<name>`), folder gone.
+        git(&main, &["branch", &claude_branch("claude")]);
+        assert_eq!(free_worktree_name(&main, "claude"), "claude-2");
     }
 
     #[test]

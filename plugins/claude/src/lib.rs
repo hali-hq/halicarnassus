@@ -124,6 +124,11 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
     if config.resume.is_some() && config.fork_session {
         cmd.push("--fork-session".into());
     }
+    if config.resume.is_none()
+        && let Some(name) = &config.worktree
+    {
+        cmd.extend(["--worktree".to_owned(), name.clone()]);
+    }
     // The `hal` tool, for this thread. `=` keeps it to this one value.
     let mcp = &config.hal.mcp;
     let server = object([

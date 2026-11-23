@@ -170,6 +170,11 @@ impl ClaudeSession {
                 cmd.arg("--fork-session");
             }
         }
+        if config.resume.is_none()
+            && let Some(name) = &config.worktree
+        {
+            cmd.args(["--worktree", name]);
+        }
         if let Some(prompt) = &config.append_system_prompt {
             cmd.args(["--append-system-prompt", prompt]);
         }

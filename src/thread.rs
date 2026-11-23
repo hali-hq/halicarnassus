@@ -1643,6 +1643,7 @@ impl Thread {
             permission_mode: self.mode,
             resume: self.session_id.clone(),
             fork_session: self.fork_pending && self.session_id.is_some(),
+            worktree: None,
             // Which app this is, then (for Customize threads) the plugin
             // brief, then whatever the plugin that started it asked for.
             append_system_prompt: Some(
