@@ -44,6 +44,9 @@ struct Layouts {
     /// Bumped on each showing, so an earlier timer doesn't take down a
     /// later notice.
     notice_generation: u32,
+    /// A picker is on screen and a [`PICKER_TICK`] timer is set, to draw it
+    /// again so its "5 min ago"s stay current.
+    picker_ticking: bool,
     /// How panes are drawn, edge to edge or as islands (saved as
     /// `pane-style`; Settings › Layout and ⌘K change it).
     chrome: tiling::Chrome,
@@ -53,6 +56,10 @@ persist!(Layouts { ws });
 /// How long the last-pane notice stays, as long as ⌘Q's.
 const NOTICE_MS: u32 = 1500;
 const NOTICE_TIMER: &str = "last-pane-notice:";
+/// How often a picker on screen draws again, so the time since each thread
+/// was last active is never more than this out of date.
+const PICKER_TICK_MS: u32 = 60_000;
+const PICKER_TICK: &str = "picker-tick";
 const PANE_STYLE_KEY: &str = "pane-style";
 /// The panel Settings › Layout mounts: how panes are drawn.
 const SETTINGS: &str = "settings";
@@ -520,6 +527,10 @@ impl Plugin for Layouts {
         } else {
             self.ws.tiling().render(view.width, true, self.chrome)
         };
+        if !self.picker_ticking && self.ws.tiling().shows_picker() {
+            self.picker_ticking = true;
+            host::set_timer(PICKER_TICK_MS, PICKER_TICK);
+        }
         match self.notice(view.width) {
             Some(notice) => div().relative().size_full().child(layout).child(notice),
             None => layout,
@@ -627,6 +638,12 @@ impl Plugin for Layouts {
             }
             UiEvent::Action(a) if let Some(chrome) = a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) => {
                 self.set_chrome(chrome);
+                return;
+            }
+            // Draw again; that sets the next tick if a picker is still up.
+            UiEvent::Timer(token) if token == PICKER_TICK => {
+                self.picker_ticking = false;
+                host::request_render();
                 return;
             }
             UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {

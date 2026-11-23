@@ -41,6 +41,13 @@ impl Tiling {
         self.root.pane(pane).is_some_and(|p| p.show.is_empty() && p.can_step(false))
     }
 
+    /// Whether a picker is on screen: a pane showing nothing, or a pane's
+    /// title menu.
+    pub fn shows_picker(&self) -> bool {
+        self.menu.is_some()
+            || self.pane_ids().into_iter().any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
+    }
+
     pub(super) fn query_for(&self, pane: u32) -> &str {
         match &self.query {
             Some((id, q)) if *id == pane => q,
