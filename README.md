@@ -5,8 +5,8 @@ A native desktop harness for [Claude Code](https://claude.com/claude-code), buil
 
 **Everything you see in the window is a plugin.** The layout, the sidebar, the conversation,
 the composer, the ⌘K palette and Settings are WebAssembly components that the app
-loads at runtime, rebuilds when their source changes, and hot-swaps into the open window with
-their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
+loads at runtime, rebuilds when you publish a change to their source, and hot-swaps into the
+open window with their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
 and watch the window update while you keep working.
 
 ## How it fits together
@@ -87,10 +87,14 @@ and watch the window update while you keep working.
   sets how many); the thread you're in, and any working or waiting for you, always show.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
   `draggable()`/`drop_target()` for moving things around.
-- **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
-  --target wasm32-wasip2` (well under a second for a small change), then swaps the new build in,
-  carrying state over (`save_state` → `init`). A failed build leaves the previous version
-  running and shows the compiler errors.
+- **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
+  half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude
+  runs after a round of edits; compiler errors go back to it), or **Load changes** on the
+  plugin's card in Settings → Plugins, which marks plugins with unpublished changes. Either runs
+  `cargo build --target wasm32-wasip2` (well under a second for a small change), then swaps the
+  new build in, carrying state over (`save_state` → `init`). A failed build leaves the previous
+  version running. Launch builds whatever is on disk. Turn on **Live reload** on a plugin's
+  card to rebuild it on every save instead, for hand-tweaking a theme or layout.
 - **Isolation**: each plugin runs in its own sandbox with a time limit per call. A panic or a
   runaway loop shows an error box with a **Reload** button where that plugin's panel was; the rest
   of the app carries on. If no layout works at all, a native rescue screen lists what's wrong.
@@ -149,7 +153,7 @@ hal status [id]                    plugins: state, source, which build (when, gi
 hal panels                         layouts, panels, and the kinds of reference plugins show
 hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
-hal build <id>                     build now and wait; prints compiler errors, fails if it fails
+hal build <id>                     publish: build, load and wait; prints compiler errors, fails if it fails
 hal layout <layout>                switch layout
 hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, https://…, panel:<plugin>/<panel>…
          [--workspace <n|name|new>] [--pane <pane>] [--focus]  …there, without moving you unless --focus
@@ -333,7 +337,7 @@ plugins/
 
 ## Restarting in place
 
-Changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
+Published changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
 `hal restart` (or ⌘⌥⇧R) does that without stopping anything. The app `exec`s whatever binary is
 at its path now, in the same process. Conversations' `claude` processes and plugin terminals keep
 running, including turns in progress and pending permission prompts, and the window comes back

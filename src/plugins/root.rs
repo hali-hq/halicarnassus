@@ -370,8 +370,8 @@ impl Root {
                     .text_color(theme::text_muted())
                     .child(
                         "The window is drawn by plugins, and none of them provides a working \
-                         layout right now. Fix the errors below (plugins rebuild as soon as \
-                         their source changes), or reload them.",
+                         layout right now. Fix the errors below, then reload the plugins \
+                         to load the fixes.",
                     ),
             )
             .children(fatal.map(|f| {
@@ -431,17 +431,15 @@ impl Root {
     }
 
     /// Build failures and crashes, so a broken plugin can't fail silently.
+    /// Not the errors `hal build` returned to whoever ran it: they're for
+    /// the editor to fix, not the user (see `PluginEntry::problem`).
     fn render_problems(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let problems: Vec<(String, registry::Origin, String, String)> = cx
             .global::<PluginRegistry>()
             .entries
             .iter()
             .filter_map(|e| {
-                let err = e.error.clone().or_else(|| {
-                    e.instance
-                        .as_ref()
-                        .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
-                })?;
+                let err = e.problem()?;
                 let name = e.manifest.as_ref().map_or(e.key.clone(), |m| m.name.clone());
                 (!self.dismissed.contains(&(e.key.clone(), err.clone()))).then(|| (e.key.clone(), e.origin, name, err))
             })

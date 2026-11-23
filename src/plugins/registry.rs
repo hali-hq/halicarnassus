@@ -76,6 +76,15 @@ pub struct PluginEntry {
     pub loaded: Option<LoadedBuild>,
     /// The source as it is now (refreshed by `manager`'s source probe).
     pub source_info: Option<build_info::SourceInfo>,
+    /// How many `hal build`s are publishing it: their errors go back to the
+    /// caller, not into a toast.
+    pub quiet_builds: u32,
+    /// The last build of its source (of `built_mtime`) failed: the build
+    /// running, if any, is older, and that error stands until one succeeds.
+    pub last_build_failed: bool,
+    /// The error the last `hal build` was told about. The Plugins panel
+    /// shows it; the corner doesn't toast it (see [`PluginEntry::problem`]).
+    pub quiet_error: Option<String>,
 }
 
 /// Which build an instance came from (see the WIT's `plugin-build`).
@@ -136,7 +145,40 @@ impl PluginEntry {
             fresh_mtime: None,
             loaded: None,
             source_info: None,
+            quiet_builds: 0,
+            last_build_failed: false,
+            quiet_error: None,
         }
+    }
+
+    /// What to toast about it: a crash always, and an error unless it went
+    /// back to the `hal build` that asked for it (the editor fixes those).
+    pub fn problem(&self) -> Option<String> {
+        let quiet = self.quiet_builds > 0 || (self.error.is_some() && self.error == self.quiet_error);
+        let crash = || {
+            self.instance
+                .as_ref()
+                .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
+        };
+        self.error.clone().filter(|_| !quiet).or_else(crash)
+    }
+
+    /// Its source has changes the running build doesn't: edited since that
+    /// build, or never loaded. Saving doesn't load them; publishing does
+    /// (`hal build`, Load changes), or live reload.
+    pub fn unpublished(&self) -> bool {
+        if self.source_dir.is_none() {
+            return false;
+        }
+        let Some(loaded) = self.loaded else { return true };
+        // A build of the source as it was then that succeeded counts too:
+        // cargo leaves the `.wasm` alone when what changed isn't code.
+        let built = self.built_mtime.filter(|_| !self.last_build_failed);
+        let published = built.map_or(loaded.wasm_mtime, |b| b.max(loaded.wasm_mtime));
+        self.source_info
+            .as_ref()
+            .and_then(|s| s.modified)
+            .is_some_and(|modified| modified > published)
     }
 
     pub fn id(&self) -> Option<&str> {
@@ -553,26 +595,9 @@ impl PluginRegistry {
     /// the copy doesn't load (`paused`).
     pub fn statuses(&self, cx: &App) -> Vec<t::PluginStatus> {
         let config = cx.global::<UiConfig>();
-        let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for first in &self.entries {
-            if !seen.insert((first.key.as_str(), first.origin)) {
-                continue;
-            }
-            let (builtin, user) = match first.origin {
-                Origin::Builtin => (Some(first), self.copy_of(first)),
-                Origin::User => (self.builtin_of(first), Some(first)),
-                Origin::Project => (None, None),
-            };
-            for other in builtin.into_iter().chain(user) {
-                seen.insert((other.key.as_str(), other.origin));
-            }
-            let paused = matches!((builtin, user), (Some(b), Some(u)) if u.instance.is_none() && b.running());
-            // What runs (or tried to), and what Customize/errors refer to.
-            let running = if paused { builtin } else { user.or(builtin) }.unwrap_or(first);
-            let main = user.unwrap_or(running);
+        for Row { first, builtin, user, paused, running, main, id } in self.rows() {
             let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
-            let id = manifest.map_or_else(|| first.key.clone(), |m| m.id.clone());
             let state = if main.building {
                 t::PluginState::Building
             } else if config.disabled.contains(&id) {
@@ -609,6 +634,47 @@ impl PluginRegistry {
         out
     }
 
+    /// Where each plugin with source stands against its running build (the
+    /// WIT's `plugin-sources`), with the ids [`statuses`](Self::statuses) uses.
+    pub fn sources(&self, config: &UiConfig) -> Vec<t::PluginSource> {
+        self.rows()
+            .into_iter()
+            .filter(|row| row.main.source_dir.is_some())
+            .map(|row| t::PluginSource {
+                unpublished: row.main.unpublished(),
+                live_reload: config.live_reload.contains(&row.id),
+                id: row.id,
+            })
+            .collect()
+    }
+
+    /// One [`Row`] per plugin, in load order.
+    fn rows(&self) -> Vec<Row<'_>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for first in &self.entries {
+            if !seen.insert((first.key.as_str(), first.origin)) {
+                continue;
+            }
+            let (builtin, user) = match first.origin {
+                Origin::Builtin => (Some(first), self.copy_of(first)),
+                Origin::User => (self.builtin_of(first), Some(first)),
+                Origin::Project => (None, None),
+            };
+            for other in builtin.into_iter().chain(user) {
+                seen.insert((other.key.as_str(), other.origin));
+            }
+            let paused = matches!((builtin, user), (Some(b), Some(u)) if u.instance.is_none() && b.running());
+            // What runs (or tried to), and what Customize/errors refer to.
+            let running = if paused { builtin } else { user.or(builtin) }.unwrap_or(first);
+            let main = user.unwrap_or(running);
+            let manifest = main.manifest.as_ref().or(running.manifest.as_ref());
+            let id = manifest.map_or_else(|| first.key.clone(), |m| m.id.clone());
+            out.push(Row { first, builtin, user, paused, running, main, id });
+        }
+        out
+    }
+
     /// Theme overrides from every active plugin, in load order: each one's
     /// manifest, then what it set while running.
     pub fn theme(&self, config: &UiConfig) -> Vec<(String, u32)> {
@@ -619,6 +685,22 @@ impl PluginRegistry {
             })
             .collect()
     }
+}
+
+/// One plugin as the Plugins panel lists it: a customized built-in is one
+/// plugin, whose row describes the user's copy (`main`), or the built-in
+/// standing in for it while the copy doesn't load (`paused`).
+struct Row<'a> {
+    /// The entry the row was found at.
+    first: &'a PluginEntry,
+    builtin: Option<&'a PluginEntry>,
+    user: Option<&'a PluginEntry>,
+    paused: bool,
+    /// What runs (or tried to).
+    running: &'a PluginEntry,
+    /// What Customize and errors refer to: the user's copy, if any.
+    main: &'a PluginEntry,
+    id: String,
 }
 
 fn unix_secs(time: std::time::SystemTime) -> Option<u64> {
@@ -1453,6 +1535,16 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 });
                 plugins_changed(cx);
             }
+            Effect::SetPluginLiveReload(id, on) => {
+                config::update(cx, |c| {
+                    if on {
+                        c.live_reload.insert(id);
+                    } else {
+                        c.live_reload.remove(&id);
+                    }
+                });
+                bump_epoch(cx);
+            }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
             Effect::ProvidersChanged | Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),
@@ -1581,6 +1673,56 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A user plugin running a build made at `built` (seconds), whose
+    /// source last changed at `modified`.
+    fn published_entry(built: u64, modified: u64) -> PluginEntry {
+        let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let mut entry = PluginEntry::new(
+            "notes".into(),
+            Origin::User,
+            Some(PathBuf::from("/plugins/notes")),
+            PathBuf::from("/target/notes.wasm"),
+        );
+        entry.loaded = Some(LoadedBuild { wasm_mtime: at(built), fresh: true, from_cache: false });
+        entry.source_info = Some(build_info::SourceInfo { modified: Some(at(modified)), git: None });
+        entry
+    }
+
+    #[test]
+    fn source_newer_than_the_running_build_is_unpublished() {
+        assert!(!published_entry(100, 90).unpublished(), "built after the last edit");
+        assert!(published_entry(100, 110).unpublished(), "edited since");
+
+        let mut never = published_entry(100, 90);
+        never.loaded = None;
+        assert!(never.unpublished(), "has source and never loaded");
+        never.source_dir = None;
+        assert!(!never.unpublished(), "a prebuilt .wasm has nothing to publish");
+
+        // Cargo leaves the .wasm alone when only a non-code file changed.
+        let mut readme = published_entry(100, 110);
+        readme.built_mtime = Some(std::time::UNIX_EPOCH + Duration::from_secs(110));
+        assert!(!readme.unpublished(), "a successful build of that source counts");
+        readme.last_build_failed = true;
+        assert!(readme.unpublished(), "a failed one doesn't");
+    }
+
+    #[test]
+    fn errors_returned_to_hal_build_are_not_toasted() {
+        let mut entry = published_entry(100, 110);
+        entry.error = Some("Build failed: x".into());
+        assert_eq!(entry.problem().as_deref(), Some("Build failed: x"));
+
+        entry.quiet_builds = 1;
+        assert_eq!(entry.problem(), None, "while `hal build` runs");
+        entry.quiet_builds = 0;
+        entry.quiet_error.clone_from(&entry.error);
+        assert_eq!(entry.problem(), None, "once it has told its caller");
+
+        entry.error = Some("Build failed: y".into());
+        assert_eq!(entry.problem().as_deref(), Some("Build failed: y"), "a different error is news");
+    }
 
     fn project_entry(app_wide: bool) -> PluginEntry {
         let mut entry = PluginEntry::new(
