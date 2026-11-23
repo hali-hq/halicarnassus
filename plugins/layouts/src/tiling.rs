@@ -595,6 +595,11 @@ impl Tiling {
         ids
     }
 
+    /// Whether the sidebar is on screen: docked, and not hidden by focus mode.
+    pub fn shows_sidebar(&self) -> bool {
+        !self.focus_mode && self.showing(SIDEBAR).is_some()
+    }
+
     /// Whether pane `pane` is in this tree.
     pub fn has_pane(&self, pane: u32) -> bool {
         self.root.pane(pane).is_some()

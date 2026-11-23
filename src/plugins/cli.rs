@@ -447,7 +447,12 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
                 .iter()
                 .map(|c| {
                     let keys = c.keys.as_deref().map(|k| format!("  [{k}]")).unwrap_or_default();
-                    format!("{}  {}{keys}", c.id, c.title)
+                    let on = match c.on {
+                        Some(true) => "  (on)",
+                        Some(false) => "  (off)",
+                        None => "",
+                    };
+                    format!("{}  {}{on}{keys}", c.id, c.title)
                 })
                 .collect::<Vec<_>>()
                 .join("\n"))
