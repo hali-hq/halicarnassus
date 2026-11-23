@@ -352,7 +352,7 @@ impl Tiling {
                 match self.place_ghost() {
                     Some(id) if shows.is_empty() => self.start_picking(id),
                     Some(id) if shows == NEW_THREAD => {
-                        self.new_thread_in(id);
+                        self.new_thread_in(id, None);
                     }
                     Some(id) => {
                         // Shown like any `open`: a thread becomes the active one.

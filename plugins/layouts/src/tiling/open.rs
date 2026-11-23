@@ -455,7 +455,7 @@ impl Tiling {
     pub fn new_thread_if_empty(&mut self) {
         let pane = self.command_pane();
         if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) {
-            self.new_thread_in(pane);
+            self.new_thread_in(pane, None);
         }
     }
 
