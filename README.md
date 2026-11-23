@@ -33,6 +33,7 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.idle-compact  /compact idle threads before their cache expires       │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
+│  hal.notifications  toasts: a thread needs you or finished, plugins' news │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -132,6 +133,8 @@ hal screenshot <file.png>          capture the window (macOS asks for Screen Rec
 hal merge <id>                     hand a pending update to a new Claude thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
 hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
+hal notify <title> [--body …] [--level …] [--open <ref>]  a toast in the window's corner
+hal notifications [click|dismiss <id>]  the notifications not yet dismissed
 hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files)
 ```
 
@@ -211,6 +214,11 @@ runtime (`themes`).
 - Streaming Markdown, a selectable transcript (drag, double/triple-click, ⌘C), tool calls as a
   compact work log with diffs, todo lists, plans and nested **subagent** activity
 - Inline permission prompts, **AskUserQuestion** as a real question card
+- **Notifications**: a toast in the corner when a thread needs you (a permission prompt or a
+  question) or finishes a turn you started, unless you're looking at it. Warnings and errors
+  stay until handled; the rest fade. Any plugin can send them (`host::notify`), and so can
+  scripts and threads (`hal notify`). A click opens what it's about; ⇧⌘J opens the newest,
+  ⇧⌘X dismisses them all
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code

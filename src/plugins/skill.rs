@@ -310,6 +310,9 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 - `hal reset <id>` drops the user's copy of a built-in (it's moved to a backup folder).
 - `hal processes [id]` lists the processes plugins have started: pid, pty or pipe, running
   or exit code, output size, command.
+- `hal notify <title…> [--body …] [--level info|success|warning|error] [--open <ref>] [--key
+  <key>] [--sticky]` shows the user a toast (a click opens `<ref>`); `hal notifications` lists
+  the ones not yet dismissed, `hal notifications click|dismiss <id>` acts on one.
 
 ## Trying a change like a user would
 
@@ -579,6 +582,13 @@ Rules:
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
   and takes it away on release, any key or click; it draws its own card.
+- Tell the user something with `host::notify(&NotificationSpec {{ key, kind, level, title, body,
+  open, actions, sticky }})`: a toast in the corner, and an entry in `host::notifications()`
+  until it's withdrawn (`host::withdraw_notification(key)`), dismissed or clicked. A later one
+  with the same key replaces it; `open` is the reference a click shows; `actions` are buttons,
+  which (like a click) arrive as `UiEvent::NotificationActivated`. Warnings, errors and
+  `sticky` ones stay; the rest fade. At most 20 per 10 s. `hal.notifications` draws the toasts
+  (`host::set_toast_panel`) and sends the app's own (a thread needs you, or finished).
 - Things on screen are named by references: `thread:<id>`, `file:<path>`, `terminal:<id>`,
   `panel:<plugin-id>/<panel>`, or your own kind (`<plugin-id>:…`); `hal_sdk::Ref` builds them.
   `host::open(ref, placement)` asks the layout to show one; `host::close(ref)` takes it away;

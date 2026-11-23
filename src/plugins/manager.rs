@@ -800,6 +800,7 @@ fn swap_in(
     eprintln!("[plugins] loaded {plugin_id} ({key})");
     // The new build sets its own (in `init`, applied below).
     super::hint::forget(&plugin_id, cx);
+    super::notifications::forget(&plugin_id, cx);
     if !effects.is_empty() {
         registry::apply_effects(&plugin_id, effects, cx);
     }

@@ -77,6 +77,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "notifications"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "palette"
 version = "0.1.0"
 dependencies = [
