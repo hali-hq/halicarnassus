@@ -13,7 +13,7 @@
 //! input for the hour-long one), so writing a whole conversation again is
 //! what this saves. Other providers' caches work differently (OpenAI's has no
 //! write premium and can last much longer), so their threads are left alone.
-//! Its setting lives in Settings › Claude, under Prompt cache: the Claude
+//! Its setting lives in Settings › Providers › Claude, under Prompt cache: the Claude
 //! section mounts this plugin's `settings` panel there.
 //!
 //! The host tracks the cache (`thread-info.cache-expires-at`); this plugin
@@ -188,7 +188,7 @@ impl IdleCompact {
         format!("check:{}", self.generation)
     }
 
-    /// Settings › Claude, under Prompt cache (mounted there, so it sizes to
+    /// Settings › Providers › Claude, under Prompt cache (mounted there, so it sizes to
     /// its content).
     fn settings(&self, hl: Option<&str>) -> El {
         let option = |label: String, on: bool, value: String| {
@@ -255,7 +255,7 @@ impl IdleCompact {
 
 impl Plugin for IdleCompact {
     fn manifest(&self) -> Manifest {
-        // No section of its own: Settings › Claude mounts the panel (and
+        // No section of its own: Settings › Providers › Claude mounts the panel (and
         // lists the setting for search).
         manifest(ID, "Compact when idle")
             .description("Compact idle Claude threads just before their prompt cache expires")
