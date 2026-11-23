@@ -19,6 +19,7 @@ use crate::{
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
     git,
+    import::ImportOrigin,
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, Handoff, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
         ModelInfo, PermissionMode, PermissionRequest, StartConfig, TurnResult, protocol,
@@ -195,6 +196,10 @@ pub enum ItemKind {
 pub struct Item {
     pub id: u64,
     pub kind: ItemKind,
+    /// When it entered the transcript (unix seconds). `None` for items from
+    /// before the app recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// A message on its way to Claude, shown apart from the transcript until
@@ -403,6 +408,10 @@ pub struct Thread {
     /// Where the session is working now, if not `cwd`: Claude can move
     /// (`cd`, a worktree), and the transcript says where to.
     pub work_dir: Option<PathBuf>,
+    /// The folder the session last worked in before the thread moved to
+    /// `cwd` ([`Thread::move_to_folder`]). The transcript still ends there
+    /// until the session runs again, so there it means `cwd`.
+    moved_from: Option<PathBuf>,
     /// The git checkout `work_dir()` is in (see [`Thread::refresh_location`]).
     pub checkout: Option<git::Checkout>,
     /// The session's transcript file, once found.
@@ -475,6 +484,8 @@ pub struct Thread {
     quiet_turn: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
+    /// Imported from another app: where from (see `crate::import`).
+    pub imported: Option<ImportOrigin>,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -504,6 +515,25 @@ pub struct Thread {
     _ticker: Option<Task<()>>,
     /// The running [`Thread::refresh_location`].
     _location: Option<Task<()>>,
+}
+
+/// What [`Thread::imported`] makes a thread from.
+pub struct ImportedThread {
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+    /// The agent provider plugin; `None`: Claude Code.
+    pub provider: Option<String>,
+    /// The session to carry on from (forked on the first message).
+    pub session: Option<String>,
+    /// Where a Claude Code session's transcript is.
+    pub claude_config_dir: Option<PathBuf>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub origin: ImportOrigin,
+    pub items: Vec<ItemKind>,
 }
 
 /// A thread's live process and mid-turn state, handed from one build of the
@@ -577,6 +607,7 @@ impl Thread {
             checkout: git::checkout(&cwd),
             cwd,
             work_dir: None,
+            moved_from: None,
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
@@ -610,6 +641,7 @@ impl Thread {
             request_started: None,
             quiet_turn: false,
             fork_pending: false,
+            imported: None,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -626,6 +658,27 @@ impl Thread {
             _ticker: None,
             _location: None,
         }
+    }
+
+    /// A thread made from a conversation imported from another app (see
+    /// `crate::import`): its transcript as given, and the session it
+    /// continues, which its first message forks so the original is left
+    /// alone.
+    pub fn imported(setup: ImportedThread) -> Self {
+        let mut thread = Thread::new(setup.cwd, setup.model, setup.effort, setup.mode);
+        thread.title = setup.title.map(Into::into);
+        thread.provider = setup.provider;
+        thread.fork_pending = setup.session.is_some();
+        thread.session_id = setup.session;
+        thread.claude_config_dir = setup.claude_config_dir;
+        thread.created_at = setup.created_at;
+        thread.updated_at = setup.updated_at;
+        thread.imported = Some(setup.origin);
+        for kind in setup.items {
+            thread.push(kind);
+        }
+        thread.persist_dirty = true;
+        thread
     }
 
     /// Restore a saved thread. The Claude Code session is resumed lazily on
@@ -664,6 +717,7 @@ impl Thread {
             thread.work_dir = snapshot.work_dir;
             thread.checkout = git::checkout(thread.work_dir());
         }
+        thread.moved_from = snapshot.moved_from;
         thread.worktree = snapshot.worktree;
         if let Some(name) = &thread.worktree
             && thread.session_id.is_none()
@@ -677,6 +731,7 @@ impl Thread {
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
+        thread.imported = snapshot.imported;
         if let Some(path) = moved_to {
             let waiting = if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
             // Still where it was: the worktree was waiting for its name.
@@ -741,9 +796,11 @@ impl Thread {
             context: self.context.as_ref(),
             claude_config_dir: self.claude_config_dir.as_deref(),
             work_dir: self.work_dir.as_deref(),
+            moved_from: self.moved_from.as_deref(),
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
+            imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
@@ -793,6 +850,11 @@ impl Thread {
     }
 
     fn set_work_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let had_moved = self.moved_from.is_some();
+        let dir = settle_moved(&mut self.moved_from, &self.cwd, dir);
+        if had_moved && self.moved_from.is_none() {
+            self.persist_dirty = true;
+        }
         let dir = (dir != self.cwd).then_some(dir);
         let moved = dir != self.work_dir;
         if moved {
@@ -913,6 +975,7 @@ impl Thread {
         self.items.push(Item {
             id: self.next_item_id,
             kind,
+            at: Some(store::now_unix()),
         });
         self.next_item_id += 1;
         self.mark_dirty(ix);
@@ -1118,6 +1181,67 @@ impl Thread {
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, envelope });
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Whether the thread can move to the folder `to` now (see
+    /// [`Thread::move_to_folder`]), and why not.
+    pub fn can_move_to(&self, to: &Path) -> Result<(), String> {
+        if !to.is_dir() {
+            return Err(format!("{} isn't a folder.", to.display()));
+        }
+        if to == self.cwd {
+            return Err(format!("It's in {} already.", self.cwd.display()));
+        }
+        if self.provider.is_some() && self.has_started() {
+            return Err("Only Claude Code threads can move once they've started.".to_owned());
+        }
+        if !self.is_idle(store::now_unix()) {
+            return Err("It's busy (a turn, a background task, a message on its way or a question for you); \
+                        move it once that's done."
+                .to_owned());
+        }
+        Ok(())
+    }
+
+    /// Have the thread work in the folder `to` from now on: its project is
+    /// that folder's. The process ends; the next message resumes the session
+    /// there, and Claude Code finds its transcript by id wherever it was
+    /// written, carries on writing to it and tells Claude where it is now.
+    /// A worktree it was to start in goes with it, if `to` is in a git
+    /// repository too. Only after [`Thread::can_move_to`] says it can (see
+    /// `AppState::move_thread_to_folder`, which moves its subthreads too).
+    pub fn move_to_folder(&mut self, to: PathBuf, cx: &mut Context<Self>) {
+        if self.session.is_some() {
+            self.end_process();
+        }
+        let from = std::mem::replace(&mut self.cwd, to);
+        if self.session_id.is_some() {
+            // Where its transcript ends, from an earlier move if the session
+            // hasn't run since.
+            let last = self.work_dir.take().unwrap_or_else(|| from.clone());
+            self.moved_from = Some(self.moved_from.take().unwrap_or(last));
+        }
+        self.work_dir = None;
+        self.transcript = None;
+        self.checkout = git::checkout(&self.cwd);
+        if let Some(name) = self.worktree.take() {
+            match self.checkout.as_ref().and_then(|c| c.main.clone()) {
+                Some(main) => {
+                    self.checkout = Some(claude_worktree_checkout(main, &name));
+                    self.worktree = Some(name);
+                }
+                None => self.notice(
+                    format!("{} isn't in a git repository, so this thread works there rather than in the worktree {name}.", self.cwd.display()),
+                    false,
+                ),
+            }
+        }
+        if self.has_started() || !self.items.is_empty() {
+            self.notice(format!("Moved here from {}.", from.display()), false);
+        }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -2538,6 +2662,21 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
     Ok(content)
 }
 
+/// Where a thread that moved (`moved_from`: see [`Thread::move_to_folder`])
+/// works, given `dir`, the folder its transcript ends in: still the old
+/// folder means `cwd`, since the session hasn't run since. Anything else is
+/// the session's own word, and the move is behind it (`moved_from` clears).
+fn settle_moved(moved_from: &mut Option<PathBuf>, cwd: &Path, dir: PathBuf) -> PathBuf {
+    match moved_from {
+        Some(from) if *from == dir => cwd.to_owned(),
+        Some(_) => {
+            *moved_from = None;
+            dir
+        }
+        None => dir,
+    }
+}
+
 /// The checkout a Claude Code worktree `name` of `main` will be, before
 /// it's there (see [`Thread::claude_worktree`]).
 fn claude_worktree_checkout(main: PathBuf, name: &str) -> git::Checkout {
@@ -2593,6 +2732,20 @@ mod tests {
         // Anything but a lone command still says who it's from.
         assert!(wire_text("please /compact", &trusted).starts_with("[From "));
         assert!(wire_text("/ not a command", &trusted).starts_with("[From "));
+    }
+
+    #[test]
+    fn a_moved_thread_ignores_its_old_folder_until_the_session_runs() {
+        let (old, new, wt) = (PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/b/wt"));
+        let mut moved = Some(old.clone());
+        // The transcript still ends in the old folder: it's in the new one.
+        assert_eq!(settle_moved(&mut moved, &new, old.clone()), new);
+        assert_eq!(moved, Some(old.clone()));
+        // The session ran (here, or in a worktree): the move is behind it.
+        assert_eq!(settle_moved(&mut moved, &new, wt.clone()), wt);
+        assert_eq!(moved, None);
+        // Then going back to the old folder is a real move.
+        assert_eq!(settle_moved(&mut moved, &new, old.clone()), old);
     }
 
     #[test]

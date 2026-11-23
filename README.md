@@ -38,6 +38,7 @@ and watch the window update while you keep working.
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
+│  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -65,7 +66,7 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
-  Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  Drag a pane by its name onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
@@ -77,6 +78,10 @@ and watch the window update while you keep working.
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
+  A thread's project is its folder. Started one in the wrong place? Drag it onto another
+  project, or use *Move to project…* (its right-click menu, `m` in the list, or ⌘K, *Thread:
+  Move to another project…*) to pick a project or any folder. It must be idle, and its next
+  message resumes the conversation there.
   A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
   sets how many); the thread you're in, and any working or waiting for you, always show.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
@@ -104,7 +109,9 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
   see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
-  Claude thread just before its cache expires, off by default), **Composer** (model, effort and
+  Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
+  default: turning it on adds Codex's models to the picker, and it says whether Codex was
+  found), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
   Sections can be grouped: one joins another as a tab (`host::extend` with

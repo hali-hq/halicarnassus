@@ -52,12 +52,15 @@ fn narrow_panes_are_cramped() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         live: OnceCell::new(),
+        threads: OnceCell::new(),
         open: Vec::new(),
         panes: 2,
         focused: 3,
         ghost: None,
         widths: vec![(2, 200.), (3, 900.)],
         islands: false,
+        bare: false,
+        numbered: Vec::new(),
     };
     assert!(cx.cramped(2));
     assert!(!cx.cramped(3));

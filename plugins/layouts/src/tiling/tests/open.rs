@@ -253,8 +253,10 @@ fn cmd_n_shows_the_picker_in_place_and_goes_back() {
     let mut t = Tiling::default();
     t.place("thread:x", Placement::Auto);
     let pane = t.focused;
+    assert!(!t.shows_picker());
     // ⌘N: the same pane shows its picker; what it showed is in its history.
     assert!(t.show_picker(pane));
+    assert!(t.shows_picker());
     let p = t.root.pane(pane).unwrap();
     assert_eq!((t.focused, p.show.as_str(), p.back.clone()), (pane, "", vec!["thread:x".to_owned()]));
     // Back again (Escape, ⌘[): the picker isn't a place to come forward to.
@@ -262,4 +264,5 @@ fn cmd_n_shows_the_picker_in_place_and_goes_back() {
     assert!(p.step(false, |_| true));
     assert_eq!(p.show, "thread:x");
     assert!(!p.can_step(true));
+    assert!(!t.shows_picker());
 }

@@ -3,6 +3,15 @@
 Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
+## Vague feature requests: ask first
+
+When the user asks for a feature in a sentence or two and it could be built more than one way,
+question them before writing code. Ask about where it appears (which screen, panel or row),
+how it's reached (click, keys), what it replaces and what it leaves alone. Use
+`AskUserQuestion` and offer concrete options, with a sketch or screenshot when that's clearer.
+A wrong guess costs a build, a merge and a revert. A question costs one turn. Skip this only
+when there's one obvious reading.
+
 ## Plans: the task tracker (`.tasks/`)
 
 Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file
@@ -115,7 +124,11 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait.
 2. Commit the work on its branch.
-3. Merge it into `main` with `--no-ff`.
+3. Merge it into `main` with `--no-ff`. A session in a worktree (ticked "Worktree" when it
+   started, or entered one since) can't run git in the main checkout: Claude Code refuses
+   until the session leaves. That's not a sandbox. Call `ExitWorktree` with `keep` (load it
+   with ToolSearch) and the session moves back to the main checkout, with the branch and
+   worktree kept, then merge from there.
 4. Close out the docs: mark the issue done and log it in today's history file.
 5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
    Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it

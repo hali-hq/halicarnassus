@@ -22,7 +22,7 @@ use super::{
     toolchain::{self, Toolchain},
     upstream::{self, Outcome},
 };
-use crate::{app_state, store};
+use crate::{app_state, processes::grants::ProjectPlugins, store};
 
 const WASM_TARGET: &str = "wasm32-wasip2";
 const WATCH_EVERY: Duration = Duration::from_millis(700);
@@ -260,31 +260,83 @@ fn project_folders(cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut trusted = Vec::new();
     let mut unasked = Vec::new();
     for path in paths {
-        match crate::processes::grants::project_trust(&path.to_string_lossy(), cx) {
+        let folder = path.to_string_lossy();
+        match crate::processes::grants::project_trust(&folder, cx) {
             Some(true) => trusted.push(path),
             Some(false) => {}
+            // Being asked already: don't read its sources again every tick.
+            None if crate::processes::grants::is_project_pending(&folder, cx) => {}
             None => unasked.push(path),
         }
     }
     (trusted, unasked)
 }
 
-/// Ask about untrusted projects that have plugins (off the main thread:
-/// it looks at each project's folder).
+/// Ask about untrusted projects that have plugins, listing what each plugin
+/// will ask for (off the main thread: it reads each project's folder).
 async fn ask_about_projects(unasked: Vec<PathBuf>, cx: &mut AsyncApp) {
     if unasked.is_empty() {
         return;
     }
-    let with_plugins: Vec<PathBuf> = cx
+    let with_plugins: Vec<(PathBuf, ProjectPlugins)> = cx
         .background_spawn(async move {
-            unasked.into_iter().filter(|root| !project_plugin_dirs(root).is_empty()).collect()
+            unasked
+                .into_iter()
+                .filter_map(|root| {
+                    let plugins: ProjectPlugins = project_plugin_dirs(&root)
+                        .iter()
+                        .filter_map(|dir| Some((crate_name(&dir.join("Cargo.toml"))?, declared_capabilities(dir))))
+                        .collect();
+                    (!plugins.is_empty()).then_some((root, plugins))
+                })
+                .collect()
         })
         .await;
     cx.update(|cx| {
-        for root in with_plugins {
-            crate::processes::grants::request_project_trust(&root.to_string_lossy(), cx);
+        for (root, plugins) in with_plugins {
+            crate::processes::grants::request_project_trust(&root.to_string_lossy(), plugins, cx);
         }
     });
+}
+
+/// The capabilities a plugin's source asks for, read from the
+/// `.capability("…")` calls in `<dir>/src` before it's built (building runs
+/// its code). Only those the user is asked about ([`grants::ASKED`]), in that
+/// order. A guess, so the trust card can list them: one named any other way
+/// (a constant, say) is asked about when the plugin first uses it.
+///
+/// [`grants::ASKED`]: crate::processes::grants::ASKED
+pub fn declared_capabilities(dir: &Path) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::<String>::new();
+    let mut stack = vec![dir.join("src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        // Not following links: a repository may hold a loop.
+        for entry in read.flatten() {
+            let (path, kind) = (entry.path(), entry.file_type());
+            if kind.as_ref().is_ok_and(std::fs::FileType::is_dir) {
+                stack.push(path);
+            } else if kind.as_ref().is_ok_and(std::fs::FileType::is_file)
+                && path.extension().is_some_and(|e| e == "rs")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                found.extend(capability_literals(&text).map(str::to_owned));
+            }
+        }
+    }
+    crate::processes::grants::ASKED
+        .iter()
+        .filter(|c| found.contains(**c))
+        .map(|c| (*c).to_owned())
+        .collect()
+}
+
+/// The string literals passed to `.capability(…)` in `source`.
+fn capability_literals(source: &str) -> impl Iterator<Item = &str> {
+    source.split(".capability(").skip(1).filter_map(|rest| {
+        let (literal, _) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+        Some(literal)
+    })
 }
 
 fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
@@ -793,7 +845,9 @@ fn swap_in(
             entry.runtime_theme.clear();
             entry.view_keys.clear();
             entry.scoped_commands.clear();
+            entry.command_states.clear();
             entry.list_drops.clear();
+            entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();
         }
@@ -1512,6 +1566,37 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_capabilities_from_a_plugins_source() {
+        let source = r#"
+            Manifest::builder("x")
+                .capability("write-files")
+                .capability( "read-files")
+                .capability(MINE)
+                .capability("importer");
+            let _ = host::capability("process");
+        "#;
+        assert_eq!(
+            capability_literals(source).collect::<Vec<_>>(),
+            ["write-files", "read-files", "importer"],
+            "literals only; `host::capability` asks, it doesn't declare"
+        );
+
+        let dir = std::env::temp_dir().join(format!("hal-test-caps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/view")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), source).unwrap();
+        std::fs::write(dir.join("src/view/mod.rs"), r#".capability("threads")"#).unwrap();
+        std::fs::write(dir.join("src/notes.txt"), r#".capability("process")"#).unwrap();
+        // A loop doesn't hang it.
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("src/view/again")).unwrap();
+        assert_eq!(
+            declared_capabilities(&dir),
+            ["read-files", "write-files", "threads"],
+            "only what the user is asked about, in the card's order, from .rs files"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_crate_name_from_package_section() {

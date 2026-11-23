@@ -556,7 +556,8 @@ interface types {
         input-paths(tuple<string, list<string>>),
         /// An input gained or lost focus: (input id, focused).
         input-focus(tuple<string, bool>),
-        /// The user picked files after `pick-files`: (token, paths). Empty if cancelled.
+        /// The user picked files after `pick-files`, or a folder after
+        /// `pick-folder`: (token, paths). Empty if cancelled.
         files-picked(tuple<string, list<string>>),
         /// One of your contributed commands ran (keybinding or palette).
         command(string),
@@ -1500,9 +1501,27 @@ interface types {
     record command-ref {
         /// Qualified: "<plugin-id>/<name>".
         id: string,
+        /// What it says now: its `command-state` title if its plugin set
+        /// one, else its manifest's.
         title: string,
         keys: option<string>,
         plugin-name: string,
+        /// For a command that turns something on and off: whether it's on
+        /// now (`command-state.on`). None: it isn't one.
+        on: option<bool>,
+    }
+
+    /// What one of your commands says now, when that depends on state
+    /// (`set-command-state`).
+    record command-state {
+        /// Shown instead of its manifest title in ⌘K (an action that
+        /// changes with state: "Exit focus mode" while it's on). None: the
+        /// manifest's. Settings › Keybindings keeps the manifest's.
+        title: option<string>,
+        /// For a command that turns something on and off, or picks one of
+        /// a few (a theme): whether it's on now. ⌘K ticks the ones that
+        /// are. None: it isn't one.
+        on: option<bool>,
     }
 }
 
@@ -1510,7 +1529,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
         thread-options,
-        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
+        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
@@ -1547,6 +1566,10 @@ interface host {
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
     /// on a `/compact` once it's done (the context's size before and after).
     item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
+    /// When an item entered the transcript (unix seconds): a message when
+    /// Claude read it, a turn's end when the turn ended. None for items from
+    /// before the app recorded times.
+    item-time: func(thread: string, item: u64) -> option<u64>;
     /// Every provider's models: Claude Code's, then each provider plugin's
     /// with values qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
@@ -1592,6 +1615,16 @@ interface host {
     /// Move a thread to position `to` in its project's `threads` (past the
     /// end: last). The order is saved.
     move-thread: func(id: string, to: u32);
+    /// Have a thread work in another folder (a full path) from now on, which
+    /// puts it in that folder's project (a worktree's is its repository's),
+    /// added if need be, at the top; within its own project it keeps its
+    /// place. The subthreads it started in its folder go with it. Its next
+    /// message resumes its conversation there. Needs "threads". Errors,
+    /// moving nothing, if the folder isn't one, or it (or one of those
+    /// subthreads) is busy: a turn, a background task, a message on its way
+    /// or a question for the user. Only Claude Code threads can move once
+    /// started. Applied right after your call returns.
+    move-thread-to-folder: func(id: string, folder: string) -> result<_, string>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
     /// Start a thread in a new git worktree called `name` of the repository
@@ -1663,6 +1696,9 @@ interface host {
     toggle-expanded: func(thread: string, item: u64);
     /// Show a file picker; the result arrives as `ui-event::files-picked(token, paths)`.
     pick-files: func(token: string, images-only: bool);
+    /// Show a folder picker titled `prompt` (the button's label); the folder
+    /// arrives as `ui-event::files-picked(token, [path])`, none if cancelled.
+    pick-folder: func(token: string, prompt: string);
     /// Copy a file into app storage as an attachment (images only).
     import-attachment: func(path: string) -> result<attachment, string>;
 
@@ -1738,6 +1774,22 @@ interface host {
     /// One plugin's panel at a time: the latest call wins. `none` stops
     /// yours. Set it in `init`: it's forgotten when your plugin reloads.
     set-modifier-hint: func(panel: option<string>, delay-ms: u32);
+    /// Be told when the user holds modifier keys and nothing else, on the
+    /// modifier hint's terms (see `set-modifier-hint`) but with no panel:
+    /// once the same modifiers have been held for `delay-ms` milliseconds
+    /// (at most 10 s), when one is added or released while you've been
+    /// told, and when the hold ends (all released, a key or the mouse
+    /// pressed, the window loses focus, a modal comes up…). Each time you
+    /// get `ui-event::timer(token)`; read what's held with
+    /// `held-modifiers`. For drawing something in your own views while a
+    /// modifier is held (numbers on what a ⌃-digit goes to, say). Any
+    /// number of plugins can watch. `none` stops it. Set it in `init`:
+    /// it's forgotten when your plugin reloads.
+    watch-modifiers: func(token: option<string>, delay-ms: u32);
+    /// The modifiers held, as `watch-modifiers` last told you: those of
+    /// "ctrl", "alt", "shift", "cmd" and "fn", in that order. Empty when
+    /// the hold ended, hasn't lasted your delay yet, or you don't watch.
+    held-modifiers: func() -> list<string>;
 
     // ---- Notifications --------------------------------------------------------
     /// Tell the user something: a toast in the window's corner, kept in the
@@ -1808,7 +1860,8 @@ interface host {
     /// references as shown: an empty thread there survives a restart,
     /// `new-pane-thread` won't reuse it, and the views of slots showing them
     /// are kept (scroll position and all) until they're back on screen.
-    /// Plugins hear `host-event::views-changed` when it changes.
+    /// Plugins hear `host-event::views-changed` when it changes, once the
+    /// next frame is drawn, so `views` then lists what that frame drew.
     set-offscreen: func(references: list<reference>);
     /// What the current layout shows off screen (`set-offscreen`), e.g. to
     /// mark threads open in another workspace. `views` lists only what's
@@ -1819,6 +1872,13 @@ interface host {
     /// e.g. ⌥-click to open something here rather than where it's shown.
     /// Empty outside a click.
     click-modifiers: func() -> list<string>;
+    /// How long ago, in ms, the user last clicked in the window or pressed a
+    /// key that moves about rather than types: one held with ⌘, ⌃ or ⌥, or
+    /// Enter, Escape, Tab, an arrow, Page Up/Down, Home or End. None before
+    /// the first. It tells what the user did from what a plugin or an agent
+    /// did: a `focus-changed` or `active-thread-changed` that follows such
+    /// input within a second or so came from the user.
+    user-input-age: func() -> option<u64>;
     /// Give the keyboard to view `view`, whichever plugin drew it: to what
     /// last had focus in it or a view inside it (an input, a terminal, a
     /// file view), else to the first such thing there. Focus moves to that
@@ -1847,6 +1907,11 @@ interface host {
     /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
     /// them, and running one there is up to you.
     scope-commands: func(names: list<string>);
+    /// Say what your command `name` (from your manifest) says and whether
+    /// it's on, now: ⌘K shows that (see `command-state`). Set it in `init`
+    /// and again whenever it changes; setting what it already says costs
+    /// nothing. Forgotten when your plugin reloads.
+    set-command-state: func(name: string, state: command-state);
     /// Mark some of your `drop`/`drop-reference` targets as items of a
     /// list laid out along an axis (rows: `vertical`, tabs: `horizontal`),
     /// by the start of their action (`("row-drop", vertical)` covers
@@ -1856,6 +1921,19 @@ interface host {
     /// of the highlight a pane gets. Replaces what you set before; set it
     /// in `init` (it's forgotten when your plugin reloads).
     list-drops: func(targets: list<tuple<string, axis>>);
+    /// Draw some of your nodes as sliders, by the start of their `click`
+    /// action: `("idle", 8)` makes a node whose click is `idle:<stop>` a
+    /// slider with stops 0 to 7, at the stop its action names. The node's
+    /// box is the slider (give it a width, and a height of about 20px;
+    /// `hal_sdk::slider` does), its children aren't drawn, and the host
+    /// draws the track and thumb in the theme's colors. Pressing or dragging
+    /// along it, or the arrow keys, Home and End once it has the keyboard,
+    /// send `ui-event::action("idle:<stop>")` each time the stop changes:
+    /// render the new stop back (it's a controlled component). Map stops to
+    /// values yourself, so a scale can be uneven (15 minutes, an hour, a
+    /// day). Replaces what you set before; set it in `init` (it's
+    /// forgotten when your plugin reloads).
+    sliders: func(sliders: list<tuple<string, u32>>);
     /// The commands that belong to their plugin's views (`scope-commands`),
     /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
     /// count one sharing keys with a global command as a conflict.
@@ -2043,6 +2121,39 @@ interface host {
     /// it; those for one it has stopped (`agent.stop`) are refused.
     agent-emit: func(session: string, events: string) -> result<_, string>;
 
+    // ---- Importing conversations ---------------------------------------------------
+    // An importer brings conversations in from another app (Claude Code, Claude
+    // Desktop, T3 Code, …) as threads; see `sdk::import`. Declare the
+    // "importer" capability (no approval: reading another app's files needs
+    // "read-files", which does). The host drives an importer through `call`:
+    //   `import.list []`    say what you can import, with `import-offer`;
+    //   `import.load [id]`  hand that conversation over, with `import-deliver`.
+    // Answer each at once (start the work, don't wait for it).
+
+    /// What you can import: a JSON array of offers (`sdk::import::Offer`),
+    /// replacing what you offered before. `complete` is false while you're
+    /// still looking; offer what you have so far as you go.
+    import-offer: func(offers: string, complete: bool) -> result<_, string>;
+    /// Your offer `id` as a conversation, as JSON (`sdk::import::Conversation`),
+    /// or why it can't be imported. The host makes it a thread.
+    import-deliver: func(id: string, conversation: result<string, string>) -> result<_, string>;
+    /// Everything the importers offer, as JSON (`sdk::import::Importable`):
+    /// each importer's offers, whether it's still looking, and which offers
+    /// are being imported, failed, or are threads already.
+    importable: func() -> string;
+    /// Ask every importer what it can import now (`import.list`). Read the
+    /// answers with `importable` as they come in.
+    import-refresh: func();
+    /// Import importer `plugin`'s offer `id` as a thread (needs "threads").
+    /// Follow it in `importable`, which has the thread once it's made.
+    import-conversation: func(plugin: string, id: string) -> result<_, string>;
+    /// The user's home folder (absolute), where other apps keep their data.
+    /// Paths the host shows people (`claude-config`) start `~/` for it.
+    home-dir: func() -> string;
+    /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
+    /// (needs "read-files"). Fewer at the end of the file; none past it.
+    read-file-range: func(path: string, offset: u64, max-bytes: u32) -> result<list<u8>, string>;
+
     // ---- Resource usage (a task manager) ------------------------------------------
     use types.{usage-sample};
 
@@ -2126,6 +2237,11 @@ interface host {
     /// lists navigated with the keyboard: call it when the highlight moves.
     /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
     scroll-to-child: func(id: string, child: u32);
+    /// Scroll the `list` row or `scroll-y` box your node `id` is in the
+    /// least it takes to show that node, when it next draws (its top, if
+    /// it's taller than the box). For a highlight moving inside one tall row
+    /// of a list, which `scroll-to-child` can only show as a whole.
+    scroll-to-node: func(id: string);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything
     /// drawn inside the node is blurred too, except the `cutout`. The glass
@@ -2231,6 +2347,66 @@ interface host {
     webview-find: func(handle: u32, query: string, forward: bool);
     /// Close the page.
     webview-close: func(handle: u32);
+
+    /// A JavaScript dialog a page is waiting on (see `webview-dialog`).
+    record webview-dialog-info {
+        /// "alert" (OK only), "confirm" (OK or Cancel) or "prompt" (a line
+        /// of text, or Cancel).
+        kind: string,
+        message: string,
+        /// A prompt's suggested answer; empty for the others.
+        default-text: string,
+        /// Who's asking: the host (and port) of the frame that opened it,
+        /// e.g. "localhost:3000"; empty for a page with none (a file).
+        origin: string,
+    }
+
+    /// The dialog page `handle` is waiting on (`alert()`, `confirm()`,
+    /// `prompt()`), if any. The page's scripts wait until it's answered.
+    /// When one opens or goes you get the page's `on-change`, and the page
+    /// gives up the keyboard (it can't take keys meanwhile). Nothing can draw
+    /// over a page, so show it beside it. It goes unanswered (as Cancel) if
+    /// the page navigates or closes.
+    webview-dialog: func(handle: u32) -> option<webview-dialog-info>;
+    /// Answer page `handle`'s dialog: `ok` is OK (false: Cancel), and `text`
+    /// is a prompt's answer. Does nothing if it has none.
+    webview-answer-dialog: func(handle: u32, ok: bool, text: string);
+
+    /// A file one of your pages is downloading or downloaded (see
+    /// `webview-downloads`).
+    record webview-download {
+        id: u32,
+        /// The page that started it (it may have closed since; the download
+        /// carries on).
+        page: u32,
+        /// Where it comes from.
+        url: string,
+        /// The file's name in the Downloads folder; empty until it's known.
+        name: string,
+        /// Bytes received so far, and in all (0 if the server didn't say).
+        received: u64,
+        total: u64,
+        /// "downloading", "done", "failed" or "cancelled".
+        state: string,
+        /// Why it failed.
+        error: option<string>,
+    }
+
+    /// Your pages' downloads, oldest first. A link the page can't show (a
+    /// file sent as an attachment, a type WebKit doesn't display, a link
+    /// with `download`) is saved to the Downloads folder under a name no
+    /// file there has. You get the page's `on-change` when one starts, a few
+    /// times a second while it runs, and when it ends; once that page is
+    /// closed, another of your pages' (with none open, nothing: read the list
+    /// when you next open one). They're kept until you forget them (or the
+    /// app quits).
+    webview-downloads: func() -> list<webview-download>;
+    /// Stop download `id`; what it had saved is deleted.
+    webview-download-cancel: func(id: u32);
+    /// Show download `id`'s file in Finder.
+    webview-download-reveal: func(id: u32);
+    /// Take download `id` off the list (cancelling it if it's running).
+    webview-download-forget: func(id: u32);
 }
 
 world plugin {

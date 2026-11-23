@@ -13,6 +13,9 @@ pub(super) struct Ctx {
     /// Threads being worked on (`util::live_threads`), also fetched when a
     /// picker is drawn.
     pub(super) live: OnceCell<Vec<String>>,
+    /// Every thread (`host::threads`), for when each was last active; also
+    /// fetched when a picker is drawn.
+    pub(super) threads: OnceCell<Vec<ThreadSummary>>,
     /// What the panes show, in every workspace (see
     /// [`Tiling::open_references`]).
     pub(super) open: Vec<String>,
@@ -26,18 +29,22 @@ pub(super) struct Ctx {
     pub(super) widths: Vec<(u32, f32)>,
     /// Panes float apart as rounded islands (see [`Chrome`]).
     pub(super) islands: bool,
+    /// Focus mode: the tab strip has no fill or line under it.
+    pub(super) bare: bool,
+    /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
+    /// digit. Empty otherwise.
+    pub(super) numbered: Vec<u32>,
 }
 
 impl Ctx {
     /// Whether pane `id` is too narrow for its split buttons: then its header
-    /// keeps only the grip, the title (as much as fits) and ✕.
+    /// keeps only the title (as much as fits) and ✕.
     pub(super) fn cramped(&self, id: u32) -> bool {
         self.widths.iter().any(|(p, w)| *p == id && *w < CRAMPED_BELOW)
     }
 
-    /// Whether pane `id` is so narrow that only ✕ fits in its header (the
-    /// grip goes too; the pane still moves by keys and ⌘-drag from the
-    /// sidebar).
+    /// Whether pane `id` is so narrow that its header keeps only a sliver of
+    /// padding, to leave room for the title and ✕.
     pub(super) fn sliver(&self, id: u32) -> bool {
         self.widths.iter().any(|(p, w)| *p == id && *w < SLIVER_BELOW)
     }
@@ -52,7 +59,12 @@ impl Ctx {
 
     /// What a picker ranks by.
     pub(super) fn ranking(&self) -> Ranking<'_> {
-        Ranking { recent: self.recent(), active: self.active(), live: self.live.get_or_init(live_now), open: &self.open }
+        let live = self.live.get_or_init(|| util::live_threads(self.threads(), host::now()));
+        Ranking { recent: self.recent(), active: self.active(), live, open: &self.open }
+    }
+
+    pub(super) fn threads(&self) -> &[ThreadSummary] {
+        self.threads.get_or_init(host::threads)
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
@@ -83,20 +95,29 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
 impl Tiling {
     /// The layout, `width` px wide (0 until it's known). `titlebar`: its
     /// top row doubles as the window's title bar (nothing is drawn above it).
-    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome) -> El {
+    /// `numbered`: ⌃ is held, so each pane shows the digit that goes to it.
+    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome, numbered: bool) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
             live: OnceCell::new(),
+            threads: OnceCell::new(),
             open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),
             ghost: None,
             widths: Vec::new(),
             islands: chrome == Chrome::Islands,
+            bare: false,
+            numbered: Vec::new(),
         };
+        if self.ghost.is_none()
+            && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
+        {
+            return self.focus_mode_view(pane, width, &mut cx);
+        }
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
         let chosen = self.chosen();
@@ -107,6 +128,13 @@ impl Tiling {
             }
             None => &self.root,
         };
+        // One pane has nothing to choose between.
+        if numbered && cx.ghost.is_none() {
+            cx.numbered = self.numbered();
+            if cx.numbered.len() < 2 {
+                cx.numbered.clear();
+            }
+        }
         if width > 0. {
             cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
         }
@@ -172,10 +200,14 @@ impl Tiling {
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
+                // Island panes tell what they show, so it can frame its
+                // insides to match (the conversation's drawer, a card).
+                let props = if cx.islands { ISLAND_PROPS } else { "{}" };
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
             // The pane being moved, in its new place under the glass.
-            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())));
+            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+            .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| d.child(number_badge(n, cx.focused == id)));
         if cx.islands { div().size_full().p(ISLAND_GAP / 2.).child(el) } else { el }
     }
 
@@ -194,7 +226,7 @@ impl Tiling {
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(6.)
             // Islands: no line under it, and no fill over the frame's corners.
-            .when(!cx.islands, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
+            .when(!cx.islands && !cx.bare, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
@@ -273,6 +305,10 @@ impl Tiling {
                 .on_click(action("tab-new", id))
                 .child(icon("plus").size(12.)),
         )
+        // Focus mode has no header, whose ✕ holds "Close this pane?".
+        .when(cx.bare && self.confirm_close == Some(id), |d| {
+            d.child(div().flex_1()).child(div().relative().flex_none().child(Self::confirm_card(pane, cx)))
+        })
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the
@@ -304,19 +340,44 @@ impl Tiling {
         let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
         let focused = cx.panes > 1 && cx.focused == id;
         let thread = pane.show.strip_prefix("thread:");
+        // Drag a pane by its name to move it. (The sidebar has none: it
+        // moves by keys.)
+        let name = || {
+            div()
+                .min_w_0()
+                .text_sm()
+                .medium()
+                .truncate()
+                .draggable(action("pane", id))
+                .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
+        };
         let title = match thread {
-            // A conversation's header: title, status, model…
-            // In a narrow pane it may add a second line under this one (`line`
-            // is this one's height): the row grows to fit.
-            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
-                Ref::panel(HEADER),
-                format!("pane-{id}/header"),
-                if thread.is_empty() {
-                    "{}".to_owned()
-                } else {
-                    props(&[("thread", thread), ("line", &height.to_string())])
-                },
-            )),
+            // A conversation's header: its title (ours, so it drags like any
+            // pane's), then the conversation's status and buttons.
+            // In a narrow pane those may add a second line under this one
+            // (`line` is this one's height): the row grows to fit.
+            Some(thread) => div()
+                .flex_1()
+                .min_w_0()
+                .min_h(height)
+                .flex_row()
+                .items_start()
+                .gap(12.)
+                .when(!thread.is_empty(), |d| {
+                    // A click on it focuses the pane, as on the rest of the
+                    // header (the drag stops the press before the host sees it).
+                    let name = name().text_color("text").on_click(action("tile-focus-pane", id));
+                    d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
+                })
+                .child(div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
+                    Ref::panel(HEADER),
+                    format!("pane-{id}/header"),
+                    if thread.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        props(&[("thread", thread), ("line", &height.to_string()), ("untitled", "1")])
+                    },
+                ))),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
             // Click the title to change what the pane shows.
@@ -328,17 +389,12 @@ impl Tiling {
                 .flex_row()
                 .items_center()
                 .child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .medium()
+                    name()
                         .text_color("text-muted")
-                        .truncate()
                         .cursor(CursorStyle::Pointer)
                         .hover(|s| s.text_color("text"))
-                        .tooltip("Change what this pane shows")
-                        .on_click(action("tile-menu", id))
-                        .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned)),
+                        .tooltip("Change what this pane shows, or drag to move it")
+                        .on_click(action("tile-menu", id)),
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
@@ -359,33 +415,17 @@ impl Tiling {
             .flex_row()
             .items_start()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 6. })
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 10. })
             .pr(if sliver { 2. } else { 8. })
             .when(!cx.islands, |d| d.border_b(1.).border_color(if focused { "accent" } else { "border" }))
             .when(top, |d| d.window_drag())
-            .when(!sliver, |d| d.child(first_line(
-                div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .w(16.)
-                    .h(24.)
-                    .rounded(4.)
-                    .cursor(CursorStyle::Pointer)
-                    .text_color(if focused { "accent" } else { "text-faint" })
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("Drag to move this pane")
-                    .draggable(action("pane", id))
-                    .child(icon("grip").size(14.)),
-            )))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
-            // everything in it (the session details button…) jumped about.
+            // everything in it (the drawer's button…) jumped about.
             .child(first_line(self.tools(pane, cx)));
         // A click anywhere else on the header focuses the pane (a
         // conversation's header is a view in the pane, so the host already
-        // says so: `focus_view`). The buttons, grip and title stop the press
+        // says so: `focus_view`). The buttons and title stop the press
         // before it gets here. It's on a node around the row, not the row: the
         // host stops a clicked node's press, which would keep the row's
         // window drag from starting; this way the drag sees it first.
@@ -574,6 +614,31 @@ impl Tiling {
 /// The slot a pane mounts what it shows in. The sidebar's is the same in
 /// every workspace, so switching keeps its one view (scroll position and
 /// all); only one workspace is drawn at a time.
+/// The digit that goes to the pane numbered `n` (from 0: ⌃1…⌃9, then ⌃0),
+/// big in the middle of it while ⌃ is held. The focused pane's is
+/// accented.
+fn number_badge(n: usize, focused: bool) -> El {
+    let digit = (n + 1) % PANE_NUMBERS;
+    div().absolute().inset(0.).flex_row().items_center().justify_center().child(
+        div()
+            .min_w(56.)
+            .h(56.)
+            .px(16.)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(12.)
+            .bg("surface-raised")
+            .shadow()
+            .border(2.)
+            .border_color(if focused { "accent" } else { "border-strong" })
+            .text_size(28.)
+            .semibold()
+            .text_color(if focused { "accent" } else { "text" })
+            .child(digit.to_string()),
+    )
+}
+
 pub(super) fn slot_of(pane: &Pane) -> String {
     if pane.show == SIDEBAR { SIDEBAR_SLOT.to_owned() } else { format!("pane-{}", pane.id) }
 }

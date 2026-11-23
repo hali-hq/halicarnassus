@@ -15,7 +15,10 @@
 //! - each view's own focus handle, which has the keyboard when the view
 //!   itself does rather than a widget in it (`focus-view-itself`);
 //! - the popups open (overlays with a `click-outside` handler), so Esc can
-//!   close the topmost one ([`close_top_popup`]).
+//!   close the topmost one ([`close_top_popup`]);
+//! - when the user last clicked or pressed a key that moves about
+//!   ([`note_user_input`]), so plugins can tell what the user did from what
+//!   a plugin or an agent did (`user-input-age`).
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
@@ -104,6 +107,9 @@ pub struct Screen {
     /// References each layout plugin keeps shown off screen (`set-offscreen`):
     /// only the current layout's count (see [`offscreen`]).
     offscreen: BTreeMap<String, Vec<String>>,
+    /// `offscreen` changed since the last finished frame: that frame's
+    /// commit tells plugins (see [`set_offscreen`]).
+    offscreen_changed: bool,
     /// Focusable widgets each view drew in the frame being drawn, in order.
     drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The same, as of the last finished frame.
@@ -120,6 +126,8 @@ pub struct Screen {
     drawing_popups: Vec<Popup>,
     /// The same, as of the last finished frame.
     popups: Vec<Popup>,
+    /// When the user last clicked or pressed a key that moves about.
+    user_input: Option<Instant>,
 }
 
 /// An overlay drawn with `click-outside` handlers: a menu, a popover.
@@ -251,7 +259,8 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     }
     let drawn: Vec<u64> = screen.drawing.iter().map(|v| v.id).collect();
     screen.last_focused.retain(|id, _| drawn.contains(id));
-    if screen.drawing == screen.views {
+    let offscreen_changed = std::mem::take(&mut screen.offscreen_changed);
+    if screen.drawing == screen.views && !offscreen_changed {
         return;
     }
     screen.views = screen.drawing.clone();
@@ -272,6 +281,27 @@ pub fn press(id: u64, cx: &mut App) {
             }
         });
     }
+}
+
+/// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
+const MOVING_KEYS: [&str; 11] = ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
+
+/// The user clicked (`keystroke` is none) or pressed `keystroke`: note it if
+/// it moves about rather than types (see `user-input-age`).
+pub fn note_user_input(keystroke: Option<&gpui::Keystroke>, cx: &mut App) {
+    if keystroke.is_none_or(moves_about) {
+        cx.default_global::<Screen>().user_input = Some(Instant::now());
+    }
+}
+
+fn moves_about(keystroke: &gpui::Keystroke) -> bool {
+    let m = keystroke.modifiers;
+    m.platform || m.control || m.alt || MOVING_KEYS.contains(&keystroke.key.as_str())
+}
+
+/// How long ago the user last clicked or pressed a key that moves about.
+pub fn user_input_age(cx: &App) -> Option<Duration> {
+    cx.try_global::<Screen>()?.user_input.map(|at| at.elapsed())
 }
 
 /// Move focus to a view (or none). Plugins hear `focus-changed`, and the
@@ -473,7 +503,10 @@ fn props_thread(props: &str) -> Option<String> {
 
 /// A layout said what it shows in places that aren't on screen now
 /// (`set-offscreen`). Plugins hear `views-changed`, since what counts as
-/// shown changed.
+/// shown changed, but only once the next frame is drawn: the layout says it
+/// as it changes, before its views are drawn, so until then `views` is the
+/// old picture. A tab brought to the front is in neither list yet, and
+/// whatever it shows (a web page, a file) would look unshown and be closed.
 pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     references.sort_unstable();
     references.dedup();
@@ -486,7 +519,8 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     } else {
         screen.offscreen.insert(plugin.to_owned(), references);
     }
-    registry::broadcast(t::HostEvent::ViewsChanged, cx);
+    screen.offscreen_changed = true;
+    cx.refresh_windows();
 }
 
 /// What the current layout keeps shown off screen (sorted). A layout that

@@ -284,6 +284,56 @@ fn entries(held: &[String], bindings: &[Keybinding], commands: &[CommandRef]) ->
             .cmp(&key_rank(&b.key))
             .then_with(|| a.title.cmp(&b.title))
     });
+    fold_digits(out)
+}
+
+/// Fold digit keys that do the same thing to a different number ("Go to 1"
+/// on 1 … "Go to 9" on 9) into one entry, "1…9", where the first of them
+/// was. Three or more in a row fold; the title keeps what they share
+/// ("Go to …").
+fn fold_digits(entries: Vec<Entry>) -> Vec<Entry> {
+    // A digit key's kin (its owner, and its title without the number at
+    // the end), and where the digit is on the keyboard: 1…9, then 0.
+    let kin = |e: &Entry| {
+        let digit = match e.key.as_bytes() {
+            [d] if d.is_ascii_digit() && !e.chord => (d - b'0' + 9) % 10,
+            _ => return None,
+        };
+        let stem = e.title.trim_end_matches(|c: char| c.is_ascii_digit());
+        (stem.len() < e.title.len()).then(|| ((e.owner.clone(), stem.to_owned()), digit))
+    };
+    let kins: Vec<_> = entries.iter().map(kin).collect();
+    let digits_of = |k: &(String, String)| {
+        let mut digits: Vec<u8> = kins.iter().flatten().filter(|(o, _)| o == k).map(|(_, d)| *d).collect();
+        digits.sort_unstable();
+        digits
+    };
+    let key = |position: u8| char::from(b'0' + (position + 1) % 10);
+    let mut out = Vec::with_capacity(entries.len());
+    let mut folded: Vec<&(String, String)> = Vec::new();
+    for (entry, k) in entries.into_iter().zip(&kins) {
+        let Some((k, _)) = k else {
+            out.push(entry);
+            continue;
+        };
+        if folded.contains(&k) {
+            continue;
+        }
+        let digits = digits_of(k);
+        match (digits.first(), digits.last()) {
+            // A run with no gaps: "1…5" for 1, 2, 5 would promise 3 and 4.
+            (Some(first), Some(last)) if digits.len() >= 3 && usize::from(last - first) + 1 == digits.len() => {
+                out.push(Entry {
+                    key: format!("{}…{}", key(*first), key(*last)),
+                    chord: false,
+                    title: format!("{}…", k.1),
+                    owner: entry.owner,
+                });
+                folded.push(k);
+            }
+            _ => out.push(entry),
+        }
+    }
     out
 }
 
@@ -361,6 +411,7 @@ mod tests {
             title: String::new(),
             keys: None,
             plugin_name: String::new(),
+            on: None,
         }
     }
 
@@ -422,5 +473,35 @@ mod tests {
         assert_eq!(cmd_shift.len(), 1);
         assert_eq!(cmd_shift[0].title, "Pane: Move");
         assert!(entries(&["ctrl".into()], &bindings, &commands).is_empty());
+    }
+
+    #[test]
+    fn folds_numbered_digits() {
+        let mut bindings: Vec<Keybinding> = (1..=10)
+            .map(|n| {
+                let keys = format!("ctrl-{}", n % 10);
+                binding(&format!("p/pane-{n}"), &format!("Pane: Focus pane {n}"), &[&keys], false)
+            })
+            .collect();
+        bindings.push(binding("p/term", "New terminal", &["ctrl-`"], false));
+        bindings.push(binding("p/a", "Go to 1", &["ctrl-shift-1"], false));
+        bindings.push(binding("p/b", "Go to 2", &["ctrl-shift-2"], false));
+        let commands: Vec<CommandRef> = bindings.iter().map(|b| command(&b.id)).collect();
+        let shown: Vec<(String, String)> = entries(&["ctrl".into()], &bindings, &commands)
+            .into_iter()
+            .map(|e| (e.key, e.title))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("1…0".to_owned(), "Pane: Focus pane …".to_owned()),
+                ("`".to_owned(), "New terminal".to_owned()),
+            ]
+        );
+        // Two don't fold, nor do three with a gap.
+        bindings.push(binding("p/c", "Go to 5", &["ctrl-shift-5"], false));
+        let commands: Vec<CommandRef> = bindings.iter().map(|b| command(&b.id)).collect();
+        let gap = entries(&["ctrl".into(), "shift".into()], &bindings, &commands);
+        assert_eq!(gap.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["1", "2", "5"]);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795454693,
+  "description": "Raised by the user (2026-11-23) while adding Files' Show diff. The file viewer (hal.viewer) could show what a thread changed in the file itself, however it was opened (Files, Changes, a mention): changed lines marked in the margin, and a toggle in its header between the file and its diff.\n\n**Why backlog:** Files → Show diff (reusing the Changes panel's diff view) covers getting to a diff from Files. This would be nicer long-term but is a bigger job: the viewer is built for huge files, so marks have to fit its line model.\n\n**To decide:** which base a file's diff is against when it isn't tied to a thread (a pinned folder): the branch's merge-base, as Files' marks use, or HEAD.",
+  "id": "T-h2pc",
+  "labels": [
+    "viewer"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "backlog",
+  "title": "File viewer: a diff mode for changed files",
+  "updated": 1795454693
+}

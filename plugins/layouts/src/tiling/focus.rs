@@ -195,6 +195,38 @@ impl Tiling {
         true
     }
 
+    /// The panes ⌃1…⌃9 and ⌃0 go to, in that order: every pane but the
+    /// sidebar, read like a page, by where each one's top left corner is
+    /// (row by row, left to right). From `A B D / A C D`, that's A, B, D,
+    /// C. Ten at most.
+    pub fn numbered(&self) -> Vec<u32> {
+        // Fractions of the layout, rounded so that sizes adding up to a
+        // hair off don't break a row apart.
+        let at = |f: f32| (f * 10_000.).round() as i32;
+        let mut rects: Vec<_> = self
+            .root
+            .rects()
+            .into_iter()
+            .filter(|(id, _)| self.root.pane(*id).is_some_and(|p| p.show != SIDEBAR))
+            .map(|(id, r)| ((at(r[1]), at(r[0])), id))
+            .collect();
+        rects.sort_unstable();
+        rects.into_iter().map(|(_, id)| id).take(PANE_NUMBERS).collect()
+    }
+
+    /// ⌃1…⌃9, ⌃0: focus the pane numbered `n` (from 0, as
+    /// [`Tiling::numbered`] lists them) and give it the keyboard, like ⌥⌘ +
+    /// arrow. Returns whether there's such a pane.
+    pub fn focus_number(&mut self, n: usize) -> bool {
+        let Some(to) = self.numbered().get(n).copied() else {
+            return false;
+        };
+        self.drop_ghost();
+        self.focus(to);
+        self.give_keyboard(to);
+        true
+    }
+
     /// Make `pane` the focused one and give it the keyboard, as if the user
     /// went there; what it shows becomes the active thread if it's one
     /// (`hal open --focus`).
@@ -221,6 +253,12 @@ impl Tiling {
             .chain(ids.iter().copied())
             .find(|id| ids.contains(id) && usable(id))
             .unwrap_or(ids[0])
+    }
+
+    /// The slot of the pane the accent marks ([`Tiling::command_pane`]), as
+    /// the views in it are mounted.
+    pub fn command_slot(&self) -> String {
+        self.root.pane(self.command_pane()).map(slot_of).unwrap_or_default()
     }
 
     /// The thread the pane commands act on shows, if it shows one.

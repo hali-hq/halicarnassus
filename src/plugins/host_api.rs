@@ -9,7 +9,7 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
-        wit::hal::plugin::host::{Host, WebviewInfo},
+        wit::hal::plugin::host::{Host, WebviewDialogInfo, WebviewDownload, WebviewInfo},
     },
 };
 use crate::{
@@ -37,6 +37,21 @@ impl HostState {
             Err(format!(
                 "This needs the \"{0}\" capability: add `.capability(\"{0}\")` to your manifest.",
                 agent::plugins::CAPABILITY
+            ))
+        }
+    }
+}
+
+impl HostState {
+    /// The calling plugin declared the `importer` capability. It needs no
+    /// approval either: reading another app's files takes "read-files".
+    fn is_importer(&self) -> Result<(), String> {
+        if self.capabilities.iter().any(|c| c == crate::import::CAPABILITY) {
+            Ok(())
+        } else {
+            Err(format!(
+                "This needs the \"{0}\" capability: add `.capability(\"{0}\")` to your manifest.",
+                crate::import::CAPABILITY
             ))
         }
     }
@@ -200,6 +215,13 @@ impl Host for HostState {
         }
     }
 
+    fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let thread = entity.read(cx);
+        thread.items[thread.item_index(item)?].at
+    }
+
     fn models(&mut self) -> Vec<t::ModelInfo> {
         let cx = self.app();
         let model = |m: &agent::ModelInfo, value: String| t::ModelInfo {
@@ -251,6 +273,46 @@ impl Host for HostState {
     fn agent_emit(&mut self, session: String, events: String) -> Result<(), String> {
         self.is_provider()?;
         agent::plugins::emit(&self.plugin_id, &session, &events)
+    }
+
+    fn import_offer(&mut self, offers: String, complete: bool) -> Result<(), String> {
+        self.is_importer()?;
+        crate::import::offer(&self.plugin_id, &offers, complete)?;
+        self.effects.push(Effect::ImportsChanged);
+        Ok(())
+    }
+
+    fn import_deliver(&mut self, id: String, conversation: Result<String, String>) -> Result<(), String> {
+        self.is_importer()?;
+        let delivered = crate::import::deliver(&self.plugin_id, &id, conversation);
+        // A failure is recorded: show it.
+        self.effects.push(Effect::ImportsChanged);
+        if let Some(conversation) = delivered? {
+            self.effects.push(Effect::ImportCreate(id, Box::new(conversation)));
+        }
+        Ok(())
+    }
+
+    fn importable(&mut self) -> String {
+        crate::import::importable(self.app())
+    }
+
+    fn import_refresh(&mut self) {
+        self.effects.push(Effect::ImportRefresh);
+    }
+
+    fn import_conversation(&mut self, plugin: String, id: String) -> Result<(), String> {
+        self.drive_threads("import conversations as threads")?;
+        self.effects.push(Effect::ImportLoad(plugin, id));
+        Ok(())
+    }
+
+    fn read_file_range(&mut self, path: String, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+        super::fs::read_file_range(self, &path, offset, max_bytes)
+    }
+
+    fn home_dir(&mut self) -> String {
+        std::env::var("HOME").unwrap_or_default()
     }
 
     fn cli_version(&mut self) -> Option<String> {
@@ -329,6 +391,13 @@ impl Host for HostState {
     }
     fn move_thread(&mut self, id: String, to: u32) {
         self.effects.push(Effect::MoveThread(id, to as usize));
+    }
+    fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
+        self.drive_threads("move threads to another folder")?;
+        let cx = self.app();
+        let (_, folder) = app_state::get(cx).read(cx).check_move(&id, Path::new(&folder), cx)?;
+        self.effects.push(Effect::MoveThreadToFolder(id, folder));
+        Ok(())
     }
     fn archived_threads(&mut self) -> Vec<t::ArchivedThread> {
         let cx = self.app();
@@ -510,6 +579,9 @@ impl Host for HostState {
     fn pick_files(&mut self, token: String, images_only: bool) {
         self.effects.push(Effect::PickFiles(token, images_only));
     }
+    fn pick_folder(&mut self, token: String, prompt: String) {
+        self.effects.push(Effect::PickFolder(token, prompt));
+    }
     fn import_attachment(&mut self, path: String) -> Result<t::Attachment, String> {
         attachments::import_file(Path::new(&path))
             .map(|a| to_wit_attachment(&a))
@@ -581,6 +653,12 @@ impl Host for HostState {
     fn set_modifier_hint(&mut self, panel: Option<String>, delay_ms: u32) {
         self.effects.push(Effect::SetModifierHint(panel, delay_ms));
     }
+    fn watch_modifiers(&mut self, token: Option<String>, delay_ms: u32) {
+        self.effects.push(Effect::WatchModifiers(token, delay_ms));
+    }
+    fn held_modifiers(&mut self) -> Vec<String> {
+        super::hint::held_for(&self.plugin_id, self.app())
+    }
 
     // ---- Notifications ------------------------------------------------------------
 
@@ -650,6 +728,11 @@ impl Host for HostState {
         self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
     }
 
+    fn user_input_age(&mut self) -> Option<u64> {
+        let age = super::screen::user_input_age(self.app())?;
+        Some(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+    }
+
     fn focus_view(&mut self, view: u64) {
         self.effects.push(Effect::FocusView(view));
     }
@@ -666,8 +749,16 @@ impl Host for HostState {
         self.effects.push(Effect::ScopeCommands(names));
     }
 
+    fn set_command_state(&mut self, name: String, state: t::CommandState) {
+        self.effects.push(Effect::SetCommandState(name, state));
+    }
+
     fn list_drops(&mut self, targets: Vec<(String, t::Axis)>) {
         self.effects.push(Effect::ListDrops(targets));
+    }
+
+    fn sliders(&mut self, sliders: Vec<(String, u32)>) {
+        self.effects.push(Effect::Sliders(sliders));
     }
 
     fn scoped_commands(&mut self) -> Vec<String> {
@@ -1055,8 +1146,51 @@ impl Host for HostState {
         #[cfg(not(target_os = "macos"))]
         let _ = handle;
     }
+    fn webview_dialog(&mut self, handle: u32) -> Option<WebviewDialogInfo> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::dialog(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let _ = handle;
+            None
+        };
+    }
+    fn webview_answer_dialog(&mut self, handle: u32, ok: bool, text: String) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::answer_dialog(&self.plugin_id, handle, ok, &text);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, ok, text);
+    }
+    fn webview_downloads(&mut self) -> Vec<WebviewDownload> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::downloads::list(&self.plugin_id);
+        #[cfg(not(target_os = "macos"))]
+        return Vec::new();
+    }
+    fn webview_download_cancel(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::cancel(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_reveal(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::reveal(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_forget(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::forget(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
+    }
+
+    fn scroll_to_node(&mut self, id: String) {
+        self.effects.push(Effect::ScrollToNode(id));
     }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)

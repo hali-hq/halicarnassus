@@ -378,12 +378,15 @@ Read these before writing code:
 - `{sdk}/src/lib.rs`: the `Plugin` trait, the manifest builder, `export_plugin!`, helpers,
   `json` and the `persist!`/`persist_enum!` macros for saving state.
 - `{sdk}/src/el.rs`: the element builder. `div()`, `text()`, `sel_text()`, `markdown()`,
-  `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
-  (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
-  Theme tokens and icon names are listed at the top.
+  `icon()`, `image()`, `spinner()`, `text_input()`, `slider()` (register its prefix with
+  `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
+  `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
+  Tailwind-like styles. Theme tokens and icon names are listed at the top.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
-  palette and the tiling picker do this).
+  palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an
+  option in a long card) needs `host::scroll_to_node(node_id)` instead: give the highlighted
+  element an `id` (the conversation's question cards do this).
 - Make panels keyboard-first: everything the mouse does should have a key. A view that
   has the keyboard itself (clicked outside an input, or `host::focus_view_itself(view.id)`,
   e.g. after opening something to read) scrolls its biggest `scroll_y()` box with the
@@ -523,7 +526,8 @@ user's copies of them have it without asking.
   message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
   your own messages differently in a transcript (the conversation draws an `auto-compact` one as
   a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
-  `/compact` once it's done.
+  `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
+  transcript (unix seconds; none for items from before the app recorded times).
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
   question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
@@ -539,6 +543,17 @@ Code. `sdk::agent` explains it: declare `.capability("agent-provider")` (no appr
 `agent::Request::parse`, and report what the agent does with `agent::emit`. Keep each session's
 state (process, read offset) in `session` storage so a reload or restart picks up where it was.
 `host::providers()` and `host::thread_provider(id)` say who runs what.
+
+## Importers
+
+A plugin can bring conversations in from another app as threads (`hal.import` does Claude Code,
+Claude Desktop and T3 Code). `sdk::import` explains it: declare `.capability("importer")` (no
+approval needed) plus what reading the app's store takes ("read-files", or "process" for a
+tool like `sqlite3`), answer `import.list` with `import::offer` and `import.load` with
+`import::deliver` (a `Conversation`: folder, the agent session to carry on, the transcript as
+`import::Item`s), both from `call` via `import::Request::parse`. Do the reading on timers: a
+call has a time limit. `host::home_dir()` and `host::read_file_range` help with other apps'
+files. The ⌘K window *Import conversations…* lists every importer's offers.
 
 ## Teaching Claude a plugin: `call` and skills
 
@@ -577,7 +592,9 @@ links the app doesn't open itself (not web pages, `thread:` or `file:`) as
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.
 The app asks once whether to trust a project's plugins, then builds and loads them like your
-own. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
+own. That question also lists the capabilities each plugin's source asks for, read from its
+`.capability("…")` calls before it's built, and allowing it allows those: so pass capabilities
+to `.capability` as string literals, or the plugin asks again when it first uses one. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
 `[workspace]`; `.halicarnassus/sdk` is a link to the app's SDK that the app makes (and
 gitignores). They're scoped to that project: their panels, commands and `call` work only in
 threads inside it, unless the manifest says `.app_wide()`. The task tracker in the
@@ -618,7 +635,10 @@ Rules:
 - A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
-  and takes it away on release, any key or click; it draws its own card.
+  and takes it away on release, any key or click; it draws its own card. To draw something in
+  your own views while modifiers are held instead (the layout numbers its panes while ⌃ is),
+  `host::watch_modifiers(Some("<token>"), delay_ms)` in `init`: you get `UiEvent::Timer(token)`
+  when the hold starts, changes or ends, and read it with `host::held_modifiers()`.
 - Tell the user something with `host::notify(&NotificationSpec {{ key, kind, level, title, body,
   open, actions, sticky }})`: a toast in the corner, and an entry in `host::notifications()`
   until it's withdrawn (`host::withdraw_notification(key)`), dismissed or clicked. A later one
@@ -641,9 +661,16 @@ Rules:
   reports it with `host::set_offscreen`), so count those too before closing something no
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
-  Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
-  palette. A command about what a pane of yours shows (Go to line, Find) should
-  belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
+  `host::user_input_age()` is how long ago the user clicked or pressed a key that moves
+  about: a focus or active-thread change right after it was the user's, not an agent's.
+  A panel mounted twice gets a view each (`view.id`): keep per-view state keyed by its
+  slot (from `views()`), and give each its own input and list ids.
+  Mount another panel inside yours with `mount(ref, slot_id, props)`. Every command appears in the ⌘K palette, and
+  one with keys gets a keybinding: give anything the user can do by clicking a command too.
+  A command whose action depends on state (on/off, Enter/Exit, the current theme) says so:
+  `host::set_command_state(name, &CommandState {{ title, on }})`, in `init` and whenever it
+  changes; ⌘K shows that title and ticks it while it's on. A command about what a pane of
+  yours shows (Go to line, Find) should belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
   one of your views has the keyboard, and win there over the same keys elsewhere.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read

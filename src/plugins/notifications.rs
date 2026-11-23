@@ -7,7 +7,10 @@
 use std::{
     collections::VecDeque,
     fmt::Write as _,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -152,8 +155,13 @@ impl Global for HalRateLimit {}
 /// A new notification's id. Handed out when a plugin calls `notify`, which
 /// returns it at once; the notification itself is added once the call is
 /// over (an effect).
+///
+/// Ids count up from the time the app started (unix milliseconds), not
+/// from 1, so they don't repeat across restarts: plugins keep them (the
+/// notifications plugin's history does), and a new notification that
+/// reused a saved id would pass for one already seen.
 pub fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(now_ms().max(1)));
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -422,6 +430,15 @@ mod tests {
         assert_eq!(n.take(1).map(|n| n.title), Some("one".into()));
         assert!(n.take(1).is_none());
         assert_eq!(titles(&n), ["two"]);
+    }
+
+    #[test]
+    fn ids_start_past_the_last_runs() {
+        // Not from 1: from this run's start time (well past 2023 here), so
+        // above any id a run before it handed out, one per notification.
+        let first = next_id();
+        assert!(first > 1_700_000_000_000);
+        assert!(next_id() > first);
     }
 
     #[test]

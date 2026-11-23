@@ -55,9 +55,15 @@ pub struct PluginEntry {
     /// Its commands bound only while one of its views has the keyboard
     /// (`scope-commands`). Cleared when it reloads.
     pub scoped_commands: Vec<String>,
+    /// What its commands say now, by name (`set-command-state`); one that
+    /// never said keeps its manifest's title. Cleared when it reloads.
+    pub command_states: Vec<(String, t::CommandState)>,
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
+    /// Its nodes drawn as sliders: click-action prefixes and their number
+    /// of stops (`sliders`). Cleared when it reloads.
+    pub sliders: Vec<(String, u32)>,
     /// What the running instance offers to `@`-mention (`set-mentionables`),
     /// one source per kind. Cleared when it reloads.
     pub mentions: Vec<t::MentionSource>,
@@ -84,6 +90,28 @@ pub struct LoadedBuild {
 }
 
 impl PluginEntry {
+    /// Note what its command `name` says now (`set-command-state`). A name
+    /// its manifest doesn't have is a mistake: logged, not kept.
+    fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
+        if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
+            eprintln!("[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
+            return;
+        }
+        match self.command_states.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => old.clone_from(state),
+            None => self.command_states.push((name.to_owned(), state.clone())),
+        }
+    }
+
+    /// What its command `c` says now, and whether it's on: the state it
+    /// set, else the manifest's title (and not an on/off command).
+    fn command_now(&self, c: &t::CommandInfo) -> (String, Option<bool>) {
+        match self.command_states.iter().find(|(name, _)| *name == c.name) {
+            Some((_, state)) => (state.title.clone().unwrap_or_else(|| c.title.clone()), state.on),
+            None => (c.title.clone(), None),
+        }
+    }
+
     pub fn new(key: String, origin: Origin, source_dir: Option<PathBuf>, wasm_path: PathBuf) -> Self {
         PluginEntry {
             key,
@@ -100,7 +128,9 @@ impl PluginEntry {
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
             scoped_commands: Vec::new(),
+            command_states: Vec::new(),
             list_drops: Vec::new(),
+            sliders: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
             fresh_mtime: None,
@@ -162,6 +192,17 @@ impl PluginEntry {
             .as_ref()
             .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
     }
+}
+
+/// A node drawn as a slider (`sliders`): see [`PluginRegistry::slider`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slider {
+    /// The start of its click action, before `:<stop>`.
+    pub prefix: String,
+    /// How many stops it has (at least 2).
+    pub stops: u32,
+    /// The stop it's at.
+    pub stop: u32,
 }
 
 #[derive(Default)]
@@ -445,6 +486,18 @@ impl PluginRegistry {
             .map(|(_, axis)| *axis)
     }
 
+    /// The slider a node of `plugin` with click `action` is (`sliders`), if
+    /// it's one: its prefix, its number of stops, and the stop the action
+    /// names (clamped; 0 if it names none).
+    pub fn slider(&self, plugin: &str, action: &str) -> Option<Slider> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        entry.sliders.iter().filter(|(_, stops)| *stops > 1).find_map(|(prefix, stops)| {
+            let stop = action.strip_prefix(prefix.as_str())?.strip_prefix(':')?;
+            let stop = stop.parse::<u32>().unwrap_or(0).min(stops - 1);
+            Some(Slider { prefix: prefix.clone(), stops: *stops, stop })
+        })
+    }
+
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
         let mut out = Vec::new();
         for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
@@ -454,7 +507,8 @@ impl PluginRegistry {
                 let defaults: Vec<String> = c.keys.iter().cloned().collect();
                 // The first of what it's bound to now (the user may have changed it).
                 let keys = super::keys::effective(&id, &defaults, config).into_iter().next();
-                out.push(t::CommandRef { id, title: c.title.clone(), keys, plugin_name: m.name.clone() });
+                let (title, on) = entry.command_now(c);
+                out.push(t::CommandRef { id, title, keys, plugin_name: m.name.clone(), on });
             }
         }
         out
@@ -1189,6 +1243,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::MoveProject(path, to) => state.update(cx, |s, cx| s.move_project(&path, to, cx)),
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
+            Effect::MoveThreadToFolder(id, folder) => {
+                if let Err(err) = state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx)) {
+                    eprintln!("[plugins] move-thread-to-folder: {err}");
+                }
+            }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
             Effect::Send {
                 thread,
@@ -1269,6 +1328,23 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
+            Effect::PickFolder(token, prompt) => {
+                let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(prompt.into()),
+                });
+                let id = plugin_id.to_owned();
+                cx.spawn(async move |cx| {
+                    let picked: Vec<String> = match paths.await {
+                        Ok(Ok(Some(paths))) => paths.iter().map(|p| p.display().to_string()).collect(),
+                        _ => Vec::new(),
+                    };
+                    cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));
+                })
+                .detach();
+            }
             Effect::InstallToolchain => super::toolchain::install(cx),
             Effect::RemoveToolchain => super::toolchain::uninstall(cx),
             Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
@@ -1292,11 +1368,26 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     rebind_keys(cx);
                 }
             }
+            // ⌘K and `hal commands` read it when they list commands.
+            Effect::SetCommandState(name, state) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.set_command_state(&name, &state);
+                }
+            }),
             Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.list_drops.clone_from(&targets);
                 }
             }),
+            Effect::Sliders(sliders) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.sliders.clone_from(&sliders);
+                    }
+                });
+                // Its views draw those nodes differently now.
+                cx.refresh_windows();
+            }
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);
@@ -1324,6 +1415,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenFullscreen(panel, props) => super::root::open_fullscreen(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
+            Effect::WatchModifiers(token, delay_ms) => super::hint::watch(plugin_id, token, delay_ms, cx),
             Effect::Notify(id, name, spec) => super::notifications::notify(id, plugin_id, &name, spec, cx),
             Effect::WithdrawNotification(key) => super::notifications::withdraw(plugin_id, &key, cx),
             Effect::DismissNotification(id) => super::notifications::dismiss(id, cx),
@@ -1362,7 +1454,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 plugins_changed(cx);
             }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
-            Effect::ProvidersChanged => bump_epoch(cx),
+            Effect::ProvidersChanged | Effect::ImportsChanged => bump_epoch(cx),
+            Effect::ImportRefresh => crate::import::refresh(cx),
+            Effect::ImportLoad(plugin, id) => crate::import::load(&plugin, &id, cx),
+            Effect::ImportCreate(id, conversation) => crate::import::create(plugin_id, &id, *conversation, cx),
             Effect::CustomizePlugin(id) => manager::customize(&id, cx),
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {
@@ -1406,6 +1501,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let _ = handle;
             }
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
+            Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),
@@ -1597,6 +1693,23 @@ pub(crate) mod tests {
         assert!(r.builtin_of(own).is_none());
         assert!(std::ptr::eq(r.copy_of(builtin_files).unwrap(), copy));
         assert!(r.copy_of(builtin_terminal).is_none());
+    }
+
+    #[test]
+    fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
+        let mut e = project_entry(false);
+        let c = t::CommandInfo { name: "focus".into(), title: "Enter or exit focus".into(), keys: None };
+        e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
+        assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), None), "nothing set: the manifest's");
+        let state = |title: Option<&str>, on| t::CommandState { title: title.map(Into::into), on };
+        e.set_command_state("focus", &state(Some("Exit focus"), Some(true)));
+        e.set_command_state("other", &state(Some("Other"), Some(true)));
+        assert_eq!(e.command_now(&c), ("Exit focus".into(), Some(true)));
+        assert_eq!(e.command_states.len(), 1, "not one of its commands: not kept");
+        // A later state replaces it whole: no title goes back to the manifest's.
+        e.set_command_state("focus", &state(None, Some(false)));
+        assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), Some(false)));
+        assert_eq!(e.command_states.len(), 1);
     }
 
     #[test]

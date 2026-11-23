@@ -24,6 +24,7 @@ use super::{
     registry::{self, RenderEpoch},
     runtime::t,
     screen::{self, ViewRecord},
+    slider,
 };
 use crate::ui::{
     icons::{self, Icon},
@@ -43,6 +44,61 @@ impl Global for ScrollRequests {}
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.default_global::<ScrollRequests>().0.set(plugin, id, Some(child));
     cx.refresh_windows();
+}
+
+/// `scroll-to-node` requests waiting for their node to draw.
+#[derive(Default)]
+struct NodeReveals(ByNode<()>);
+
+impl Global for NodeReveals {}
+
+/// `scroll-to-node`: scroll whatever holds the plugin's node `id` (a list
+/// row, a scrolling box) to show it, when it next draws.
+pub fn scroll_to_node(plugin: &str, id: String, cx: &mut App) {
+    cx.default_global::<NodeReveals>().0.set(plugin, id, Some(()));
+    cx.refresh_windows();
+}
+
+/// What scrolls the nodes being built: the list whose row they're in, or
+/// the scrolling box around them.
+#[derive(Clone)]
+enum Scroller {
+    List(ListState),
+    Box(ScrollHandle),
+}
+
+impl Scroller {
+    /// Scroll the least it takes to show `node` (window coordinates, as
+    /// laid out in the last frame): its top, if it's taller than the box.
+    fn reveal(&self, node: Bounds<Pixels>) {
+        let viewport = match self {
+            Scroller::List(state) => state.viewport_bounds(),
+            Scroller::Box(handle) => handle.bounds(),
+        };
+        let Some(delta) = reveal_delta(node, viewport) else { return };
+        match self {
+            Scroller::List(state) => state.scroll_by(delta),
+            Scroller::Box(handle) => {
+                // Offsets are negative: further down is more negative.
+                let offset = handle.offset();
+                let y = (offset.y - delta).clamp(-handle.max_offset().y, px(0.));
+                handle.set_offset(point(offset.x, y));
+            }
+        }
+    }
+}
+
+/// How far to scroll down (up, if negative) so `node` shows in `viewport`,
+/// moving the least: none if it shows already. A node taller than the
+/// viewport shows from its top.
+fn reveal_delta(node: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Option<Pixels> {
+    if node.top() < viewport.top() || node.size.height > viewport.size.height {
+        Some(node.top() - viewport.top())
+    } else if node.bottom() > viewport.bottom() {
+        Some(node.bottom() - viewport.bottom())
+    } else {
+        None
+    }
 }
 
 /// `webview-show` requests: the page shown over a node.
@@ -92,6 +148,20 @@ struct ListEntry {
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
+/// A slider's keyboard focus and where its track was laid out.
+struct SliderState {
+    focus: FocusHandle,
+    track: slider::TrackBounds,
+}
+
+/// A slider being dragged: its prefix, its number of stops, and the stop
+/// last sent for it.
+struct SliderDrag {
+    prefix: String,
+    stops: u32,
+    sent: u32,
+}
+
 struct ScrollBox {
     handle: ScrollHandle,
     /// The last render drew it (`scrolls` keeps boxes that are gone too).
@@ -274,6 +344,12 @@ pub struct PluginView {
     dragged_dividers: Vec<(String, usize)>,
     /// The plugin's scrolling boxes that have ids, by id.
     scrolls: HashMap<String, ScrollBox>,
+    /// The plugin's sliders (`sliders`), by action prefix.
+    sliders: HashMap<String, SliderState>,
+    /// The slider being dragged.
+    slider_drag: Option<SliderDrag>,
+    /// The slider with the keyboard (its prefix), as of this render.
+    focused_slider: Option<String>,
     /// Group names of nodes with hover styles, by node index: made once,
     /// not on every frame.
     hover_groups: HashMap<usize, SharedString>,
@@ -282,6 +358,8 @@ pub struct PluginView {
     backdrops: std::collections::HashSet<String>,
     selection: SharedSelection,
     focus_handle: FocusHandle,
+    /// While building: what scrolls the node being built (`scroll-to-node`).
+    scroller: Option<Scroller>,
     _observe: Subscription,
 }
 
@@ -354,8 +432,12 @@ impl PluginView {
             hovered_dividers: Vec::new(),
             dragged_dividers: Vec::new(),
             scrolls: HashMap::new(),
+            sliders: HashMap::new(),
+            slider_drag: None,
+            focused_slider: None,
             hover_groups: HashMap::new(),
             backdrops: Default::default(),
+            scroller: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
             _observe: cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
@@ -516,7 +598,17 @@ impl PluginView {
         }
 
         let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
+        // A scrolling box scrolls what's built inside it.
+        let own = node.id.as_ref().and_then(|id| self.scrolls.get(id)).map(|s| Scroller::Box(s.handle.clone()));
+        let outer = match own {
+            Some(own) if node.style.iter().any(|s| matches!(s, t::Style::ScrollY)) => {
+                Some(self.scroller.replace(own))
+            }
+            _ => None,
+        };
         match &node.kind {
+            // A slider draws its own insides (`handlers`).
+            t::NodeKind::Container if self.slider_of(node, cx).is_some() => {}
             t::NodeKind::Container => {
                 for (pos, &child) in node.children.iter().enumerate() {
                     el = el.child(self.build(tree, child as usize, pos, sel, &inherited, window, cx));
@@ -611,7 +703,10 @@ impl PluginView {
                 );
             }
             t::NodeKind::Slot(spec) => {
-                el = el.child(self.build_slot(spec, cx));
+                // `h-auto` on a slot: as tall as what it shows (a panel in a
+                // scrolling column), not filling the box it's in.
+                let fit = node.style.iter().any(|s| matches!(s, t::Style::H(t::Length::Auto)));
+                el = el.child(self.build_slot(spec, fit, cx));
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
@@ -629,6 +724,9 @@ impl PluginView {
                 el = self.build_split(el, tree, node, spec, sel, &inherited, window, cx);
             }
             t::NodeKind::Icon(_) | t::NodeKind::Overlay(_) => unreachable!(),
+        }
+        if let Some(outer) = outer {
+            self.scroller = outer;
         }
         if let Some(highlight) = self.drop_highlight(node, cx) {
             el = el.child(highlight);
@@ -699,6 +797,7 @@ impl PluginView {
         if let Some(id) = &node.id {
             el = self.backdrop(el, id, cx);
             el = self.webview(el, id, cx);
+            el = self.reveal(el, node, id, cx);
         }
         for style in styles {
             match style {
@@ -734,6 +833,9 @@ impl PluginView {
                 cx.new(|_| Tooltip(text)).into()
             });
         }
+        if let Some(slider) = self.slider_of(node, cx) {
+            el = self.slider(el, slider, cx);
+        }
         self.handlers(el, tree, ix, part, cx)
     }
 
@@ -750,11 +852,14 @@ impl PluginView {
         let node = &tree.nodes[ix];
         let at = || NodeAt { tree: tree.clone(), ix };
         let mut dragging = false;
+        let slider = self.slider_of(node, cx).is_some();
         for (h, handler) in node.on.iter().enumerate() {
             if part == Part::Floating && handler.event == t::EventKind::ClickOutside {
                 continue;
             }
             el = match handler.event {
+                // A slider's press moves it (see `base`); its ⌘-click goes unused.
+                t::EventKind::Click if slider => el,
                 t::EventKind::Click => {
                     // With ⌘ held, the node's `cmd-click` action instead.
                     let with_cmd = handler_of(node, t::EventKind::CmdClick);
@@ -855,6 +960,110 @@ impl PluginView {
         el
     }
 
+    /// The slider `node` is (`sliders`), if it's one: by its click action.
+    fn slider_of(&self, node: &t::Node, cx: &App) -> Option<registry::Slider> {
+        let h = handler_of(node, t::EventKind::Click)?;
+        cx.try_global::<registry::PluginRegistry>()?.slider(&self.plugin, &node.on[h].action)
+    }
+
+    /// Make `el` the slider: draw its track and thumb, and move it by
+    /// pointer (press, drag) and keys (once pressed, it has the keyboard).
+    fn slider(&mut self, el: Stateful<Div>, slider: registry::Slider, cx: &mut Context<Self>) -> Stateful<Div> {
+        let state = self
+            .sliders
+            .entry(slider.prefix.clone())
+            .or_insert_with(|| SliderState { focus: cx.focus_handle(), track: Rc::default() });
+        let (focus, track) = (state.focus.clone(), state.track.clone());
+        screen::focusable(self.view_id, focus.clone(), cx);
+        let focused = self.focused_slider.as_deref() == Some(slider.prefix.as_str());
+        let dragging = self.slider_drag.as_ref().is_some_and(|drag| drag.prefix == slider.prefix);
+        let registry::Slider { prefix, stops, stop } = slider;
+        let mut el = el
+            .relative()
+            .cursor_pointer()
+            .track_focus(&focus)
+            .child(slider::track(stop, stops, focused, track.clone()))
+            .on_mouse_down(MouseButton::Left, {
+                let prefix = prefix.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // Keep the press from starting a window drag or a text selection.
+                    cx.stop_propagation();
+                    window.focus(&focus, cx);
+                    let at = track.get().map_or(stop, |b| slider::stop_at(event.position.x, b, stops));
+                    this.slider_drag = Some(SliderDrag { prefix: prefix.clone(), stops, sent: at });
+                    this.slide(&prefix, stop, at, cx);
+                })
+            })
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.modifiers.modified() {
+                    return;
+                }
+                if let Some(to) = slider::key_stop(&keystroke.key, stop, stops) {
+                    cx.stop_propagation();
+                    this.slide(&prefix, stop, to, cx);
+                }
+            }));
+        // While dragging: follow the pointer anywhere in the window, and stop
+        // on release (or once the button is found up).
+        if dragging {
+            let view = cx.entity().downgrade();
+            el = el.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let moved = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let _ = moved.update(cx, |this, cx| this.slider_moved(event, cx));
+                        });
+                        let released = view;
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = released.update(cx, |this, cx| {
+                                    this.slider_drag = None;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
+        el
+    }
+
+    /// The pointer moved while a slider is dragged: send the stop under it,
+    /// if it's a new one.
+    fn slider_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.slider_drag = None;
+            cx.notify();
+            return;
+        }
+        let Some(drag) = &self.slider_drag else { return };
+        let Some(bounds) = self.sliders.get(&drag.prefix).and_then(|s| s.track.get()) else { return };
+        let (prefix, from) = (drag.prefix.clone(), drag.sent);
+        let at = slider::stop_at(event.position.x, bounds, drag.stops);
+        if let Some(drag) = &mut self.slider_drag {
+            drag.sent = at;
+        }
+        self.slide(&prefix, from, at, cx);
+    }
+
+    /// Move the slider with `prefix` from stop `from` to `to`: tell the
+    /// plugin, which renders it there.
+    fn slide(&mut self, prefix: &str, from: u32, to: u32, cx: &mut Context<Self>) {
+        if from != to {
+            self.fire(t::UiEvent::Action(format!("{prefix}:{to}")), cx);
+        }
+        cx.notify();
+    }
+
     /// The group name for node `ix`'s hover styles: icons inside it light up
     /// with it.
     fn hover_group(&mut self, ix: usize) -> SharedString {
@@ -946,6 +1155,28 @@ impl PluginView {
     #[cfg(not(target_os = "macos"))]
     fn backdrop(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
         el
+    }
+
+    /// A node `scroll-to-node` asked to show: once it's laid out, whatever
+    /// scrolls it moves to show it (after the frame, as the list's own
+    /// layout is going on now).
+    fn reveal(&self, el: Stateful<Div>, node: &t::Node, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(scroller) = self.scroller.clone() else { return el };
+        if cx.default_global::<NodeReveals>().0.take(&self.plugin, id).is_none() {
+            return el;
+        }
+        let measure = canvas(
+            move |bounds, _, cx| {
+                cx.defer(move |cx| {
+                    scroller.reveal(bounds);
+                    cx.refresh_windows();
+                });
+            },
+            |_, (), _, _| {},
+        );
+        // The measure fills the node; an absolute node is its own anchor already.
+        let el = if node.style.iter().any(|s| matches!(s, t::Style::Absolute)) { el } else { el.relative() };
+        el.child(measure.absolute().top_0().left_0().size_full())
     }
 
     /// The page the plugin showed over node `id` (`webview-show`), put there
@@ -1098,7 +1329,7 @@ impl PluginView {
             .into_any_element()
     }
 
-    fn build_slot(&mut self, spec: &t::SlotSpec, cx: &mut Context<Self>) -> AnyElement {
+    fn build_slot(&mut self, spec: &t::SlotSpec, fit: bool, cx: &mut Context<Self>) -> AnyElement {
         let reference = &spec.show;
         if reference.is_empty() {
             return div().into_any_element();
@@ -1134,8 +1365,11 @@ impl PluginView {
                 view
             }
         };
+        if view.read(cx).fit_height != fit {
+            view.update(cx, |view, _| view.fit_height = fit);
+        }
         self.mounted_slots.push(view.clone());
-        div().size_full().child(view).into_any_element()
+        div().w_full().when(!fit, |d| d.h_full()).child(view).into_any_element()
     }
 
     // ---- Splits & drops ------------------------------------------------------------
@@ -1238,9 +1472,9 @@ impl PluginView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
-                handle.top_0().bottom_0().left(relative(edge)).ml(px(-3.)).w(px(7.)).cursor_col_resize()
+                handle.top_0().bottom_0().left(relative(edge)).ml(px(-DIVIDER_HANDLE / 2.)).w(px(DIVIDER_HANDLE)).cursor_col_resize()
             } else {
-                handle.left_0().right_0().top(relative(edge)).mt(px(-3.)).h(px(7.)).cursor_row_resize()
+                handle.left_0().right_0().top(relative(edge)).mt(px(-DIVIDER_HANDLE / 2.)).h(px(DIVIDER_HANDLE)).cursor_row_resize()
             };
             let handle = if gapped {
                 // No line to light: a short rounded grip in the middle of the
@@ -1251,9 +1485,9 @@ impl PluginView {
                     .when(lit, |s| s.bg(divider_highlight()))
                     .group_hover(DIVIDER_GROUP, |s| s.bg(divider_highlight()));
                 let pill = if horizontal {
-                    pill.top(relative(0.5)).mt(px(-PILL_LENGTH / 2.)).h(px(PILL_LENGTH)).left(px(1.5)).w(px(4.))
+                    pill.top(relative(0.5)).mt(px(-PILL_LENGTH / 2.)).h(px(PILL_LENGTH)).left(px((DIVIDER_HANDLE - PILL_THICKNESS) / 2.)).w(px(PILL_THICKNESS))
                 } else {
-                    pill.left(relative(0.5)).ml(px(-PILL_LENGTH / 2.)).w(px(PILL_LENGTH)).top(px(1.5)).h(px(4.))
+                    pill.left(relative(0.5)).ml(px(-PILL_LENGTH / 2.)).w(px(PILL_LENGTH)).top(px((DIVIDER_HANDLE - PILL_THICKNESS) / 2.)).h(px(PILL_THICKNESS))
                 };
                 handle.group(DIVIDER_GROUP).child(pill)
             } else {
@@ -1348,9 +1582,8 @@ impl PluginView {
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
                     .cursor(CursorStyle::Crosshair)
-                    .when(lit, |s| s.bg(divider_highlight()))
-                    // Between pills, a dot rather than a square.
-                    .when(gapped, |s| s.rounded_full())
+                    // Without islands the lit lines already cross here.
+                    .when(lit && gapped, |s| s.children(junction_bars(j.arms)))
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1500,7 +1733,11 @@ impl PluginView {
             }
         };
         let mut sel = SelCtx::new(self.selection.clone(), base + row + 1);
-        self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
+        let list = self.lists.get(list_id).map(|entry| Scroller::List(entry.state.clone()));
+        let outer = std::mem::replace(&mut self.scroller, list);
+        let row = self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx);
+        self.scroller = outer;
+        row
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -1645,6 +1882,8 @@ impl Render for PluginView {
         self.refresh(cx);
         screen::record(self.record.clone(), cx);
         screen::own_handle(&self.focus_handle, self.drawn(), cx);
+        self.focused_slider =
+            self.sliders.iter().find(|(_, s)| s.focus.is_focused(window)).map(|(prefix, _)| prefix.clone());
         // Only views with slots (the layout) keep any for off screen.
         let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
         self.prune_slots(&offscreen, cx);
@@ -1902,9 +2141,13 @@ struct SplitBounds {
 }
 
 /// A divider (or junction) under the pointer or being dragged: a neutral
-/// tint, so it doesn't read as the accent's "selected".
+/// tint, so it doesn't read as the accent's "selected". Between islands it's
+/// drawn on the window's background, so it's mixed with that up front: a
+/// junction's bars and a divider's pill can overlap without the overlap
+/// showing darker.
 fn divider_highlight() -> Hsla {
-    theme::text_muted().opacity(0.45)
+    let tint = theme::text_muted().opacity(0.45);
+    if gapped() { theme::app_bg().blend(tint) } else { tint }
 }
 
 /// Whether the lines between a split's panes are hidden (a transparent
@@ -1918,9 +2161,42 @@ fn gapped() -> bool {
 const DIVIDER_GROUP: &str = "split-divider";
 /// How long a gapped divider's grip is (panes are at least twice as long).
 const PILL_LENGTH: f32 = 64.;
+/// How thick a gapped divider's grip is.
+const PILL_THICKNESS: f32 = 4.;
+/// How wide a divider's handle is (what grabs it, and what lights when the
+/// lines aren't hidden).
+const DIVIDER_HANDLE: f32 = 7.;
 
-/// Junction handles are this square, centered where the dividers meet.
-const JUNCTION: f32 = 11.;
+/// Junction handles grab this square, centered where the dividers meet.
+const JUNCTION: f32 = 21.;
+
+/// What a lit junction handle draws between islands: a bar along each way a
+/// divider runs on from it (a cross, or a T where one ends on another), as
+/// thick as the dividers' pills, so it reads as part of them and stays in
+/// the gaps rather than spilling over the panes.
+fn junction_bars(arms: dividers::Arms) -> [Div; 2] {
+    let thick = PILL_THICKNESS;
+    let mid = JUNCTION / 2.;
+    // From the handle's edge on each side that has an arm, else from just
+    // past the middle (so a T's stem meets the bar it ends on).
+    let span = |back: bool, on: bool| {
+        let start = if back { 0. } else { mid - thick / 2. };
+        let end = if on { JUNCTION } else { mid + thick / 2. };
+        (start, end - start)
+    };
+    let bar = || {
+        div()
+            .absolute()
+            .bg(divider_highlight())
+            .rounded_full()
+    };
+    let (top, height) = span(arms.up, arms.down);
+    let (left, width) = span(arms.left, arms.right);
+    [
+        bar().top(px(top)).h(px(height)).left(px(mid - thick / 2.)).w(px(thick)),
+        bar().left(px(left)).w(px(width)).top(px(mid - thick / 2.)).h(px(thick)),
+    ]
+}
 /// How far apart (px) dividers can be and still meet: a nested split sits
 /// inside its cell's 1px border.
 const JUNCTION_SLACK: f32 = 4.;
@@ -1968,6 +2244,10 @@ struct DropTargets {
 }
 
 impl DropTargets {
+    /// The drop action `drag` would land on, if this target takes it. It
+    /// doesn't when the drag started inside it (a pane dragged by its own
+    /// header, a tab over itself): dropping there would leave it where it is,
+    /// so it shouldn't look like it does something.
     fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
         let (handler, axis) = if drag.reference() {
             self.reference?
@@ -1976,8 +2256,27 @@ impl DropTargets {
         } else {
             return None;
         };
+        if drag.plugin == self.plugin && holds_drag(&self.node.tree, self.node.ix, drag) {
+            return None;
+        }
         Some((self.node.action(handler), axis))
     }
+}
+
+/// Whether node `ix` of `tree`, or a node inside it, is where `drag` started.
+/// It goes by the drag's kind and payload rather than by node, since the
+/// plugin may have drawn a new tree since the drag began.
+fn holds_drag(tree: &Tree, ix: usize, drag: &NodeDrag) -> bool {
+    let source = &drag.node.node().on[drag.handler];
+    let mut stack = vec![ix];
+    while let Some(ix) = stack.pop() {
+        let Some(node) = tree.nodes.get(ix) else { continue };
+        if node.on.iter().any(|h| h.event == source.event && h.action == source.action) {
+            return true;
+        }
+        stack.extend(node.children.iter().map(|&child| child as usize));
+    }
+    false
 }
 
 /// Which `drop` target a drag would land on. Every target under the
@@ -2268,6 +2567,20 @@ mod tests {
     }
 
     #[test]
+    fn revealing_a_node_scrolls_the_least_it_takes() {
+        let viewport = rect(0., 100., 400., 500.);
+        // Already in view: no scrolling.
+        assert_eq!(reveal_delta(rect(0., 200., 400., 50.), viewport), None);
+        // Above: up until its top is at the top.
+        assert_eq!(reveal_delta(rect(0., 40., 400., 50.), viewport), Some(px(-60.)));
+        // Below: down until its bottom is at the bottom.
+        assert_eq!(reveal_delta(rect(0., 580., 400., 50.), viewport), Some(px(30.)));
+        // Taller than the viewport: its top, from either side.
+        assert_eq!(reveal_delta(rect(0., 300., 400., 900.), viewport), Some(px(200.)));
+        assert_eq!(reveal_delta(rect(0., -50., 400., 900.), viewport), Some(px(-150.)));
+    }
+
+    #[test]
     fn the_smallest_target_under_the_pointer_takes_the_drop() {
         let pane = rect(0., 0., 400., 800.);
         let row = rect(0., 100., 400., 30.);
@@ -2347,6 +2660,33 @@ mod tests {
         let chain: Vec<t::Node> =
             (0..MAX_TREE_DEPTH as u32 + 1).map(|ix| if ix == 0 { leaf() } else { parent(vec![ix - 1]) }).collect();
         assert!(refused(chain).contains("deep"));
+    }
+
+    #[test]
+    fn a_drop_target_refuses_a_drag_that_started_inside_it() {
+        let on = |event, action: &str| vec![t::Handler { event, action: action.into() }];
+        let with = |children: Vec<u32>, on| t::Node { children, ..node(t::NodeKind::Container, None, on) };
+        // Two panes, each a drop target holding a header whose name drags it.
+        let tree = Rc::new(
+            Tree::new(vec![
+                node(t::NodeKind::Container, None, on(t::EventKind::Drag, "pane:1")),
+                with(vec![0], on(t::EventKind::Drop, "tile-drop:1")),
+                node(t::NodeKind::Container, None, on(t::EventKind::Drag, "pane:2")),
+                with(vec![2], on(t::EventKind::Drop, "tile-drop:2")),
+                with(vec![1, 3], Vec::new()),
+            ])
+            .ok()
+            .flatten()
+            .expect("a tree"),
+        );
+        let at = |ix| NodeAt { tree: tree.clone(), ix };
+        let target = |ix| DropTargets { plugin: "layouts".into(), node: at(ix), own: Some((0, None)), reference: None };
+        let drag = |plugin: &str, ix| NodeDrag { plugin: plugin.to_owned().into(), node: at(ix), handler: 0, alive: Rc::new(()) };
+        // Pane 1 dragged over itself: nothing to show; over pane 2: it moves there.
+        assert!(target(1).action_for(&drag("layouts", 0)).is_none());
+        assert_eq!(target(3).action_for(&drag("layouts", 0)).map(|(a, _)| a), Some("tile-drop:2"));
+        // A drag that started on the target node itself (a tab over itself).
+        assert!(target(0).action_for(&drag("layouts", 0)).is_none());
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {

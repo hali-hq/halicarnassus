@@ -69,6 +69,22 @@ pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
+/// Up to `max_bytes` (capped at [`MAX_READ`]) of a file from byte `offset`:
+/// fewer at its end, none past it.
+pub fn read_file_range(host: &mut HostState, path: &str, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    gate_read(host)?;
+    let path = absolute(path)?;
+    let fail = |err: std::io::Error| format!("{}: {err}", path.display());
+    let mut file = std::fs::File::open(&path).map_err(fail)?;
+    file.seek(SeekFrom::Start(offset)).map_err(fail)?;
+    let mut data = Vec::new();
+    file.take(u64::from(max_bytes).min(MAX_READ))
+        .read_to_end(&mut data)
+        .map_err(fail)?;
+    Ok(data)
+}
+
 pub fn write_file(host: &mut HostState, path: &str, data: &[u8]) -> Result<(), String> {
     gate_write(host)?;
     let path = absolute(path)?;

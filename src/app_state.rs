@@ -16,8 +16,9 @@ use gpui::{
 use crate::{
     agent::PermissionMode,
     git,
+    import::{self, ImportOrigin},
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
-    thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
+    thread::{ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
 };
 
 /// How often idle sessions are looked for.
@@ -615,6 +616,8 @@ impl AppState {
         snapshot.total_cost = 0.;
         snapshot.outbox.clear();
         snapshot.fork_pending = true;
+        // The original stands for the import; a fork is a thread of its own.
+        snapshot.imported = None;
         let fork = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&fork, cx);
         let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
@@ -632,6 +635,72 @@ impl AppState {
         self.schedule_save(cx);
         cx.notify();
         Ok(fork)
+    }
+
+    /// A thread from a conversation an importer delivered (see
+    /// `crate::import`), in its folder's project. It's old work, so it goes
+    /// where its last activity puts it among the project's threads rather
+    /// than on top. Returns its id.
+    pub fn import_thread(
+        &mut self,
+        origin: ImportOrigin,
+        conversation: import::Conversation,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let mut notes = Vec::new();
+        let cwd = if conversation.cwd.is_dir() {
+            conversation.cwd.clone()
+        } else {
+            let instead = conversation
+                .project
+                .clone()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.live_folder(conversation.cwd.clone()));
+            if !instead.is_dir() {
+                return Err(format!("{} is gone, and there's no folder to carry on in.", conversation.cwd.display()));
+            }
+            notes.push(format!(
+                "This conversation ran in {}, which is gone, so it carries on in {}.",
+                conversation.cwd.display(),
+                instead.display()
+            ));
+            instead
+        };
+        let ix = self.ensure_project(cwd.clone());
+        let (_, _, mode) = self.new_thread_settings(cx);
+        let now = store::now_unix();
+        let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
+        let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
+        let mut items = import::items(conversation.items, &cwd);
+        items.extend(notes.into_iter().map(|text| ItemKind::Notice { text, error: false }));
+        let thread = cx.new(|_| {
+            Thread::imported(ImportedThread {
+                title: conversation.title.filter(|t| !t.trim().is_empty()),
+                model: conversation.model.filter(|m| !m.trim().is_empty()),
+                effort: conversation.effort.filter(|e| !e.trim().is_empty()),
+                mode,
+                provider: conversation.provider.filter(|p| !p.is_empty()),
+                session: conversation.session.filter(|s| !s.is_empty()),
+                claude_config_dir: conversation.claude_config_dir,
+                created_at,
+                updated_at,
+                origin,
+                items,
+                cwd,
+            })
+        });
+        self.register_thread(&thread, cx);
+        let at = self.projects[ix]
+            .threads
+            .iter()
+            .position(|t| t.read(cx).updated_at <= updated_at)
+            .unwrap_or(self.projects[ix].threads.len());
+        self.projects[ix].threads.insert(at, thread.clone());
+        let id = thread.read(cx).id.clone();
+        cx.emit(AppEvent::ThreadCreated(id.clone()));
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(id)
     }
 
     /// Delete a thread for good, live or archived: its file goes too.
@@ -719,7 +788,8 @@ impl AppState {
     }
 
     /// Move a thread to position `to` in its project's list (past the end:
-    /// last). Threads stay in their project: it's their folder.
+    /// last). Threads stay in their project here: it's their folder (see
+    /// [`AppState::move_thread_to_folder`]).
     pub fn move_thread(&mut self, id: &str, to: usize, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(id, cx) else {
             return;
@@ -734,6 +804,84 @@ impl AppState {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// Move thread `id` to work in `folder` (a full path), which puts it in
+    /// that folder's project (added if need be), at the top. A folder in
+    /// the same project (a worktree of it) leaves it where it is in the
+    /// list. The subthreads it started that work where it did go with it.
+    /// See [`Thread::move_to_folder`]. Errors, moving nothing, if any of
+    /// them can't move now.
+    pub fn move_thread_to_folder(&mut self, id: &str, folder: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        // Every check first, so either all of them move or none does.
+        let (movers, folder) = self.check_move(id, folder, cx)?;
+        for thread in &movers {
+            thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx));
+        }
+        let from_path = movers
+            .first()
+            .and_then(|first| self.projects.iter().find(|p| p.threads.contains(first)))
+            .map(|p| p.path.clone());
+        let to = self.ensure_project(folder);
+        if from_path.as_ref() != Some(&self.projects[to].path) {
+            for project in &mut self.projects {
+                project.threads.retain(|t| !movers.contains(t));
+            }
+            self.projects[to].threads.splice(0..0, movers);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// What [`AppState::move_thread_to_folder`] would move (the thread, then
+    /// its subthreads in its folder, in list order), and the folder, or why
+    /// it can't. Changes nothing.
+    pub fn check_move(&self, id: &str, folder: &Path, cx: &App) -> Result<(Vec<Entity<Thread>>, PathBuf), String> {
+        if !folder.is_absolute() {
+            return Err(format!("Use a full path ({} isn't one).", folder.display()));
+        }
+        // Tidy (`/a/./b/` is `/a/b`); `..` needs the file system.
+        let folder: PathBuf = match folder.components().any(|c| c == std::path::Component::ParentDir) {
+            true => folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?,
+            false => folder.components().collect(),
+        };
+        let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.threads.contains(&thread))
+            .ok_or("The thread isn't in any project.")?;
+        let here = &thread.read(cx).cwd;
+        // `/tmp/x` is `/private/tmp/x`.
+        if same_path(here, &folder) {
+            return Err(format!("It's in {} already.", here.display()));
+        }
+        let listed: Vec<(&str, Option<&str>, &Path)> = project
+            .threads
+            .iter()
+            .map(|t| {
+                let t = t.read(cx);
+                let parent = match &t.parent {
+                    Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
+                    _ => None,
+                };
+                (t.id.as_str(), parent, t.cwd.as_path())
+            })
+            .collect();
+        // In list order, as they were.
+        let movers: Vec<Entity<Thread>> = moving_together(&thread.read(cx).id, &listed)
+            .into_iter()
+            .map(|ix| project.threads[ix].clone())
+            .collect();
+        for t in &movers {
+            let t = t.read(cx);
+            t.can_move_to(&folder).map_err(|err| match t.id == id {
+                true => err,
+                false => format!("Its subthread \"{}\" can't move: {err}", t.title.as_deref().unwrap_or("untitled")),
+            })?;
+        }
+        Ok((movers, folder))
     }
 
     /// The project path a live thread belongs to.
@@ -922,6 +1070,27 @@ impl AppState {
     }
 }
 
+/// Which of a project's `threads` (id, parent thread, cwd) move with `id`:
+/// it and the subthreads it started (theirs too) that work in its folder.
+/// Indexes into `threads`, in their order.
+fn moving_together(id: &str, threads: &[(&str, Option<&str>, &Path)]) -> Vec<usize> {
+    let Some(cwd) = threads.iter().find(|t| t.0 == id).map(|t| t.2) else {
+        return Vec::new();
+    };
+    let mut ids = vec![id];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (child, parent, dir) in threads {
+            if parent.is_some_and(|p| ids.contains(&p)) && *dir == cwd && !ids.contains(child) {
+                ids.push(child);
+                grew = true;
+            }
+        }
+    }
+    (0..threads.len()).filter(|&ix| ids.contains(&threads[ix].0)).collect()
+}
+
 /// Move `items[from]` to `to` (clamped to the last place). Whether it moved.
 fn move_to<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
     let to = to.min(items.len().saturating_sub(1));
@@ -1075,6 +1244,23 @@ mod tests {
         assert!(!move_to(&mut items, 3, 99));
         assert!(!move_to(&mut items, 9, 0));
         assert_eq!(items, ['d', 'c', 'a', 'b']);
+    }
+
+    #[test]
+    fn subthreads_in_its_folder_move_with_it() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let threads = [
+            ("kid", Some("top"), a),
+            ("top", None, a),
+            ("elsewhere", Some("top"), b),
+            ("grandkid", Some("kid"), a),
+            ("other", None, a),
+            ("under-elsewhere", Some("elsewhere"), a),
+        ];
+        assert_eq!(moving_together("top", &threads), [0, 1, 3]);
+        assert_eq!(moving_together("kid", &threads), [0, 3]);
+        assert_eq!(moving_together("other", &threads), [4]);
+        assert!(moving_together("gone", &threads).is_empty());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! revision, whether the thread is running (for tool calls still in flight)
 //! and the revision of any local UI state (question drafts).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
@@ -15,13 +15,22 @@ use hal_sdk::json::Value;
 
 mod drawer;
 mod hal_call;
+mod time;
 
 const CONTENT_MAX_W: f32 = 760.;
+/// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
+const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
 const LIVE_SUBAGENT_STEPS: usize = 4;
 const OUTPUT_PREVIEW_LINES: usize = 40;
 /// Expanded content longer than this gets a "Collapse" at its end too.
 const COLLAPSE_FOOTER_LINES: usize = 12;
+/// A message from another thread, session or plugin longer than this many
+/// lines (or `FOLDED_MESSAGE_CHARS`, as paragraphs wrap) starts folded.
+const FOLDED_MESSAGE_LINES: usize = 6;
+const FOLDED_MESSAGE_CHARS: usize = 600;
+/// How much of a folded message shows (px): about `FOLDED_MESSAGE_LINES`.
+const FOLDED_MESSAGE_H: f32 = 132.;
 
 
 #[derive(Default)]
@@ -33,8 +42,6 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, what else the row depends on). Saves
     /// refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows)>,
-    /// The thread whose session details popover is open (not persisted).
-    details: Option<String>,
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
@@ -48,8 +55,42 @@ struct Conversation {
     /// section): its section gets the keyboard once it's on screen, so its
     /// keys work without a click in it.
     focus_drawer: Option<String>,
+    /// What `QUESTION_KEYS` are bound to now (read on first use: `keys_for`
+    /// is empty during `init`), and what we last asked the host for.
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    view_keys: Vec<String>,
+    /// This plugin's views on screen → the thread each shows.
+    views: HashMap<u64, String>,
+    /// The thread whose conversation has the keyboard while it asks a
+    /// question: its card shows the highlight and takes `QUESTION_KEYS`.
+    keyboard: Option<String>,
+    /// Bumped when keys are rebound, so question cards draw their keys again.
+    keys_rev: u64,
+    /// Long messages from other threads, sessions or plugins the user
+    /// unfolded, by "<thread>|<item>" (not persisted: they start folded).
+    unfolded: HashSet<String>,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev });
+
+/// Keys a question card takes while its conversation has the keyboard
+/// (`set_view_keys`): (name, title, default keys). Rebindable in Settings.
+const QUESTION_KEYS: &[(&str, &str, &[&str])] = &[
+    ("q-submit", "Question: submit the answers", &["cmd-enter"]),
+    ("q-down", "Question: highlight the next option", &["down"]),
+    ("q-up", "Question: highlight the previous option", &["up"]),
+    ("q-next", "Question: go to the next question", &["tab"]),
+    ("q-prev", "Question: go to the previous question", &["shift-tab"]),
+    ("q-pick", "Question: choose the highlighted option", &["space", "enter"]),
+    ("q-1", "Question: choose option 1", &["1"]),
+    ("q-2", "Question: choose option 2", &["2"]),
+    ("q-3", "Question: choose option 3", &["3"]),
+    ("q-4", "Question: choose option 4", &["4"]),
+    ("q-5", "Question: choose option 5", &["5"]),
+    ("q-6", "Question: choose option 6", &["6"]),
+    ("q-7", "Question: choose option 7", &["7"]),
+    ("q-8", "Question: choose option 8", &["8"]),
+    ("q-9", "Question: choose option 9", &["9"]),
+];
 
 /// What a transcript row shows besides its own item, so its key has to
 /// change with it too.
@@ -63,6 +104,9 @@ enum Follows {
     Next,
     /// What plugins offer to mention (a message mentions some).
     Mentions,
+    /// Whether its conversation has the keyboard (a question waiting for
+    /// an answer shows the highlight then), and the keys it shows.
+    Keyboard,
 }
 
 /// `send-options.meta` key the "Compact when idle" plugin tags its
@@ -84,20 +128,27 @@ struct Draft {
     /// Per question: the "Other" free text.
     other: Vec<String>,
     rev: u64,
+    /// The highlighted option (question, option), moved with the keys.
+    at_q: usize,
+    at_o: usize,
 }
-persist!(Draft { selected, other, rev });
+persist!(Draft { selected, other, rev, at_q, at_o });
 
 impl Plugin for Conversation {
     fn manifest(&self) -> Manifest {
-        manifest("hal.conversation", "Conversation")
+        let built = manifest("hal.conversation", "Conversation")
             .description("Thread header and transcript")
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
             .panel("thread", "Conversation")
+            .panel(drawer::SESSION, "Session")
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
-            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"))
+            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
+        QUESTION_KEYS
+            .iter()
+            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             // Answers permission prompts and questions. Built-ins have it
             // without asking; declared so the manifest says what it does.
             .capability("threads")
@@ -108,6 +159,7 @@ impl Plugin for Conversation {
         if let Some(saved) = util::restore::<Conversation>(previous) {
             *self = saved;
         }
+        drawer::extend();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -116,11 +168,27 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
+        // The drawer's Session section. Before the bookkeeping below: it
+        // isn't a conversation, so it mustn't take a question's keys when
+        // it has the keyboard.
+        if view.surface == drawer::SESSION {
+            return thread.as_deref().and_then(host::thread).map_or_else(div, |info| drawer::session(&info));
+        }
+        self.load_keys();
+        if let Some(thread) = &thread
+            && self.views.get(&view.id) != Some(thread)
+        {
+            self.views.insert(view.id, thread.clone());
+            self.sync_keyboard();
+        }
         match view.surface.as_str() {
             "header" => {
                 // The height of the pane header's first line (the layout says).
                 let line = prop(view, "line").and_then(|l| l.parse().ok()).unwrap_or(34.);
-                self.header(thread.as_deref(), view.width, line)
+                // `untitled`: the layout draws the title itself (so the
+                // pane can be dragged by it).
+                let titled = prop(view, "untitled").is_none();
+                self.header(thread.as_deref(), view.width, line, titled)
             }
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
@@ -162,12 +230,15 @@ impl Plugin for Conversation {
                 if view.width > 0. && self.docked.insert(thread.clone(), docked) != Some(docked) {
                     host::request_render();
                 }
+                // The tiling layout mounts island panes with
+                // `{"chrome":"islands"}`: no line under their header to meet.
+                let island = prop(view, "chrome").as_deref() == Some("islands");
                 match self.drawers.get(&thread) {
                     Some(picked) if docked => div()
                         .size_full()
                         .flex_row()
                         .child(div().flex_1().min_w_0().h_full().child(conversation))
-                        .child(drawer::docked(&thread, picked)),
+                        .child(drawer::docked(&thread, picked, island)),
                     _ => conversation,
                 }
             }
@@ -194,7 +265,8 @@ impl Plugin for Conversation {
         let content = match item {
             Item::User(_) if is_auto_compact(thread, id) => auto_compact(thread, id),
             Item::User((text, attachments)) => {
-                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref())
+                let unfolded = self.unfolded.contains(&format!("{thread}|{id}"));
+                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref(), unfolded)
             }
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
@@ -211,7 +283,7 @@ impl Plugin for Conversation {
             Item::TurnEnd(_) if previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) => {
                 return div();
             }
-            Item::TurnEnd(end) => turn_end(&end),
+            Item::TurnEnd(end) => turn_end(&end, host::item_time(thread, id)),
             Item::Notice((text, error)) => notice(text, error),
         };
         div()
@@ -222,7 +294,7 @@ impl Plugin for Conversation {
             .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(content))
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Command(c) if c == "fork" => {
                 if let Some(thread) = host::active_thread() {
@@ -241,10 +313,32 @@ impl Plugin for Conversation {
                     host::interrupt(&thread);
                 }
             }
-            UiEvent::Action(a) => self.action(&a),
+            UiEvent::Action(a) => {
+                // A click on a question's option gives the card the keyboard
+                // (the option takes the press, so the view wouldn't).
+                if a.starts_with("opt:")
+                    && let Some(view) = view
+                {
+                    host::focus_view_itself(view.id);
+                }
+                self.action(&a);
+            }
             UiEvent::Timer(t) => {
                 if let Some(input) = t.strip_prefix("focus:") {
                     host::focus_input(input);
+                }
+            }
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.question_key(view, &key),
+            // An "Other…" answer: Esc hands the keyboard back to the card.
+            UiEvent::InputKey((input, key)) => {
+                let Some((slot, _)) = parse_other_input(&input.id) else { return };
+                if key == "escape" {
+                    if let Some(view) = view {
+                        host::focus_view_itself(view.id);
+                    }
+                } else {
+                    self.other_changed(&input.id, &input.text);
+                    self.submit_question(&slot);
                 }
             }
             UiEvent::InputChanged(state) => self.other_changed(&state.id, &state.text),
@@ -264,7 +358,27 @@ impl Plugin for Conversation {
                 self.mentions_rev += 1;
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.focus_drawer_section(),
+            HostEvent::ViewsChanged => {
+                self.focus_drawer_section();
+                let on_screen: BTreeSet<u64> = host::views().iter().map(|v| v.id).collect();
+                self.views.retain(|id, _| on_screen.contains(id));
+                self.sync_keyboard();
+            }
+            HostEvent::FocusChanged(_) | HostEvent::ThreadStatusChanged(_) => self.sync_keyboard(),
+            HostEvent::ThreadInput(input) if input.question => {
+                if input.pending {
+                    self.take_keyboard(&input.thread, input.item);
+                }
+                self.sync_keyboard();
+            }
+            HostEvent::KeybindingsChanged => {
+                self.keys = None;
+                self.load_keys();
+                self.sync_keyboard();
+                // The cards show their keys.
+                self.keys_rev += 1;
+                host::request_render();
+            }
             _ => {}
         }
     }
@@ -283,7 +397,24 @@ impl Conversation {
     fn transcript(&mut self, thread: &str) -> El {
         let items = host::thread_items(thread);
         if items.is_empty() {
-            return empty_state(host::thread(thread));
+            let info = host::thread(thread);
+            // Its first message waits for the thread's worktree (and the
+            // title that names it): show it as sent; it joins the transcript
+            // once the turn starts. The composer leaves it out of its queue.
+            // (As the composer's `is_starting`.)
+            let starting = info.as_ref().filter(|i| i.session_id.is_none() && i.status != ThreadStatus::Running);
+            if let Some(first) = starting.and_then(|i| i.outbox.first()) {
+                let sender = host::outgoing_sender(thread, first.id);
+                // Not an item yet: no id for its links to look up, nor to fold it by.
+                let message = user_message(thread, u64::MAX, first.text.clone(), &[], sender.as_ref(), true);
+                return div()
+                    .size_full()
+                    .flex_row()
+                    .justify_center()
+                    .px(24.)
+                    .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(message));
+            }
+            return empty_state(info);
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         let mut keys: Vec<String> =
@@ -299,6 +430,9 @@ impl Conversation {
             Some(&(rev, follows)) if rev == key.rev => follows,
             _ => {
                 let follows = match host::thread_item(thread, key.id) {
+                    Some(Item::Tool(t)) if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending => {
+                        Follows::Keyboard
+                    }
                     // A tool call without output spins while the thread runs and
                     // goes quiet when it stops, without its own revision changing.
                     Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied => {
@@ -316,6 +450,10 @@ impl Conversation {
         match follows {
             Follows::Nothing => {}
             Follows::Mentions => out.push_str(&format!("~m{}", self.mentions_rev)),
+            Follows::Keyboard => {
+                let lit = if self.keyboard.as_deref() == Some(thread) { "*" } else { "" };
+                out.push_str(&format!("~k{}{lit}", self.keys_rev));
+            }
             Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
             // "Compacting…" until its turn ends, then how it went.
             Follows::Next => match next {
@@ -326,19 +464,18 @@ impl Conversation {
         if let Some(draft) = self.drafts.get(&slot) {
             out.push_str(&format!("#q{}", draft.rev));
         }
+        if self.unfolded.contains(&slot) {
+            out.push_str("#u");
+        }
         out
     }
 
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
-            "details" => {
-                let same = self.details.as_deref() == Some(arg);
-                self.details = (!same).then(|| arg.to_owned());
-                return;
-            }
-            "details-close" => {
-                self.details = None;
+            // The greeting's project name: the composer's menu picks another.
+            "project-menu" => {
+                host::call_plugin("hal.composer", "project-menu", &[arg.to_owned()]);
                 return;
             }
             "drawer" => return self.toggle_drawer(arg),
@@ -374,6 +511,11 @@ impl Conversation {
         let slot = format!("{thread}|{id}");
         match name {
             "toggle" => host::toggle_expanded(thread, id),
+            "fold" => {
+                if !self.unfolded.remove(&slot) {
+                    self.unfolded.insert(slot);
+                }
+            }
             "allow" | "always" | "deny" => {
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, name != "deny", name == "always");
@@ -390,6 +532,7 @@ impl Conversation {
                 self.drafts.remove(&slot);
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, false, false);
+                    self.return_keyboard(thread);
                 }
             }
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
@@ -445,11 +588,9 @@ impl Conversation {
         let Some(q) = questions.get(qi) else { return };
         let other_ix = q.options.len();
         let slot = format!("{thread}|{id}");
-        let draft = self.drafts.entry(slot.clone()).or_default();
-        if draft.selected.len() < questions.len() {
-            draft.selected.resize_with(questions.len(), BTreeSet::new);
-            draft.other.resize_with(questions.len(), String::new);
-        }
+        let draft = self.draft_mut(&slot, questions.len());
+        // A click moves the highlight there too.
+        (draft.at_q, draft.at_o) = (qi, oi);
         let set = &mut draft.selected[qi];
         if q.multi {
             if !set.remove(&oi) {
@@ -513,6 +654,153 @@ impl Conversation {
         let Some(answers) = self.answers(slot, &questions) else { return };
         self.drafts.remove(slot);
         host::answer_question(thread, &tool.id, &answers);
+        self.return_keyboard(thread);
+    }
+
+    /// The draft for card `slot` of `questions` questions, made if need be.
+    fn draft_mut(&mut self, slot: &str, questions: usize) -> &mut Draft {
+        let draft = self.drafts.entry(slot.to_owned()).or_default();
+        if draft.selected.len() < questions {
+            draft.selected.resize_with(questions, BTreeSet::new);
+            draft.other.resize_with(questions, String::new);
+        }
+        draft
+    }
+
+    // ---- Answering from the keyboard ------------------------------------------------
+
+    fn load_keys(&mut self) {
+        if self.keys.is_none() {
+            self.keys = Some(QUESTION_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect());
+        }
+    }
+
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    /// The first key bound to `name`, as macOS shows it ("⌘↩").
+    fn key_hint(&self, name: &str) -> Option<String> {
+        self.keys_of(name).first().map(|k| util::pretty_keys(k))
+    }
+
+    /// Note which thread's conversation has the keyboard while it asks a
+    /// question, and take the question keys only then: elsewhere the arrows
+    /// scroll the transcript as usual.
+    fn sync_keyboard(&mut self) {
+        let keyboard = host::focused_view()
+            .and_then(|view| self.views.get(&view))
+            .filter(|thread| pending_question(thread).is_some())
+            .cloned();
+        if keyboard != self.keyboard {
+            self.keyboard = keyboard;
+            host::request_render();
+        }
+        let want: Vec<String> = match (&self.keyboard, &self.keys) {
+            (Some(_), Some(keys)) => keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
+            _ => Vec::new(),
+        };
+        if want != self.view_keys {
+            host::set_view_keys(&want);
+            self.view_keys = want;
+        }
+    }
+
+    /// The conversation of `thread` that holds the keyboard, or a view
+    /// inside it (its composer): ours, or none.
+    fn view_with_keyboard(&self, thread: &str) -> Option<u64> {
+        let views = host::views();
+        let mut at = host::focused_view();
+        while let Some(id) = at {
+            if self.views.get(&id).is_some_and(|t| t == thread) {
+                return Some(id);
+            }
+            at = views.iter().find(|v| v.id == id).and_then(|v| v.parent);
+        }
+        None
+    }
+
+    /// Claude asked question `item` in `thread`: if the user is in its
+    /// conversation (typing in the composer, say), the card takes the
+    /// keyboard so it can be answered without the mouse, and shows where
+    /// its highlight is (a tall card's first question may be out of view).
+    fn take_keyboard(&self, thread: &str, item: u64) {
+        if let Some(view) = self.view_with_keyboard(thread) {
+            host::focus_view_itself(view);
+            let slot = format!("{thread}|{item}");
+            reveal_option(&slot, self.drafts.get(&slot).map_or((0, 0), |d| (d.at_q, d.at_o)));
+        }
+    }
+
+    /// The question in `thread` was answered: the keyboard goes back to its
+    /// composer, if the card had it.
+    fn return_keyboard(&self, thread: &str) {
+        let Some(view) = self.view_with_keyboard(thread) else { return };
+        let composer = host::views().into_iter().find(|v| v.parent == Some(view) && v.slot == "composer");
+        if let Some(composer) = composer {
+            host::focus_view(composer.id);
+        }
+    }
+
+    /// A key the conversation took while asking a question (`QUESTION_KEYS`).
+    fn question_key(&mut self, view: Option<&ViewInfo>, key: &str) {
+        let Some(name) = QUESTION_KEYS.iter().map(|(name, ..)| *name).find(|n| self.keys_of(n).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        let Some(thread) = view.and_then(view_thread).or_else(|| self.keyboard.clone()) else { return };
+        let Some(id) = pending_question(&thread) else { return };
+        let Some(Item::Tool(tool)) = host::thread_item(&thread, id) else { return };
+        let questions = questions_of(&parse_input(&tool.input));
+        if questions.is_empty() {
+            return;
+        }
+        let slot = format!("{thread}|{id}");
+        let (at_q, at_o) = self.drafts.get(&slot).map_or((0, 0), |d| (d.at_q, d.at_o));
+        let at_q = at_q.min(questions.len() - 1);
+        // Each question's options, "Other…" included.
+        let count = |qi: usize| questions[qi].options.len() + 1;
+        let at_o = at_o.min(count(at_q) - 1);
+        let to = match name {
+            "q-submit" => return self.submit_question(&slot),
+            "q-pick" => return self.pick(&thread, id, &questions, at_q, at_o),
+            "q-down" if at_o + 1 < count(at_q) => (at_q, at_o + 1),
+            "q-down" | "q-next" if at_q + 1 < questions.len() => (at_q + 1, 0),
+            "q-up" if at_o > 0 => (at_q, at_o - 1),
+            "q-up" if at_q > 0 => (at_q - 1, count(at_q - 1) - 1),
+            "q-prev" if at_q > 0 => (at_q - 1, 0),
+            _ => match name.strip_prefix("q-").and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) if (1..=count(at_q)).contains(&n) => return self.pick(&thread, id, &questions, at_q, n - 1),
+                _ => return,
+            },
+        };
+        let draft = self.draft_mut(&slot, questions.len());
+        (draft.at_q, draft.at_o) = to;
+        self.bump(&slot);
+        // The last option brings Submit into view too.
+        if to == (questions.len() - 1, count(questions.len() - 1) - 1) {
+            host::scroll_to_node(&buttons_node_id(&slot));
+        } else {
+            reveal_option(&slot, to);
+        }
+    }
+
+    /// Choose option `oi` of question `qi` (toggle it, if it takes several).
+    /// Choosing the one answer to a question moves on to the next question.
+    fn pick(&mut self, thread: &str, id: u64, questions: &[Question], qi: usize, oi: usize) {
+        self.toggle_option(thread, id, qi, oi);
+        let other = oi == questions[qi].options.len();
+        if !questions[qi].multi && !other && qi + 1 < questions.len() {
+            let slot = format!("{thread}|{id}");
+            if let Some(draft) = self.drafts.get_mut(&slot) {
+                (draft.at_q, draft.at_o) = (qi + 1, 0);
+            }
+            self.bump(&slot);
+            reveal_option(&slot, (qi + 1, 0));
+        }
     }
 
     fn question(&self, thread: &str, id: u64, tool: &ToolItem) -> El {
@@ -553,6 +841,9 @@ impl Conversation {
 
         let slot = format!("{thread}|{id}");
         let draft = self.drafts.get(&slot);
+        // With the keyboard, the card shows where it is and the keys to pick.
+        let keyboard = self.keyboard.as_deref() == Some(thread);
+        let at = draft.map_or((0, 0), |d| (d.at_q, d.at_o));
         let mut card = div()
             .flex_col()
             .gap(12.)
@@ -576,12 +867,18 @@ impl Conversation {
                     }),
             );
 
+        // In an "Other…" answer: Esc goes back to the options; ↩ (as the
+        // input does anyway) and the submit keys submit.
+        let other_keys: Vec<String> =
+            std::iter::once("escape".to_owned()).chain(self.keys_of("q-submit").iter().cloned()).collect();
+        let other_keys: Vec<&str> = other_keys.iter().map(String::as_str).collect();
         for (qi, q) in questions.iter().enumerate() {
             let chosen = draft.and_then(|d| d.selected.get(qi)).cloned().unwrap_or_default();
             let other_ix = q.options.len();
             // The question gets the card's full width so long ones wrap
             // (in a wrapping row, text keeps its one-line width and overflows).
             let mut block = div()
+                .id(question_node_id(&slot, qi))
                 .flex_col()
                 .gap(6.)
                 .when(!q.header.is_empty() || q.multi, |d| {
@@ -613,9 +910,11 @@ impl Conversation {
                 .chain(std::iter::once(("Other…".to_owned(), String::new())));
             for (oi, (label, desc)) in options.enumerate() {
                 let on = chosen.contains(&oi);
+                let lit = keyboard && at == (qi, oi);
+                let digit = keyboard.then(|| self.key_hint(&format!("q-{}", oi + 1))).flatten();
                 block = block.child(
                     div()
-                        .id(format!("q-{slot}-{qi}-{oi}"))
+                        .id(option_node_id(&slot, qi, oi))
                         .flex_row()
                         .items_start()
                         .gap(8.)
@@ -627,6 +926,7 @@ impl Conversation {
                         .when(!on, |d| {
                             d.border_color("border").bg("app-bg").hover(|s| s.bg("surface"))
                         })
+                        .when(lit, |d| d.bg("surface-hover").border_color(if on { "accent" } else { "border-strong" }))
                         .on_click(action("opt", format!("{slot}|{qi}|{oi}")))
                         .child(choice_mark(on, q.multi))
                         .child(
@@ -638,7 +938,10 @@ impl Conversation {
                                 .when(!desc.is_empty(), |d| {
                                     d.child(div().text_xs().text_color("text-faint").child(desc))
                                 }),
-                        ),
+                        )
+                        .when_some(digit, |d, digit| {
+                            d.child(div().flex_none().mt(2.).text_xs().mono().text_color("text-faint").child(digit))
+                        }),
                 );
             }
             if chosen.contains(&other_ix) {
@@ -652,7 +955,11 @@ impl Conversation {
                         .bg("app-bg")
                         .text_sm()
                         .text_color("text")
-                        .child(text_input(other_input_id(&slot, qi), "Type your answer…").max_lines(6)),
+                        .child(
+                            text_input(other_input_id(&slot, qi), "Type your answer…")
+                                .intercept(&other_keys)
+                                .max_lines(6),
+                        ),
                 );
             }
             card = card.child(block);
@@ -661,14 +968,20 @@ impl Conversation {
         let ready = self.answers(&slot, &questions).is_some();
         card.child(
             div()
+                .id(buttons_node_id(&slot))
                 .flex_row()
                 .justify_end()
                 .gap(8.)
                 .child(ghost_button("Skip").on_click(action("q-skip", &slot)))
-                .child(if ready {
-                    primary_button("Submit").on_click(action("q-submit", &slot))
-                } else {
-                    button("Submit").opacity(0.5).tooltip("Answer every question first")
+                .child({
+                    let submit = if ready {
+                        primary_button("Submit").on_click(action("q-submit", &slot))
+                    } else {
+                        button("Submit").opacity(0.5).tooltip("Answer every question first")
+                    };
+                    submit.flex_row().items_center().gap(6.).when_some(self.key_hint("q-submit"), |d, keys| {
+                        d.child(text(keys).opacity(0.7))
+                    })
                 }),
         )
     }
@@ -688,13 +1001,12 @@ struct SentThread {
 /// `<mention-context …>` blocks it appends for what plugins offer.
 fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     const OPEN: &str = "<thread-context";
-    const CLOSE: &str = "</thread-context>";
     let text = &without_mention_contexts(text);
     let mut rest = text.as_str();
     let mut kept = String::new();
     let mut threads = Vec::new();
     while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start..].find(CLOSE) else { break };
+        let Some(len) = thread_context_len(&rest[start..]) else { break };
         let block = &rest[start..start + len];
         let header = &block[..block.find('>').unwrap_or(block.len())];
         let attr = |name: &str| {
@@ -705,10 +1017,34 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
         };
         threads.push(SentThread { title: attr("title").unwrap_or_else(|| "Thread".into()), id: attr("id") });
         kept.push_str(&rest[..start]);
-        rest = &rest[start + len + CLOSE.len()..];
+        rest = &rest[start + len..];
     }
     kept.push_str(rest);
     (kept.trim_end().to_owned(), threads)
+}
+
+/// The length of the `<thread-context …>` block `text` starts with, through
+/// its closing tag; None if it isn't closed. Blocks nest: a mentioned
+/// thread's own messages can carry blocks of theirs (the composer no longer
+/// sends those, but older messages have them). So tags are matched by depth,
+/// and only count where they start a line, as the composer writes them, not
+/// where a tool call's summary quotes one.
+fn thread_context_len(text: &str) -> Option<usize> {
+    const CLOSE: &str = "</thread-context>";
+    let mut depth = 0usize;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("<thread-context ") {
+            depth += 1;
+        } else if line.starts_with(CLOSE) {
+            if depth <= 1 {
+                return Some(at + CLOSE.len());
+            }
+            depth -= 1;
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// `text` without the `<mention-context …>…</mention-context>` blocks the
@@ -728,16 +1064,42 @@ fn without_mention_contexts(text: &str) -> String {
     kept
 }
 
+/// The report in a subagent's hand-back, without the frame Claude Code
+/// wraps it in for Claude (one line, "[Subagent hand-back] … The report
+/// follows:") and the indent it gives every line of it. A first line much
+/// longer than Claude Code's frame isn't taken for one, so a message can't
+/// hide much from the user by posing as a hand-back.
+fn handback_report(text: &str) -> Option<String> {
+    const MAX_FRAME: usize = 700;
+    let (frame, report) = text.split_once('\n')?;
+    if !frame.starts_with("[Subagent hand-back]") || !frame.ends_with("The report follows:") || frame.len() > MAX_FRAME {
+        return None;
+    }
+    let lines: Vec<&str> = report.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect();
+    Some(lines.join("\n"))
+}
+
+/// Whether a message from someone else is long enough to start folded.
+fn foldable(body: &str) -> bool {
+    body.lines().count() > FOLDED_MESSAGE_LINES || body.chars().count() > FOLDED_MESSAGE_CHARS
+}
+
 /// A user message: right-aligned in a bubble when the user wrote it. One
 /// from another thread, a plugin or another Claude session sits on the left
-/// in a bubble of its own, under a label naming who sent it.
+/// in a bubble of its own, under a label naming who sent it. A long one of
+/// those shows its first few lines until it's `unfolded`.
 fn user_message(
     thread: &str,
     item: u64,
     message: String,
     attachments: &[Attachment],
     sender: Option<&MessageSender>,
+    unfolded: bool,
 ) -> El {
+    let message = match sender {
+        Some(_) => handback_report(&message).unwrap_or(message),
+        None => message,
+    };
     let sent = mention::sent_mentions(&message);
     let (body, threads) = split_thread_contexts(&message);
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
@@ -756,6 +1118,10 @@ fn user_message(
         None => sel_text(body.clone()),
     };
     let from = sender.is_some();
+    let at = host::item_time(thread, item);
+    let folds = from && foldable(&body);
+    let folded = folds && !unfolded;
+    let body_el = if folded { div().max_h(FOLDED_MESSAGE_H).overflow_hidden().child(body_el) } else { body_el };
     // Everything sits on the sender's side: the user's right, others' left.
     let side = if from { Justify::Start } else { Justify::End };
     div()
@@ -825,6 +1191,40 @@ fn user_message(
                     .child(body_el),
             )
         })
+        .when(folds, |d| d.child(fold_button(thread, item, folded)))
+        // When Claude got it, under the message while it's hovered: the
+        // message's text color is see-through until then, and the time is
+        // the one thing here that doesn't set its own.
+        .when_some(at, |d, at| {
+            let when = div()
+                .mt(-4.)
+                .px(4.)
+                .text_xs()
+                .tooltip(time::full(at))
+                .child(time::when(at, host::now()));
+            d.text_color(faded("text-faint", 0.))
+                .hover(|s| s.text_color("text-faint"))
+                .child(when)
+        })
+}
+
+/// "Show all" under a folded message, "Collapse" under an unfolded one.
+fn fold_button(thread: &str, item: u64, folded: bool) -> El {
+    let (glyph, label) = if folded { ("chevron-down", "Show all") } else { ("arrow-up", "Collapse") };
+    div()
+        .id(format!("fold-{thread}-{item}"))
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface").text_color("text-muted"))
+        .on_click(action("fold", format!("{thread}|{item}")))
+        .child(icon(glyph).size(11.))
+        .child(label)
 }
 
 /// "From “<thread title>”" (which opens that thread), "From Tasks" (a
@@ -1361,7 +1761,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         )
 }
 
-fn turn_end(end: &TurnEnd) -> El {
+fn turn_end(end: &TurnEnd, at: Option<u64>) -> El {
     let label = if end.is_error {
         match end.subtype.as_str() {
             "error_max_turns" => "Stopped: max turns",
@@ -1381,11 +1781,15 @@ fn turn_end(end: &TurnEnd) -> El {
     if let Some(cost) = end.cost.filter(|c| *c > 0.) {
         parts.push(format!("${cost:.4}"));
     }
+    if let Some(at) = at {
+        parts.push(time::when(at, host::now()));
+    }
     div()
         .flex_row()
         .items_center()
         .gap(12.)
         .py(8.)
+        .when_some(at, |d, at| d.tooltip(time::full(at)))
         .text_xs()
         .text_color(if end.is_error && end.subtype != "error_during_execution" { "danger" } else { "text-faint" })
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
@@ -1436,7 +1840,7 @@ fn auto_compact(thread: &str, item: u64) -> El {
     let by = host::item_sender(thread, item).map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
     let tip = format!(
         "{by} sent /compact while the thread was idle, so coming back to it only pays to cache the summary. \
-         Settings › Claude."
+         Settings › Providers › Claude."
     );
     let color = if failed { "danger" } else { "text-faint" };
     div()
@@ -1473,12 +1877,32 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
     div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
 }
 
-/// The app icon, "Let's build", and where. (The icon has a transparent
+/// The app icon, "Let's build", and where: a new thread's folder, which a
+/// click changes (the composer's project menu). (The icon has a transparent
 /// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
-        Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
-        None => "Open a folder to start a thread".to_owned(),
+        Some(t) => div()
+            .flex_row()
+            .items_center()
+            .gap(1.)
+            .child("Claude Code in")
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.)
+                    .px(4.)
+                    .py(2.)
+                    .rounded(6.)
+                    .text_color("text")
+                    .hover(|s| s.bg("surface-hover"))
+                    .tooltip("Start this thread in another project")
+                    .on_click(format!("project-menu:{}", t.id))
+                    .child(project_name(&t.cwd))
+                    .child(icon("chevron-down").size(12.).text_color("text-faint")),
+            ),
+        None => div().child("Open a folder to start a thread"),
     };
     div()
         .relative()
@@ -1515,115 +1939,48 @@ fn aura() -> El {
 // ---- Header -----------------------------------------------------------------------
 
 impl Conversation {
-    /// Title and status. The model, session and cost live in a "session
-    /// details" popover: the info button or a right-click opens it. Where the
-    /// thread works is under the composer (`place_line`).
-    fn header(&self, thread: Option<&str>, width: f32, line: f32) -> El {
+    /// Title and status. The model, session and cost are the drawer's
+    /// Session section: a right-click on the header opens it there. Where
+    /// the thread works is under the composer (`place_line`). Without
+    /// `titled`, everything but the title (the layout around it shows that).
+    fn header(&self, thread: Option<&str>, width: f32, line: f32, titled: bool) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
             return row;
         };
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
         let running = info.status == ThreadStatus::Running;
-        let open = self.details.as_deref() == Some(info.id.as_str());
-        let toggle = format!("details:{}", info.id);
-        // The drawer: its button and the sections' summaries, and the drawer
-        // itself hanging from them when the pane is too narrow to dock it.
+        let session = action("drawer-open", format!("{}|{}", info.id, drawer::session_panel()));
+        // The drawer, hanging from the header when the pane is too narrow
+        // to dock it.
         let drawer_open = self.drawers.get(&info.id);
         let docked = self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
+        let floating = drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
+        // Hardly any room (a very narrow pane): the title, as much as fits,
+        // and whether it's working.
+        let tiny = width > 0. && width < TINY_HEADER_BELOW;
+        let row = row
+            .on_right_click(session)
+            .when(titled, |d| {
+                d.child(div().min_w(if tiny { 0. } else { 56. }).truncate().text_sm().medium().text_color("text").child(title))
+            })
+            .when(info.needs_input, |d| {
+                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+            })
+            .when(running && !info.needs_input, |d| d.child(spinner()));
+        // No room for the drawer's button: it's a right-click away, and
+        // hangs from the end of the row.
+        if tiny {
+            return row.when_some(floating, |d, floating| d.child(div().relative().child(floating)));
+        }
+        // The drawer: its button and the sections' summaries.
         let controls = div()
             .relative()
             .flex_none()
             .child(drawer::header_controls(&info.id, drawer_open.is_some(), line))
-            .when_some(drawer_open.filter(|_| !docked), |d, picked| d.child(drawer::floating(&info.id, picked)));
-        let trigger = div()
-            .relative()
-            .flex_none()
-            .child(
-                icon_button("info")
-                    .tooltip("Session details")
-                    .on_click(toggle.clone())
-                    .when(open, |d| d.bg("surface-hover").text_color("text")),
-            )
-            .when(open, |d| d.child(session_details(&info)));
-        // Hardly any room (a very narrow pane): the title, as much as fits,
-        // and whether it's working. Details stay a right-click away.
-        if width > 0. && width < TINY_HEADER_BELOW {
-            return row
-                .on_right_click(toggle)
-                .child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title))
-                .when(info.needs_input, |d| {
-                    d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-                })
-                .when(running && !info.needs_input, |d| d.child(spinner()))
-                .when(open, |d| d.child(div().relative().child(session_details(&info))));
-        }
-        row.on_right_click(toggle)
-            .child(div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title))
-            .when(info.needs_input, |d| {
-                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-            })
-            .when(running && !info.needs_input, |d| d.child(spinner()))
-            .child(div().flex_1())
-            .child(buttons(controls, trigger))
+            .when_some(floating, |d, floating| d.child(floating));
+        row.child(div().flex_1()).child(controls)
     }
-}
-
-/// The header's buttons (the drawer's, then session details), spaced like
-/// the pane's own buttons right after them, so they read as one row.
-fn buttons(controls: El, trigger: El) -> El {
-    div().flex_none().flex_row().items_center().gap(2.).child(controls).child(trigger)
-}
-
-/// The popover under the header's info button: model, session, cost, folder.
-fn session_details(info: &ThreadInfo) -> El {
-    let (id, model) = model_name(info, &host::models());
-    let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
-    let row = |label: &str, value: El| {
-        div()
-            .flex_row()
-            .items_start()
-            .gap(12.)
-            .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
-            .child(div().flex_1().min_w_0().text_color("text").child(value))
-    };
-    let faint_mono = |s: String| sel_text(s).mono().text_color("text-muted");
-    overlay(OverlayAnchor::BelowRight)
-        .on_click_outside("details-close")
-        .id("session-details")
-        .mt(4.)
-        .w(340.)
-        .flex_col()
-        .gap(8.)
-        .p(12.)
-        .rounded(12.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .text_xs()
-        .child(text("Session details").text_sm().medium().text_color("text"))
-        .child(row(
-            "Model",
-            div()
-                .flex_col()
-                .gap(2.)
-                .child(sel_text(model))
-                .when_some(model_id, |d, id| d.child(faint_mono(id))),
-        ))
-        .child(row(
-            "Session",
-            match info.session_id.clone() {
-                Some(session) => div()
-                    .flex_col()
-                    .gap(2.)
-                    .child(faint_mono(session).text_color("text"))
-                    .child(div().text_color("text-faint").child("Resumes with claude --resume")),
-                None => div().text_color("text-faint").child("Not started yet"),
-            },
-        ))
-        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
-        .child(row("Folder", faint_mono(info.cwd.clone())))
 }
 
 // ---- Tool details -------------------------------------------------------------------
@@ -1881,6 +2238,40 @@ fn parse_input(input: &str) -> Value {
 }
 
 /// The "Other" answer field of question `qi` on a card.
+/// The AskUserQuestion in `thread` waiting for an answer, if there is one.
+fn pending_question(thread: &str) -> Option<u64> {
+    if !host::thread(thread).is_some_and(|t| t.needs_input) {
+        return None;
+    }
+    host::thread_items(thread).iter().rev().take(40).map(|key| key.id).find(|&id| {
+        matches!(
+            host::thread_item(thread, id),
+            Some(Item::Tool(tool)) if tool.name == "AskUserQuestion" && tool.permission == PermissionState::Pending
+        )
+    })
+}
+
+/// Node ids of a question card's questions and options (`scroll-to-node`).
+fn question_node_id(slot: &str, qi: usize) -> String {
+    format!("q-{slot}-{qi}")
+}
+
+fn option_node_id(slot: &str, qi: usize, oi: usize) -> String {
+    format!("q-{slot}-{qi}-{oi}")
+}
+
+/// The card's Skip and Submit row.
+fn buttons_node_id(slot: &str) -> String {
+    format!("q-{slot}-buttons")
+}
+
+/// Scroll the transcript to show the highlighted option: the whole question
+/// from its top when it's the first option, so the question shows too.
+fn reveal_option(slot: &str, (qi, oi): (usize, usize)) {
+    let node = if oi == 0 { question_node_id(slot, qi) } else { option_node_id(slot, qi, oi) };
+    host::scroll_to_node(&node);
+}
+
 fn other_input_id(slot: &str, qi: usize) -> String {
     format!("q-other|{slot}|{qi}")
 }
@@ -1942,8 +2333,10 @@ fn place_line(thread: &str, width: f32) -> El {
             tip.push_str(&format!("\nMoved there from {}", info.cwd));
         }
     }
-    // The composer's side padding, plus its box's inner padding.
-    let side = if width > 0. && width < 400. { 12. } else { 24. } + 12.;
+    // Laid out like the composer above it (a centered column with its side
+    // padding), and indented by its box's inner padding, so in a wide pane
+    // the line sits under the box rather than at the pane's edge.
+    let side = if width > 0. && width < 400. { 12. } else { 24. };
     div()
         .flex_none()
         .w_full()
@@ -1951,7 +2344,8 @@ fn place_line(thread: &str, width: f32) -> El {
         .pb(6.)
         .px(side)
         .flex_row()
-        .child(
+        .justify_center()
+        .child(div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
             div()
                 .min_w_0()
                 .flex_row()
@@ -1972,7 +2366,7 @@ fn place_line(thread: &str, width: f32) -> El {
                         )
                 })
                 .when(worktree, |d| d.child(div().flex_none().text_color("text-faint").child("worktree"))),
-        )
+        ))
 }
 
 fn project_name(cwd: &str) -> String {
@@ -2098,6 +2492,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handbacks_show_only_their_report() {
+        let text = "[Subagent hand-back] The text below is the final report. The report follows:\n  ## Review\n\n  Fine.\n    nested";
+        assert_eq!(handback_report(text).as_deref(), Some("## Review\n\nFine.\n  nested"));
+        assert_eq!(handback_report("Just a message"), None);
+        assert_eq!(handback_report("[Subagent hand-back] but no report\n  x"), None);
+        // Too long a "frame" could hide what Claude read.
+        let forged = format!("[Subagent hand-back] {} The report follows:\n  x", "hidden ".repeat(200));
+        assert_eq!(handback_report(&forged), None);
+    }
+
+    #[test]
+    fn long_messages_fold() {
+        assert!(!foldable("one line"));
+        assert!(foldable(&"line\n".repeat(FOLDED_MESSAGE_LINES + 1)));
+        assert!(foldable(&"x".repeat(FOLDED_MESSAGE_CHARS + 1)));
+    }
+
+    #[test]
     fn mentions_become_links_and_the_rest_stays_verbatim() {
         let text = "Look at @src/a.rs and @nope, *not* bold\n    indented # 1. x\n\nnew para";
         let md = mentions_markdown(text, |m| match m {
@@ -2204,6 +2616,22 @@ mod tests {
         );
         assert_eq!(body, "Hi @thread:fix");
         assert_eq!((threads[0].title.as_str(), threads[0].id.as_deref()), ("Fix", Some("t1")));
+    }
+
+    #[test]
+    fn nested_thread_contexts_stay_hidden() {
+        // A mentioned thread whose own message mentioned another thread.
+        let (body, threads) = split_thread_contexts(concat!(
+            "Look at @thread:b\n\n",
+            "<thread-context id=\"b\" title=\"B\" cwd=\"/p\">\n",
+            "User: see @thread:c\n\n",
+            "<thread-context id=\"c\" title=\"C\" cwd=\"/p\">\nUser: hi\n</thread-context>\n",
+            "[Bash] grep -n \"<thread-context\" src\n",
+            "Claude: later reply\n</thread-context>\n\nP.S.",
+        ));
+        assert_eq!(body, "Look at @thread:b\n\n\n\nP.S.");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id.as_deref(), Some("b"));
     }
 
     #[test]

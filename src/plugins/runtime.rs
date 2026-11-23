@@ -46,6 +46,8 @@ pub enum Effect {
     MoveProject(PathBuf, usize),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
+    /// `move-thread-to-folder`: id, folder.
+    MoveThreadToFolder(String, PathBuf),
     OpenFolder,
     /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
@@ -84,6 +86,8 @@ pub enum Effect {
     },
     ToggleExpanded(String, u64),
     PickFiles(String, bool),
+    /// `pick-folder`: token, prompt.
+    PickFolder(String, String),
     InstallToolchain,
     RemoveToolchain,
     FocusInput(String),
@@ -92,8 +96,12 @@ pub enum Effect {
     SetViewKeys(Vec<String>),
     /// `list-drops`: action prefixes and their list's axis.
     ListDrops(Vec<(String, t::Axis)>),
+    /// `sliders`: click-action prefixes and their number of stops.
+    Sliders(Vec<(String, u32)>),
     /// Bind these of the plugin's commands only in its views.
     ScopeCommands(Vec<String>),
+    /// What one of the plugin's commands says now (`set-command-state`).
+    SetCommandState(String, t::CommandState),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
@@ -110,6 +118,8 @@ pub enum Effect {
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),
+    /// `watch-modifiers`: (token, delay in ms).
+    WatchModifiers(Option<String>, u32),
     /// `notify`: the id it was given, the sender's name, and what to show.
     Notify(u64, String, t::NotificationSpec),
     /// `withdraw-notification`: the key.
@@ -129,6 +139,14 @@ pub enum Effect {
     ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.
     ProvidersChanged,
+    /// An importer offered something new: redraw whoever lists it.
+    ImportsChanged,
+    /// `import-refresh`: ask every importer what it can import.
+    ImportRefresh,
+    /// `import-conversation`: (importer, offer id).
+    ImportLoad(String, String),
+    /// `import-deliver`, read: make it a thread (offer id, conversation).
+    ImportCreate(String, Box<crate::import::Conversation>),
     CustomizePlugin(String),
     CreatePlugin(String, String),
     MergePluginUpdate(String),
@@ -149,6 +167,8 @@ pub enum Effect {
     FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
+    /// `scroll-to-node`: the node id.
+    ScrollToNode(String),
     /// `backdrop-blur`: (node id, the glass, or none to stop).
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.

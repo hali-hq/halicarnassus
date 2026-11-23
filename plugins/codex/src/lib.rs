@@ -2,9 +2,14 @@
 //! a `codex app-server` process holding one Codex thread (see `sdk::agent`
 //! and `rpc`).
 //!
-//! - **Models:** at startup a short-lived app-server is asked for them
-//!   (`model/list`); until it answers, or if `codex` can't run, the provider
-//!   says it isn't available and the picker leaves its models out.
+//! - **Off until the user turns it on** in Settings › Providers › Codex (this
+//!   plugin's `settings` panel, kept in `host::kv`). While off, Codex isn't
+//!   run and the picker leaves its models out; threads already on Codex keep
+//!   working, as a thread can't change provider.
+//! - **Models:** when on, at startup a short-lived app-server is asked for
+//!   them (`model/list`); until it answers, or if `codex` can't run, the
+//!   provider says it isn't available and the picker leaves its models out.
+//!   The Settings tab says which.
 //! - **Sessions:** `agent.start` spawns the app-server, initializes it and
 //!   starts, resumes or forks a Codex thread; its id is the session id the
 //!   app resumes by. A message starts a turn (`turn/start`), or joins the
@@ -34,6 +39,27 @@ const ID: &str = "hal.codex";
 const SESSIONS: &str = "sessions";
 /// The short-lived app-server that lists models.
 const PROBE: &str = "probe";
+/// Our Settings section, a tab in Settings › Providers.
+const SETTINGS: &str = "settings";
+/// `host::kv_*`: `on` once the user turned Codex on. Unset: off.
+const ENABLED_KEY: &str = "enabled";
+/// The command that turns Codex on or off.
+const TOGGLE: &str = "toggle";
+const INSTALL_URL: &str = "https://developers.openai.com/codex";
+
+/// Whether Codex can run threads, as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Status {
+    /// Turned off in Settings: Codex isn't run.
+    #[default]
+    Off,
+    /// Asking Codex for its models.
+    Looking,
+    /// Codex answered with this many models.
+    Ready(usize),
+    /// Why Codex can't run threads.
+    Unavailable(String),
+}
 
 /// One agent: the `codex app-server` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
@@ -90,6 +116,9 @@ struct Codex {
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
     probe: Option<(Lines, Vec<String>)>,
+    /// The user turned Codex on (in Settings).
+    enabled: bool,
+    status: Status,
 }
 
 fn emit(session: &str, events: &[Event]) {
@@ -567,12 +596,56 @@ impl Codex {
         rpc::events(method, params)
     }
 
+    // ---- On or off -----------------------------------------------------------------
+
+    /// Tell the host what we offer now, and remember it for Settings.
+    fn report(&mut self, status: Status, models: Vec<agent::Model>) {
+        let note = match &status {
+            Status::Off => "Off: turn it on in Settings › Providers › Codex.".to_owned(),
+            Status::Looking => "Looking for Codex…".to_owned(),
+            Status::Ready(_) => String::new(),
+            Status::Unavailable(why) => why.clone(),
+        };
+        provide(matches!(status, Status::Ready(_)), &note, models);
+        self.status = status;
+    }
+
+    fn set_enabled(&mut self, on: bool) {
+        if on == self.enabled {
+            return;
+        }
+        self.enabled = on;
+        host::kv_set(ENABLED_KEY, on.then_some("on"));
+        if on {
+            self.look();
+        } else {
+            self.stop_probe();
+            self.report(Status::Off, Vec::new());
+        }
+    }
+
     // ---- The model probe ----------------------------------------------------------
+
+    /// Look for Codex and its models (again).
+    fn look(&mut self) {
+        self.stop_probe();
+        self.report(Status::Looking, Vec::new());
+        self.probe();
+    }
+
+    fn stop_probe(&mut self) {
+        self.probe = None;
+        process::kill(PROBE);
+        process::forget(PROBE);
+    }
 
     fn probe(&mut self) {
         let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(PROBE);
         if let Err(err) = start {
-            provide(false, &format!("Couldn't run Codex: {err}"), Vec::new());
+            self.report(
+                Status::Unavailable(format!("Couldn't run Codex: {err}")),
+                Vec::new(),
+            );
             return;
         }
         self.probe = Some((Lines::from_offset(PROBE, 0), Vec::new()));
@@ -607,17 +680,17 @@ impl Codex {
                 continue;
             }
             match message.get("result") {
-                Some(result) => provide(true, "", rpc::models(result)),
+                Some(result) => {
+                    let models = rpc::models(result);
+                    self.report(Status::Ready(models.len()), models);
+                }
                 None => {
                     let error = message
                         .get("error")
                         .and_then(|e| str_field(e, "message"))
                         .unwrap_or_default();
-                    provide(
-                        false,
-                        &format!("Codex couldn't list its models: {error}"),
-                        Vec::new(),
-                    );
+                    let why = format!("Codex couldn't list its models: {error}");
+                    self.report(Status::Unavailable(why), Vec::new());
                 }
             }
             self.probe = None;
@@ -629,12 +702,12 @@ impl Codex {
     fn probe_exited(&mut self) {
         if let Some((_, said)) = self.probe.take() {
             let said = said.last().cloned().unwrap_or_default();
-            let note = if said.contains("No such file") {
-                "Codex isn't installed: get it from https://developers.openai.com/codex".to_owned()
+            let why = if said.contains("No such file") {
+                format!("Codex isn't installed: get it from {INSTALL_URL}")
             } else {
                 format!("Codex didn't start: {said}")
             };
-            provide(false, &note, Vec::new());
+            self.report(Status::Unavailable(why), Vec::new());
         }
         process::forget(PROBE);
     }
@@ -646,15 +719,33 @@ impl Plugin for Codex {
             .description("Runs threads on OpenAI's Codex")
             .capability("agent-provider")
             .capability("process")
+            // Its section is a tab in Settings › Providers (see `init`).
+            .settings(SETTINGS, "Codex", "terminal")
+            .setting(
+                "enabled",
+                "Use Codex",
+                "codex openai gpt provider enable disable turn on off models",
+            )
+            .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        provide(false, "Looking for Codex…", Vec::new());
-        process::kill(PROBE);
-        process::forget(PROBE);
-        self.probe();
+        host::extend(&[settings_subsection(
+            SETTINGS_PROVIDERS,
+            SETTINGS,
+            "Codex",
+            "terminal",
+            1,
+        )]);
+        self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
+        if self.enabled {
+            self.look();
+        } else {
+            self.stop_probe();
+            self.report(Status::Off, Vec::new());
+        }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
             if info.id == PROBE {
@@ -678,8 +769,24 @@ impl Plugin for Codex {
         }
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
-        div()
+    fn render(&mut self, view: &ViewInfo) -> El {
+        match view.surface.as_str() {
+            SETTINGS => self.settings(highlighted_setting(view).as_deref()),
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::Command(c) if c == TOGGLE => self.set_enabled(!self.enabled),
+            UiEvent::Action(a) => match a.as_str() {
+                "enabled:on" => self.set_enabled(true),
+                "enabled:off" => self.set_enabled(false),
+                "look-again" => self.look(),
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
@@ -710,14 +817,98 @@ impl Plugin for Codex {
             Some(Err(err)) => return Err(err),
             // `hal call codex refresh`: look for Codex and its models again.
             None if method == "refresh" => {
-                process::kill(PROBE);
-                process::forget(PROBE);
-                self.probe();
+                if !self.enabled {
+                    return Err("Codex is off: turn it on in Settings › Providers › Codex.".into());
+                }
+                self.look();
             }
             None => return Err(format!("There's no method `{method}`.")),
         }
         Ok(String::new())
     }
+}
+
+// ---- Settings › Providers › Codex ---------------------------------------------------
+
+impl Codex {
+    fn settings(&self, hl: Option<&str>) -> El {
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Use Codex", hl == Some("enabled")))
+            .child(note(
+                "Run threads on OpenAI's Codex CLI: its models join the model picker, and a new \
+                 thread runs on Codex when you pick one. While it's off, the app doesn't run \
+                 Codex at all. Threads already on Codex keep working either way.",
+            ))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        choice(!self.enabled, action("enabled", "off"))
+                            .flex_1()
+                            .child(text("Off").text_sm()),
+                    )
+                    .child(
+                        choice(self.enabled, action("enabled", "on"))
+                            .flex_1()
+                            .child(text("On").text_sm()),
+                    ),
+            )
+            .when(self.enabled, |d| {
+                d.child(div().h(6.)).child(self.status_row())
+            })
+    }
+
+    /// What the probe found, with a button to look again.
+    fn status_row(&self) -> El {
+        let (glyph, color, said) = match &self.status {
+            Status::Off => return div(),
+            Status::Looking => ("refresh", "text-muted", "Looking for Codex…".to_owned()),
+            Status::Ready(1) => ("check", "success", "Ready: 1 model".to_owned()),
+            Status::Ready(n) => ("check", "success", format!("Ready: {n} models")),
+            Status::Unavailable(why) => ("alert", "danger", why.clone()),
+        };
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(icon(glyph).size(14.).text_color(color))
+            .child(text(said).flex_1().min_w_0().text_sm())
+            .when(self.status != Status::Looking, |d| {
+                d.child(button("Look again").on_click("look-again"))
+            })
+    }
+}
+
+/// One of a row of options, ticked when `on` (as Settings draws its own).
+fn choice(on: bool, act: String) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .border_1()
+        .border_color(if on { "accent" } else { "border" })
+        .when(on, |d| d.bg("accent-soft"))
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(
+            icon("check")
+                .size(14.)
+                .text_color("accent")
+                .when(!on, |d| d.opacity(0.)),
+        )
+}
+
+fn note(body: &str) -> El {
+    text(body).text_xs().text_color("text-muted")
 }
 
 export_plugin!(Codex);

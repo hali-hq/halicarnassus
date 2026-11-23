@@ -2,7 +2,7 @@
 //!
 //! Each pane shows a reference: `thread:<id>` (a conversation), `panel:<id>`
 //! (any plugin's panel), or anything else a plugin can show (`file:`,
-//! `terminal:`…). Drag a pane's grip onto another pane's edge to move it
+//! `terminal:`…). Drag a pane by its name onto another pane's edge to move it
 //! there, or onto its center to swap the two; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
@@ -20,7 +20,7 @@
 //!
 //! Here: the types (panes, tabs, the tree) and what's in the tree. By concern:
 //! `tree` (inserting, taking, measuring), `focus` (which pane acts, the arrow
-//! keys), `open` (showing references, new threads, closing), `tabs`, `sizes`
+//! keys), `focus_mode` (⇧⌘F: one pane alone), `open` (showing references, new threads, closing), `tabs`, `sizes`
 //! (resizing, the sidebar), `presets`, `ghost` (⌘P), `picker`, `events`
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
@@ -36,6 +36,7 @@ use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
 
 mod events;
 mod focus;
+mod focus_mode;
 mod ghost;
 mod open;
 mod persist;
@@ -83,6 +84,8 @@ const MAX_TAB_W: f32 = 180.;
 /// Islands: the space between panes (and around them), and their corners.
 const ISLAND_GAP: f32 = 8.;
 const ISLAND_RADIUS: f32 = 10.;
+/// The props an island pane mounts what it shows with.
+const ISLAND_PROPS: &str = r#"{"chrome":"islands"}"#;
 
 /// How panes are drawn, whatever the theme: Settings › Layout › Panes, ⌘K
 /// ("Layout: Islands…") or `pane-style`.
@@ -120,6 +123,9 @@ const SIDEBAR_SHARE: f32 = 0.2;
 
 /// How far back a pane remembers what it showed.
 const MAX_HISTORY: usize = 30;
+
+/// How many panes ⌃-digit reaches: ⌃1…⌃9, then ⌃0 for the tenth.
+pub const PANE_NUMBERS: usize = 10;
 
 /// A pane's tab that isn't the one shown: what it shows and its history.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -430,9 +436,6 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
-    /// A pane a preset put the terminal panel in, waiting for the terminal
-    /// it asked for: the next `terminal:` opened goes there instead.
-    awaiting_terminal: Option<u32>,
     /// Where ⌘P's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
@@ -448,6 +451,8 @@ pub struct Tiling {
     stepped: Option<(Dir, Spot, Spot)>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
+    /// Only the focused pane shows, centred (see `focus_mode`).
+    focus_mode: bool,
     /// The last pane added, with the tree's shape just before and just after:
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
@@ -455,12 +460,9 @@ pub struct Tiling {
     /// The boundary a resize key just moved, lit for a moment.
     flash: Option<Flash>,
     /// What the other workspaces' panes show: open already, so a picker
-    /// leaves it out of Active and Recent, and picking it goes there. Set by
-    /// the workspaces before each render and event; not saved.
+    /// leaves it out of Active and Recent. Set by the workspaces before each
+    /// render and event; not saved.
     pub elsewhere: Vec<String>,
-    /// Picked in a picker, but another workspace shows it: the workspaces
-    /// go there ([`Tiling::take_jump`]).
-    jump: Option<String>,
     /// What the user closed, for ⌘Z, and what ⌘Z reopened, for ⌘⇧Z
     /// (see `undo`). Not saved.
     history: History,
@@ -515,16 +517,15 @@ impl Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
             stepped: None,
             sidebar_share: None,
+            focus_mode: false,
             added: None,
             flash: None,
             elsewhere: Vec::new(),
-            jump: None,
             history: History::default(),
         }
     }
@@ -599,6 +600,11 @@ impl Tiling {
         ids
     }
 
+    /// Whether the sidebar is on screen: docked, and not hidden by focus mode.
+    pub fn shows_sidebar(&self) -> bool {
+        !self.focus_mode && self.showing(SIDEBAR).is_some()
+    }
+
     /// Whether pane `pane` is in this tree.
     pub fn has_pane(&self, pane: u32) -> bool {
         self.root.pane(pane).is_some()
@@ -619,18 +625,21 @@ impl Tiling {
         self.collect_references(false)
     }
 
-    /// What the tabs behind others show: not on screen, though their
-    /// workspace is.
+    /// What the tabs behind others show, and in focus mode the other panes:
+    /// not on screen, though their workspace is.
     pub fn hidden_references(&self) -> Vec<String> {
         self.collect_references(true)
     }
 
     fn collect_references(&self, hidden_only: bool) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        // In focus mode the other panes are out of sight too.
+        let alone = self.focus_mode_pane();
         for id in self.pane_ids() {
             let Some(p) = self.root.pane(id) else { continue };
+            let drawn = alone.is_none_or(|a| a == id);
             for (ix, show) in p.tab_shows().into_iter().enumerate() {
-                if (hidden_only && ix == p.current_tab())
+                if (hidden_only && drawn && ix == p.current_tab())
                     || show.is_empty()
                     || show == "thread:"
                     || show == SIDEBAR

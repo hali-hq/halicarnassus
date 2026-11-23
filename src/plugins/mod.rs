@@ -44,6 +44,7 @@ pub mod runtime;
 pub mod screen;
 pub mod session_store;
 pub mod skill;
+mod slider;
 pub mod toolchain;
 pub mod upstream;
 pub mod view;
@@ -117,9 +118,12 @@ pub fn init(cx: &mut App) {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
         // A key ends a modifier hint; the key itself goes on as usual.
         hint::interrupted(event.keystroke.modifiers, cx);
+        screen::note_user_input(Some(&event.keystroke), cx);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
-        if keys::captured(&keys, cx)
+        // An approval card covers everything: its keys come first.
+        if root::approval_key(&keys, cx)
+            || keys::captured(&keys, cx)
             || inputs::intercept(&keys, window, cx)
             || registry::intercept_view_key(&keys, window, cx)
         {

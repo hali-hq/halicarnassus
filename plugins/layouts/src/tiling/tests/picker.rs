@@ -81,35 +81,22 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
 }
 
 #[test]
-fn picking_what_another_pane_shows_goes_there() {
+fn picking_what_another_pane_shows_shows_it_here_too() {
     let mut t = Tiling::default();
     let mut next = t.next_id;
-    t.root.pane_mut(3).unwrap().show = "thread:a".into();
-    t.root.insert(3, Pane::new(10, "terminal:x"), Axis::Horizontal, false, &mut next);
-    t.root.insert(10, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+    t.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+    t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
     t.next_id = next;
-    // From the new, empty pane: it closes and the pane showing it is focused.
-    assert_eq!(t.jump_from(11, "thread:a"), Jump::Here(3));
-    assert!(t.root.pane(11).is_none());
-    assert_eq!(t.command_pane(), 3);
-    // From a pane that shows something: it stays as it was.
-    assert_eq!(t.jump_from(10, "thread:a"), Jump::Here(3));
-    assert_eq!(t.root.pane(10).unwrap().show, "terminal:x");
-    // From a new tab: the tab closes, and the pane's other tab showing it
-    // comes to the front.
-    t.root.pane_mut(10).unwrap().add_tab("");
-    assert_eq!(t.jump_from(10, "terminal:x"), Jump::Here(10));
-    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
-    // Another workspace shows it: the workspaces go there.
     t.elsewhere = vec!["thread:z".into()];
+    // The new, empty pane shows it as well, and has focus; the other is untouched.
+    assert!(t.put_in(10, "panel:hal.files/files"));
+    assert_eq!(t.root.pane(10).unwrap().show, "panel:hal.files/files");
+    assert_eq!(t.root.pane(3).unwrap().show, "panel:hal.files/files");
+    assert_eq!(t.command_pane(), 10);
+    // Likewise for what another workspace shows: no switching there.
     t.root.pane_mut(10).unwrap().add_tab("");
-    assert_eq!(t.jump_from(10, "thread:z"), Jump::Elsewhere { closed: true });
-    assert_eq!(t.take_jump().as_deref(), Some("thread:z"));
-    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
-    // What the pane shows itself, or nothing else does: shown right there.
-    assert_eq!(t.jump_from(10, "terminal:x"), Jump::No);
-    assert_eq!(t.jump_from(10, "thread:new"), Jump::No);
-    assert_eq!(t.take_jump(), None);
+    assert!(t.put_in(10, "thread:z"));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["panel:hal.files/files", "thread:z"]);
 }
 
 #[test]
@@ -158,9 +145,29 @@ fn picker_fields_name_their_pane() {
 
 #[test]
 fn titles_never_show_bare_ids() {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false };
+    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), threads: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false, bare: false, numbered: Vec::new() };
     assert_eq!(cx.title("terminal:term-2"), "Terminal");
     assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
     assert_eq!(cx.title("panel:hal.files/files"), "files");
     assert_eq!(cx.title("me.todo:42"), "todo");
+}
+
+#[test]
+fn threads_say_when_they_were_last_active() {
+    let thread = |id: &str, status, updated_at| ThreadSummary {
+        id: id.into(),
+        title: None,
+        cwd: "/p".into(),
+        status,
+        updated_at,
+        needs_input: false,
+        plugin_source: None,
+        parent: None,
+    };
+    let threads = [thread("a", ThreadStatus::Idle, 1_000), thread("b", ThreadStatus::Running, 1_000)];
+    assert_eq!(last_active(&threads, "thread:a", 1_300).as_deref(), Some("5 min ago"));
+    // Working now: its status says so.
+    assert_eq!(last_active(&threads, "thread:b", 1_300), None);
+    assert_eq!(last_active(&threads, "thread:c", 1_300), None);
+    assert_eq!(last_active(&threads, "panel:hal.files/files", 1_300), None);
 }

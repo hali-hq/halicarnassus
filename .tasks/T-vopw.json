@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795443412,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on branch worktree-quick-wins (4e674a3, 513fc38): the terminal tracks the views showing the tabbed panel (panel_views) and starts a shell the first time it sees a new one with no tabs, no permission ask pending and no error, from views-changed or render; views on screen across a hot reload count as seen. The original bug didn't reproduce, so this makes it robust rather than fixing a seen failure. The preset's awaiting_terminal workaround is gone (plugins/layouts/src/tiling.rs, presets.rs, open.rs, persist.rs). plugins/terminal/src/lib.rs.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795372461,
   "description": "Found while building the layout presets (T-743r). When a layout mounts `panel:hal.terminal/terminal` in a pane (e.g. a preset), the tabbed panel doesn't start a shell: its views-changed auto-start doesn't fire. The \"Conversation with a terminal below\" preset works around it by running `hal.terminal/new-terminal` and routing that terminal into the bottom pane (`awaiting_terminal` in plugins/layouts/src/tiling.rs). Fix the auto-start in plugins/terminal so a mounted panel always has a shell, then the workaround can go.",
   "id": "T-vopw",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Tabbed Terminal panel doesn't start a shell when a layout mounts it",
-  "updated": 1795372461
+  "updated": 1795443412
 }

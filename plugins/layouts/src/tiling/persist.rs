@@ -134,6 +134,12 @@ impl Persist for Tiling {
         map.insert("focused".into(), self.focused.to_json());
         map.insert("recent".into(), self.recent.to_json());
         map.insert("sidebar_share".into(), self.sidebar_share.to_json());
+        if self.focus_mode {
+            map.insert("focus_mode".into(), true.to_json());
+        }
+        // Kept so a closed pane's id isn't given to a new one after a restart:
+        // plugins key a pane's state by its slot (`pane-<id>`).
+        map.insert("next_id".into(), self.next_id.to_json());
         Value::Object(map)
     }
 
@@ -150,7 +156,7 @@ impl Persist for Tiling {
         }
         let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
-            next_id: root.max_id() + 1,
+            next_id: value.get("next_id").and_then(u32::from_json).unwrap_or(0).max(root.max_id() + 1),
             // The workspace sets it (`rebase`); trees from before workspaces start at 0.
             base: 0,
             project: None,
@@ -163,16 +169,15 @@ impl Persist for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
             stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
+            focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
             added: None,
             flash: None,
             elsewhere: Vec::new(),
-            jump: None,
             history: History::default(),
         })
     }
