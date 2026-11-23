@@ -30,6 +30,7 @@ and watch the window update while you keep working.
 │  hal.files     file tree                        (panel, ⌘⇧E)              │
 │  hal.viewer    shows file: references, any size (panes, ctrl-G)           │
 │  hal.browser   web pages in panes (system WebKit), links from threads     │
+│  hal.preview   images, video, audio, PDFs full size over the window       │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
@@ -243,6 +244,11 @@ runtime (`themes`).
   newest first, with what's unread, so a toast that faded isn't lost
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
+- **Previews**: click an image in a conversation (one you attached, or one Claude read) or in
+  the composer to see it full size over the window; ← and → step through a message's images,
+  Space or Esc closes. Video, audio, PDFs, SVG and HEIC play in WebKit inside the preview.
+  Any plugin opens one (`call_plugin("hal.preview", "show", paths)`), and so can Claude:
+  `hal call preview show <path>…`
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
   session (`--resume`)
 - **Settings → Providers → Claude → Claude config folder** picks the

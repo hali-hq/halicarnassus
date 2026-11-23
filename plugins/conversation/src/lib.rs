@@ -535,6 +535,8 @@ impl Conversation {
                     self.return_keyboard(thread);
                 }
             }
+            // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
+            "preview" => preview_images(thread, id, parts.next().and_then(|n| n.parse().ok()).unwrap_or(0)),
             _ => {}
         }
     }
@@ -1130,8 +1132,9 @@ fn user_message(
         .when_some(sender, |d, sender| d.child(sender_label(thread, item, sender)))
         .when(!attachments.is_empty(), |d| {
             d.child(
-                div().flex_row().flex_wrap().with(Style::Justify(side)).gap(8.).children(attachments.iter().map(|att| {
+                div().flex_row().flex_wrap().with(Style::Justify(side)).gap(8.).children(attachments.iter().enumerate().map(|(ix, att)| {
                     image(&att.path)
+                        .id(format!("attachment-{thread}-{item}-{ix}"))
                         .object_cover()
                         .w(240.)
                         .h(180.)
@@ -1140,7 +1143,9 @@ fn user_message(
                         .border_1()
                         .border_color("border")
                         .bg("code-bg")
+                        .cursor_pointer()
                         .tooltip(att.name.clone())
+                        .on_click(format!("preview:{thread}|{item}|{ix}"))
                 })),
             )
         })
@@ -1550,6 +1555,21 @@ fn details_lines(name: &str, input: &Value, output: Option<&ToolOutput>) -> usiz
     input_lines.min(OUTPUT_PREVIEW_LINES * 2) + output_lines.min(OUTPUT_PREVIEW_LINES)
 }
 
+/// Show item `id`'s images (a message's attachments, the image a `Read`
+/// looked at) full size, from the `index`-th, in the preview plugin
+/// (`hal.preview`, or whichever copy of it is installed).
+fn preview_images(thread: &str, id: u64, index: usize) {
+    let paths: Vec<String> = match host::thread_item(thread, id) {
+        Some(Item::User((_, attachments))) => attachments.into_iter().map(|a| a.path).collect(),
+        Some(Item::Tool(tool)) => read_image(&tool.name, &parse_input(&tool.input), tool.output.as_ref()).into_iter().collect(),
+        _ => Vec::new(),
+    };
+    if !paths.is_empty() {
+        let args: Vec<String> = std::iter::once(index.to_string()).chain(paths).collect();
+        host::call_plugin("hal.preview", "show-at", &args);
+    }
+}
+
 /// The image a `Read` call looked at, if it read one. The CLI sends the image
 /// itself to Claude; the transcript only gets "[image]", so show the file.
 fn read_image(name: &str, input: &Value, output: Option<&ToolOutput>) -> Option<String> {
@@ -1656,6 +1676,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
             .when_some(tool.output.as_ref(), |d, output| {
                 d.child(if let Some(path) = &shown_image {
                     image(path)
+                        .id(format!("read-image-{slot}"))
                         .w(360.)
                         .h(240.)
                         .rounded(8.)
@@ -1663,7 +1684,9 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                         .border_1()
                         .border_color("border")
                         .bg("code-bg")
+                        .cursor_pointer()
                         .tooltip(path.clone())
+                        .on_click(format!("preview:{slot}|0"))
                 } else if is_agent && !output.is_error {
                     // The subagent's final report reads best as markdown.
                     div()

@@ -9,8 +9,10 @@
 //! Every frame, the node's canvas puts the page where the node is ([`place`]),
 //! and the root's last canvas ([`end_frame`]) hides the pages no node drew, or
 //! all of them while something GPUI draws is over the app (a modal window, an
-//! approval card), since nothing GPUI draws can cover a native view. A covered
-//! page shows a snapshot of itself instead, once WebKit has taken one.
+//! approval card), since nothing GPUI draws can cover a native view. The
+//! exception is a page the modal's own panel shows (a video in a preview): it's
+//! over the modal, not under it ([`Cover::AllBut`]). A covered page shows a
+//! snapshot of itself instead, once WebKit has taken one.
 //!
 //! **The keyboard.** A page takes it when clicked (it becomes AppKit's first
 //! responder); GPUI then focuses the view that drew it, so the app knows which
@@ -814,9 +816,13 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         config.setWebsiteDataStore(&data_store(mtm));
         config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_token())));
         let zero = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+        // Not zero: a local PDF or video loads before the page is first put
+        // anywhere, and WebKit fits one loaded at no size to that for good
+        // instead of refitting it as the page grows.
+        let initial = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.));
         let web = HalWebView::alloc(mtm).set_ivars(WebViewIvars { handle });
         let web: Retained<HalWebView> =
-            msg_send![super(web), initWithFrame: zero, configuration: &*config];
+            msg_send![super(web), initWithFrame: initial, configuration: &*config];
         let delegate = Delegate::new(mtm, handle);
         web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -1144,12 +1150,22 @@ pub fn obstruct(bounds: Bounds<Pixels>) {
     }
 }
 
+/// Which pages something GPUI draws over the app covers this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    None,
+    All,
+    /// All but the ones the view with this id drew: the modal's own pages,
+    /// which are over the modal rather than under it.
+    AllBut(u64),
+}
+
 /// After everything else is painted: show the pages drawn this frame where
-/// they were drawn, hide the rest, or hide them all when `covered`. A page
+/// they were drawn, hide the rest, or hide the ones `cover` covers. A page
 /// under something `obstruct` named is hidden too. Also hands the keyboard
 /// back to GPUI when its focus moved off a page's view, and back to a page
 /// that had it before it was covered once it's uncovered.
-pub fn end_frame(window: &Window, covered: bool, cx: &App) {
+pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
     let obstructions = OBSTRUCTIONS.take();
     let Some((container, gpui_view)) = super::backdrop::container(window) else {
         return;
@@ -1163,8 +1179,11 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     PAGES.with_borrow_mut(|pages| {
         for (&handle, page) in pages.iter_mut() {
             let drawn = page.drawn.take();
-            let covered = covered
-                || drawn.is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
+            let covered = match cover {
+                Cover::None => false,
+                Cover::All => true,
+                Cover::AllBut(view) => page.view != Some(view),
+            } || drawn.is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
             let was_covered = std::mem::replace(&mut page.covered, covered);
             let show = drawn
                 .filter(|p| {
