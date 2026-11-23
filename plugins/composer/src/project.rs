@@ -131,17 +131,6 @@ impl Composer {
         self.close_project_menu(thread);
     }
 
-    /// `files-picked` for a folder asked for by "Open folder…". Returns
-    /// whether it was one.
-    pub(crate) fn folder_picked(&mut self, token: &str, paths: &[String]) -> bool {
-        let Some(thread) = token.strip_prefix(PICKED) else { return false };
-        if let Some(path) = paths.first() {
-            move_to(thread, path);
-        }
-        host::focus_input(&input_id(thread));
-        true
-    }
-
     /// The chip in a new thread's toolbar: the project's name (only its
     /// icon when `tight`), opening the menu above it.
     pub(crate) fn project_chip(&self, thread: &str, open: Option<Menu>, tight: bool) -> El {
@@ -189,6 +178,17 @@ impl Composer {
             )
             .child(list)
     }
+}
+
+/// `files-picked` for a folder asked for by "Open folder…": `thread`
+/// (from the token) moves there. Returns whether the token was ours.
+pub(crate) fn folder_picked(token: &str, paths: &[String]) -> bool {
+    let Some(thread) = token.strip_prefix(PICKED) else { return false };
+    if let Some(path) = paths.first() {
+        move_to(thread, path);
+    }
+    host::focus_input(&input_id(thread));
+    true
 }
 
 /// Move `thread` to `folder`, saying why not in the log (only an unstarted

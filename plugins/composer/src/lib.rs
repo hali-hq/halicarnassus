@@ -483,8 +483,9 @@ impl Composer {
                 self.project_filter(state.text);
             }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
-                let thread = &state.id["composer-project:".len()..];
-                self.project_key(thread, &key);
+                if let Some(thread) = state.id.strip_prefix("composer-project:") {
+                    self.project_key(thread, &key);
+                }
             }
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
@@ -563,10 +564,11 @@ impl Composer {
                 }
             }
             UiEvent::FilesPicked((token, paths)) => {
-                if self.folder_picked(&token, &paths) {
-                } else if let Some(thread) = token.strip_prefix("attach:") {
+                if let Some(thread) = token.strip_prefix("attach:") {
                     self.attach_paths(thread, paths);
                     host::focus_input(&input_id(thread));
+                } else {
+                    project::folder_picked(&token, &paths);
                 }
             }
             UiEvent::FilesDropped((action, paths)) => {
