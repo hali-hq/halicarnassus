@@ -5,6 +5,10 @@
 //! forgets them; while any runs, its page's plugin hears about it a few times
 //! a second.
 //!
+//! A finished download is quarantined as a web download, from its address
+//! and the page's, so Gatekeeper checks an app or script in it before it
+//! first opens (as it would one Safari downloaded).
+//!
 //! Like the pages, everything here happens on the main thread: WebKit's
 //! callbacks queue an event or update the list, outside any GPUI context.
 
@@ -20,12 +24,12 @@ use gpui::App;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send,
     rc::Retained,
-    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
 };
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSHTTPURLResponse, NSProgressReporting as _, NSString, NSURL,
-    NSURLResponse,
+    NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSProgressReporting as _, NSString,
+    NSURL, NSURLQuarantinePropertiesKey, NSURLResponse,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
@@ -49,6 +53,8 @@ struct Download {
     plugin: String,
     page: u32,
     url: String,
+    /// The address of the page (frame) it was started from.
+    origin: String,
     /// Where it's saved, once WebKit asked.
     path: Option<PathBuf>,
     state: State,
@@ -184,6 +190,14 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
         .and_then(|u| u.absoluteString())
         .map(|s| s.to_string())
         .unwrap_or_default();
+    // SAFETY: a getter with no arguments on the live download, on the main thread.
+    let frame = unsafe { download.originatingFrame() };
+    // SAFETY: as above, on the frame it returned (retained).
+    let origin = unsafe { frame.request() }
+        .URL()
+        .and_then(|u| u.absoluteString())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     DOWNLOADS.with_borrow_mut(|downloads| {
         downloads.insert(
             id,
@@ -191,6 +205,7 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
                 plugin,
                 page,
                 url,
+                origin,
                 path: None,
                 state: State::Downloading,
                 download: download.retain(),
@@ -301,17 +316,64 @@ fn ended(id: u32, state: State) {
         if download.state == State::Downloading {
             download.state = state;
         }
-        Some((download.page, download.state.clone(), download.path.clone()))
+        Some((
+            download.page,
+            download.state.clone(),
+            download.path.clone(),
+            download.url.clone(),
+            download.origin.clone(),
+        ))
     });
-    let Some((page, state, path)) = ended else {
+    let Some((page, state, path, url, origin)) = ended else {
         return;
     };
-    if state != State::Done
-        && let Some(path) = path
-    {
-        remove_partial(&path);
+    if let Some(path) = path {
+        if state == State::Done {
+            quarantine(&path, &url, &origin);
+        } else {
+            remove_partial(&path);
+        }
     }
     send(Event::Changed(page));
+}
+
+/// Mark the file at `path` as downloaded from `url` (on page `origin`) by
+/// this app, as browsers do: Gatekeeper checks it before it first opens.
+/// WebKit's own mark (it writes the file from a sandboxed process) names
+/// neither. A failure is logged; the file stays.
+fn quarantine(path: &Path, url: &str, origin: &str) {
+    let text = |s: &str| -> Retained<AnyObject> { NSString::from_str(s).into() };
+    // The addresses as URLs, the type these keys take. (On macOS 27 the
+    // quarantine events database records neither, for any app; the type and
+    // agent are what Gatekeeper goes by.)
+    let address = |s: &str| -> Option<Retained<AnyObject>> {
+        NSURL::URLWithString(&NSString::from_str(s)).map(Into::into)
+    };
+    let mut entries = vec![
+        ("LSQuarantineType", text("LSQuarantineTypeWebDownload")),
+        ("LSQuarantineAgentName", text("Halicarnassus")),
+    ];
+    entries.extend(address(url).map(|u| ("LSQuarantineDataURL", u)));
+    entries.extend(address(origin).map(|u| ("LSQuarantineOriginURL", u)));
+    let keys: Vec<Retained<NSString>> =
+        entries.iter().map(|(k, _)| NSString::from_str(k)).collect();
+    let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+    let values: Vec<&AnyObject> = entries.iter().map(|(_, v)| &**v).collect();
+    let properties = NSDictionary::from_slices(&keys, &values);
+    let file = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    // SAFETY: the extern static is a constant NSString Foundation defines,
+    // read on the main thread.
+    let key = unsafe { NSURLQuarantinePropertiesKey };
+    // SAFETY: the value is what this key takes, a dictionary of quarantine
+    // properties (`LSQuarantine…` keys; strings, and URLs for the addresses),
+    // set on a file URL.
+    if let Err(err) = unsafe { file.setResourceValue_forKey_error(Some(&properties), key) } {
+        eprintln!(
+            "[webview] couldn't quarantine the download {}: {}",
+            path.display(),
+            err.localizedDescription()
+        );
+    }
 }
 
 fn remove_partial(path: &Path) {
