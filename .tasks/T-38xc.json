@@ -35,6 +35,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 4 (T-3nn9) merged to main in f8b55fd. Next: T-r8qn, the ACP plugin for Antigravity and Gemini CLI.",
       "thread": "Implement task T-38xc"
+    },
+    {
+      "at": 1795405855,
+      "by": "Paulius Imbrasas",
+      "text": "Phases 1-4 are in main and installed: agent sessions, provider plugins in the contract, hal.claude, hal.codex. Only T-r8qn (ACP: Antigravity, Gemini CLI) is left, filed for later.",
+      "thread": "Implement task T-38xc"
     }
   ],
   "created": 1795401004,
@@ -47,5 +53,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Add support for more providers",
-  "updated": 1795405703
+  "updated": 1795405855
 }
