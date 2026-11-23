@@ -1352,7 +1352,9 @@ fn thread_context(id: &str) -> Option<String> {
     for key in host::thread_items(id) {
         match host::thread_item(id, key.id) {
             Some(Item::User((text, attachments))) => {
-                let mut line = format!("User: {}", text.trim());
+                // Not the context its own mentions carried: that nests and
+                // grows with every hop, and Claude can open those threads.
+                let mut line = format!("User: {}", without_thread_context(&text));
                 if !attachments.is_empty() {
                     line.push_str(&format!(" [{} image(s)]", attachments.len()));
                 }

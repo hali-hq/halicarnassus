@@ -964,13 +964,12 @@ struct SentThread {
 /// `<mention-context …>` blocks it appends for what plugins offer.
 fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
     const OPEN: &str = "<thread-context";
-    const CLOSE: &str = "</thread-context>";
     let text = &without_mention_contexts(text);
     let mut rest = text.as_str();
     let mut kept = String::new();
     let mut threads = Vec::new();
     while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start..].find(CLOSE) else { break };
+        let Some(len) = thread_context_len(&rest[start..]) else { break };
         let block = &rest[start..start + len];
         let header = &block[..block.find('>').unwrap_or(block.len())];
         let attr = |name: &str| {
@@ -981,10 +980,34 @@ fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
         };
         threads.push(SentThread { title: attr("title").unwrap_or_else(|| "Thread".into()), id: attr("id") });
         kept.push_str(&rest[..start]);
-        rest = &rest[start + len + CLOSE.len()..];
+        rest = &rest[start + len..];
     }
     kept.push_str(rest);
     (kept.trim_end().to_owned(), threads)
+}
+
+/// The length of the `<thread-context …>` block `text` starts with, through
+/// its closing tag; None if it isn't closed. Blocks nest: a mentioned
+/// thread's own messages can carry blocks of theirs (the composer no longer
+/// sends those, but older messages have them). So tags are matched by depth,
+/// and only count where they start a line, as the composer writes them, not
+/// where a tool call's summary quotes one.
+fn thread_context_len(text: &str) -> Option<usize> {
+    const CLOSE: &str = "</thread-context>";
+    let mut depth = 0usize;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("<thread-context ") {
+            depth += 1;
+        } else if line.starts_with(CLOSE) {
+            if depth <= 1 {
+                return Some(at + CLOSE.len());
+            }
+            depth -= 1;
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// `text` without the `<mention-context …>…</mention-context>` blocks the
@@ -2468,6 +2491,22 @@ mod tests {
         );
         assert_eq!(body, "Hi @thread:fix");
         assert_eq!((threads[0].title.as_str(), threads[0].id.as_deref()), ("Fix", Some("t1")));
+    }
+
+    #[test]
+    fn nested_thread_contexts_stay_hidden() {
+        // A mentioned thread whose own message mentioned another thread.
+        let (body, threads) = split_thread_contexts(concat!(
+            "Look at @thread:b\n\n",
+            "<thread-context id=\"b\" title=\"B\" cwd=\"/p\">\n",
+            "User: see @thread:c\n\n",
+            "<thread-context id=\"c\" title=\"C\" cwd=\"/p\">\nUser: hi\n</thread-context>\n",
+            "[Bash] grep -n \"<thread-context\" src\n",
+            "Claude: later reply\n</thread-context>\n\nP.S.",
+        ));
+        assert_eq!(body, "Look at @thread:b\n\n\n\nP.S.");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id.as_deref(), Some("b"));
     }
 
     #[test]
