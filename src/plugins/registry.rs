@@ -301,7 +301,7 @@ impl PluginRegistry {
         let mut seen = std::collections::HashSet::new();
         self.entries.iter().filter_map(move |e| {
             let id = e.id()?;
-            if !seen.insert(id.to_owned()) {
+            if !seen.insert(id) {
                 return None;
             }
             self.active(id, config)
@@ -311,6 +311,16 @@ impl PluginRegistry {
     /// Whether `entry` is in scope for the active thread (see `PluginEntry::serves`).
     fn in_scope(&self, entry: &PluginEntry) -> bool {
         !entry.scoped() || self.active_cwd.as_deref().is_some_and(|cwd| entry.serves(cwd))
+    }
+
+    /// The active surface `qualified` ("<plugin-id>/<name>") names: whether
+    /// it's a layout, and how a panel opens if it's a window. The same as
+    /// finding it in `surfaces_with`, without building that list: views look
+    /// surfaces up for every pane on every frame.
+    fn find_surface(&self, config: &UiConfig, qualified: &str) -> Option<(bool, Option<t::WindowSize>)> {
+        self.active_entries(config)
+            .filter(|e| self.in_scope(e))
+            .find_map(|e| surface_in(e.manifest.as_ref()?, qualified))
     }
 
     pub fn surfaces_with(&self, config: &UiConfig) -> Vec<t::SurfaceRef> {
@@ -561,37 +571,40 @@ fn unix_secs(time: std::time::SystemTime) -> Option<u64> {
     time.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
+/// The surface `qualified` names in `m`, if it's one of its: whether it's a
+/// layout, and how a panel opens if it's a window. `qualified` is
+/// "<plugin-id>/<name>", as `surfaces_with` writes the ids.
+fn surface_in(m: &t::Manifest, qualified: &str) -> Option<(bool, Option<t::WindowSize>)> {
+    let name = qualified.strip_prefix(m.id.as_str())?.strip_prefix('/')?;
+    [(&m.layouts, true), (&m.panels, false)].into_iter().find_map(|(list, is_layout)| {
+        let s = list.iter().find(|s| s.name == name)?;
+        Some((is_layout, if is_layout { None } else { s.window }))
+    })
+}
+
 /// The layout to show: the user's pick if it's available, else the first one.
 pub fn current_layout(cx: &App) -> Option<String> {
+    const TILING: &str = "hal.layouts/tiling";
     let registry = cx.global::<PluginRegistry>();
     let config = cx.global::<UiConfig>();
-    let layouts: Vec<String> = registry
-        .surfaces_with(config)
-        .into_iter()
-        .filter(|s| s.is_layout)
-        .map(|s| s.id)
-        .collect();
-    config
-        .layout
-        .clone()
-        .filter(|l| layouts.contains(l))
-        .or_else(|| layouts.iter().find(|l| l.as_str() == "hal.layouts/tiling").cloned())
-        .or_else(|| layouts.into_iter().next())
+    let is_layout = |id: &str| registry.find_surface(config, id).is_some_and(|(layout, _)| layout);
+    if let Some(picked) = config.layout.as_deref().filter(|l| is_layout(l)) {
+        return Some(picked.to_owned());
+    }
+    if is_layout(TILING) {
+        return Some(TILING.to_owned());
+    }
+    registry.surfaces_with(config).into_iter().find(|s| s.is_layout).map(|s| s.id)
 }
 
 /// Does an active plugin provide this panel/layout ("<id>/<name>")?
 pub fn has_surface(qualified: &str, cx: &App) -> bool {
-    let registry = cx.global::<PluginRegistry>();
-    registry
-        .surfaces_with(cx.global::<UiConfig>())
-        .iter()
-        .any(|s| s.id == qualified)
+    cx.global::<PluginRegistry>().find_surface(cx.global::<UiConfig>(), qualified).is_some()
 }
 
 /// How a panel ("<plugin-id>/<panel>") opens if it's a window.
 pub fn window_of(qualified: &str, cx: &App) -> Option<t::WindowSize> {
-    let registry = cx.global::<PluginRegistry>();
-    registry.surfaces_with(cx.global::<UiConfig>()).into_iter().find(|s| s.id == qualified)?.window
+    cx.global::<PluginRegistry>().find_surface(cx.global::<UiConfig>(), qualified)?.1
 }
 
 /// The window panel a reference names, if it is one: `panel:<id>` of a
@@ -704,7 +717,7 @@ pub fn open_link(reference: &str, cx: &mut App) {
     if web(reference) && !shown {
         let browsing = cx
             .try_global::<super::screen::Screen>()
-            .and_then(|s| s.views.iter().find(|v| web(&v.reference)).map(|v| v.reference.clone()));
+            .and_then(|s| s.views.iter().find(|v| web(&v.reference)).map(|v| v.reference.to_string()));
         match browsing {
             Some(old) => show_instead(old, reference.to_owned(), "hal", cx),
             None => open(reference.to_owned(), t::Placement::Beside, "hal", cx),
@@ -1517,6 +1530,26 @@ pub(crate) mod tests {
         PluginRegistry {
             entries,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_surface_is_found_by_its_qualified_id() {
+        let surface = |name: &str, window| t::SurfaceInfo {
+            name: name.into(),
+            title: String::new(),
+            description: String::new(),
+            window,
+        };
+        let mut m = project_entry(false).manifest.expect("a manifest");
+        m.id = "hal.a".into();
+        m.layouts = vec![surface("tiling", None)];
+        m.panels = vec![surface("list", None), surface("palette", Some(t::WindowSize::Compact))];
+        assert_eq!(surface_in(&m, "hal.a/tiling"), Some((true, None)));
+        assert_eq!(surface_in(&m, "hal.a/list"), Some((false, None)));
+        assert_eq!(surface_in(&m, "hal.a/palette"), Some((false, Some(t::WindowSize::Compact))));
+        for missing in ["hal.a/other", "hal.ab/list", "hal/list", "hal.a/", "hal.a", "list"] {
+            assert_eq!(surface_in(&m, missing), None, "{missing}");
         }
     }
 

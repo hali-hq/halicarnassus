@@ -1,5 +1,5 @@
-//! Native text inputs owned by plugins, keyed by (plugin id, input id). The
-//! text lives here, so it survives re-renders and plugin hot reloads.
+//! Native text inputs owned by plugins, keyed by plugin id, then input id.
+//! The text lives here, so it survives re-renders and plugin hot reloads.
 
 use std::{
     collections::HashMap,
@@ -11,9 +11,11 @@ use std::{
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
 
 use super::{
+    by_node::ByNode,
     host_api::to_wit_attachment,
     registry,
     runtime::t,
+    screen::DrawnView,
 };
 use crate::{
     attachments,
@@ -22,14 +24,14 @@ use crate::{
 
 struct InputEntry {
     entity: Entity<TextInput>,
-    /// The view that last rendered it (events are delivered with it).
-    view: Option<t::ViewInfo>,
+    /// The view that last drew it (events are delivered with its info).
+    view: Option<DrawnView>,
     _subscription: Subscription,
 }
 
 #[derive(Default)]
 pub struct Inputs {
-    map: HashMap<(String, String), InputEntry>,
+    map: ByNode<InputEntry>,
     /// The input that last had focus: typing elsewhere is redirected to it.
     pub last_focused: Option<(String, String)>,
     /// An input asked to be focused before it existed (a plugin draws a box
@@ -72,7 +74,7 @@ pub fn export(cx: &App) -> Vec<InputHandoff> {
     inputs
         .map
         .iter()
-        .filter_map(|((plugin, id), entry)| {
+        .filter_map(|(plugin, id, entry)| {
             let input = entry.entity.read(cx);
             (!input.text().is_empty()).then(|| InputHandoff {
                 plugin: plugin.clone(),
@@ -98,18 +100,19 @@ pub fn import(handed_over: Vec<InputHandoff>) {
 pub fn get_or_create(
     plugin_id: &str,
     spec: &t::InputSpec,
-    view: &t::ViewInfo,
+    view: DrawnView,
     cx: &mut App,
 ) -> Entity<TextInput> {
-    let key = (plugin_id.to_owned(), spec.id.clone());
-    if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(&key) {
-        entry.view = Some(view.clone());
+    // Drawn on every frame: finding it takes no allocation.
+    if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(plugin_id, &spec.id) {
+        entry.view = Some(view);
         let entity = entry.entity.clone();
         entity.update(cx, |input, cx| {
             input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx)
         });
         return entity;
     }
+    let key = (plugin_id.to_owned(), spec.id.clone());
     let handed_over = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
@@ -128,10 +131,11 @@ pub fn get_or_create(
     let inputs = cx.default_global::<Inputs>();
     let focus_now = inputs.pending_focus.take_if(|(k, _)| *k == key).is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
     inputs.map.insert(
-        key,
+        plugin_id,
+        spec.id.clone(),
         InputEntry {
             entity: entity.clone(),
-            view: Some(view.clone()),
+            view: Some(view),
             _subscription: subscription,
         },
     );
@@ -165,7 +169,7 @@ fn on_input_event(
             let inputs = cx.default_global::<Inputs>();
             inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
             // Keyboard focus (⌘L, a click) moves view focus to the input's view.
-            let drew = inputs.map.get(&(plugin.to_owned(), input_id.to_owned())).and_then(|e| e.view.as_ref()).map(|v| v.id);
+            let drew = inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
             let handle = entity.focus_handle(cx);
             cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
@@ -196,8 +200,8 @@ fn on_input_event(
             let view = cx
                 .default_global::<Inputs>()
                 .map
-                .get(&(plugin.to_owned(), input_id.to_owned()))
-                .and_then(|e| e.view.clone());
+                .get(plugin, input_id)
+                .and_then(|e| e.view.as_ref().map(DrawnView::info));
             if !others.is_empty() {
                 let others = others.iter().map(|p| p.display().to_string()).collect();
                 registry::dispatch(plugin, view.as_ref(), t::UiEvent::InputPaths((input_id.to_owned(), others)), cx);
@@ -211,8 +215,8 @@ fn on_input_event(
     let view = cx
         .default_global::<Inputs>()
         .map
-        .get(&(plugin.to_owned(), input_id.to_owned()))
-        .and_then(|e| e.view.clone());
+        .get(plugin, input_id)
+        .and_then(|e| e.view.as_ref().map(DrawnView::info));
     registry::dispatch(plugin, view.as_ref(), event, cx);
 }
 
@@ -221,7 +225,8 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
     let focused = cx.try_global::<Inputs>().and_then(|inputs| {
         inputs
             .map
-            .values()
+            .iter()
+            .map(|(_, _, e)| e)
             .find(|e| e.entity.focus_handle(cx).is_focused(window))
             .map(|e| e.entity.clone())
     });
@@ -234,7 +239,7 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
 pub fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
     cx.default_global::<Inputs>()
         .map
-        .get(&(plugin.to_owned(), id.to_owned()))
+        .get(plugin, id)
         .map(|e| e.entity.clone())
 }
 
@@ -249,15 +254,14 @@ pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
 /// (focus moved to another view without taking the keyboard, e.g. a click on
 /// something that isn't focusable), there's no `Focused` event to do it.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) {
-    let key = (plugin.to_owned(), id.to_owned());
     let inputs = cx.default_global::<Inputs>();
-    let Some(entry) = inputs.map.get(&key) else {
+    let Some(entry) = inputs.map.get(plugin, id) else {
         // Not created yet: it gets the focus when it is (`get_or_create`).
-        inputs.pending_focus = Some((key, Instant::now()));
+        inputs.pending_focus = Some(((plugin.to_owned(), id.to_owned()), Instant::now()));
         return;
     };
     inputs.pending_focus = None;
-    let (input, drew) = (entry.entity.clone(), entry.view.as_ref().map(|v| v.id));
+    let (input, drew) = (entry.entity.clone(), entry.view.as_ref().map(|v| v.record.id));
     let handle = input.focus_handle(cx);
     with_window(cx, |window, cx| window.focus(&handle, cx));
     super::screen::focus_widget(&handle, drew, cx);

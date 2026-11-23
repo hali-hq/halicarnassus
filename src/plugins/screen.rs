@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, FocusHandle, Global, Window};
+use gpui::{App, FocusHandle, Global, SharedString, Window};
 
 use super::{
     registry::{self, PluginRegistry},
@@ -36,28 +36,51 @@ use super::{
 };
 use crate::app_state;
 
-/// One mounted view (see `t::ViewEntry`).
+/// One mounted view (see `t::ViewEntry`). Made once per view, which hands
+/// it over on every frame it draws: cloning it only counts references.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewRecord {
     pub id: u64,
-    pub plugin: String,
-    pub surface: String,
-    pub reference: String,
-    pub props: String,
+    pub plugin: SharedString,
+    pub surface: SharedString,
+    pub reference: SharedString,
+    pub props: SharedString,
     pub parent: Option<u64>,
-    pub slot: String,
+    pub slot: SharedString,
 }
 
 impl ViewRecord {
     pub fn to_wit(&self) -> t::ViewEntry {
         t::ViewEntry {
             id: self.id,
-            plugin: self.plugin.clone(),
-            surface: self.surface.clone(),
-            reference: self.reference.clone(),
-            props: self.props.clone(),
+            plugin: self.plugin.to_string(),
+            surface: self.surface.to_string(),
+            reference: self.reference.to_string(),
+            props: self.props.to_string(),
             parent: self.parent,
-            slot: self.slot.clone(),
+            slot: self.slot.to_string(),
+        }
+    }
+}
+
+/// A view as it was last drawn: what it is, and its size, which together
+/// make the `t::ViewInfo` that events from it are delivered with.
+#[derive(Clone, Debug)]
+pub struct DrawnView {
+    pub record: ViewRecord,
+    /// In whole px (`view-info.width`/`height`).
+    pub size: (f32, f32),
+}
+
+impl DrawnView {
+    pub fn info(&self) -> t::ViewInfo {
+        t::ViewInfo {
+            id: self.record.id,
+            surface: self.record.surface.to_string(),
+            props: self.record.props.to_string(),
+            reference: self.record.reference.to_string(),
+            width: self.size.0,
+            height: self.size.1,
         }
     }
 }
@@ -83,11 +106,11 @@ pub struct Screen {
     focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The widget that last had keyboard focus in each view or below it.
     last_focused: HashMap<u64, FocusHandle>,
-    /// Each view's own focus handle and what it rendered as, in the frame
+    /// Each view's own focus handle and what it was drawn as, in the frame
     /// being drawn.
-    drawing_own: HashMap<u64, (FocusHandle, t::ViewInfo)>,
+    drawing_own: HashMap<u64, (FocusHandle, DrawnView)>,
     /// The same, as of the last finished frame.
-    own: HashMap<u64, (FocusHandle, t::ViewInfo)>,
+    own: HashMap<u64, (FocusHandle, DrawnView)>,
 }
 
 impl Global for Screen {}
@@ -103,17 +126,16 @@ pub fn begin_frame(window: &Window, cx: &mut App) {
 }
 
 /// View `view` drew itself this frame, with its own focus handle.
-pub fn own_handle(view: u64, handle: &FocusHandle, info: t::ViewInfo, cx: &mut App) {
-    cx.default_global::<Screen>().drawing_own.insert(view, (handle.clone(), info));
+pub fn own_handle(handle: &FocusHandle, drawn: DrawnView, cx: &mut App) {
+    cx.default_global::<Screen>().drawing_own.insert(drawn.record.id, (handle.clone(), drawn));
 }
 
 /// The view that has the keyboard itself, not a widget in it: its plugin
 /// and what it rendered as.
 pub fn focused_itself(window: &Window, cx: &App) -> Option<(String, t::ViewInfo)> {
     let screen = cx.try_global::<Screen>()?;
-    let (id, (_, info)) = screen.own.iter().find(|(_, (handle, _))| handle.is_focused(window))?;
-    let plugin = screen.views.iter().find(|v| v.id == *id)?.plugin.clone();
-    Some((plugin, info.clone()))
+    let (_, drawn) = screen.own.values().find(|(handle, _)| handle.is_focused(window))?;
+    Some((drawn.record.plugin.to_string(), drawn.info()))
 }
 
 /// Whether view `view` has the keyboard itself (not a widget in it).
@@ -381,7 +403,7 @@ fn place_at(views: &[ViewRecord], mut id: u64) -> Option<String> {
                 let parent = views.iter().find(|v| Some(v.id) == view.parent)?;
                 parent.parent?;
             }
-            Some((_, rest)) if !rest.is_empty() => return Some(view.reference.clone()),
+            Some((_, rest)) if !rest.is_empty() => return Some(view.reference.to_string()),
             _ => {}
         }
         id = view.parent?;
@@ -581,10 +603,10 @@ struct ViewKey {
 impl ViewKey {
     fn of(view: &ViewRecord) -> Self {
         Self {
-            plugin: view.plugin.clone(),
-            surface: view.surface.clone(),
-            slot: view.slot.clone(),
-            reference: view.reference.clone(),
+            plugin: view.plugin.to_string(),
+            surface: view.surface.to_string(),
+            slot: view.slot.to_string(),
+            reference: view.reference.to_string(),
         }
     }
 }
@@ -720,7 +742,7 @@ mod tests {
             reference: reference.into(),
             props: "{}".into(),
             parent,
-            slot: String::new(),
+            slot: SharedString::default(),
         }
     }
 
