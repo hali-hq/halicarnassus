@@ -31,60 +31,83 @@ use crate::ui::{
     Tooltip, spinner, text_input, theme,
 };
 
-/// `scroll-to-child` requests waiting for their box to draw:
-/// (plugin, node id) → child index.
+/// Something kept per plugin node: by plugin, then node id, so that looking
+/// one up while drawing takes `&str`s instead of building an owned key.
+struct ByNode<V>(HashMap<String, HashMap<String, V>>);
+
+impl<V> Default for ByNode<V> {
+    fn default() -> Self {
+        ByNode(HashMap::new())
+    }
+}
+
+impl<V> ByNode<V> {
+    fn get(&self, plugin: &str, id: &str) -> Option<&V> {
+        self.0.get(plugin)?.get(id)
+    }
+
+    fn take(&mut self, plugin: &str, id: &str) -> Option<V> {
+        let ids = self.0.get_mut(plugin)?;
+        let value = ids.remove(id);
+        if ids.is_empty() {
+            self.0.remove(plugin);
+        }
+        value
+    }
+
+    /// Keep `value` for the node, or forget what was kept (`None`).
+    fn set(&mut self, plugin: &str, id: String, value: Option<V>) {
+        match value {
+            Some(value) => {
+                self.0.entry(plugin.to_owned()).or_default().insert(id, value);
+            }
+            None => {
+                self.take(plugin, &id);
+            }
+        }
+    }
+
+    /// What's kept for `plugin`'s nodes.
+    fn of(&self, plugin: &str) -> impl Iterator<Item = (&String, &V)> {
+        self.0.get(plugin).into_iter().flatten()
+    }
+}
+
+/// `scroll-to-child` requests waiting for their box to draw: the child index.
 #[derive(Default)]
-struct ScrollRequests(HashMap<(String, String), u32>);
+struct ScrollRequests(ByNode<u32>);
 
 impl Global for ScrollRequests {}
 
 /// `scroll-to-child`: scroll the plugin's box or list `id` to show child (or
 /// row) `child` when it next draws (whichever of the plugin's views has it).
 pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
-    cx.default_global::<ScrollRequests>().0.insert((plugin.to_owned(), id), child);
+    cx.default_global::<ScrollRequests>().0.set(plugin, id, Some(child));
     cx.refresh_windows();
 }
 
-/// `webview-show` requests: (plugin, node id) → the page shown there.
+/// `webview-show` requests: the page shown over a node.
 #[derive(Default)]
-struct Webviews(HashMap<(String, String), u32>);
+struct Webviews(ByNode<u32>);
 
 impl Global for Webviews {}
 
 /// `webview-show`: show (or stop showing) a plugin's page over its node `id`.
 pub fn set_webview(plugin: &str, id: String, handle: Option<u32>, cx: &mut App) {
-    let key = (plugin.to_owned(), id);
-    let pages = &mut cx.default_global::<Webviews>().0;
-    match handle {
-        Some(handle) => {
-            pages.insert(key, handle);
-        }
-        None => {
-            pages.remove(&key);
-        }
-    }
+    cx.default_global::<Webviews>().0.set(plugin, id, handle);
     registry::bump_epoch(cx);
 }
 
-/// `backdrop-blur` requests: (plugin, node id) → the glass.
+/// `backdrop-blur` requests: the glass behind a node.
 #[derive(Default)]
-struct Backdrops(HashMap<(String, String), t::BackdropSpec>);
+struct Backdrops(ByNode<t::BackdropSpec>);
 
 impl Global for Backdrops {}
 
 /// `backdrop-blur`: frost (or stop frosting) what's behind the plugin's node
 /// `id`. Its views put the glass there when they draw the node.
 pub fn set_backdrop(plugin: &str, id: String, spec: Option<t::BackdropSpec>, cx: &mut App) {
-    let key = (plugin.to_owned(), id);
-    let backdrops = &mut cx.default_global::<Backdrops>().0;
-    match spec {
-        Some(spec) => {
-            backdrops.insert(key, spec);
-        }
-        None => {
-            backdrops.remove(&key);
-        }
-    }
+    cx.default_global::<Backdrops>().0.set(plugin, id, spec);
     // Views draw from cached nodes; a new epoch makes them render again, so
     // the glass goes on (or comes off) even if the node was drawn already.
     registry::bump_epoch(cx);
@@ -101,8 +124,135 @@ const LIST_KEY_STRIDE: usize = 1_000_000;
 struct ListEntry {
     state: ListState,
     keys: Vec<String>,
-    cache: HashMap<String, Rc<Vec<t::Node>>>,
+    cache: HashMap<String, Rc<Tree>>,
     base: usize,
+    /// The last render drew it: the others are dropped (a conversation's
+    /// list is per thread, so a pane would otherwise keep every thread it
+    /// ever showed).
+    drawn: bool,
+}
+
+/// A scrolling box with an id, whose handle `scroll-to-child` moves.
+struct ScrollBox {
+    handle: ScrollHandle,
+    /// The last render drew it (`scrolls` keeps boxes that are gone too).
+    drawn: bool,
+}
+
+/// Nodes a plugin rendered (children first, root last), with what drawing
+/// them takes that's the same every frame made once, here: the strings of
+/// their ids and text, and the markdown, parsed.
+pub struct Tree {
+    pub nodes: Vec<t::Node>,
+    /// By node index.
+    prepared: Vec<Prepared>,
+}
+
+struct Prepared {
+    id: Option<SharedString>,
+    content: Content,
+}
+
+enum Content {
+    Nothing,
+    Text(SharedString),
+    Markdown(markdown::Document),
+}
+
+impl Tree {
+    /// `Ok(None)` for no nodes; an error for nodes that aren't a tree (see
+    /// `check_tree`).
+    fn new(nodes: Vec<t::Node>) -> Result<Option<Self>, String> {
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        check_tree(&nodes)?;
+        let prepared = nodes
+            .iter()
+            .map(|node| Prepared {
+                id: node.id.clone().map(SharedString::from),
+                content: match &node.kind {
+                    t::NodeKind::Text(spec) => Content::Text(spec.content.clone().into()),
+                    t::NodeKind::Markdown(source) => {
+                        let routed = handler_of(node, t::EventKind::Link).is_some();
+                        Content::Markdown(markdown::Document::parse(source, routed))
+                    }
+                    _ => Content::Nothing,
+                },
+            })
+            .collect();
+        Ok(Some(Tree { nodes, prepared }))
+    }
+
+    fn root(&self) -> usize {
+        self.nodes.len() - 1
+    }
+}
+
+/// How deep a plugin's tree may go: drawing it recurses once per level.
+const MAX_TREE_DEPTH: usize = 512;
+
+/// Whether `nodes` (not empty) form a tree from the root, the last: every
+/// child index in range, no node reached twice and no deeper than
+/// `MAX_TREE_DEPTH`. Plugins send their trees flat, and drawing indexes and
+/// recurses without checking, so a bad index would panic the app and a
+/// cycle would run it out of stack.
+fn check_tree(nodes: &[t::Node]) -> Result<(), String> {
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = vec![(nodes.len() - 1, 1)];
+    while let Some((ix, depth)) = stack.pop() {
+        if std::mem::replace(&mut seen[ix], true) {
+            return Err(format!("node {ix} is in the tree twice (a cycle, or a child with two parents)"));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(format!("the tree is more than {MAX_TREE_DEPTH} nodes deep"));
+        }
+        for &child in &nodes[ix].children {
+            let child = child as usize;
+            if child >= nodes.len() {
+                return Err(format!("node {ix} has child {child}, but there are only {} nodes", nodes.len()));
+            }
+            stack.push((child, depth + 1));
+        }
+    }
+    Ok(())
+}
+
+/// Node `ix` of a tree, for event handlers to keep: cloning it counts a
+/// reference rather than copying the node's actions.
+#[derive(Clone)]
+struct NodeAt {
+    tree: Rc<Tree>,
+    ix: usize,
+}
+
+impl NodeAt {
+    fn node(&self) -> &t::Node {
+        &self.tree.nodes[self.ix]
+    }
+
+    /// The action of the node's `handler`-th handler.
+    fn action(&self, handler: usize) -> &str {
+        &self.node().on[handler].action
+    }
+}
+
+/// Where the node's first handler for `event` is in its `on`.
+fn handler_of(node: &t::Node, event: t::EventKind) -> Option<usize> {
+    node.on.iter().position(|h| h.event == event)
+}
+
+/// What of its node a box built by `base` is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// All of it.
+    Whole,
+    /// The box around an interactive icon: everything but its styles, which
+    /// the icon draws.
+    IconBox,
+    /// An overlay's floating box: everything but `click-outside`, which the
+    /// backdrop behind it takes.
+    Floating,
 }
 
 /// The modifiers held for the click whose action is being delivered, empty
@@ -122,6 +272,8 @@ fn modifier_names(m: gpui::Modifiers) -> Vec<String> {
 
 pub struct PluginView {
     pub plugin: String,
+    /// `plugin`, for drags and drop targets to carry without copying it.
+    plugin_shared: SharedString,
     pub surface: String,
     pub props: String,
     /// What the slot that mounted it asked to show (empty for top-level views).
@@ -135,17 +287,13 @@ pub struct PluginView {
     /// Where it's mounted: the view whose slot holds it, and that slot's id.
     parent: Option<u64>,
     slot: String,
-    nodes: Option<Rc<Vec<t::Node>>>,
-    /// (render epoch, plugin generation, size) of `nodes`.
+    tree: Option<Rc<Tree>>,
+    /// (render epoch, plugin generation, size) of `tree`.
     rendered: Option<(u64, u64, (f32, f32))>,
     /// The root's size at the last layout, in whole px (`view-info.width`/`height`).
     size: (f32, f32),
     error: Option<String>,
     lists: HashMap<String, ListEntry>,
-    /// Ids of the lists the last render drew: the others are dropped (a
-    /// conversation's list is per thread, so a pane would otherwise keep
-    /// every thread it ever showed).
-    drawn_lists: Vec<String>,
     /// The next list's selection-key base, in `LIST_KEY_STRIDE`s: counted,
     /// so a list made after one was dropped never shares another's.
     next_list_base: usize,
@@ -170,12 +318,11 @@ pub struct PluginView {
     /// (split id, divider index).
     hovered_dividers: Vec<(String, usize)>,
     dragged_dividers: Vec<(String, usize)>,
-    /// Scroll handles of the plugin's scrolling boxes that have ids, so
-    /// `scroll-to-child` can move them.
-    scrolls: HashMap<String, ScrollHandle>,
-    /// Ids of the scrolling boxes the last render drew (`scrolls` keeps
-    /// boxes that are gone too).
-    drawn_scrolls: Vec<String>,
+    /// The plugin's scrolling boxes that have ids, by id.
+    scrolls: HashMap<String, ScrollBox>,
+    /// Group names of nodes with hover styles, by node index: made once,
+    /// not on every frame.
+    hover_groups: HashMap<usize, SharedString>,
     /// Keys of the `backdrop-blur` glass this view drew in its last render
     /// (glass it no longer draws is taken away).
     backdrops: std::collections::HashSet<String>,
@@ -214,6 +361,7 @@ impl PluginView {
             registry.next_view_id
         };
         PluginView {
+            plugin_shared: plugin.clone().into(),
             plugin,
             surface,
             props: mount.props,
@@ -223,12 +371,11 @@ impl PluginView {
             view_id,
             parent: mount.parent,
             slot: mount.slot,
-            nodes: None,
+            tree: None,
             rendered: None,
             size: (0., 0.),
             error: None,
             lists: HashMap::new(),
-            drawn_lists: Vec::new(),
             next_list_base: 1,
             list_generation: 0,
             slots: HashMap::new(),
@@ -240,7 +387,7 @@ impl PluginView {
             hovered_dividers: Vec::new(),
             dragged_dividers: Vec::new(),
             scrolls: HashMap::new(),
-            drawn_scrolls: Vec::new(),
+            hover_groups: HashMap::new(),
             backdrops: Default::default(),
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
@@ -294,11 +441,14 @@ impl PluginView {
         self.rendered = Some((epoch, generation, self.size));
         let info = self.info();
         match registry::call(&self.plugin, cx, |p, s| p.call_render(s, &info)) {
-            Ok(nodes) if !nodes.is_empty() => {
-                self.nodes = Some(Rc::new(nodes));
-                self.error = None;
-            }
-            Ok(_) => self.nodes = None,
+            Ok(nodes) => match Tree::new(nodes) {
+                Ok(Some(tree)) => {
+                    self.tree = Some(Rc::new(tree));
+                    self.error = None;
+                }
+                Ok(None) => self.tree = None,
+                Err(why) => self.error = Some(format!("render returned nodes that aren't a tree: {why}")),
+            },
             Err(err) => self.error = Some(err),
         }
     }
@@ -320,8 +470,8 @@ impl PluginView {
 
     /// The node trees this view has rendered: its own, then each list row it has
     /// rendered so far (rows scrolled out of view included), in list order.
-    pub fn rendered_trees(&self) -> Vec<Rc<Vec<t::Node>>> {
-        let mut trees: Vec<Rc<Vec<t::Node>>> = self.nodes.iter().cloned().collect();
+    pub fn rendered_trees(&self) -> Vec<Rc<Tree>> {
+        let mut trees: Vec<Rc<Tree>> = self.tree.iter().cloned().collect();
         let mut lists: Vec<&ListEntry> = self.lists.values().collect();
         lists.sort_by_key(|l| l.base);
         for list in lists {
@@ -368,7 +518,7 @@ impl PluginView {
     #[expect(clippy::too_many_arguments, reason = "the build context is threaded through the recursion")]
     fn build(
         &mut self,
-        nodes: &Rc<Vec<t::Node>>,
+        tree: &Rc<Tree>,
         ix: usize,
         pos: usize,
         sel: &mut SelCtx,
@@ -376,7 +526,7 @@ impl PluginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let node = &nodes[ix];
+        let node = &tree.nodes[ix];
         let mut inherited = inherited.clone();
         if let Some(color) = node.style.iter().rev().find_map(|s| match s {
             t::Style::TextColor(c) => Some(resolve_color(c)),
@@ -386,34 +536,33 @@ impl PluginView {
         }
 
         match &node.kind {
-            t::NodeKind::Icon(name) => return self.build_icon(node, ix, pos, name, &inherited, cx),
+            t::NodeKind::Icon(name) => return self.build_icon(tree, ix, pos, name, &inherited, cx),
             t::NodeKind::Overlay(anchor) => {
-                return self.build_overlay(nodes, ix, pos, *anchor, sel, &inherited, window, cx);
+                return self.build_overlay(tree, ix, pos, *anchor, sel, &inherited, window, cx);
             }
             _ => {}
         }
 
-        let mut el = self.base(node, ix, pos, &mut inherited, cx);
+        let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
         match &node.kind {
             t::NodeKind::Container => {
                 for (pos, &child) in node.children.iter().enumerate() {
-                    el = el.child(self.build(nodes, child as usize, pos, sel, &inherited, window, cx));
+                    el = el.child(self.build(tree, child as usize, pos, sel, &inherited, window, cx));
                 }
             }
             t::NodeKind::Text(spec) => {
-                el = if spec.selectable {
-                    el.child(sel.text(spec.content.clone()))
-                } else {
-                    el.child(SharedString::from(spec.content.clone()))
+                let text = match &tree.prepared[ix].content {
+                    Content::Text(text) => text.clone(),
+                    _ => spec.content.clone().into(),
                 };
+                el = if spec.selectable { el.child(sel.text(text)) } else { el.child(text) };
             }
             t::NodeKind::Markdown(source) => {
-                let id = format!("md-{}-{ix}", self.view_id);
-                let on_link = node.on.iter().find(|h| h.event == t::EventKind::Link).map(|h| {
-                    let prefix = h.action.clone();
+                let on_link = handler_of(node, t::EventKind::Link).map(|h| {
+                    let at = NodeAt { tree: tree.clone(), ix };
                     let view = cx.entity().downgrade();
                     let on_link: markdown::LinkHandler = Rc::new(move |url, window, cx| {
-                        let action = format!("{prefix}{url}");
+                        let action = format!("{}{url}", at.action(h));
                         let modifiers = modifier_names(window.modifiers());
                         // The view may be gone by the time the click lands.
                         if let Some(view) = view.upgrade() {
@@ -426,7 +575,16 @@ impl PluginView {
                     });
                     on_link
                 });
-                el = el.child(markdown::render(id, source, sel, on_link));
+                let parsed;
+                let doc = match &tree.prepared[ix].content {
+                    Content::Markdown(doc) => doc,
+                    _ => {
+                        parsed = markdown::Document::parse(source, on_link.is_some());
+                        &parsed
+                    }
+                };
+                // GPUI scopes ids by their parents: this one needn't say whose it is.
+                el = el.child(markdown::render("md", doc, sel, on_link));
             }
             t::NodeKind::Image(path) => {
                 let fit = if node.style.iter().any(|s| matches!(s, t::Style::ObjectCover)) {
@@ -457,7 +615,7 @@ impl PluginView {
                 let max_h = spec.max_lines.max(1) as f32 * 21. + 4.;
                 el = el.child(
                     div()
-                        .id(SharedString::from(format!("input-scroll-{}", spec.id)))
+                        .id("input-scroll")
                         .w_full()
                         .max_h(px(max_h))
                         .overflow_y_scroll()
@@ -467,8 +625,7 @@ impl PluginView {
             t::NodeKind::List(spec) => {
                 let state = self.sync_list(spec);
                 // `scroll-to-child` on a list: bring that row into view.
-                let key = (self.plugin.clone(), spec.id.clone());
-                if let Some(row) = cx.default_global::<ScrollRequests>().0.remove(&key) {
+                if let Some(row) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, &spec.id) {
                     state.scroll_to_reveal_item(row as usize);
                 }
                 let list_id = spec.id.clone();
@@ -498,7 +655,7 @@ impl PluginView {
                 }
             }
             t::NodeKind::Split(spec) => {
-                el = self.build_split(el, nodes, node, spec, sel, &inherited, window, cx);
+                el = self.build_split(el, tree, node, spec, sel, &inherited, window, cx);
             }
             t::NodeKind::Icon(_) | t::NodeKind::Overlay(_) => unreachable!(),
         }
@@ -508,19 +665,26 @@ impl PluginView {
         el.into_any_element()
     }
 
-    /// A box with the node's styles, hover styles and event handlers.
-    /// `ix` is the node's index in the view's list, `pos` its place among its
-    /// parent's children.
+    /// A box with the node's styles, hover styles and event handlers (those
+    /// of `part` of it). `ix` is the node's index in its tree, `pos` its
+    /// place among its parent's children.
+    ///
+    /// Handlers keep a `NodeAt` and read their action when they fire, so
+    /// drawing a frame doesn't copy any.
     fn base(
         &mut self,
-        node: &t::Node,
+        tree: &Rc<Tree>,
         ix: usize,
+        part: Part,
         pos: usize,
         inherited: &mut Inherited,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let id = match &node.id {
-            Some(id) => ElementId::Name(id.clone().into()),
+        let node = &tree.nodes[ix];
+        let at = || NodeAt { tree: tree.clone(), ix };
+        let styles: &[t::Style] = if part == Part::IconBox { &[] } else { &node.style };
+        let id = match &tree.prepared[ix].id {
+            Some(id) => ElementId::Name(id.clone()),
             // Its place among its siblings, not its index in the list: GPUI scopes
             // ids by their parents already, and the list index of every
             // ancestor (the root is last) shifts whenever a node comes or goes
@@ -542,25 +706,30 @@ impl PluginView {
             el = el.size_full().flex().flex_col();
         }
         // Drop targets anchor their edge highlight.
-        if node.on.iter().any(|h| h.event == t::EventKind::Drop) {
+        if handler_of(node, t::EventKind::Drop).is_some() {
             el = el.relative();
         }
-        let mut el = apply_styles(el, &node.style);
-        let scrolls = node.style.iter().any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX));
+        let mut el = apply_styles(el, styles);
+        let scrolls = styles.iter().any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX));
         if scrolls && let Some(id) = &node.id {
-            let handle = self.scrolls.entry(id.clone()).or_default().clone();
-            el = el.track_scroll(&handle);
-            self.drawn_scrolls.push(id.clone());
-            let key = (self.plugin.clone(), id.clone());
-            if let Some(child) = cx.default_global::<ScrollRequests>().0.remove(&key) {
-                handle.scroll_to_item(child as usize);
+            let scroll = match self.scrolls.get_mut(id) {
+                Some(scroll) => scroll,
+                None => self
+                    .scrolls
+                    .entry(id.clone())
+                    .or_insert(ScrollBox { handle: ScrollHandle::default(), drawn: false }),
+            };
+            scroll.drawn = true;
+            el = el.track_scroll(&scroll.handle);
+            if let Some(child) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, id) {
+                scroll.handle.scroll_to_item(child as usize);
             }
         }
         if let Some(id) = &node.id {
             el = self.backdrop(el, id, cx);
             el = self.webview(el, id, cx);
         }
-        for style in &node.style {
+        for style in styles {
             match style {
                 t::Style::ScrollY => el = el.overflow_y_scroll(),
                 t::Style::ScrollX => el = el.overflow_x_scroll(),
@@ -577,103 +746,122 @@ impl PluginView {
             }
         }
         if !node.hover.is_empty() {
-            let hover = node.hover.clone();
-            if let Some(color) = hover.iter().rev().find_map(|s| match s {
+            if let Some(color) = node.hover.iter().rev().find_map(|s| match s {
                 t::Style::TextColor(c) => Some(resolve_color(c)),
                 _ => None,
             }) {
-                let group: SharedString = format!("hover-{}-{ix}", self.view_id).into();
+                let group = self.hover_group(ix);
                 el = el.group(group.clone());
                 inherited.hover = Some((group, color));
             }
-            el = el.hover(move |s| apply_styles(s, &hover));
+            el = el.hover(|s| apply_styles(s, &node.hover));
         }
-        if let Some(text) = &node.tooltip {
-            let text: SharedString = text.clone().into();
-            el = el.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into());
+        if node.tooltip.is_some() {
+            let at = at();
+            el = el.tooltip(move |_, cx| {
+                let text: SharedString = at.node().tooltip.clone().unwrap_or_default().into();
+                cx.new(|_| Tooltip(text)).into()
+            });
         }
+        self.handlers(el, tree, ix, part, cx)
+    }
+
+    /// The node's event handlers (those of `part` of it) and drop targets on
+    /// its box.
+    fn handlers(
+        &self,
+        mut el: Stateful<Div>,
+        tree: &Rc<Tree>,
+        ix: usize,
+        part: Part,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let node = &tree.nodes[ix];
+        let at = || NodeAt { tree: tree.clone(), ix };
         let mut dragging = false;
-        for handler in &node.on {
-            let action = handler.action.clone();
+        for (h, handler) in node.on.iter().enumerate() {
+            if part == Part::Floating && handler.event == t::EventKind::ClickOutside {
+                continue;
+            }
             el = match handler.event {
                 t::EventKind::Click => {
                     // With ⌘ held, the node's `cmd-click` action instead.
-                    let with_cmd = node.on.iter().find(|h| h.event == t::EventKind::CmdClick).map(|h| h.action.clone());
+                    let with_cmd = handler_of(node, t::EventKind::CmdClick);
+                    let at = at();
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            let action = match &with_cmd {
-                                Some(cmd) if event.modifiers().platform => cmd.clone(),
-                                _ => action.clone(),
+                            let h = match with_cmd {
+                                Some(cmd) if event.modifiers().platform => cmd,
+                                _ => h,
                             };
-                            this.fire_click(action, event, cx)
+                            this.fire_click(at.action(h).to_owned(), event, cx)
                         }))
                 }
                 // A node with only a ⌘-click: plain clicks do nothing.
-                t::EventKind::CmdClick if !node.on.iter().any(|h| h.event == t::EventKind::Click) => el
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        if event.modifiers().platform {
-                            this.fire_click(action.clone(), event, cx)
-                        }
-                    })),
-                t::EventKind::RightClick => el.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.fire(t::UiEvent::Action(action.clone()), cx)
-                    }),
-                ),
-                t::EventKind::ClickOutside => el.on_mouse_down_out(cx.listener(
-                    move |this, _: &MouseDownEvent, _, cx| {
-                        this.fire(t::UiEvent::Action(action.clone()), cx)
-                    },
-                )),
-                t::EventKind::DropFiles => el
-                    .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_soft()))
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                        let paths = paths
-                            .paths()
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect();
-                        this.fire(t::UiEvent::FilesDropped((action.clone(), paths)), cx)
-                    })),
-                t::EventKind::Hover => el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    let edge = if *hovered { "in" } else { "out" };
-                    this.fire(t::UiEvent::Action(format!("{action}:{edge}")), cx)
-                })),
+                t::EventKind::CmdClick if handler_of(node, t::EventKind::Click).is_none() => {
+                    let at = at();
+                    el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(
+                        move |this, event: &ClickEvent, _, cx| {
+                            if event.modifiers().platform {
+                                this.fire_click(at.action(h).to_owned(), event, cx)
+                            }
+                        },
+                    ))
+                }
+                t::EventKind::RightClick => {
+                    let at = at();
+                    el.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.fire(t::UiEvent::Action(at.action(h).to_owned()), cx)
+                        }),
+                    )
+                }
+                t::EventKind::ClickOutside => {
+                    let at = at();
+                    el.on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.fire(t::UiEvent::Action(at.action(h).to_owned()), cx)
+                    }))
+                }
+                t::EventKind::DropFiles => {
+                    let at = at();
+                    el.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_soft())).on_drop(cx.listener(
+                        move |this, paths: &ExternalPaths, _, cx| {
+                            let paths = paths.paths().iter().map(|p| p.display().to_string()).collect();
+                            this.fire(t::UiEvent::FilesDropped((at.action(h).to_owned(), paths)), cx)
+                        },
+                    ))
+                }
+                t::EventKind::Hover => {
+                    let at = at();
+                    el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let edge = if *hovered { "in" } else { "out" };
+                        this.fire(t::UiEvent::Action(format!("{}:{edge}", at.action(h))), cx)
+                    }))
+                }
                 t::EventKind::Drag | t::EventKind::DragReference => {
                     if dragging {
                         continue; // one drag source per node
                     }
                     dragging = true;
-                    let drag = NodeDrag {
-                        plugin: self.plugin.clone(),
-                        payload: action,
-                        reference: handler.event == t::EventKind::DragReference,
-                        alive: Rc::new(()),
-                        label: node
-                            .tooltip
-                            .clone()
-                            .unwrap_or_else(|| if handler.event == t::EventKind::DragReference { "Open" } else { "Move" }.into())
-                            .into(),
-                    };
+                    let drag = NodeDrag { plugin: self.plugin_shared.clone(), node: at(), handler: h, alive: Rc::new(()) };
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when(is_dragged(&self.plugin, &drag.payload, cx), |el| el.opacity(0.4))
+                        .when(is_dragged(&self.plugin, &handler.action, cx), |el| el.opacity(0.4))
                         .on_drag(drag, |drag, grab, _, cx| {
                             cx.set_global(DraggedNode(Some((
-                                drag.plugin.clone(),
-                                drag.payload.clone(),
+                                drag.plugin.to_string(),
+                                drag.payload().to_owned(),
                                 Rc::downgrade(&drag.alive),
                             ))));
                             cx.set_global(DropState::default());
                             // Dim it where it was (`is_dragged`).
                             cx.refresh_windows();
-                            cx.new(|_| DragGhost(Some((drag.label.clone(), grab))))
+                            cx.new(|_| DragGhost(Some((drag.label(), grab))))
                         })
                 }
                 // Drops: handled together below, as one node can take both kinds.
@@ -682,28 +870,30 @@ impl PluginView {
                 t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick | t::EventKind::Link => el,
             };
         }
-        let own = node.on.iter().find(|h| h.event == t::EventKind::Drop).map(|h| h.action.clone());
-        let reference = node.on.iter().find(|h| h.event == t::EventKind::DropReference).map(|h| h.action.clone());
-        let axis = |action: &Option<String>| {
-            let registry = cx.try_global::<registry::PluginRegistry>()?;
-            registry.list_axis(&self.plugin, action.as_deref()?)
+        // Each drop handler, with the axis of the list the node is an item of.
+        let drop_handler = |event| {
+            let h = handler_of(node, event)?;
+            let axis = cx.try_global::<registry::PluginRegistry>().and_then(|r| r.list_axis(&self.plugin, &node.on[h].action));
+            Some((h, axis))
         };
-        let targets = DropTargets {
-            plugin: self.plugin.clone(),
-            own_axis: axis(&own),
-            reference_axis: axis(&reference),
-            own,
-            reference,
-        };
-        if targets.own.is_some() || targets.reference.is_some() {
-            el = Self::drop_target(el, Rc::new(targets), cx);
+        let (own, reference) = (drop_handler(t::EventKind::Drop), drop_handler(t::EventKind::DropReference));
+        if own.is_some() || reference.is_some() {
+            let targets = DropTargets { plugin: self.plugin_shared.clone(), node: at(), own, reference };
+            el = Self::drop_target(el, targets, cx);
         }
         el
     }
 
+    /// The group name for node `ix`'s hover styles: icons inside it light up
+    /// with it.
+    fn hover_group(&mut self, ix: usize) -> SharedString {
+        let view = self.view_id;
+        self.hover_groups.entry(ix).or_insert_with(|| format!("hover-{view}-{ix}").into()).clone()
+    }
+
     /// Accept drags: the plugin's own on its `drop` action, references from
     /// any plugin on its `drop-reference` action.
-    fn drop_target(el: Stateful<Div>, targets: Rc<DropTargets>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn drop_target(el: Stateful<Div>, targets: DropTargets, cx: &mut Context<Self>) -> Stateful<Div> {
         // Every target under the pointer hears the drag, nested ones too (a
         // sidebar row inside the layout's pane): `DropState` picks the one
         // that shows the drop and gets it. GPUI hands the drop to the
@@ -724,8 +914,8 @@ impl PluginView {
                 let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take()) else {
                     return;
                 };
-                let info = t::DropInfo { action: owner.action, payload: drag.payload.clone(), edge: owner.edge };
-                let event = if drag.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
+                let info = t::DropInfo { action: owner.action, payload: drag.payload().to_owned(), edge: owner.edge };
+                let event = if drag.reference() { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
                 if owner.view_id == this.view_id {
                     this.fire(event, cx);
                 } else if let Some(view) = owner.view.upgrade() {
@@ -744,7 +934,7 @@ impl PluginView {
         use crate::ui::backdrop::{self, Card, Glass};
         let glass_key = |id: &str| format!("{}/{}/{id}", self.plugin, self.view_id);
         let backdrops = &cx.default_global::<Backdrops>().0;
-        if let Some(spec) = backdrops.get(&(self.plugin.clone(), id.to_owned())).cloned() {
+        if let Some(spec) = backdrops.get(&self.plugin, id).cloned() {
             let key = glass_key(id);
             self.backdrops.insert(key.clone());
             let cutout = spec.cutout.as_deref().map(glass_key);
@@ -767,9 +957,7 @@ impl PluginView {
             );
             return el.relative().child(fill.absolute().top_0().left_0().size_full());
         }
-        let is_cutout = backdrops
-            .iter()
-            .any(|((plugin, _), spec)| *plugin == self.plugin && spec.cutout.as_deref() == Some(id));
+        let is_cutout = backdrops.of(&self.plugin).any(|(_, spec)| spec.cutout.as_deref() == Some(id));
         if is_cutout {
             // Keyed by the glass's key with the cutout's id in place of the glass's.
             let key = glass_key(id);
@@ -793,7 +981,7 @@ impl PluginView {
     /// when the node paints; a snapshot of it while it's covered.
     #[cfg(target_os = "macos")]
     fn webview(&mut self, el: Stateful<Div>, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Some(&handle) = cx.default_global::<Webviews>().0.get(&(self.plugin.clone(), id.to_owned())) else {
+        let Some(&handle) = cx.default_global::<Webviews>().0.get(&self.plugin, id) else {
             return el;
         };
         let view = self.view_id;
@@ -827,13 +1015,14 @@ impl PluginView {
 
     fn build_icon(
         &mut self,
-        node: &t::Node,
+        tree: &Rc<Tree>,
         ix: usize,
         pos: usize,
         name: &str,
         inherited: &Inherited,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let node = &tree.nodes[ix];
         let icon = if name == icons::APP_ICON {
             apply_styles(img(icons::app_icon()).flex_none().size_4(), &node.style).into_any_element()
         } else {
@@ -850,17 +1039,8 @@ impl PluginView {
             return icon;
         }
         // Interactive icon: give it a box for the handlers.
-        let bare = t::Node {
-            kind: t::NodeKind::Container,
-            id: node.id.clone(),
-            style: Vec::new(),
-            hover: node.hover.clone(),
-            children: Vec::new(),
-            on: node.on.clone(),
-            tooltip: node.tooltip.clone(),
-        };
         let mut inherited = inherited.clone();
-        self.base(&bare, ix, pos, &mut inherited, cx)
+        self.base(tree, ix, Part::IconBox, pos, &mut inherited, cx)
             .child(icon)
             .into_any_element()
     }
@@ -868,7 +1048,7 @@ impl PluginView {
     #[allow(clippy::too_many_arguments)]
     fn build_overlay(
         &mut self,
-        nodes: &Rc<Vec<t::Node>>,
+        tree: &Rc<Tree>,
         ix: usize,
         pos: usize,
         anchor: t::OverlayAnchor,
@@ -877,31 +1057,17 @@ impl PluginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let node = &nodes[ix];
+        let node = &tree.nodes[ix];
         // The floating box gets the node's styles; `click-outside` handlers
         // become a backdrop so the click doesn't also hit what's below.
-        let outside: Vec<String> = node
-            .on
-            .iter()
-            .filter(|h| h.event == t::EventKind::ClickOutside)
-            .map(|h| h.action.clone())
-            .collect();
-        let floating = t::Node {
-            on: node
-                .on
-                .iter()
-                .filter(|h| h.event != t::EventKind::ClickOutside)
-                .cloned()
-                .collect(),
-            ..node.clone()
-        };
+        let outside = handler_of(node, t::EventKind::ClickOutside).is_some();
         let mut inner_inherited = inherited.clone();
         let mut content = self
-            .base(&floating, ix, pos, &mut inner_inherited, cx)
+            .base(tree, ix, Part::Floating, pos, &mut inner_inherited, cx)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (pos, &child) in node.children.iter().enumerate() {
-            content = content.child(self.build(nodes, child as usize, pos, sel, &inner_inherited, window, cx));
+            content = content.child(self.build(tree, child as usize, pos, sel, &inner_inherited, window, cx));
         }
         let corner = match anchor {
             t::OverlayAnchor::BelowLeft => Anchor::TopLeft,
@@ -916,23 +1082,24 @@ impl PluginView {
             t::OverlayAnchor::AboveLeft => anchor_box.bottom_full().left_0(),
             t::OverlayAnchor::AboveRight => anchor_box.bottom_full().right_0(),
         };
-        let backdrop = (!outside.is_empty()).then(|| {
+        let backdrop = outside.then(|| {
             let viewport = window.viewport_size();
+            let at = NodeAt { tree: tree.clone(), ix };
             deferred(
                 anchored()
                     .position_mode(gpui::AnchoredPositionMode::Window)
                     .position(point(px(0.), px(0.)))
                     .child(
                         div()
-                            .id(SharedString::from(format!("backdrop-{}-{ix}", self.view_id)))
+                            .id(ElementId::NamedInteger("backdrop".into(), ix as u64))
                             .w(viewport.width)
                             .h(viewport.height)
                             .occlude()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    for action in &outside {
-                                        this.fire(t::UiEvent::Action(action.clone()), cx);
+                                    for h in at.node().on.iter().filter(|h| h.event == t::EventKind::ClickOutside) {
+                                        this.fire(t::UiEvent::Action(h.action.clone()), cx);
                                     }
                                 }),
                             ),
@@ -995,7 +1162,7 @@ impl PluginView {
     fn build_split(
         &mut self,
         el: Stateful<Div>,
-        nodes: &Rc<Vec<t::Node>>,
+        tree: &Rc<Tree>,
         node: &t::Node,
         spec: &t::SplitSpec,
         sel: &mut SelCtx,
@@ -1070,7 +1237,7 @@ impl PluginView {
                 cell = if horizontal { cell.border_l_1() } else { cell.border_t_1() }
                     .border_color(theme::border());
             }
-            el = el.child(cell.child(self.build(nodes, child as usize, ix, sel, inherited, window, cx)));
+            el = el.child(cell.child(self.build(tree, child as usize, ix, sel, inherited, window, cx)));
         }
 
         let dragging = self.split_drag.contains_key(&spec.id);
@@ -1079,7 +1246,7 @@ impl PluginView {
             edge += sizes[ix];
             let drag = DividerDrag { view: self.view_id, dividers: vec![(spec.id.clone(), ix)] };
             let handle = div()
-                .id(SharedString::from(format!("split-{}-{ix}", spec.id)))
+                .id(ElementId::NamedInteger("divider".into(), ix as u64))
                 .absolute()
                 .when(self.divider_lit(&spec.id, ix), |s| s.bg(divider_highlight()))
                 .hover(|s| s.bg(divider_highlight()))
@@ -1252,23 +1419,20 @@ impl PluginView {
     /// Bring a list's rows in line with the latest keys, re-measuring only rows
     /// whose keys changed.
     fn sync_list(&mut self, spec: &t::ListSpec) -> ListState {
-        self.drawn_lists.push(spec.id.clone());
-        let next_base = self.next_list_base * LIST_KEY_STRIDE;
-        if !self.lists.contains_key(&spec.id) {
-            self.next_list_base += 1;
-        }
-        let entry = self.lists.entry(spec.id.clone()).or_insert_with(|| {
-            let state = ListState::new(0, ListAlignment::Top, px(800.));
-            if spec.follow_tail {
-                state.set_follow_mode(FollowMode::Tail);
+        let entry = match self.lists.get_mut(&spec.id) {
+            Some(entry) => entry,
+            None => {
+                let state = ListState::new(0, ListAlignment::Top, px(800.));
+                if spec.follow_tail {
+                    state.set_follow_mode(FollowMode::Tail);
+                }
+                let base = self.next_list_base * LIST_KEY_STRIDE;
+                self.next_list_base += 1;
+                let entry = ListEntry { state, keys: Vec::new(), cache: HashMap::new(), base, drawn: false };
+                self.lists.entry(spec.id.clone()).or_insert(entry)
             }
-            ListEntry {
-                state,
-                keys: Vec::new(),
-                cache: HashMap::new(),
-                base: next_base,
-            }
-        });
+        };
+        entry.drawn = true;
         let (old, new) = (&entry.keys, &spec.items);
         if old != new {
             let changes = list_changes(old, new);
@@ -1299,33 +1463,39 @@ impl PluginView {
         let Some(entry) = self.lists.get(list_id) else {
             return div().into_any_element();
         };
-        let Some(key) = entry.keys.get(row).cloned() else {
+        let Some(key) = entry.keys.get(row) else {
             return div().into_any_element();
         };
         let base = entry.base;
-        let nodes = match entry.cache.get(&key) {
-            Some(nodes) => nodes.clone(),
+        let tree = match entry.cache.get(key) {
+            Some(tree) => tree.clone(),
             None => {
+                let key = key.clone();
                 let info = self.info();
                 let list = list_id.to_owned();
                 let result =
                     registry::call(&self.plugin, cx, |p, s| p.call_render_item(s, &info, &list, &key));
                 match result {
-                    Ok(nodes) if !nodes.is_empty() => {
-                        let nodes = Rc::new(nodes);
+                    Ok(nodes) => {
+                        let tree = match Tree::new(nodes) {
+                            Ok(Some(tree)) => Rc::new(tree),
+                            Ok(None) => return div().into_any_element(),
+                            Err(why) => {
+                                let err = format!("render-item returned nodes that aren't a tree: {why}");
+                                return error_box(&err, None, cx);
+                            }
+                        };
                         if let Some(entry) = self.lists.get_mut(list_id) {
-                            entry.cache.insert(key, nodes.clone());
+                            entry.cache.insert(key, tree.clone());
                         }
-                        nodes
+                        tree
                     }
-                    Ok(_) => return div().into_any_element(),
                     Err(err) => return error_box(&err, None, cx),
                 }
             }
         };
         let mut sel = SelCtx::new(self.selection.clone(), base + row + 1);
-        let root = nodes.len() - 1;
-        self.build(&nodes, root, 0, &mut sel, &Inherited::default(), window, cx)
+        self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -1423,9 +1593,10 @@ impl PluginView {
     fn scroll_by_key(&self, key: &str) -> bool {
         const LINE: f32 = 40.;
         let Some(handle) = self
-            .drawn_scrolls
-            .iter()
-            .filter_map(|id| self.scrolls.get(id))
+            .scrolls
+            .values()
+            .filter(|s| s.drawn)
+            .map(|s| &s.handle)
             .filter(|h| h.max_offset().y > px(0.))
             .max_by(|a, b| f32::from(a.bounds().size.height).total_cmp(&f32::from(b.bounds().size.height)))
         else {
@@ -1484,22 +1655,26 @@ impl Render for PluginView {
         let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
         self.prune_slots(&offscreen, cx);
         self.mounted_slots.clear();
-        self.drawn_scrolls.clear();
-        self.drawn_lists.clear();
+        for scroll in self.scrolls.values_mut() {
+            scroll.drawn = false;
+        }
+        for list in self.lists.values_mut() {
+            list.drawn = false;
+        }
         self.drawn_splits.clear();
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
-        let content = match (&self.error, self.nodes.clone()) {
+        let content = match (&self.error, self.tree.clone()) {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
-            (None, Some(nodes)) => {
+            (None, Some(tree)) => {
                 let mut sel = SelCtx::new(self.selection.clone(), 0);
-                self.build(&nodes, nodes.len() - 1, 0, &mut sel, &Inherited::default(), window, cx)
+                self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
             }
             (None, None) => div().into_any_element(),
         };
         self.sweep_backdrops(backdrops_before);
         // Forget lists no longer drawn, rows and scroll position with them.
-        self.lists.retain(|id, _| self.drawn_lists.contains(id));
+        self.lists.retain(|_, list| list.drawn);
         // Forget splits no longer drawn (pane ids only grow).
         self.split_bounds.borrow_mut().splits.retain(|id, _| self.drawn_splits.iter().any(|(drawn, ..)| drawn == id));
         let junctions = self.junction_handles(cx);
@@ -1745,37 +1920,57 @@ const JUNCTION: f32 = 11.;
 const JUNCTION_SLACK: f32 = 4.;
 
 /// A `drag` node being dragged: only its plugin's `drop` targets accept it.
-/// A `drag-reference` (`reference`) goes to any plugin's `drop-reference`.
-#[derive(Clone)]
+/// A `drag-reference` goes to any plugin's `drop-reference`.
 struct NodeDrag {
-    plugin: String,
-    payload: String,
-    reference: bool,
+    plugin: SharedString,
+    /// The node, and which of its handlers is the drag.
+    node: NodeAt,
+    handler: usize,
     /// Lives as long as the drag (see `DraggedNode`).
     alive: Rc<()>,
-    label: SharedString,
 }
 
-/// A node's drop actions: for its plugin's own drags, and for references,
-/// each with the axis of the list it's an item of, if it is one
-/// (`list-drops`).
+impl NodeDrag {
+    /// The drag's action.
+    fn payload(&self) -> &str {
+        self.node.action(self.handler)
+    }
+
+    /// A `drag-reference` rather than a `drag`.
+    fn reference(&self) -> bool {
+        self.node.node().on[self.handler].event == t::EventKind::DragReference
+    }
+
+    /// What follows the pointer: the node's tooltip, or what dropping it does.
+    fn label(&self) -> SharedString {
+        match &self.node.node().tooltip {
+            Some(tooltip) => tooltip.clone().into(),
+            None if self.reference() => "Open".into(),
+            None => "Move".into(),
+        }
+    }
+}
+
+/// A node's drop handlers: for its plugin's own drags (`drop`), and for
+/// references (`drop-reference`), each with the axis of the list it's an
+/// item of, if it is one (`list-drops`).
 struct DropTargets {
-    plugin: String,
-    own: Option<String>,
-    own_axis: Option<t::Axis>,
-    reference: Option<String>,
-    reference_axis: Option<t::Axis>,
+    plugin: SharedString,
+    node: NodeAt,
+    own: Option<(usize, Option<t::Axis>)>,
+    reference: Option<(usize, Option<t::Axis>)>,
 }
 
 impl DropTargets {
     fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
-        if drag.reference {
-            Some((self.reference.as_deref()?, self.reference_axis))
+        let (handler, axis) = if drag.reference() {
+            self.reference?
         } else if drag.plugin == self.plugin {
-            Some((self.own.as_deref()?, self.own_axis))
+            self.own?
         } else {
-            None
-        }
+            return None;
+        };
+        Some((self.node.action(handler), axis))
     }
 }
 
@@ -2098,6 +2293,67 @@ mod tests {
         assert_eq!(list_edge(row, point(px(5.), px(116.)), t::Axis::Vertical), t::DropEdge::Bottom);
         assert_eq!(list_edge(row, point(px(150.), px(101.)), t::Axis::Horizontal), t::DropEdge::Left);
         assert_eq!(list_edge(row, point(px(250.), px(129.)), t::Axis::Horizontal), t::DropEdge::Right);
+    }
+
+    #[test]
+    fn what_is_kept_per_node_goes_with_its_last_node() {
+        let mut kept = ByNode::default();
+        kept.set("hal.sidebar", "rows".into(), Some(3));
+        kept.set("hal.sidebar", "footer".into(), Some(4));
+        assert_eq!(kept.get("hal.sidebar", "rows"), Some(&3));
+        assert_eq!(kept.get("hal.files", "rows"), None);
+        assert_eq!(kept.take("hal.sidebar", "rows"), Some(3));
+        assert_eq!(kept.of("hal.sidebar").count(), 1);
+        kept.set("hal.sidebar", "footer".into(), None);
+        assert!(kept.0.is_empty(), "a plugin with nothing kept is forgotten");
+    }
+
+    fn node(kind: t::NodeKind, id: Option<&str>, on: Vec<t::Handler>) -> t::Node {
+        t::Node {
+            kind,
+            id: id.map(str::to_owned),
+            style: Vec::new(),
+            hover: Vec::new(),
+            children: Vec::new(),
+            on,
+            tooltip: None,
+        }
+    }
+
+    #[test]
+    fn a_tree_prepares_ids_text_and_markdown_once() {
+        assert!(matches!(Tree::new(Vec::new()), Ok(None)));
+        let text = t::NodeKind::Text(t::TextSpec { content: "Hello".into(), selectable: false });
+        let link = t::Handler { event: t::EventKind::Link, action: "open:".into() };
+        let tree = Tree::new(vec![
+            node(text, Some("greeting"), Vec::new()),
+            node(t::NodeKind::Markdown("**hi**".into()), None, vec![link]),
+            node(t::NodeKind::Container, None, Vec::new()),
+        ])
+        .ok()
+        .flatten()
+        .expect("a tree");
+        assert_eq!(tree.root(), 2);
+        assert_eq!(tree.prepared[0].id.as_ref().map(|id| id.as_ref()), Some("greeting"));
+        assert!(matches!(&tree.prepared[0].content, Content::Text(t) if t.as_ref() == "Hello"));
+        assert!(matches!(tree.prepared[1].content, Content::Markdown(_)));
+        assert!(tree.prepared[2].id.is_none() && matches!(tree.prepared[2].content, Content::Nothing));
+    }
+
+    #[test]
+    fn nodes_that_arent_a_tree_are_refused() {
+        let parent = |children: Vec<u32>| t::Node { children, ..node(t::NodeKind::Container, None, Vec::new()) };
+        let leaf = || node(t::NodeKind::Container, None, Vec::new());
+        assert!(Tree::new(vec![leaf(), leaf(), parent(vec![0, 1])]).is_ok());
+        // A child listed after its parent is fine, as long as the root is last.
+        assert!(Tree::new(vec![parent(vec![1]), leaf(), parent(vec![0])]).is_ok());
+        let refused = |nodes| Tree::new(nodes).err().unwrap_or_default();
+        assert!(refused(vec![leaf(), parent(vec![0, 7])]).contains("child 7"));
+        assert!(refused(vec![parent(vec![1]), parent(vec![0])]).contains("twice"), "a cycle");
+        assert!(refused(vec![leaf(), parent(vec![0, 0])]).contains("twice"), "a shared child");
+        let chain: Vec<t::Node> =
+            (0..MAX_TREE_DEPTH as u32 + 1).map(|ix| if ix == 0 { leaf() } else { parent(vec![ix - 1]) }).collect();
+        assert!(refused(chain).contains("deep"));
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {

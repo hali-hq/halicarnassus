@@ -2,8 +2,9 @@
 //!
 //! Handles what Claude actually emits: paragraphs, headings, lists (incl.
 //! task lists), block quotes, rules, tables, fenced code, and inline
-//! bold/italic/code/strikethrough/links. Parsing is cheap enough to redo on
-//! every render, which keeps streaming text simple.
+//! bold/italic/code/strikethrough/links. Text is parsed once into a
+//! `Document`, which is drawn on every frame; streaming text parses each new
+//! version.
 
 use std::rc::Rc;
 
@@ -371,16 +372,28 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn next_id(&mut self) -> ElementId {
         self.counter += 1;
-        ElementId::Name(format!("{}-{}", self.id, self.counter).into())
+        ElementId::NamedInteger(self.id.clone(), self.counter as u64)
     }
 }
 
-/// Render markdown text. `id` must be unique among siblings (e.g. the item id);
-/// all text is made selectable through `sel`. `on_link` gets clicks on the
-/// links the app doesn't open itself (see `routed`), which are drawn as
-/// chips; without it they open outside the app.
-pub fn render(id: impl Into<SharedString>, text: &str, sel: &mut SelCtx, on_link: Option<LinkHandler>) -> AnyElement {
-    let blocks = parse(text, on_link.is_some());
+/// Markdown text, parsed: draw it with `render` as often as it's shown.
+pub struct Document(Vec<Block>);
+
+impl Document {
+    /// With `routed_links`, the links the app doesn't open itself (see
+    /// `routed`) are drawn as chips for an `on_link` handler: pass whether
+    /// `render` will get one.
+    pub fn parse(text: &str, routed_links: bool) -> Self {
+        Document(parse(text, routed_links))
+    }
+}
+
+/// Draw parsed markdown. `id` must be unique among siblings (e.g. the item
+/// id); all text is made selectable through `sel`. `on_link` gets clicks on
+/// the links the app doesn't open itself, which are drawn as chips when the
+/// document was parsed for it; without it they open outside the app.
+pub fn render(id: impl Into<SharedString>, doc: &Document, sel: &mut SelCtx, on_link: Option<LinkHandler>) -> AnyElement {
+    let blocks = &doc.0;
     let mut ctx = Ctx {
         id: id.into(),
         counter: 0,
