@@ -1,4 +1,12 @@
 {
+  "comments": [
+    {
+      "at": 1795447607,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch worktree-compact-tooltip: the auto-compact divider's tooltip (plugins/conversation/src/lib.rs) says Settings › Providers › Claude, and so do three doc comments in plugins/idle-compact/src/lib.rs. No other user-facing paths were wrong.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795440536,
   "description": "The conversation's auto-compact divider tooltip (`plugins/conversation/src/lib.rs`, the `tip` built for the `auto-compact` divider) ends with \"Settings › Claude.\" Since Settings sections can be grouped, Claude is a tab in Providers, so it should read \"Settings › Providers › Claude.\" Held back from the settings-grouping merge because another thread had uncommitted edits to that file in the main checkout.",
   "id": "T-q7sk",
@@ -7,7 +15,7 @@
   ],
   "priority": 4,
   "size": "xs",
-  "status": "todo",
+  "status": "done",
   "title": "Compact divider tooltip: say Settings › Providers › Claude",
-  "updated": 1795440536
+  "updated": 1795447607
 }
