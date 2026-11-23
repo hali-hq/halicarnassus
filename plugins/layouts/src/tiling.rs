@@ -430,9 +430,6 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
-    /// A pane a preset put the terminal panel in, waiting for the terminal
-    /// it asked for: the next `terminal:` opened goes there instead.
-    awaiting_terminal: Option<u32>,
     /// Where ⌘P's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
@@ -455,12 +452,9 @@ pub struct Tiling {
     /// The boundary a resize key just moved, lit for a moment.
     flash: Option<Flash>,
     /// What the other workspaces' panes show: open already, so a picker
-    /// leaves it out of Active and Recent, and picking it goes there. Set by
-    /// the workspaces before each render and event; not saved.
+    /// leaves it out of Active and Recent. Set by the workspaces before each
+    /// render and event; not saved.
     pub elsewhere: Vec<String>,
-    /// Picked in a picker, but another workspace shows it: the workspaces
-    /// go there ([`Tiling::take_jump`]).
-    jump: Option<String>,
     /// What the user closed, for ⌘Z, and what ⌘Z reopened, for ⌘⇧Z
     /// (see `undo`). Not saved.
     history: History,
@@ -515,7 +509,6 @@ impl Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
@@ -524,7 +517,6 @@ impl Tiling {
             added: None,
             flash: None,
             elsewhere: Vec::new(),
-            jump: None,
             history: History::default(),
         }
     }

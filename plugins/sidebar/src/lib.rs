@@ -14,6 +14,35 @@ const DEFAULT_LIMIT: usize = 10;
 const LIMITS: [usize; 4] = [5, 10, 20, 50];
 /// `session`: the projects showing all their threads (paths).
 const EXPANDED_KEY: &str = "expanded";
+/// The thread list's scrolling box, for `scroll_to_child`.
+const LIST: &str = "sidebar-scroll";
+
+/// Keys the thread list takes while it has the keyboard itself (Sidebar:
+/// Focus the thread list, or a click in it): (name, title, defaults).
+/// Rebindable in Settings › Keybindings.
+const KEYS: [(&str, &str, &[&str]); 11] = [
+    ("next", "Sidebar: Next row", &["down", "j"]),
+    ("prev", "Sidebar: Previous row", &["up", "k"]),
+    ("open", "Sidebar: Open the thread, or fold the project", &["enter", "o"]),
+    ("open-choosing", "Sidebar: Open the thread in a new pane you place", &["cmd-enter"]),
+    ("fold", "Sidebar: Fold the project (from a thread: go to its project)", &["left", "h"]),
+    ("unfold", "Sidebar: Unfold the project", &["right", "l"]),
+    ("new-in", "Sidebar: New thread in the project", &["n"]),
+    ("rename", "Sidebar: Rename the thread", &["r"]),
+    ("fork", "Sidebar: Fork the thread", &["f"]),
+    ("archive", "Sidebar: Archive the thread", &["backspace", "delete"]),
+    ("leave", "Sidebar: Back to the active thread", &["escape"]),
+];
+
+/// A row of the thread list the keyboard can be on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Entry {
+    /// A project's header (its path).
+    Project(String),
+    Thread(String),
+    /// "Show N more" / "Show fewer" under a project (its path).
+    More(String),
+}
 
 #[derive(Default)]
 struct Sidebar {
@@ -35,6 +64,13 @@ struct Sidebar {
     /// Plugin names by id, for the threads a plugin started: refreshed by
     /// each `render`, fetched only when some thread was started by a plugin.
     plugin_names: Vec<(String, String)>,
+    /// The row the keyboard is on, shown while the list has the keyboard.
+    cursor: Option<Entry>,
+    /// The list's rows as last drawn, each with its project's index (the
+    /// scrolling box's child that holds it).
+    entries: Vec<(Entry, usize)>,
+    /// What `KEYS` are bound to (read on first render, again once rebound).
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
 }
 
 #[derive(Default)]
@@ -55,7 +91,7 @@ struct Rename {
 
 impl Plugin for Sidebar {
     fn manifest(&self) -> Manifest {
-        manifest("hal.sidebar", "Sidebar")
+        let built = manifest("hal.sidebar", "Sidebar")
             .description("Projects and their threads")
             .panel("threads", "Threads")
             .command("new-thread", "New thread", None)
@@ -66,6 +102,9 @@ impl Plugin for Sidebar {
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .command("show-more", "Project: Show all its threads, or fewer again", None)
+            .command("focus", "Sidebar: Focus the thread list", Some("cmd-0"));
+        KEYS.iter()
+            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             .settings("settings", "Sidebar", "sidebar")
             .setting(
                 "thread-limit",
@@ -116,9 +155,18 @@ impl Plugin for Sidebar {
             Vec::new()
         };
 
-        let mut list = div().id("sidebar-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
-        for project in &projects {
+        self.sync_keys();
+        // The keyboard's row, drawn while the list has the keyboard.
+        let cursor = (host::focused_view() == Some(view.id)).then(|| self.cursor.clone()).flatten();
+        let on = |entry: &Entry| cursor.as_ref() == Some(entry);
+        let mut entries = Vec::new();
+
+        let mut list = div().id(LIST).flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
+        for (group_ix, project) in projects.iter().enumerate() {
             let collapsed = self.collapsed.contains(&project.path);
+            let header = Entry::Project(project.path.clone());
+            let header_on = on(&header);
+            entries.push((header, group_ix));
             // In the user's order (drag them, or ⌃⌥↑/↓).
             let rows = project_rows(project, &threads);
             // A project dropped on the group goes before or after it.
@@ -134,6 +182,7 @@ impl Plugin for Sidebar {
                     .medium()
                     .text_color("text-faint")
                     .hover(|s| s.text_color("text-muted"))
+                    .when(header_on, |d| d.bg("selection").text_color("text"))
                     .on_click(action("toggle-project", &project.path))
                     .tooltip(project.path.clone())
                     // Drag onto another project to reorder; a thread dropped
@@ -160,16 +209,22 @@ impl Plugin for Sidebar {
                 for (thread, depth) in shown {
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
-                    group = group.child(self.thread_row(thread, depth, location.as_ref(), active, Shown::of(&thread.id, &open, &elsewhere), now));
+                    let entry = Entry::Thread(thread.id.clone());
+                    let shown = Shown::of(&thread.id, &open, &elsewhere);
+                    group = group.child(self.thread_row(thread, depth, location.as_ref(), active, shown, on(&entry), now));
+                    entries.push((entry, group_ix));
                 }
                 // "Show fewer" only where the limit would hide some.
                 let fewer = expanded && limit_rows(nest(&rows), self.limit, keep).1 > 0;
                 if hidden > 0 || fewer {
-                    group = group.child(more_row(&project.path, hidden));
+                    let entry = Entry::More(project.path.clone());
+                    group = group.child(more_row(&project.path, hidden, on(&entry)));
+                    entries.push((entry, group_ix));
                 }
             }
             list = list.child(group);
         }
+        self.entries = entries;
 
         div()
             .size_full()
@@ -221,6 +276,7 @@ impl Plugin for Sidebar {
                     ),
             )
             .child(list)
+            .when(cursor.is_some(), |d| d.child(self.key_hints()))
             .child(
                 div()
                     .flex_none()
@@ -236,8 +292,22 @@ impl Plugin for Sidebar {
             )
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn on_host_event(&mut self, event: HostEvent) {
+        // Read them again on the next render.
+        if let HostEvent::KeybindingsChanged = event {
+            self.keys = None;
+        }
+    }
+
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
+            // The thread list's own keys (it has the keyboard, not an input).
+            UiEvent::InputKey((state, key)) if state.id.is_empty() => {
+                if view.is_some_and(|v| v.surface != "settings") && self.archive.is_none() {
+                    self.key(&key);
+                }
+                return;
+            }
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::Dropped(drop) => {
                 if let (Some(dragged), Some(target)) =
@@ -265,6 +335,10 @@ impl Plugin for Sidebar {
                     host::set_input_text(RENAME, &rename.text);
                     host::focus_input(RENAME);
                 }
+                return;
+            }
+            UiEvent::Timer(t) if t == "leave" => {
+                leave();
                 return;
             }
             UiEvent::Timer(t) if t == "focus-search" => {
@@ -447,8 +521,144 @@ impl Plugin for Sidebar {
             }
             "settings" => open_settings(None),
             "palette" => host::run_command("hal.palette/open"),
+            "focus" => self.focus(),
             _ => {}
         }
+    }
+}
+
+impl Sidebar {
+    /// What one of `KEYS` is bound to now.
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    /// Read the keys (on the first render, and after they were rebound) and
+    /// claim them for the thread list.
+    fn sync_keys(&mut self) {
+        if self.keys.is_none() {
+            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            self.keys = Some(keys);
+        }
+    }
+
+    /// Give the thread list the keyboard, on the active thread's row.
+    fn focus(&mut self) {
+        let list = Ref::panel("hal.sidebar/threads").as_string();
+        let Some(view) = host::views().into_iter().find(|v| v.reference == list) else { return };
+        self.archive = None;
+        self.cursor = host::active_thread().map(Entry::Thread);
+        self.scroll_to_cursor();
+        host::focus_view_itself(view.id);
+    }
+
+    /// Keep the cursor's project in view (rows are inside their project's
+    /// box, the scrolling box's child).
+    fn scroll_to_cursor(&self) {
+        let group = self.cursor.as_ref().and_then(|c| self.entries.iter().find(|(e, _)| e == c)).map(|(_, g)| *g);
+        if let Some(group) = group {
+            host::scroll_to_child(LIST, position(group));
+        }
+    }
+
+    /// A key the thread list took (`set_view_keys`).
+    fn key(&mut self, key: &str) {
+        let Some(name) = KEYS.iter().map(|(name, ..)| *name).find(|name| self.keys_of(name).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        if name == "leave" {
+            // View keys come before Esc closing a popup: close ours first.
+            if self.menu.take().is_none() {
+                leave();
+            }
+            return;
+        }
+        let rows: Vec<&Entry> = self.entries.iter().map(|(e, _)| e).collect();
+        let at = self.cursor.as_ref().and_then(|c| rows.iter().position(|e| *e == c));
+        // No cursor yet (or its row is gone): start on the active thread.
+        let Some(at) = at else {
+            let active = host::active_thread().map(Entry::Thread);
+            self.cursor = active.filter(|a| rows.contains(&a)).or_else(|| rows.first().map(|e| (*e).clone()));
+            return self.scroll_to_cursor();
+        };
+        let entry = rows[at].clone();
+        let project = rows[..=at].iter().rev().find_map(|e| match e {
+            Entry::Project(path) => Some(path.clone()),
+            _ => None,
+        });
+        let folded = |path: &str| self.collapsed.iter().any(|p| p == path);
+        let act = match (name, &entry) {
+            ("next", _) => return self.move_cursor(rows.get(at + 1).map(|e| (*e).clone())),
+            ("prev", _) => return self.move_cursor(at.checked_sub(1).map(|ix| rows[ix].clone())),
+            ("open", Entry::Thread(id)) => {
+                // Then into it, once its pane shows it.
+                host::set_timer(30, "leave");
+                action("select", id)
+            }
+            ("open", Entry::Project(path)) => action("toggle-project", path),
+            ("open", Entry::More(path)) => action("show-more", path),
+            ("open-choosing", Entry::Thread(id)) => action("open-choosing", id),
+            ("fold", Entry::Project(path)) if !folded(path) => action("toggle-project", path),
+            ("fold", _) => return self.move_cursor(project.map(Entry::Project)),
+            ("unfold", Entry::Project(path)) if folded(path) => action("toggle-project", path),
+            ("new-in", _) => match project {
+                Some(path) => action("new-in", &path),
+                None => return,
+            },
+            ("rename", Entry::Thread(id)) => action("rename", id),
+            ("fork", Entry::Thread(id)) => action("fork", id),
+            ("archive", Entry::Thread(id)) => {
+                // Stay on the list: the row after it, else the one before.
+                let next = rows.get(at + 1).or_else(|| at.checked_sub(1).and_then(|ix| rows.get(ix)));
+                self.cursor = next.map(|e| (*e).clone());
+                action("archive", id)
+            }
+            _ => return,
+        };
+        self.handle(None, UiEvent::Action(act));
+    }
+
+    /// The list's keys, as bound now, in a faint line (while it has the
+    /// keyboard).
+    fn key_hints(&self) -> El {
+        let key = |name: &str| self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default();
+        let hints = [
+            format!("{}{} move", key("prev"), key("next")),
+            format!("{} open", key("open")),
+            format!("{}{} fold", key("fold"), key("unfold")),
+            format!("{} rename", key("rename")),
+            format!("{} archive", key("archive")),
+            format!("{} new", key("new-in")),
+        ];
+        div()
+            .flex_none()
+            .px(12.)
+            .py(4.)
+            .text_xs()
+            .text_color("text-faint")
+            .truncate()
+            .child(hints.join(" · "))
+    }
+
+    fn move_cursor(&mut self, to: Option<Entry>) {
+        if to.is_some() {
+            self.cursor = to;
+            self.scroll_to_cursor();
+        }
+    }
+}
+
+/// Hand the keyboard back to the active thread's pane.
+fn leave() {
+    let Some(active) = host::active_thread() else { return };
+    let thread = Ref::thread(active).as_string();
+    if let Some(view) = host::views().into_iter().find(|v| v.reference == thread) {
+        host::focus_view(view.id);
     }
 }
 
@@ -535,6 +745,8 @@ impl Sidebar {
     /// `active`: the thread you're in; `shown`: whether a pane shows it.
     /// `depth`: how many parents up (nested rows indent). `worktree`: its
     /// folder, when that isn't the project's (a git worktree of it).
+    /// `cursor`: the keyboard is on it.
+    #[expect(clippy::too_many_arguments, reason = "a row's own facts, each worked out once per render by the caller")]
     fn thread_row(
         &self,
         thread: &ThreadSummary,
@@ -542,6 +754,7 @@ impl Sidebar {
         location: Option<&WorkLocation>,
         active: bool,
         shown: Shown,
+        cursor: bool,
         now: u64,
     ) -> El {
         let open = shown == Shown::Here;
@@ -603,6 +816,7 @@ impl Sidebar {
                 )
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
+            .when(cursor, |d| d.bg("selection").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
             .on_right_click(action("row-menu", &thread.id))
@@ -763,8 +977,8 @@ fn limit_rows(
 }
 
 /// Below a project's threads: "Show N more", or "Show fewer" once they're
-/// all out.
-fn more_row(project: &str, hidden: usize) -> El {
+/// all out. `cursor`: the keyboard is on it.
+fn more_row(project: &str, hidden: usize, cursor: bool) -> El {
     let label = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_owned() };
     div()
         .flex_row()
@@ -777,6 +991,7 @@ fn more_row(project: &str, hidden: usize) -> El {
         .text_xs()
         .text_color("text-faint")
         .hover(|s| s.bg("surface-hover").text_color("text-muted"))
+        .when(cursor, |d| d.bg("selection").text_color("text"))
         .on_click(action("show-more", project))
         .child(label)
 }

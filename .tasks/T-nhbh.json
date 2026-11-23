@@ -1,5 +1,18 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795448666,
+      "by": "Paulius Imbrasas",
+      "text": "Pass 1 on branch `worktree-keyboard-panels` (worktree keyboard-panels). The keys below are rebindable view keys, declared with `.key(…)`.\n\n**Done**\n- **Sidebar:** Sidebar: Focus the thread list (⌘0, global) gives the list the keyboard on the active thread. Then ↑↓/j k move over projects, threads and \"Show more\"; ⏎/o opens the thread and moves into it, or folds the project; ⌘⏎ opens it in a new pane you place; ←→/h l fold and unfold (← from a thread goes to its project); n new thread in that project; r rename; f fork; ⌫/⌦ archive; Esc closes the row menu, else goes back to the thread. A hint line shows while the list has the keyboard.\n- **Files:** while the tree has the keyboard (a click, or Esc in an empty filter): ↑↓/j k, ⏎/o open a file or fold a folder, →/l unfold, ←/h fold or go up, / filter, ⌥⏎ mention (declared before, but it only worked in the filter). ⏎ in the filter folds a folder. The selection scrolls into view. Hint line.\n- **Tasks list (T-11q4):** ↑↓/j k, page keys, Home/End, ⏎/o, / or n filter, a show done, s sort, Esc clear the filter.\n- Esc on popups and the close confirmation is already handled by the host (9eaf52a), but view keys run first. So the sidebar's and the Tasks list's Esc close their own menu before doing anything else.\n\n**Audit: still mouse-only, most urgent first**\n1. **Conversation:** permission prompt Allow / Deny / Always allow, and AskUserQuestion options, Skip and Submit. Probably the biggest gap. The keyboard is usually in the composer, so these need scoped commands, or composer keys while a prompt is up.\n2. **Conversation:** transcript has no view keys. Nothing to scroll it, expand or collapse tool calls and thinking, follow links or mentions, switch drawer sections or open the session-details popover. `fork` has no default key.\n3. **Terminal tab bar:** next or previous tab, close a tab (⌘W closes the pane), + new tab, pop out, Restart and Close on the exited bar, and the error and permission bars. The shell takes raw keys, so these must be modifier commands scoped with `host::scope_commands`, not bare view keys.\n4. **Plugin manager:** no list navigation. Turn on/off, Reload, Customize, Reset, Merge, Esc back from the create form, the layout choice, and the toolchain Install/Remove are all mouse-only.\n5. **Settings:** the left-hand section nav, Keybindings rows (record, remove, reset; the filter has no ↑↓), radio-style choice rows, and Move/Cancel on the conflict banner.\n6. **Files:** context-menu actions (copy full path, open with the default app or in Finder, new pane, new tab), the project/pin menu, Refresh. Collapse all has no key.\n7. **Sidebar:** the archive view (move through it, restore, delete), the row menu's \"open here\" and \"open in a new tab\", and Settings options.\n8. **Layouts:** reordering tabs and workspaces, swapping panes, going to tab N, closing a tab that isn't shown. `rename-tab`, `workspace-menu`, `flip-split` and the presets have no default keys.\n\nThe host has no Tab focus traversal, so any click target without a command or key can't be reached.",
+      "thread": "T-11q4 + T-nhbh: keyboard-first panels"
+    },
+    {
+      "at": 1795448742,
+      "by": "Paulius Imbrasas",
+      "text": "First part landed with T-11q4 (branch worktree-keyboard-panels): the sidebar's thread list (⌘0 focuses it; ↑↓/j k, ⏎/o, ⌘⏎, ←→/h l, n, r, f, ⌫ archive, Esc back to the thread) and the Files tree (↑↓/j k, ⏎/o, ←→/h l, /, ⌥⏎ mention), each with a hint line. View keys now close the panel's own menu before Esc reaches the host. What's left is in the audit comment above.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795361542,
   "description": "The user (2026-11-22) wants every panel keyboard-native: anything the mouse does should have a key. The Tasks issue view got this on branch `keyboard-views`: arrows/page keys scroll a view that has the keyboard itself, `host::set_view_keys` claims keys for it, `host::focus_view_itself` gives it the keyboard, and Esc in an input hands the keyboard back to the view.\n\nGo through the other built-ins (sidebar, conversation, files, plugin manager, settings, terminal headers, layouts) and the Tasks list view, and list what's mouse-only. Then add keys for it, declared with `.key(…)` so they can be rebound, with a faint hint line where it helps. Blocked on `keyboard-views` landing.",
   "id": "T-nhbh",
@@ -11,5 +24,5 @@
   "size": "m",
   "status": "todo",
   "title": "Keyboard-first pass over the built-in panels",
-  "updated": 1795361542
+  "updated": 1795448742
 }

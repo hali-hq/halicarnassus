@@ -1,6 +1,6 @@
 //! A pane's picker: the searchable list of everything it can show, ranked by
-//! what's live and what you went to lately. Picking what another pane or
-//! workspace shows already goes there instead of showing it twice.
+//! what's live and what you went to lately. What you pick shows in that
+//! pane, even if another pane or workspace shows it too.
 
 use super::*;
 
@@ -48,72 +48,25 @@ impl Tiling {
         }
     }
 
-    /// Show `reference` in `pane` (picked from its menu or picker).
+    /// Show `reference` in `pane` (picked from its menu or picker), even if
+    /// another pane shows it already: you picked it here, so it goes here.
     pub(super) fn show_in(&mut self, pane: u32, reference: &str) -> bool {
+        let shown = self.put_in(pane, reference);
+        if shown {
+            select_thread_of(reference);
+        }
+        shown
+    }
+
+    /// [`Tiling::show_in`]'s change to the tree: `pane` shows `reference`,
+    /// focused, its menu and picker closed. Returns whether there was such a pane.
+    pub(super) fn put_in(&mut self, pane: u32, reference: &str) -> bool {
         self.menu = None;
         self.query = None;
-        match self.jump_from(pane, reference) {
-            Jump::No => {}
-            Jump::Here(id) => {
-                focus_view_soon(id);
-                select_thread_of(reference);
-                return true;
-            }
-            Jump::Elsewhere { closed } => return closed,
-        }
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.navigate(reference);
-        select_thread_of(reference);
         true
-    }
-
-    /// `reference` was picked in `pane`'s picker: if another pane or tab
-    /// shows it already, here or in another workspace, go there rather than
-    /// show it twice. `pane`'s tab closes if it was opened only to pick (it
-    /// shows nothing), and so does the pane if that was its only tab.
-    pub(super) fn jump_from(&mut self, pane: u32, reference: &str) -> Jump {
-        let here = self.root.pane(pane).is_some_and(|p| p.show == reference);
-        let elsewhere = self.elsewhere.iter().any(|r| r == reference);
-        if here || !(self.shows(reference) || elsewhere) {
-            return Jump::No;
-        }
-        let closed = self.close_if_empty(pane);
-        match self.bring_forward(reference) {
-            Some(id) => Jump::Here(id),
-            None => {
-                // The workspaces take it from here.
-                self.jump = Some(reference.to_owned());
-                Jump::Elsewhere { closed }
-            }
-        }
-    }
-
-    /// Close `pane`'s shown tab if it shows nothing (it was opened to pick
-    /// something), or the pane if that's its only tab and another pane is
-    /// left. A tab ⌘N turned into its picker goes back to what it showed
-    /// instead. Returns whether anything changed.
-    pub(super) fn close_if_empty(&mut self, pane: u32) -> bool {
-        if self.picking_in_place(pane) && self.step_shown(pane, false) {
-            return true;
-        }
-        let pane_count = self.pane_count();
-        let Some(p) = self.root.pane_mut(pane).filter(|p| p.show.is_empty()) else { return false };
-        if p.tab_count() > 1 {
-            let at = p.current_tab();
-            return p.close_tab(at);
-        }
-        if pane_count < 2 {
-            return false;
-        }
-        self.close(pane);
-        true
-    }
-
-    /// What a picker picked that another workspace shows, for the
-    /// workspaces to go to (see [`Tiling::elsewhere`]).
-    pub fn take_jump(&mut self) -> Option<String> {
-        self.jump.take()
     }
 
     /// What this tree's panes and tabs show, and the other workspaces'
@@ -314,19 +267,6 @@ pub(super) fn picker_row(rows: &[PickRow], ix: usize, searching: bool) -> u32 {
 /// The pane a picker field belongs to.
 pub(super) fn picker_input(input: &str) -> Option<u32> {
     input.strip_prefix("tile-filter-")?.parse().ok()
-}
-
-/// Where a pick went instead of the pane it was picked in
-/// ([`Tiling::jump_from`]).
-#[derive(Debug, PartialEq)]
-pub(super) enum Jump {
-    /// Nowhere: nothing else shows it (or that pane does already).
-    No,
-    /// To this pane, which shows it.
-    Here(u32),
-    /// To another workspace, which shows it (`Tiling::take_jump`); `closed`:
-    /// the empty pane or tab it was picked in closed.
-    Elsewhere { closed: bool },
 }
 
 /// What a picker row does.

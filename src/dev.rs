@@ -25,6 +25,7 @@
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
 //!   characters as typed, `{keystroke}` in GPUI notation for special keys
 //!   (no commas, they separate steps)

@@ -58,6 +58,9 @@ pub struct PluginEntry {
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
+    /// Its nodes drawn as sliders: click-action prefixes and their number
+    /// of stops (`sliders`). Cleared when it reloads.
+    pub sliders: Vec<(String, u32)>,
     /// What the running instance offers to `@`-mention (`set-mentionables`),
     /// one source per kind. Cleared when it reloads.
     pub mentions: Vec<t::MentionSource>,
@@ -101,6 +104,7 @@ impl PluginEntry {
             view_keys: Vec::new(),
             scoped_commands: Vec::new(),
             list_drops: Vec::new(),
+            sliders: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
             fresh_mtime: None,
@@ -162,6 +166,17 @@ impl PluginEntry {
             .as_ref()
             .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
     }
+}
+
+/// A node drawn as a slider (`sliders`): see [`PluginRegistry::slider`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slider {
+    /// The start of its click action, before `:<stop>`.
+    pub prefix: String,
+    /// How many stops it has (at least 2).
+    pub stops: u32,
+    /// The stop it's at.
+    pub stop: u32,
 }
 
 #[derive(Default)]
@@ -443,6 +458,18 @@ impl PluginRegistry {
             .iter()
             .find(|(prefix, _)| action.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
             .map(|(_, axis)| *axis)
+    }
+
+    /// The slider a node of `plugin` with click `action` is (`sliders`), if
+    /// it's one: its prefix, its number of stops, and the stop the action
+    /// names (clamped; 0 if it names none).
+    pub fn slider(&self, plugin: &str, action: &str) -> Option<Slider> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        entry.sliders.iter().filter(|(_, stops)| *stops > 1).find_map(|(prefix, stops)| {
+            let stop = action.strip_prefix(prefix.as_str())?.strip_prefix(':')?;
+            let stop = stop.parse::<u32>().unwrap_or(0).min(stops - 1);
+            Some(Slider { prefix: prefix.clone(), stops: *stops, stop })
+        })
     }
 
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
@@ -1297,6 +1324,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     entry.list_drops.clone_from(&targets);
                 }
             }),
+            Effect::Sliders(sliders) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.sliders.clone_from(&sliders);
+                    }
+                });
+                // Its views draw those nodes differently now.
+                cx.refresh_windows();
+            }
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);
@@ -1408,6 +1444,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let _ = handle;
             }
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
+            Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),

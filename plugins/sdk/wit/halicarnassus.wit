@@ -1547,6 +1547,10 @@ interface host {
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
     /// on a `/compact` once it's done (the context's size before and after).
     item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
+    /// When an item entered the transcript (unix seconds): a message when
+    /// Claude read it, a turn's end when the turn ended. None for items from
+    /// before the app recorded times.
+    item-time: func(thread: string, item: u64) -> option<u64>;
     /// Every provider's models: Claude Code's, then each provider plugin's
     /// with values qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps
@@ -1813,6 +1817,13 @@ interface host {
     /// e.g. ⌥-click to open something here rather than where it's shown.
     /// Empty outside a click.
     click-modifiers: func() -> list<string>;
+    /// How long ago, in ms, the user last clicked in the window or pressed a
+    /// key that moves about rather than types: one held with ⌘, ⌃ or ⌥, or
+    /// Enter, Escape, Tab, an arrow, Page Up/Down, Home or End. None before
+    /// the first. It tells what the user did from what a plugin or an agent
+    /// did: a `focus-changed` or `active-thread-changed` that follows such
+    /// input within a second or so came from the user.
+    user-input-age: func() -> option<u64>;
     /// Give the keyboard to view `view`, whichever plugin drew it: to what
     /// last had focus in it or a view inside it (an input, a terminal, a
     /// file view), else to the first such thing there. Focus moves to that
@@ -1850,6 +1861,19 @@ interface host {
     /// of the highlight a pane gets. Replaces what you set before; set it
     /// in `init` (it's forgotten when your plugin reloads).
     list-drops: func(targets: list<tuple<string, axis>>);
+    /// Draw some of your nodes as sliders, by the start of their `click`
+    /// action: `("idle", 8)` makes a node whose click is `idle:<stop>` a
+    /// slider with stops 0 to 7, at the stop its action names. The node's
+    /// box is the slider (give it a width, and a height of about 20px;
+    /// `hal_sdk::slider` does), its children aren't drawn, and the host
+    /// draws the track and thumb in the theme's colors. Pressing or dragging
+    /// along it, or the arrow keys, Home and End once it has the keyboard,
+    /// send `ui-event::action("idle:<stop>")` each time the stop changes:
+    /// render the new stop back (it's a controlled component). Map stops to
+    /// values yourself, so a scale can be uneven (15 minutes, an hour, a
+    /// day). Replaces what you set before; set it in `init` (it's
+    /// forgotten when your plugin reloads).
+    sliders: func(sliders: list<tuple<string, u32>>);
     /// The commands that belong to their plugin's views (`scope-commands`),
     /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
     /// count one sharing keys with a global command as a conflict.
@@ -2153,6 +2177,11 @@ interface host {
     /// lists navigated with the keyboard: call it when the highlight moves.
     /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
     scroll-to-child: func(id: string, child: u32);
+    /// Scroll the `list` row or `scroll-y` box your node `id` is in the
+    /// least it takes to show that node, when it next draws (its top, if
+    /// it's taller than the box). For a highlight moving inside one tall row
+    /// of a list, which `scroll-to-child` can only show as a whole.
+    scroll-to-node: func(id: string);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything
     /// drawn inside the node is blurred too, except the `cutout`. The glass
@@ -2257,6 +2286,66 @@ interface host {
     webview-find: func(handle: u32, query: string, forward: bool);
     /// Close the page.
     webview-close: func(handle: u32);
+
+    /// A JavaScript dialog a page is waiting on (see `webview-dialog`).
+    record webview-dialog-info {
+        /// "alert" (OK only), "confirm" (OK or Cancel) or "prompt" (a line
+        /// of text, or Cancel).
+        kind: string,
+        message: string,
+        /// A prompt's suggested answer; empty for the others.
+        default-text: string,
+        /// Who's asking: the host (and port) of the frame that opened it,
+        /// e.g. "localhost:3000"; empty for a page with none (a file).
+        origin: string,
+    }
+
+    /// The dialog page `handle` is waiting on (`alert()`, `confirm()`,
+    /// `prompt()`), if any. The page's scripts wait until it's answered.
+    /// When one opens or goes you get the page's `on-change`, and the page
+    /// gives up the keyboard (it can't take keys meanwhile). Nothing can draw
+    /// over a page, so show it beside it. It goes unanswered (as Cancel) if
+    /// the page navigates or closes.
+    webview-dialog: func(handle: u32) -> option<webview-dialog-info>;
+    /// Answer page `handle`'s dialog: `ok` is OK (false: Cancel), and `text`
+    /// is a prompt's answer. Does nothing if it has none.
+    webview-answer-dialog: func(handle: u32, ok: bool, text: string);
+
+    /// A file one of your pages is downloading or downloaded (see
+    /// `webview-downloads`).
+    record webview-download {
+        id: u32,
+        /// The page that started it (it may have closed since; the download
+        /// carries on).
+        page: u32,
+        /// Where it comes from.
+        url: string,
+        /// The file's name in the Downloads folder; empty until it's known.
+        name: string,
+        /// Bytes received so far, and in all (0 if the server didn't say).
+        received: u64,
+        total: u64,
+        /// "downloading", "done", "failed" or "cancelled".
+        state: string,
+        /// Why it failed.
+        error: option<string>,
+    }
+
+    /// Your pages' downloads, oldest first. A link the page can't show (a
+    /// file sent as an attachment, a type WebKit doesn't display, a link
+    /// with `download`) is saved to the Downloads folder under a name no
+    /// file there has. You get the page's `on-change` when one starts, a few
+    /// times a second while it runs, and when it ends; once that page is
+    /// closed, another of your pages' (with none open, nothing: read the list
+    /// when you next open one). They're kept until you forget them (or the
+    /// app quits).
+    webview-downloads: func() -> list<webview-download>;
+    /// Stop download `id`; what it had saved is deleted.
+    webview-download-cancel: func(id: u32);
+    /// Show download `id`'s file in Finder.
+    webview-download-reveal: func(id: u32);
+    /// Take download `id` off the list (cancelling it if it's running).
+    webview-download-forget: func(id: u32);
 }
 
 world plugin {

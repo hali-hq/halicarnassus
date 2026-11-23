@@ -378,12 +378,15 @@ Read these before writing code:
 - `{sdk}/src/lib.rs`: the `Plugin` trait, the manifest builder, `export_plugin!`, helpers,
   `json` and the `persist!`/`persist_enum!` macros for saving state.
 - `{sdk}/src/el.rs`: the element builder. `div()`, `text()`, `sel_text()`, `markdown()`,
-  `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
-  (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
-  Theme tokens and icon names are listed at the top.
+  `icon()`, `image()`, `spinner()`, `text_input()`, `slider()` (register its prefix with
+  `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
+  `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
+  Tailwind-like styles. Theme tokens and icon names are listed at the top.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
-  palette and the tiling picker do this).
+  palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an
+  option in a long card) needs `host::scroll_to_node(node_id)` instead: give the highlighted
+  element an `id` (the conversation's question cards do this).
 - Make panels keyboard-first: everything the mouse does should have a key. A view that
   has the keyboard itself (clicked outside an input, or `host::focus_view_itself(view.id)`,
   e.g. after opening something to read) scrolls its biggest `scroll_y()` box with the
@@ -523,7 +526,8 @@ user's copies of them have it without asking.
   message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
   your own messages differently in a transcript (the conversation draws an `auto-compact` one as
   a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
-  `/compact` once it's done.
+  `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
+  transcript (unix seconds; none for items from before the app recorded times).
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
   question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
@@ -647,6 +651,10 @@ Rules:
   reports it with `host::set_offscreen`), so count those too before closing something no
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
+  `host::user_input_age()` is how long ago the user clicked or pressed a key that moves
+  about: a focus or active-thread change right after it was the user's, not an agent's.
+  A panel mounted twice gets a view each (`view.id`): keep per-view state keyed by its
+  slot (from `views()`), and give each its own input and list ids.
   Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette. A command about what a pane of yours shows (Go to line, Find) should
   belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while

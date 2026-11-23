@@ -38,14 +38,6 @@ impl Tiling {
     }
 
     pub(super) fn place(&mut self, reference: &str, placement: Placement) -> bool {
-        // The terminal a preset asked for: into the pane it made for it.
-        if reference.starts_with("terminal:")
-            && let Some(id) = self.awaiting_terminal.take()
-            && let Some(pane) = self.root.pane_mut(id).filter(|p| p.show == TERMINAL)
-        {
-            pane.show = reference.to_owned();
-            return true;
-        }
         // Fixed panels (the sidebar, Files…) never take a content pane's place:
         // shown already, they're focused; the sidebar docks back on the left;
         // anything else gets a pane of its own beside. Picking one from a

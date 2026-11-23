@@ -34,9 +34,27 @@ const PREVIOUS_TAB: &str = "previous-tab";
 const IDLE_COMPACT: &str = "hal.idle-compact";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
-/// The idle-session timeouts offered, in minutes (0: never), and their labels.
-const IDLE_CHOICES: &[(u32, &str)] =
-    &[(15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (1440, "1 day"), (0, "Never")];
+/// The idle-session slider's preset stops, in minutes (0: never, the last),
+/// and their labels. A "custom" stop comes before them (see [`idle_stop`]).
+const IDLE_STOPS: &[(u32, &str)] = &[
+    (5, "5 minutes"),
+    (15, "15 minutes"),
+    (30, "30 minutes"),
+    (60, "1 hour"),
+    (120, "2 hours"),
+    (240, "4 hours"),
+    (480, "8 hours"),
+    (1440, "1 day"),
+    (0, "Never"),
+];
+/// The idle-session slider's action prefix (`host::sliders`).
+const IDLE_SLIDER: &str = "idle-sessions";
+/// The idle-session slider's first stop: whatever's typed in [`IDLE_INPUT`].
+const IDLE_CUSTOM: u32 = 0;
+/// The field for the idle-session timeout in minutes (empty: never).
+const IDLE_INPUT: &str = "idle-minutes";
+/// `set-timer` token: put the timeout in [`IDLE_INPUT`] once it's drawn.
+const SYNC_IDLE: &str = "sync-idle-minutes";
 
 /// A search result: a section, or a setting in one.
 struct Hit {
@@ -75,6 +93,14 @@ struct Settings {
     cache_error: Option<String>,
     /// Why the last idle-session change wasn't saved.
     idle_error: Option<String>,
+    /// The idle-session slider is at "custom" though the timeout is a
+    /// preset: picked, and waiting for a number to be typed.
+    idle_custom: bool,
+    /// What's typed in [`IDLE_INPUT`] since it was last filled in, if
+    /// anything: applied on Enter or when it loses the keyboard.
+    idle_typed: Option<String>,
+    /// The Claude section's view, to fill its fields in when it's new.
+    claude_view: Option<u64>,
     /// What's typed in the search box, and the highlighted result.
     query: String,
     selected: usize,
@@ -110,6 +136,8 @@ impl Plugin for Settings {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // The presets, and the custom stop before them.
+        host::sliders(&[(IDLE_SLIDER.to_owned(), u32::try_from(IDLE_STOPS.len() + 1).unwrap_or(u32::MAX))]);
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
@@ -122,7 +150,14 @@ impl Plugin for Settings {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "claude" => self.claude_section(highlighted_setting(view).as_deref()),
+            "claude" => {
+                if self.claude_view != Some(view.id) {
+                    // A new view: its field exists once it's drawn.
+                    self.claude_view = Some(view.id);
+                    host::set_timer(30, SYNC_IDLE);
+                }
+                self.claude_section(highlighted_setting(view).as_deref())
+            }
             "keybindings" => self.kb.render(view),
             // Shown only while no provider has joined it.
             "providers" => div().p(18.).child(note("No agent provider adds settings.")),
@@ -144,6 +179,24 @@ impl Plugin for Settings {
             }
             UiEvent::InputSubmit(state) if state.id == CLAUDE_DIR_INPUT => {
                 self.use_typed_claude_dir();
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == IDLE_INPUT => {
+                self.idle_typed = Some(state.text);
+                self.idle_error = None;
+                return;
+            }
+            UiEvent::InputSubmit(state) if state.id == IDLE_INPUT => {
+                self.apply_typed_idle();
+                return;
+            }
+            UiEvent::InputFocus((id, false)) if id == IDLE_INPUT => {
+                self.apply_typed_idle();
+                return;
+            }
+            UiEvent::Timer(t) if t == SYNC_IDLE => {
+                fill_idle_input(host::idle_session_minutes());
+                self.idle_typed = None;
                 return;
             }
             UiEvent::InputChanged(state) if state.id == SEARCH_INPUT => {
@@ -212,9 +265,15 @@ impl Plugin for Settings {
                 }
             }
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
-            "idle-sessions" => {
-                if let Ok(minutes) = arg.parse() {
-                    self.idle_error = host::set_idle_session_minutes(minutes).err();
+            IDLE_SLIDER => {
+                let Ok(stop) = arg.parse::<u32>() else { return };
+                if stop == IDLE_CUSTOM {
+                    // Keep the timeout until a number is typed.
+                    self.idle_custom = true;
+                    host::focus_input(IDLE_INPUT);
+                } else if let Some(&(minutes, _)) = IDLE_STOPS.get((stop - 1) as usize) {
+                    self.idle_custom = false;
+                    self.set_idle_minutes(minutes);
                 }
             }
             // "claude-dir:<path>"; an empty path is the default.
@@ -476,6 +535,7 @@ impl Settings {
         });
         let one_hour = host::prompt_cache_1h();
         let idle = host::idle_session_minutes();
+        let idle_at = idle_stop(idle, self.idle_custom);
         div()
             .size_full()
             .scroll_y()
@@ -526,7 +586,9 @@ impl Settings {
             .when(loaded(IDLE_COMPACT), |d| {
                 let props = props(&[("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
-                d.child(div().h(6.)).child(mount(panel, "idle-compact", props))
+                // As tall as its content: a mount fills its box, which here
+                // is the whole scrolling column.
+                d.child(div().h(6.)).child(mount(panel, "idle-compact", props).h_auto().flex_none())
             })
             .child(div().h(6.))
             .child(settings_heading("End idle sessions", hl == Some("idle-sessions")))
@@ -536,10 +598,41 @@ impl Settings {
                  go; the next message starts it again and picks up the conversation, after a few \
                  seconds' wait. Threads with background tasks, crons or loops keep theirs.",
             ))
-            .child(div().flex_row().gap(6.).children(IDLE_CHOICES.iter().map(|&(minutes, label)| {
-                choice(idle == minutes, action("idle-sessions", minutes)).flex_1().child(text(label).text_sm())
-            })))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(12.)
+                    .child(div().flex_1().child(dimmed_when(slider(IDLE_SLIDER, idle_at), idle_at == IDLE_CUSTOM)))
+                    .child(text(idle_label(idle, self.idle_custom)).w(90.).flex_none().text_sm().text_color("text"))
+                    .child(number_field(text_input(IDLE_INPUT, "never").max_lines(1), "minutes")),
+            )
             .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+    }
+
+    /// Save the idle-session timeout, and show it in its field.
+    fn set_idle_minutes(&mut self, minutes: u32) {
+        if minutes != host::idle_session_minutes() {
+            self.idle_error = host::set_idle_session_minutes(minutes).err();
+        }
+        fill_idle_input(host::idle_session_minutes());
+        self.idle_typed = None;
+    }
+
+    /// Apply what's typed in the idle-session field, if anything was.
+    fn apply_typed_idle(&mut self) {
+        let Some(typed) = self.idle_typed.take() else { return };
+        match parse_minutes(&typed) {
+            Some(minutes) => {
+                self.idle_custom = false;
+                self.set_idle_minutes(minutes);
+            }
+            None => {
+                self.idle_error = Some("Type a number of minutes, or leave it empty for never.".into());
+                // Still unapplied: try again on Enter.
+                self.idle_typed = Some(typed);
+            }
+        }
     }
 
     /// The typed folder (empty does nothing; the default has its own row).
@@ -681,6 +774,48 @@ fn match_score(query: &str, title: &str, more: &str) -> Option<i32> {
     Some(score)
 }
 
+/// The idle-session slider's stop for `minutes`: a preset's, after the
+/// custom stop; the custom stop for any other timeout, or when `custom` was
+/// picked.
+fn idle_stop(minutes: u32, custom: bool) -> u32 {
+    match IDLE_STOPS.iter().position(|(stop, _)| *stop == minutes) {
+        Some(ix) if !custom => u32::try_from(ix + 1).unwrap_or(IDLE_CUSTOM),
+        _ => IDLE_CUSTOM,
+    }
+}
+
+/// What the idle-session timeout reads as beside its slider: "Custom" while
+/// `custom` is picked and the timeout is still a preset.
+fn idle_label(minutes: u32, custom: bool) -> String {
+    match IDLE_STOPS.iter().find(|(stop, _)| *stop == minutes) {
+        Some(_) if custom => "Custom".to_owned(),
+        Some((_, label)) => (*label).to_owned(),
+        None if minutes == 1 => "1 minute".to_owned(),
+        None if minutes.is_multiple_of(60) && minutes > 60 => format!("{} hours", minutes / 60),
+        None => format!("{minutes} minutes"),
+    }
+}
+
+/// A slider faded while it's on "custom": the field sets the value, and the
+/// slider (parked at its end) says nothing about it. Hovering brings it
+/// partway back, as it still takes a press or a drag.
+fn dimmed_when(slider: El, custom: bool) -> El {
+    slider.when(custom, |d| d.opacity(0.35).hover(|s| s.opacity(0.7)))
+}
+
+/// Put the idle-session timeout in its field (empty: never).
+fn fill_idle_input(minutes: u32) {
+    let text = if minutes == 0 { String::new() } else { minutes.to_string() };
+    host::set_input_text(IDLE_INPUT, &text);
+}
+
+/// A typed number of minutes: empty (or 0) is never. Spaces, commas and
+/// underscores between digits are ignored. `None`: not a number.
+fn parse_minutes(typed: &str) -> Option<u32> {
+    let digits: String = typed.chars().filter(|c| !matches!(c, ' ' | ',' | '_')).collect();
+    if digits.is_empty() { Some(0) } else { digits.parse().ok() }
+}
+
 /// Whether plugin `id` is running (a mount of a panel it doesn't have draws
 /// an error box).
 fn loaded(id: &str) -> bool {
@@ -708,6 +843,18 @@ fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
 }
 
+/// A narrow field for a number, with its unit after it.
+fn number_field(input: El, unit: &str) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .child(field(input).w(90.))
+        // As wide for every unit, so the fields line up.
+        .child(text(unit).w(48.).text_xs().text_color("text-muted"))
+}
+
 fn field(input: El) -> El {
     div().px(10.).py(8.).rounded(8.).bg("surface").border_1().border_color("border-strong").text_sm().child(input)
 }
@@ -716,7 +863,36 @@ export_plugin!(Settings);
 
 #[cfg(test)]
 mod tests {
-    use super::{match_score, Sections};
+    use super::{IDLE_CUSTOM, IDLE_STOPS, Sections, idle_label, idle_stop, match_score, parse_minutes};
+
+    #[test]
+    fn idle_timeouts_map_to_slider_stops() {
+        for (ix, &(minutes, label)) in IDLE_STOPS.iter().enumerate() {
+            assert_eq!(idle_stop(minutes, false) as usize, ix + 1);
+            assert_eq!(idle_label(minutes, false), label);
+            // Custom picked: there, whatever the timeout.
+            assert_eq!(idle_stop(minutes, true), IDLE_CUSTOM);
+            assert_eq!(idle_label(minutes, true), "Custom");
+        }
+        // Any other timeout is a custom one.
+        assert_eq!(idle_stop(50, false), IDLE_CUSTOM);
+        assert_eq!(idle_stop(100_000, false), IDLE_CUSTOM);
+        assert_eq!(idle_label(180, false), "3 hours");
+        assert_eq!(idle_label(45, false), "45 minutes");
+        // A custom timeout reads as itself, picked or not.
+        assert_eq!(idle_label(45, true), "45 minutes");
+        assert_eq!(idle_label(1, false), "1 minute");
+    }
+
+    #[test]
+    fn typed_minutes() {
+        assert_eq!(parse_minutes("90"), Some(90));
+        assert_eq!(parse_minutes(" 1,440 "), Some(1440));
+        assert_eq!(parse_minutes(""), Some(0));
+        assert_eq!(parse_minutes("0"), Some(0));
+        assert_eq!(parse_minutes("1h"), None);
+        assert_eq!(parse_minutes("-5"), None);
+    }
     use hal_sdk::{ExtensionRef, SettingsItem, SettingsSection};
 
     fn section(panel: &str, items: usize) -> SettingsSection {

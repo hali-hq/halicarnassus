@@ -9,7 +9,7 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
-        wit::hal::plugin::host::{Host, WebviewInfo},
+        wit::hal::plugin::host::{Host, WebviewDialogInfo, WebviewDownload, WebviewInfo},
     },
 };
 use crate::{
@@ -213,6 +213,13 @@ impl Host for HostState {
             Some(ItemKind::User { meta, .. }) => meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             _ => Vec::new(),
         }
+    }
+
+    fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let thread = entity.read(cx);
+        thread.items[thread.item_index(item)?].at
     }
 
     fn models(&mut self) -> Vec<t::ModelInfo> {
@@ -702,6 +709,11 @@ impl Host for HostState {
         self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
     }
 
+    fn user_input_age(&mut self) -> Option<u64> {
+        let age = super::screen::user_input_age(self.app())?;
+        Some(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+    }
+
     fn focus_view(&mut self, view: u64) {
         self.effects.push(Effect::FocusView(view));
     }
@@ -720,6 +732,10 @@ impl Host for HostState {
 
     fn list_drops(&mut self, targets: Vec<(String, t::Axis)>) {
         self.effects.push(Effect::ListDrops(targets));
+    }
+
+    fn sliders(&mut self, sliders: Vec<(String, u32)>) {
+        self.effects.push(Effect::Sliders(sliders));
     }
 
     fn scoped_commands(&mut self) -> Vec<String> {
@@ -1107,8 +1123,51 @@ impl Host for HostState {
         #[cfg(not(target_os = "macos"))]
         let _ = handle;
     }
+    fn webview_dialog(&mut self, handle: u32) -> Option<WebviewDialogInfo> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::dialog(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let _ = handle;
+            None
+        };
+    }
+    fn webview_answer_dialog(&mut self, handle: u32, ok: bool, text: String) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::answer_dialog(&self.plugin_id, handle, ok, &text);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, ok, text);
+    }
+    fn webview_downloads(&mut self) -> Vec<WebviewDownload> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::downloads::list(&self.plugin_id);
+        #[cfg(not(target_os = "macos"))]
+        return Vec::new();
+    }
+    fn webview_download_cancel(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::cancel(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_reveal(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::reveal(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_forget(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::forget(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
+    }
+
+    fn scroll_to_node(&mut self, id: String) {
+        self.effects.push(Effect::ScrollToNode(id));
     }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)

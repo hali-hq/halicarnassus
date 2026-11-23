@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795444875,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch worktree-browser-improvements (39d03b5): a page that had the keyboard when something covered it (⌘K, Settings, a toast) takes it back once it's uncovered, if GPUI's focus came back to its view; not if focus moved on or a press landed elsewhere. src/ui/webview.rs (end_frame, regain_keyboard).",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795393767,
   "description": "A page loses the keyboard while it's covered (⌘K, Settings…); when the modal closes, GPUI focus returns to the browser view but the page stays unfocused, so typing needs a click. If the page had the keyboard before the cover, give it back (`end_frame` in `src/ui/webview.rs`).",
   "id": "T-ll2r",
@@ -8,7 +15,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Browser: give a page its keyboard back after a modal closes",
-  "updated": 1795393767
+  "updated": 1795444875
 }
