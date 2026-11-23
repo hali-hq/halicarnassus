@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "changes"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "composer"
 version = "0.1.0"
 dependencies = [
