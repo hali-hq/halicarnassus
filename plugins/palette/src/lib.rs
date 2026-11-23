@@ -64,6 +64,10 @@ enum Target {
     Thread(String),
     /// Something from the catalog: a panel, a terminal, an open file…
     Open(String),
+    /// A launcher (`<kind>:new`, "New terminal"): what a new pane can start.
+    /// With its plugin's command of the same title, Enter runs that command
+    /// (its keys show) and ⌘Enter places the launcher in a pane.
+    Launch { command: Option<String>, reference: String },
     Layout(String),
 }
 
@@ -75,7 +79,8 @@ impl Target {
         match self {
             Target::Command(id) => format!("command:{id}"),
             Target::Thread(id) => Ref::thread(id).as_string(),
-            Target::Open(reference) => reference.clone(),
+            Target::Open(reference) | Target::Launch { command: None, reference } => reference.clone(),
+            Target::Launch { command: Some(id), .. } => format!("command:{id}"),
             Target::Layout(id) => format!("layout:{id}"),
         }
     }
@@ -86,6 +91,7 @@ impl Target {
     fn pane_reference(&self) -> Option<String> {
         match self {
             Target::Thread(_) | Target::Open(_) => Some(self.key()),
+            Target::Launch { reference, .. } => Some(reference.clone()),
             Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
             Target::Command(_) | Target::Layout(_) => None,
         }
@@ -94,7 +100,7 @@ impl Target {
     /// Whether it opens in a pane (so ⌘Enter can choose which).
     fn opens_in_pane(&self) -> bool {
         match self {
-            Target::Thread(_) | Target::Open(_) => true,
+            Target::Thread(_) | Target::Open(_) | Target::Launch { .. } => true,
             Target::Command(id) => id == NEW_THREAD_COMMAND,
             Target::Layout(_) => false,
         }
@@ -105,7 +111,8 @@ impl Target {
         match self {
             Target::Command(id) => key.strip_prefix("command:") == Some(id.as_str()),
             Target::Thread(id) => key.strip_prefix("thread:") == Some(id.as_str()),
-            Target::Open(reference) => key == reference,
+            Target::Open(reference) | Target::Launch { command: None, reference } => key == reference,
+            Target::Launch { command: Some(id), .. } => key.strip_prefix("command:") == Some(id.as_str()),
             Target::Layout(id) => key.strip_prefix("layout:") == Some(id.as_str()),
         }
     }
@@ -220,13 +227,28 @@ impl Palette {
             if r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer") {
                 continue;
             }
-            // Launchers (`<kind>:new`, "New web page") are for new panes; here
-            // their plugins' commands ("New terminal") do the same, beside.
-            if r.id == "new" {
-                continue;
-            }
             let CatalogEntry { reference, title, icon, detail, status, .. } = item.entry;
             let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
+            // A launcher (`<kind>:new`, "New web page"): listed as itself, or
+            // as its plugin's command of the same title, which keeps its keys.
+            if r.id == "new" {
+                let prefix = format!("{}/", item.plugin);
+                let command = all.iter_mut().find(|e| {
+                    matches!(&e.target, Target::Command(id) if id.starts_with(&prefix)) && e.look.title == title
+                });
+                match command {
+                    Some(entry) => {
+                        let Target::Command(id) = &entry.target else { continue };
+                        entry.target = Target::Launch { command: Some(id.clone()), reference };
+                        entry.look.icon = icon;
+                    }
+                    None => {
+                        let target = Target::Launch { command: None, reference };
+                        all.push(Entry::new(target, title, detail.unwrap_or_default(), icon));
+                    }
+                }
+                continue;
+            }
             let mut entry = Entry::new(Target::Open(reference), format!("Open: {title}"), detail.unwrap_or_default(), icon);
             entry.look.status = status;
             all.push(entry);
@@ -368,8 +390,9 @@ impl Palette {
             return;
         }
         match target {
-            Target::Command(id) => host::run_command(id),
+            Target::Command(id) | Target::Launch { command: Some(id), .. } => host::run_command(id),
             Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
+            Target::Launch { command: None, reference } => host::open(reference, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
         }
     }

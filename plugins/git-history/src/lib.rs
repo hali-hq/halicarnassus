@@ -2,7 +2,8 @@
 //! commits as a graph on one side, and on the other the picked commit's
 //! message, the files it changed and the diff of the file picked there.
 //!
-//! *Git: Show history* (⌥⌘G) opens it for the thread you're in, and
+//! *Git history* (⌥⌘G, ⌘K, or a new pane's launcher `hal.git-history:new`)
+//! opens it for the thread you're in, and
 //! `hal call git-history open [folder] [commit]` for Claude. git does the
 //! work (see [`git`]), run as the user, so it needs the "process"
 //! capability. Commits load a page at a time as you near the end of the
@@ -26,6 +27,11 @@ use git::{Commit, Detail, DiffLine, FileChange, LineKind, Query, RefName};
 use graph::{Lanes, Row};
 
 const ID: &str = "hal.git-history";
+/// The launcher's id (`hal.git-history:new`): a new pane's picker and ⌘K
+/// list it; a pane asked to show it shows the history of the thread you're in.
+const LAUNCHER: &str = "new";
+/// Its title, the command's too, so ⌘K lists them as one row.
+const TITLE: &str = "Git history";
 const HISTORY: &str = "history";
 const SEARCH: &str = "search";
 /// The commit's info, a scrolling box (for `scroll_to_child`).
@@ -236,7 +242,11 @@ struct History {
     /// Shares of the list and the commit, and of the commit's info and diff.
     split: Vec<f32>,
     detail_split: Vec<f32>,
-    published: Vec<String>,
+    /// What the catalog lists now (`None` before the first publish).
+    published: Option<Vec<String>>,
+    /// Views asked to show the launcher: the repository each became ("" if
+    /// there was no thread to take one from).
+    launched: HashMap<u64, String>,
 }
 
 impl Plugin for History {
@@ -245,7 +255,7 @@ impl Plugin for History {
             .description("A repository's commits as a graph, with each commit's message, files and diffs")
             .panel(HISTORY, "Git history")
             .viewer(ID, HISTORY)
-            .command("open", "Git: Show history", Some("alt-cmd-g"))
+            .command("open", TITLE, Some("alt-cmd-g"))
             .capability("process")
             .skill(
                 "git-history",
@@ -277,6 +287,8 @@ impl Plugin for History {
             process::kill(&info.id);
             process::forget(&info.id);
         }
+        // The launcher, listed before any history is open.
+        self.publish();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -289,8 +301,14 @@ impl Plugin for History {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let Some(dir) = repo_of(view) else {
-            return message("Nothing to show.", Some("Open a history with Git: Show history (⌥⌘G)."));
+        if is_launcher(view) && !self.launched.contains_key(&view.id) {
+            self.launch(view.id);
+        }
+        let Some(dir) = self.repo_of(view) else {
+            return message(
+                "No thread to show the history of.",
+                Some("Git history shows the repository of the thread you're in: pick a thread, then open it again (⌥⌘G)."),
+            );
         };
         self.sync_keys();
         if self.focus_next {
@@ -326,7 +344,7 @@ impl Plugin for History {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view
-            && let Some(dir) = repo_of(view)
+            && let Some(dir) = self.repo_of(view)
         {
             self.view = Some((view.id, dir));
         }
@@ -345,10 +363,9 @@ impl Plugin for History {
                 self.run_pending();
             }
             UiEvent::Command(command) if command == "open" => {
-                let dir = host::active_thread().and_then(|t| host::thread_location(&t)).map(|l| l.checkout.unwrap_or(l.dir));
-                match dir {
+                match active_repo() {
                     Some(dir) => self.open(&dir, None),
-                    None => notify_info("No thread to show the history of", "Git: Show history shows the repository of the thread you're in."),
+                    None => notify_info("No thread to show the history of", "Git history shows the repository of the thread you're in."),
                 }
             }
             UiEvent::Action(action) => self.action(&action),
@@ -434,9 +451,15 @@ and the picked commit's message, files and diffs. With `commit` (a hash, full or
 that commit is picked and shown. Use it when the user asks to see the history or a commit; \
 it doesn't print anything back for you to read (use git for that).";
 
-/// The repository a view shows: its reference's id.
-fn repo_of(view: &ViewInfo) -> Option<String> {
-    Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)).filter(|d| !d.is_empty())
+/// Whether a view was asked to show the launcher.
+fn is_launcher(view: &ViewInfo) -> bool {
+    Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER))
+}
+
+/// The repository of the thread you're in: its checkout's top folder.
+fn active_repo() -> Option<String> {
+    let location = host::thread_location(&host::active_thread()?)?;
+    Some(location.checkout.unwrap_or(location.dir))
 }
 
 fn notify_info(title: &str, body: &str) {
@@ -459,6 +482,28 @@ fn notify_info(title: &str, body: &str) {
 // ---- Running git ------------------------------------------------------------------
 
 impl History {
+    /// The repository a view shows: its reference's id, or for the
+    /// launcher, the repository it became.
+    fn repo_of(&self, view: &ViewInfo) -> Option<String> {
+        if is_launcher(view) {
+            return self.launched.get(&view.id).filter(|d| !d.is_empty()).cloned();
+        }
+        Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)).filter(|d| !d.is_empty())
+    }
+
+    /// View `view` shows the launcher: have its pane show the history of
+    /// the thread you're in instead (once per view).
+    fn launch(&mut self, view: u64) {
+        let dir = active_repo().unwrap_or_default();
+        if !dir.is_empty() {
+            let launcher = Ref::new(ID, LAUNCHER).as_string();
+            let history = Ref::new(ID, dir.clone()).as_string();
+            host::call_plugin("hal.layouts", "show-instead", &[launcher, history]);
+            self.focus_next = true;
+        }
+        self.launched.insert(view, dir);
+    }
+
     fn kick(&mut self, ms: u32) {
         if !self.timer {
             self.timer = true;
@@ -693,6 +738,8 @@ impl History {
 
     /// Stop following repositories no pane shows any more.
     fn forget_closed(&mut self) {
+        let views = host::views();
+        self.launched.retain(|id, _| views.iter().any(|v| v.id == *id));
         let offscreen = host::offscreen();
         let before = self.repos.len();
         self.repos.retain(|dir, repo| {
@@ -708,22 +755,29 @@ impl History {
     fn publish(&mut self) {
         let mut dirs: Vec<String> = self.repos.keys().cloned().collect();
         dirs.sort();
-        if dirs == self.published {
+        if self.published.as_ref() == Some(&dirs) {
             return;
         }
-        let entries: Vec<CatalogEntry> = dirs
-            .iter()
-            .map(|dir| CatalogEntry {
+        let launcher = CatalogEntry {
+            reference: Ref::new(ID, LAUNCHER).as_string(),
+            title: TITLE.into(),
+            icon: Some("git-branch".into()),
+            detail: Some("The repository of the thread you're in".into()),
+            busy: false,
+            status: None,
+        };
+        let entries: Vec<CatalogEntry> = std::iter::once(launcher)
+            .chain(dirs.iter().map(|dir| CatalogEntry {
                 reference: Ref::new(ID, dir.clone()).as_string(),
                 title: format!("History · {}", file_name(dir)),
                 icon: Some("git-branch".into()),
                 detail: Some(dir.clone()),
                 busy: false,
                 status: None,
-            })
+            }))
             .collect();
         host::publish_catalog(&entries);
-        self.published = dirs;
+        self.published = Some(dirs);
     }
 }
 
