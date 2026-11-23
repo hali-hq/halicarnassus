@@ -283,7 +283,24 @@ impl Conversation {
     fn transcript(&mut self, thread: &str) -> El {
         let items = host::thread_items(thread);
         if items.is_empty() {
-            return empty_state(host::thread(thread));
+            let info = host::thread(thread);
+            // Its first message waits for the thread's worktree (and the
+            // title that names it): show it as sent; it joins the transcript
+            // once the turn starts. The composer leaves it out of its queue.
+            // (As the composer's `is_starting`.)
+            let starting = info.as_ref().filter(|i| i.session_id.is_none() && i.status != ThreadStatus::Running);
+            if let Some(first) = starting.and_then(|i| i.outbox.first()) {
+                let sender = host::outgoing_sender(thread, first.id);
+                // Not an item yet: no id for its links to look up.
+                let message = user_message(thread, u64::MAX, first.text.clone(), &[], sender.as_ref());
+                return div()
+                    .size_full()
+                    .flex_row()
+                    .justify_center()
+                    .px(24.)
+                    .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(message));
+            }
+            return empty_state(info);
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         let mut keys: Vec<String> =
