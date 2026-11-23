@@ -112,6 +112,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "settings"
 version = "0.1.0"
 dependencies = [

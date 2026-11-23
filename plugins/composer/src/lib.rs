@@ -663,6 +663,18 @@ impl Composer {
                     st.hovered_attachment = None;
                 }
             }
+            // "preview-attachment:<ix>:<thread>": the draft's images full
+            // size, from that one, in the preview plugin.
+            "preview-attachment" => {
+                if let Some((ix, thread)) = arg.split_once(':')
+                    && let Some(st) = self.threads.get(thread)
+                    && !st.attachments.is_empty()
+                {
+                    let args: Vec<String> =
+                        std::iter::once(ix.to_owned()).chain(st.attachments.iter().map(|a| a.path.clone())).collect();
+                    host::call_plugin("hal.preview", "show-at", &args);
+                }
+            }
             "hover-attachment" => {
                 // "hover-attachment:<ix>:<thread>:in|out"
                 let Some((rest, edge)) = arg.rsplit_once(':') else { return };
@@ -1824,6 +1836,8 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
             .border_1()
             .border_color("border-strong")
             .tooltip(att.name.clone())
+            .cursor_pointer()
+            .on_click(format!("preview-attachment:{i}:{thread}"))
             .on_hover(format!("hover-attachment:{i}:{thread}"))
             .child(image(att.path.clone()).size_full().object_cover())
             .when(hovered, |d| {

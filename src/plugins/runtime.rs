@@ -105,6 +105,8 @@ pub enum Effect {
     RequestRender,
     SetTimer(u32, String),
     OpenModal(String, String),
+    /// `open-fullscreen`: (panel, props).
+    OpenFullscreen(String, String),
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),

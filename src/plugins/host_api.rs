@@ -572,6 +572,9 @@ impl Host for HostState {
     fn open_modal(&mut self, panel: String, props: String) {
         self.effects.push(Effect::OpenModal(panel, props));
     }
+    fn open_fullscreen(&mut self, panel: String, props: String) {
+        self.effects.push(Effect::OpenFullscreen(panel, props));
+    }
     fn close_modal(&mut self) {
         self.effects.push(Effect::CloseModal);
     }

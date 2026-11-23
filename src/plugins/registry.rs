@@ -1321,6 +1321,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 .detach();
             }
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
+            Effect::OpenFullscreen(panel, props) => super::root::open_fullscreen(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
             Effect::Notify(id, name, spec) => super::notifications::notify(id, plugin_id, &name, spec, cx),

@@ -21,14 +21,29 @@ use crate::{
     ui::{spinner, theme},
 };
 
-/// A panel shown over everything (`open-modal`).
+/// A panel shown over everything (`open-modal`, `open-fullscreen`).
 #[derive(Default)]
-struct Modal(Option<(String, String)>);
+struct Modal(Option<Opened>);
 
 impl Global for Modal {}
 
+/// What the modal layer shows.
+#[derive(Clone, PartialEq)]
+struct Opened {
+    /// "<plugin-id>/<panel>".
+    panel: String,
+    props: String,
+    /// The whole window, with no frame (`open-fullscreen`).
+    fullscreen: bool,
+}
+
 pub fn open_modal(panel: String, props: String, cx: &mut App) {
-    cx.set_global(Modal(Some((panel, props))));
+    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: false })));
+}
+
+/// `open_modal`, filling the window with no frame: the panel draws it all.
+pub fn open_fullscreen(panel: String, props: String, cx: &mut App) {
+    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: true })));
 }
 
 pub fn close_modal(cx: &mut App) {
@@ -39,7 +54,7 @@ pub fn close_modal(cx: &mut App) {
 
 /// The panel open in the modal layer, if any.
 pub fn modal_panel(cx: &App) -> Option<String> {
-    cx.try_global::<Modal>()?.0.as_ref().map(|(panel, _)| panel.clone())
+    cx.try_global::<Modal>()?.0.as_ref().map(|opened| opened.panel.clone())
 }
 
 pub fn modal_open(cx: &App) -> bool {
@@ -48,7 +63,7 @@ pub fn modal_open(cx: &App) -> bool {
 
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
-    modal: Option<(String, String, Entity<PluginView>)>,
+    modal: Option<(Opened, Entity<PluginView>)>,
     /// The modifier hint showing (`set-modifier-hint`): panel, props, view.
     hint: Option<(String, String, Entity<PluginView>)>,
     /// The panel drawing notifications' toasts (`set-toast-panel`), and its view.
@@ -77,7 +92,8 @@ impl Root {
         self.layout
             .iter()
             .map(|(_, v)| v.clone())
-            .chain(self.modal.iter().chain(&self.hint).map(|(_, _, v)| v.clone()))
+            .chain(self.modal.iter().map(|(_, v)| v.clone()))
+            .chain(self.hint.iter().map(|(_, _, v)| v.clone()))
             .chain(self.toasts.iter().map(|(_, v)| v.clone()))
             .collect()
     }
@@ -140,20 +156,20 @@ impl Root {
             .global::<Modal>()
             .0
             .clone()
-            .filter(|(panel, _)| registry::has_surface(panel, cx));
-        let current = self.modal.as_ref().map(|(p, props, _)| (p.clone(), props.clone()));
-        if current != modal {
-            self.modal = modal.and_then(|(panel, props)| {
-                let (plugin, surface) = registry::split_qualified(&panel)?;
+            .filter(|opened| registry::has_surface(&opened.panel, cx));
+        if self.modal.as_ref().map(|(opened, _)| opened) != modal.as_ref() {
+            self.modal = modal.and_then(|opened| {
+                let (plugin, surface) = registry::split_qualified(&opened.panel)?;
                 let (plugin, surface, view_props) =
-                    (plugin.to_owned(), surface.to_owned(), props.clone());
-                let compact = registry::window_of(&panel, cx) == Some(t::WindowSize::Compact);
+                    (plugin.to_owned(), surface.to_owned(), opened.props.clone());
+                let compact = !opened.fullscreen
+                    && registry::window_of(&opened.panel, cx) == Some(t::WindowSize::Compact);
                 let view = cx.new(|cx| {
                     let mut view = PluginView::new(plugin, surface, Mount::top("modal", view_props), cx);
                     view.fit_height = compact;
                     view
                 });
-                Some((panel, props, view))
+                Some((opened, view))
             });
         }
         let hint = cx.global::<hint::ModifierHint>().shown().cloned();
@@ -742,7 +758,7 @@ impl Render for Root {
             .children(drag_strip)
             .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))
             .children(quit::notice(cx).map(quit_notice))
-            .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
+            .children(self.modal.as_ref().map(|(opened, view)| modal_layer(opened, view, viewport, cx)))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
             .children(
@@ -751,24 +767,29 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
-            .child(webview_sweep(self.hint.is_some(), cx))
+            .child(webview_sweep(self.hint.is_some(), self.modal.as_ref().map(|(_, v)| v.read(cx).id()), cx))
     }
 }
 
 /// Painted after everything else: web pages go where their nodes were drawn
 /// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
 /// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
-/// the modifier hint (`hint`), something being dragged.
-fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
+/// the modifier hint (`hint`), something being dragged. A page the modal's
+/// own view (`modal`) shows is over the modal, so only the rest covers it.
+fn webview_sweep(hint: bool, modal: Option<u64>, cx: &App) -> AnyElement {
     #[cfg(target_os = "macos")]
     {
-        let covered = hint
+        let over_all = hint
             || cx.has_active_drag()
-            || modal_open(cx)
             || !cx.global::<PendingApprovals>().0.is_empty()
             || crate::ui::backdrop::legend_shown();
+        let cover = match modal {
+            _ if over_all => crate::ui::webview::Cover::All,
+            Some(view) => crate::ui::webview::Cover::AllBut(view),
+            None => crate::ui::webview::Cover::None,
+        };
         deferred(
-            gpui::canvas(|_, _, _| (), move |_, (), window, cx| crate::ui::webview::end_frame(window, covered, cx))
+            gpui::canvas(|_, _, _| (), move |_, (), window, cx| crate::ui::webview::end_frame(window, cover, cx))
                 .absolute()
                 .size_0(),
         )
@@ -777,7 +798,7 @@ fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (hint, cx);
+        let _ = (hint, modal, cx);
         div().into_any_element()
     }
 }
@@ -841,13 +862,15 @@ fn quit_notice(text: String) -> AnyElement {
 
 /// The modal layer: the app dimmed, and the open panel over it. A panel
 /// declared as a window gets a frame for its size; any other draws its own
-/// card in a 640 px column. A click outside closes it.
-fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>, cx: &App) -> AnyElement {
+/// card in a 640 px column. A click outside closes it. Opened fullscreen, the
+/// panel fills the window over the app dimmed nearly to black, with no frame
+/// (so there's no outside: the panel handles clicks on its background).
+fn modal_layer(opened: &Opened, view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>, cx: &App) -> AnyElement {
     let surface = cx
         .global::<PluginRegistry>()
         .surfaces_with(cx.global::<super::config::UiConfig>())
         .into_iter()
-        .find(|s| s.id == panel);
+        .find(|s| s.id == opened.panel);
     let card = |d: gpui::Stateful<gpui::Div>| {
         d.rounded(px(14.))
             .bg(theme::surface_raised())
@@ -862,6 +885,7 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
         .flex_col()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
     let (frame, top) = match surface.as_ref().and_then(|s| s.window) {
+        _ if opened.fullscreen => (frame.w(viewport.width).h(viewport.height).child(view.clone()), px(0.)),
         None => (frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()), viewport.height * 0.14),
         Some(t::WindowSize::Compact) => {
             (card(frame.w(px(640.)).max_h(viewport.height * 0.7)).child(view.clone()), viewport.height * 0.14)
@@ -908,7 +932,7 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
             .w(viewport.width)
             .h(viewport.height)
             .occlude()
-            .bg(gpui::rgba(0x00000066))
+            .bg(gpui::rgba(if opened.fullscreen { 0x000000e0 } else { 0x00000066 }))
             .flex()
             .justify_center()
             // Not stretched to the layer's height: a compact window fits its content.

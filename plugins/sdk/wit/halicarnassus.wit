@@ -1715,6 +1715,12 @@ interface host {
     /// (`surface-info.window`); `open(panel:…)` does the same without props.
     /// Any other panel draws its own card, 640 px wide.
     open-modal: func(panel: string, props: string);
+    /// `open-modal`, but the panel fills the whole window, over the app
+    /// dimmed nearly to black, with no frame: it draws everything there,
+    /// and a click anywhere is the panel's (handle one on your background
+    /// to close). Esc and `close-modal` close it, as any modal. For
+    /// previews of images, video and the like.
+    open-fullscreen: func(panel: string, props: string);
     close-modal: func();
     /// Show your panel `panel` (unqualified) at the bottom of the window
     /// while the user holds modifier keys and nothing else, e.g. to list the
@@ -2200,7 +2206,8 @@ interface host {
     /// clipped to it, whenever the node is drawn; `none` stops. The page is a
     /// native view above the window's drawing: nothing of yours draws over
     /// it, and while a window (⌘K, Settings…) is open over the app it's
-    /// hidden. A page shows in one place at a time.
+    /// hidden, unless the window's own panel shows it. A page shows in one
+    /// place at a time.
     webview-show: func(id: string, handle: option<u32>);
     /// Load `url` in the page (an address, or a search: see the browser
     /// plugin for turning typed text into one).

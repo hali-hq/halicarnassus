@@ -480,7 +480,7 @@ can show web pages, drawn by the system's WebKit:
   `id`), sized and clipped to it whenever the node is drawn. Call `webview_show` only when the
   pairing changes: each call re-renders. It's a native view above everything you draw, so
   nothing of yours can overlap it (no menus over it); while a window (⌘K, Settings) is open
-  it's hidden and a snapshot shows instead.
+  it's hidden and a snapshot shows instead, unless that window's own panel shows it.
 - When the page's address, title or loading changes you get `UiEvent::Action(on_change)` with
   no view: read `host::webview_state(handle)` (url, title, loading, progress, back/forward,
   error, focused, zoom). `None` means it's gone (the app restarted): open it again.
@@ -609,7 +609,12 @@ Rules:
   content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;
   don't draw your own card. `host::open("panel:<plugin-id>/<name>")` shows it, ⌘K lists it,
   Esc or a click outside closes it (`host::close_modal()` from code); pass props with
-  `host::open_modal(panel, props)`.
+  `host::open_modal(panel, props)`. `host::open_fullscreen(panel, props)` instead gives the
+  panel the whole window over the app dimmed nearly to black, with no frame (it draws
+  everything, and handles clicks on its background itself); Esc still closes it.
+- To show a file full size (images, video, audio, PDFs), don't build a viewer: call
+  `host::call_plugin("hal.preview", "show-at", &[index, path, path, …])` (or `"show"` with just
+  the paths), which ← and → step through. `hal.preview` is the example of `open_fullscreen`.
 - A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
