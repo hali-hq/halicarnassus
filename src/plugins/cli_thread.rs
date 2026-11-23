@@ -13,7 +13,7 @@ use gpui::{App, AsyncApp, Entity};
 use super::cli::{Progress, Reply, fail, ok};
 use crate::{
     app_state,
-    claude::PermissionMode,
+    agent::PermissionMode,
     git,
     store,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},

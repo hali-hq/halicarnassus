@@ -42,9 +42,12 @@ emit no `Task`, `PeerMessage` or cache usage, and the UI already copes with thei
 
 The contract may only grow by adding things (no new record fields or variant cases), so:
 
-- **Events and commands are JSON**, with their types in a new crate, `plugins/agent-protocol`
-  (serde only). The host and the SDK both depend on it, so they can't drift apart, and new
-  event kinds can be added later without breaking plugins. Unknown event kinds are ignored.
+- **Events and commands are JSON.** Their types are in the host's `src/agent/protocol.rs`
+  (serde), with tests that pin the JSON form down. The SDK can't share them: it deliberately
+  has no dependencies, serde included, so plugins build anywhere. Instead, phase 2 mirrors
+  them in `sdk::agent` on top of the SDK's own `json` module, and a test checks that both read
+  the same sample JSON. New event kinds can be added later without breaking plugins. Unknown
+  event kinds are ignored.
 - **A plugin declares itself a provider** with the capability `agent-provider` (an existing
   manifest field). The host then calls `call("agent.describe")` for its name, icon and CLI
   status.
@@ -111,7 +114,7 @@ The contract may only grow by adding things (no new record fields or variant cas
 
 ## Phases
 
-1. **Host-side agent session (refactor, no behavior change).** Add `agent-protocol`. `Thread`
+1. **Host-side agent session (refactor, no behavior change).** Add `src/agent/`. `Thread`
    talks to `AgentSession`, with the native Claude engine behind it. Rename `ClaudeEvent` →
    `AgentEvent`, add `provider` to the snapshot. Tests stay green, and Claude threads behave
    as before.

@@ -41,7 +41,7 @@ use gpui::{App, AsyncApp, WindowHandle};
 
 use crate::{
     app_state,
-    claude::PermissionMode,
+    agent::PermissionMode,
     plugins::{self, root::Root},
 };
 

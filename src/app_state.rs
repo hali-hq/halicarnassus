@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::{
-    claude::PermissionMode,
+    agent::PermissionMode,
     git,
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
     thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},

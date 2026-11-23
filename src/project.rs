@@ -11,7 +11,8 @@ use std::{
 use gpui::{App, AppContext as _, BorrowAppContext as _, Global};
 
 use crate::{
-    claude::{CommandInfo, session},
+    agent::CommandInfo,
+    claude::session,
     thread::ModelCatalog,
 };
 

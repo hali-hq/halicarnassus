@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{claude::TaskEvent, store};
+use crate::{agent::TaskEvent, store};
 
 /// Ended tasks kept per thread, newest last; older ones are dropped.
 const KEEP_ENDED: usize = 50;
@@ -178,7 +178,7 @@ impl Tasks {
                 }
                 task.background |= background;
             }),
-            TaskEvent::Background(running) => {
+            TaskEvent::Background { tasks: running } => {
                 let mut changed = false;
                 for brief in &running {
                     changed |= self.update(&brief.id, &brief.kind, &brief.description, |task| {
@@ -297,7 +297,7 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude::protocol::TaskBrief;
+    use crate::agent::protocol::TaskBrief;
 
     fn started(id: &str) -> TaskEvent {
         TaskEvent::Started {
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn follows_a_background_command_to_its_end() {
         let mut tasks = Tasks::default();
-        assert!(tasks.apply(TaskEvent::Background(vec![brief("b1")])));
+        assert!(tasks.apply(TaskEvent::Background { tasks: vec![brief("b1")] }));
         assert!(tasks.apply(started("b1")));
         assert_eq!(tasks.running_in_background(), 1);
         let task = tasks.get("b1").unwrap();
@@ -338,7 +338,7 @@ mod tests {
             output_file: None,
             summary: Some("Sleep then echo".into()),
         });
-        assert!(!tasks.apply(TaskEvent::Background(Vec::new())));
+        assert!(!tasks.apply(TaskEvent::Background { tasks: Vec::new() }));
         let task = tasks.get("b1").unwrap();
         assert_eq!(task.status, TaskStatus::Stopped);
         assert!(task.ended_at.is_some());
@@ -363,7 +363,7 @@ mod tests {
         let mut tasks = Tasks::default();
         tasks.apply(started("b1"));
         tasks.apply(started("b2"));
-        tasks.apply(TaskEvent::Background(vec![brief("b2")]));
+        tasks.apply(TaskEvent::Background { tasks: vec![brief("b2")] });
         assert_eq!(tasks.get("b1").unwrap().status, TaskStatus::Completed);
         assert!(tasks.get("b2").unwrap().is_running());
         // Its notification comes after and says how it ended.
@@ -389,7 +389,7 @@ mod tests {
         });
         assert_eq!(tasks.running_in_background(), 0);
         // ctrl-b, or `background_tasks`: it moves to the background.
-        tasks.apply(TaskEvent::Background(vec![brief("a1")]));
+        tasks.apply(TaskEvent::Background { tasks: vec![brief("a1")] });
         assert_eq!(tasks.running_in_background(), 1);
     }
 

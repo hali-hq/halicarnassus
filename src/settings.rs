@@ -25,7 +25,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_thread_mode: Option<crate::claude::PermissionMode>,
+    pub new_thread_mode: Option<crate::agent::PermissionMode>,
 }
 
 fn yes() -> bool {

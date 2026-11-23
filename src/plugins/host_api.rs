@@ -15,7 +15,7 @@ use super::{
 use crate::{
     app_state,
     attachments::{self, Attachment},
-    claude::{ContextKind, PermissionMode},
+    agent::{ContextKind, PermissionMode},
     git,
     project,
     thread::{
@@ -1093,7 +1093,7 @@ impl HostState {
 
 // ---- Conversions ---------------------------------------------------------------------
 
-fn slash_command(c: &crate::claude::CommandInfo) -> t::SlashCommand {
+fn slash_command(c: &crate::agent::CommandInfo) -> t::SlashCommand {
     t::SlashCommand {
         name: c.name.clone(),
         description: c.description.clone(),
