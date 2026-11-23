@@ -81,6 +81,10 @@ pub struct BackgroundTask {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TaskProgress>,
+    /// A subagent's report, as it handed it back (background ones; a
+    /// foreground one's is its tool call's result).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 impl BackgroundTask {
@@ -98,6 +102,7 @@ impl BackgroundTask {
             output_file: None,
             summary: None,
             progress: None,
+            report: None,
         }
     }
 
@@ -238,6 +243,13 @@ impl Tasks {
         };
         self.trim();
         changed
+    }
+
+    /// A subagent handed its report back. Whether it was one of ours.
+    pub fn handback(&mut self, task: &str, report: &str) -> bool {
+        let Some(task) = self.0.iter_mut().find(|t| t.id == task) else { return false };
+        task.report = Some(report.to_owned());
+        true
     }
 
     /// A tool call's result came in: a task it started says there where its

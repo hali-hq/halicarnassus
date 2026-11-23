@@ -1,0 +1,12 @@
+[package]
+name = "agents"
+description = "A thread's subagents: what each is doing or did, in the conversation's drawer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

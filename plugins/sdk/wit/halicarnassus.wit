@@ -1404,6 +1404,10 @@ interface host {
     /// running ones and the last 50 that ended. Background ones are the
     /// ones with `background`.
     thread-tasks: func(thread: string) -> list<background-task>;
+    /// A subagent task's report, once it handed it back: what a background
+    /// agent found (a foreground one's is its tool call's result). The text
+    /// is the subagent's own words, not the user's.
+    task-report: func(thread: string, task: string) -> option<string>;
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
