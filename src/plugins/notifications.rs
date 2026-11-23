@@ -6,6 +6,7 @@
 
 use std::{
     collections::VecDeque,
+    fmt::Write as _,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -20,6 +21,13 @@ const MAX_KEPT: usize = 100;
 /// How many notifications one sender may send in [`RATE_WINDOW`].
 const RATE_LIMIT: usize = 20;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// The longest title, body, key or kind kept (in chars), and the most
+/// actions: senders are untrusted, and every toast render copies the list.
+const MAX_TITLE: usize = 300;
+const MAX_BODY: usize = 4000;
+const MAX_KEY: usize = 200;
+const MAX_ACTIONS: usize = 5;
 
 /// The source of `hal notify`'s notifications.
 pub const HAL: &str = "hal";
@@ -54,21 +62,35 @@ impl Notifications {
 
     /// Add `spec` from `source` as notification `id`, replacing the
     /// source's notification with the same key.
-    fn add(&mut self, id: u64, source: &str, source_name: &str, spec: t::NotificationSpec, quiet: bool) {
-        if !spec.key.is_empty() {
-            self.items.retain(|n| !(n.source == source && n.key == spec.key));
+    fn add(
+        &mut self,
+        id: u64,
+        source: &str,
+        source_name: &str,
+        spec: t::NotificationSpec,
+        quiet: bool,
+    ) {
+        // Cut the same way `withdraw` cuts it, so they still match.
+        let key = clip(&spec.key, MAX_KEY);
+        if !key.is_empty() {
+            self.items.retain(|n| !(n.source == source && n.key == key));
+        }
+        let mut actions = spec.actions;
+        actions.truncate(MAX_ACTIONS);
+        for action in &mut actions {
+            action.label = clip(&action.label, MAX_KEY);
         }
         self.items.push(t::Notification {
             id,
             source: source.to_owned(),
             source_name: source_name.to_owned(),
-            key: spec.key,
-            kind: spec.kind,
+            key,
+            kind: clip(&spec.kind, MAX_KEY),
             level: spec.level,
-            title: spec.title,
-            body: spec.body,
+            title: clip(&spec.title, MAX_TITLE),
+            body: spec.body.map(|b| clip(&b, MAX_BODY)),
             open: spec.open,
-            actions: spec.actions,
+            actions,
             sticky: spec.sticky,
             at: now_ms(),
             quiet,
@@ -81,6 +103,7 @@ impl Notifications {
 
     /// Remove `source`'s notification with `key`; whether there was one.
     fn withdraw(&mut self, source: &str, key: &str) -> bool {
+        let key = clip(key, MAX_KEY);
         let before = self.items.len();
         self.items.retain(|n| !(n.source == source && n.key == key));
         self.items.len() != before
@@ -102,7 +125,11 @@ pub struct RateLimit(VecDeque<Instant>);
 impl RateLimit {
     /// Count a notification sent now, unless too many went out lately.
     pub fn admit(&mut self, now: Instant) -> Result<(), String> {
-        while self.0.front().is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW) {
+        while self
+            .0
+            .front()
+            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
+        {
             self.0.pop_front();
         }
         if self.0.len() >= RATE_LIMIT {
@@ -132,7 +159,9 @@ pub fn next_id() -> u64 {
 
 /// `hal notify`: like a plugin's `notify`, from the "hal" source.
 pub fn notify_from_hal(spec: t::NotificationSpec, cx: &mut App) -> Result<u64, String> {
-    cx.default_global::<HalRateLimit>().0.admit(Instant::now())?;
+    cx.default_global::<HalRateLimit>()
+        .0
+        .admit(Instant::now())?;
     let id = next_id();
     notify(id, HAL, HAL, spec, cx);
     Ok(id)
@@ -196,7 +225,9 @@ fn open(reference: String, from: &str, cx: &mut App) {
 /// using `plugin`'s). The latest plugin to ask wins.
 pub fn set_toast_panel(plugin: &str, panel: Option<String>, cx: &mut App) {
     match panel {
-        Some(panel) => cx.default_global::<Notifications>().toast_panel = Some(format!("{plugin}/{panel}")),
+        Some(panel) => {
+            cx.default_global::<Notifications>().toast_panel = Some(format!("{plugin}/{panel}"))
+        }
         None => forget(plugin, cx),
     }
 }
@@ -232,6 +263,14 @@ fn looking_at(reference: &str, cx: &App) -> bool {
             .is_some_and(|s| s.views.iter().any(|v| v.reference == reference))
 }
 
+/// At most `max` chars of `text`.
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text.get(..end).unwrap_or(text).to_owned(),
+        None => text.to_owned(),
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -250,9 +289,15 @@ pub fn describe(cx: &App) -> String {
         .items
         .iter()
         .map(|n| {
-            let mut line = format!("{}  {}  {}  {}", n.id, level_name(n.level), n.source, n.title);
+            let mut line = format!(
+                "{}  {}  {}  {}",
+                n.id,
+                level_name(n.level),
+                n.source,
+                n.title
+            );
             if let Some(body) = &n.body {
-                line.push_str(&format!(" — {body}"));
+                let _ = write!(line, " — {body}");
             }
             let mut tags = Vec::new();
             if !n.kind.is_empty() {
@@ -271,7 +316,7 @@ pub fn describe(cx: &App) -> String {
                 tags.push("quiet".into());
             }
             if !tags.is_empty() {
-                line.push_str(&format!("  [{}]", tags.join(", ")));
+                let _ = write!(line, "  [{}]", tags.join(", "));
             }
             line
         })
@@ -327,7 +372,10 @@ mod tests {
         n.add(3, "a", "A", spec("", "no key"), false);
         n.add(4, "a", "A", spec("", "no key again"), false);
         n.add(5, "a", "A", spec("k", "second"), false);
-        assert_eq!(titles(&n), ["other source", "no key", "no key again", "second"]);
+        assert_eq!(
+            titles(&n),
+            ["other source", "no key", "no key again", "second"]
+        );
         assert_eq!(n.items.last().map(|n| n.id), Some(5));
     }
 
@@ -349,6 +397,21 @@ mod tests {
         }
         assert_eq!(n.items.len(), MAX_KEPT);
         assert_eq!(n.items.first().map(|n| n.title.as_str()), Some("5"));
+    }
+
+    #[test]
+    fn long_text_from_a_sender_is_cut() {
+        let mut n = Notifications::default();
+        let mut long = spec("", &"é".repeat(MAX_TITLE + 10));
+        long.actions = (0..9)
+            .map(|i| t::NotificationAction {
+                id: i.to_string(),
+                label: "x".into(),
+            })
+            .collect();
+        n.add(1, "a", "A", long, false);
+        assert_eq!(n.items[0].title.chars().count(), MAX_TITLE);
+        assert_eq!(n.items[0].actions.len(), MAX_ACTIONS);
     }
 
     #[test]

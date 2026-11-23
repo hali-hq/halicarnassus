@@ -102,20 +102,17 @@ impl Notifications {
             .on_hover("stack")
             .when(hidden > 0, |d| {
                 d.child(
-                    div()
-                        .flex_row()
-                        .justify_end()
-                        .child(
-                            text(format!("{hidden} more"))
-                                .text_xs()
-                                .text_color("text-faint")
-                                .px(8.)
-                                .py(2.)
-                                .rounded_full()
-                                .bg("surface-raised")
-                                .border_1()
-                                .border_color("border"),
-                        ),
+                    div().flex_row().justify_end().child(
+                        text(format!("{hidden} more"))
+                            .text_xs()
+                            .text_color("text-faint")
+                            .px(8.)
+                            .py(2.)
+                            .rounded_full()
+                            .bg("surface-raised")
+                            .border_1()
+                            .border_color("border"),
+                    ),
                 )
             })
             .children(shown.map(|n| toast(&n)))
@@ -124,7 +121,11 @@ impl Notifications {
 
 /// Whether a notification's toast fades on its own.
 fn fades(n: &Notification) -> bool {
-    !n.sticky && matches!(n.level, NotificationLevel::Info | NotificationLevel::Success)
+    !n.sticky
+        && matches!(
+            n.level,
+            NotificationLevel::Info | NotificationLevel::Success
+        )
 }
 
 fn level_look(level: NotificationLevel) -> (&'static str, &'static str) {
@@ -141,7 +142,7 @@ fn toast(n: &Notification) -> El {
     let from = (n.source != ID).then(|| n.source_name.clone());
     let body = n.body.as_deref().map(|b| clip(b, MAX_BODY));
     div()
-        .id(&format!("toast-{}", n.id))
+        .id(format!("toast-{}", n.id))
         .w_full()
         .flex_row()
         .items_start()
@@ -166,16 +167,19 @@ fn toast(n: &Notification) -> El {
                 .flex_col()
                 .gap(2.)
                 .child(text(n.title.clone()).text_sm().semibold().truncate())
-                .when_some(body, |d, body| d.child(text(body).text_xs().text_color("text-muted")))
-                .when_some(from, |d, from| d.child(text(from).text_xs().text_color("text-faint")))
+                .when_some(body, |d, body| {
+                    d.child(text(body).text_xs().text_color("text-muted"))
+                })
+                .when_some(from, |d, from| {
+                    d.child(text(from).text_xs().text_color("text-faint"))
+                })
                 .when(!n.actions.is_empty(), |d| {
-                    d.child(
-                        div().flex_row().flex_wrap().gap(6.).pt(6.).children(
-                            n.actions
-                                .iter()
-                                .map(|a| button(a.label.clone()).on_click(action("act", format!("{}:{}", n.id, a.id)))),
-                        ),
-                    )
+                    d.child(div().flex_row().flex_wrap().gap(6.).pt(6.).children(
+                        n.actions.iter().map(|a| {
+                            button(a.label.clone())
+                                .on_click(action("act", format!("{}:{}", n.id, a.id)))
+                        }),
+                    ))
                 }),
         )
         .child(
@@ -189,7 +193,7 @@ fn toast(n: &Notification) -> El {
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
     match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or(text).trim_end()),
         None => text.to_owned(),
     }
 }
@@ -211,8 +215,8 @@ fn thread_title(thread: &str) -> String {
         .unwrap_or_else(|| "A thread".into())
 }
 
-fn send(spec: NotificationSpec) {
-    if let Err(err) = host::notify(&spec) {
+fn send(spec: &NotificationSpec) {
+    if let Err(err) = host::notify(spec) {
         host::log(&format!("couldn't notify “{}”: {err}", spec.title));
     }
 }
@@ -224,13 +228,17 @@ fn needs_input(thread: &str, item: u64, question: bool) {
         _ => None,
     };
     let body = match (&tool, question) {
-        (Some(tool), true) => first_question(&tool.input).unwrap_or_else(|| "Claude has a question.".into()),
+        (Some(tool), true) => {
+            first_question(&tool.input).unwrap_or_else(|| "Claude has a question.".into())
+        }
         (_, true) => "Claude has a question.".into(),
-        (Some(tool), false) if !tool.summary.is_empty() => format!("Allow {}: {}?", tool.name, tool.summary),
+        (Some(tool), false) if !tool.summary.is_empty() => {
+            format!("Allow {}: {}?", tool.name, tool.summary)
+        }
         (Some(tool), false) => format!("Allow {}?", tool.name),
         (None, false) => "Claude asks to use a tool.".into(),
     };
-    send(NotificationSpec {
+    send(&NotificationSpec {
         key: needs_input_key(thread),
         kind: "thread.needs-input".into(),
         level: NotificationLevel::Warning,
@@ -252,7 +260,9 @@ fn first_question(input: &str) -> Option<String> {
 /// A turn of `thread` ended: say so, if the user is waiting on it.
 fn finished(thread: &str) {
     host::withdraw_notification(&needs_input_key(thread));
-    let Some(info) = host::thread(thread) else { return };
+    let Some(info) = host::thread(thread) else {
+        return;
+    };
     // A thread another started reports to it, not to the user.
     if info.parent.is_some() {
         return;
@@ -262,7 +272,9 @@ fn finished(thread: &str) {
     for key in host::thread_items(thread).iter().rev().take(MAX_ITEMS_BACK) {
         match host::thread_item(thread, key.id) {
             Some(Item::TurnEnd(turn)) if end.is_none() && reply.is_none() => end = Some(turn),
-            Some(Item::Assistant((text, _))) if reply.is_none() && !text.trim().is_empty() => reply = Some(text),
+            Some(Item::Assistant((text, _))) if reply.is_none() && !text.trim().is_empty() => {
+                reply = Some(text)
+            }
             Some(Item::User(_)) => {
                 // Sent by a plugin or another thread, not typed by the user.
                 if host::item_sender(thread, key.id).is_some() {
@@ -281,9 +293,13 @@ fn finished(thread: &str) {
             format!("{title} stopped with an error"),
             end.message.clone().or(reply),
         ),
-        None => (NotificationLevel::Success, format!("{title} finished"), reply),
+        None => (
+            NotificationLevel::Success,
+            format!("{title} finished"),
+            reply,
+        ),
     };
-    send(NotificationSpec {
+    send(&NotificationSpec {
         key: finished_key(thread),
         kind: "thread.finished".into(),
         level,
@@ -304,29 +320,53 @@ fn first_paragraph(text: &str) -> String {
 impl Plugin for Notifications {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Notifications")
-            .description("Toasts for notifications, and the app's own: a thread needs you, or finished")
+            .description(
+                "Toasts for notifications, and the app's own: a thread needs you, or finished",
+            )
             .panel(TOASTS, "Notifications")
-            .command("open-newest", "Open the newest notification", Some("cmd-shift-j"))
-            .command("dismiss-all", "Dismiss all notifications", Some("cmd-shift-x"))
+            .command(
+                "open-newest",
+                "Open the newest notification",
+                Some("cmd-shift-j"),
+            )
+            .command(
+                "dismiss-all",
+                "Dismiss all notifications",
+                Some("cmd-shift-x"),
+            )
             .build()
     }
 
     fn init(&mut self, previous: Option<String>) {
         host::set_toast_panel(Some(TOASTS));
         if let Some(previous) = previous {
-            self.faded = previous.split(',').filter_map(|id| id.parse().ok()).collect();
+            self.faded = previous
+                .split(',')
+                .filter_map(|id| id.parse().ok())
+                .collect();
             // Toasts timed before the reload fade now rather than never.
             self.timed = host::notifications().iter().map(|n| n.id).collect();
-            self.faded.extend(host::notifications().iter().filter(|n| fades(n)).map(|n| n.id));
+            self.faded.extend(
+                host::notifications()
+                    .iter()
+                    .filter(|n| fades(n))
+                    .map(|n| n.id),
+            );
         }
         // Prompts already waiting (the app restarted, or this loaded late).
         for thread in host::threads().iter().filter(|t| t.needs_input) {
-            let pending = host::thread_items(&thread.id).iter().rev().find_map(|key| match host::thread_item(&thread.id, key.id) {
-                Some(Item::Tool(tool)) if tool.permission == PermissionState::Pending || is_open_question(&tool) => {
-                    Some((key.id, tool.name == "AskUserQuestion"))
-                }
-                _ => None,
-            });
+            let pending =
+                host::thread_items(&thread.id).iter().rev().find_map(
+                    |key| match host::thread_item(&thread.id, key.id) {
+                        Some(Item::Tool(tool))
+                            if tool.permission == PermissionState::Pending
+                                || is_open_question(&tool) =>
+                        {
+                            Some((key.id, tool.name == "AskUserQuestion"))
+                        }
+                        _ => None,
+                    },
+                );
             if let Some((item, question)) = pending {
                 needs_input(&thread.id, item, question);
             }
@@ -335,7 +375,13 @@ impl Plugin for Notifications {
     }
 
     fn save_state(&self) -> Option<String> {
-        Some(self.faded.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
+        Some(
+            self.faded
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -399,7 +445,9 @@ impl Plugin for Notifications {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::NotificationsChanged => self.sync(),
-            HostEvent::ThreadInput(input) if input.pending => needs_input(&input.thread, input.item, input.question),
+            HostEvent::ThreadInput(input) if input.pending => {
+                needs_input(&input.thread, input.item, input.question)
+            }
             HostEvent::ThreadInput(input) => {
                 if !host::thread(&input.thread).is_some_and(|t| t.needs_input) {
                     host::withdraw_notification(&needs_input_key(&input.thread));
@@ -435,12 +483,16 @@ mod tests {
 
     #[test]
     fn first_paragraph_joins_its_lines() {
-        assert_eq!(first_paragraph("Done.\nAll tests pass.\n\nDetails…"), "Done. All tests pass.");
+        assert_eq!(
+            first_paragraph("Done.\nAll tests pass.\n\nDetails…"),
+            "Done. All tests pass."
+        );
     }
 
     #[test]
     fn first_question_reads_ask_user_questions_input() {
-        let input = r#"{"questions":[{"question":"Which one?","options":[]},{"question":"Second"}]}"#;
+        let input =
+            r#"{"questions":[{"question":"Which one?","options":[]},{"question":"Second"}]}"#;
         assert_eq!(first_question(input).as_deref(), Some("Which one?"));
         assert_eq!(first_question("{}"), None);
     }

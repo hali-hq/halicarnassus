@@ -771,14 +771,6 @@ pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
         .clone()
 }
 
-/// The name `plugin_id`'s manifest gives it, else the id.
-pub fn plugin_name(plugin_id: &str, cx: &App) -> String {
-    cx.try_global::<PluginRegistry>()
-        .and_then(|r| r.active(plugin_id, cx.global::<UiConfig>()))
-        .and_then(|e| e.manifest.as_ref())
-        .map_or_else(|| plugin_id.to_owned(), |m| m.name.clone())
-}
-
 /// The generation of the instance serving `plugin_id` (changes on reload).
 pub fn generation(plugin_id: &str, cx: &App) -> u64 {
     cx.try_global::<PluginRegistry>()
@@ -1275,10 +1267,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
-            Effect::Notify(id, spec) => {
-                let name = plugin_name(plugin_id, cx);
-                super::notifications::notify(id, plugin_id, &name, spec, cx);
-            }
+            Effect::Notify(id, name, spec) => super::notifications::notify(id, plugin_id, &name, spec, cx),
             Effect::WithdrawNotification(key) => super::notifications::withdraw(plugin_id, &key, cx),
             Effect::DismissNotification(id) => super::notifications::dismiss(id, cx),
             Effect::ActivateNotification(id, action) => super::notifications::activate(id, action, cx),

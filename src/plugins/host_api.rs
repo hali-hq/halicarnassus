@@ -520,7 +520,7 @@ impl Host for HostState {
     fn notify(&mut self, spec: t::NotificationSpec) -> Result<u64, String> {
         self.notify_limit.admit(std::time::Instant::now())?;
         let id = super::notifications::next_id();
-        self.effects.push(Effect::Notify(id, spec));
+        self.effects.push(Effect::Notify(id, self.plugin_name.clone(), spec));
         Ok(id)
     }
     fn withdraw_notification(&mut self, key: String) {
