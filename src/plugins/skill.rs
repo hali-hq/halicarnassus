@@ -31,7 +31,9 @@ pub fn cli_path() -> PathBuf {
 const DESCRIPTION: &str = "Use when the user wants to change Halicarnassus itself, the desktop \
 app this conversation runs in: its window, panels, sidebar, conversation view, composer, layouts, \
 theme, keybindings or commands, or to add a new panel or plugin to it (rather than to work on the \
-project in the current folder). Also for fixing or updating Halicarnassus plugins.";
+project in the current folder). Also for fixing or updating Halicarnassus plugins. In this app, \
+panels, panes, themes, toasts and status bars are Halicarnassus plugins: use this skill for them, \
+not plugin-authoring (Claude Code mods don't draw in this window).";
 
 /// (Re)write the plugin folder if anything in it changed.
 pub fn write(cx: &App) {
@@ -231,6 +233,7 @@ fn skill_markdown(cx: &App) -> String {
         )
     };
     let socket = cli::socket_path().display().to_string();
+    let app = std::env::current_exe().map_or_else(|_| "<the app's binary>".into(), |exe| quote(&exe));
     format!(
         r#"---
 name: ui-plugins
@@ -364,8 +367,16 @@ A typical check: `hal click new-thread`, then `hal ui hal.composer` (is the inpu
 focused?), then `hal keys "@rea"` and `hal ui hal.composer` (did the popup open?).
 
 Driving the user's own window works, but it clicks and types in front of them, so it's best for
-small checks. For anything longer, or anything that sends messages, use a separate instance:
-launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> hal …`.
+small checks. For anything longer, or anything that sends messages, use a separate instance
+with its own data folder, socket and plugin folder:
+
+- Start it as a background shell command, with a time limit so it quits even if you forget:
+  `HAL_DATA_DIR=/tmp/<name> HAL_EXIT_AFTER=1800 {app}`. Talk to it with
+  `HAL_DATA_DIR=/tmp/<name> {hal} …` (the CLI, not the tool: the tool talks to this window).
+- Its plugin folder (`/tmp/<name>/plugins`) starts empty: copy your plugin's folder there
+  (without `target`) before starting it, or `hal new` one in it. Built-ins load as usual.
+- Stop it when you're done: `HAL_DATA_DIR=/tmp/<name> {hal} whoami` prints its pid (check the
+  data folder is yours), then `kill <pid>`. Only ever stop instances you started.
 
 ## Choosing how to make a change
 
@@ -402,7 +413,7 @@ Read these before writing code:
   arrows, page up/down and home/end. `host::set_view_keys(&keys)` claims keystrokes for
   then; they arrive as `UiEvent::InputKey` with an empty input id. Declare them with
   `.key(…)` so they can be rebound, and give inputs an `escape` that hands the keyboard
-  back to the view. The Tasks issue view (`.halicarnassus/plugins/tasks`) is the example.
+  back to the view. `hal.git-history` (`git-history` in the built-ins) is the example.
 - Adapting to the space: `view.width`/`view.height` in `render` are the view's size in px
   (0 before the first layout); the view renders again when they change. Use them to collapse
   a toolbar in a narrow pane (the composer does this).
@@ -516,8 +527,8 @@ returns (watch the path to know when). Paths are absolute.
 Sending messages (`host::send`, `queue_message`), answering prompts (`answer_permission`,
 `answer_question`), loosening a thread's mode (`set_mode` to anything but `Ask`/`Plan`) and
 starting threads need the "threads" capability, approved by the user like "process". Without it
-the calls that return nothing do nothing (the reason is in the app's log). Built-ins and the
-user's copies of them have it without asking.
+the calls that return nothing do nothing; `host::capability("threads")` says why. Built-ins and
+the user's copies of them have it without asking.
 
 - `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a background thread set
   up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to
@@ -601,13 +612,13 @@ links the app doesn't open itself (not web pages, `thread:` or `file:`) as
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.
 The app asks once whether to trust a project's plugins, then builds and loads them like your
-own. That question also lists the capabilities each plugin's source asks for, read from its
+own. Later changes to them (your edits, or a `git pull`) are published like any plugin's:
+`hal build <id>`, Load changes in the Plugins panel, or the next launch. That question also lists the capabilities each plugin's source asks for, read from its
 `.capability("…")` calls before it's built, and allowing it allows those: so pass capabilities
 to `.capability` as string literals, or the plugin asks again when it first uses one. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
 `[workspace]`; `.halicarnassus/sdk` is a link to the app's SDK that the app makes (and
 gitignores). They're scoped to that project: their panels, commands and `call` work only in
-threads inside it, unless the manifest says `.app_wide()`. The task tracker in the
-Halicarnassus repo (`.halicarnassus/plugins/tasks`) is the example.
+threads inside it, unless the manifest says `.app_wide()`.
 
 Rules:
 
@@ -684,11 +695,17 @@ Rules:
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read
   with `host::keys_for(name)` (re-read on `HostEvent::KeybindingsChanged`), so it's rebindable too.
-- Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
-  running in.
+- Never run the app (`cargo run`), and never kill or restart it or its processes: it's the
+  app you're running in. A separate test instance you started yourself (above) is the
+  exception.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.
+- There's no log to read. Whatever a plugin prints to stderr is kept only for the report of
+  a crash (`hal status <id>` shows it). To see what a plugin is doing, show it on screen and
+  read it with `hal ui <id> --text`, or answer a `call` method (`hal call <id> debug`) with
+  its state.
 
-Building by hand, if `hal` isn't available:
+Building by hand, if `hal` isn't available (it compiles but doesn't load: the build runs once
+the user clicks Load changes in Settings › Plugins, or at the next launch):
 `{cargo} build --release --target wasm32-wasip2 --manifest-path <folder>/Cargo.toml --target-dir {user_target}`
 
 ## Merging an update

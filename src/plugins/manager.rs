@@ -1648,7 +1648,9 @@ panic = "abort"
         format!(
             r#"//! {name}
 //!
-{doc}
+{doc}//!
+//! Saving doesn't change the running app: publish edits with `hal build {id}`.
+
 use hal_sdk::*;
 
 #[derive(Default)]

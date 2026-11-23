@@ -2,8 +2,11 @@
 //!
 //! Every part of the Halicarnassus window — the layout, the sidebar, the
 //! conversation, the composer — is a plugin: a WebAssembly component built
-//! from a small Rust crate. The app rebuilds and hot-swaps a plugin within a
-//! second or two of its source changing, keeping its state.
+//! from a small Rust crate. Saving a plugin's source changes nothing that
+//! runs: publishing it (`hal build <id>`, or Load changes in Settings ›
+//! Plugins) builds it and hot-swaps it into the open window, keeping its
+//! state. A failed build leaves the previous version running. The user can
+//! turn on live reload for a plugin, which publishes it on every save.
 //!
 //! A plugin:
 //! - describes itself in a [`Manifest`]: the **panels** and **layouts** it

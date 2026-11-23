@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795474981,
+  "description": "Plugins have no log Claude can read. A plugin's stderr goes to an in-memory pipe (64 KB, `runtime.rs`) that's only shown in a crash report, and the app's own log (stderr: build errors, rejected capability calls, `[plugins]` lines) goes nowhere when the app is opened from Finder. So when a plugin misbehaves without crashing, Claude can't see why. The ui-plugins skill now says there's no log and suggests showing state on screen or through a `call` method.\n\nIdea: keep each plugin's recent stderr (and the host's lines about it) in a ring buffer, and add `hal log [id] [--follow]`, also shown in `hal status <id>`. Then update the skill's \"There's no log to read\" rule.",
+  "id": "T-7nb2",
+  "labels": [
+    "plugins",
+    "host"
+  ],
+  "priority": 0,
+  "size": "m",
+  "status": "backlog",
+  "title": "Let Claude read plugin logs (hal log)",
+  "updated": 1795474981
+}
