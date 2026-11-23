@@ -29,6 +29,19 @@ pub struct Junction {
     pub y: f32,
     /// (split id, divider index), in the order they were found.
     pub dividers: Vec<(String, usize)>,
+    /// Which ways a divider runs on from here.
+    pub arms: Arms,
+}
+
+/// The directions dividers leave a junction in: four at a crossing, three
+/// where one ends on another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per direction")]
+pub struct Arms {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
 }
 
 /// The dividers of a split laid out in `bounds` (`[x, y, width, height]`):
@@ -84,10 +97,16 @@ pub fn junctions(dividers: &[Divider], slack: f32) -> Vec<Junction> {
                         x,
                         y,
                         dividers: Vec::new(),
+                        arms: Arms::default(),
                     });
                     out.len() - 1
                 }
             };
+            let arms = &mut out[ix].arms;
+            arms.up |= upright.from < y - slack;
+            arms.down |= upright.to > y + slack;
+            arms.left |= across.from < x - slack;
+            arms.right |= across.to > x + slack;
             for d in [upright, across] {
                 let key = (d.split.clone(), d.index);
                 if !out[ix].dividers.contains(&key) {
@@ -165,6 +184,11 @@ mod tests {
         assert_eq!((j[0].x, j[0].y), (400., 300.));
         assert_eq!(keys(&j[0]), [("outer", 0), ("right", 0)]);
         assert_eq!(keys(&j[1]), [("right", 0), ("top", 0)]);
+        // Both are Ts: `outer` runs on up and down with `right` off to its
+        // right; `right` runs on both ways with `top` above it.
+        let t = |up, down, left, right| Arms { up, down, left, right };
+        assert_eq!(j[0].arms, t(true, true, false, true));
+        assert_eq!(j[1].arms, t(true, false, true, true));
     }
 
     #[test]
@@ -181,6 +205,8 @@ mod tests {
         let j = junctions(&d, 4.);
         assert_eq!(j.len(), 1);
         assert_eq!(keys(&j[0]), [("cols", 0), ("left", 0), ("right", 0)]);
+        let all = Arms { up: true, down: true, left: true, right: true };
+        assert_eq!(j[0].arms, all);
     }
 
     #[test]

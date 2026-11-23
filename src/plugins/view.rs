@@ -1238,9 +1238,9 @@ impl PluginView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
-                handle.top_0().bottom_0().left(relative(edge)).ml(px(-3.)).w(px(7.)).cursor_col_resize()
+                handle.top_0().bottom_0().left(relative(edge)).ml(px(-(DIVIDER_HANDLE / 2.).floor())).w(px(DIVIDER_HANDLE)).cursor_col_resize()
             } else {
-                handle.left_0().right_0().top(relative(edge)).mt(px(-3.)).h(px(7.)).cursor_row_resize()
+                handle.left_0().right_0().top(relative(edge)).mt(px(-(DIVIDER_HANDLE / 2.).floor())).h(px(DIVIDER_HANDLE)).cursor_row_resize()
             };
             let handle = if gapped {
                 // No line to light: a short rounded grip in the middle of the
@@ -1251,9 +1251,9 @@ impl PluginView {
                     .when(lit, |s| s.bg(divider_highlight()))
                     .group_hover(DIVIDER_GROUP, |s| s.bg(divider_highlight()));
                 let pill = if horizontal {
-                    pill.top(relative(0.5)).mt(px(-PILL_LENGTH / 2.)).h(px(PILL_LENGTH)).left(px(1.5)).w(px(4.))
+                    pill.top(relative(0.5)).mt(px(-PILL_LENGTH / 2.)).h(px(PILL_LENGTH)).left(px((DIVIDER_HANDLE - PILL_THICKNESS) / 2.)).w(px(PILL_THICKNESS))
                 } else {
-                    pill.left(relative(0.5)).ml(px(-PILL_LENGTH / 2.)).w(px(PILL_LENGTH)).top(px(1.5)).h(px(4.))
+                    pill.left(relative(0.5)).ml(px(-PILL_LENGTH / 2.)).w(px(PILL_LENGTH)).top(px((DIVIDER_HANDLE - PILL_THICKNESS) / 2.)).h(px(PILL_THICKNESS))
                 };
                 handle.group(DIVIDER_GROUP).child(pill)
             } else {
@@ -1347,18 +1347,8 @@ impl PluginView {
                     .left(px(j.x - origin.x - JUNCTION / 2.))
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .cursor(CursorStyle::Crosshair)
-                    // What lights: smaller than what grabs, so it stays in the gap.
-                    .child(
-                        div()
-                            .size(px(JUNCTION_MARK))
-                            .when(lit, |s| s.bg(divider_highlight()))
-                            // Between pills, a dot rather than a square.
-                            .when(gapped, |s| s.rounded_full()),
-                    )
+                    .when(lit, |s| s.children(junction_bars(j.arms, gapped)))
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1926,11 +1916,42 @@ fn gapped() -> bool {
 const DIVIDER_GROUP: &str = "split-divider";
 /// How long a gapped divider's grip is (panes are at least twice as long).
 const PILL_LENGTH: f32 = 64.;
+/// How thick a gapped divider's grip is.
+const PILL_THICKNESS: f32 = 4.;
+/// How wide a divider's handle is (what grabs it, and what lights when the
+/// lines aren't hidden).
+const DIVIDER_HANDLE: f32 = 7.;
 
 /// Junction handles grab this square, centered where the dividers meet.
 const JUNCTION: f32 = 21.;
-/// The mark a junction handle lights, centered in it.
-const JUNCTION_MARK: f32 = 13.;
+
+/// What a lit junction handle draws: a bar along each way a divider runs on
+/// from it (a cross, or a T where one ends on another), as thick as the
+/// dividers' own highlight, so it reads as part of them and stays in the
+/// gaps between islands rather than spilling over the panes.
+fn junction_bars(arms: dividers::Arms, gapped: bool) -> [Div; 2] {
+    let thick = if gapped { PILL_THICKNESS } else { DIVIDER_HANDLE };
+    let mid = JUNCTION / 2.;
+    // From the handle's edge on each side that has an arm, else from just
+    // past the middle (so a T's stem meets the bar it ends on).
+    let span = |back: bool, on: bool| {
+        let start = if back { 0. } else { mid - thick / 2. };
+        let end = if on { JUNCTION } else { mid + thick / 2. };
+        (start, end - start)
+    };
+    let bar = || {
+        div()
+            .absolute()
+            .bg(divider_highlight())
+            .when(gapped, |s| s.rounded_full())
+    };
+    let (top, height) = span(arms.up, arms.down);
+    let (left, width) = span(arms.left, arms.right);
+    [
+        bar().top(px(top)).h(px(height)).left(px(mid - thick / 2.)).w(px(thick)),
+        bar().left(px(left)).w(px(width)).top(px(mid - thick / 2.)).h(px(thick)),
+    ]
+}
 /// How far apart (px) dividers can be and still meet: a nested split sits
 /// inside its cell's 1px border.
 const JUNCTION_SLACK: f32 = 4.;
