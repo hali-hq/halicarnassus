@@ -22,7 +22,7 @@ const SUMMARY: &str = "summary";
 const ROWS: &str = "rows";
 /// Tools that start a subagent.
 const AGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
-/// Steps shown for the selected agent (the latest).
+/// Steps shown for the open agent (the latest).
 const STEPS_SHOWN: usize = 8;
 /// Characters of its prompt and of its result shown.
 const PROMPT_CHARS: usize = 600;
@@ -30,9 +30,10 @@ const RESULT_CHARS: usize = 2000;
 const TICK_MS: u32 = 1000;
 
 /// Keys taken while the section has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 5] = [
+const KEYS: [(&str, &str, &[&str]); 6] = [
     ("next", "Agents: Next agent", &["down", "j"]),
     ("prev", "Agents: Previous agent", &["up", "k"]),
+    ("toggle", "Agents: Close the open agent, or open the newest", &["space"]),
     ("reveal", "Agents: Go to the tool call that started it", &["enter"]),
     ("output", "Agents: Open its transcript (JSONL)", &["o"]),
     ("stop", "Agents: Stop it", &["x"]),
@@ -63,8 +64,8 @@ struct Transcript {
 #[derive(Default)]
 struct Agents {
     transcripts: HashMap<String, Transcript>,
-    /// Per thread: the selected agent's item.
-    selected: HashMap<String, u64>,
+    /// Per thread: the open agent's item. None is open until one is picked.
+    open: HashMap<String, u64>,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
@@ -158,7 +159,7 @@ impl Plugin for Agents {
             }
             HostEvent::ThreadDeleted(thread) => {
                 self.transcripts.remove(&thread);
-                self.selected.remove(&thread);
+                self.open.remove(&thread);
             }
             _ => {}
         }
@@ -212,12 +213,10 @@ impl Agents {
         }
     }
 
-    /// The selected agent: the one picked, else the newest.
-    fn selected_index(&self, thread: &str, agents: &[Agent]) -> Option<usize> {
-        let picked = self.selected.get(thread);
-        picked
-            .and_then(|item| agents.iter().position(|a| a.call.item == *item))
-            .or((!agents.is_empty()).then_some(0))
+    /// The open agent, if one was picked and is still there.
+    fn open_index(&self, thread: &str, agents: &[Agent]) -> Option<usize> {
+        let picked = self.open.get(thread)?;
+        agents.iter().position(|a| a.call.item == *picked)
     }
 
     fn section(&mut self, view: &ViewInfo, thread: &str, agents: &[Agent]) -> El {
@@ -231,16 +230,17 @@ impl Agents {
                         .text_color("text-faint"),
                 );
         }
-        let selected = self.selected_index(thread, agents);
+        let open_ix = self.open_index(thread, agents);
         let now = host::now();
         let rows = agents.iter().enumerate().map(|(ix, agent)| {
-            let open = Some(ix) == selected;
+            let open = Some(ix) == open_ix;
             let row = row(thread, agent, open, now);
             if open { div().flex_col().child(row).child(detail(thread, agent)) } else { row }
         });
         let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
         let hints = [
-            format!("{}{} select", key("prev"), key("next")),
+            format!("{}{} open", key("prev"), key("next")),
+            format!("{} close", key("toggle")),
             format!("{} go to call", key("reveal")),
             format!("{} transcript", key("output")),
             format!("{} stop", key("stop")),
@@ -274,7 +274,12 @@ impl Agents {
         }
         let Some((thread, item)) = arg.split_once('|') else { return };
         let Ok(item) = item.parse::<u64>() else { return };
-        self.selected.insert(thread.to_owned(), item);
+        // Clicking the open agent closes it; anything else opens the one acted on.
+        if name == "select" && self.open.get(thread) == Some(&item) {
+            self.open.remove(thread);
+            return;
+        }
+        self.open.insert(thread.to_owned(), item);
         let task = host::thread_tasks(thread).into_iter().find(|t| t.item == Some(item));
         match name {
             "reveal" => host::call_plugin("hal.conversation", "reveal", &[thread.to_owned(), item.to_string()]),
@@ -299,17 +304,24 @@ impl Agents {
         };
         let Some((_, thread)) = self.view.clone() else { return };
         let agents = self.agents(&thread);
-        let Some(here) = self.selected_index(&thread, &agents) else { return };
-        let step = match *name {
-            "next" => 1,
-            "prev" => -1,
-            other => {
+        let here = self.open_index(&thread, &agents);
+        let next = match (*name, here) {
+            ("toggle", Some(_)) => {
+                self.open.remove(&thread);
+                return;
+            }
+            // With none open, these open the newest.
+            ("next" | "prev" | "toggle", None) => Some(0),
+            ("next", Some(here)) => Some(here + 1),
+            ("prev", Some(here)) => here.checked_sub(1),
+            (other, Some(here)) => {
                 let item = agents[here].call.item;
                 return self.action(&format!("{other}:{thread}|{item}"));
             }
+            (_, None) => None,
         };
-        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < agents.len()) else { return };
-        self.selected.insert(thread.clone(), agents[next].call.item);
+        let Some(next) = next.filter(|ix| *ix < agents.len()) else { return };
+        self.open.insert(thread.clone(), agents[next].call.item);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
 }
@@ -486,7 +498,7 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         )
 }
 
-/// The selected agent, opened: its prompt, its latest steps, its result,
+/// The open agent: its prompt, its latest steps, its result,
 /// and what you can do with it.
 fn detail(thread: &str, agent: &Agent) -> El {
     let call = &agent.call;
