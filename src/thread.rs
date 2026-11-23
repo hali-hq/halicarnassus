@@ -195,6 +195,10 @@ pub enum ItemKind {
 pub struct Item {
     pub id: u64,
     pub kind: ItemKind,
+    /// When it entered the transcript (unix seconds). `None` for items from
+    /// before the app recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// A message on its way to Claude, shown apart from the transcript until
@@ -913,6 +917,7 @@ impl Thread {
         self.items.push(Item {
             id: self.next_item_id,
             kind,
+            at: Some(store::now_unix()),
         });
         self.next_item_id += 1;
         self.mark_dirty(ix);
