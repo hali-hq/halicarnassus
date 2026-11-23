@@ -8,6 +8,9 @@
 //! runs when a thread is first shown, and again a moment after its
 //! transcript changes (a tool ran) or a turn ends; `r` runs one now.
 //!
+//! Other plugins can show a file's diff: `show-diff <thread> <file>` picks it
+//! and shows the thread's diff view (Files' Show diff does).
+//!
 //! The list can be grouped by folder (`g`, or the tick under it): a heading
 //! per folder, its files by name under it. Keys and the diff view's
 //! previous/next follow the order shown. The choice is saved for every thread.
@@ -146,6 +149,14 @@ impl Plugin for Changes {
         for info in process::list() {
             process::kill(&info.id);
             process::forget(&info.id);
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        match (method, args.as_slice()) {
+            ("show-diff", [thread, path]) => self.show_diff(thread, path),
+            ("show-diff", _) => Err("Usage: show-diff <thread> <file (absolute)>".into()),
+            _ => Err(format!("This plugin has no method \"{method}\".")),
         }
     }
 
@@ -550,11 +561,37 @@ impl Changes {
     fn open(&mut self, thread: &str) {
         let Some(ix) = self.selected(thread) else { return };
         self.select(thread, ix);
+        self.show_view(thread);
+    }
+
+    fn show_view(&mut self, thread: &str) {
         let reference = Ref::new(ID, thread.to_owned()).as_string();
         if !shown(&reference) {
             host::open(&reference, Placement::Beside);
         }
         self.publish();
+    }
+
+    /// `show-diff <thread> <file>`: pick `path` (absolute) among the thread's
+    /// changes and show its diff. Before the first scan is in, the pick waits
+    /// for it: the diff view shows the picked file once it's listed.
+    fn show_diff(&mut self, thread: &str, path: &str) -> Result<String, String> {
+        let location = host::thread_location(thread).ok_or_else(|| format!("No thread {thread}."))?;
+        let top = location.checkout.unwrap_or(location.dir);
+        let rel = relative_to(&top, path).ok_or_else(|| format!("{path} isn't in the thread's checkout ({top})."))?;
+        self.track(thread);
+        let scanned = matches!(self.threads.get(thread).and_then(|s| s.scan.as_ref()), Some(Scanned::Ready(_)));
+        match self.files(thread).iter().position(|f| f.path == rel) {
+            Some(ix) => self.select(thread, ix),
+            None if scanned => return Err(format!("{rel} has no changes in this thread.")),
+            None => {
+                if let Some(state) = self.threads.get_mut(thread) {
+                    state.selected = Some(rel.to_owned());
+                }
+            }
+        }
+        self.show_view(thread);
+        Ok(format!("Showing the diff of {rel}."))
     }
 
     fn action(&mut self, action: &str) {
@@ -852,6 +889,11 @@ fn what_it_is(scan: &Scan) -> String {
 }
 
 /// A folder's heading in the grouped list.
+/// `path` from `top` (both absolute), if it's inside it.
+fn relative_to<'a>(top: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(top.trim_end_matches('/'))?.strip_prefix('/').filter(|rel| !rel.is_empty())
+}
+
 fn folder_row(dir: &str, files: usize) -> El {
     div()
         .mx(6.)
@@ -1021,3 +1063,18 @@ fn key_label(keys: &[String]) -> String {
 }
 
 export_plugin!(Changes);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_taken_from_the_checkouts_top() {
+        assert_eq!(relative_to("/r/wt", "/r/wt/src/a.rs"), Some("src/a.rs"));
+        assert_eq!(relative_to("/r/wt/", "/r/wt/a.rs"), Some("a.rs"));
+        // Not inside it: another checkout, a sibling with the same prefix, the top itself.
+        assert_eq!(relative_to("/r/wt", "/r/other/a.rs"), None);
+        assert_eq!(relative_to("/r/wt", "/r/wt2/a.rs"), None);
+        assert_eq!(relative_to("/r/wt", "/r/wt"), None);
+    }
+}
