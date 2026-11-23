@@ -263,6 +263,14 @@ pub fn focus(plugin: &str, id: &str, cx: &mut App) {
     super::screen::focus_widget(&handle, drew, cx);
 }
 
+/// `select-input`: give an input the keyboard with all its text selected.
+pub fn select(plugin: &str, id: &str, cx: &mut App) {
+    focus(plugin, id, cx);
+    if let Some(input) = entity(plugin, id, cx) {
+        with_window(cx, |window, cx| input.update(cx, |input, cx| input.select_everything(window, cx)));
+    }
+}
+
 /// Focus the input the user typed in last (when typing lands elsewhere).
 /// Whether the input the user last typed in was drawn in the last frame.
 pub fn last_is_drawn(cx: &mut App) -> bool {

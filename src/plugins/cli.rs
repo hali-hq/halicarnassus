@@ -242,8 +242,16 @@ hal: drive the running Halicarnassus app.
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
-  hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
-                                    (the layout picks the pane)
+  hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>,
+                                    a web page (https://…)… (the layout picks the pane; a web
+                                    page goes in a pane showing one, else beside)
+  hal browser list                  web pages open in the app: number, address, title;
+                                    * = has the keyboard, + = on screen
+  hal browser read [--page <n>]     a page's address, title and text (default: the one with
+                                    the keyboard, else one on screen, else the newest)
+  hal browser eval [--page <n>] <js>  run JavaScript in a page and print the result (text as
+                                    it is, other values as JSON)
+  hal browser screenshot [--page <n>] <file.png>  save a picture of a page
   hal views                         every view on screen: what it shows, where; * = focused
   hal commands                      plugin commands
   hal run <command>                 run a plugin command
@@ -299,6 +307,7 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "open" => &["--beside", "--replace", "--tab"],
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
+        "browser" => &["--page"],
         _ => &[],
     }
 }
@@ -412,8 +421,16 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
                 Ok(panel) => {
                     let window = registry::window_of(&panel, cx).is_some();
-                    let effect = if tab { Effect::OpenInTab(reference.clone()) } else { Effect::Open(reference.clone(), placement) };
-                    registry::apply_effects("hal", vec![effect], cx);
+                    let web = reference.starts_with("https:") || reference.starts_with("http:");
+                    let chosen = tab || args.iter().any(|a| a == "--beside" || a == "--replace");
+                    if web && !chosen {
+                        // Like a clicked link: in a pane showing a page, else beside.
+                        registry::open_link(&reference, cx);
+                    } else {
+                        let effect =
+                            if tab { Effect::OpenInTab(reference.clone()) } else { Effect::Open(reference.clone(), placement) };
+                        registry::apply_effects("hal", vec![effect], cx);
+                    }
                     Ok(if window {
                         format!("Opened {reference} (a window).")
                     } else {
@@ -544,6 +561,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        (Some("browser"), _) => browser(&args[1..], cwd, cx).await,
         // For `hal hook hal-tool` (not in the help: sessions ask it): what to
         // do about a call of the `hal` tool, given as a JSON list of words.
         (Some("hal-tool-permission"), Some(command)) => {
@@ -951,12 +969,101 @@ async fn settled(result: Result<String, String>, cx: &mut AsyncApp) -> Reply {
 /// Capture the app's window: rendered by the app itself when it can (no
 /// Screen Recording permission, which macOS ties to each ad-hoc signed build),
 /// else with `screencapture`.
+/// `hal browser …`: the app's web pages (see `src/ui/webview.rs`).
+#[cfg(target_os = "macos")]
+async fn browser(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+    use crate::ui::webview;
+    let usage = || usage(HELP, "hal browser").unwrap_or_default();
+    // `--page <n>` anywhere before `--`; the rest are the command's words.
+    let mut page = None;
+    let mut words: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--" => {
+                words.extend(it.by_ref().map(String::as_str));
+            }
+            "--page" => match it.next().and_then(|n| n.parse::<u32>().ok()) {
+                Some(n) => page = Some(n),
+                None => return fail(format!("`--page` takes a page number (`hal browser list`).\n\n{}", usage())),
+            },
+            word => words.push(word),
+        }
+    }
+    let Some((&command, rest)) = words.split_first() else {
+        return cx.update(|_| ok(browser_list()));
+    };
+    if command == "list" {
+        return cx.update(|_| ok(browser_list()));
+    }
+    let Some(page) = page.or_else(|| cx.update(|_| webview::default_page())) else {
+        return fail("No web pages are open. Open one with `hal open https://…`.");
+    };
+    match (command, rest) {
+        ("read", []) => {
+            let js = "JSON.stringify({url: location.href, title: document.title, \
+                      text: document.body ? document.body.innerText : ''})";
+            let rx = cx.update(|_| webview::eval(page, js));
+            match rx.await {
+                Ok(Ok(json)) => {
+                    let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                    let field = |k: &str| value.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                    ok(format!("{}\n{}\n\n{}", field("title"), field("url"), field("text").trim()))
+                }
+                Ok(Err(err)) => fail(err),
+                Err(_) => fail("The page went away."),
+            }
+        }
+        ("eval", [_, ..]) => {
+            let js = rest.join(" ");
+            let rx = cx.update(|_| webview::eval(page, &js));
+            match rx.await {
+                Ok(Ok(result)) => ok(result),
+                Ok(Err(err)) => fail(err),
+                Err(_) => fail("The page went away."),
+            }
+        }
+        ("screenshot", [path]) => {
+            let path = cwd.join(path);
+            let rx = cx.update(|_| webview::screenshot(page, path.clone()));
+            match rx.await {
+                Ok(Ok(())) => ok(format!("Saved {}", path.display())),
+                Ok(Err(err)) => fail(err),
+                Err(_) => fail("The page went away."),
+            }
+        }
+        _ => fail(usage()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn browser_list() -> String {
+    let pages = crate::ui::webview::list();
+    if pages.is_empty() {
+        return "No web pages are open. Open one with `hal open https://…`.".to_owned();
+    }
+    pages
+        .iter()
+        .map(|p| {
+            let mark = if p.focused { "*" } else if p.shown { "+" } else { " " };
+            let title = if p.title.is_empty() { String::new() } else { format!("  {}", p.title) };
+            format!("{mark} {}  {}{title}  ({})", p.handle, p.url, p.plugin)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn browser(_args: &[String], _cwd: &Path, _cx: &mut AsyncApp) -> Reply {
+    fail("Web pages need macOS.")
+}
+
 async fn screenshot(path: &Path, cx: &mut AsyncApp) -> Reply {
     if cfg!(feature = "window-capture") {
         let Some(window) = cx.update(|cx| cx.windows().first().copied()) else {
             return fail("There's no Halicarnassus window to capture.");
         };
-        return match crate::dev::capture(window, path, 0, cx) {
+        return match crate::dev::capture_with_pages(window, path, 0, cx).await {
             Ok(()) => ok(format!("Saved {}", path.display())),
             Err(err) => fail(err),
         };

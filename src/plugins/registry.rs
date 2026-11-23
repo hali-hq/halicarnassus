@@ -646,19 +646,45 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
 const OPEN_CHOOSING: &str = "open-choosing";
 const OPEN_IN_TAB: &str = "open-in-tab";
 
-/// A markdown link to a `thread:` or `file:` reference was clicked: show it.
+/// A markdown link to a `thread:`, `file:` or web reference was clicked: show it.
 /// A thread goes where `open` puts it; a file opens beside the pane last
 /// used, unless it's on screen already, so the transcript stays in view.
+///
+/// A web page (`http:`/`https:`) loads in a pane that shows one already, like
+/// a browser's window, else beside.
 pub fn open_link(reference: &str, cx: &mut App) {
     let shown = cx
         .try_global::<super::screen::Screen>()
         .is_some_and(|s| s.views.iter().any(|v| v.reference == reference));
+    let web = |r: &str| r.starts_with("https:") || r.starts_with("http:");
+    if web(reference) && !shown {
+        let browsing = cx
+            .try_global::<super::screen::Screen>()
+            .and_then(|s| s.views.iter().find(|v| web(&v.reference)).map(|v| v.reference.clone()));
+        match browsing {
+            Some(old) => show_instead(old, reference.to_owned(), "hal", cx),
+            None => open(reference.to_owned(), t::Placement::Beside, "hal", cx),
+        }
+        return;
+    }
     let placement = if reference.starts_with("file:") && !shown {
         t::Placement::Beside
     } else {
         t::Placement::Auto
     };
     open(reference.to_owned(), placement, "hal", cx);
+}
+
+/// Ask the layout to show `new` in the pane that shows `old` (its
+/// `show-instead`); a layout that can't opens `new` beside.
+fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
+    let Some((plugin, _)) = layout_surface(cx) else { return };
+    let caller = t::Caller { thread: None, cwd: String::new() };
+    let args = [old, new.clone()];
+    match call(&plugin, cx, |p, s| p.call_call(s, "show-instead", &args, &caller)) {
+        Ok(Ok(_)) => bump_epoch(cx),
+        _ => open(new, t::Placement::Beside, from, cx),
+    }
 }
 
 /// Stop showing a reference: close the window if it's the one open, else
@@ -1157,6 +1183,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::InstallToolchain => super::toolchain::install(cx),
             Effect::RemoveToolchain => super::toolchain::uninstall(cx),
             Effect::FocusInput(id) => inputs::focus(plugin_id, &id, cx),
+            Effect::SelectInput(id) => inputs::select(plugin_id, &id, cx),
             Effect::FocusView(view) => inputs::with_window(cx, |window, cx| super::screen::focus_view(view, window, cx)),
             Effect::FocusViewItself(view) => {
                 inputs::with_window(cx, |window, cx| super::screen::focus_view_itself(view, window, cx));
@@ -1207,6 +1234,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     super::screen::forget_plugin(&id, cx);
                     crate::processes::kill_plugin(&id);
                     crate::textfiles::close_plugin(&id);
+                    #[cfg(target_os = "macos")]
+                    crate::ui::webview::close_plugin(&id);
                     // Disabling is a fresh start; hot reloads and crashes aren't.
                     super::session_store::clear(&id);
                 }
@@ -1255,6 +1284,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 bump_epoch(cx);
             }
             Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
+            Effect::WebviewShow(id, handle) => super::view::set_webview(plugin_id, id, handle, cx),
+            Effect::WebviewFocus(handle) => {
+                #[cfg(target_os = "macos")]
+                crate::ui::webview::focus(plugin_id, handle);
+                let _ = handle;
+            }
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),

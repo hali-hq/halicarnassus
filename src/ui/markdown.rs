@@ -455,6 +455,11 @@ fn app_reference(url: &str) -> Option<&str> {
     (thread || file).then_some(url)
 }
 
+fn is_web(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {
@@ -502,9 +507,18 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
     let ranges = inline.links.iter().map(|(r, _)| r.clone()).collect();
     let urls: Rc<Vec<String>> = Rc::new(inline.links.iter().map(|(_, u)| u.clone()).collect());
     let interactive = InteractiveText::new(ctx.next_id(), text)
-        .on_click(ranges, move |ix, _, cx| {
+        .on_click(ranges, move |ix, window, cx| {
             match urls.get(ix) {
                 Some(url) if app_reference(url).is_some() => crate::plugins::registry::open_link(url, cx),
+                // Web links open in the app's browser, if a plugin shows
+                // them; ⌥-click opens them in the default browser.
+                Some(url)
+                    if is_web(url)
+                        && !window.modifiers().alt
+                        && crate::plugins::registry::resolve_reference(url, cx).is_ok() =>
+                {
+                    crate::plugins::registry::open_link(url, cx)
+                }
                 Some(url) => cx.open_url(url),
                 None => {}
             }

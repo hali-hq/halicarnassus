@@ -662,7 +662,12 @@ impl Render for Root {
             // Watching only, for the modifier hint: modifiers and presses go
             // on to do what they always do.
             .on_modifiers_changed(|event, window, cx| hint::modifiers_changed(event.modifiers, window, cx))
-            .capture_any_mouse_down(|event, _, cx| hint::interrupted(event.modifiers, cx))
+            .capture_any_mouse_down(|event, window, cx| {
+                hint::interrupted(event.modifiers, cx);
+                #[cfg(target_os = "macos")]
+                crate::ui::webview::window_pressed(window);
+                let _ = window;
+            })
             // The keyboard's fallback holder (see `keep_keyboard`): inside the
             // root, so key events reach its listeners, and without size, so
             // a click is never taken as a request to focus it.
@@ -680,6 +685,34 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
+            .child(webview_sweep(self.hint.is_some(), cx))
+    }
+}
+
+/// Painted after everything else: web pages go where their nodes were drawn
+/// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
+/// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
+/// the modifier hint (`hint`), something being dragged.
+fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
+    #[cfg(target_os = "macos")]
+    {
+        let covered = hint
+            || cx.has_active_drag()
+            || modal_open(cx)
+            || !cx.global::<PendingApprovals>().0.is_empty()
+            || crate::ui::backdrop::legend_shown();
+        deferred(
+            gpui::canvas(|_, _, _| (), move |_, (), window, cx| crate::ui::webview::end_frame(window, covered, cx))
+                .absolute()
+                .size_0(),
+        )
+        .priority(100)
+        .into_any_element()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (hint, cx);
+        div().into_any_element()
     }
 }
 

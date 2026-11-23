@@ -12,10 +12,11 @@
 //! [`adopt_legacy`].
 //!
 //! "threads" (driving Claude threads: sending, answering prompts, full
-//! access) is the one exception: built-ins, and the user's own copies of
-//! them, have it without asking (see [`trusted_builtin`]). The composer and
-//! the conversation can't work without it, and they are the app's own UI;
-//! asking would only teach the user to click Allow.
+//! access) and "web" (opening web pages) are the exceptions: built-ins, and
+//! the user's own copies of them, have them without asking (see
+//! [`trusted_builtin`]). The composer, the conversation and the browser can't
+//! work without them, and they are the app's own UI; asking would only teach
+//! the user to click Allow.
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -44,6 +45,10 @@ pub const CAPABILITY: &str = "process";
 /// The capability driving threads needs (`send`, `start-thread`,
 /// `answer-permission`, `set-mode`…; see `src/plugins/host_api.rs`).
 pub const THREADS: &str = "threads";
+
+/// The capability web pages need (`webview-open`): a page can reach the
+/// network, which nothing else in the sandbox can.
+pub const WEB: &str = "web";
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
@@ -150,7 +155,7 @@ pub fn grantee_named(id: &str, cx: &App) -> Option<Grantee> {
 /// to …" in the errors. With `ask`, the first use puts the question to the
 /// user. Plugins match "Waiting for the user" in the error, so keep it.
 pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
-    if capability == THREADS
+    if (capability == THREADS || capability == WEB)
         && let Some((origin, key)) = &host.source
         && trusted_builtin(&host.plugin_id, *origin, key, host.app())
     {

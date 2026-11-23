@@ -439,6 +439,28 @@ can open text files of any size and list folders:
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
   under the folder, changes (checked about twice a second).
 
+## Web pages
+
+With the "web" capability (built-ins and your copies of them have it without asking), a plugin
+can show web pages, drawn by the system's WebKit:
+
+- `host::webview_open(url, on_change)` returns a handle. The page shows nowhere until
+  `host::webview_show(node_id, Some(handle))` puts it over one of your nodes (a box with that
+  `id`), sized and clipped to it whenever the node is drawn. Call `webview_show` only when the
+  pairing changes: each call re-renders. It's a native view above everything you draw, so
+  nothing of yours can overlap it (no menus over it); while a window (⌘K, Settings) is open
+  it's hidden and a snapshot shows instead.
+- When the page's address, title or loading changes you get `UiEvent::Action(on_change)` with
+  no view: read `host::webview_state(handle)` (url, title, loading, progress, back/forward,
+  error, focused, zoom). `None` means it's gone (the app restarted): open it again.
+- `webview_navigate`, `webview_back`, `webview_forward`, `webview_reload`, `webview_stop`,
+  `webview_set_zoom`, `webview_find(handle, query, forward)`, `webview_focus` (give the page the
+  keyboard) and `webview_close`. A page takes the keyboard when clicked; the host then focuses
+  your view, so keys you claim with `set_view_keys` still reach you, and Esc/typing go to the
+  page. New windows (`target=_blank`, ⌘-click) open as new tabs.
+- `hal.browser` (`http:`/`https:` references) is the example. `host::select_input(id)` focuses
+  an input with its text selected (its address bar uses it).
+
 ## Writing files, screenshots
 
 With the "write-files" capability: `host::write_file(path, bytes)` (atomic, makes folders),

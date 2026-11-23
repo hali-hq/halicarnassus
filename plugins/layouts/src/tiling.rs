@@ -1355,7 +1355,8 @@ impl Tiling {
         let catalog = host::catalog();
         let alive = |reference: &str| match Ref::parse(reference) {
             Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
-            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE => true,
+            // Files and web pages can always be shown again.
+            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE || matches!(r.kind.as_str(), "http" | "https") => true,
             Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
             None => false,
         };

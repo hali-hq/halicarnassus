@@ -31,7 +31,8 @@ use crate::thread::PermissionRules;
 /// The tool's name as Claude Code knows it (server `hal`, tool `hal`).
 pub const TOOL: &str = "mcp__hal__hal";
 
-/// `hal` commands every session may run without asking: reading state, building
+/// `hal` commands every session may run without asking: reading state (web pages'
+/// text and pictures too, but not running JavaScript in them), building
 /// plugins, driving the window (to test changes), `restart` (which keeps every
 /// conversation running) and reading threads. Left out on purpose, so they still
 /// need the user or auto mode's check: `grant`/`revoke` (process access is the
@@ -57,6 +58,9 @@ pub const PREAPPROVED: &[&str] = &[
     "thread show",
     "thread wait",
     "views",
+    "browser list",
+    "browser read",
+    "browser screenshot",
     "mouse",
     "modifiers",
     // Plugin methods: what a plugin's own skill tells Claude to run.

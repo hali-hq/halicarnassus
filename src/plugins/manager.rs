@@ -965,6 +965,8 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
         if !shared {
             super::screen::forget_plugin(id, cx);
             crate::textfiles::close_plugin(id);
+            #[cfg(target_os = "macos")]
+            crate::ui::webview::close_plugin(id);
         }
         crate::processes::kill_plugin(id);
         super::session_store::clear(id);

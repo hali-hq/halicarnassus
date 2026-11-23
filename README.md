@@ -28,6 +28,7 @@ and watch the window update while you keep working.
 │  hal.plugins   Settings → Plugins (customize, create) and Layout          │
 │  hal.files     file tree                        (panel, ⌘⇧E)              │
 │  hal.viewer    shows file: references, any size (panes, ctrl-G)           │
+│  hal.browser   web pages in panes (system WebKit), links from threads     │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.idle-compact  /compact idle threads before their cache expires       │
@@ -121,7 +122,8 @@ hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
 hal build <id>                     build now and wait; prints compiler errors, fails if it fails
 hal layout <layout>                switch layout
-hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
+hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, https://…, panel:<plugin>/<panel>…
+hal browser list|read|eval|screenshot  the app's web pages: list them, read their text, run JS, take a picture
 hal views                          what's on screen, where, and which view has focus
 hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
@@ -200,6 +202,10 @@ runtime (`themes`).
 
 ## Features
 
+- A **browser** in panes: the system's WebKit (no bundled engine), so it opens fast and costs
+  little. Links in conversations open in it (⌥-click: the default browser), and threads drive
+  it with `hal open https://…` and `hal browser read|screenshot|eval`, to look at what they
+  build. One profile (cookies, logins) per app data folder; pages come back after a restart.
 - Streaming Markdown, a selectable transcript (drag, double/triple-click, ⌘C), tool calls as a
   compact work log with diffs, todo lists, plans and nested **subagent** activity
 - Inline permission prompts, **AskUserQuestion** as a real question card
@@ -271,7 +277,8 @@ src/
   bin/hal/             the `hal` CLI (a thin client of cli.rs; also the sessions' hooks)
   locations.rs         data folder and socket path (shared with bin/hal/)
   ui/                  primitives: text_input, markdown, selection, icons, theme,
-                       terminal, file_view (the huge-file viewer)
+                       terminal, file_view (the huge-file viewer), backdrop (glass),
+                       webview (web pages: WKWebView over a plugin's node)
   dev.rs               env-driven test hooks
   handoff.rs           restarting in place (hal restart, ⌘⌥⇧R)
 plugins/
