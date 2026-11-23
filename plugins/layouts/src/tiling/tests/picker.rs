@@ -158,7 +158,7 @@ fn picker_fields_name_their_pane() {
 
 #[test]
 fn titles_never_show_bare_ids() {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new() };
+    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false };
     assert_eq!(cx.title("terminal:term-2"), "Terminal");
     assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
     assert_eq!(cx.title("panel:hal.files/files"), "files");

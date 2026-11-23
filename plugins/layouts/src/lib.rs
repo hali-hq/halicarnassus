@@ -44,12 +44,15 @@ struct Layouts {
     /// Bumped on each showing, so an earlier timer doesn't take down a
     /// later notice.
     notice_generation: u32,
+    /// How panes are drawn, as the theme last asked (saved as `pane-style`).
+    chrome: tiling::Chrome,
 }
 persist!(Layouts { ws });
 
 /// How long the last-pane notice stays, as long as ⌘Q's.
 const NOTICE_MS: u32 = 1500;
 const NOTICE_TIMER: &str = "last-pane-notice:";
+const PANE_STYLE_KEY: &str = "pane-style";
 
 impl Layouts {
     fn load(&mut self) {
@@ -294,6 +297,7 @@ impl Plugin for Layouts {
             self.loaded = true;
             self.ws.publish_offscreen();
         }
+        self.chrome = host::kv_get(PANE_STYLE_KEY).and_then(|s| tiling::Chrome::parse(&s)).unwrap_or_default();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -306,9 +310,19 @@ impl Plugin for Layouts {
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
     /// pane showing `old`, else beside. `open-at <reference> [options]`
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
-    /// (`hal views`).
+    /// (`hal views`). `pane-style <flat|islands>` (`hal.themes`, as a theme
+    /// is picked): how panes are drawn.
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
+            ("pane-style", [style]) => {
+                let chrome = tiling::Chrome::parse(style).ok_or_else(|| format!("No pane style “{style}”: flat or islands."))?;
+                if chrome != self.chrome {
+                    self.chrome = chrome;
+                    host::kv_set(PANE_STYLE_KEY, Some(chrome.name()));
+                }
+                Ok(String::new())
+            }
+            ("pane-style", _) => Err("pane-style takes one style: flat or islands.".into()),
             ("open-choosing", [reference]) if Self::showing() => {
                 self.load();
                 self.tiling().new_pane_showing(reference);
@@ -434,10 +448,10 @@ impl Plugin for Layouts {
             div()
                 .size_full()
                 .flex_col()
-                .child(self.ws.render_bar())
-                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false)))
+                .child(self.ws.render_bar(self.chrome))
+                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false, self.chrome)))
         } else {
-            self.ws.tiling().render(view.width, true)
+            self.ws.tiling().render(view.width, true, self.chrome)
         };
         match self.notice(view.width) {
             Some(notice) => div().relative().size_full().child(layout).child(notice),

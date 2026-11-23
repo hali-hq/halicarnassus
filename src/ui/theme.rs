@@ -55,11 +55,18 @@ macro_rules! colors {
                 return Some(color);
             }
             match name.replace('-', "_").as_str() {
+                "divider" => Some(divider()),
                 $(stringify!($name) => Some($value.into()),)*
                 _ => None,
             }
         }
     };
+}
+
+/// The lines between a split's panes: `border`, unless a theme sets its own
+/// (one with gaps between panes makes them transparent).
+pub fn divider() -> Hsla {
+    overridden("divider").unwrap_or_else(border)
 }
 
 colors! {
