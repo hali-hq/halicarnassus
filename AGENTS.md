@@ -87,6 +87,17 @@ The user usually has several threads working on this repo at once.
   with `HAL_DATA_DIR=/tmp/<name> hal …`, which wins over the `HAL_SOCKET` your thread inherits
   from the app you run in. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
+- **Shut test instances down when you're done** with them, before you report back. The user
+  shouldn't find leftover windows. Also stop the old one before relaunching after a
+  rebuild: a leftover instance on the same data dir keeps the socket, so `hal` keeps talking
+  to the old build.
+  - Get its pid from `HAL_DATA_DIR=/tmp/<name> hal whoami` (check that the app path and data
+    dir are yours), then `kill <pid>`. Or note `$!` when you launch it.
+  - Don't `pkill -f` on the worktree path. The command line is only
+    `./target/debug/halicarnassus`, so the pattern matches nothing and the instance lives on.
+  - Kill only instances you started; other threads' test copies aren't yours to stop.
+  - As a backstop, launch with `HAL_EXIT_AFTER=<seconds>` (say 1800), so one you forget
+    still quits on its own.
 - **Updating the app you're running in:** never quit, kill or relaunch it; other threads run
   in it. To put a host change live, rebuild with `scripts/bundle.sh`, then run
   `hal restart`; restarting in place is safe, so you don't need to ask first. The app restarts in place on the new build. Every conversation keeps
@@ -112,6 +123,6 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    quit the app yourself: other threads may be running in it. Run it from the main checkout on
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
-6. Remove the worktree and delete the merged branch.
+6. Stop the test instances you started, remove the worktree and delete the merged branch.
 
 "Merge" on its own means steps 1–4 and 6. Skip the install only when the user says so.
