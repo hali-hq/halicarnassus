@@ -1,0 +1,12 @@
+[package]
+name = "codex"
+description = "OpenAI's Codex as an agent provider: threads run `codex app-server`"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

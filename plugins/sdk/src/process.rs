@@ -193,6 +193,61 @@ impl Output {
     }
 }
 
+/// Whole lines of a process's output, for programs that write one message
+/// per line (JSON-RPC, stream-json). [`Lines::start`] is where the line not
+/// finished yet begins: keep it (in [`session`](crate::session) storage, say)
+/// and a fresh instance carries on with [`Lines::from_offset`], reading that
+/// line again rather than losing it.
+#[derive(Clone, Debug, Default)]
+pub struct Lines {
+    out: Output,
+    /// The unfinished line so far.
+    partial: Vec<u8>,
+}
+
+/// Most bytes of an unfinished line kept between reads; past this it's
+/// dropped (the host keeps only the last few MB of output anyway).
+const MAX_LINE: usize = 64 << 20;
+
+impl Lines {
+    /// Continue from `offset`, the start of a line.
+    pub fn from_offset(id: &str, offset: u64) -> Self {
+        Lines {
+            out: Output::from_offset(id, offset),
+            partial: Vec::new(),
+        }
+    }
+
+    /// Where the unfinished line starts (everything before it has been read).
+    pub fn start(&self) -> u64 {
+        self.out.offset - self.partial.len() as u64
+    }
+
+    /// The lines finished since the last call, without their newlines.
+    /// Invalid UTF-8 becomes U+FFFD. Output the host dropped before we read
+    /// it takes the unfinished line with it.
+    pub fn read(&mut self) -> Vec<String> {
+        let missed = self.out.missed;
+        let bytes = self.out.read();
+        if self.out.missed > missed {
+            self.partial.clear();
+        }
+        self.partial.extend_from_slice(&bytes);
+        let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else {
+            if self.partial.len() > MAX_LINE {
+                self.partial.clear();
+            }
+            return Vec::new();
+        };
+        let rest = self.partial.split_off(end + 1);
+        let done = std::mem::replace(&mut self.partial, rest);
+        String::from_utf8_lossy(&done)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// How many bytes at the end of `bytes` start a UTF-8 character that isn't
 /// complete yet.
 fn incomplete_tail(bytes: &[u8]) -> usize {

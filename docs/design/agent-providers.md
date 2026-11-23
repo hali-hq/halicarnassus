@@ -147,6 +147,14 @@ The contract may only grow by adding things (no new record fields or variant cas
      `workspace-write`; Accept edits → `on-failure` + `workspace-write`; Plan → `read-only`;
      Full access → `never` + `danger-full-access`.
    - The `hal` MCP server is passed through `-c mcp_servers.hal…`.
+   *Done (T-3nn9):* `plugins/codex`. One app-server per session. A model probe at load
+   provides the models (or says Codex isn't installed). Messages start a turn, or join the
+   running one with `turn/steer`. Approvals of commands, file changes and MCP tool calls (MCP
+   *elicitations*, tied to the latest tool call) become permission cards; "Always allow"
+   sends Codex's proposed exec-policy amendment, or `acceptForSession`. Modes map as above,
+   except Accept edits, which is `on-request` like Auto (`on-failure` is gone). Context usage
+   comes from `thread/tokenUsage/updated`. Codex reports no cost. Questions
+   (`item/tool/requestUserInput`) are declined for now.
 5. **`hal.acp`**: one ACP client for Antigravity (`agy acp`) and Gemini CLI (`gemini --acp`).
    - Uses `session/new` with `mcpServers`, `session/load`, `session/prompt`, `session/cancel`
      and `session/request_permission`.
