@@ -94,6 +94,26 @@ struct Tab {
     show: String,
     back: Vec<String>,
     forward: Vec<String>,
+    /// The name the user gave it (its right-click menu, Pane: Rename tab).
+    name: Option<TabName>,
+}
+
+/// A name the user gave a tab, for what it showed then: the strip shows it
+/// instead of that thing's title while the tab shows it (again, after ⌘[),
+/// and the title otherwise, so a tab never wears a name meant for
+/// something it no longer shows.
+#[derive(Clone, Debug, PartialEq)]
+struct TabName {
+    text: String,
+    /// The reference it names.
+    of: String,
+}
+
+impl TabName {
+    /// The name, if it's for `show`.
+    fn for_show<'a>(name: Option<&'a TabName>, show: &str) -> Option<&'a str> {
+        name.filter(|n| n.of == show).map(|n| n.text.as_str())
+    }
 }
 
 /// A pane: one or more tabs, one of them shown. The shown tab lives in
@@ -109,6 +129,8 @@ pub struct Pane {
     back: Vec<String>,
     /// What ⌘[ went back from, nearest last (⌘]).
     forward: Vec<String>,
+    /// The shown tab's name, if the user gave it one (see [`TabName`]).
+    name: Option<TabName>,
     /// Its other tabs, in strip order (the shown one left out).
     tabs: Vec<Tab>,
     /// Where the shown tab sits in the strip.
@@ -117,9 +139,8 @@ pub struct Pane {
 
 impl Pane {
     fn new(id: u32, show: impl Into<String>) -> Self {
-        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new(), tabs: Vec::new(), at: 0 }
+        Pane { id, show: show.into(), back: Vec::new(), forward: Vec::new(), name: None, tabs: Vec::new(), at: 0 }
     }
-
 
     pub fn tab_count(&self) -> usize {
         self.tabs.len() + 1
@@ -137,6 +158,41 @@ impl Pane {
         out
     }
 
+    /// Each tab's name for what it shows, if the user gave it one, in strip
+    /// order.
+    pub fn tab_names(&self) -> Vec<Option<&str>> {
+        let mut out: Vec<Option<&str>> =
+            self.tabs.iter().map(|t| TabName::for_show(t.name.as_ref(), &t.show)).collect();
+        out.insert(self.at, self.shown_name());
+        out
+    }
+
+    /// The shown tab's name for what it shows, if the user gave it one.
+    pub fn shown_name(&self) -> Option<&str> {
+        TabName::for_show(self.name.as_ref(), &self.show)
+    }
+
+    /// Name tab `ix`, for what it shows now (`name` trimmed; empty takes the
+    /// name away, so it says what it shows again). Returns whether it
+    /// changed.
+    fn rename_tab(&mut self, ix: usize, name: &str) -> bool {
+        let (slot, show) = if ix == self.at {
+            (&mut self.name, &self.show)
+        } else {
+            match self.tabs.get_mut(if ix < self.at { ix } else { ix - 1 }) {
+                Some(tab) => (&mut tab.name, &tab.show),
+                None => return false,
+            }
+        };
+        let name = name.trim();
+        let name = (!name.is_empty()).then(|| TabName { text: name.to_owned(), of: show.clone() });
+        if *slot == name {
+            return false;
+        }
+        *slot = name;
+        true
+    }
+
     /// The tab showing `reference`, if one does.
     fn tab_showing(&self, reference: &str) -> Option<usize> {
         self.tab_shows().iter().position(|s| *s == reference)
@@ -147,6 +203,7 @@ impl Pane {
             show: std::mem::take(&mut self.show),
             back: std::mem::take(&mut self.back),
             forward: std::mem::take(&mut self.forward),
+            name: self.name.take(),
         }
     }
 
@@ -154,6 +211,7 @@ impl Pane {
         self.show = tab.show;
         self.back = tab.back;
         self.forward = tab.forward;
+        self.name = tab.name;
     }
 
     /// Show tab `ix`. Returns whether it changed.
@@ -325,6 +383,8 @@ pub struct Tiling {
     recent: Vec<u32>,
     /// The pane whose menu is open.
     menu: Option<u32>,
+    /// The tab whose menu is open (its name field and Close tab).
+    tab_menu: Option<TabMenu>,
     /// The pane whose close is waiting for a confirmation (something runs in it).
     confirm_close: Option<u32>,
     /// The pane whose picker is being typed in, and what's typed there.
@@ -414,6 +474,7 @@ impl Tiling {
             focused: base + 3,
             recent: vec![base + 3],
             menu: None,
+            tab_menu: None,
             confirm_close: None,
             query: None,
             picked: 0,

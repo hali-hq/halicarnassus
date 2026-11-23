@@ -66,7 +66,8 @@ and watch the window update while you keep working.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
   A pane can hold **tabs** (⌘T, ⌃Tab to cycle, ⌘W closes one), each with its own history;
-  drop something on the tab strip to open it in a new tab.
+  drop something on the tab strip to open it in a new tab. Right-click a tab (or ⌘K, *Pane:
+  Rename tab*) to name it; a tab with a working thread shows its mark even when selected.
   **Workspaces** (⌘⇧T, ⌘⇧W closes one) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
   one can be tagged with a project. Each shows the sidebar or not (⌘B hides it in that one
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
