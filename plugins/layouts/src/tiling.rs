@@ -322,6 +322,13 @@ pub struct Tiling {
     added: Option<Added>,
     /// The boundary a resize key just moved, lit for a moment.
     flash: Option<Flash>,
+    /// What the other workspaces' panes show: open already, so a picker
+    /// leaves it out of Active and Recent, and picking it goes there. Set by
+    /// the workspaces before each render and event; not saved.
+    pub elsewhere: Vec<String>,
+    /// Picked in a picker, but another workspace shows it: the workspaces
+    /// go there ([`Tiling::take_jump`]).
+    jump: Option<String>,
 }
 
 struct Added {
@@ -380,6 +387,8 @@ impl Tiling {
             sidebar_share: None,
             added: None,
             flash: None,
+            elsewhere: Vec::new(),
+            jump: None,
         }
     }
 
@@ -1029,11 +1038,7 @@ impl Tiling {
     /// An opened thread becomes the active one.
     pub fn open(&mut self, reference: &str, placement: Placement) -> bool {
         let changed = self.place(reference, placement);
-        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(reference);
         changed
     }
 
@@ -1382,11 +1387,7 @@ impl Tiling {
         self.menu = None;
         self.query = None;
         self.focus(pane);
-        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(&show);
         // Give the keyboard to what it shows now, once it's mounted.
         focus_view_soon(pane);
         true
@@ -1464,11 +1465,7 @@ impl Tiling {
             self.start_picking(pane);
             return;
         }
-        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(show);
         focus_view_soon(pane);
     }
 
@@ -2165,11 +2162,7 @@ impl Tiling {
                     Some(id) if shows.is_empty() => self.start_picking(id),
                     Some(id) => {
                         // Shown like any `open`: a thread becomes the active one.
-                        if let Some(thread) = shows.strip_prefix("thread:").filter(|t| !t.is_empty())
-                            && host::active_thread().as_deref() != Some(thread)
-                        {
-                            host::select_thread(thread);
-                        }
+                        select_thread_of(&shows);
                         focus_view_soon(id);
                     }
                     None => return false,
@@ -2397,10 +2390,17 @@ impl Tiling {
     /// and give it the keyboard, once it's drawn (its workspace was just
     /// switched to). Returns whether a pane shows it.
     pub fn reveal(&mut self, reference: &str) -> bool {
-        let Some(id) = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference)) else { return false };
-        self.focus(id);
+        let Some(id) = self.bring_forward(reference) else { return false };
         focus_view_soon(id);
         true
+    }
+
+    /// Focus the pane showing `reference`, bringing its tab to the front.
+    /// Returns the pane, if one shows it.
+    fn bring_forward(&mut self, reference: &str) -> Option<u32> {
+        let id = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference))?;
+        self.focus(id);
+        Some(id)
     }
 
     /// What the pane commands act on shows: a workspace tab's title when it
@@ -2580,15 +2580,79 @@ impl Tiling {
     fn show_in(&mut self, pane: u32, reference: &str) -> bool {
         self.menu = None;
         self.query = None;
+        match self.jump_from(pane, reference) {
+            Jump::No => {}
+            Jump::Here(id) => {
+                focus_view_soon(id);
+                select_thread_of(reference);
+                return true;
+            }
+            Jump::Elsewhere { closed } => return closed,
+        }
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.navigate(reference);
-        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(reference);
         true
+    }
+
+    /// `reference` was picked in `pane`'s picker: if another pane or tab
+    /// shows it already, here or in another workspace, go there rather than
+    /// show it twice. `pane`'s tab closes if it was opened only to pick (it
+    /// shows nothing), and so does the pane if that was its only tab.
+    fn jump_from(&mut self, pane: u32, reference: &str) -> Jump {
+        let here = self.root.pane(pane).is_some_and(|p| p.show == reference);
+        let elsewhere = self.elsewhere.iter().any(|r| r == reference);
+        if here || !(self.shows(reference) || elsewhere) {
+            return Jump::No;
+        }
+        let closed = self.close_if_empty(pane);
+        match self.bring_forward(reference) {
+            Some(id) => Jump::Here(id),
+            None => {
+                // The workspaces take it from here.
+                self.jump = Some(reference.to_owned());
+                Jump::Elsewhere { closed }
+            }
+        }
+    }
+
+    /// Close `pane`'s shown tab if it shows nothing (it was opened to pick
+    /// something), or the pane if that's its only tab and another pane is
+    /// left. Returns whether anything closed.
+    fn close_if_empty(&mut self, pane: u32) -> bool {
+        let pane_count = self.pane_count();
+        let Some(p) = self.root.pane_mut(pane).filter(|p| p.show.is_empty()) else { return false };
+        if p.tab_count() > 1 {
+            let at = p.current_tab();
+            return p.close_tab(at);
+        }
+        if pane_count < 2 {
+            return false;
+        }
+        self.close(pane);
+        true
+    }
+
+    /// What a picker picked that another workspace shows, for the
+    /// workspaces to go to (see [`Tiling::elsewhere`]).
+    pub fn take_jump(&mut self) -> Option<String> {
+        self.jump.take()
+    }
+
+    /// What this tree's panes and tabs show, and the other workspaces'
+    /// (`elsewhere`): a picker leaves these out of Active and Recent.
+    fn open_references(&self) -> Vec<String> {
+        let mut out = self.elsewhere.clone();
+        for id in self.pane_ids() {
+            let Some(p) = self.root.pane(id) else { continue };
+            for show in p.tab_shows() {
+                if !show.is_empty() && show != "thread:" && !out.iter().any(|r| r == show) {
+                    out.push(show.to_owned());
+                }
+            }
+        }
+        out
     }
 
     /// A new thread in `pane` (its picker's "New thread"), in the
@@ -2606,11 +2670,10 @@ impl Tiling {
 
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
     fn picker_key(&mut self, pane: u32, key: &str) -> bool {
-        let catalog = host::catalog();
-        let recent = host::recent();
-        let active = active_ref();
-        let catalog = with_files(catalog, self.query_for(pane));
-        let rows = picker_items(&catalog, self.query_for(pane), &recent, active.as_deref());
+        let catalog = with_files(host::catalog(), self.query_for(pane));
+        let (recent, active, live, open) = (host::recent(), active_ref(), live_now(), self.open_references());
+        let ranking = Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
+        let rows = picker_items(&catalog, self.query_for(pane), &ranking);
         match key {
             "up" | "down" => {
                 self.picked = match key {
@@ -2750,6 +2813,12 @@ struct Ctx {
     /// drawn, not on every render.
     recent: OnceCell<Vec<String>>,
     active: OnceCell<Option<String>>,
+    /// Threads being worked on (`util::live_threads`), also fetched when a
+    /// picker is drawn.
+    live: OnceCell<Vec<String>>,
+    /// What the panes show, in every workspace (see
+    /// [`Tiling::open_references`]).
+    open: Vec<String>,
     panes: usize,
     focused: u32,
     /// The pane under the ghost's glass while choosing where it goes: the
@@ -2780,6 +2849,11 @@ impl Ctx {
 
     fn active(&self) -> Option<&str> {
         self.active.get_or_init(active_ref).as_deref()
+    }
+
+    /// What a picker ranks by.
+    fn ranking(&self) -> Ranking<'_> {
+        Ranking { recent: self.recent(), active: self.active(), live: self.live.get_or_init(live_now), open: &self.open }
     }
 
     fn title(&self, reference: &str) -> String {
@@ -2816,6 +2890,8 @@ impl Tiling {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
+            live: OnceCell::new(),
+            open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),
             ghost: None,
@@ -3044,7 +3120,7 @@ impl Tiling {
         let id = pane.id;
         let query = self.query_for(id);
         let catalog = with_files(cx.catalog.clone(), query);
-        let rows = picker_items(&catalog, query, cx.recent(), cx.active());
+        let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
         let mut list = div()
             .id(picker_list_id(id))
@@ -3462,6 +3538,19 @@ fn picker_input(input: &str) -> Option<u32> {
     input.strip_prefix("tile-filter-")?.parse().ok()
 }
 
+/// Where a pick went instead of the pane it was picked in
+/// ([`Tiling::jump_from`]).
+#[derive(Debug, PartialEq)]
+enum Jump {
+    /// Nowhere: nothing else shows it (or that pane does already).
+    No,
+    /// To this pane, which shows it.
+    Here(u32),
+    /// To another workspace, which shows it (`Tiling::take_jump`); `closed`:
+    /// the empty pane or tab it was picked in closed.
+    Elsewhere { closed: bool },
+}
+
 /// What a picker row does.
 #[derive(Clone, Copy)]
 enum Pick<'a> {
@@ -3477,6 +3566,9 @@ enum Section {
     /// "New thread" and the plugins' launchers ("New web page"), above
     /// everything (no heading).
     Actions,
+    /// Threads being worked on (`util::live_threads`) that no pane shows.
+    Live,
+    /// Where the user went lately, that no pane shows.
     Recent,
     Panels,
     /// What plugins list: terminals, open files…
@@ -3488,6 +3580,7 @@ impl Section {
     fn heading(self) -> Option<&'static str> {
         match self {
             Section::Actions => None,
+            Section::Live => Some("Active"),
             Section::Recent => Some("Recent"),
             Section::Panels => Some("Panels"),
             Section::Open => Some("Open"),
@@ -3505,7 +3598,6 @@ struct PickRow<'a> {
 /// Conversations listed below the recent ones; typing finds the rest.
 const SHOWN_CONVERSATIONS: usize = 30;
 
-/// The active thread's reference, which pickers list first.
 /// A launcher: a catalog entry `<kind>:new` ("New web page", "New
 /// terminal"). The plugin that shows its kind swaps a pane asked to show it
 /// for the new thing (`show-instead`), so it's never a place of its own.
@@ -3563,21 +3655,64 @@ fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
     catalog
 }
 
+/// Make the thread `reference` names the active one, if it names one and it
+/// isn't already: what showing it in a pane means.
+fn select_thread_of(reference: &str) {
+    if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
+        && host::active_thread().as_deref() != Some(thread)
+    {
+        host::select_thread(thread);
+    }
+}
+
 fn active_ref() -> Option<String> {
     host::active_thread().map(|t| Ref::thread(t).as_string())
 }
 
+/// Threads being worked on now (`util::live_threads`).
+fn live_now() -> Vec<String> {
+    util::live_threads(&host::threads(), host::now())
+}
+
+/// What a picker ranks its catalog by.
+struct Ranking<'a> {
+    /// Where the user went lately (`host::recent`), most recent first.
+    recent: &'a [String],
+    /// The active thread's reference, which counts as the most recent.
+    active: Option<&'a str>,
+    /// Threads being worked on (`util::live_threads`), most recently updated
+    /// first.
+    live: &'a [String],
+    /// What the layout shows already, in a pane or tab of any workspace:
+    /// never suggested (picking it goes there).
+    open: &'a [String],
+}
+
+impl Ranking<'_> {
+    /// How recently the user was at `reference` ([`util::recency`]); a live
+    /// thread counts as visited at its place in `live`, so search ranks it
+    /// among the recent ones.
+    fn rank(&self, reference: &str) -> Option<usize> {
+        let visited = util::recency(reference, self.active, self.recent);
+        let live = self.live.iter().position(|r| r == reference).map(|ix| ix + 1);
+        visited.into_iter().chain(live).min()
+    }
+
+    fn is_open(&self, reference: &str) -> bool {
+        self.open.iter().any(|r| r == reference)
+    }
+}
+
 /// What a picker lists, the way ⌘K does. With nothing typed: "New thread",
-/// then the places you were in lately (the active thread first), then
-/// panels, what plugins list and the other conversations (most recently
-/// updated first). Else the best matches, recently used ones ahead of close
-/// calls. Parts of a conversation pane aren't listed.
-fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, recent: &[String], active: Option<&str>) -> Vec<PickRow<'a>> {
+/// then the threads being worked on (Active) and the places you were in
+/// lately (Recent, the active thread first), neither of them already open
+/// in a pane, then panels, what plugins list and the other conversations
+/// (most recently updated first). Else the best matches, recently used ones
+/// ahead of close calls. Parts of a conversation pane aren't listed.
+fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking: &Ranking) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
         !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
     });
-    // The same ranking as ⌘K's, the active thread first.
-    let rank = |i: &CatalogItem| util::recency(&i.entry.reference, active, recent);
     let query = query.trim();
     if query.is_empty() {
         let mut out = vec![PickRow { pick: Pick::NewThread, section: Section::Actions }];
@@ -3588,13 +3723,27 @@ fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, recent: &[String], 
                 .map(|i| PickRow { pick: Pick::Item(i), section: Section::Actions }),
         );
         let usable = usable.filter(|i| !is_launcher(&i.entry.reference));
-        let mut ranked: Vec<(usize, &CatalogItem)> = usable.clone().filter_map(|i| Some((rank(i)?, i))).collect();
+        let live: Vec<&CatalogItem> = ranking
+            .live
+            .iter()
+            .filter(|r| !ranking.is_open(r))
+            .filter_map(|r| usable.clone().find(|i| i.entry.reference == *r))
+            .take(util::SHOWN_LIVE)
+            .collect();
+        let is_live = |i: &CatalogItem| live.iter().any(|l| l.entry.reference == i.entry.reference);
+        // The same ranking as ⌘K's, the active thread first.
+        let mut ranked: Vec<(usize, &CatalogItem)> = usable
+            .clone()
+            .filter(|i| !ranking.is_open(&i.entry.reference) && !is_live(i))
+            .filter_map(|i| Some((util::recency(&i.entry.reference, ranking.active, ranking.recent)?, i)))
+            .collect();
         ranked.sort_by_key(|(r, _)| *r);
         let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
         ranked.truncate(shown);
         let is_recent = |i: &CatalogItem| ranked.iter().any(|(_, r)| r.entry.reference == i.entry.reference);
+        out.extend(live.iter().map(|i| PickRow { pick: Pick::Item(i), section: Section::Live }));
         out.extend(ranked.iter().map(|(_, i)| PickRow { pick: Pick::Item(i), section: Section::Recent }));
-        let rest: Vec<&CatalogItem> = usable.filter(|i| !is_recent(i)).collect();
+        let rest: Vec<&CatalogItem> = usable.filter(|i| !is_live(i) && !is_recent(i)).collect();
         for (section, limit) in
             [(Section::Panels, usize::MAX), (Section::Open, usize::MAX), (Section::Conversations, SHOWN_CONVERSATIONS)]
         {
@@ -3615,7 +3764,8 @@ fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, recent: &[String], 
             haystack.push(' ');
             haystack.push_str(i.entry.detail.as_deref().unwrap_or(""));
             let score = util::fuzzy_score(query, &haystack)?;
-            Some((score + util::recency_bonus(rank(i)), PickRow { pick: Pick::Item(i), section: section_of(i) }))
+            let bonus = util::recency_bonus(ranking.rank(&i.entry.reference));
+            Some((score + bonus, PickRow { pick: Pick::Item(i), section: section_of(i) }))
         })
         .collect();
     if let Some(score) = util::fuzzy_score(query, "New thread") {
@@ -3787,6 +3937,8 @@ impl Persist for Tiling {
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             added: None,
             flash: None,
+            elsewhere: Vec::new(),
+            jump: None,
         })
     }
 }
@@ -4123,6 +4275,8 @@ mod tests {
             catalog: Vec::new(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
+            live: OnceCell::new(),
+            open: Vec::new(),
             panes: 2,
             focused: 3,
             ghost: None,
@@ -4946,7 +5100,7 @@ mod tests {
 
     /// The header's own click (its root node, last in the wire format).
     fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new() };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new() };
         let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
         nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
     }
@@ -4981,6 +5135,11 @@ mod tests {
             .collect()
     }
 
+    /// Ranked only by where the user went: nothing live, nothing open.
+    fn visited<'a>(recent: &'a [String], active: Option<&'a str>) -> Ranking<'a> {
+        Ranking { recent, active, live: &[], open: &[] }
+    }
+
     #[test]
     fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
         let mut catalog: Vec<CatalogItem> = (0..40).map(|n| item(&format!("thread:t{n}"), &format!("Thread {n}"))).collect();
@@ -4990,7 +5149,7 @@ mod tests {
         catalog.push(item("terminal:term-2", "zsh"));
         // Went to term-2, then t5, then Files; t3 is active.
         let recent: Vec<String> = ["panel:hal.files/files", "thread:t5", "terminal:term-2", "gone:x"].map(String::from).into();
-        let rows = picker_items(&catalog, "", &recent, Some("thread:t3"));
+        let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")));
         let all = refs(&rows);
         assert_eq!(&all[..5], ["new", "thread:t3", "panel:hal.files/files", "thread:t5", "terminal:term-2"]);
         assert_eq!(rows[1].section, Section::Recent);
@@ -5000,10 +5159,76 @@ mod tests {
         assert_eq!(all.len(), 6 + SHOWN_CONVERSATIONS);
         assert!(!all[6..].contains(&"thread:t3") && !all[6..].contains(&"thread:t5"));
         // Searching looks through everything; recent wins a close call.
-        assert_eq!(refs(&picker_items(&catalog, "thread 39", &recent, None))[0], "thread:t39");
-        assert_eq!(refs(&picker_items(&catalog, "zsh", &recent, None))[..2], ["terminal:term-2", "terminal:term-1"]);
-        assert_eq!(refs(&picker_items(&catalog, "new thr", &recent, None))[0], "new");
-        assert!(picker_items(&catalog, "composer", &recent, None).is_empty());
+        assert_eq!(refs(&picker_items(&catalog, "thread 39", &visited(&recent, None)))[0], "thread:t39");
+        assert_eq!(refs(&picker_items(&catalog, "zsh", &visited(&recent, None)))[..2], ["terminal:term-2", "terminal:term-1"]);
+        assert_eq!(refs(&picker_items(&catalog, "new thr", &visited(&recent, None)))[0], "new");
+        assert!(picker_items(&catalog, "composer", &visited(&recent, None)).is_empty());
+    }
+
+    #[test]
+    fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
+        let catalog: Vec<CatalogItem> = ["thread:a", "thread:b", "thread:c", "thread:d", "thread:e", "panel:hal.files/files"]
+            .into_iter()
+            .map(|r| item(r, r))
+            .collect();
+        // Went to Files, then a, then b; d and e are live (e started last);
+        // a and e are shown in a pane already.
+        let recent: Vec<String> = ["panel:hal.files/files", "thread:a", "thread:b"].map(String::from).into();
+        let live: Vec<String> = ["thread:e", "thread:d"].map(String::from).into();
+        let open: Vec<String> = ["thread:a", "thread:e"].map(String::from).into();
+        let ranking = Ranking { recent: &recent, active: Some("thread:a"), live: &live, open: &open };
+        let rows = picker_items(&catalog, "", &ranking);
+        // What's open is still listed with its kind, to go to.
+        assert_eq!(refs(&rows), ["new", "thread:d", "panel:hal.files/files", "thread:b", "thread:a", "thread:c", "thread:e"]);
+        assert_eq!(rows.iter().map(|r| r.section).collect::<Vec<_>>()[..4], [
+            Section::Actions,
+            Section::Live,
+            Section::Recent,
+            Section::Recent,
+        ]);
+        assert!(rows[4..].iter().all(|r| r.section == Section::Conversations));
+        // A live thread you were in lately is listed once, as live.
+        let live: Vec<String> = vec!["thread:b".into()];
+        let ranking = Ranking { recent: &recent, active: None, live: &live, open: &[] };
+        let rows = picker_items(&catalog, "", &ranking);
+        assert_eq!(refs(&rows)[..5], ["new", "thread:b", "panel:hal.files/files", "thread:a", "thread:c"]);
+        assert_eq!(rows[1].section, Section::Live);
+        // Searching ranks a live thread like a recent one, open or not.
+        let live: Vec<String> = vec!["thread:e".into()];
+        let ranking = Ranking { recent: &[], active: None, live: &live, open: &open };
+        assert_eq!(refs(&picker_items(&catalog, "thread", &ranking))[0], "thread:e");
+    }
+
+    #[test]
+    fn picking_what_another_pane_shows_goes_there() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.pane_mut(3).unwrap().show = "thread:a".into();
+        t.root.insert(3, Pane::new(10, "terminal:x"), Axis::Horizontal, false, &mut next);
+        t.root.insert(10, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        // From the new, empty pane: it closes and the pane showing it is focused.
+        assert_eq!(t.jump_from(11, "thread:a"), Jump::Here(3));
+        assert!(t.root.pane(11).is_none());
+        assert_eq!(t.command_pane(), 3);
+        // From a pane that shows something: it stays as it was.
+        assert_eq!(t.jump_from(10, "thread:a"), Jump::Here(3));
+        assert_eq!(t.root.pane(10).unwrap().show, "terminal:x");
+        // From a new tab: the tab closes, and the pane's other tab showing it
+        // comes to the front.
+        t.root.pane_mut(10).unwrap().add_tab("");
+        assert_eq!(t.jump_from(10, "terminal:x"), Jump::Here(10));
+        assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
+        // Another workspace shows it: the workspaces go there.
+        t.elsewhere = vec!["thread:z".into()];
+        t.root.pane_mut(10).unwrap().add_tab("");
+        assert_eq!(t.jump_from(10, "thread:z"), Jump::Elsewhere { closed: true });
+        assert_eq!(t.take_jump().as_deref(), Some("thread:z"));
+        assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
+        // What the pane shows itself, or nothing else does: shown right there.
+        assert_eq!(t.jump_from(10, "terminal:x"), Jump::No);
+        assert_eq!(t.jump_from(10, "thread:new"), Jump::No);
+        assert_eq!(t.take_jump(), None);
     }
 
     #[test]
@@ -5016,10 +5241,10 @@ mod tests {
         ];
         // Even if one was visited, it's listed as a launcher, not as recent.
         let recent: Vec<String> = ["about:new", "terminal:term-1"].map(String::from).into();
-        let rows = picker_items(&catalog, "", &recent, None);
+        let rows = picker_items(&catalog, "", &visited(&recent, None));
         assert_eq!(refs(&rows)[..4], ["new", "terminal:new", "about:new", "terminal:term-1"]);
         assert!(rows[..3].iter().all(|r| r.section == Section::Actions));
-        assert_eq!(refs(&picker_items(&catalog, "web page", &recent, None))[0], "about:new");
+        assert_eq!(refs(&picker_items(&catalog, "web page", &visited(&recent, None)))[0], "about:new");
         // A pane that showed one has no history of it.
         let mut pane = Pane::new(1, "about:new");
         pane.navigate("about:blank#1");
@@ -5036,7 +5261,7 @@ mod tests {
             item("terminal:t1", "zsh"),
         ];
         let recent = vec!["thread:b".to_owned()];
-        let rows = picker_items(&catalog, "", &recent, None);
+        let rows = picker_items(&catalog, "", &visited(&recent, None));
         assert_eq!(refs(&rows), ["new", "thread:b", "panel:hal.files/files", "terminal:t1", "thread:a"]);
         // New (no heading), Recent: [heading, B], Panels: [heading, Files],
         // Open: [heading, zsh], Conversations: [heading, A].
@@ -5113,7 +5338,7 @@ mod tests {
 
     #[test]
     fn titles_never_show_bare_ids() {
-        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new() };
+        let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new() };
         assert_eq!(cx.title("terminal:term-2"), "Terminal");
         assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
         assert_eq!(cx.title("panel:hal.files/files"), "files");
