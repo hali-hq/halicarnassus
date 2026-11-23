@@ -1,4 +1,5 @@
-//! The tiling layout's tests, by concern; helpers more than one uses live here.
+//! The tiling layout's tests, a file per concern like the code. Helpers that
+//! tests in more than one file use live here; the rest sit with their tests.
 
 use super::*;
 

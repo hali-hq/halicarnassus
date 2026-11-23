@@ -1,4 +1,6 @@
-//! A pane's picker: the searchable list of everything it can show.
+//! A pane's picker: the searchable list of everything it can show, ranked by
+//! what's live and what you went to lately. Picking what another pane or
+//! workspace shows already goes there instead of showing it twice.
 
 use super::*;
 
