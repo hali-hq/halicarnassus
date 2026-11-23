@@ -44,6 +44,30 @@ pub struct ModelInfo {
     pub effort_levels: Vec<String>,
 }
 
+impl ModelInfo {
+    /// This model named by its version. Claude Code names its models by
+    /// family ("Opus") and starts the description with the version ("Opus
+    /// 5.5 · Best for…"). Shown as listed, a thread's model would read "Opus
+    /// 5.5" before its session reports it and "Opus" after, and a new version
+    /// would look like the old one. So the version moves into the name, and
+    /// out of the description. Other models are left as they are.
+    pub fn versioned(mut self) -> Self {
+        let Some((first, rest)) = self.description.split_once(" · ") else {
+            return self;
+        };
+        let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let version = first
+            .strip_prefix(self.display_name.as_str())
+            .and_then(|v| v.strip_prefix(' '))
+            .filter(|v| v.split('.').all(number));
+        if version.is_some() {
+            self.display_name = first.to_owned();
+            self.description = rest.to_owned();
+        }
+        self
+    }
+}
+
 /// A slash command or skill the agent accepts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandInfo {
@@ -472,6 +496,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn claude_models_are_named_by_version() {
+        let model = |name: &str, description: &str| ModelInfo {
+            value: name.to_lowercase(),
+            display_name: name.into(),
+            description: description.into(),
+            effort_levels: Vec::new(),
+        };
+        let opus = model("Opus", "Opus 5.5 · Best for everyday tasks · $4/$20 per Mtok");
+        let opus = opus.versioned();
+        assert_eq!(opus.display_name, "Opus 5.5");
+        assert_eq!(opus.description, "Best for everyday tasks · $4/$20 per Mtok");
+        // Already named by version, another family, no version, not Claude's.
+        for (name, description) in [
+            ("Opus 5.5", "Opus 5.5 · Best"),
+            ("Opus", "Sonnet 5.5 · Efficient"),
+            ("Default", "Use the default model (currently Opus 5.5) · $4/$20"),
+            ("Opus", "Opus latest · Best"),
+            ("GPT-6.2-Sol", "Fast, go-to model for coding."),
+        ] {
+            let same = model(name, description);
+            assert_eq!(same.clone().versioned(), same);
+        }
+    }
 
     /// Serializes to `expected` and reads back as itself.
     fn round_trip<T>(value: T, expected: Value)

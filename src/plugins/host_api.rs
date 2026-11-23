@@ -230,8 +230,10 @@ impl Host for HostState {
             description: m.description.clone(),
             effort_levels: m.effort_levels.clone(),
         };
+        // Claude's by version ("Opus 5.5"), as the CLI's list has only families.
         let claude = cx.try_global::<ModelCatalog>().into_iter().flat_map(|c| &c.models);
-        let mut models: Vec<t::ModelInfo> = claude.map(|m| model(m, m.value.clone())).collect();
+        let mut models: Vec<t::ModelInfo> =
+            claude.map(|m| model(&m.clone().versioned(), m.value.clone())).collect();
         // Other providers' models, qualified so a pick says whose it is.
         for (id, info) in agent::plugins::providers(cx).iter().filter(|(_, info)| info.available) {
             models.extend(info.models.iter().map(|m| model(m, format!("{id}:{}", m.value))));
@@ -841,6 +843,13 @@ impl Host for HostState {
     }
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
         self.effects.push(Effect::SetPluginEnabled(id, enabled));
+    }
+    fn plugin_sources(&mut self) -> Vec<t::PluginSource> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>())
+    }
+    fn set_plugin_live_reload(&mut self, id: String, on: bool) {
+        self.effects.push(Effect::SetPluginLiveReload(id, on));
     }
 
     // ---- Theme -------------------------------------------------------------------

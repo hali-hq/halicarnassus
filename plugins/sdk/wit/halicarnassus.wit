@@ -1189,7 +1189,8 @@ interface types {
         built-at: option<u64>,
         /// The newest file in the plugin's source folder and the SDK it
         /// builds against (unix seconds). Later than `built-at`: the source
-        /// changed since, and the build that picks it up is pending or failed.
+        /// changed since, and those changes are unpublished (or their build
+        /// failed). See `plugin-sources`.
         source-modified-at: option<u64>,
         /// The git checkout the source is in, if it's in one. It describes
         /// the source as it is now (refreshed every few seconds).
@@ -1218,6 +1219,21 @@ interface types {
         /// plugin's folder and the SDK it builds against. None when there's
         /// no git to ask (the Mac's developer tools aren't installed).
         uncommitted: option<u32>,
+    }
+
+    /// How a plugin's source stands against the build that's running. See
+    /// `plugin-sources`.
+    record plugin-source {
+        /// As in `plugin-status.id`.
+        id: string,
+        /// Its source changed since the running build was made, or it has
+        /// source and no build has loaded yet. Saving doesn't load anything:
+        /// `reload-plugin` (Load changes) or `hal build <id>` publishes it.
+        unpublished: bool,
+        /// Saving its source rebuilds and reloads it right away, as edits
+        /// did before publishing was explicit. Off unless the user turns it
+        /// on (`set-plugin-live-reload`).
+        live-reload: bool,
     }
 
     /// See `plugin-status.update`. Clean merges that build are applied
@@ -1529,7 +1545,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
         thread-options,
-        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref, command-state,
+        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
@@ -1999,10 +2015,20 @@ interface host {
     /// method should only do what it would do for Claude or the user.
     call-plugin: func(plugin: string, method: string, args: list<string>);
     plugins: func() -> list<plugin-status>;
+    /// Build the plugin `id` if its source changed, and load the result:
+    /// publishing its changes. Saving a plugin's source doesn't load it
+    /// (unless its live reload is on); this does.
     reload-plugin: func(id: string);
     set-plugin-enabled: func(id: string, enabled: bool);
+    /// Which plugins have unpublished source changes, and which reload
+    /// live. One entry per `plugins()` entry with source, same ids.
+    plugin-sources: func() -> list<plugin-source>;
+    /// Turn live reload of plugin `id` on or off: when on, saving its source
+    /// rebuilds and reloads it right away. Remembered per plugin.
+    set-plugin-live-reload: func(id: string, on: bool);
     /// Open a Claude thread working on this plugin's source (copying a built-in
-    /// plugin into the user's plugin folder first). Edits hot-reload.
+    /// plugin into the user's plugin folder first). Its edits load when the
+    /// thread publishes them (`hal build`).
     customize-plugin: func(id: string);
     /// Scaffold a new plugin from the template and open a Claude thread on it.
     create-plugin: func(name: string, idea: string);

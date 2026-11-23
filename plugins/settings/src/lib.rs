@@ -32,7 +32,7 @@ const PREVIOUS_TAB: &str = "previous-tab";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
-/// The composer: its `models` panel, at the end of the Claude section, lists
+/// The composer: its `models` panel, at the top of the Claude section, lists
 /// Claude's models to tick or untick for the picker.
 const COMPOSER: &str = "hal.composer";
 /// Search results shown at most.
@@ -313,7 +313,8 @@ impl Settings {
             self.took_prop = Some(view.id);
             if let Some(section) = prop(view, "section").filter(|s| !s.is_empty()) {
                 self.section = section;
-                self.highlight = None;
+                // Opened at one of its settings (say, from a notification).
+                self.highlight = highlighted_setting(view);
             }
             self.query.clear();
             host::set_timer(30, "focus-search");
@@ -546,6 +547,13 @@ impl Settings {
             .p(18.)
             .flex_col()
             .gap(10.)
+            // First, where a "new model" notification opens Settings (there's
+            // no scrolling to a setting).
+            .when(loaded(COMPOSER), |d| {
+                let props = props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
+                d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
+            })
             .child(settings_heading("Claude config folder", hl == Some("config-dir")))
             .child(note(
                 "The folder Claude Code keeps its login, settings, skills and sessions in \
@@ -612,11 +620,6 @@ impl Settings {
                     .child(number_field(text_input(IDLE_INPUT, "never").max_lines(1), "minutes")),
             )
             .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
-            .when(loaded(COMPOSER), |d| {
-                let props = props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
-                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
-                d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
-            })
     }
 
     /// Save the idle-session timeout, and show it in its field.

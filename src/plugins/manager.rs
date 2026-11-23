@@ -2,8 +2,15 @@
 //!
 //! Built-in plugins live in `plugins/` next to the app's source (or in the
 //! bundle's Resources). User plugins live in `<data dir>/plugins/`: crates the
-//! app builds itself, or prebuilt `.wasm` files. Any plugin with source is
-//! watched: save a file and the app rebuilds it and swaps it in, state intact.
+//! app builds itself, or prebuilt `.wasm` files.
+//!
+//! Changes to a plugin's source are published, not live: saving a file
+//! changes nothing that runs, so half-done edits neither load nor toast.
+//! Publishing builds the plugin and swaps the build in, state intact: `hal
+//! build <id>` (which hands compiler errors back to its caller), Load changes
+//! in the Plugins panel, or Reload. Launch builds whatever is on disk. A
+//! plugin whose live reload the user turned on (`UiConfig::live_reload`) is
+//! rebuilt as soon as its source changes, as every plugin used to be.
 
 use std::{
     cell::RefCell,
@@ -15,7 +22,7 @@ use std::{
 use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
 
 use super::{
-    config,
+    config::{self, UiConfig},
     build_info,
     registry::{self, LoadedBuild, Origin, PluginEntry, PluginRegistry},
     runtime,
@@ -568,6 +575,7 @@ pub fn start(cx: &mut App) {
     prepare_user_plugins();
     let (projects, unasked) = project_folders(cx);
     let entries = discover(&projects);
+    let projects_seen = projects;
     if entries.is_empty() {
         cx.update_global::<PluginRegistry, _>(|r, _| {
             r.fatal = Some("No plugins were found (looked in the app's plugins folder and your plugin folder).".into());
@@ -587,7 +595,7 @@ pub fn start(cx: &mut App) {
                 .map(|e| (e.key.clone(), e.origin))
                 .collect()
         });
-        rebuild_stale(cx, None).await;
+        rebuild_stale(cx, Which::All).await;
         for (key, origin) in keys {
             load(&key, origin, cx).await;
         }
@@ -597,20 +605,45 @@ pub fn start(cx: &mut App) {
             registry::plugins_changed(cx);
         });
         check_updates(cx).await;
-        watch(cx).await;
+        watch(projects_seen, cx).await;
     })
     .detach();
 }
 
-/// Build every plugin whose sources are newer than its last build (or only
-/// `only`, if given). Marks them building meanwhile.
-async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec<(String, Origin)> {
+/// Which plugins [`rebuild_stale`] looks at.
+enum Which {
+    /// Every plugin: at launch, and Reload all.
+    All,
+    /// Those whose live reload is on: the watcher.
+    Live,
+    /// One plugin, being published.
+    One(String, Origin),
+}
+
+/// Whether saving `entry`'s source reloads it ([`UiConfig::live_reload`]).
+/// A customized copy that hasn't loaded yet goes by its built-in's id.
+fn live(entry: &PluginEntry, registry: &PluginRegistry, config: &UiConfig) -> bool {
+    entry
+        .id()
+        .or_else(|| registry.builtin_of(entry).and_then(PluginEntry::id))
+        .is_some_and(|id| config.live_reload.contains(id))
+}
+
+/// Build the plugins `which` names whose sources are newer than their last
+/// build. Marks them building meanwhile.
+async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)> {
     let candidates: Vec<(String, Origin, PathBuf, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
-        cx.global::<PluginRegistry>()
+        let registry = cx.global::<PluginRegistry>();
+        let config = cx.global::<UiConfig>();
+        registry
             .entries
             .iter()
             .filter(|e| !e.building)
-            .filter(|e| only.as_ref().is_none_or(|(k, o)| *k == e.key && *o == e.origin))
+            .filter(|e| match &which {
+                Which::All => true,
+                Which::Live => live(e, registry, config),
+                Which::One(key, origin) => *key == e.key && *origin == e.origin,
+            })
             .filter_map(|e| {
                 Some((e.key.clone(), e.origin, e.source_dir.clone()?, e.wasm_path.clone(), e.built_mtime))
             })
@@ -671,6 +704,11 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
                     match registry.entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin) {
                         Some(entry) if !entry.building => {
                             entry.building = true;
+                            // Not for `hal build`: what this build says is
+                            // the user's to see, even if it said it before.
+                            if entry.quiet_builds == 0 {
+                                entry.quiet_error = None;
+                            }
                             true
                         }
                         _ => false,
@@ -719,10 +757,14 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
                 match result {
                     Some(Ok(())) => {
                         entry.error = None;
+                        entry.last_build_failed = false;
                         entry.fresh_mtime = mtime(&entry.wasm_path);
                         built.push((job.key.clone(), job.origin));
                     }
-                    Some(Err(err)) => entry.error = Some(format!("Build failed:\n{err}")),
+                    Some(Err(err)) => {
+                        entry.error = Some(format!("Build failed:\n{err}"));
+                        entry.last_build_failed = true;
+                    }
                     None => {}
                 }
             }
@@ -840,7 +882,11 @@ fn swap_in(
             entry.manifest = Some(manifest);
             entry.loaded = Some(build);
             entry.generation += 1;
-            entry.error = None;
+            // Unless this is the previous build, loaded because building newer
+            // source failed (at launch, say): that error still stands.
+            if !entry.last_build_failed {
+                entry.error = None;
+            }
             // The new build sets its own (in `init`, applied below).
             entry.runtime_theme.clear();
             entry.view_keys.clear();
@@ -890,8 +936,15 @@ fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
     registry::bump_epoch(cx);
 }
 
-/// Poll sources; rebuild and reload whatever changed.
-async fn watch(cx: &mut AsyncApp) {
+/// Keep up with the plugin folders: drop plugins whose files are gone, list
+/// new ones, rebuild and reload those with live reload on, and load builds
+/// of prebuilt plugins that were replaced. Edits to other plugins wait to be
+/// published.
+///
+/// `projects_seen`: the trusted projects whose plugins are listed already.
+/// Plugins of a project trusted (or opened) after that load: the user just
+/// asked for them. New plugin folders elsewhere wait to be published.
+async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
     // Plugins found gone last tick: removed once they're still gone, so a
     // file being saved or checked out doesn't count.
     let mut missing: Vec<(String, Origin)> = Vec::new();
@@ -912,6 +965,9 @@ async fn watch(cx: &mut AsyncApp) {
         });
         let (projects, unasked) = cx.update(|cx| project_folders(cx));
         ask_about_projects(unasked, cx).await;
+        let newly_trusted: Vec<PathBuf> =
+            projects.iter().filter(|p| !projects_seen.contains(p)).cloned().collect();
+        projects_seen.clone_from(&projects);
         let fresh: Vec<Found> = cx
             .background_spawn(async move {
                 find_plugins(&projects)
@@ -920,8 +976,23 @@ async fn watch(cx: &mut AsyncApp) {
                     .collect()
             })
             .await;
-        let mut to_load: Vec<(String, Origin)> =
-            fresh.iter().map(|(key, origin, ..)| (key.clone(), *origin)).collect();
+        let to_build: Vec<(String, Origin)> = fresh
+            .iter()
+            .filter(|(_, origin, dir, _)| {
+                *origin == Origin::Project
+                    && dir
+                        .as_deref()
+                        .and_then(|d| d.ancestors().nth(3))
+                        .is_some_and(|root| newly_trusted.iter().any(|p| p == root))
+            })
+            .map(|(key, origin, ..)| (key.clone(), *origin))
+            .collect();
+        // A prebuilt `.wasm` dropped in has nothing to publish: it loads.
+        let mut to_load: Vec<(String, Origin)> = fresh
+            .iter()
+            .filter(|(_, _, dir, _)| dir.is_none())
+            .map(|(key, origin, ..)| (key.clone(), *origin))
+            .collect();
         if !fresh.is_empty() {
             cx.update(|cx| {
                 cx.update_global::<PluginRegistry, _>(|r, _| {
@@ -933,7 +1004,12 @@ async fn watch(cx: &mut AsyncApp) {
                 })
             });
         }
-        to_load.extend(rebuild_stale(cx, None).await);
+        for (key, origin) in to_build {
+            rebuild_stale(cx, Which::One(key.clone(), origin)).await;
+            // Loaded even when nothing was built: an earlier run built it.
+            to_load.push((key, origin));
+        }
+        to_load.extend(rebuild_stale(cx, Which::Live).await);
         to_load.extend(changed_on_disk(cx).await);
         to_load.sort();
         to_load.dedup();
@@ -943,14 +1019,21 @@ async fn watch(cx: &mut AsyncApp) {
     }
 }
 
-/// Plugins whose `.wasm` changed since we loaded it: built by something else
-/// (another window, a terminal) or replaced by hand.
+/// Plugins whose `.wasm` changed since we loaded it, among those it's safe
+/// to load unasked: prebuilt ones (replaced by hand) and those with live
+/// reload on (built by another window or a terminal). The `.wasm` of any
+/// other plugin with source changes whenever something builds it (`cargo
+/// build`, `scripts/bundle.sh`) from whatever edits are on disk, so it
+/// waits to be published like the edits themselves.
 async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
     let candidates: Vec<(String, Origin, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
-        cx.global::<PluginRegistry>()
+        let registry = cx.global::<PluginRegistry>();
+        let config = cx.global::<UiConfig>();
+        registry
             .entries
             .iter()
             .filter(|e| !e.building && e.loaded_mtime.is_some())
+            .filter(|e| e.source_dir.is_none() || live(e, registry, config))
             .map(|e| (e.key.clone(), e.origin, e.wasm_path.clone(), e.loaded_mtime))
             .collect()
     });
@@ -1074,12 +1157,15 @@ pub fn reload_entry(key: &str, origin: Origin, cx: &mut App) {
     reload(key.to_owned(), origin, cx);
 }
 
+/// Publish one plugin for the user (Load changes, Reload): what goes wrong
+/// is toasted, even if `hal build` was told about it already.
 fn reload(key: String, origin: Origin, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        rebuild_stale(cx, Some((key.clone(), origin))).await;
-        load(&key, origin, cx).await;
-    })
-    .detach();
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        if let Some(entry) = r.entries.iter_mut().find(|e| e.key == key && e.origin == origin) {
+            entry.quiet_error = None;
+        }
+    });
+    cx.spawn(async move |cx| publish(&key, origin, true, cx).await).detach();
 }
 
 pub fn reload_all(cx: &mut App) {
@@ -1092,7 +1178,7 @@ pub fn reload_all(cx: &mut App) {
                 .map(|e| (e.key.clone(), e.origin))
                 .collect()
         });
-        rebuild_stale(cx, None).await;
+        rebuild_stale(cx, Which::All).await;
         for (key, origin) in keys {
             load(&key, origin, cx).await;
         }
@@ -1101,52 +1187,90 @@ pub fn reload_all(cx: &mut App) {
 }
 
 /// Build the plugin `id` now if its source changed, load the result, and say
-/// how it went: `Err` carries the compiler (or load, or crash) error.
+/// how it went: `Err` carries the compiler (or load, or crash) error. This
+/// publishes it for `hal build`: the error goes back to the caller (the
+/// editor, usually Claude), so it isn't toasted at the user.
 pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
     let target = cx.update(|cx| target_of(id, cx));
     let Some((key, origin)) = target else {
         return Err(format!("There's no plugin called {id}."));
     };
-    let state = |cx: &mut AsyncApp| {
+    let set_quiet = |quiet: bool, cx: &mut AsyncApp| {
         cx.update(|cx| {
-            cx.global::<PluginRegistry>()
-                .entries
-                .iter()
-                .find(|e| e.key == key && e.origin == origin)
-                .map(|e| {
-                    let crash = e
-                        .instance
-                        .as_ref()
-                        .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
-                    (e.building, crash.or_else(|| e.error.clone()), e.running())
-                })
-        })
+            cx.update_global::<PluginRegistry, _>(|r, _| {
+                if let Some(entry) = r.entries.iter_mut().find(|e| e.key == key && e.origin == origin) {
+                    if quiet {
+                        entry.quiet_builds += 1;
+                    } else {
+                        entry.quiet_builds = entry.quiet_builds.saturating_sub(1);
+                        entry.quiet_error.clone_from(&entry.error);
+                    }
+                }
+            });
+            registry::bump_epoch(cx);
+        });
     };
-    // Let a build the watcher already started finish, build if still needed,
-    // and wait again in case another pass claimed that build.
-    while state(cx).is_some_and(|(building, ..)| building) {
-        cx.background_executor().timer(Duration::from_millis(150)).await;
-    }
-    let built = !rebuild_stale(cx, Some((key.clone(), origin))).await.is_empty();
-    while state(cx).is_some_and(|(building, ..)| building) {
-        cx.background_executor().timer(Duration::from_millis(150)).await;
-    }
-    // Load unless the running instance already comes from the current build.
-    let current = cx.update(|cx| {
+    set_quiet(true, cx);
+    publish(&key, origin, false, cx).await;
+    set_quiet(false, cx);
+    let state = cx.update(|cx| {
         cx.global::<PluginRegistry>()
             .entries
             .iter()
             .find(|e| e.key == key && e.origin == origin)
-            .is_some_and(|e| e.running() && e.loaded_mtime.is_some() && e.loaded_mtime == mtime(&e.wasm_path))
+            .map(|e| {
+                let crash = e
+                    .instance
+                    .as_ref()
+                    .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
+                (crash.or_else(|| e.error.clone()), e.running())
+            })
     });
-    if built || !current {
-        load(&key, origin, cx).await;
-    }
-    match state(cx) {
-        Some((_, Some(error), _)) => Err(error),
-        Some((_, None, true)) => Ok(()),
-        Some((_, None, false)) => Err(format!("{id} isn't running.")),
+    match state {
+        Some((Some(error), _)) => Err(error),
+        Some((None, true)) => Ok(()),
+        Some((None, false)) => Err(format!("{id} isn't running.")),
         None => Err(format!("{id} is gone.")),
+    }
+}
+
+/// Build one plugin if its source changed, and load the result: publishing
+/// it. Loads when there's a new build or what runs isn't the build on disk
+/// (or crashed); with `reload_current`, also reloads a running build that's
+/// current, unless a failed build is what it has to show (reloading would
+/// hide that error and change nothing).
+async fn publish(key: &str, origin: Origin, reload_current: bool, cx: &mut AsyncApp) {
+    let building = |cx: &mut AsyncApp| {
+        cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .any(|e| e.key == key && e.origin == origin && e.building)
+        })
+    };
+    // Let a build already under way finish, build if still needed, and wait
+    // again in case another pass claimed that build.
+    while building(cx) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    let built = !rebuild_stale(cx, Which::One(key.to_owned(), origin)).await.is_empty();
+    while building(cx) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    // Whether the running instance comes from the build on disk, and
+    // whether a failed build is the error to keep showing.
+    let (current, failed) = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .map_or((false, false), |e| {
+                let current = e.running() && e.loaded_mtime.is_some() && e.loaded_mtime == mtime(&e.wasm_path);
+                (current, e.last_build_failed)
+            })
+    });
+    if built || !current || (reload_current && !failed) {
+        load(key, origin, cx).await;
     }
 }
 
@@ -1285,7 +1409,8 @@ async fn check_updates(cx: &mut AsyncApp) {
         })
         .await;
     cx.update(|cx| {
-        cx.update_global::<PluginRegistry, _>(|registry, _| {
+        let applied = cx.update_global::<PluginRegistry, _>(|registry, _| {
+            let mut applied = Vec::new();
             for (key, outcome) in outcomes {
                 match outcome {
                     Outcome::Pending(update) => {
@@ -1293,15 +1418,21 @@ async fn check_updates(cx: &mut AsyncApp) {
                         registry.updates.insert(key, update);
                     }
                     other => {
+                        registry.updates.remove(&key);
                         if other == Outcome::Applied {
                             eprintln!("[plugins] merged the new built-in {key} into your copy");
+                            applied.push(key);
                         }
-                        registry.updates.remove(&key);
                     }
                 }
             }
+            applied
         });
         registry::bump_epoch(cx);
+        // A clean merge was checked to build: publish it.
+        for key in applied {
+            reload(key, Origin::User, cx);
+        }
     });
 }
 
@@ -1556,8 +1687,10 @@ export_plugin!(Plugin_);
 pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
     format!(
         "This thread works on the Halicarnassus plugin `{plugin_id}`, whose source is this folder \
-         ({dir}). It is running in the app window the user is looking at, and saved changes \
-         hot-reload into it. Before changing anything, load the `{skill}` skill and follow it.",
+         ({dir}). It is running in the app window the user is looking at. Saving doesn't change \
+         what runs: when a round of edits is done, publish it with `hal build {plugin_id}`, which \
+         loads it into the window or prints the compiler errors for you to fix. Before changing \
+         anything, load the `{skill}` skill and follow it.",
         dir = dir.display(),
         skill = super::skill::SKILL,
     )
