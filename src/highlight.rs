@@ -167,7 +167,7 @@ pub fn warm_up() {
         });
     // Not fatal: they load on first use instead.
     if let Err(err) = spawned {
-        eprintln!("[highlight] couldn't load the grammars in the background: {err}");
+        log!("[highlight] couldn't load the grammars in the background: {err}");
     }
 }
 

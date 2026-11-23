@@ -624,6 +624,17 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                 "Only load plugins from projects you trust.",
             )
         }
+        Question::DiskLog { minutes } => (
+            "Write the app's log to disk?".to_owned(),
+            format!(
+                "`hal log --disk` asks to save what the app and its plugins log to {} for the next {}. It \
+                 stops by itself after that, and keeps the file under about 40 MB.",
+                crate::log::disk_path().display(),
+                duration_words(*minutes)
+            ),
+            Vec::new(),
+            "The log stays in memory either way (`hal log`, Settings › Plugins).",
+        ),
     };
     let body = div()
         .flex()
@@ -670,7 +681,10 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                     div()
                         .text_xs()
                         .text_color(theme::text_faint())
-                        .child("You can change this later with `hal grant` or `hal revoke`."),
+                        .child(match question {
+                            Question::DiskLog { .. } => "`hal log --disk off` or Settings › Plugins stops it sooner.",
+                            _ => "You can change this later with `hal grant` or `hal revoke`.",
+                        }),
                 )
                 .child(
                     div()
@@ -682,6 +696,16 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                 ),
         )
         .into_any_element()
+}
+
+/// "30 minutes", "1 hour", "1 hour 30 minutes".
+fn duration_words(minutes: u32) -> String {
+    let plural = |n: u32, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match (minutes / 60, minutes % 60) {
+        (0, m) => plural(m, "minute"),
+        (h, 0) => plural(h, "hour"),
+        (h, m) => format!("{} {}", plural(h, "hour"), plural(m, "minute")),
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

@@ -9,7 +9,7 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
-        wit::hal::plugin::host::{Host, WebviewDialogInfo, WebviewDownload, WebviewInfo},
+        wit::hal::plugin::host::{Host, LogLine, WebviewDialogInfo, WebviewDownload, WebviewInfo},
     },
 };
 use crate::{
@@ -59,7 +59,8 @@ impl HostState {
 
 impl Host for HostState {
     fn log(&mut self, message: String) {
-        eprintln!("[plugin {}] {message}", self.plugin_id);
+        // In order with what it printed, and kept until it has an id.
+        self.output.print(&message);
     }
 
     // ---- Reading app state ---------------------------------------------------
@@ -1194,6 +1195,32 @@ impl Host for HostState {
         #[cfg(not(target_os = "macos"))]
         let _ = id;
     }
+    fn log_lines(&mut self, plugin: Option<String>, after: u64, limit: u32) -> Vec<LogLine> {
+        crate::log::lines(plugin.as_deref(), after, limit as usize)
+            .into_iter()
+            .map(|l| LogLine {
+                seq: l.seq,
+                at_ms: l.at_ms,
+                host: l.host,
+                text: l.text,
+            })
+            .collect()
+    }
+    fn log_to_disk(&mut self) -> Option<u64> {
+        crate::log::disk_until()
+    }
+    fn log_file(&mut self) -> String {
+        crate::log::disk_path().display().to_string()
+    }
+    fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
+        // Writing to disk is the user's call: a built-in's switch they
+        // flipped, or the card `hal log --disk` puts up.
+        if !crate::processes::grants::active_is_trusted_builtin(&self.plugin_id, self.app()) {
+            return Err("Only built-in plugins can turn writing the log to disk on or off.".into());
+        }
+        crate::log::set_disk(minutes.min(crate::log::MAX_DISK_MINUTES));
+        Ok(())
+    }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
     }
@@ -1303,7 +1330,7 @@ impl HostState {
     /// can't return an error drop the request; the reason goes to the log.
     fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
         crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true).inspect_err(|err| {
-            eprintln!("[plugin {}] {err}", self.plugin_id);
+            plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
         })
     }
 }

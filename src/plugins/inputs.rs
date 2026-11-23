@@ -184,7 +184,7 @@ fn on_input_event(
             match attachments::store_bytes(image.bytes.clone(), media_type, "Pasted image".into()) {
                 Ok(a) => t::UiEvent::InputAttachments((input_id.to_owned(), vec![to_wit_attachment(&a)])),
                 Err(err) => {
-                    eprintln!("[inputs] couldn't store pasted image: {err:#}");
+                    log!("[inputs] couldn't store pasted image: {err:#}");
                     return;
                 }
             }

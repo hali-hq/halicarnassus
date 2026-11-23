@@ -192,7 +192,7 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
                 static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
                 let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !said.contains(&dir) {
-                    eprintln!(
+                    log!(
                         "[plugins] skipping {}: another plugin's crate is named {crate_name}; rename this one",
                         dir.display()
                     );
@@ -251,7 +251,7 @@ fn link_project_sdk(root: &Path) {
     }
     let _ = std::fs::remove_file(&link);
     if let Err(err) = std::os::unix::fs::symlink(&sdk, &link) {
-        eprintln!("[plugins] couldn't link {}: {err}", link.display());
+        log!("[plugins] couldn't link {}: {err}", link.display());
     }
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
@@ -731,13 +731,13 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
         })
         .collect();
     let names: Vec<&str> = jobs.iter().map(|j| j.key.as_str()).collect();
-    eprintln!("[plugins] building {}", names.join(", "));
+    log!("[plugins] building {}", names.join(", "));
     let started = std::time::Instant::now();
     let results = cx.background_spawn(async move { build_all(&toolchain, &jobs) }).await;
     for (key, result) in &results {
         match result {
-            Ok(()) => eprintln!("[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32()),
-            Err(_) => eprintln!("[plugins] {key} failed to build"),
+            Ok(()) => plugin_log!(key, "[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32()),
+            Err(err) => plugin_log!(key, "[plugins] {key} failed to build:\n{err}"),
         }
     }
     let mut built = Vec::new();
@@ -861,6 +861,8 @@ fn swap_in(
     }
     instance.state().kv = config::load_kv(&manifest.id);
     instance.state().source = Some((origin, key.to_owned()));
+    // Lines about the crate (its build) belong to the plugin.
+    crate::log::alias(key, &manifest.id);
     // Grants kept by id in older `ui.json`s, before `init` may need them.
     crate::processes::grants::adopt_legacy(&manifest.id, origin, key, cx);
     if old.is_none() {
@@ -898,7 +900,7 @@ fn swap_in(
             entry.extensions.clear();
         }
     });
-    eprintln!("[plugins] loaded {plugin_id} ({key})");
+    plugin_log!(plugin_id, "[plugins] loaded {plugin_id} ({key})");
     // The new build sets its own (in `init`, applied below).
     super::hint::forget(&plugin_id, cx);
     super::notifications::forget(&plugin_id, cx);
@@ -930,6 +932,9 @@ fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
             .iter_mut()
             .find(|e| e.key == key && e.origin == origin)
         {
+            if let Some(error) = error.as_ref().filter(|e| entry.error.as_ref() != Some(*e)) {
+                plugin_log!(entry.id().unwrap_or(key), "[plugins] {key} didn't load: {error}");
+            }
             entry.error = error;
         }
     });
@@ -1113,7 +1118,7 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
-    eprintln!("[plugins] removed {key}: its files are gone");
+    plugin_log!(key, "[plugins] removed {key}: its files are gone");
 }
 
 // ---- Commands from the UI --------------------------------------------------------------
@@ -1333,7 +1338,7 @@ pub fn customize(id: &str, cx: &mut App) {
                 s.open_plugin_thread(&plugin_id, dir, format!("Customize {name}"), None, cx)
             });
         }
-        Err(err) => eprintln!("[plugins] {err}"),
+        Err(err) => log!("[plugins] {err}"),
     }
 }
 
@@ -1361,7 +1366,7 @@ fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
 /// point every user plugin at it (the app may have moved since).
 fn prepare_user_plugins() {
     if let Err(err) = upstream::sync_sdk() {
-        eprintln!("[plugins] couldn't refresh the plugin SDK: {err:#}");
+        log!("[plugins] couldn't refresh the plugin SDK: {err:#}");
     }
     let Some(sdk) = upstream::user_sdk_dir() else { return };
     for dir in sorted_dirs(&user_dir()) {
@@ -1370,9 +1375,9 @@ fn prepare_user_plugins() {
             continue;
         }
         match upstream::repoint_sdk(&manifest, &sdk) {
-            Ok(true) => eprintln!("[plugins] pointed {} at {}", dir.display(), sdk.display()),
+            Ok(true) => log!("[plugins] pointed {} at {}", dir.display(), sdk.display()),
             Ok(false) => {}
-            Err(err) => eprintln!("[plugins] couldn't update {}: {err}", manifest.display()),
+            Err(err) => log!("[plugins] couldn't update {}: {err}", manifest.display()),
         }
     }
 }
@@ -1414,13 +1419,13 @@ async fn check_updates(cx: &mut AsyncApp) {
             for (key, outcome) in outcomes {
                 match outcome {
                     Outcome::Pending(update) => {
-                        eprintln!("[plugins] an update to {key} needs merging by hand");
+                        plugin_log!(key, "[plugins] an update to {key} needs merging by hand");
                         registry.updates.insert(key, update);
                     }
                     other => {
                         registry.updates.remove(&key);
                         if other == Outcome::Applied {
-                            eprintln!("[plugins] merged the new built-in {key} into your copy");
+                            plugin_log!(key, "[plugins] merged the new built-in {key} into your copy");
                             applied.push(key);
                         }
                     }
@@ -1467,12 +1472,12 @@ async fn set_aside_stale_bases(cx: &mut AsyncApp) {
     cx.background_spawn(async move {
         for key in keys {
             match upstream::set_base_aside(&key) {
-                Ok(Some(dest)) => eprintln!(
+                Ok(Some(dest)) => log!(
                     "[plugins] your {key} isn't a copy of the built-in {key} (another id): moved its merge base to {}",
                     dest.display()
                 ),
                 Ok(None) => {}
-                Err(err) => eprintln!("[plugins] couldn't move the merge base of {key} aside: {err}"),
+                Err(err) => plugin_log!(key, "[plugins] couldn't move the merge base of {key} aside: {err}"),
             }
         }
     })
@@ -1555,7 +1560,7 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
-    eprintln!("[plugins] back to the built-in {key}; your copy is in {}", backup.display());
+    plugin_log!(key, "[plugins] back to the built-in {key}; your copy is in {}", backup.display());
     Ok(backup)
 }
 
@@ -1600,7 +1605,7 @@ pub fn create(name: &str, idea: &str, cx: &mut App) {
     let (id, dir) = match create_files(name, idea, true, cx) {
         Ok(created) => created,
         Err(err) => {
-            eprintln!("[plugins] {err}");
+            log!("[plugins] {err}");
             return;
         }
     };

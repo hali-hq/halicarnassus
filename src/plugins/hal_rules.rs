@@ -45,6 +45,8 @@ pub const PREAPPROVED: &[&str] = &[
     "panels",
     "commands",
     "processes",
+    // Reading logs. `--disk` asks the user in the window itself.
+    "log",
     // Toasts in the user's own window: telling them something, or reading
     // and closing what's there (as a test does), changes nothing else.
     "notify",

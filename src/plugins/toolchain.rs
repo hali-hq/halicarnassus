@@ -152,7 +152,7 @@ pub fn detect() -> State {
                     version,
                 });
             }
-            Err(err) => eprintln!("[toolchain] private toolchain unusable: {err}"),
+            Err(err) => log!("[toolchain] private toolchain unusable: {err}"),
         }
     }
     // Testing hook: behave as if the user had no Rust of their own.
@@ -176,7 +176,7 @@ pub fn detect() -> State {
 pub fn init(cx: &mut App) {
     let state = detect();
     if let State::Ready(t) = &state {
-        eprintln!(
+        log!(
             "[toolchain] Rust {} ({})",
             t.version,
             if t.managed { "private" } else { "yours" }

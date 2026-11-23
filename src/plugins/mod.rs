@@ -24,6 +24,7 @@
 mod build_info;
 mod by_node;
 pub mod cli;
+mod cli_log;
 mod cli_thread;
 pub mod config;
 mod dividers;
@@ -36,6 +37,7 @@ pub mod inputs;
 pub mod keys;
 pub mod manager;
 pub mod notifications;
+mod output;
 pub mod quit;
 pub mod recent;
 pub mod registry;
@@ -106,7 +108,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
     cx.on_action(|_: &RestartInPlace, cx| {
         if let Err(err) = crate::handoff::restart(cx) {
-            eprintln!("[handoff] {err}");
+            log!("[handoff] {err}");
         }
     });
     cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));

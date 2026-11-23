@@ -134,7 +134,7 @@ fn deliver(delivery: Delivery, cx: &mut App) {
     let result =
         registry::call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller)).and_then(|r| r);
     let Err(error) = result else { return };
-    eprintln!("[agent] {plugin} failed {what} for session {session}: {error}");
+    plugin_log!(plugin, "[agent] {plugin} failed {what} for session {session}: {error}");
     if method == "agent.stop" {
         return;
     }
@@ -180,7 +180,7 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
         .filter_map(|value| match serde_json::from_value(value) {
             Ok(event) => Some(event),
             Err(err) => {
-                eprintln!("[agent] {plugin} sent an event the app doesn't know: {err}");
+                plugin_log!(plugin, "[agent] {plugin} sent an event the app doesn't know: {err}");
                 None
             }
         });
@@ -447,7 +447,7 @@ impl Drop for PluginSession {
         lock(&ROUTES).remove(&self.id);
         lock(&ENDED).insert(self.id.clone());
         if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into()) {
-            eprintln!("[agent] couldn't stop session {}: {err:#}", self.id);
+            log!("[agent] couldn't stop session {}: {err:#}", self.id);
         }
     }
 }

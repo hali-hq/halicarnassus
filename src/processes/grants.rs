@@ -334,6 +334,8 @@ pub enum Question {
         folder: String,
         plugins: ProjectPlugins,
     },
+    /// May the app write its log to disk for `minutes` (`hal log --disk`)?
+    DiskLog { minutes: u32 },
 }
 
 /// Questions waiting to be answered, oldest first. The root shows the first.
@@ -391,7 +393,7 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
             grants.insert(capability.clone(), allow);
         }
     });
-    eprintln!(
+    log!(
         "[processes] {key}: “{}” {}",
         capabilities.join("”, “"),
         if allow { "allowed" } else { "declined" }
@@ -436,6 +438,7 @@ fn settle(cx: &mut App) {
         questions.retain(|q| match q {
             Question::Plugin { capabilities, .. } => !capabilities.is_empty(),
             Question::Project { folder, .. } => project_trust(folder, cx).is_none(),
+            Question::DiskLog { .. } => true,
         });
         if questions != pending.0 {
             cx.global_mut::<PendingApprovals>().0 = questions;
@@ -478,7 +481,7 @@ pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut A
         }
     }
     let from = registry.map(|r| grantee.describe(r)).unwrap_or_default();
-    eprintln!(
+    log!(
         "[processes] asking the user whether {id} ({}) may use “{}”",
         grantee.config_key(),
         capabilities.join("”, “")
@@ -528,7 +531,7 @@ pub fn request_project_trust(folder: &str, plugins: ProjectPlugins, cx: &mut App
     if project_trust(folder, cx).is_some() || is_project_pending(folder, cx) {
         return;
     }
-    eprintln!("[processes] asking the user whether to load {folder}'s plugins");
+    log!("[processes] asking the user whether to load {folder}'s plugins");
     ask(
         Question::Project {
             folder: folder.to_owned(),
@@ -569,7 +572,7 @@ pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
             }
         }
     });
-    eprintln!(
+    log!(
         "[processes] {folder}: plugins {}",
         if allow { "trusted" } else { "not trusted" }
     );
@@ -585,7 +588,39 @@ pub fn answer(question: &Question, allow: bool, cx: &mut App) {
             ..
         } => grant_each(grantee, capabilities, allow, cx),
         Question::Project { folder, .. } => set_project_trust(folder, allow, cx),
+        Question::DiskLog { minutes } => answer_disk_log(*minutes, allow, cx),
     }
+}
+
+// ---- Writing the log to disk ------------------------------------------------------
+
+/// Ask the user whether the app may write its log to disk for `minutes`
+/// (see [`crate::log::set_disk`]). One question at a time: asking again while
+/// it's up changes nothing.
+pub fn request_disk_log(minutes: u32, cx: &mut App) {
+    if is_disk_log_pending(cx) {
+        return;
+    }
+    log!("[log] asking the user whether to write the log to disk for {minutes} min");
+    ask(Question::DiskLog { minutes }, cx);
+}
+
+/// Whether the user is being asked about writing the log to disk.
+pub fn is_disk_log_pending(cx: &App) -> bool {
+    cx.try_global::<PendingApprovals>()
+        .is_some_and(|p| p.0.iter().any(|q| matches!(q, Question::DiskLog { .. })))
+}
+
+fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
+    cx.default_global::<PendingApprovals>()
+        .0
+        .retain(|q| !matches!(q, Question::DiskLog { .. }));
+    if allow {
+        crate::log::set_disk(minutes);
+    } else {
+        log!("[log] the user didn't allow writing the log to disk");
+    }
+    cx.refresh_windows();
 }
 
 // ---- Grants from before they were keyed by where the plugin came from -------------
@@ -655,7 +690,7 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     if missing.is_empty() {
         return;
     }
-    eprintln!("[processes] {config_key} takes over what {id} was allowed before");
+    log!("[processes] {config_key} takes over what {id} was allowed before");
     config::update(cx, |c| {
         c.grants.entry(config_key).or_default().extend(missing)
     });
@@ -679,7 +714,7 @@ pub fn drop_legacy(cx: &mut App) {
         }
         c.capabilities.retain(|_, caps| !caps.is_empty());
     });
-    eprintln!(
+    log!(
         "[processes] dropped grants kept by plugin id (they're kept by where a plugin came from now)"
     );
 }
@@ -769,6 +804,7 @@ mod tests {
                 .map(|q| match q {
                     Question::Plugin { grantee, capabilities, .. } => (grantee.config_key(), capabilities.clone()),
                     Question::Project { folder, .. } => (folder.clone(), Vec::new()),
+                    Question::DiskLog { .. } => ("disk log".into(), Vec::new()),
                 })
                 .collect()
         })

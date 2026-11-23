@@ -4,6 +4,8 @@
 //! persistence) and a few UI primitives. Everything in the window — layouts,
 //! sidebar, conversation, composer — is a WebAssembly plugin (see `plugins`).
 
+#[macro_use]
+mod log;
 mod app_state;
 mod attachments;
 mod background;

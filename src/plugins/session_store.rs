@@ -34,7 +34,7 @@ pub fn get(plugin: &str, key: &str) -> Option<String> {
 /// over [`MAX_BYTES_PER_PLUGIN`] is rejected (logged) and the old value kept.
 pub fn set(plugin: &str, key: String, value: Option<String>) {
     if let Err(err) = store().set(plugin, key, value) {
-        eprintln!("[plugin {plugin}] state-set rejected: {err}");
+        plugin_log!(plugin, "[plugin {plugin}] state-set rejected: {err}");
     }
 }
 
@@ -53,7 +53,7 @@ pub fn import(plugins: HashMap<String, BTreeMap<String, String>>) {
     for (plugin, values) in plugins {
         for (key, value) in values {
             if let Err(err) = store.set(&plugin, key, Some(value)) {
-                eprintln!("[plugin {plugin}] restoring session state: {err}");
+                plugin_log!(plugin, "[plugin {plugin}] restoring session state: {err}");
             }
         }
     }

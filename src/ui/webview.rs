@@ -724,7 +724,7 @@ fn pick_files(multiple: bool, directories: bool, reply: FilesReply, cx: &mut App
         let paths = match picked.await {
             Ok(Ok(Some(paths))) => paths,
             Ok(Err(err)) => {
-                eprintln!("[webview] couldn't ask for files: {err:#}");
+                log!("[webview] couldn't ask for files: {err:#}");
                 Vec::new()
             }
             _ => Vec::new(),

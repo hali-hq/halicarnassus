@@ -152,7 +152,7 @@ impl AppState {
         let quit = cx.on_app_quit(|this, cx| {
             // Flush synchronously; the app is about to exit.
             if let Err(err) = this.collect_save(true, &[], cx).write() {
-                eprintln!("[store] save on quit failed: {err:#}");
+                log!("[store] save on quit failed: {err:#}");
             }
             // Nothing drops the threads on the way out, so end their `claude`
             // processes here, or they'd carry on without the app.
@@ -1002,7 +1002,7 @@ impl AppState {
                 if !batch.is_empty() {
                     cx.background_spawn(async move {
                         if let Err(err) = batch.write() {
-                            eprintln!("[store] save failed: {err:#}");
+                            log!("[store] save failed: {err:#}");
                         }
                     })
                     .detach();

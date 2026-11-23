@@ -1219,7 +1219,7 @@ impl PluginView {
                 if let Some(image) = crate::ui::webview::place(handle, view, bounds, window)
                     && let Err(err) = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false)
                 {
-                    eprintln!("[webview] couldn't draw a page's snapshot: {err:#}");
+                    log!("[webview] couldn't draw a page's snapshot: {err:#}");
                 }
             },
         );

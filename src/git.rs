@@ -265,7 +265,7 @@ pub fn exclude_worktrees(main: &Path) {
     if let Some(dir) = exclude.parent()
         && let Err(err) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&exclude, text))
     {
-        eprintln!("[git] couldn't update {}: {err}", exclude.display());
+        log!("[git] couldn't update {}: {err}", exclude.display());
     }
 }
 

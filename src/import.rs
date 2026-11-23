@@ -193,7 +193,7 @@ pub fn items(values: Vec<Value>, cwd: &Path) -> Vec<ItemKind> {
         let item = match serde_json::from_value::<ImportItem>(value) {
             Ok(item) => item,
             Err(err) => {
-                eprintln!("[import] skipped transcript entry {ix}: {err}");
+                log!("[import] skipped transcript entry {ix}: {err}");
                 continue;
             }
         };
@@ -360,7 +360,7 @@ pub fn offer(plugin: &str, offers: &str, complete: bool) -> Result<(), String> {
             Ok(offer) if !offer.id.is_empty() => Some(offer),
             Ok(_) => None,
             Err(err) => {
-                eprintln!("[import] {plugin} offered something the app doesn't understand: {err}");
+                log!("[import] {plugin} offered something the app doesn't understand: {err}");
                 None
             }
         })
@@ -423,7 +423,7 @@ pub fn deliver(
 }
 
 fn fail(plugin: &str, id: &str, error: String) {
-    eprintln!("[import] {plugin} couldn't import {id}: {error}");
+    log!("[import] {plugin} couldn't import {id}: {error}");
     lock(&LOADS).insert((plugin.to_owned(), id.to_owned()), Load::Failed(error));
 }
 
@@ -538,7 +538,7 @@ pub fn refresh(cx: &mut App) {
     for (plugin, _) in importers(cx) {
         lock(&OFFERED).entry(plugin.clone()).or_default().asked = true;
         if let Err(err) = registry::call_method(&plugin, "import.list", &[], &caller, cx) {
-            eprintln!("[import] {plugin} import.list: {err}");
+            log!("[import] {plugin} import.list: {err}");
             let mut offered = lock(&OFFERED);
             let entry = offered.entry(plugin).or_default();
             entry.asked = false;
@@ -573,7 +573,7 @@ pub fn create(plugin: &str, id: &str, conversation: Conversation, cx: &mut App) 
         state.import_thread(origin, conversation, cx)
     }) {
         Ok(thread) => {
-            eprintln!("[import] {plugin} {id} is thread {thread}");
+            log!("[import] {plugin} {id} is thread {thread}");
             lock(&LOADS).remove(&(plugin.to_owned(), id.to_owned()));
         }
         Err(err) => fail(plugin, id, err),

@@ -243,7 +243,7 @@ fn folder() -> PathBuf {
 fn destination(id: u32, suggested: &str) -> Option<PathBuf> {
     let folder = folder();
     if let Err(err) = std::fs::create_dir_all(&folder) {
-        eprintln!(
+        log!(
             "[webview] can't save downloads in {}: {err}",
             folder.display()
         );
@@ -378,7 +378,7 @@ fn quarantine(path: &Path, url: &str, origin: &str) {
     // properties (`LSQuarantine…` keys; strings, and URLs for the addresses),
     // set on a file URL.
     if let Err(err) = unsafe { file.setResourceValue_forKey_error(Some(&properties), key) } {
-        eprintln!(
+        log!(
             "[webview] couldn't quarantine the download {}: {}",
             path.display(),
             err.localizedDescription()
@@ -390,7 +390,7 @@ fn remove_partial(path: &Path) {
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!(
+        log!(
             "[webview] couldn't remove the partial download {}: {err}",
             path.display()
         );

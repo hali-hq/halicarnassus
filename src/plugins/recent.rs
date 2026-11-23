@@ -54,7 +54,7 @@ fn path() -> std::path::PathBuf {
 pub fn init(cx: &mut App) {
     let keys = match std::fs::read(path()) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            eprintln!(
+            log!(
                 "[recent] {} is unreadable, starting afresh: {err}",
                 path().display()
             );
@@ -129,7 +129,7 @@ pub fn flush(cx: &mut App) {
 
 fn snapshot(keys: &[String]) -> Option<Vec<u8>> {
     serde_json::to_vec(keys)
-        .map_err(|err| eprintln!("[recent] couldn't serialize: {err}"))
+        .map_err(|err| log!("[recent] couldn't serialize: {err}"))
         .ok()
 }
 
@@ -141,7 +141,7 @@ fn write(generation: u64, bytes: &[u8]) {
     }
     match store::write_atomic(&path(), bytes) {
         Ok(()) => *written = generation,
-        Err(err) => eprintln!("[recent] couldn't save {}: {err:#}", path().display()),
+        Err(err) => log!("[recent] couldn't save {}: {err:#}", path().display()),
     }
 }
 

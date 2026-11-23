@@ -196,7 +196,7 @@ pub fn load_thread(id: &str) -> Option<ThreadSnapshot> {
     match serde_json::from_slice(&bytes) {
         Ok(snapshot) => Some(snapshot),
         Err(err) => {
-            eprintln!("[store] couldn't parse thread {id}: {err}");
+            log!("[store] couldn't parse thread {id}: {err}");
             None
         }
     }

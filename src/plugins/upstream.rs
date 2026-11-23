@@ -261,7 +261,7 @@ pub fn sync_sdk() -> anyhow::Result<()> {
     if read_files(&to) != files {
         std::fs::create_dir_all(&to)?;
         write_files(&to, &files)?;
-        eprintln!("[plugins] refreshed the plugin SDK in {}", to.display());
+        log!("[plugins] refreshed the plugin SDK in {}", to.display());
     }
     Ok(())
 }
@@ -386,7 +386,7 @@ pub fn check(
         return match record_base(key, builtin_dir) {
             Ok(()) => Outcome::Adopted,
             Err(err) => {
-                eprintln!("[plugins] couldn't record the base of {key}: {err}");
+                plugin_log!(key, "[plugins] couldn't record the base of {key}: {err}");
                 Outcome::UpToDate
             }
         };
