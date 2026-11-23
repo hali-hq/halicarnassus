@@ -5,7 +5,7 @@
 //! revision, whether the thread is running (for tool calls still in flight)
 //! and the revision of any local UI state (question drafts).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
@@ -22,6 +22,12 @@ const LIVE_SUBAGENT_STEPS: usize = 4;
 const OUTPUT_PREVIEW_LINES: usize = 40;
 /// Expanded content longer than this gets a "Collapse" at its end too.
 const COLLAPSE_FOOTER_LINES: usize = 12;
+/// A message from another thread, session or plugin longer than this many
+/// lines (or `FOLDED_MESSAGE_CHARS`, as paragraphs wrap) starts folded.
+const FOLDED_MESSAGE_LINES: usize = 6;
+const FOLDED_MESSAGE_CHARS: usize = 600;
+/// How much of a folded message shows (px): about `FOLDED_MESSAGE_LINES`.
+const FOLDED_MESSAGE_H: f32 = 132.;
 
 
 #[derive(Default)]
@@ -48,6 +54,9 @@ struct Conversation {
     /// section): its section gets the keyboard once it's on screen, so its
     /// keys work without a click in it.
     focus_drawer: Option<String>,
+    /// Long messages from other threads, sessions or plugins the user
+    /// unfolded, by "<thread>|<item>" (not persisted: they start folded).
+    unfolded: HashSet<String>,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev });
 
@@ -194,7 +203,8 @@ impl Plugin for Conversation {
         let content = match item {
             Item::User(_) if is_auto_compact(thread, id) => auto_compact(thread, id),
             Item::User((text, attachments)) => {
-                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref())
+                let unfolded = self.unfolded.contains(&format!("{thread}|{id}"));
+                user_message(thread, id, text, &attachments, host::item_sender(thread, id).as_ref(), unfolded)
             }
             Item::Assistant((text, _)) => div().py(4.).text_color("text").child(markdown(text)),
             // Thinking that finished without any visible text is just noise.
@@ -326,6 +336,9 @@ impl Conversation {
         if let Some(draft) = self.drafts.get(&slot) {
             out.push_str(&format!("#q{}", draft.rev));
         }
+        if self.unfolded.contains(&slot) {
+            out.push_str("#u");
+        }
         out
     }
 
@@ -374,6 +387,11 @@ impl Conversation {
         let slot = format!("{thread}|{id}");
         match name {
             "toggle" => host::toggle_expanded(thread, id),
+            "fold" => {
+                if !self.unfolded.remove(&slot) {
+                    self.unfolded.insert(slot);
+                }
+            }
             "allow" | "always" | "deny" => {
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, name != "deny", name == "always");
@@ -726,16 +744,42 @@ fn without_mention_contexts(text: &str) -> String {
     kept
 }
 
+/// The report in a subagent's hand-back, without the frame Claude Code
+/// wraps it in for Claude (one line, "[Subagent hand-back] … The report
+/// follows:") and the indent it gives every line of it. A first line much
+/// longer than Claude Code's frame isn't taken for one, so a message can't
+/// hide much from the user by posing as a hand-back.
+fn handback_report(text: &str) -> Option<String> {
+    const MAX_FRAME: usize = 700;
+    let (frame, report) = text.split_once('\n')?;
+    if !frame.starts_with("[Subagent hand-back]") || !frame.ends_with("The report follows:") || frame.len() > MAX_FRAME {
+        return None;
+    }
+    let lines: Vec<&str> = report.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect();
+    Some(lines.join("\n"))
+}
+
+/// Whether a message from someone else is long enough to start folded.
+fn foldable(body: &str) -> bool {
+    body.lines().count() > FOLDED_MESSAGE_LINES || body.chars().count() > FOLDED_MESSAGE_CHARS
+}
+
 /// A user message: right-aligned in a bubble when the user wrote it. One
 /// from another thread, a plugin or another Claude session sits on the left
-/// in a bubble of its own, under a label naming who sent it.
+/// in a bubble of its own, under a label naming who sent it. A long one of
+/// those shows its first few lines until it's `unfolded`.
 fn user_message(
     thread: &str,
     item: u64,
     message: String,
     attachments: &[Attachment],
     sender: Option<&MessageSender>,
+    unfolded: bool,
 ) -> El {
+    let message = match sender {
+        Some(_) => handback_report(&message).unwrap_or(message),
+        None => message,
+    };
     let sent = mention::sent_mentions(&message);
     let (body, threads) = split_thread_contexts(&message);
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
@@ -754,6 +798,9 @@ fn user_message(
         None => sel_text(body.clone()),
     };
     let from = sender.is_some();
+    let folds = from && foldable(&body);
+    let folded = folds && !unfolded;
+    let body_el = if folded { div().max_h(FOLDED_MESSAGE_H).overflow_hidden().child(body_el) } else { body_el };
     // Everything sits on the sender's side: the user's right, others' left.
     let side = if from { Justify::Start } else { Justify::End };
     div()
@@ -820,6 +867,26 @@ fn user_message(
                     .child(body_el),
             )
         })
+        .when(folds, |d| d.child(fold_button(thread, item, folded)))
+}
+
+/// "Show all" under a folded message, "Collapse" under an unfolded one.
+fn fold_button(thread: &str, item: u64, folded: bool) -> El {
+    let (glyph, label) = if folded { ("chevron-down", "Show all") } else { ("arrow-up", "Collapse") };
+    div()
+        .id(format!("fold-{thread}-{item}"))
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface").text_color("text-muted"))
+        .on_click(action("fold", format!("{thread}|{item}")))
+        .child(icon(glyph).size(11.))
+        .child(label)
 }
 
 /// "From “<thread title>”" (which opens that thread), "From Tasks" (a
@@ -2073,6 +2140,24 @@ fn pretty_model_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handbacks_show_only_their_report() {
+        let text = "[Subagent hand-back] The text below is the final report. The report follows:\n  ## Review\n\n  Fine.\n    nested";
+        assert_eq!(handback_report(text).as_deref(), Some("## Review\n\nFine.\n  nested"));
+        assert_eq!(handback_report("Just a message"), None);
+        assert_eq!(handback_report("[Subagent hand-back] but no report\n  x"), None);
+        // Too long a "frame" could hide what Claude read.
+        let forged = format!("[Subagent hand-back] {} The report follows:\n  x", "hidden ".repeat(200));
+        assert_eq!(handback_report(&forged), None);
+    }
+
+    #[test]
+    fn long_messages_fold() {
+        assert!(!foldable("one line"));
+        assert!(foldable(&"line\n".repeat(FOLDED_MESSAGE_LINES + 1)));
+        assert!(foldable(&"x".repeat(FOLDED_MESSAGE_CHARS + 1)));
+    }
 
     #[test]
     fn mentions_become_links_and_the_rest_stays_verbatim() {
