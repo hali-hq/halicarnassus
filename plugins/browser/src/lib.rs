@@ -114,7 +114,9 @@ struct Browser {
     /// The keys, as bound now (read on the first render).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// What we last put in the catalog.
-    published: Vec<(String, String, bool)>,
+    /// `None` until the first publish, which must happen even with no pages:
+    /// the catalog always has the "Browser" launcher.
+    published: Option<Vec<(String, String, bool)>>,
     /// A view of ours has rendered since this instance started. Until then
     /// the pages saved before a restart are kept, even though no view shows
     /// them yet: the layout mounts its views after the first `views-changed`.
@@ -632,7 +634,7 @@ impl Browser {
                 (reference.clone(), title, info.is_some_and(|i| i.loading))
             })
             .collect();
-        if now == self.published {
+        if self.published.as_ref() == Some(&now) {
             return;
         }
         let launcher = CatalogEntry {
@@ -661,7 +663,7 @@ impl Browser {
             }))
             .collect();
         host::publish_catalog(&entries);
-        self.published = now;
+        self.published = Some(now);
     }
 }
 
