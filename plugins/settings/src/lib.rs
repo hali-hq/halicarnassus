@@ -34,9 +34,21 @@ const PREVIOUS_TAB: &str = "previous-tab";
 const IDLE_COMPACT: &str = "hal.idle-compact";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
-/// The idle-session timeouts offered, in minutes (0: never), and their labels.
-const IDLE_CHOICES: &[(u32, &str)] =
-    &[(15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (1440, "1 day"), (0, "Never")];
+/// The idle-session slider's stops, in minutes (0: never, the last), and
+/// their labels.
+const IDLE_STOPS: &[(u32, &str)] = &[
+    (5, "5 minutes"),
+    (15, "15 minutes"),
+    (30, "30 minutes"),
+    (60, "1 hour"),
+    (120, "2 hours"),
+    (240, "4 hours"),
+    (480, "8 hours"),
+    (1440, "1 day"),
+    (0, "Never"),
+];
+/// The idle-session slider's action prefix (`host::sliders`).
+const IDLE_SLIDER: &str = "idle-sessions";
 
 /// A search result: a section, or a setting in one.
 struct Hit {
@@ -110,6 +122,7 @@ impl Plugin for Settings {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        host::sliders(&[(IDLE_SLIDER.to_owned(), u32::try_from(IDLE_STOPS.len()).unwrap_or(u32::MAX))]);
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
@@ -212,8 +225,11 @@ impl Plugin for Settings {
                 }
             }
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
-            "idle-sessions" => {
-                if let Ok(minutes) = arg.parse() {
+            IDLE_SLIDER => {
+                let stop = arg.parse::<usize>().ok().and_then(|stop| IDLE_STOPS.get(stop));
+                if let Some(&(minutes, _)) = stop
+                    && minutes != host::idle_session_minutes()
+                {
                     self.idle_error = host::set_idle_session_minutes(minutes).err();
                 }
             }
@@ -526,7 +542,9 @@ impl Settings {
             .when(loaded(IDLE_COMPACT), |d| {
                 let props = props(&[("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
-                d.child(div().h(6.)).child(mount(panel, "idle-compact", props))
+                // As tall as its content: a mount fills its box, which here
+                // is the whole scrolling column.
+                d.child(div().h(6.)).child(mount(panel, "idle-compact", props).h_auto().flex_none())
             })
             .child(div().h(6.))
             .child(settings_heading("End idle sessions", hl == Some("idle-sessions")))
@@ -536,9 +554,14 @@ impl Settings {
                  go; the next message starts it again and picks up the conversation, after a few \
                  seconds' wait. Threads with background tasks, crons or loops keep theirs.",
             ))
-            .child(div().flex_row().gap(6.).children(IDLE_CHOICES.iter().map(|&(minutes, label)| {
-                choice(idle == minutes, action("idle-sessions", minutes)).flex_1().child(text(label).text_sm())
-            })))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(12.)
+                    .child(div().flex_1().child(slider(IDLE_SLIDER, idle_stop(idle))))
+                    .child(text(idle_label(idle)).w(90.).flex_none().text_sm().text_color("text")),
+            )
             .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
     }
 
@@ -681,6 +704,30 @@ fn match_score(query: &str, title: &str, more: &str) -> Option<i32> {
     Some(score)
 }
 
+/// The idle-session slider's stop for `minutes`: never is the last; a
+/// timeout between two stops (set some other way) shows at the nearer one.
+fn idle_stop(minutes: u32) -> u32 {
+    let nearest = IDLE_STOPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (stop, _))| match (minutes, *stop) {
+            (0, 0) => 0,
+            (0, _) | (_, 0) => u32::MAX,
+            (m, stop) => m.abs_diff(stop),
+        })
+        .map_or(0, |(ix, _)| ix);
+    u32::try_from(nearest).unwrap_or(0)
+}
+
+/// What the idle-session timeout reads as beside its slider.
+fn idle_label(minutes: u32) -> String {
+    match IDLE_STOPS.iter().find(|(stop, _)| *stop == minutes) {
+        Some((_, label)) => (*label).to_owned(),
+        None if minutes.is_multiple_of(60) => format!("{} hours", minutes / 60),
+        None => format!("{minutes} minutes"),
+    }
+}
+
 /// Whether plugin `id` is running (a mount of a panel it doesn't have draws
 /// an error box).
 fn loaded(id: &str) -> bool {
@@ -716,7 +763,20 @@ export_plugin!(Settings);
 
 #[cfg(test)]
 mod tests {
-    use super::{match_score, Sections};
+    use super::{IDLE_STOPS, Sections, idle_label, idle_stop, match_score};
+
+    #[test]
+    fn idle_timeouts_map_to_slider_stops() {
+        for (ix, &(minutes, label)) in IDLE_STOPS.iter().enumerate() {
+            assert_eq!(idle_stop(minutes) as usize, ix);
+            assert_eq!(idle_label(minutes), label);
+        }
+        // Between stops: the nearer one; never only for never.
+        assert_eq!(idle_stop(50), 3);
+        assert_eq!(idle_stop(100_000), 7);
+        assert_eq!(idle_label(180), "3 hours");
+        assert_eq!(idle_label(45), "45 minutes");
+    }
     use hal_sdk::{ExtensionRef, SettingsItem, SettingsSection};
 
     fn section(panel: &str, items: usize) -> SettingsSection {

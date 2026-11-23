@@ -31,8 +31,21 @@ const CLAUDE: &str = "hal.claude";
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: the smallest context (in tokens) worth compacting. Unset: off.
 const MIN_TOKENS_KEY: &str = "min-tokens";
-/// The sizes offered, in tokens.
-const SIZES: &[u64] = &[50_000, 100_000, 200_000];
+/// The slider's stops: off, then the smallest context compacted, in tokens.
+const STOPS: &[Option<u64>] = &[
+    None,
+    Some(25_000),
+    Some(50_000),
+    Some(75_000),
+    Some(100_000),
+    Some(150_000),
+    Some(200_000),
+    Some(300_000),
+    Some(400_000),
+    Some(500_000),
+];
+/// The slider's action prefix (`host::sliders`).
+const SLIDER: &str = "min-tokens";
 /// The command sent.
 const COMPACT: &str = "/compact";
 /// `send-options.meta`: why the message was sent (the conversation plugin
@@ -99,6 +112,24 @@ fn due(thread: Watched, now: u64, min_tokens: u64) -> Due {
     } else {
         Due::At(from)
     }
+}
+
+/// The slider's stop for `min_tokens`: off is the first; a size between two
+/// stops (saved by an older build) shows at the nearer one.
+fn stop_of(min_tokens: Option<u64>) -> u32 {
+    let Some(tokens) = min_tokens else { return 0 };
+    let nearest = STOPS
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, stop)| Some((ix, stop.as_ref()?.abs_diff(tokens))))
+        .min_by_key(|&(_, distance)| distance)
+        .map_or(0, |(ix, _)| ix);
+    u32::try_from(nearest).unwrap_or(0)
+}
+
+/// The size a stop of the slider stands for (`None`: off, or no such stop).
+fn tokens_at(stop: u32) -> Option<u64> {
+    STOPS.get(usize::try_from(stop).ok()?).copied().flatten()
 }
 
 /// The message is a `/compact` (with or without instructions).
@@ -191,35 +222,10 @@ impl IdleCompact {
     /// Settings › Claude, under Prompt cache (mounted there, so it sizes to
     /// its content).
     fn settings(&self, hl: Option<&str>) -> El {
-        let option = |label: String, on: bool, value: String| {
-            div()
-                .flex_1()
-                .flex_row()
-                .items_center()
-                .gap(10.)
-                .px(10.)
-                .py(8.)
-                .rounded(8.)
-                .border_1()
-                .border_color(if on { "accent" } else { "border" })
-                .when(on, |d| d.bg("accent-soft"))
-                .hover(|s| s.bg("surface-hover"))
-                .on_click(action("min-tokens", value))
-                .child(
-                    icon("check")
-                        .size(14.)
-                        .text_color("accent")
-                        .when(!on, |d| d.opacity(0.)),
-                )
-                .child(text(label).text_sm())
+        let label = match self.min_tokens {
+            Some(n) => format!("Over {}", util::format_tokens(n)),
+            None => "Off".to_owned(),
         };
-        let sizes = SIZES.iter().map(|&n| {
-            option(
-                format!("Over {}", util::format_tokens(n)),
-                self.min_tokens == Some(n),
-                n.to_string(),
-            )
-        });
         div()
             .flex_col()
             .gap(10.)
@@ -246,9 +252,10 @@ impl IdleCompact {
             .child(
                 div()
                     .flex_row()
-                    .gap(6.)
-                    .child(option("Off".into(), self.min_tokens.is_none(), "off".into()))
-                    .children(sizes),
+                    .items_center()
+                    .gap(12.)
+                    .child(div().flex_1().child(slider(SLIDER, stop_of(self.min_tokens))))
+                    .child(text(label).w(90.).flex_none().text_sm().text_color("text")),
             )
     }
 }
@@ -264,6 +271,7 @@ impl Plugin for IdleCompact {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        host::sliders(&[(SLIDER.to_owned(), u32::try_from(STOPS.len()).unwrap_or(u32::MAX))]);
         self.min_tokens = host::kv_get(MIN_TOKENS_KEY).and_then(|v| v.parse().ok());
         // A fresh tag per load: an earlier build's timer chain still fires
         // into this one, and must not double up with ours.
@@ -282,8 +290,12 @@ impl Plugin for IdleCompact {
         match event {
             UiEvent::Timer(token) if token == self.token() => self.check(),
             UiEvent::Action(a) => {
-                if let Some(value) = a.strip_prefix("min-tokens:") {
-                    self.set_min_tokens(value.parse().ok());
+                let stop = a.strip_prefix(SLIDER).and_then(|rest| rest.strip_prefix(':'));
+                if let Some(stop) = stop.and_then(|s| s.parse().ok()) {
+                    let min_tokens = tokens_at(stop);
+                    if min_tokens != self.min_tokens {
+                        self.set_min_tokens(min_tokens);
+                    }
                 }
             }
             _ => {}
@@ -361,6 +373,19 @@ mod tests {
             ),
             Due::Never
         );
+    }
+
+    #[test]
+    fn sizes_map_to_slider_stops_and_back() {
+        assert_eq!(stop_of(None), 0);
+        assert_eq!(tokens_at(0), None);
+        for stop in 1..u32::try_from(STOPS.len()).unwrap() {
+            assert_eq!(stop_of(tokens_at(stop)), stop);
+        }
+        // Between stops: the nearer one.
+        assert_eq!(stop_of(Some(60_000)), 2);
+        assert_eq!(stop_of(Some(10_000_000)), 9);
+        assert_eq!(tokens_at(99), None);
     }
 
     #[test]

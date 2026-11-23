@@ -44,6 +44,7 @@ pub mod runtime;
 pub mod screen;
 pub mod session_store;
 pub mod skill;
+mod slider;
 pub mod toolchain;
 pub mod upstream;
 pub mod view;

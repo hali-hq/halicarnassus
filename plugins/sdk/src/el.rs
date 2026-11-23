@@ -309,6 +309,15 @@ pub fn image(path: impl Into<String>) -> El {
     El::new(NodeKind::Image(path.into()))
 }
 
+/// A slider at `stop`, as wide as its box allows: the host draws it if
+/// you've registered `prefix` with `host::sliders` (in `init`, e.g.
+/// `host::sliders(&[("idle".into(), 8)])` for stops 0 to 7). Moving it sends
+/// `UiEvent::Action("<prefix>:<stop>")`; render the new stop back. Clicks,
+/// drags, arrows, Page Up/Down, Home and End move it.
+pub fn slider(prefix: &str, stop: u32) -> El {
+    div().w_full().h(20.).on_click(crate::action(prefix, stop))
+}
+
 /// The pulsing activity dot.
 pub fn spinner() -> El {
     El::new(NodeKind::Spinner)
@@ -559,6 +568,10 @@ pub trait Styled: Sized {
     fn h_full(self) -> Self { self.h_frac(1.) }
     fn size_full(self) -> Self { self.w_full().h_full() }
     fn w_auto(self) -> Self { self.with(Style::W(Length::Auto)) }
+    /// As tall as its content. On a [`mount`], the panel it shows is as
+    /// tall as its own content too (one in a scrolling column, say), rather
+    /// than filling the box the mount is in.
+    fn h_auto(self) -> Self { self.with(Style::H(Length::Auto)) }
     fn size(self, px: f32) -> Self { self.w(px).h(px) }
     fn min_w(self, px: f32) -> Self { self.with(Style::MinW(Length::Px(px))) }
     fn min_h(self, px: f32) -> Self { self.with(Style::MinH(Length::Px(px))) }

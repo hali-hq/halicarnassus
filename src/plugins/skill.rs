@@ -378,9 +378,10 @@ Read these before writing code:
 - `{sdk}/src/lib.rs`: the `Plugin` trait, the manifest builder, `export_plugin!`, helpers,
   `json` and the `persist!`/`persist_enum!` macros for saving state.
 - `{sdk}/src/el.rs`: the element builder. `div()`, `text()`, `sel_text()`, `markdown()`,
-  `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
-  (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
-  Theme tokens and icon names are listed at the top.
+  `icon()`, `image()`, `spinner()`, `text_input()`, `slider()` (register its prefix with
+  `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
+  `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
+  Tailwind-like styles. Theme tokens and icon names are listed at the top.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
   palette and the tiling picker do this).

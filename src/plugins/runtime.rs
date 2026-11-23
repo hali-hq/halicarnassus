@@ -92,6 +92,8 @@ pub enum Effect {
     SetViewKeys(Vec<String>),
     /// `list-drops`: action prefixes and their list's axis.
     ListDrops(Vec<(String, t::Axis)>),
+    /// `sliders`: click-action prefixes and their number of stops.
+    Sliders(Vec<(String, u32)>),
     /// Bind these of the plugin's commands only in its views.
     ScopeCommands(Vec<String>),
     SetInputText(String, String),

@@ -667,6 +667,10 @@ impl Host for HostState {
         self.effects.push(Effect::ListDrops(targets));
     }
 
+    fn sliders(&mut self, sliders: Vec<(String, u32)>) {
+        self.effects.push(Effect::Sliders(sliders));
+    }
+
     fn scoped_commands(&mut self) -> Vec<String> {
         self.app().global::<super::registry::PluginRegistry>().scoped_commands()
     }
