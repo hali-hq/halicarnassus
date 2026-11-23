@@ -1,8 +1,10 @@
 //! Tasks: a lightweight issue tracker kept in the repo, for you and Claude.
 //!
-//! The panel shows the active thread's repository (its main checkout, plus
-//! who has claimed what). Claude works through `hal call tasks …` (see
-//! `cli.rs`), taught by a skill this plugin declares. Data layout: `store.rs`.
+//! The panel shows the repository of the workspace you're in (its main
+//! checkout, plus who has claimed what), or the project picked in its
+//! project menu (`p`), which sticks until another pick or "Follow
+//! workspace". Claude works through `hal call tasks …` (see `cli.rs`),
+//! taught by a skill this plugin declares. Data layout: `store.rs`.
 //! The composer offers the shown repository's issues as `@task:<id>`
 //! mentions (`offer_mentions`); a mention sends Claude the issue.
 
@@ -48,7 +50,7 @@ const DETAIL_KEYS: [(&str, &str, &[&str], &str); 11] = [
 /// Keys the list takes while it has the keyboard (not the filter): (name,
 /// title, default keys, hint). The filter moves the selection with ↑↓ and
 /// page keys too, and Esc in an empty filter hands the keyboard to the list.
-const LIST_KEYS: [(&str, &str, &[&str], &str); 11] = [
+const LIST_KEYS: [(&str, &str, &[&str], &str); 12] = [
     ("select-next", "Tasks: Select the next issue in the list", &["down", "j"], ""),
     ("select-prev", "Tasks: Select the previous issue in the list", &["up", "k"], ""),
     ("select-page-down", "Tasks: Select a page down the list", &["pagedown"], ""),
@@ -59,8 +61,12 @@ const LIST_KEYS: [(&str, &str, &[&str], &str); 11] = [
     ("filter", "Tasks: Filter, or type a new issue's title", &["/", "n"], "filter"),
     ("toggle-closed", "Tasks: Show or hide done and canceled", &["a"], "show done"),
     ("sort-next", "Tasks: Sort by the next order", &["s"], "sort"),
+    ("project-menu", "Tasks: Pick the project shown", &["p"], "project"),
     ("clear-filter", "Tasks: Clear the filter", &["escape"], ""),
 ];
+/// Keys a project list takes (the menu, or the one in the empty view):
+/// move, pick, close. Fixed, like the filter's arrows.
+const MENU_KEYS: [&str; 6] = ["up", "down", "k", "j", "enter", "escape"];
 /// Rows a page key moves at least.
 const MIN_PAGE_ROWS: usize = 3;
 /// About how tall a row of the list is, for page keys.
@@ -68,8 +74,15 @@ const ROW_HEIGHT: f32 = 30.;
 
 #[derive(Default)]
 struct Tasks {
-    /// The repository shown: from the active thread's folder.
+    /// The repository shown: the picked project's, else the workspace's.
     place: Option<Place>,
+    /// The project picked in the project menu (its path): shown whatever
+    /// the workspace is, until another pick or "Follow workspace".
+    pinned: Option<String>,
+    /// The project menu is open.
+    project_menu: bool,
+    /// The highlighted row of a project list (`choices`).
+    menu_ix: usize,
     /// Paths being watched for changes.
     watched: Vec<String>,
     issues: Vec<Issue>,
@@ -111,20 +124,10 @@ struct Tasks {
 }
 
 impl Tasks {
-    /// Follow the workspace you're in: the repository of the thread it
-    /// shows, else of the project it's tagged with, never another
-    /// workspace's (`workspace::here`). Reload if it changed.
+    /// Show the picked project, else follow the workspace you're in
+    /// (`workspace_folder`). Reload if it changed.
     fn sync_place(&mut self) {
-        let cwd = match workspace::here() {
-            workspace::Here::Thread(id) => host::thread(&id).map(|t| t.cwd),
-            workspace::Here::Project(path) => Some(path),
-            workspace::Here::Nothing => None,
-            // A layout without workspaces: the active thread's.
-            workspace::Here::Unknown => host::active_thread()
-                .and_then(|id| host::thread(&id))
-                .map(|t| t.cwd)
-                .or_else(|| host::projects().into_iter().next().map(|p| p.path)),
-        };
+        let cwd = self.pinned.clone().or_else(workspace_folder);
         let place = cwd.map(|cwd| store::locate(&cwd));
         if place != self.place {
             // The first time (after loading) keeps the issue a reload restored.
@@ -394,6 +397,7 @@ impl Tasks {
                         .max_lines(1),
                 ),
             )
+            .child(self.project_control())
             .child(self.sort_control())
             .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
             .child(
@@ -456,6 +460,147 @@ impl Tasks {
             out = out.child(menu);
         }
         out
+    }
+
+    /// "📁 halicarnassus ▾": the project shown, opening a menu to pick another.
+    fn project_control(&self) -> El {
+        let name = self.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
+        // An accent folder says it's pinned: it won't follow the workspace.
+        let (tooltip, folder_color) = if self.pinned.is_some() {
+            ("The project picked (it stays when you switch workspaces)", "accent")
+        } else {
+            ("The workspace's project", "text-faint")
+        };
+        let trigger = div()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(8.)
+            .py(3.)
+            .rounded(6.)
+            .min_w_0()
+            .max_w(160.)
+            .text_xs()
+            .text_color("text-muted")
+            .cursor_pointer()
+            .hover(|h| h.bg("surface-hover").text_color("text"))
+            .when(self.project_menu, |d| d.bg("surface-hover"))
+            .tooltip(tooltip)
+            .on_click("project-menu")
+            .child(icon("folder").size(12.).flex_none().text_color(folder_color))
+            .child(text(name).text_xs().truncate())
+            .child(text("▾").text_xs().text_color("text-faint").flex_none());
+        let mut out = div().relative().flex_none().min_w_0().child(trigger);
+        if self.project_menu {
+            let menu = overlay(OverlayAnchor::BelowRight)
+                .on_click_outside("project-close")
+                .id("project-menu")
+                .mt(4.)
+                .w(240.)
+                .flex_col()
+                .p(4.)
+                .rounded(10.)
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .shadow()
+                .child(text("Show the tasks of").text_xs().text_color("text-faint").px(8.).py(4.));
+            out = out.child(self.choice_rows().into_iter().fold(menu, El::child));
+        }
+        out
+    }
+
+    /// The rows of a project list: "Follow workspace" (unless there's
+    /// nothing to follow and nothing picked), then the projects.
+    fn choices(&self) -> Vec<Choice> {
+        let follow = (self.pinned.is_some() || self.place.is_some()).then_some(Choice::Follow);
+        follow
+            .into_iter()
+            .chain(host::projects().into_iter().map(|p| Choice::Project(p.path, p.name)))
+            .collect()
+    }
+
+    /// The row of `choices` in effect now, if any.
+    fn current_choice(&self, choices: &[Choice]) -> Option<usize> {
+        choices.iter().position(|c| match c {
+            Choice::Follow => self.pinned.is_none(),
+            Choice::Project(path, _) => self.pinned.as_ref() == Some(path),
+        })
+    }
+
+    /// A project list's rows, ✓ on the one in effect, the highlighted one
+    /// (`menu_ix`) shaded.
+    fn choice_rows(&self) -> Vec<El> {
+        let choices = self.choices();
+        let current = self.current_choice(&choices);
+        let highlighted = self.menu_ix.min(choices.len().saturating_sub(1));
+        choices
+            .iter()
+            .enumerate()
+            .map(|(ix, choice)| {
+                let on = current == Some(ix);
+                let (label, detail) = match choice {
+                    Choice::Follow => (
+                        "Follow workspace".to_owned(),
+                        workspace_folder().map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
+                    ),
+                    Choice::Project(path, name) => (name.clone(), path.clone()),
+                };
+                let follow = matches!(choice, Choice::Follow);
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(8.)
+                    .py(5.)
+                    .rounded(6.)
+                    .cursor_pointer()
+                    .hover(|h| h.bg("surface-hover"))
+                    .when(ix == highlighted, |d| d.bg("selection"))
+                    .tooltip(detail.clone())
+                    .on_click(choice.action())
+                    .child(text(if on { "✓" } else { "" }).text_xs().text_color("accent").w(12.).flex_none())
+                    .child(text(label).text_sm().flex_none().text_color(if on { "text" } else { "text-muted" }))
+                    .when(follow, |d| d.child(text(detail).text_xs().text_color("text-faint").truncate()))
+            })
+            .collect()
+    }
+
+    /// A project list is up and takes the keys: the menu, or the empty view's.
+    fn picking(&self) -> bool {
+        self.blocked.is_none() && !self.editing && (self.project_menu || !self.has_tracker)
+    }
+
+    /// One of `MENU_KEYS`, in a project list.
+    fn menu_key(&mut self, key: &str) {
+        let choices = self.choices();
+        let last = choices.len().saturating_sub(1);
+        match key {
+            "up" | "k" => self.menu_ix = self.menu_ix.min(last).saturating_sub(1),
+            "down" | "j" => self.menu_ix = (self.menu_ix + 1).min(last),
+            "enter" => {
+                if let Some(choice) = choices.get(self.menu_ix) {
+                    self.action(&choice.action());
+                }
+            }
+            "escape" if self.project_menu => self.project_menu = false,
+            _ => {}
+        }
+    }
+
+    /// Highlight the project list's row in effect now (else the first).
+    fn reset_menu_ix(&mut self) {
+        let choices = self.choices();
+        self.menu_ix = self.current_choice(&choices).unwrap_or(0);
+    }
+
+    /// Show project `path`'s tasks from now on, or (`None`) the workspace's.
+    fn pin(&mut self, path: Option<String>) {
+        self.pinned = path;
+        self.project_menu = false;
+        self.notice = None;
+        self.sync_place();
+        self.reset_menu_ix();
     }
 
     fn row(&self, issue: &Issue, selected: bool) -> El {
@@ -721,20 +866,24 @@ impl Tasks {
     /// Read the keys (the first render after loading, or after they were
     /// rebound), and tell the host which ones the view takes: the issue
     /// view's while it shows an issue (not while editing), the list's while
-    /// it shows the list.
+    /// it shows the list, `MENU_KEYS` while a project list is up.
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
             let names = DETAIL_KEYS.iter().chain(&LIST_KEYS).map(|(name, ..)| *name);
             self.keys = Some(names.map(|name| (name, host::keys_for(name))).collect());
         }
-        let names: Vec<&str> = if self.blocked.is_some() || !self.has_tracker || self.editing {
+        let named = |keys: &[(&'static str, &str, &[&str], &str)]| -> Vec<String> {
+            keys.iter().flat_map(|(name, ..)| self.keys_of(name).iter().cloned()).collect()
+        };
+        let want: Vec<String> = if self.picking() {
+            MENU_KEYS.iter().map(|&k| k.to_owned()).collect()
+        } else if self.blocked.is_some() || self.editing {
             Vec::new()
         } else if self.open.is_some() {
-            DETAIL_KEYS.iter().map(|(name, ..)| *name).collect()
+            named(&DETAIL_KEYS)
         } else {
-            LIST_KEYS.iter().map(|(name, ..)| *name).collect()
+            named(&LIST_KEYS)
         };
-        let want: Vec<String> = names.iter().flat_map(|name| self.keys_of(name).iter().cloned()).collect();
         if want != self.view_keys {
             host::set_view_keys(&want);
             self.view_keys = want;
@@ -776,7 +925,13 @@ impl Tasks {
         self.sync_place();
         let id = store::normalize_id(raw);
         if !self.issues.iter().any(|i| i.id == id) {
-            return Err(format!("There's no issue {id} here."));
+            let picked = match (&self.pinned, &self.place) {
+                (Some(_), Some(place)) => {
+                    format!(" (Tasks shows {}, picked in its project menu)", project_name(&place.main))
+                }
+                _ => String::new(),
+            };
+            return Err(format!("There's no issue {id} here{picked}."));
         }
         host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
         self.open_issue(id.clone());
@@ -834,6 +989,7 @@ impl Tasks {
                 host::set_input_text(FILTER, "");
             }
             "toggle-closed" => self.action("toggle-closed"),
+            "project-menu" => self.action("project-menu"),
             "sort-next" => {
                 let sort = cycle(&Sort::ALL, self.sort, true);
                 self.action(&format!("sort:{}", sort.key()));
@@ -844,6 +1000,9 @@ impl Tasks {
 
     /// A key the view took (`set_view_keys`): the list's or the issue view's.
     fn view_key(&mut self, key: &str) {
+        if self.picking() {
+            return self.menu_key(key);
+        }
         let bound = |keys: &[(&'static str, &str, &[&str], &str)]| {
             keys.iter().map(|(name, ..)| *name).find(|name| self.keys_of(name).iter().any(|k| k == key))
         };
@@ -941,8 +1100,19 @@ impl Tasks {
                 .child(text("Tasks needs to read and write files in your projects.").text_sm())
                 .child(text(blocked.clone()).text_xs().text_color("text-faint"));
         }
+        // Pick a project here too (↑↓ and ⏎ work): nothing else is on screen.
+        let rows = self.choice_rows();
+        let no_projects = rows.is_empty();
+        let list = |heading: &str| {
+            let list = div().flex_col().max_w(360.).child(text(heading).text_xs().text_color("text-faint").py(4.));
+            rows.into_iter().fold(list, El::child)
+        };
         let Some(place) = &self.place else {
-            return out.child(text("Open a thread here, or tag this workspace with a project, to see its tasks.").text_sm());
+            if no_projects {
+                let hint = "Open a thread here, or tag this workspace with a project, to see its tasks.";
+                return out.child(text(hint).text_sm());
+            }
+            return out.child(list("No project here. Show the tasks of:"));
         };
         out = out
             .child(text(format!("{} has no task tracker yet.", place.main)).text_sm())
@@ -951,8 +1121,50 @@ impl Tasks {
                     .text_xs()
                     .text_color("text-faint"),
             )
-            .child(primary_button("Start tracking tasks here").on_click("init"));
-        out.when_some(self.notice.clone(), |el, n| el.child(text(n).text_xs().text_color("danger")))
+            .child(primary_button("Start tracking tasks here").on_click("init"))
+            .when_some(self.notice.clone(), |el, n| el.child(text(n).text_xs().text_color("danger")));
+        out.child(list("Or show another project's tasks:").mt(8.))
+    }
+}
+
+/// The folder of the workspace you're in: the thread it shows, else the
+/// project it's tagged with, never another workspace's (`workspace::here`).
+fn workspace_folder() -> Option<String> {
+    match workspace::here() {
+        workspace::Here::Thread(id) => host::thread(&id).map(|t| t.cwd),
+        workspace::Here::Project(path) => Some(path),
+        workspace::Here::Nothing => None,
+        // A layout without workspaces: the active thread's.
+        workspace::Here::Unknown => host::active_thread()
+            .and_then(|id| host::thread(&id))
+            .map(|t| t.cwd)
+            .or_else(|| host::projects().into_iter().next().map(|p| p.path)),
+    }
+}
+
+/// What to call the folder `path`: the name of the project it's in, else
+/// its last segment.
+fn project_name(path: &str) -> String {
+    host::projects()
+        .into_iter()
+        .find(|p| path == p.path || path.strip_prefix(p.path.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        .map_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned(), |p| p.name)
+}
+
+/// A row of a project list.
+enum Choice {
+    /// Show the workspace's repository (`Tasks::pinned` cleared).
+    Follow,
+    /// Show this project's, whatever the workspace (its path and name).
+    Project(String, String),
+}
+
+impl Choice {
+    fn action(&self) -> String {
+        match self {
+            Self::Follow => "follow".into(),
+            Self::Project(path, _) => format!("pin:{path}"),
+        }
     }
 }
 
@@ -1190,7 +1402,8 @@ impl Plugin for Tasks {
     }
 
     /// The saved state: the open issue's id (or nothing), then on a second
-    /// line the sort. Older saves are just the id.
+    /// line the sort, on a third the picked project's path (or nothing).
+    /// Older saves have fewer lines.
     fn init(&mut self, previous: Option<String>) {
         let previous = previous.unwrap_or_default();
         let mut lines = previous.lines();
@@ -1200,13 +1413,19 @@ impl Plugin for Tasks {
         if let Some(sort) = lines.next().and_then(Sort::parse) {
             self.sort = sort;
         }
+        self.pinned = lines.next().filter(|p| !p.is_empty()).map(str::to_owned);
         // Load the issues (and offer them as mentions) right after loading,
         // without waiting for a pane or a thread switch.
         host::set_timer(0, "sync");
     }
 
     fn save_state(&self) -> Option<String> {
-        Some(format!("{}\n{}", self.open.as_deref().unwrap_or_default(), self.sort.key()))
+        Some(format!(
+            "{}\n{}\n{}",
+            self.open.as_deref().unwrap_or_default(),
+            self.sort.key(),
+            self.pinned.as_deref().unwrap_or_default()
+        ))
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -1265,6 +1484,8 @@ impl Plugin for Tasks {
                 self.action(if key == "cmd-enter" { "save" } else { "cancel-edit" });
                 self.focus_view_itself();
             }
+            // The menu opened by a click while the filter had the keyboard.
+            UiEvent::InputKey((input, key)) if input.id == FILTER && self.project_menu => self.menu_key(&key),
             UiEvent::InputKey((input, key)) if input.id == FILTER => match key.as_str() {
                 "up" => self.list_key("select-prev"),
                 "down" => self.list_key("select-next"),
@@ -1357,7 +1578,22 @@ impl Tasks {
                 self.show_closed = !self.show_closed;
                 self.selected = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)).unwrap_or(0);
             }
-            "sort-menu" => self.sort_menu = !self.sort_menu,
+            "sort-menu" => {
+                self.sort_menu = !self.sort_menu;
+                self.project_menu = false;
+            }
+            "project-menu" => {
+                self.project_menu = !self.project_menu;
+                self.sort_menu = false;
+                self.reset_menu_ix();
+                // Clicked open from anywhere: its keys work at once.
+                if self.project_menu {
+                    self.focus_view_itself();
+                }
+            }
+            "project-close" => self.project_menu = false,
+            "follow" => self.pin(None),
+            "pin" if !arg.is_empty() => self.pin(Some(arg.to_owned())),
             "sort-close" => self.sort_menu = false,
             "sort" => {
                 if let Some(sort) = Sort::parse(arg) {
