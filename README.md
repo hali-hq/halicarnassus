@@ -146,7 +146,7 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 over a socket in its data folder. Claude uses it from the skill; it works from your terminal too.
 
 ```
-hal whoami                         this instance: version, build, app path, data dir
+hal whoami                         this instance: version, build, app path, data dir, host behind its source?
 hal restart                        restart in place on the current binary (keeps conversations running)
 hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source, which build (when, git commit, worktree), errors
@@ -338,6 +338,9 @@ plugins/
 ## Restarting in place
 
 Published changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
+`hal whoami`'s `host:` line says which applies: it lists the host files (`src/`, `build.rs`,
+`Cargo.*`, `assets/`, the WIT, `bundle.sh`) changed between the commit the app was built from
+and its source tree, uncommitted changes included.
 `hal restart` (or ⌘⌥⇧R) does that without stopping anything. The app `exec`s whatever binary is
 at its path now, in the same process. Conversations' `claude` processes and plugin terminals keep
 running, including turns in progress and pending permission prompts, and the window comes back

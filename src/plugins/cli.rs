@@ -231,7 +231,9 @@ fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<D
 const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
-  hal whoami                        this instance: version, build, app path, data dir
+  hal whoami                        this instance: version, build, app path, data dir, and whether
+                                    its host is behind its source (host changes need a rebuild and
+                                    restart; plugin changes only `hal build`)
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
@@ -365,7 +367,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
-        (Some("whoami"), _) => ok(crate::instance::describe()),
+        (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
