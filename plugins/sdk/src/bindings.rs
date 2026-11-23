@@ -17088,7 +17088,8 @@ pub mod hal {
             /// references as shown: an empty thread there survives a restart,
             /// `new-pane-thread` won't reuse it, and the views of slots showing them
             /// are kept (scroll position and all) until they're back on screen.
-            /// Plugins hear `host-event::views-changed` when it changes.
+            /// Plugins hear `host-event::views-changed` when it changes, once the
+            /// next frame is drawn, so `views` then lists what that frame drew.
             #[allow(async_fn_in_trait)]
             pub fn set_offscreen(references: &[Reference]) -> () {
                 unsafe {
