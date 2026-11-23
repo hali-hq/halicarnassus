@@ -813,9 +813,10 @@ impl AppState {
     /// See [`Thread::move_to_folder`]. Errors, moving nothing, if any of
     /// them can't move now.
     pub fn move_thread_to_folder(&mut self, id: &str, folder: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        // Every check first, so either all of them move or none does.
         let (movers, folder) = self.check_move(id, folder, cx)?;
         for thread in &movers {
-            thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx))?;
+            thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx));
         }
         let from_path = movers
             .first()

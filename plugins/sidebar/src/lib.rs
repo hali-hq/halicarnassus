@@ -643,8 +643,8 @@ impl Sidebar {
                 "next" => moving.cursor = (moving.cursor + 1).min(count.saturating_sub(1)),
                 "prev" => moving.cursor = moving.cursor.saturating_sub(1),
                 "open" => {
-                    let at = moving.cursor.to_string();
-                    self.handle(None, UiEvent::Action(action("move-to", &at)));
+                    let at = moving.cursor;
+                    self.handle(None, UiEvent::Action(action("move-to", at)));
                 }
                 _ => {}
             }
@@ -1314,6 +1314,7 @@ fn position_of(arg: &str) -> usize {
 /// Move thread `id` to work in `folder`, saying why not if it can't.
 fn move_thread(id: &str, folder: &str) {
     if let Err(err) = host::move_thread_to_folder(id, folder) {
+        // Only fails when this plugin sent too many lately: then it's moot.
         let _ = host::notify(&NotificationSpec {
             key: format!("move:{id}"),
             kind: "thread.move-failed".into(),
@@ -1359,7 +1360,7 @@ fn move_menu(moving: &Moving) -> El {
                 .text_color("text")
                 .hover(|s| s.bg("surface-hover"))
                 .when(ix == moving.cursor, |d| d.bg("selection"))
-                .on_click(action("move-to", &ix.to_string()))
+                .on_click(action("move-to", ix))
                 .child(div().truncate().child(label))
                 .when_some(detail, |d, path| {
                     d.child(div().truncate().text_xs().text_color("text-faint").child(path))
