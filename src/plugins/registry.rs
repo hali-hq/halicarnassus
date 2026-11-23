@@ -52,6 +52,9 @@ pub struct PluginEntry {
     /// Keystrokes the running instance takes while one of its views has the
     /// keyboard itself (`set-view-keys`). Cleared when it reloads.
     pub view_keys: Vec<String>,
+    /// Its commands bound only while one of its views has the keyboard
+    /// (`scope-commands`). Cleared when it reloads.
+    pub scoped_commands: Vec<String>,
     /// What the running instance offers to `@`-mention (`set-mentionables`),
     /// one source per kind. Cleared when it reloads.
     pub mentions: Vec<t::MentionSource>,
@@ -93,6 +96,7 @@ impl PluginEntry {
             loaded_mtime: None,
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
+            scoped_commands: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
             fresh_mtime: None,
@@ -405,6 +409,17 @@ impl PluginRegistry {
         self.surfaces_with(&UiConfig::default())
     }
 
+    /// Commands bound only in their plugin's views (`scope-commands`), as
+    /// "<plugin-id>/<name>", of the running plugins.
+    pub fn scoped_commands(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.instance.is_some())
+            .filter_map(|e| Some((e.id()?, &e.scoped_commands)))
+            .flat_map(|(id, names)| names.iter().map(move |n| format!("{id}/{n}")))
+            .collect()
+    }
+
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
         let mut out = Vec::new();
         for entry in self.active_entries(config).filter(|e| self.in_scope(e)) {
@@ -623,11 +638,7 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
         eprintln!("[plugins] no layout to open {reference} in");
         return;
     };
-    // The host asking, not a `hal call` from a thread.
-    let caller = t::Caller {
-        thread: None,
-        cwd: String::new(),
-    };
+    let caller = host_caller();
     let args = [reference.clone()];
     let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
@@ -638,6 +649,24 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
             eprintln!("[plugins] {plugin} failed {method} {reference}: {why}");
             open(reference, t::Placement::Beside, from, cx);
         }
+    }
+}
+
+/// Call the current layout plugin's `call` export as the host: `hal open
+/// --workspace` (`open-at`) and `hal views` (`workspaces`) ask the tiling
+/// layout things the WIT has no function for. Errs if there's no layout,
+/// it crashed, or it answered `Err` (as one without the method does).
+pub fn call_layout(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
+    let (plugin, _) = layout_surface(cx).ok_or("There's no layout.")?;
+    let caller = host_caller();
+    call(&plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
+}
+
+/// The host asking a plugin's `call` export, not a `hal call` from a thread.
+fn host_caller() -> t::Caller {
+    t::Caller {
+        thread: None,
+        cwd: String::new(),
     }
 }
 
@@ -888,6 +917,7 @@ pub fn rebind_keys(cx: &mut App) {
     let commands = cx
         .global::<PluginRegistry>()
         .commands_with(cx.global::<UiConfig>());
+    let scoped = cx.global::<PluginRegistry>().scoped_commands();
     let mut bindings = Vec::new();
     for binding in super::keys::all(cx) {
         // The app's own are bound by `bind_base_keys`, plugins' own keys by
@@ -897,8 +927,16 @@ pub fn rebind_keys(cx: &mut App) {
         }
         for keys in &binding.keys {
             let keys = intern(keys);
+            // Global commands in the root's context; scoped ones in their
+            // plugin's views', which is deeper, so they win there.
+            let context = match split_qualified(&binding.id) {
+                Some((plugin, _)) if scoped.contains(&binding.id) => {
+                    intern(&format!("PluginView && plugin == {}", super::keys::plugin_context(plugin)))
+                }
+                _ => super::keys::ROOT_CONTEXT,
+            };
             if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
-                bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, None));
+                bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, Some(context)));
             } else {
                 eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
             }
@@ -1163,6 +1201,19 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::SetMentionables(source) => set_mentionables(plugin_id, source, cx),
             Effect::Extend(extensions) => extend(plugin_id, extensions, cx),
+            Effect::ScopeCommands(names) => {
+                let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    let mut changed = false;
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        changed |= entry.scoped_commands != names;
+                        entry.scoped_commands.clone_from(&names);
+                    }
+                    changed
+                });
+                if changed {
+                    rebind_keys(cx);
+                }
+            }
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);
@@ -1239,6 +1290,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::FileViewReveal(handle, line) => crate::ui::file_view::reveal(plugin_id, handle, line, cx),
             Effect::FileViewKeys(keys) => crate::ui::file_view::set_keys(plugin_id, keys, cx),
+            Effect::FileViewWrap(handle, wrap) => crate::ui::file_view::set_wrap(plugin_id, handle, wrap, cx),
             Effect::FileViewLanguage(handle, language) => {
                 crate::ui::file_view::set_language(plugin_id, handle, language.as_deref(), cx);
             }

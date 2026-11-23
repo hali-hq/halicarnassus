@@ -86,6 +86,8 @@ pub enum Effect {
     FocusView(u64),
     FocusViewItself(u64),
     SetViewKeys(Vec<String>),
+    /// Bind these of the plugin's commands only in its views.
+    ScopeCommands(Vec<String>),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
@@ -125,6 +127,8 @@ pub enum Effect {
     FileViewKeys(Vec<(String, String)>),
     /// Highlight the plugin's view of a file as a language (`None`: guess).
     FileViewLanguage(u32, Option<String>),
+    /// Soft-wrap the plugin's view of a file, or not.
+    FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
     /// `backdrop-blur`: (node id, the glass, or none to stop).

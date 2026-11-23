@@ -17,6 +17,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 1 is on main (merge cb59de9): the drawer in the conversation pane (docked from 880px, hanging from the header button below; cmd-alt-b), sections from plugins via the new extend / extensions host functions at hal.conversation/drawer (one tab each, summaries in the header as panels, no push badges needed), and the Background section (T-jg32). Left: changed files, subagents, PRs, artifacts.",
       "thread": "Thread Panes Unified View"
+    },
+    {
+      "at": 1795392412,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 2: the Changes section and a diff view, on branch thread-changes (worktree .claude/worktrees/thread-changes).",
+      "thread": "Thread Panes Unified View"
     }
   ],
   "created": 1795386970,
@@ -29,5 +35,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Thread drawer: what a conversation has produced, in one place",
-  "updated": 1795388621
+  "updated": 1795392412
 }

@@ -123,7 +123,8 @@ hal customize <id>                 the folder to edit (copies a built-in if need
 hal build <id>                     build now and wait; prints compiler errors, fails if it fails
 hal layout <layout>                switch layout
 hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
-hal views                          what's on screen, where, and which view has focus
+         [--workspace <n|name|new>] [--pane <pane>] [--focus]  …there, without moving you unless --focus
+hal views                          what's on screen, where, which view has focus; every workspace's panes
 hal commands / hal run <command>   list and run plugin commands
 hal screenshot <file.png>          capture the window (macOS asks for Screen Recording once)
 hal merge <id>                     hand a pending update to a new Claude thread

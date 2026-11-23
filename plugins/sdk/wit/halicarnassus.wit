@@ -1653,6 +1653,18 @@ interface host {
     /// takes none. Forgotten when your plugin reloads. Not from `init` if
     /// they come from `keys-for`, which is empty then: on first render is fine.
     set-view-keys: func(keys: list<string>);
+    /// Make these of your commands (names from your manifest) belong to your
+    /// views: their keys work only while one of your views has the keyboard,
+    /// and there they win over another command with the same keys (⌘L can
+    /// be Go to line in a file pane and focus the composer elsewhere). Other
+    /// commands work everywhere. Replaces the list you set before; set it in
+    /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
+    /// them, and running one there is up to you.
+    scope-commands: func(names: list<string>);
+    /// The commands that belong to their plugin's views (`scope-commands`),
+    /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
+    /// count one sharing keys with a global command as a conflict.
+    scoped-commands: func() -> list<string>;
     /// Replace your entries in the catalog of things a pane can show, e.g.
     /// one per terminal or open file. Publish again whenever they change.
     publish-catalog: func(entries: list<catalog-entry>);
@@ -1856,6 +1868,10 @@ interface host {
     /// unknown) turns highlighting off; none goes back to guessing from the
     /// file's name and first line, which is what views start with.
     set-file-view-language: func(handle: u32, language: option<string>);
+    /// Soft-wrap your view of file `handle`: long lines break into rows as
+    /// wide as the view (after a space where there's one), instead of
+    /// scrolling sideways. Views start unwrapped.
+    set-file-view-wrap: func(handle: u32, wrap: bool);
     /// Every language the host can highlight, by name, sorted.
     languages: func() -> list<string>;
     /// File `handle`'s search as it stands, and which match your view's

@@ -1421,8 +1421,13 @@ impl Render for PluginView {
         )
         .absolute()
         .size_full();
+        // "PluginView", and which plugin: commands it scoped to its views
+        // are bound in that (see `registry::rebind_keys`).
+        let mut context = gpui::KeyContext::default();
+        context.add("PluginView");
+        context.set("plugin", super::keys::plugin_context(&self.plugin));
         div()
-            .key_context("PluginView")
+            .key_context(context)
             // A passive view (the modifier hint) never takes the keyboard: a
             // press on it goes on to what's under it. Tracking its focus
             // handle would focus it on any click (GPUI does that for every

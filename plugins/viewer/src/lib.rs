@@ -13,7 +13,7 @@
 //! session state, so they survive reloads and crashes.
 //!
 //! Go to line and Find are per pane: their input ids carry the view id, so
-//! two panes never share them. Go to line shows on ctrl-G and hides again
+//! two panes never share them. Go to line shows on ⌘L and hides again
 //! on Enter or Escape; Find (⌘F) stays until Escape, and Enter / ⇧Enter (or
 //! ⌘G / ⌘⇧G anywhere) go to the next and previous matching line. Either way
 //! Escape hands the keyboard back to the file. The search itself runs on the
@@ -53,6 +53,22 @@ const FIND_POLL_MS: u32 = 150;
 /// count are redrawn, for files that grow.
 const REFRESH: &str = "refresh";
 const REFRESH_MS: u32 = 1000;
+
+/// Setting (`host::kv_*`): soft wrap, in every file pane.
+const WRAP_KEY: &str = "wrap";
+
+/// Every command; all belong to file panes (`scope-commands`).
+const COMMANDS: [&str; 9] = [
+    "go-to-line",
+    "find",
+    "language",
+    "find-next",
+    "find-previous",
+    "mention",
+    "copy-path",
+    "open-default",
+    "toggle-wrap",
+];
 
 /// The keys inside a file, as (`file-view-keys` action, title, defaults).
 const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
@@ -131,6 +147,8 @@ struct Viewer {
     lang_focus: bool,
     /// Every language the host highlights (fetched when first needed).
     languages: Vec<String>,
+    /// Soft wrap (a setting, for every file pane).
+    wrap: bool,
     /// What we last put in the catalog.
     published: Vec<String>,
 }
@@ -141,9 +159,10 @@ impl Plugin for Viewer {
             .description("Shows text files of any size, read-only: sources, logs, data")
             .panel("file", "File")
             .viewer(Ref::FILE, "file")
-            .command("go-to-line", "Viewer: Go to line…", Some("ctrl-g"))
+            .command("go-to-line", "Viewer: Go to line…", Some("cmd-l"))
             .command("find", "Viewer: Find…", Some("cmd-f"))
             .command("language", "Viewer: Set the language…", None)
+            .command("toggle-wrap", "Viewer: Toggle soft wrap", Some("alt-z"))
             .command("find-next", "Viewer: Next match", Some("cmd-g"))
             .command(
                 "find-previous",
@@ -168,6 +187,11 @@ impl Plugin for Viewer {
 
     fn init(&mut self, _previous: Option<String>) {
         self.files = session::load(FILES_KEY).unwrap_or_default();
+        self.wrap = host::kv_get(WRAP_KEY).is_some();
+        // The commands are about the file in front of you: their keys work
+        // in file panes, and there win over the same keys elsewhere (⌘L
+        // focuses the composer anywhere else).
+        host::scope_commands(&COMMANDS.map(str::to_owned));
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -179,6 +203,10 @@ impl Plugin for Viewer {
             self.send_keys();
         }
         let handle = self.handle(&path);
+        // Cheap: the host redraws only when it changes.
+        if let Some(handle) = handle {
+            host::set_file_view_wrap(handle, self.wrap);
+        }
         let info = handle.and_then(host::file);
         let text_file = info.as_ref().is_some_and(|i| !i.binary);
         let goto = self.goto_open.contains(&view.id) && text_file;
@@ -216,6 +244,7 @@ impl Plugin for Viewer {
                 info.as_ref(),
                 handle.and_then(host::file_view_language),
                 self.language_menu(view.id),
+                self.wrap,
             ))
             .when(goto, |d| d.child(goto_bar(view.id)))
             .when(find, |d| {
@@ -334,6 +363,10 @@ impl Viewer {
                 }
             }
             ("close-language", _, _) => self.lang_menu = None,
+            ("toggle-wrap", _, _) => {
+                self.wrap = !self.wrap;
+                host::kv_set(WRAP_KEY, self.wrap.then_some("on"));
+            }
             ("set-language", Some(id), Some(_)) => {
                 let name = action.splitn(3, ':').nth(2).unwrap_or_default().to_owned();
                 self.set_language(id, &name);
@@ -773,6 +806,7 @@ fn header(
     info: Option<&FileInfo>,
     language: Option<String>,
     menu: Option<El>,
+    wrap: bool,
 ) -> El {
     let status = match info {
         Some(info) if !info.done => {
@@ -824,6 +858,18 @@ fn header(
                     .child(language.unwrap_or_else(|| "Plain text".into()))
                     .child(icon("chevron-down").size(10.))
                     .when_some(menu, |d, menu| d.child(menu)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(5.)
+                    .py(1.)
+                    .rounded(4.)
+                    .when(wrap, |d| d.bg("accent-soft").text_color("accent"))
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .tooltip("Soft wrap (⌥Z)")
+                    .on_click(format!("toggle-wrap:{view}"))
+                    .child("Wrap"),
             )
         })
         .when(text_file, |d| {

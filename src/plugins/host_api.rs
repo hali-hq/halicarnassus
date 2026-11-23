@@ -565,6 +565,14 @@ impl Host for HostState {
         self.effects.push(Effect::SetViewKeys(keys));
     }
 
+    fn scope_commands(&mut self, names: Vec<String>) {
+        self.effects.push(Effect::ScopeCommands(names));
+    }
+
+    fn scoped_commands(&mut self) -> Vec<String> {
+        self.app().global::<super::registry::PluginRegistry>().scoped_commands()
+    }
+
     fn publish_catalog(&mut self, entries: Vec<t::CatalogEntry>) {
         self.effects.push(Effect::PublishCatalog(entries));
     }
@@ -833,6 +841,9 @@ impl Host for HostState {
     }
     fn set_file_view_language(&mut self, handle: u32, language: Option<String>) {
         self.effects.push(Effect::FileViewLanguage(handle, language));
+    }
+    fn set_file_view_wrap(&mut self, handle: u32, wrap: bool) {
+        self.effects.push(Effect::FileViewWrap(handle, wrap));
     }
     fn languages(&mut self) -> Vec<String> {
         crate::highlight::Language::all().into_iter().map(str::to_owned).collect()
