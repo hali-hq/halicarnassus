@@ -49,6 +49,16 @@ struct Layouts {
     chrome: tiling::Chrome,
     /// The pane slot last told to the composer (`publish_accent`).
     published_accent: Option<String>,
+    /// What the on/off commands were last said to be (`publish_command_states`).
+    published_states: Option<CommandStates>,
+}
+
+/// Where the commands ⌘K ticks stand: focus mode, the sidebar, the pane style.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CommandStates {
+    focus_mode: bool,
+    sidebar: bool,
+    chrome: tiling::Chrome,
 }
 persist!(Layouts { ws });
 
@@ -56,6 +66,9 @@ persist!(Layouts { ws });
 const NOTICE_MS: u32 = 1500;
 const NOTICE_TIMER: &str = "last-pane-notice:";
 const PANE_STYLE_KEY: &str = "pane-style";
+/// The focus mode command's title (Settings › Keybindings); ⌘K says which
+/// way it goes now (`publish_command_states`).
+const FOCUS_MODE_TITLE: &str = "Pane: Enter or exit focus mode (only this pane, centred)";
 /// The panel Settings › Layout mounts: how panes are drawn.
 const SETTINGS: &str = "settings";
 
@@ -190,6 +203,26 @@ impl Layouts {
         }
     }
 
+    /// Tell ⌘K which way the on/off commands stand, when that changes: focus
+    /// mode says Enter or Exit, and those that are on get a tick.
+    fn publish_command_states(&mut self) {
+        let now = CommandStates {
+            focus_mode: self.ws.tiling().in_focus_mode(),
+            sidebar: self.ws.tiling().shows_sidebar(),
+            chrome: self.chrome,
+        };
+        if self.published_states == Some(now) {
+            return;
+        }
+        self.published_states = Some(now);
+        let state = |title: Option<&str>, on: bool| CommandState { title: title.map(str::to_owned), on: Some(on) };
+        let focus_title = if now.focus_mode { "Pane: Exit focus mode" } else { "Pane: Enter focus mode (only this pane, centred)" };
+        host::set_command_state("focus-mode", &state(Some(focus_title), now.focus_mode));
+        host::set_command_state("toggle-sidebar", &state(None, now.sidebar));
+        host::set_command_state("panes-islands", &state(None, now.chrome == tiling::Chrome::Islands));
+        host::set_command_state("panes-flat", &state(None, now.chrome == tiling::Chrome::Flat));
+    }
+
     /// Whether the window shows our layout (the user may have picked another).
     fn showing() -> bool {
         host::current_layout() == LAYOUT
@@ -204,6 +237,15 @@ impl Layouts {
         self.save();
         self.note_visit();
         self.publish_accent();
+    }
+
+    /// A command that rearranges the panes: it leaves focus mode first, so
+    /// the user sees what they arrange.
+    fn arrange(&mut self, f: impl FnOnce(&mut tiling::Tiling)) {
+        self.command(|t| {
+            t.leave_focus_mode();
+            f(t);
+        });
     }
 
     /// ⌘W on the last pane does nothing: with other workspaces to fall back
@@ -331,6 +373,7 @@ impl Plugin for Layouts {
             .command("panes-islands", "Layout: Islands (rounded panes, gaps between them)", None)
             .command("panes-flat", "Layout: Edge to edge panes", None)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
+            .command("focus-mode", FOCUS_MODE_TITLE, Some("cmd-shift-f"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
             .command("pick-here", "Pane: New, in place (choose what it shows)", Some("cmd-n"))
@@ -383,6 +426,9 @@ impl Plugin for Layouts {
         }
         self.chrome = host::kv_get(PANE_STYLE_KEY).and_then(|s| tiling::Chrome::parse(&s)).unwrap_or_default();
         self.apply_chrome();
+        // Before anything draws: ⌘K may be what the user opens first.
+        self.load();
+        self.publish_command_states();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -402,6 +448,7 @@ impl Plugin for Layouts {
             ("pane-style", [style]) => {
                 let chrome = tiling::Chrome::parse(style).ok_or_else(|| format!("No pane style “{style}”: flat or islands."))?;
                 self.set_chrome(chrome);
+                self.publish_command_states();
                 Ok(String::new())
             }
             ("pane-style", _) => Err("pane-style takes one style: flat or islands.".into()),
@@ -505,6 +552,7 @@ impl Plugin for Layouts {
             self.note_visit();
         }
         self.publish_accent();
+        self.publish_command_states();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -530,8 +578,10 @@ impl Plugin for Layouts {
         }
         self.ws.note_elsewhere();
         self.publish_accent();
-        // With several workspaces, their tabs take the title bar.
-        let layout = if self.ws.shows_bar() {
+        self.publish_command_states();
+        // With several workspaces, their tabs take the title bar (not in
+        // focus mode: the pane's own tabs do).
+        let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
             div()
                 .size_full()
                 .flex_col()
@@ -563,11 +613,12 @@ impl Plugin for Layouts {
                     "panes-islands" => self.set_chrome(tiling::Chrome::Islands),
                     "panes-flat" => self.set_chrome(tiling::Chrome::Flat),
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
-                    "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
-                    "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
+                    "focus-mode" => self.command(tiling::Tiling::toggle_focus_mode),
+                    "split-right" => self.arrange(|t| t.split_focused(Axis::Horizontal)),
+                    "split-down" => self.arrange(|t| t.split_focused(Axis::Vertical)),
                     "pick-here" => self.command(tiling::Tiling::pick_here),
-                    "new-pane" => self.command(tiling::Tiling::new_pane),
-                    "move-pane" => self.command(tiling::Tiling::move_pane),
+                    "new-pane" => self.arrange(tiling::Tiling::new_pane),
+                    "move-pane" => self.arrange(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "new-tab" => self.command(tiling::Tiling::new_tab),
                     "rename-tab" => self.command(tiling::Tiling::rename_tab),
@@ -590,11 +641,11 @@ impl Plugin for Layouts {
                     "forward" => self.command(|t| {
                         t.go(true);
                     }),
-                    "reset-tiling" => self.command(tiling::Tiling::reset),
-                    "equalize" => self.command(|t| {
+                    "reset-tiling" => self.arrange(tiling::Tiling::reset),
+                    "equalize" => self.arrange(|t| {
                         t.equalize();
                     }),
-                    "flip-split" => self.command(|t| {
+                    "flip-split" => self.arrange(|t| {
                         t.flip_split();
                     }),
                     "new-workspace" => self.ws_command(workspaces::Workspaces::add),
@@ -610,18 +661,22 @@ impl Plugin for Layouts {
                     "previous-workspace" => self.ws_command(|w| {
                         w.step(false);
                     }),
-                    "workspace-menu" => self.ws_command(workspaces::Workspaces::menu_for_active),
+                    // Its menu hangs from the workspaces' bar, which focus mode hides.
+                    "workspace-menu" => self.ws_command(|w| {
+                        w.tiling_mut().leave_focus_mode();
+                        w.menu_for_active();
+                    }),
                     c if let Some(n) = c.strip_prefix("workspace-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
                         self.ws_command(|w| {
                             w.switch(n);
                         });
                     }
                     c if let Some(preset) = tiling::Preset::from_command(c) => {
-                        self.command(|t| t.apply_preset(preset));
+                        self.arrange(|t| t.apply_preset(preset));
                     }
                     // ⌃⌘ + arrow.
                     c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
-                        self.command(|t| {
+                        self.arrange(|t| {
                             if t.move_boundary(dir, tiling::RESIZE_STEP)
                                 && let Some((ms, token)) = t.flash_timer()
                             {
@@ -643,10 +698,12 @@ impl Plugin for Layouts {
                     }),
                     _ => {}
                 }
+                self.publish_command_states();
                 return;
             }
             UiEvent::Action(a) if let Some(chrome) = a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) => {
                 self.set_chrome(chrome);
+                self.publish_command_states();
                 return;
             }
             UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {
@@ -668,6 +725,7 @@ impl Plugin for Layouts {
         }
         self.note_visit();
         self.publish_accent();
+        self.publish_command_states();
     }
 }
 

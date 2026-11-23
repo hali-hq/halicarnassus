@@ -657,9 +657,12 @@ Rules:
   about: a focus or active-thread change right after it was the user's, not an agent's.
   A panel mounted twice gets a view each (`view.id`): keep per-view state keyed by its
   slot (from `views()`), and give each its own input and list ids.
-  Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
-  palette. A command about what a pane of yours shows (Go to line, Find) should
-  belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
+  Mount another panel inside yours with `mount(ref, slot_id, props)`. Every command appears in the ⌘K palette, and
+  one with keys gets a keybinding: give anything the user can do by clicking a command too.
+  A command whose action depends on state (on/off, Enter/Exit, the current theme) says so:
+  `host::set_command_state(name, &CommandState {{ title, on }})`, in `init` and whenever it
+  changes; ⌘K shows that title and ticks it while it's on. A command about what a pane of
+  yours shows (Go to line, Find) should belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
   one of your views has the keyboard, and win there over the same keys elsewhere.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read

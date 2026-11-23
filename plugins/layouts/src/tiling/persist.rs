@@ -134,6 +134,9 @@ impl Persist for Tiling {
         map.insert("focused".into(), self.focused.to_json());
         map.insert("recent".into(), self.recent.to_json());
         map.insert("sidebar_share".into(), self.sidebar_share.to_json());
+        if self.focus_mode {
+            map.insert("focus_mode".into(), true.to_json());
+        }
         // Kept so a closed pane's id isn't given to a new one after a restart:
         // plugins key a pane's state by its slot (`pane-<id>`).
         map.insert("next_id".into(), self.next_id.to_json());
@@ -172,6 +175,7 @@ impl Persist for Tiling {
             moving: None,
             stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
+            focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
             added: None,
             flash: None,
             elsewhere: Vec::new(),
