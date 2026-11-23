@@ -7,7 +7,12 @@ use std::rc::Rc;
 
 use gpui::{AnyWindowHandle, App, Entity, Focusable as _, WindowHandle};
 
-use super::{inputs, root::Root, runtime::t, view::PluginView};
+use super::{
+    inputs,
+    root::Root,
+    runtime::t,
+    view::{PluginView, Tree},
+};
 
 /// Labels and texts in `hal ui` are cut to this many characters.
 const LABEL_MAX: usize = 70;
@@ -57,13 +62,13 @@ enum Target {
     FileView(u32),
 }
 
-fn targets(trees: &[Rc<Vec<t::Node>>], with_text: bool) -> Vec<Target> {
+fn targets(trees: &[Rc<Tree>], with_text: bool) -> Vec<Target> {
     let mut out = Vec::new();
-    for nodes in trees {
-        let Some(root) = nodes.len().checked_sub(1) else {
+    for tree in trees {
+        let Some(root) = tree.nodes.len().checked_sub(1) else {
             continue;
         };
-        walk(nodes, root, with_text, &mut out);
+        walk(&tree.nodes, root, with_text, &mut out);
     }
     out
 }
