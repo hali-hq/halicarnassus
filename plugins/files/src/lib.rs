@@ -67,6 +67,18 @@ const MARKS_SECS: u64 = 5;
 /// Setting (`host::kv_*`): show entries git ignores.
 const SHOW_IGNORED_KEY: &str = "show-ignored";
 const ROW_H: f32 = 24.;
+
+/// Keys the tree takes while it has the keyboard itself (a click in it, or
+/// Esc in an empty filter): (name, title, defaults). Rebindable in
+/// Settings › Keybindings; `mention` is declared on its own.
+const TREE_KEYS: [(&str, &str, &[&str]); 6] = [
+    ("next", "Files: Select the next row", &["down", "j"]),
+    ("prev", "Files: Select the previous row", &["up", "k"]),
+    ("open", "Files: Open the file, or fold the folder", &["enter", "o"]),
+    ("unfold", "Files: Unfold the folder", &["right", "l"]),
+    ("fold", "Files: Fold the folder (from inside it: go to it)", &["left", "h"]),
+    ("filter", "Files: Filter the files", &["/"]),
+];
 const INDENT: f32 = 14.;
 
 /// What survives reloads and crashes.
@@ -135,6 +147,11 @@ struct Files {
     focus_filter: bool,
     /// The keys bound to `mention` (read on first render: not in `init`).
     mention_keys: Option<Vec<String>>,
+    /// What `TREE_KEYS` are bound to (read on first render, again once
+    /// rebound).
+    tree_keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The view that last handled an event, to give the keyboard to.
+    view_id: Option<u64>,
     /// The shown folder's repository's worktrees, for the menu.
     worktrees: Vec<Worktree>,
     /// What the shown folder's branch changed: relative path → mark, folders
@@ -161,7 +178,7 @@ enum Job {
 
 impl Plugin for Files {
     fn manifest(&self) -> Manifest {
-        manifest(ID, "Files")
+        let built = manifest(ID, "Files")
             .description("The project's files as a folder tree")
             .panel("files", "Files")
             .settings("settings", "Files", "folder")
@@ -172,7 +189,10 @@ impl Plugin for Files {
             .key("mention", "Mention the selected file in the composer", &["alt-enter"])
             .command("next-worktree", "Files: Show the next worktree", None)
             .command("previous-worktree", "Files: Show the previous worktree", None)
-            .command("follow", "Files: Follow the active thread", None)
+            .command("follow", "Files: Follow the active thread", None);
+        TREE_KEYS
+            .iter()
+            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             .capability("read-files")
             .capability("process")
             .build()
@@ -203,14 +223,14 @@ impl Plugin for Files {
         }
         self.sync();
         self.arm_timer();
-        self.mention_keys();
+        self.sync_keys();
         if self.rows_dirty {
             self.rebuild_rows();
         }
         if std::mem::take(&mut self.focus_filter) {
             host::focus_input(FILTER);
         }
-        self.tree_column()
+        self.tree_column(host::focused_view() == Some(view.id))
     }
 
     fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
@@ -301,15 +321,28 @@ impl Plugin for Files {
                 self.worktrees_stale = true;
             }
             HostEvent::ProcessExited((id, _)) => self.git_finished(&id),
-            HostEvent::KeybindingsChanged => self.mention_keys = None,
+            HostEvent::KeybindingsChanged => {
+                self.mention_keys = None;
+                self.tree_keys = None;
+            }
             _ => {}
         }
     }
 }
 
 impl Files {
-    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view.filter(|v| v.surface != "settings") {
+            self.view_id = Some(view.id);
+        }
         let action = match event {
+            // The tree's own keys (it has the keyboard, not the filter).
+            UiEvent::InputKey((state, key)) if state.id.is_empty() => {
+                if view.is_some_and(|v| v.surface != "settings") {
+                    self.tree_key(&key);
+                }
+                return;
+            }
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::Timer(token) => {
                 if self.timer.as_deref() == Some(token.as_str()) {
@@ -330,6 +363,12 @@ impl Files {
                     return;
                 }
                 match key.as_str() {
+                    // Esc clears the filter, then hands the keyboard to the tree.
+                    "escape" if self.filter.is_empty() => {
+                        if let Some(view) = self.view_id {
+                            host::focus_view_itself(view);
+                        }
+                    }
                     "escape" => {
                         host::set_input_text(FILTER, "");
                         self.set_filter(String::new());
@@ -340,8 +379,11 @@ impl Files {
                         if let Some(path) = self.view.selected.clone() {
                             if self.files.binary_search(&path).is_ok() {
                                 self.open_file(&path);
+                                self.reveal(&path);
+                            } else {
+                                // A folder: fold or unfold it.
+                                self.handle_event(None, UiEvent::Action(action("toggle-dir", &path)));
                             }
-                            self.reveal(&path);
                         }
                     }
                     _ => {}
@@ -835,6 +877,84 @@ impl Files {
         };
         let next = paths[next].to_owned();
         self.select(Some(next));
+        self.scroll_to_selected();
+    }
+
+    /// Bring the selected row into view.
+    fn scroll_to_selected(&mut self) {
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        let Some(selected) = self.view.selected.as_deref() else { return };
+        if let Some(ix) = self.rows.iter().position(|k| Row::parse(k).is_some_and(|r| r.path == selected)) {
+            host::scroll_to_child(LIST, u32::try_from(ix).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Read the keys (on the first render, and after they were rebound) and
+    /// claim them, and the mention keys, for the tree.
+    fn sync_keys(&mut self) {
+        if self.tree_keys.is_some() && self.mention_keys.is_some() {
+            return;
+        }
+        let tree: Vec<_> = TREE_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+        let mut claimed: Vec<String> = tree.iter().flat_map(|(_, k)| k.iter().cloned()).collect();
+        claimed.extend(self.mention_keys().iter().cloned());
+        host::set_view_keys(&claimed);
+        self.tree_keys = Some(tree);
+    }
+
+    /// What one of `TREE_KEYS` is bound to now.
+    fn tree_keys_of(&self, name: &str) -> &[String] {
+        self.tree_keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    /// A key the tree took (`set_view_keys`).
+    fn tree_key(&mut self, key: &str) {
+        if self.mention_keys().iter().any(|k| k == key) {
+            if let Some(path) = self.view.selected.clone() {
+                self.mention(&path);
+            }
+            return;
+        }
+        let Some(name) =
+            TREE_KEYS.iter().map(|(name, ..)| *name).find(|name| self.tree_keys_of(name).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        let selected = self.view.selected.clone();
+        // The selected row's (folder, unfolded), as drawn.
+        let row = selected.as_deref().and_then(|s| {
+            self.rows.iter().filter_map(|k| Row::parse(k)).find(|r| r.path == s).map(|r| (r.dir, r.expanded))
+        });
+        let (dir, unfolded) = row.unwrap_or_default();
+        match (name, selected) {
+            ("next", _) => self.move_selection(1),
+            ("prev", _) => self.move_selection(-1),
+            ("filter", _) => host::focus_input(FILTER),
+            ("open", Some(path)) if dir => self.handle_event(None, UiEvent::Action(action("toggle-dir", &path))),
+            ("open", Some(path)) if row.is_some() => self.open_file(&path),
+            ("unfold", Some(path)) if dir && !unfolded => {
+                self.handle_event(None, UiEvent::Action(action("toggle-dir", &path)));
+            }
+            ("fold", Some(path)) if dir && unfolded => {
+                self.handle_event(None, UiEvent::Action(action("toggle-dir", &path)));
+            }
+            // From a file or a folded folder: up to the folder holding it.
+            ("fold", Some(path)) if self.filter.is_empty() => {
+                if let Some((parent, _)) = path.rsplit_once('/') {
+                    self.select(Some(parent.to_owned()));
+                    self.scroll_to_selected();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Show a path in the tree: clear the filter, expand its folders, select it.
@@ -901,8 +1021,9 @@ impl Files {
 
     // ---- Pieces ---------------------------------------------------------------
 
-    /// The filter box, the tree (or filter matches) and the selection footer.
-    fn tree_column(&self) -> El {
+    /// The filter box, the tree (or filter matches) and the selection footer;
+    /// a line of the tree's keys while it has the keyboard (`focused`).
+    fn tree_column(&self, focused: bool) -> El {
         let mut filter_keys = vec!["escape", "up", "down", "enter"];
         filter_keys.extend(self.mention_keys.iter().flatten().map(String::as_str));
         let body = match &self.root {
@@ -959,6 +1080,28 @@ impl Files {
                 )
             })
             .when_some(self.view.selected.clone(), |d, sel| d.child(self.footer(&sel)))
+            .when(focused, |d| d.child(self.key_hints()))
+    }
+
+    /// The tree's keys, as bound now, in a faint line.
+    fn key_hints(&self) -> El {
+        let key = |name: &str| self.tree_keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default();
+        let mention = self.mention_keys.iter().flatten().next().map(|k| util::pretty_keys(k)).unwrap_or_default();
+        let hints = [
+            format!("{}{} move", key("prev"), key("next")),
+            format!("{} open", key("open")),
+            format!("{}{} fold", key("fold"), key("unfold")),
+            format!("{mention} mention"),
+            format!("{} filter", key("filter")),
+        ];
+        div()
+            .flex_none()
+            .px(10.)
+            .pb(4.)
+            .text_xs()
+            .text_color("text-faint")
+            .truncate()
+            .child(hints.join(" · "))
     }
 
     fn header(&self) -> El {
