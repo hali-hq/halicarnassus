@@ -6,7 +6,7 @@
 //! `card` panel once the same modifiers have been held for [`DELAY_MS`],
 //! with them in its props, and takes it away on release, on any key (which
 //! runs as usual) or click, when the window loses focus, or while a modal or
-//! ⌘P's ghost is up. This plugin only draws the card, and offers a setting
+//! ⌘N's ghost is up. This plugin only draws the card, and offers a setting
 //! to turn it off (the card then draws nothing).
 
 use hal_sdk::*;

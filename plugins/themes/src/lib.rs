@@ -18,7 +18,7 @@ const SEE_THROUGH: [(&str, u8); 5] =
     [("Off", 0xff), ("Frosted", 0xe0), ("Smoky", 0xbe), ("Clear", 0x96), ("Crystal", 0x6c)];
 /// Glass is always see-through: "Off" means this level for it.
 const GLASS_SEE_THROUGH: usize = 2;
-/// How strongly what shows through is blurred (and ⌘P's glass): (name, radius).
+/// How strongly what shows through is blurred (and ⌘N's glass): (name, radius).
 const BLUR: [(&str, f32); 4] = [("Off", 0.), ("Soft", 12.), ("Medium", 30.), ("Strong", 60.)];
 const BLUR_DEFAULT: usize = 2;
 /// Dark's own panes (it overrides nothing), for making them see-through.
@@ -380,7 +380,7 @@ impl Plugin for Themes {
             ))
             .child(Self::levels("Blur", &BLUR.map(|(name, _)| name), self.blur, "blur"))
             .child(
-                text("For every theme: see-through panes show your desktop, blurred. Blur also frosts ⌘P's new pane.")
+                text("For every theme: see-through panes show your desktop, blurred. Blur also frosts ⌘N's new pane.")
                     .text_xs()
                     .text_color("text-faint"),
             )

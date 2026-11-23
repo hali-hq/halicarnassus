@@ -19,7 +19,7 @@ fn two_panes_and_a_ghost() -> Tiling {
 
 #[test]
 fn closing_the_pane_a_ghost_stands_on_gives_the_ghost_up() {
-    // ⌘P's ghost beside pane 10, then pane 10 closes.
+    // ⌘N's ghost beside pane 10, then pane 10 closes.
     let mut t = two_panes_and_a_ghost();
     t.close(10);
     assert_eq!((t.ghost, t.moving, t.stepped), (None, None, None));
@@ -61,7 +61,7 @@ fn a_ghost_for_a_reference_places_a_pane_showing_it() {
     let id = t.place_ghost().unwrap();
     assert_eq!(t.root.pane(id).unwrap().show, "thread:t7");
     assert_eq!(t.focused, id);
-    // The next ⌘P ghost is an empty pane again.
+    // The next ⌘N ghost is an empty pane again.
     assert!(t.ghost_shows.is_empty());
 }
 

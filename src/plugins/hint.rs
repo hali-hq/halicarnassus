@@ -199,7 +199,7 @@ fn hide(cx: &mut App) {
 
 /// Whether a hint may show now: its plugin is loaded and has the panel,
 /// the window has focus, and nothing that takes the keys is up (a modal, a
-/// shortcut being recorded, a glass with a key legend such as ⌘P's ghost,
+/// shortcut being recorded, a glass with a key legend such as ⌘N's ghost,
 /// a question asking the user to allow something).
 fn allowed(window: &Window, cx: &App) -> bool {
     let Some(owner) = cx

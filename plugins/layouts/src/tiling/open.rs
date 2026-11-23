@@ -189,7 +189,7 @@ impl Tiling {
         self.open(&reference, Placement::Auto)
     }
 
-    /// ⌘N and the like go where you are: a new thread (`reference`, shown
+    /// New thread and the like go where you are: a new thread (`reference`, shown
     /// nowhere yet) replaces a focused panel such as Tasks, which ⌘[ brings
     /// back. `open` never replaces a panel, which suits things opened from
     /// elsewhere, not this. Returns whether it did; a focused conversation

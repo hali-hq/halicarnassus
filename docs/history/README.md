@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-22](2026-11-22.md): Pane tabs, workspaces, presets and undo close; file viewer,
+  browser, Task Manager, notifications and the thread drawer; agent providers (Claude Code,
+  Codex); mention chips and the new-thread start.
 - [2026-11-21](2026-11-21.md): First commit; tiling and pane references, ⌘P ghost, glass,
   Settings and keybindings, `hal` threads and UI driving, the task tracker and plugin
   identity; small fixes and mention chips by parallel worker threads.

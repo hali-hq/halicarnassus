@@ -1,9 +1,9 @@
-//! ⌘P's ghost: a pane of frosted glass the arrow keys move about, which Enter turns
+//! ⌘N's ghost: a pane of frosted glass the arrow keys move about, which Enter turns
 //! into a pane (or, for Pane: Move, puts the lifted pane back as).
 
 use super::*;
 
-/// Where ⌘P's ghost would go: beside a pane, or along one of the window's
+/// Where ⌘N's ghost would go: beside a pane, or along one of the window's
 /// edges (taking `share` of its width or height).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spot {
@@ -36,15 +36,15 @@ impl Spot {
 }
 
 impl Tiling {
-    /// ⌘P: a ghost right of the pane used last, for the arrow keys to move
+    /// ⌘N: a ghost right of the pane used last, for the arrow keys to move
     /// about. Nothing changes until Enter puts a pane there (and opens its
     /// picker); Escape forgets it.
     pub fn new_pane(&mut self) {
         self.new_pane_showing("");
     }
 
-    /// ⌘P's ghost, for `reference` (⌘Enter in ⌘K): Enter puts a pane
-    /// showing it where the ghost is. "" is ⌘P's empty pane.
+    /// ⌘N's ghost, for `reference` (⌘Enter in ⌘K): Enter puts a pane
+    /// showing it where the ghost is. "" is ⌘N's empty pane.
     pub fn new_pane_showing(&mut self, reference: &str) {
         if self.moving.take().is_some() {
             self.ghost = None;
@@ -60,7 +60,7 @@ impl Tiling {
     }
 
     /// Pane: Move: lift the pane commands act on (never the sidebar, which
-    /// stays docked) into ⌘P's ghost, starting over its right half. The
+    /// stays docked) into ⌘N's ghost, starting over its right half. The
     /// arrow keys move the ghost about; Enter moves the pane there, with what
     /// it shows and its history; Escape leaves everything as it was.
     pub fn move_pane(&mut self) {
@@ -293,7 +293,7 @@ impl Tiling {
     }
 
     /// Enter: a new pane where the ghost is, showing what the ghost was for
-    /// (empty for ⌘P). Returns the pane, if there was a ghost.
+    /// (empty for ⌘N). Returns the pane, if there was a ghost.
     /// For a move, the pane keeps its id, what it shows and its history: its
     /// old place closes as if it had been closed; beside itself, nothing
     /// moves (and this returns `None`). Exactly what was drawn while
@@ -368,7 +368,7 @@ impl Tiling {
         self.confirm_close = None;
     }
 
-    /// ⌘P's ghost: a pane of frosted glass where the new pane would go. The
+    /// ⌘N's ghost: a pane of frosted glass where the new pane would go. The
     /// host blurs the app behind it and draws the key legend on top (see
     /// `new_pane`); this draws the tint, which shows through the frost as a
     /// hue, and a field nobody sees that takes the keys.
@@ -392,7 +392,7 @@ impl Tiling {
     }
 }
 
-/// The field that takes the keys while ⌘P's ghost is about.
+/// The field that takes the keys while ⌘N's ghost is about.
 pub(super) const GHOST_INPUT: &str = "tile-ghost";
 
 /// The ghost's glass: the host blurs what's behind it.

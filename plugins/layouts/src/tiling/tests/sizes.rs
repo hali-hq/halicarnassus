@@ -5,7 +5,7 @@ fn closing_a_new_pane_straight_away_puts_the_sizes_back() {
     let mut t = Tiling::default();
     t.root.set_sizes(1, &[0.25, 0.75]);
     let start = sizes(&t);
-    // Same axis (a sibling), across (a nested split), and ⌘P's ghost.
+    // Same axis (a sibling), across (a nested split), and ⌘N's ghost.
     for axis in [Axis::Horizontal, Axis::Vertical] {
         let new = t.next_id;
         t.next_id += 1;

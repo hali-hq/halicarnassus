@@ -58,7 +58,7 @@ impl Plugin for Sidebar {
         manifest("hal.sidebar", "Sidebar")
             .description("Projects and their threads")
             .panel("threads", "Threads")
-            .command("new-thread", "New thread", Some("cmd-n"))
+            .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
             .command("thread-up", "Thread: Move up in the list", Some("ctrl-alt-up"))
@@ -200,9 +200,7 @@ impl Plugin for Sidebar {
                             .hover(|s| s.bg("surface-hover"))
                             .on_click("new-thread")
                             .child(icon("plus").size(14.).text_color("text-muted"))
-                            .child(div().min_w_0().truncate().child("New thread"))
-                            .child(div().flex_1())
-                            .child(text("⌘N").flex_none().text_xs().text_color("text-faint")),
+                            .child(div().min_w_0().truncate().child("New thread")),
                     )
                     .child(
                         div()
@@ -331,7 +329,7 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open(&Ref::thread(arg).as_string(), Placement::Replace);
             }
-            // ⌘-click, or the menu: a new pane you place (⌘P's ghost);
+            // ⌘-click, or the menu: a new pane you place (⌘N's ghost);
             // ⌘⇧-click: a new tab in the pane last used.
             "open-choosing" => {
                 self.menu = None;
