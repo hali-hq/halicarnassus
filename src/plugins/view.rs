@@ -19,6 +19,7 @@ use gpui::{
 };
 
 use super::{
+    by_node::ByNode,
     dividers, inputs,
     registry::{self, RenderEpoch},
     runtime::t,
@@ -30,48 +31,6 @@ use crate::ui::{
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
     Tooltip, spinner, text_input, theme,
 };
-
-/// Something kept per plugin node: by plugin, then node id, so that looking
-/// one up while drawing takes `&str`s instead of building an owned key.
-struct ByNode<V>(HashMap<String, HashMap<String, V>>);
-
-impl<V> Default for ByNode<V> {
-    fn default() -> Self {
-        ByNode(HashMap::new())
-    }
-}
-
-impl<V> ByNode<V> {
-    fn get(&self, plugin: &str, id: &str) -> Option<&V> {
-        self.0.get(plugin)?.get(id)
-    }
-
-    fn take(&mut self, plugin: &str, id: &str) -> Option<V> {
-        let ids = self.0.get_mut(plugin)?;
-        let value = ids.remove(id);
-        if ids.is_empty() {
-            self.0.remove(plugin);
-        }
-        value
-    }
-
-    /// Keep `value` for the node, or forget what was kept (`None`).
-    fn set(&mut self, plugin: &str, id: String, value: Option<V>) {
-        match value {
-            Some(value) => {
-                self.0.entry(plugin.to_owned()).or_default().insert(id, value);
-            }
-            None => {
-                self.take(plugin, &id);
-            }
-        }
-    }
-
-    /// What's kept for `plugin`'s nodes.
-    fn of(&self, plugin: &str) -> impl Iterator<Item = (&String, &V)> {
-        self.0.get(plugin).into_iter().flatten()
-    }
-}
 
 /// `scroll-to-child` requests waiting for their box to draw: the child index.
 #[derive(Default)]
@@ -272,10 +231,7 @@ fn modifier_names(m: gpui::Modifiers) -> Vec<String> {
 
 pub struct PluginView {
     pub plugin: String,
-    /// `plugin`, for drags and drop targets to carry without copying it.
-    plugin_shared: SharedString,
     pub surface: String,
-    pub props: String,
     /// What the slot that mounted it asked to show (empty for top-level views).
     pub reference: String,
     /// As tall as its content rather than filling its box (a compact window).
@@ -284,9 +240,9 @@ pub struct PluginView {
     /// pressed (the modifier hint, which goes away on any press).
     pub passive: bool,
     view_id: u64,
-    /// Where it's mounted: the view whose slot holds it, and that slot's id.
-    parent: Option<u64>,
-    slot: String,
+    /// What it is and where it's mounted, as `screen` lists it: made once,
+    /// handed over on every frame.
+    record: ViewRecord,
     tree: Option<Rc<Tree>>,
     /// (render epoch, plugin generation, size) of `tree`.
     rendered: Option<(u64, u64, (f32, f32))>,
@@ -298,13 +254,11 @@ pub struct PluginView {
     /// so a list made after one was dropped never shares another's.
     next_list_base: usize,
     list_generation: u64,
-    slots: HashMap<String, Entity<PluginView>>,
-    /// When each slot's view was last on screen: views off it for a while
-    /// are dropped (see `prune_slots`).
-    slot_seen: HashMap<String, Instant>,
-    /// Keys of the slots the last frame showed, in document order (`slots`
-    /// also keeps panels a layout has stopped showing).
-    mounted_slots: Vec<String>,
+    /// The panels this view's slots mounted, by slot id. A slot keeps a
+    /// view for each thing it showed lately (see `prune_slots`).
+    slots: HashMap<String, Vec<Slot>>,
+    /// The views of the slots the last frame showed, in document order.
+    mounted_slots: Vec<Entity<PluginView>>,
     /// Sizes of a split while its divider is being dragged (split id → sizes).
     /// Sent to the plugin on release.
     split_drag: HashMap<String, Vec<f32>>,
@@ -329,6 +283,14 @@ pub struct PluginView {
     selection: SharedSelection,
     focus_handle: FocusHandle,
     _observe: Subscription,
+}
+
+/// A panel a slot mounted. Its view's record says what the slot asked for
+/// (panel, reference, props): a slot asking for something else gets another.
+struct Slot {
+    view: Entity<PluginView>,
+    /// When it was last on screen.
+    seen: Instant,
 }
 
 /// Text color inherited down the tree (icons don't inherit it on their own).
@@ -360,17 +322,23 @@ impl PluginView {
             registry.next_view_id += 1;
             registry.next_view_id
         };
+        let record = ViewRecord {
+            id: view_id,
+            plugin: plugin.clone().into(),
+            surface: surface.clone().into(),
+            reference: mount.reference.clone().into(),
+            props: mount.props.into(),
+            parent: mount.parent,
+            slot: mount.slot.into(),
+        };
         PluginView {
-            plugin_shared: plugin.clone().into(),
+            record,
             plugin,
             surface,
-            props: mount.props,
             reference: mount.reference,
             fit_height: false,
             passive: false,
             view_id,
-            parent: mount.parent,
-            slot: mount.slot,
             tree: None,
             rendered: None,
             size: (0., 0.),
@@ -379,7 +347,6 @@ impl PluginView {
             next_list_base: 1,
             list_generation: 0,
             slots: HashMap::new(),
-            slot_seen: HashMap::new(),
             mounted_slots: Vec::new(),
             split_drag: HashMap::new(),
             drawn_splits: Vec::new(),
@@ -401,14 +368,12 @@ impl PluginView {
     }
 
     fn info(&self) -> t::ViewInfo {
-        t::ViewInfo {
-            id: self.view_id,
-            surface: self.surface.clone(),
-            props: self.props.clone(),
-            reference: self.reference.clone(),
-            width: self.size.0,
-            height: self.size.1,
-        }
+        self.drawn().info()
+    }
+
+    /// The view as of now: its record and size.
+    fn drawn(&self) -> screen::DrawnView {
+        screen::DrawnView { record: self.record.clone(), size: self.size }
     }
 
     /// Layout measured the root at `size`: render again if it changed.
@@ -488,23 +453,23 @@ impl PluginView {
     fn prune_slots(&mut self, offscreen: &[String], cx: &App) {
         const KEEP_UNSHOWN: Duration = Duration::from_secs(60);
         let now = Instant::now();
-        for key in &self.mounted_slots {
-            self.slot_seen.insert(key.clone(), now);
-        }
-        let seen = &mut self.slot_seen;
-        self.slots.retain(|key, view| {
-            let kept_off_screen = || offscreen.binary_search(&view.read(cx).reference).is_ok();
-            let keep = seen.get(key).is_some_and(|at| now.duration_since(*at) < KEEP_UNSHOWN) || kept_off_screen();
-            if !keep {
-                seen.remove(key);
+        for slot in self.slots.values_mut().flatten() {
+            if self.mounted_slots.contains(&slot.view) {
+                slot.seen = now;
             }
-            keep
+        }
+        self.slots.retain(|_, slots| {
+            slots.retain(|slot| {
+                now.duration_since(slot.seen) < KEEP_UNSHOWN
+                    || offscreen.binary_search(&slot.view.read(cx).reference).is_ok()
+            });
+            !slots.is_empty()
         });
     }
 
     /// Panels this view's slots showed in the last frame, in document order.
     pub fn child_views(&self) -> Vec<Entity<PluginView>> {
-        self.mounted_slots.iter().filter_map(|key| self.slots.get(key).cloned()).collect()
+        self.mounted_slots.clone()
     }
 
     /// Deliver an action as if the user had clicked the element carrying it.
@@ -609,8 +574,7 @@ impl PluginView {
                 el = el.child(spinner(("spin", ix)));
             }
             t::NodeKind::TextInput(spec) => {
-                let info = self.info();
-                let input = inputs::get_or_create(&self.plugin, spec, &info, cx);
+                let input = inputs::get_or_create(&self.plugin, spec, self.drawn(), cx);
                 screen::focusable(self.view_id, input.focus_handle(cx), cx);
                 let max_h = spec.max_lines.max(1) as f32 * 21. + 4.;
                 el = el.child(
@@ -847,7 +811,7 @@ impl PluginView {
                         continue; // one drag source per node
                     }
                     dragging = true;
-                    let drag = NodeDrag { plugin: self.plugin_shared.clone(), node: at(), handler: h, alive: Rc::new(()) };
+                    let drag = NodeDrag { plugin: self.record.plugin.clone(), node: at(), handler: h, alive: Rc::new(()) };
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -878,7 +842,7 @@ impl PluginView {
         };
         let (own, reference) = (drop_handler(t::EventKind::Drop), drop_handler(t::EventKind::DropReference));
         if own.is_some() || reference.is_some() {
-            let targets = DropTargets { plugin: self.plugin_shared.clone(), node: at(), own, reference };
+            let targets = DropTargets { plugin: self.record.plugin.clone(), node: at(), own, reference };
             el = Self::drop_target(el, targets, cx);
         }
         el
@@ -1122,11 +1086,11 @@ impl PluginView {
     }
 
     fn build_slot(&mut self, spec: &t::SlotSpec, cx: &mut Context<Self>) -> AnyElement {
-        let reference = spec.show.clone();
+        let reference = &spec.show;
         if reference.is_empty() {
             return div().into_any_element();
         }
-        let panel = match registry::resolve_reference(&reference, cx) {
+        let panel = match registry::resolve_reference(reference, cx) {
             Ok(panel) => panel,
             Err(why) => return unavailable(&why),
         };
@@ -1138,18 +1102,26 @@ impl PluginView {
         let Some((plugin, surface)) = registry::split_qualified(&panel) else {
             return unavailable(&format!("No panel “{panel}”."));
         };
-        let key = format!("{}|{panel}|{reference}|{}", spec.id, spec.props);
-        self.mounted_slots.push(key.clone());
-        let parent = self.view_id;
-        let view = self
-            .slots
-            .entry(key)
-            .or_insert_with(|| {
+        // Compared with what each view was mounted for, not by a key: building
+        // one would allocate for every pane on every frame.
+        let shows = |view: &Entity<PluginView>| {
+            let r = &view.read(cx).record;
+            r.plugin == plugin && r.surface == surface && r.reference == *reference && r.props == spec.props
+        };
+        let found = self.slots.get(&spec.id).and_then(|slots| slots.iter().find(|s| shows(&s.view)));
+        let view = match found {
+            Some(slot) => slot.view.clone(),
+            None => {
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
-                let mount = Mount { props: spec.props.clone(), reference, parent: Some(parent), slot: spec.id.clone() };
-                cx.new(|cx| PluginView::new(plugin, surface, mount, cx))
-            })
-            .clone();
+                let mount =
+                    Mount { props: spec.props.clone(), reference: reference.clone(), parent: Some(self.view_id), slot: spec.id.clone() };
+                let view = cx.new(|cx| PluginView::new(plugin, surface, mount, cx));
+                let slot = Slot { view: view.clone(), seen: Instant::now() };
+                self.slots.entry(spec.id.clone()).or_default().push(slot);
+                view
+            }
+        };
+        self.mounted_slots.push(view.clone());
         div().size_full().child(view).into_any_element()
     }
 
@@ -1638,19 +1610,8 @@ impl Drop for PluginView {
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
-        screen::record(
-            ViewRecord {
-                id: self.view_id,
-                plugin: self.plugin.clone(),
-                surface: self.surface.clone(),
-                reference: self.reference.clone(),
-                props: self.props.clone(),
-                parent: self.parent,
-                slot: self.slot.clone(),
-            },
-            cx,
-        );
-        screen::own_handle(self.view_id, &self.focus_handle, self.info(), cx);
+        screen::record(self.record.clone(), cx);
+        screen::own_handle(&self.focus_handle, self.drawn(), cx);
         // Only views with slots (the layout) keep any for off screen.
         let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
         self.prune_slots(&offscreen, cx);
@@ -2293,19 +2254,6 @@ mod tests {
         assert_eq!(list_edge(row, point(px(5.), px(116.)), t::Axis::Vertical), t::DropEdge::Bottom);
         assert_eq!(list_edge(row, point(px(150.), px(101.)), t::Axis::Horizontal), t::DropEdge::Left);
         assert_eq!(list_edge(row, point(px(250.), px(129.)), t::Axis::Horizontal), t::DropEdge::Right);
-    }
-
-    #[test]
-    fn what_is_kept_per_node_goes_with_its_last_node() {
-        let mut kept = ByNode::default();
-        kept.set("hal.sidebar", "rows".into(), Some(3));
-        kept.set("hal.sidebar", "footer".into(), Some(4));
-        assert_eq!(kept.get("hal.sidebar", "rows"), Some(&3));
-        assert_eq!(kept.get("hal.files", "rows"), None);
-        assert_eq!(kept.take("hal.sidebar", "rows"), Some(3));
-        assert_eq!(kept.of("hal.sidebar").count(), 1);
-        kept.set("hal.sidebar", "footer".into(), None);
-        assert!(kept.0.is_empty(), "a plugin with nothing kept is forgotten");
     }
 
     fn node(kind: t::NodeKind, id: Option<&str>, on: Vec<t::Handler>) -> t::Node {

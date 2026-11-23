@@ -9,6 +9,7 @@
 //! - `view`: turning a plugin's nodes into GPUI elements
 //! - `dividers`: split dividers' geometry (dragging, where they meet)
 //! - `inputs`: native text inputs owned by plugins
+//! - `by_node`: what the host keeps per plugin node, looked up without allocating
 //! - `root`: the window root (layout, modal, modifier hint, native fallbacks)
 //! - `hint`: a plugin's panel shown while modifier keys are held
 //! - `notifications`: what plugins and `hal notify` tell the user; toasts
@@ -21,6 +22,7 @@
 //! - `hal_rules`: thread permission rules for `hal` commands (the `hal` MCP tool)
 
 mod build_info;
+mod by_node;
 pub mod cli;
 mod cli_thread;
 pub mod config;
