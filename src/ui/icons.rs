@@ -72,6 +72,12 @@ pub enum Icon {
     Palette,
     Branch,
     Glow,
+    /// Statuses, as for an issue: to do, backlog, in progress, done, canceled.
+    Circle,
+    CircleDashed,
+    CircleHalf,
+    CircleCheck,
+    CircleX,
 }
 
 impl Icon {
@@ -121,6 +127,11 @@ impl Icon {
             Icon::Palette => "palette",
             Icon::Branch => "git-branch",
             Icon::Glow => "glow",
+            Icon::Circle => "circle",
+            Icon::CircleDashed => "circle-dashed",
+            Icon::CircleHalf => "circle-half",
+            Icon::CircleCheck => "circle-check",
+            Icon::CircleX => "circle-x",
         }
     }
 
@@ -232,6 +243,15 @@ impl Icon {
             // tint sets its color and strength in one go: the fade stays
             // smooth and the hue exact, where stacking faint layers rounds
             // each one off and shifts both.
+            Icon::Circle => r#"<circle cx="12" cy="12" r="9"/>"#,
+            Icon::CircleDashed => {
+                r#"<path d="M10.1 3.2a9 9 0 0 1 3.8 0M17.6 5a9 9 0 0 1 2.2 3.3M20.8 13.9a9 9 0 0 1-1.5 3.5M15.5 20.3a9 9 0 0 1-3.6.7M8.2 20.2a9 9 0 0 1-3.2-2.3M3.2 13.9a9 9 0 0 1 0-3.8M5 6.4a9 9 0 0 1 3.2-2.4"/>"#
+            }
+            Icon::CircleHalf => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="black"/>"#
+            }
+            Icon::CircleCheck => r#"<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>"#,
+            Icon::CircleX => r#"<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>"#,
             Icon::Glow => {
                 r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
             }
@@ -251,7 +271,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 44] = [
+    const ALL: [Icon; 49] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -296,6 +316,11 @@ impl Icon {
         Icon::Palette,
         Icon::Branch,
         Icon::Glow,
+        Icon::Circle,
+        Icon::CircleDashed,
+        Icon::CircleHalf,
+        Icon::CircleCheck,
+        Icon::CircleX,
     ];
 }
 

@@ -1006,14 +1006,35 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
     }
     source.plugin = plugin_id.to_owned();
     source.items.retain(|i| mention_token_ok(&i.token));
-    cx.update_global::<PluginRegistry, _>(|registry, _| {
+    let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+        let mut changed = false;
         for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-            entry.mentions.retain(|s| s.kind != source.kind);
+            let before = entry.mentions.iter().position(|s| s.kind == source.kind).map(|ix| entry.mentions.remove(ix));
+            changed |= match &before {
+                Some(before) => !looks_alike(before, &source),
+                None => !source.items.is_empty(),
+            };
             if !source.items.is_empty() {
                 entry.mentions.push(source.clone());
             }
         }
+        changed
     });
+    // Chips for these mentions in sent messages show them as they are now.
+    if changed {
+        cx.defer(|cx| broadcast(t::HostEvent::MentionablesChanged, cx));
+    }
+}
+
+/// Whether two offers of mentionables draw alike: everything but the
+/// context each item sends Claude.
+fn looks_alike(a: &t::MentionSource, b: &t::MentionSource) -> bool {
+    let item = |a: &t::Mentionable, b: &t::Mentionable| {
+        (&a.token, &a.title, &a.detail, &a.label, &a.icon) == (&b.token, &b.title, &b.detail, &b.label, &b.icon)
+    };
+    (&a.name, &a.icon, &a.folders, &a.open_method) == (&b.name, &b.icon, &b.folders, &b.open_method)
+        && a.items.len() == b.items.len()
+        && a.items.iter().zip(&b.items).all(|(a, b)| item(a, b))
 }
 
 /// A token the composer can find again in a message: no whitespace, and no

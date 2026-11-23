@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
-    mention::{self, MentionKind, slug},
+    mention::{self, MentionKind, SentMention, slug},
     *,
 };
 
@@ -1103,7 +1103,7 @@ fn mentionable_items(source: &MentionSource, query: &str, limit: usize) -> Vec<C
         .into_iter()
         .take(limit)
         .map(|(_, m)| CompletionItem {
-            icon: icon.to_owned(),
+            icon: if m.icon.is_empty() { icon } else { m.icon.as_str() }.to_owned(),
             group: source.name.clone(),
             thread: None,
             label: if m.title.is_empty() { m.token.clone() } else { m.title.clone() },
@@ -1255,8 +1255,9 @@ fn offered_chip(sources: &[MentionSource], kind: &str, token: &str) -> Option<(S
 }
 
 /// A `<mention-context …>` block for each thing plugins offer that `text`
-/// mentions (once each) and that has context for Claude, e.g. a task's
-/// description.
+/// mentions (once each): whose it is and how it looks, so the conversation
+/// can draw it as a chip, and its context for Claude (a task's description),
+/// if it has any.
 fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
     let mut tagged: Vec<(&str, &str)> = Vec::new();
     for m in mention::parse(text) {
@@ -1271,7 +1272,6 @@ fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
         return Vec::new();
     }
     let sources = host::mentionables(cwd);
-    let attr = |s: &str| s.replace('"', "'").replace('\n', " ");
     tagged
         .into_iter()
         .filter_map(|(kind, token)| {
@@ -1279,16 +1279,17 @@ fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
                 .iter()
                 .filter(|s| s.kind == kind)
                 .find_map(|s| Some((s, s.items.iter().find(|i| i.token == token)?)))?;
-            let context = host::mention_context(&source.plugin, kind, token)?;
-            let context = context.trim();
-            (!context.is_empty()).then(|| {
-                format!(
-                    "<mention-context mention=\"@{kind}:{}\" plugin=\"{}\" title=\"{}\">\n{context}\n</mention-context>",
-                    attr(token),
-                    source.plugin,
-                    attr(&item.title)
-                )
-            })
+            let context = host::mention_context(&source.plugin, kind, token).unwrap_or_default();
+            let sent = SentMention {
+                kind: kind.to_owned(),
+                token: token.to_owned(),
+                plugin: source.plugin.clone(),
+                open_method: source.open_method.clone(),
+                title: item.title.clone(),
+                label: item.label.clone(),
+                icon: if item.icon.is_empty() { source.icon.clone() } else { item.icon.clone() },
+            };
+            Some(sent.block(&context))
         })
         .collect()
 }
@@ -2411,6 +2412,7 @@ mod tests {
             title: title.into(),
             detail: String::new(),
             label: String::new(),
+            icon: String::new(),
             context: String::new(),
         };
         let task = m("T-ab12", "Fix the popup title");

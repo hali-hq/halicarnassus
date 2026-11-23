@@ -538,11 +538,18 @@ folder), and its answer isn't returned. The composer takes `insert <text>` and
 A plugin can add to the composer's `@` popup: `host::set_mentionables(&MentionSource {{ kind:
 "task", name: "Tasks", icon, folders, open_method: "open", items, .. }})`, where each
 `Mentionable` has a `token` (`T-k3f9`), a `title` and `detail` for the popup row, a `label` for
-its chip, and `context` that's sent to Claude with a message that mentions it. The composer
-writes `@task:T-k3f9`, draws it as a chip (a click runs your `open_method` with the token), and
-appends a `<mention-context …>` block. Offer them again whenever they change (they're dropped
-when your plugin reloads); no items withdraws them. `folders` limits them to threads in those
-folders (e.g. a repository's checkouts).
+its chip, an `icon` (empty: the source's), and `context` that's sent to Claude with a message
+that mentions it. The composer writes `@task:T-k3f9`, draws it as a chip (a click runs your
+`open_method` with the token), and appends a `<mention-context …>` block. Sent messages show
+it as a chip too, with the label and icon you offer now (a task marked done changes every chip
+for it), and a click runs `open_method` again. Offer them again whenever they change (they're
+dropped when your plugin reloads); no items withdraws them. `folders` limits them to threads
+in those folders (e.g. a repository's checkouts).
+
+In `markdown()`, `![](icon:<name>)` draws a built-in icon in the line and a link's title
+(`[a](url "Title")`) shows on hover. `.on_link(action)` on a markdown element sends you the
+links the app doesn't open itself (not web pages, `thread:` or `file:`) as
+`UiEvent::Action(action + url)`, drawn as chips: your own link scheme, say.
 
 ## Plugins in a project
 

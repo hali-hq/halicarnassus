@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use hal_sdk::{
-    mention::{self, MentionKind, slug},
+    mention::{self, MentionKind, SentMention, slug},
     *,
 };
 use hal_sdk::json::Value;
@@ -41,8 +41,11 @@ struct Conversation {
     /// Per thread: whether its conversation view was wide enough to dock
     /// the drawer, when it last drew (the header hangs it otherwise).
     docked: HashMap<String, bool>,
+    /// Bumped whenever plugins offer different things to `@`-mention, so
+    /// the chips for them in sent messages draw again.
+    mentions_rev: u64,
 }
-persist!(Conversation { drafts, counter, drawers });
+persist!(Conversation { drafts, counter, drawers, mentions_rev });
 
 /// What a transcript row shows besides its own item, so its key has to
 /// change with it too.
@@ -54,6 +57,8 @@ enum Follows {
     Running,
     /// The item after it (an automatic compact shows how its turn ended).
     Next,
+    /// What plugins offer to mention (a message mentions some).
+    Mentions,
 }
 
 /// `send-options.meta` key the "Compact when idle" plugin tags its
@@ -249,6 +254,13 @@ impl Plugin for Conversation {
         }
     }
 
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::MentionablesChanged = event {
+            self.mentions_rev += 1;
+            host::request_render();
+        }
+    }
+
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match method {
             "reveal" => reveal(&args),
@@ -285,6 +297,7 @@ impl Conversation {
                         Follows::Running
                     }
                     Some(Item::User(_)) if is_auto_compact(thread, key.id) => Follows::Next,
+                    Some(Item::User((text, _))) if mentions_plugins(&text) => Follows::Mentions,
                     _ => Follows::Nothing,
                 };
                 self.live.insert(slot.clone(), (key.rev, follows));
@@ -294,6 +307,7 @@ impl Conversation {
         let mut out = format!("{slot}@{}", key.rev);
         match follows {
             Follows::Nothing => {}
+            Follows::Mentions => out.push_str(&format!("~m{}", self.mentions_rev)),
             Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
             // "Compacting…" until its turn ends, then how it went.
             Follows::Next => match next {
@@ -334,6 +348,11 @@ impl Conversation {
             // A mention in a sent message: "open:<reference>".
             "open" => {
                 open_mention(arg);
+                return;
+            }
+            // "link:<thread>|<item>|<url>": see `user_message`.
+            "link" => {
+                open_message_link(arg);
                 return;
             }
             _ => {}
@@ -682,10 +701,21 @@ fn user_message(
     attachments: &[Attachment],
     sender: Option<&MessageSender>,
 ) -> El {
+    let sent = mention::sent_mentions(&message);
     let (body, threads) = split_thread_contexts(&message);
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
-    let body_el = match mentions_markdown(&body, |m| resolve_mention(m, &cwd, &threads)) {
-        Some(source) => markdown(source),
+    // What plugins offer now, read once the message turns out to mention any.
+    let mut live: Option<Vec<MentionSource>> = None;
+    let resolved = mentions_markdown(&body, |m| match m {
+        MentionKind::File(path) if let Some((kind, token)) = mention::tagged(path) => {
+            let live = live.get_or_insert_with(|| host::mentionables(&cwd));
+            resolve_plugin_mention(kind, token, &sent, live)
+        }
+        m => resolve_mention(m, &cwd, &threads),
+    });
+    let body_el = match resolved {
+        // Clicks on plugins' mentions come back as "link:…".
+        Some(source) => markdown(source).on_link(format!("link:{thread}|{item}|")),
         None => sel_text(body.clone()),
     };
     let from = sender.is_some();
@@ -796,14 +826,98 @@ fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
 /// A mention in a sent message that names something: what it opens, and
 /// what its link reads (None: the mention as written).
 struct Resolved {
-    reference: Ref,
+    /// A reference, or `mention:<kind>:<token>` for what a plugin offers.
+    url: String,
     label: Option<String>,
+    /// Drawn at the start of its chip.
+    icon: Option<String>,
+    /// Shown when it's hovered.
+    tooltip: Option<String>,
 }
 
 impl Resolved {
     fn new(reference: Ref) -> Self {
-        Resolved { reference, label: None }
+        Resolved { url: reference.as_string(), label: None, icon: None, tooltip: None }
     }
+}
+
+/// Whether a message mentions anything plugins offer (`@<kind>:<token>`),
+/// whose chips show what the plugin offers now.
+fn mentions_plugins(text: &str) -> bool {
+    mention::parse(text).iter().any(|m| matches!(m.kind, MentionKind::File(path) if mention::tagged(path).is_some()))
+}
+
+/// `@<kind>:<token>` in a sent message, if a plugin offers it now (`live`)
+/// or the message says one did (`sent`, its `<mention-context>` blocks):
+/// linked as `mention:<kind>:<token>`, reading as the plugin's label, with
+/// its icon, and its title and detail on hover. What the plugin offers now
+/// wins (a task marked done since shows as done); what the message says
+/// stands in until the plugin offers it (right after launch), or when it no
+/// longer does.
+fn resolve_plugin_mention(kind: &str, token: &str, sent: &[SentMention], live: &[MentionSource]) -> Option<Resolved> {
+    let block = sent.iter().find(|m| m.kind == kind && m.token == token);
+    let (source, item) = live
+        .iter()
+        .filter(|s| s.kind == kind && block.is_none_or(|b| b.plugin == s.plugin))
+        .find_map(|s| Some((s, s.items.iter().find(|i| i.token == token)?)))
+        .unzip();
+    if block.is_none() && item.is_none() {
+        return None;
+    }
+    let first = |options: &[Option<&String>]| {
+        options.iter().flatten().map(|s| s.trim()).find(|s| !s.is_empty()).map(str::to_owned)
+    };
+    let label = first(&[item.map(|i| &i.label), block.map(|b| &b.label)]);
+    let icon = first(&[item.map(|i| &i.icon), source.map(|s| &s.icon), block.map(|b| &b.icon)]);
+    let tooltip = match item {
+        Some(item) => {
+            let parts: Vec<&str> = [&item.title, &item.detail].into_iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        }
+        None => first(&[block.map(|b| &b.title)]),
+    };
+    Some(Resolved { url: format!("mention:{kind}:{token}"), label, icon, tooltip })
+}
+
+/// A click on a link in a sent message that the app doesn't open itself
+/// (`arg` is "<thread>|<item>|<url>"): a plugin's mention runs the open
+/// method of the plugin offering it; anything else opens outside the app.
+fn open_message_link(arg: &str) {
+    let mut parts = arg.splitn(3, '|');
+    let (Some(thread), Some(item), Some(url)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    let Some((kind, token)) = url.strip_prefix("mention:").and_then(|m| m.split_once(':')) else {
+        host::open_url(url);
+        return;
+    };
+    let Ok(item) = item.parse::<u64>() else { return };
+    let Some(Item::User((text, _))) = host::thread_item(thread, item) else {
+        return;
+    };
+    let from_user = host::item_sender(thread, item).is_none();
+    let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+    let sent = mention::sent_mentions(&text);
+    if let Some((plugin, method)) = mention_opener(kind, &sent, &host::mentionables(&cwd), from_user) {
+        host::call_plugin(&plugin, &method, &[token.to_owned()]);
+    }
+}
+
+/// The plugin and method that open a mention of `kind`: the open method of
+/// the plugin offering that kind now (the one the message names, if it
+/// names one). Until that plugin offers anything (right after launch), the
+/// method the message names, but only in a message the user wrote
+/// (`trusted`): anyone else's could name any plugin's method.
+fn mention_opener(kind: &str, sent: &[SentMention], live: &[MentionSource], trusted: bool) -> Option<(String, String)> {
+    let block = sent.iter().find(|m| m.kind == kind);
+    let opener = match live.iter().find(|s| s.kind == kind && block.is_none_or(|b| b.plugin == s.plugin)) {
+        Some(source) => (source.plugin.clone(), source.open_method.clone()),
+        None => {
+            let block = block.filter(|_| trusted)?;
+            (block.plugin.clone(), block.open_method.clone())
+        }
+    };
+    (!opener.1.is_empty()).then_some(opener)
 }
 
 /// What a mention in a sent message names: a file (in the thread's folder,
@@ -829,7 +943,7 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
                 })?;
             let title = title.trim();
             let label = (!title.is_empty()).then(|| format!("@{title}"));
-            Some(Resolved { reference: Ref::thread(id), label })
+            Some(Resolved { label, ..Resolved::new(Ref::thread(id)) })
         }
         MentionKind::File(path) if !looks_like_path(path) => None,
         MentionKind::File(path) if path.starts_with('/') => file(path.to_owned()),
@@ -853,21 +967,28 @@ fn mentions_markdown(text: &str, mut resolve: impl FnMut(MentionKind<'_>) -> Opt
     let mut at = 0;
     let mut linked = false;
     for m in mention::parse(text) {
-        let Some(Resolved { reference, label }) = resolve(m.kind) else { continue };
-        let reference = reference.as_string();
+        let Some(Resolved { url, label, icon, tooltip }) = resolve(m.kind) else { continue };
         // `<…>` destinations can't hold these.
-        if reference.contains(['<', '>', '\n']) {
+        if url.contains(['<', '>', '\n']) {
             continue;
         }
         out.push_str(&escape_markdown(&text[at..m.range.start], at == 0));
         out.push('[');
+        if let Some(icon) = icon.filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+            out.push_str(&format!("![](icon:{icon}) "));
+        }
         // Newlines in a label would end the link.
         let label = label.map(|l| l.replace(['\n', '\r'], " "));
         let written = text.get(m.range.clone()).unwrap_or_default();
         out.push_str(&escape_markdown(label.as_deref().unwrap_or(written), false));
         out.push_str("](<");
-        out.push_str(&reference);
-        out.push_str(">)");
+        out.push_str(&url);
+        out.push('>');
+        if let Some(tooltip) = tooltip {
+            let tooltip = tooltip.replace(['\n', '\r'], " ").replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!(" \"{tooltip}\""));
+        }
+        out.push(')');
         at = m.range.end;
         linked = true;
     }
@@ -1937,12 +2058,79 @@ mod tests {
     fn labelled_mentions_read_as_their_label() {
         let md = mentions_markdown("Ask @thread:fix-it, then", |m| match m {
             MentionKind::Thread("fix-it") => {
-                Some(Resolved { reference: Ref::thread("42"), label: Some("@Fix [it]\nnow".into()) })
+                Some(Resolved { label: Some("@Fix [it]\nnow".into()), ..Resolved::new(Ref::thread("42")) })
             }
             _ => None,
         })
         .unwrap();
         assert_eq!(md, "Ask [\\@Fix \\[it\\] now](<thread:42>)\\, then");
+    }
+
+    #[test]
+    fn plugin_mentions_are_chips_from_what_plugins_offer_now() {
+        let sent = mention::sent_mentions(
+            "\n\n<mention-context mention=\"@task:T-1\" plugin=\"tasks\" title=\"Old\" label=\"T-1 Old\" icon=\"circle\" open=\"open\"></mention-context>",
+        );
+        let item = Mentionable {
+            token: "T-1".into(),
+            title: "Fix \"it\"".into(),
+            detail: "Done".into(),
+            label: "T-1 Fix".into(),
+            icon: "circle-check".into(),
+            context: String::new(),
+        };
+        let source = |plugin: &str, items: Vec<Mentionable>| MentionSource {
+            plugin: plugin.into(),
+            kind: "task".into(),
+            name: "Tasks".into(),
+            icon: "check".into(),
+            folders: Vec::new(),
+            open_method: "show".into(),
+            items,
+        };
+        let md = |live: &[MentionSource]| {
+            mentions_markdown("Do @task:T-1.", |m| match m {
+                MentionKind::File(path) => {
+                    let (kind, token) = mention::tagged(path)?;
+                    resolve_plugin_mention(kind, token, &sent, live)
+                }
+                _ => None,
+            })
+        };
+        // Offered now: the plugin's label, icon, title and detail.
+        assert_eq!(
+            md(&[source("tasks", vec![item.clone()])]).unwrap(),
+            "Do [![](icon:circle-check) T\\-1 Fix](<mention:task:T-1> \"Fix \\\"it\\\" · Done\")\\."
+        );
+        // Not yet (or by another plugin): what the message says.
+        assert_eq!(md(&[]).unwrap(), "Do [![](icon:circle) T\\-1 Old](<mention:task:T-1> \"Old\")\\.");
+        assert_eq!(md(&[source("other", vec![item.clone()])]), md(&[]));
+        // Without a block, only if a plugin offers it.
+        let none: Vec<SentMention> = Vec::new();
+        assert!(resolve_plugin_mention("task", "T-1", &none, &[]).is_none());
+        assert!(resolve_plugin_mention("task", "T-1", &none, &[source("tasks", vec![item])]).is_some());
+    }
+
+    #[test]
+    fn mentions_open_only_with_a_declared_method() {
+        let sent = mention::sent_mentions("<mention-context mention=\"@task:T-1\" plugin=\"tasks\" open=\"delete\"></mention-context>");
+        let live = |plugin: &str, open: &str| MentionSource {
+            plugin: plugin.into(),
+            kind: "task".into(),
+            name: String::new(),
+            icon: String::new(),
+            folders: Vec::new(),
+            open_method: open.into(),
+            items: Vec::new(),
+        };
+        let opener = |live: &[MentionSource], trusted| mention_opener("task", &sent, live, trusted);
+        // The plugin's own method wins over what the message names.
+        assert_eq!(opener(&[live("tasks", "open")], false), Some(("tasks".into(), "open".into())));
+        assert_eq!(opener(&[live("tasks", "")], true), None);
+        // Before it offers anything: the message's, if the user wrote it.
+        assert_eq!(opener(&[], true), Some(("tasks".into(), "delete".into())));
+        assert_eq!(opener(&[], false), None);
+        assert_eq!(opener(&[live("other", "open")], false), None);
     }
 
     #[test]

@@ -12,8 +12,9 @@
 use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement as _,
-    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, point, px,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement as _,
+    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, TransformationMatrix, Window, fill, point, px,
+    size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -227,8 +228,19 @@ impl SelCtx {
             layout,
             inner,
             state: self.state.clone(),
+            icons: Vec::new(),
         }
     }
+}
+
+/// An icon drawn over a run of the text (one wide space, say), which holds
+/// its place in the line.
+pub struct InlineIcon {
+    /// Byte range of the text it covers.
+    pub range: Range<usize>,
+    /// The icon's asset path (`Icon::path`).
+    pub path: SharedString,
+    pub color: Hsla,
 }
 
 pub struct Selectable {
@@ -236,6 +248,15 @@ pub struct Selectable {
     layout: TextLayout,
     inner: AnyElement,
     state: SharedSelection,
+    icons: Vec<InlineIcon>,
+}
+
+impl Selectable {
+    /// Draw `icons` over the text, once it's laid out.
+    pub fn with_icons(mut self, icons: Vec<InlineIcon>) -> Self {
+        self.icons = icons;
+        self
+    }
 }
 
 impl Element for Selectable {
@@ -292,6 +313,30 @@ impl Element for Selectable {
             paint_highlight(&self.layout, bounds, range, window);
         }
         self.inner.paint(window, cx);
+        paint_icons(&self.layout, &self.icons, window, cx);
+    }
+}
+
+/// Each icon centered on the text it covers, at most 70% of a line tall.
+fn paint_icons(layout: &TextLayout, icons: &[InlineIcon], window: &mut Window, cx: &App) {
+    let line_height = layout.line_height();
+    for icon in icons {
+        let Some(start) = layout.position_for_index(icon.range.start) else {
+            continue;
+        };
+        // The room it has, unless the line wraps inside it.
+        let room = layout
+            .position_for_index(icon.range.end)
+            .filter(|end| end.y == start.y && end.x > start.x)
+            .map_or(line_height, |end| end.x - start.x);
+        let side = (line_height * 0.7).min(room);
+        let origin = point(start.x + (room - side) / 2., start.y + (line_height - side) / 2.);
+        let bounds = Bounds::new(origin, size(side, side));
+        if let Err(err) =
+            window.paint_svg(bounds, icon.path.clone(), None, TransformationMatrix::unit(), icon.color, cx)
+        {
+            eprintln!("[markdown] icon {}: {err}", icon.path);
+        }
     }
 }
 
