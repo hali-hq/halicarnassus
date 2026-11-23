@@ -38,8 +38,10 @@ pub const HELP: &str = "\
                                     'Bash(git push:*)'), --parent <id>|none (default: the
                                     thread running `hal`, which it nests under). It keeps the
                                     deny and ask rules of its parent and of the thread running
-                                    `hal`. --focus (show it in the window), --wait
-                                    (until it's done)
+                                    `hal`. --workspace <n|name|new> or --pane <pane> (show it
+                                    there in a new tab, as `hal open --tab` does, leaving the
+                                    window as it is), --focus (show it in the window and go
+                                    there), --wait (until it's done)
   hal thread send <id> [--queue] [--wait] <text…>  send a message. While it's working the
                                     message steers (Claude reads it at its next step); --queue
                                     holds it until the turn ends instead. Run by a thread's
@@ -216,6 +218,10 @@ struct Options {
     ask: Vec<String>,
     /// A thread id, or "none".
     parent: Option<String>,
+    /// `--workspace <n|name|new>`, `--pane <pane>`: where `new` shows the
+    /// thread (see `hal open`).
+    workspace: Option<String>,
+    pane: Option<String>,
     /// `--help` or `-h`: show the usage instead.
     help: bool,
     /// Everything that isn't an option, in order.
@@ -253,6 +259,8 @@ impl Options {
                 "--deny" => opts.deny.push(value("--deny")?),
                 "--ask" => opts.ask.push(value("--ask")?),
                 "--parent" => opts.parent = Some(value("--parent")?),
+                "--workspace" => opts.workspace = Some(value("--workspace")?),
+                "--pane" => opts.pane = Some(value("--pane")?),
                 "--focus" => opts.focus = true,
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
@@ -534,13 +542,26 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         parent: parent.map(ThreadParent::Thread),
     };
     let prompt = opts.text();
+    // Where to show it, checked before there's a thread to leave behind.
+    let mut show = super::cli::OpenArgs {
+        reference: "thread:".into(),
+        how: Some(super::cli::How::Tab),
+        workspace: opts.workspace.take(),
+        pane: opts.pane.take(),
+        focus: opts.focus,
+    };
+    let targeted = show.targeted();
+    if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
+        return fail(err);
+    }
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
         let thread = state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx));
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
         }
-        if opts.focus {
+        // Shown somewhere in particular, `--focus` goes there below.
+        if opts.focus && !targeted {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
         thread
@@ -552,7 +573,14 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     if let Some(err) = started {
         return fail(format!("Created thread {id}, but its message didn't go out:\n{err}"));
     }
-    let header = format!("Started thread {id} in {}.", dir.display());
+    let mut header = format!("Started thread {id} in {}.", dir.display());
+    if targeted {
+        show.reference = format!("thread:{id}");
+        match cx.update(|cx| super::cli::open(&show, cx)) {
+            Ok(shown) => header = format!("{header}\n{shown}"),
+            Err(err) => return fail(format!("{header}\nBut it isn't shown: {err}")),
+        }
+    }
     if opts.wait && !prompt.trim().is_empty() {
         progress.waiting(&id, &header, opts.timeout());
         let reply = wait(&thread, opts.timeout(), cx).await;
@@ -854,6 +882,9 @@ mod tests {
         assert!(o.wait);
         assert_eq!(o.last, Some(3));
         assert_eq!(o.text(), "fix the bug");
+        let o = Options::parse(&args("--workspace new --pane pane-5 go")).unwrap();
+        assert_eq!((o.workspace.as_deref(), o.pane.as_deref()), (Some("new"), Some("pane-5")));
+        assert!(Options::parse(&args("--workspace")).is_err());
         // `--` ends options.
         let o = Options::parse(&args("abcd -- --wait is text")).unwrap();
         assert!(!o.wait);

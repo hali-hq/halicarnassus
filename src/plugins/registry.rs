@@ -638,11 +638,7 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
         eprintln!("[plugins] no layout to open {reference} in");
         return;
     };
-    // The host asking, not a `hal call` from a thread.
-    let caller = t::Caller {
-        thread: None,
-        cwd: String::new(),
-    };
+    let caller = host_caller();
     let args = [reference.clone()];
     let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
@@ -653,6 +649,24 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
             eprintln!("[plugins] {plugin} failed {method} {reference}: {why}");
             open(reference, t::Placement::Beside, from, cx);
         }
+    }
+}
+
+/// Call the current layout plugin's `call` export as the host: `hal open
+/// --workspace` (`open-at`) and `hal views` (`workspaces`) ask the tiling
+/// layout things the WIT has no function for. Errs if there's no layout,
+/// it crashed, or it answered `Err` (as one without the method does).
+pub fn call_layout(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
+    let (plugin, _) = layout_surface(cx).ok_or("There's no layout.")?;
+    let caller = host_caller();
+    call(&plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
+}
+
+/// The host asking a plugin's `call` export, not a `hal call` from a thread.
+fn host_caller() -> t::Caller {
+    t::Caller {
+        thread: None,
+        cwd: String::new(),
     }
 }
 

@@ -258,7 +258,10 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   [--wait] <prompt…>` starts one in the background and prints its id. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
-  `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`). `hal thread send <id>
+  `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`).
+  `--workspace <n|name|new>` or `--pane <pane-id>` also shows it there in a new tab, without
+  moving the user (e.g. workers in a workspace of their own: `--workspace new` for the first,
+  then the number it printed). `hal thread send <id>
   [--queue] <text…>` sends a message (while it works, the message steers: Claude reads it at its
   next step; `--queue` holds it until the turn ends). What you send this way, or with `new`, is
   marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
@@ -293,7 +296,12 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane; `--tab` adds
   a tab to it.
   `hal views` lists every view on screen: what it shows, which slot holds it, and which has
-  focus (`*`).
+  focus (`*`). Then every workspace (by number and name, `*` on screen) with its panes
+  (`pane-<id>`, `→` the one `hal open` uses there) and what their tabs show.
+  To put something in a given place without moving the user, add `--workspace <n|name|new>`
+  (`new`: a new workspace after the others) or `--pane <pane-id>`: it lands there and the
+  window stays as it is, unless you add `--focus`. In a pane, `--tab` adds a tab,
+  `--replace` shows it instead, `--beside` splits next to it. It prints where it landed.
 - `hal commands` and `hal run <command>` list and run plugin commands.
 - `hal screenshot <file.png>` saves the window as a PNG to check your work visually. The
   app renders it itself: no permission needed, and it works while the window is in the
