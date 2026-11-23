@@ -1,0 +1,12 @@
+[package]
+name = "git-history"
+description = "A repository's commits as a graph, with each commit's message, files and diffs"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

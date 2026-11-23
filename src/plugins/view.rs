@@ -11,7 +11,7 @@ use std::{
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Anchor, CursorStyle, Div, ElementId,
     Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, deferred, div, img, list,
     point, prelude::FluentBuilder, px, relative, Bounds, DispatchPhase, DragMoveEvent, Pixels, Point,
@@ -98,6 +98,27 @@ fn reveal_delta(node: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Option<Pixels
         Some(node.bottom() - viewport.bottom())
     } else {
         None
+    }
+}
+
+/// Whether a list knows the heights of its rows from the top of the view
+/// down to `row`. GPUI's `scroll_to_reveal_item` counts a row it never
+/// measured as no height, so for a row past some (far below what was drawn,
+/// say a list's last row) it stops short. Ask before `sync_list`: a row whose
+/// key changed in place is measured again but keeps its height as a hint,
+/// which `bounds_for_item` doesn't see. Stops at the first unmeasured row.
+fn heights_known(state: &ListState, row: usize) -> bool {
+    let top = state.logical_scroll_top().item_ix;
+    row <= top || (top..=row).all(|i| state.bounds_for_item(i).is_some())
+}
+
+/// Scroll a list the least it takes to show `row`, or, when it doesn't know
+/// the heights down to it ([`heights_known`]), put the row at the top.
+fn reveal_row(state: &ListState, row: usize, heights_known: bool) {
+    if heights_known {
+        state.scroll_to_reveal_item(row);
+    } else {
+        state.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
     }
 }
 
@@ -686,10 +707,15 @@ impl PluginView {
                 );
             }
             t::NodeKind::List(spec) => {
-                let state = self.sync_list(spec);
                 // `scroll-to-child` on a list: bring that row into view.
-                if let Some(row) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, &spec.id) {
-                    state.scroll_to_reveal_item(row as usize);
+                let request = cx.default_global::<ScrollRequests>().0.take(&self.plugin, &spec.id).map(|row| {
+                    let row = row as usize;
+                    (row, self.lists.get(&spec.id).is_some_and(|e| heights_known(&e.state, row)))
+                });
+                let (state, spliced_from) = self.sync_list(spec);
+                if let Some((row, known)) = request {
+                    // Rows spliced in have no heights yet.
+                    reveal_row(&state, row, known && spliced_from.is_none_or(|from| from > row));
                 }
                 let list_id = spec.id.clone();
                 el = el.child(
@@ -1655,8 +1681,9 @@ impl PluginView {
     // ---- Lists -------------------------------------------------------------------
 
     /// Bring a list's rows in line with the latest keys, re-measuring only rows
-    /// whose keys changed.
-    fn sync_list(&mut self, spec: &t::ListSpec) -> ListState {
+    /// whose keys changed. Also says where rows were spliced in or out, if they
+    /// were (those have no heights until they're drawn).
+    fn sync_list(&mut self, spec: &t::ListSpec) -> (ListState, Option<usize>) {
         let entry = match self.lists.get_mut(&spec.id) {
             Some(entry) => entry,
             None => {
@@ -1671,6 +1698,7 @@ impl PluginView {
             }
         };
         entry.drawn = true;
+        let mut spliced_from = None;
         let (old, new) = (&entry.keys, &spec.items);
         if old != new {
             let changes = list_changes(old, new);
@@ -1682,13 +1710,14 @@ impl PluginView {
                 entry.state.remeasure_items(row..row + 1);
             }
             if let Some((range, count)) = changes.splice {
+                spliced_from = Some(range.start);
                 entry.state.splice(range, count);
             }
             let keep: std::collections::HashSet<&String> = new.iter().collect();
             entry.cache.retain(|k, _| keep.contains(k));
             entry.keys = new.clone();
         }
-        entry.state.clone()
+        (entry.state.clone(), spliced_from)
     }
 
     fn render_row(
