@@ -1,0 +1,135 @@
+# Agent providers (T-38xc)
+
+Threads run more than Claude Code: OpenAI's Codex, Google's Antigravity and Gemini CLI. Each
+*provider* is a plugin, and Claude Code becomes one too (`hal.claude`).
+
+## Decisions (with the user, 2026-11-22)
+
+- **Providers are agent CLIs**, not API backends for Claude Code. First Codex (`codex
+  app-server`), then Antigravity (`agy acp`) and Gemini CLI (`gemini --acp`) through one
+  Agent Client Protocol (ACP) plugin.
+- **Generic provider concept, through plugins.** Claude Code moves behind it **first**, so the
+  richest provider shapes the interface. Codex follows, then ACP.
+- **The model picker chooses the provider.** It lists every provider's models, grouped. A new
+  thread takes the provider of the model you pick. A started thread keeps its provider, so only
+  that provider's models are offered. Settings → Composer's default model can be any
+  provider's.
+- **Restart in place keeps every provider's turns running**, as it does Claude's today.
+- **Other providers get the `hal` MCP tool.** For now the halicarnassus skills stay Claude-only.
+- **Provider plugins are built in.** If a CLI is missing or logged out, its models don't show,
+  and Settings says why.
+
+## What moves and what stays
+
+The host keeps the **thread engine**: items, streaming bookkeeping, the outbox and steering,
+permission cards, tasks, persistence, the sidebar and the WIT surface plugins already use.
+`Thread` stops talking to `ClaudeSession` and talks to an **agent session** instead: it sends
+commands and receives `AgentEvent`s.
+
+A **provider plugin** owns its CLI end to end:
+- it spawns the CLI as a plugin process (the `process` capability), which already outlives hot
+  reloads and restarts in place;
+- it reads the CLI's output (`process-output` → `process-read`);
+- it parses that protocol and emits normalized `AgentEvent`s into the thread;
+- it turns the host's commands into protocol writes (`process-write`).
+
+The event model is today's `ClaudeEvent`, renamed and made provider-neutral. It is already
+nearly that: messages, blocks and deltas, tool uses and results, permission requests, turn
+results, context usage, tasks and compaction. Providers emit the parts they have. Codex and ACP
+emit no `Task`, `PeerMessage` or cache usage, and the UI already copes with their absence.
+
+## The contract
+
+The contract may only grow by adding things (no new record fields or variant cases), so:
+
+- **Events and commands are JSON**, with their types in a new crate, `plugins/agent-protocol`
+  (serde only). The host and the SDK both depend on it, so they can't drift apart, and new
+  event kinds can be added later without breaking plugins. Unknown event kinds are ignored.
+- **A plugin declares itself a provider** with the capability `agent-provider` (an existing
+  manifest field). The host then calls `call("agent.describe")` for its name, icon and CLI
+  status.
+- **Host → provider** goes through the existing `call` export, with reserved methods:
+  `agent.describe`, `agent.models`, `agent.probe` (commands and skills for a folder),
+  `agent.start` (cwd, model, effort, mode, resume/fork token, system prompt, env, MCP servers,
+  hal integration), `agent.send`, `agent.interrupt`, `agent.set-model`, `agent.set-effort`,
+  `agent.set-mode`, `agent.answer` (permission or question), `agent.stop-task`,
+  `agent.context-usage`, `agent.stop`, and optionally `agent.title`. Calls return at once.
+  Results come back as events.
+- **Provider → host** goes through one new import, `agent-emit(session: string, events:
+  string)`, a JSON array. Each batch carries the process output offset it has consumed, so a
+  plugin that crashed or was reloaded resumes from the last offset the host recorded and
+  doesn't replay or lose output.
+- **For plugins**, with new functions only:
+  - `providers() -> list<provider-info>`
+  - `thread-provider(thread) -> string`
+  - model values of providers other than Claude are qualified as `<provider>:<model>` (e.g.
+    `codex:gpt-5.5`), so `models()`, `set-model` and `start-thread` work unchanged.
+  - Claude models keep their bare values, so saved threads and settings still mean the same.
+
+## Claude-specific pieces and where they go
+
+- **Into `hal.claude`:**
+  - the stream-json protocol (`src/claude/protocol.rs`) and spawn flags (`session.rs`);
+  - `probe`;
+  - `suggest_title`, which other providers fall back to when they have no `agent.title`;
+  - the config folder (`config_dir.rs`) and the prompt-cache setting, which become its own
+    Settings section;
+  - transcript lookup and `--resume`/`--fork-session`.
+- **Stays in the host:**
+  - `skill.rs` writes the hal skill folder, the `hal` MCP config and the hal permission rules.
+    It now passes them to `agent.start` as a provider-neutral "hal integration" record (MCP
+    server command, rules, skill folder, hook command), and each provider uses what it can.
+  - Claude's `--settings` with its PreToolUse hooks is built by `hal.claude` from that record.
+- **Leftover cleanup:** `live.rs` today ends orphaned `claude` processes after a crash. The
+  process registry gets the same thing for every plugin process (pid + start time in a file),
+  which the terminal plugin needs too.
+- **Persisted state:**
+  - `ThreadSnapshot` gains `provider: Option<String>`, where `None` means `hal.claude`, so old
+    threads load unchanged.
+  - `session_id` becomes the provider's resume token.
+  - `claude_config_dir` moves into an opaque per-thread `provider_state` the plugin owns.
+- **Tool rendering:** `ui::tool_summary` and the conversation plugin know Claude's tool
+  names. Providers map their items onto them where the meaning matches:
+  - Codex `commandExecution` → `Bash {command}`
+  - `fileChange` → `Edit`/`Write`
+  - `webSearch` → `WebSearch`
+  - `mcpToolCall` → `mcp__<server>__<tool>`
+  - anything else → a generic tool with a title
+
+## Risks
+
+- **One plugin carries every Claude thread.** If `hal.claude` panics, those threads stall until
+  it reloads. Their processes keep running (the host owns them), and with the offsets above,
+  nothing is lost. The error box with **Reload** already exists. Keep the plugin small, and
+  keep its parsing as tolerant as `protocol.rs` is.
+- **The main thread and the call budget (~1.5 s per call).** Parsing a burst of deltas is
+  well under that. Events are batched per `agent-emit` call, as `Thread::listen` batches them
+  today.
+- **The handoff gets simpler.** Thread handoff keeps only its streaming bookkeeping. The
+  process, its pipes and its buffered output go through `processes::Registry::handoff`, and
+  the plugin's parse state through `save-state`.
+
+## Phases
+
+1. **Host-side agent session (refactor, no behavior change).** Add `agent-protocol`. `Thread`
+   talks to `AgentSession`, with the native Claude engine behind it. Rename `ClaudeEvent` →
+   `AgentEvent`, add `provider` to the snapshot. Tests stay green, and Claude threads behave
+   as before.
+2. **Provider plugins in the contract.** Add the `agent-provider` capability, the `agent.*`
+   calls, `agent-emit`, `providers()`, `thread-provider()`, qualified model values, the
+   registry's leftover cleanup, and SDK helpers (`sdk::agent`).
+3. **`hal.claude`.** Port the protocol, spawning, probe, title, config folder and prompt-cache
+   setting into the plugin, and route Claude threads through it. Keep the native engine as a
+   fallback while the plugin fails to load. Remove it once `hal.claude` has run for a while.
+4. **`hal.codex`**: `codex app-server` over JSON-RPC.
+   - The model list comes from `model/list`.
+   - Threads map to `thread/start`, `thread/resume` and `thread/fork`.
+   - Messages map to `turn/start` and `turn/interrupt`.
+   - Approval requests become permission cards.
+   - Permission modes map onto approval policy and sandbox: Ask → `on-request` +
+     `workspace-write`; Accept edits → `on-failure` + `workspace-write`; Plan → `read-only`;
+     Full access → `never` + `danger-full-access`.
+   - The `hal` MCP server is passed through `-c mcp_servers.hal…`.
+5. **`hal.acp`**: one ACP client for Antigravity (`agy acp`) and Gemini CLI (`gemini --acp`).
+   - Uses `session/new` with `mcpServers`, `session/load`, `session/prompt`, `session/cancel`
+     and `session/request_permission`.
