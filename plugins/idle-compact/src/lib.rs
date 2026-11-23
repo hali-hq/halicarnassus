@@ -151,6 +151,13 @@ fn parse_tokens(typed: &str) -> Result<Option<u64>, std::num::ParseIntError> {
     digits.parse::<u64>().map(|n| (n > 0).then_some(n))
 }
 
+/// The slider faded while it's on "custom": the field sets the size, and the
+/// slider (parked at its end) says nothing about it. Hovering brings it
+/// partway back, as it still takes a press or a drag.
+fn dimmed_when(slider: El, custom: bool) -> El {
+    slider.when(custom, |d| d.opacity(0.35).hover(|s| s.opacity(0.7)))
+}
+
 /// Put the size in the field (empty: off).
 fn fill_input(min_tokens: Option<u64>) {
     host::set_input_text(INPUT, &min_tokens.map(|n| n.to_string()).unwrap_or_default());
@@ -279,6 +286,7 @@ impl IdleCompact {
     /// Settings › Claude, under Prompt cache (mounted there, so it sizes to
     /// its content).
     fn settings(&self, hl: Option<&str>) -> El {
+        let stop = stop_of(self.min_tokens, self.custom);
         // "Custom" while it's picked and the size is still a preset.
         let label = match self.min_tokens {
             n if self.custom && STOPS.contains(&n) => "Custom".to_owned(),
@@ -313,7 +321,7 @@ impl IdleCompact {
                     .flex_row()
                     .items_center()
                     .gap(12.)
-                    .child(div().flex_1().child(slider(SLIDER, stop_of(self.min_tokens, self.custom))))
+                    .child(div().flex_1().child(dimmed_when(slider(SLIDER, stop), stop == CUSTOM)))
                     .child(text(label).w(90.).flex_none().text_sm().text_color("text"))
                     .child(
                         div()

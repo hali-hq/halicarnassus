@@ -535,6 +535,7 @@ impl Settings {
         });
         let one_hour = host::prompt_cache_1h();
         let idle = host::idle_session_minutes();
+        let idle_at = idle_stop(idle, self.idle_custom);
         div()
             .size_full()
             .scroll_y()
@@ -602,7 +603,7 @@ impl Settings {
                     .flex_row()
                     .items_center()
                     .gap(12.)
-                    .child(div().flex_1().child(slider(IDLE_SLIDER, idle_stop(idle, self.idle_custom))))
+                    .child(div().flex_1().child(dimmed_when(slider(IDLE_SLIDER, idle_at), idle_at == IDLE_CUSTOM)))
                     .child(text(idle_label(idle, self.idle_custom)).w(90.).flex_none().text_sm().text_color("text"))
                     .child(number_field(text_input(IDLE_INPUT, "never").max_lines(1), "minutes")),
             )
@@ -793,6 +794,13 @@ fn idle_label(minutes: u32, custom: bool) -> String {
         None if minutes.is_multiple_of(60) && minutes > 60 => format!("{} hours", minutes / 60),
         None => format!("{minutes} minutes"),
     }
+}
+
+/// A slider faded while it's on "custom": the field sets the value, and the
+/// slider (parked at its end) says nothing about it. Hovering brings it
+/// partway back, as it still takes a press or a drag.
+fn dimmed_when(slider: El, custom: bool) -> El {
+    slider.when(custom, |d| d.opacity(0.35).hover(|s| s.opacity(0.7)))
 }
 
 /// Put the idle-session timeout in its field (empty: never).
