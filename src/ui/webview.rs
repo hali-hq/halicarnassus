@@ -17,7 +17,9 @@
 //! pane is active, and GPUI's ⌘-shortcuts still work: AppKit offers key
 //! equivalents to GPUI's view first. Plain keys go to the page. A click
 //! anywhere GPUI draws, or GPUI's focus moving to another view (⌘L, ⌘K…), hands
-//! the keyboard back to GPUI's view.
+//! the keyboard back to GPUI's view. A page that had it when something covered
+//! it (⌘K, Settings) gets it back once it's uncovered, if GPUI's focus went
+//! back to its view.
 //!
 //! WebKit calls back on the main thread, outside any GPUI context: callbacks
 //! only queue an [`Event`], which a task in the app handles (`init`).
@@ -316,6 +318,9 @@ struct Page {
     /// Covered in the last frame (see `end_frame`): its snapshot is drawn
     /// in its place.
     covered: bool,
+    /// It had the keyboard when it was covered: it gets it back when it's
+    /// uncovered, if GPUI's focus is back on its view by then.
+    regain_keyboard: bool,
 }
 
 impl Drop for Page {
@@ -562,6 +567,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         snapshot: None,
         snapshotting: false,
         covered: false,
+        regain_keyboard: false,
     };
     load(&page.web, url);
     PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
@@ -800,7 +806,8 @@ pub fn obstruct(bounds: Bounds<Pixels>) {
 /// After everything else is painted: show the pages drawn this frame where
 /// they were drawn, hide the rest, or hide them all when `covered`. A page
 /// under something `obstruct` named is hidden too. Also hands the keyboard
-/// back to GPUI when its focus moved off a page's view.
+/// back to GPUI when its focus moved off a page's view, and back to a page
+/// that had it before it was covered once it's uncovered.
 pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     let obstructions = OBSTRUCTIONS.take();
     let Some((container, gpui_view)) = super::backdrop::container(window) else {
@@ -809,6 +816,7 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     GPUI_VIEW.set(Some(gpui_view.clone()));
     let mut to_snapshot = Vec::new();
     let mut give_back = false;
+    let mut regain = None;
     let pending = PENDING_FOCUS.get();
     let height = container.bounds().size.height;
     PAGES.with_borrow_mut(|pages| {
@@ -831,14 +839,30 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
             if !covered {
                 page.snapshot = None;
             }
+            let view_focused = || {
+                page.view
+                    .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx))
+            };
             if has_keyboard(&page.web) && pending != Some(handle) {
+                // Covered, it loses the keyboard, and gets it back after.
+                page.regain_keyboard = covered;
                 // The keyboard stays with a shown page only while GPUI's
                 // focus is on the view that drew it.
-                let view_focused = page
-                    .view
-                    .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx));
-                if show.is_none() || !view_focused {
+                if show.is_none() || !view_focused() {
                     give_back = true;
+                }
+            } else if !covered && page.regain_keyboard {
+                // Uncovered: GPUI gives its view the keyboard back a frame
+                // or two after a modal closes (see `Root::return_keyboard`),
+                // and then so do we; not if its focus moved on to another
+                // view (⌘K opened something), or the page isn't shown. (In
+                // the first frame without it, the modal's view still counts
+                // as focused, and on screen.)
+                if show.is_some() && view_focused() {
+                    page.regain_keyboard = false;
+                    regain = Some(page.web.clone());
+                } else if show.is_none() || (!was_covered && focus_moved_off(page.view, cx)) {
+                    page.regain_keyboard = false;
                 }
             }
             if show == page.shown {
@@ -870,17 +894,39 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     if give_back && let Some(ns_window) = gpui_view.window() {
         ns_window.makeFirstResponder(Some(&gpui_view));
     }
+    // After the loop, so its holder is showing again.
+    if let Some(web) = regain
+        && let Some(ns_window) = web.window()
+    {
+        ns_window.makeFirstResponder(Some(&web));
+    }
     for (handle, web) in to_snapshot {
         snapshot(handle, &web);
     }
 }
 
+/// Whether GPUI's focus is on a view on screen other than `view`.
+fn focus_moved_off(view: Option<u64>, cx: &App) -> bool {
+    cx.try_global::<crate::plugins::screen::Screen>()
+        .is_some_and(|s| {
+            s.focused
+                .is_some_and(|f| Some(f) != view && s.views.iter().any(|v| v.id == f))
+        })
+}
+
 /// A press somewhere GPUI draws: the keyboard goes back to GPUI's view, if a
-/// page had it. (Presses on a page never reach GPUI.)
+/// page had it, and a page that was covered won't get it back. (Presses on
+/// a page never reach GPUI.)
 pub fn window_pressed(window: &Window) {
     let Some((_, gpui_view)) = super::backdrop::container(window) else {
         return;
     };
+    PAGES.with_borrow_mut(|pages| {
+        // (A press in a modal over it, Settings, doesn't count.)
+        for page in pages.values_mut().filter(|p| !p.covered) {
+            page.regain_keyboard = false;
+        }
+    });
     let page_has_it = PAGES.with_borrow(|pages| pages.values().any(|p| has_keyboard(&p.web)));
     if page_has_it && let Some(ns_window) = gpui_view.window() {
         PENDING_FOCUS.set(None);
