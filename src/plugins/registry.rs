@@ -1216,6 +1216,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::MoveProject(path, to) => state.update(cx, |s, cx| s.move_project(&path, to, cx)),
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
+            Effect::MoveThreadToFolder(id, folder) => {
+                if let Err(err) = state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx)) {
+                    eprintln!("[plugins] move-thread-to-folder: {err}");
+                }
+            }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
             Effect::Send {
                 thread,
@@ -1290,6 +1295,23 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                             .filter(|p| !images_only || crate::attachments::is_image(p))
                             .map(|p| p.display().to_string())
                             .collect(),
+                        _ => Vec::new(),
+                    };
+                    cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));
+                })
+                .detach();
+            }
+            Effect::PickFolder(token, prompt) => {
+                let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(prompt.into()),
+                });
+                let id = plugin_id.to_owned();
+                cx.spawn(async move |cx| {
+                    let picked: Vec<String> = match paths.await {
+                        Ok(Ok(Some(paths))) => paths.iter().map(|p| p.display().to_string()).collect(),
                         _ => Vec::new(),
                     };
                     cx.update(|cx| dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx));

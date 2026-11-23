@@ -556,7 +556,8 @@ interface types {
         input-paths(tuple<string, list<string>>),
         /// An input gained or lost focus: (input id, focused).
         input-focus(tuple<string, bool>),
-        /// The user picked files after `pick-files`: (token, paths). Empty if cancelled.
+        /// The user picked files after `pick-files`, or a folder after
+        /// `pick-folder`: (token, paths). Empty if cancelled.
         files-picked(tuple<string, list<string>>),
         /// One of your contributed commands ran (keybinding or palette).
         command(string),
@@ -1596,6 +1597,16 @@ interface host {
     /// Move a thread to position `to` in its project's `threads` (past the
     /// end: last). The order is saved.
     move-thread: func(id: string, to: u32);
+    /// Have a thread work in another folder (a full path) from now on, which
+    /// puts it in that folder's project (a worktree's is its repository's),
+    /// added if need be, at the top; within its own project it keeps its
+    /// place. The subthreads it started in its folder go with it. Its next
+    /// message resumes its conversation there. Needs "threads". Errors,
+    /// moving nothing, if the folder isn't one, or it (or one of those
+    /// subthreads) is busy: a turn, a background task, a message on its way
+    /// or a question for the user. Only Claude Code threads can move once
+    /// started. Applied right after your call returns.
+    move-thread-to-folder: func(id: string, folder: string) -> result<_, string>;
     /// Ask for a folder and start a thread in it.
     open-folder: func();
     /// Start a thread in a new git worktree called `name` of the repository
@@ -1667,6 +1678,9 @@ interface host {
     toggle-expanded: func(thread: string, item: u64);
     /// Show a file picker; the result arrives as `ui-event::files-picked(token, paths)`.
     pick-files: func(token: string, images-only: bool);
+    /// Show a folder picker titled `prompt` (the button's label); the folder
+    /// arrives as `ui-event::files-picked(token, [path])`, none if cancelled.
+    pick-folder: func(token: string, prompt: string);
     /// Copy a file into app storage as an attachment (images only).
     import-attachment: func(path: string) -> result<attachment, string>;
 

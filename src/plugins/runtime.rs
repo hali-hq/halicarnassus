@@ -46,6 +46,8 @@ pub enum Effect {
     MoveProject(PathBuf, usize),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
+    /// `move-thread-to-folder`: id, folder.
+    MoveThreadToFolder(String, PathBuf),
     OpenFolder,
     /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
@@ -84,6 +86,8 @@ pub enum Effect {
     },
     ToggleExpanded(String, u64),
     PickFiles(String, bool),
+    /// `pick-folder`: token, prompt.
+    PickFolder(String, String),
     InstallToolchain,
     RemoveToolchain,
     FocusInput(String),

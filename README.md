@@ -77,6 +77,10 @@ and watch the window update while you keep working.
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
+  A thread's project is its folder. Started one in the wrong place? Drag it onto another
+  project, or use *Move to project…* (its right-click menu, `m` in the list, or ⌘K, *Thread:
+  Move to another project…*) to pick a project or any folder. It must be idle, and its next
+  message resumes the conversation there.
   A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
   sets how many); the thread you're in, and any working or waiting for you, always show.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
