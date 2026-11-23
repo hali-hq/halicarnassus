@@ -118,7 +118,7 @@ impl Tasks {
         let shown = Place { checkout: place.main.clone(), main: place.main.clone() };
         // Also how we learn that file access isn't allowed (yet).
         match host::read_folder(&shown.tasks()) {
-            Err(err) if err.contains("Waiting for the user") || err.contains("declined") || err.contains("capability") => {
+            Err(err) if host::capability("read-files") != CapabilityState::Allowed => {
                 self.blocked = Some(err);
                 self.issues.clear();
                 self.offer_mentions();
@@ -1191,8 +1191,13 @@ impl Tasks {
     fn action(&mut self, a: &str) {
         self.run_action(a);
         // Asked for access mid-action: say so plainly, and retry when answered.
-        if self.notice.as_deref().is_some_and(|n| n.contains("Waiting for the user")) {
-            self.notice = Some("Allow Tasks to read and write files in the prompt; it carries on by itself.".into());
+        let waiting = || {
+            ["read-files", "write-files", "threads"]
+                .into_iter()
+                .any(|c| host::capability(c) == CapabilityState::Waiting)
+        };
+        if self.notice.is_some() && waiting() {
+            self.notice = Some("Allow Tasks access in the prompt; it carries on by itself.".into());
             self.retry = Some(a.to_owned());
         }
     }

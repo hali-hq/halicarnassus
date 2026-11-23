@@ -484,11 +484,11 @@ impl Files {
                     self.rows_dirty = true;
                 }
             }
-            Err(err) => {
-                if err.contains("Waiting for the user") {
-                    self.waiting = true;
-                } else if err.contains("declined") {
-                    self.declined = true;
+            Err(_) => {
+                match host::capability("read-files") {
+                    CapabilityState::Waiting | CapabilityState::Unasked => self.waiting = true,
+                    CapabilityState::Declined => self.declined = true,
+                    CapabilityState::Allowed | CapabilityState::Unavailable => {}
                 }
                 if self.listed {
                     self.listed = false;

@@ -435,12 +435,12 @@ impl Browser {
                 session::save(PAGES_KEY, &self.pages);
                 Some(handle)
             }
-            Err(err) if err.contains("Waiting for the user") => {
-                self.waiting = true;
-                None
-            }
             Err(err) => {
-                self.error = Some(err);
+                if matches!(host::capability("web"), CapabilityState::Waiting | CapabilityState::Unasked) {
+                    self.waiting = true;
+                } else {
+                    self.error = Some(err);
+                }
                 None
             }
         }

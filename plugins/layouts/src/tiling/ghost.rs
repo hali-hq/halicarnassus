@@ -341,11 +341,7 @@ impl Tiling {
                     Some(id) if shows.is_empty() => self.start_picking(id),
                     Some(id) => {
                         // Shown like any `open`: a thread becomes the active one.
-                        if let Some(thread) = shows.strip_prefix("thread:").filter(|t| !t.is_empty())
-                            && host::active_thread().as_deref() != Some(thread)
-                        {
-                            host::select_thread(thread);
-                        }
+                        select_thread_of(&shows);
                         focus_view_soon(id);
                     }
                     None => return false,

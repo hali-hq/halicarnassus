@@ -150,39 +150,84 @@ pub fn grantee_named(id: &str, cx: &App) -> Option<Grantee> {
     grantee_of(registry.named(id)?, registry)
 }
 
-/// Check `capability` for the calling plugin: its manifest must ask for it
-/// and the user must have allowed it. `doing` finishes "allow this plugin
-/// to …" in the errors. With `ask`, the first use puts the question to the
-/// user. Plugins match "Waiting for the user" in the error, so keep it.
-pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
+/// Where a capability stands for the calling plugin, before it's put
+/// into words: [`gate`] writes the errors, [`state`] answers
+/// `host.capability`.
+enum Standing {
+    Allowed,
+    /// The manifest doesn't ask for it.
+    Undeclared,
+    /// The app doesn't know where the plugin was loaded from.
+    NoSource,
+    Declined(Grantee),
+    /// Not answered yet (maybe not asked yet either).
+    Unanswered(Grantee),
+}
+
+fn standing(host: &HostState, capability: &str) -> Standing {
     if (capability == THREADS || capability == WEB)
         && let Some((origin, key)) = &host.source
         && trusted_builtin(&host.plugin_id, *origin, key, host.app())
     {
-        return Ok(());
+        return Standing::Allowed;
     }
     if !host.capabilities.iter().any(|c| c == capability) {
-        return Err(format!(
-            "This needs the \"{capability}\" capability: add `.capability(\"{capability}\")` to your manifest."
-        ));
+        return Standing::Undeclared;
     }
     if grant_all() {
-        return Ok(());
+        return Standing::Allowed;
     }
     let Some(grantee) = grantee_of_host(host) else {
-        return Err(format!(
-            "This plugin can't {doing}: the app doesn't know where it was loaded from."
-        ));
+        return Standing::NoSource;
     };
+    match is_allowed(&grantee, capability, host.app()) {
+        Some(true) => Standing::Allowed,
+        Some(false) => Standing::Declined(grantee),
+        None => Standing::Unanswered(grantee),
+    }
+}
+
+/// `host.capability`: where `capability` stands for the calling plugin,
+/// so it needn't read [`gate`]'s errors. Never asks.
+pub fn state(host: &HostState, capability: &str) -> t::CapabilityState {
+    match standing(host, capability) {
+        Standing::Allowed => t::CapabilityState::Allowed,
+        // Asked already, or by this very call (its effects run after it).
+        Standing::Unanswered(grantee)
+            if is_pending(&grantee, capability, host.app())
+                || host.effects.iter().any(|e| {
+                    matches!(e, Effect::RequestCapability(g, c) if *g == grantee && c == capability)
+                }) =>
+        {
+            t::CapabilityState::Waiting
+        }
+        Standing::Unanswered(_) => t::CapabilityState::Unasked,
+        Standing::Declined(_) => t::CapabilityState::Declined,
+        Standing::Undeclared | Standing::NoSource => t::CapabilityState::Unavailable,
+    }
+}
+
+/// Check `capability` for the calling plugin: its manifest must ask for it
+/// and the user must have allowed it. `doing` finishes "allow this plugin
+/// to …" in the errors. With `ask`, the first use puts the question to the
+/// user. Plugins built before `host.capability` match "Waiting for the
+/// user" and "declined" in the errors, so keep those words.
+pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> Result<(), String> {
     // Runs on every process and file call: work out the name for `hal
     // grant` only for the errors.
-    match is_allowed(&grantee, capability, host.app()) {
-        Some(true) => Ok(()),
-        Some(false) => Err(format!(
+    match standing(host, capability) {
+        Standing::Allowed => Ok(()),
+        Standing::Undeclared => Err(format!(
+            "This needs the \"{capability}\" capability: add `.capability(\"{capability}\")` to your manifest."
+        )),
+        Standing::NoSource => Err(format!(
+            "This plugin can't {doing}: the app doesn't know where it was loaded from."
+        )),
+        Standing::Declined(grantee) => Err(format!(
             "The user declined to let this plugin {doing}. They can allow it with `hal grant {} {capability}`.",
             name_for_hal(host, &grantee)
         )),
-        None => {
+        Standing::Unanswered(grantee) => {
             let name = name_for_hal(host, &grantee);
             if ask {
                 host.effects

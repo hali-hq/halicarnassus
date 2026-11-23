@@ -1,7 +1,14 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795395268,
+      "by": "Paulius Imbrasas",
+      "text": "Design agreed with the user and written into the description: metadata on the message, chips from the plugin's live mentionables, link clicks routed back to the markdown's plugin. Hover card split out as T-hb5c.",
+      "thread": "Is Task T-c2ti Still Relevant"
+    }
+  ],
   "created": 1795375115,
-  "description": "Plugins can now offer things to @-mention in the composer (`host.set-mentionables`; Tasks offers `@task:<id>`). In the composer they're chips that run the plugin's `open-method` on click, but in a sent message the bubble shows plain `@task:T-ab12`.\n\n**Why it's not done:** the conversation draws mentions as markdown links to an app reference, which the host opens. A task has no reference kind, and a click on a plugin mention needs to reach the plugin's open method. This is the same gap as T-lpc6 (plugin reference kinds a plugin handles).\n\n**Shape:** once a plugin can register a reference kind it handles (T-lpc6 part 1), the conversation resolves `@<kind>:<token>` through `host::mentionables` (label for the link text) and links it to that reference. Or, smaller: let the markdown renderer take a `call:<plugin>:<method>:<arg>` link.",
+  "description": "Plugins can offer things to @-mention in the composer (`host.set-mentionables`; Tasks offers `@task:<id>`). In the composer they're chips that run the plugin's `open-method` on click, but in a sent message the bubble shows plain `@task:T-ab12`.\n\n**Why:** the bubble is markdown the host draws, and the host opens its links itself (`registry::open_link`). It only accepts `thread:` and `file:` (`app_reference` in `src/ui/markdown.rs`), so a click on a plugin mention can't reach the plugin.\n\n## Design (decided with the user, 2026-11-22)\n\nThe host knows nothing about mentions or tasks. A mention source (`set-mentionables`) already is \"a reference kind a plugin handles\": its kind, its items and its `open-method`. Reuse it rather than building a new registry.\n\n1. **The message carries the metadata.** The composer already appends `<mention-context mention=… plugin=… title=…>` blocks, which the conversation hides from the bubble. Add the open method as an attribute, and write a short block with no body for plugin mentions that have no context, so every plugin mention is on the message. The conversation reads these blocks rather than looking mentions up, so old messages and a plugin that isn't loaded yet (right after launch) still render.\n2. **Chips use the plugin's live data.** Label, icon and status come from the plugin's current `mentionables` and update when it publishes again (a task marked done changes every chip for it). The stored metadata is the fallback. This needs optional `icon` and `status` fields on `mentionable` (additive).\n3. **Clicks go to the owning plugin.** Host, additive: a markdown node can handle its own links (e.g. an `on-link` option). A click on a link with a scheme the host doesn't know comes back to that plugin as a `ui-event` action with the URL. The conversation links plugin mentions as `mention:<kind>:<token>` and on click runs `call_plugin(plugin, open-method, [token])`. Useful to any plugin that draws markdown.\n\n**Rejected:**\n- Letting markdown take raw `call:<plugin>:<method>:<arg>` links. Any text Claude writes could then call any plugin method (archive or delete threads). With the design above a click can only run a declared `open-method`.\n- Plugins drawing the chip itself inside the text. Markdown is laid out as one wrapping text run, and plugin UI is boxes; putting boxes in wrapping text is real host layout work. Plugins control what the chip says and shows instead, and draw anything they like in a hover card (T-hb5c).\n- Looking mentions up at draw time only: a sent message is drawn once, so mentions would stay plain text if the plugin hadn't published yet.\n\n**Later:** a mention source could also declare a text pattern (`T-[a-z0-9]{4}`), and the conversation would turn matches in Claude's replies into the same `mention:` links. That's T-lpc6, on top of this.",
   "id": "T-f1jx",
   "labels": [
     "composer"
@@ -10,5 +17,5 @@
   "size": "m",
   "status": "todo",
   "title": "Plugin mentions (@task:…) show as chips in sent messages",
-  "updated": 1795375115
+  "updated": 1795395268
 }

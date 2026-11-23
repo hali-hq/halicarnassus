@@ -399,9 +399,13 @@ A plugin can run programs as the user, which the host owns for it. This is a cap
   spawns, the app asks the user whether it may run programs; the answer is saved for that
   plugin, by where it was loaded from (built-in, the user's folder, or a project, and its crate
   name), not by its id: copying another plugin's id doesn't copy its grants. A copy made with
-  `customize` keeps the built-in's answers. Until they answer, spawning fails with "Waiting for the user…", and every plugin
+  `customize` keeps the built-in's answers. Until they answer, spawning fails, and every plugin
   gets `HostEvent::PluginsChanged` when they do: retry then. If they declined, spawning keeps
   failing; tell the user they can run `{hal} grant <id>` (`{hal} revoke <id>` takes it back).
+  To tell these apart, ask `host::capability("process")` after a call fails: `Waiting` (the
+  user is being asked), `Unasked`, `Declined`, `Allowed` (the failure was something else) or
+  `Unavailable` (not in the manifest). Don't match the error's text. Every capability works
+  this way.
   Don't ask for it unless the plugin really runs programs.
 - `{sdk}/src/process.rs` has the helpers: `Spawn::new(["git", "status"]).cwd(dir).start("id")`,
   `Spawn::shell().pty(rows, cols)` for the login shell on a pseudo-terminal, `write`, `kill`,

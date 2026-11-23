@@ -10,6 +10,12 @@ pub(super) struct Ctx {
     /// drawn, not on every render.
     pub(super) recent: OnceCell<Vec<String>>,
     pub(super) active: OnceCell<Option<String>>,
+    /// Threads being worked on (`util::live_threads`), also fetched when a
+    /// picker is drawn.
+    pub(super) live: OnceCell<Vec<String>>,
+    /// What the panes show, in every workspace (see
+    /// [`Tiling::open_references`]).
+    pub(super) open: Vec<String>,
     pub(super) panes: usize,
     pub(super) focused: u32,
     /// The pane under the ghost's glass while choosing where it goes: the
@@ -40,6 +46,11 @@ impl Ctx {
 
     pub(super) fn active(&self) -> Option<&str> {
         self.active.get_or_init(active_ref).as_deref()
+    }
+
+    /// What a picker ranks by.
+    pub(super) fn ranking(&self) -> Ranking<'_> {
+        Ranking { recent: self.recent(), active: self.active(), live: self.live.get_or_init(live_now), open: &self.open }
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
@@ -76,6 +87,8 @@ impl Tiling {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
+            live: OnceCell::new(),
+            open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),
             ghost: None,

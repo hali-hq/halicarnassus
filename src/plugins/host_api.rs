@@ -788,6 +788,12 @@ impl Host for HostState {
         super::session_store::keys(&self.plugin_id)
     }
 
+    // ---- Capabilities (src/processes/grants.rs) ------------------------------------
+
+    fn capability(&mut self, name: String) -> t::CapabilityState {
+        crate::processes::grants::state(self, &name)
+    }
+
     // ---- Processes (src/processes) -------------------------------------------------
 
     fn process_spawn(&mut self, id: String, opts: t::SpawnOptions) -> Result<(), String> {

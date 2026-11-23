@@ -277,7 +277,7 @@ impl Changes {
                 Ok(())
             }
             Err(err) => {
-                if err.contains("Waiting for the user") {
+                if matches!(host::capability("process"), CapabilityState::Waiting | CapabilityState::Unasked) {
                     self.waiting = true;
                 }
                 Err(err)

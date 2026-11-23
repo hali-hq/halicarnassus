@@ -42,11 +42,7 @@ impl Tiling {
             self.start_picking(pane);
             return;
         }
-        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(show);
         focus_view_soon(pane);
     }
 

@@ -33,11 +33,7 @@ impl Tiling {
     /// An opened thread becomes the active one.
     pub fn open(&mut self, reference: &str, placement: Placement) -> bool {
         let changed = self.place(reference, placement);
-        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(reference);
         changed
     }
 
@@ -239,11 +235,7 @@ impl Tiling {
         self.menu = None;
         self.query = None;
         self.focus(pane);
-        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
-            && host::active_thread().as_deref() != Some(thread)
-        {
-            host::select_thread(thread);
-        }
+        select_thread_of(&show);
         // Give the keyboard to what it shows now, once it's mounted.
         focus_view_soon(pane);
         true
@@ -431,10 +423,17 @@ impl Tiling {
     /// and give it the keyboard, once it's drawn (its workspace was just
     /// switched to). Returns whether a pane shows it.
     pub fn reveal(&mut self, reference: &str) -> bool {
-        let Some(id) = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference)) else { return false };
-        self.focus(id);
+        let Some(id) = self.bring_forward(reference) else { return false };
         focus_view_soon(id);
         true
+    }
+
+    /// Focus the pane showing `reference`, bringing its tab to the front.
+    /// Returns the pane, if one shows it.
+    pub(super) fn bring_forward(&mut self, reference: &str) -> Option<u32> {
+        let id = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference))?;
+        self.focus(id);
+        Some(id)
     }
 
     /// The workspace was tagged with a project: if the pane commands act on
