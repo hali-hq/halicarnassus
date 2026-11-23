@@ -1,0 +1,243 @@
+[
+  {
+    "type": "initialized",
+    "models": [
+      {
+        "value": "m",
+        "display_name": "M",
+        "description": "d",
+        "effort_levels": [
+          "low"
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "name": "c",
+        "description": "d",
+        "argument_hint": "a"
+      }
+    ],
+    "version": "1"
+  },
+  {
+    "type": "compacted",
+    "trigger": "manual",
+    "pre_tokens": 10,
+    "post_tokens": null
+  },
+  {
+    "type": "session_info",
+    "session_id": "s",
+    "cwd": "/p",
+    "model": null,
+    "permission_mode": "FullAccess",
+    "skills": [
+      "k"
+    ]
+  },
+  {
+    "type": "skills",
+    "names": [
+      "k"
+    ]
+  },
+  {
+    "type": "message_start",
+    "message_id": "m1"
+  },
+  {
+    "type": "block_start",
+    "index": 0,
+    "kind": {
+      "type": "text"
+    }
+  },
+  {
+    "type": "block_start",
+    "index": 1,
+    "kind": {
+      "type": "tool_use",
+      "id": "t",
+      "name": "Bash"
+    }
+  },
+  {
+    "type": "block_delta",
+    "index": 0,
+    "delta": {
+      "type": "text",
+      "text": "hi"
+    }
+  },
+  {
+    "type": "block_delta",
+    "index": 1,
+    "delta": {
+      "type": "input_json",
+      "text": "{"
+    }
+  },
+  {
+    "type": "block_stop",
+    "index": 0
+  },
+  {
+    "type": "assistant",
+    "message_id": "m1",
+    "parent_tool_use_id": null,
+    "blocks": [
+      {
+        "type": "text",
+        "text": "hi"
+      },
+      {
+        "type": "thinking",
+        "text": "hm"
+      },
+      {
+        "type": "tool_use",
+        "id": "t",
+        "name": "Bash",
+        "input": {
+          "command": "ls"
+        }
+      }
+    ],
+    "cache": {
+      "read": 1,
+      "written_5m": 2,
+      "written_1h": 3
+    }
+  },
+  {
+    "type": "user_echo",
+    "text": "hello"
+  },
+  {
+    "type": "peer_message",
+    "pid": 7,
+    "from": "uds:x",
+    "name": null,
+    "body": "b",
+    "handback": [
+      "a",
+      "r"
+    ]
+  },
+  {
+    "type": "tool_results",
+    "parent_tool_use_id": "p",
+    "results": [
+      {
+        "tool_use_id": "t",
+        "content": "out",
+        "is_error": true
+      }
+    ]
+  },
+  {
+    "type": "permission_request",
+    "request_id": "r",
+    "tool_name": "Bash",
+    "input": {
+      "command": "ls"
+    },
+    "description": "List",
+    "tool_use_id": "t",
+    "suggestions": []
+  },
+  {
+    "type": "permission_withdrawn",
+    "request_id": "r"
+  },
+  {
+    "type": "context_usage_unsupported"
+  },
+  {
+    "type": "command_failed",
+    "command": "set_model",
+    "error": "no"
+  },
+  {
+    "type": "context_usage",
+    "categories": [
+      {
+        "id": "messages",
+        "name": "Messages",
+        "tokens": 5,
+        "kind": "Buffer"
+      }
+    ],
+    "message_parts": [
+      [
+        "Tool calls",
+        4
+      ]
+    ],
+    "total_tokens": 5,
+    "max_tokens": 100,
+    "auto_compact_at": 90
+  },
+  {
+    "type": "task",
+    "task": "started",
+    "id": "b",
+    "tool_use_id": "t",
+    "description": "d",
+    "kind": "local_bash",
+    "background": true
+  },
+  {
+    "type": "task",
+    "task": "background",
+    "tasks": [
+      {
+        "id": "b",
+        "kind": "local_bash",
+        "description": "d"
+      }
+    ]
+  },
+  {
+    "type": "task",
+    "task": "status",
+    "id": "b",
+    "status": "killed"
+  },
+  {
+    "type": "task",
+    "task": "ended",
+    "id": "b",
+    "tool_use_id": null,
+    "status": "completed",
+    "output_file": "/o",
+    "summary": null
+  },
+  {
+    "type": "task",
+    "task": "progress",
+    "id": "b",
+    "tool_use_id": null,
+    "tokens": 3,
+    "tool_uses": 1,
+    "last_tool": "Read"
+  },
+  {
+    "type": "result",
+    "is_error": false,
+    "subtype": "success",
+    "result": "done",
+    "cost_usd": 0.25,
+    "duration_ms": 1200,
+    "output_tokens": 9
+  },
+  {
+    "type": "stderr",
+    "line": "warn"
+  },
+  {
+    "type": "exited",
+    "code": 1
+  }
+]

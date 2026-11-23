@@ -10,6 +10,8 @@
 //! The JSON form is a contract: add variants and optional fields, but don't
 //! rename or remove any (see the round-trip tests below).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -347,6 +349,7 @@ pub enum AgentCommand {
     StopTask {
         task_id: String,
     },
+    /// One of the provider's model values, or `default`: its default.
     SetModel {
         model: String,
     },
@@ -369,6 +372,71 @@ pub enum AgentCommand {
     Deny {
         request: PermissionRequest,
     },
+}
+
+/// What a provider plugin says about itself (`agent-provide`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderInfo {
+    /// What to call it, e.g. `Codex`.
+    pub name: String,
+    /// Its agent CLI is installed and ready (logged in, …).
+    pub available: bool,
+    /// Why it isn't available, or anything else the user should know.
+    pub note: String,
+    /// The models it offers, with its own (unqualified) values.
+    pub models: Vec<ModelInfo>,
+}
+
+/// How a provider plugin is asked to start a thread's agent (`agent.start`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StartRequest {
+    pub cwd: String,
+    /// One of the provider's model values (`None`: its default).
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
+    /// Resume this session ([`AgentEvent::SessionInfo`]'s `session_id`).
+    #[serde(default)]
+    pub resume: Option<String>,
+    /// With `resume`: start a new session from that one's history.
+    #[serde(default)]
+    pub fork_session: bool,
+    /// Add this to the agent's system prompt (or its first message).
+    #[serde(default)]
+    pub append_system_prompt: Option<String>,
+    /// Environment for the agent's process.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub hal: HalTools,
+}
+
+/// The app's own tools, for a provider to hand its agent as it can.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HalTools {
+    /// The thread the agent works for.
+    pub thread: String,
+    /// The `hal` MCP server, which lets the agent drive the app.
+    pub mcp: McpServer,
+    /// The thread's permission rules, in Claude Code's rule syntax.
+    #[serde(default)]
+    pub rules: crate::thread::PermissionRules,
+    /// A Claude Code plugin folder with the app's skills, if there is one.
+    #[serde(default)]
+    pub skills_dir: Option<String>,
+}
+
+/// An MCP server run over stdio.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// A text block of a user message ([`AgentCommand::Send`]).
@@ -562,6 +630,309 @@ mod tests {
             },
             json!({"type": "set_mode", "mode": "Plan"}),
         );
+    }
+
+    #[test]
+    fn start_requests_have_a_stable_json_form() {
+        round_trip(
+            StartRequest {
+                cwd: "/p".into(),
+                model: Some("gpt-5.5".into()),
+                effort: None,
+                permission_mode: PermissionMode::Ask,
+                resume: None,
+                fork_session: false,
+                append_system_prompt: Some("hi".into()),
+                env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
+                hal: HalTools {
+                    thread: "t".into(),
+                    mcp: McpServer {
+                        name: "hal".into(),
+                        command: "/bin/hal".into(),
+                        args: vec!["mcp".into()],
+                        env: BTreeMap::new(),
+                    },
+                    rules: crate::thread::PermissionRules::default(),
+                    skills_dir: None,
+                },
+            },
+            json!({"cwd": "/p", "model": "gpt-5.5", "effort": null, "permission_mode": "Ask", "resume": null,
+                "fork_session": false, "append_system_prompt": "hi", "env": {"HAL_THREAD": "t"},
+                "hal": {"thread": "t", "mcp": {"name": "hal", "command": "/bin/hal", "args": ["mcp"], "env": {}},
+                    "rules": {}, "skills_dir": null}}),
+        );
+        let info: ProviderInfo = serde_json::from_value(json!({"name": "Codex", "available": true,
+            "models": [{"value": "gpt-5.5", "display_name": "GPT-5.5"}]}))
+        .unwrap();
+        assert_eq!(info.models[0].display_name, "GPT-5.5");
+        assert!(info.note.is_empty());
+    }
+
+    /// One of every event, as the SDK's test (`plugins/sdk/src/agent.rs`)
+    /// builds them: both must match `plugins/sdk/tests/agent-events.json`.
+    fn every_event() -> Vec<AgentEvent> {
+        let request = PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "ls"}),
+            description: Some("List".into()),
+            tool_use_id: Some("t".into()),
+            suggestions: vec![],
+        };
+        vec![
+            AgentEvent::Initialized {
+                models: vec![ModelInfo {
+                    value: "m".into(),
+                    display_name: "M".into(),
+                    description: "d".into(),
+                    effort_levels: vec!["low".into()],
+                }],
+                commands: vec![CommandInfo {
+                    name: "c".into(),
+                    description: "d".into(),
+                    argument_hint: "a".into(),
+                }],
+                version: Some("1".into()),
+            },
+            AgentEvent::Compacted {
+                trigger: Some("manual".into()),
+                pre_tokens: Some(10),
+                post_tokens: None,
+            },
+            AgentEvent::SessionInfo {
+                session_id: "s".into(),
+                cwd: Some("/p".into()),
+                model: None,
+                permission_mode: Some(PermissionMode::FullAccess),
+                skills: vec!["k".into()],
+            },
+            AgentEvent::Skills {
+                names: vec!["k".into()],
+            },
+            AgentEvent::MessageStart {
+                message_id: "m1".into(),
+            },
+            AgentEvent::BlockStart {
+                index: 0,
+                kind: BlockKind::Text,
+            },
+            AgentEvent::BlockStart {
+                index: 1,
+                kind: BlockKind::ToolUse {
+                    id: "t".into(),
+                    name: "Bash".into(),
+                },
+            },
+            AgentEvent::BlockDelta {
+                index: 0,
+                delta: Delta::Text("hi".into()),
+            },
+            AgentEvent::BlockDelta {
+                index: 1,
+                delta: Delta::InputJson("{".into()),
+            },
+            AgentEvent::BlockStop { index: 0 },
+            AgentEvent::Assistant {
+                message_id: "m1".into(),
+                parent_tool_use_id: None,
+                blocks: vec![
+                    ContentBlock::Text { text: "hi".into() },
+                    ContentBlock::Thinking { text: "hm".into() },
+                    ContentBlock::ToolUse {
+                        id: "t".into(),
+                        name: "Bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
+                ],
+                cache: Some(CacheUsage {
+                    read: 1,
+                    written_5m: 2,
+                    written_1h: 3,
+                }),
+            },
+            AgentEvent::UserEcho {
+                text: "hello".into(),
+            },
+            AgentEvent::PeerMessage(PeerMessage {
+                pid: Some(7),
+                from: "uds:x".into(),
+                name: None,
+                body: "b".into(),
+                handback: Some(("a".into(), "r".into())),
+            }),
+            AgentEvent::ToolResults {
+                parent_tool_use_id: Some("p".into()),
+                results: vec![ToolResult {
+                    tool_use_id: "t".into(),
+                    content: "out".into(),
+                    is_error: true,
+                }],
+            },
+            AgentEvent::PermissionRequest(request),
+            AgentEvent::PermissionWithdrawn {
+                request_id: "r".into(),
+            },
+            AgentEvent::ContextUsageUnsupported,
+            AgentEvent::CommandFailed {
+                command: "set_model".into(),
+                error: "no".into(),
+            },
+            AgentEvent::ContextUsage(ContextUsage {
+                categories: vec![ContextCategory {
+                    id: "messages".into(),
+                    name: "Messages".into(),
+                    tokens: 5,
+                    kind: ContextKind::Buffer,
+                }],
+                message_parts: vec![("Tool calls".into(), 4)],
+                total_tokens: 5,
+                max_tokens: 100,
+                auto_compact_at: Some(90),
+            }),
+            AgentEvent::Task(TaskEvent::Started {
+                id: "b".into(),
+                tool_use_id: Some("t".into()),
+                description: "d".into(),
+                kind: "local_bash".into(),
+                background: true,
+            }),
+            AgentEvent::Task(TaskEvent::Background {
+                tasks: vec![TaskBrief {
+                    id: "b".into(),
+                    kind: "local_bash".into(),
+                    description: "d".into(),
+                }],
+            }),
+            AgentEvent::Task(TaskEvent::Status {
+                id: "b".into(),
+                status: "killed".into(),
+            }),
+            AgentEvent::Task(TaskEvent::Ended {
+                id: "b".into(),
+                tool_use_id: None,
+                status: "completed".into(),
+                output_file: Some("/o".into()),
+                summary: None,
+            }),
+            AgentEvent::Task(TaskEvent::Progress {
+                id: "b".into(),
+                tool_use_id: None,
+                tokens: Some(3),
+                tool_uses: Some(1),
+                last_tool: Some("Read".into()),
+            }),
+            AgentEvent::Result(TurnResult {
+                is_error: false,
+                subtype: "success".into(),
+                result: Some("done".into()),
+                cost_usd: Some(0.25),
+                duration_ms: Some(1200),
+                output_tokens: Some(9),
+            }),
+            AgentEvent::Stderr {
+                line: "warn".into(),
+            },
+            AgentEvent::Exited { code: Some(1) },
+        ]
+    }
+
+    fn every_command() -> Vec<AgentCommand> {
+        let request = PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "AskUserQuestion".into(),
+            input: json!({}),
+            description: None,
+            tool_use_id: None,
+            suggestions: vec![json!({"type": "addRules"})],
+        };
+        vec![
+            AgentCommand::Send {
+                content: vec![text_block("hi")],
+            },
+            AgentCommand::Interrupt,
+            AgentCommand::StopTask {
+                task_id: "b".into(),
+            },
+            AgentCommand::SetModel { model: "m".into() },
+            AgentCommand::SetEffort { effort: None },
+            AgentCommand::SetMode {
+                mode: PermissionMode::AcceptEdits,
+            },
+            AgentCommand::ContextUsage,
+            AgentCommand::Allow {
+                request: request.clone(),
+                input: Some(json!({"answers": {}})),
+                remember: true,
+            },
+            AgentCommand::Deny { request },
+        ]
+    }
+
+    fn start_request() -> StartRequest {
+        StartRequest {
+            cwd: "/p".into(),
+            model: Some("m".into()),
+            effort: Some("high".into()),
+            permission_mode: PermissionMode::Ask,
+            resume: Some("s".into()),
+            fork_session: true,
+            append_system_prompt: Some("hi".into()),
+            env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
+            hal: HalTools {
+                thread: "t".into(),
+                mcp: McpServer {
+                    name: "hal".into(),
+                    command: "/bin/hal".into(),
+                    args: vec!["mcp".into()],
+                    env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
+                },
+                rules: crate::thread::PermissionRules {
+                    deny: vec!["Bash(rm:*)".into()],
+                    ..Default::default()
+                },
+                skills_dir: Some("/skills".into()),
+            },
+        }
+    }
+
+    /// The JSON the SDK's tests check themselves against
+    /// (`plugins/sdk/tests/agent-*.json`). `HAL_WRITE_FIXTURES=1` rewrites
+    /// them after a deliberate change.
+    #[test]
+    fn the_sdk_fixtures_match() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/sdk/tests");
+        let fixtures = [
+            (
+                "agent-events.json",
+                serde_json::to_value(every_event()).unwrap(),
+            ),
+            (
+                "agent-commands.json",
+                serde_json::to_value(every_command()).unwrap(),
+            ),
+            (
+                "agent-start.json",
+                serde_json::to_value(start_request()).unwrap(),
+            ),
+        ];
+        for (name, value) in fixtures {
+            let path = dir.join(name);
+            if std::env::var_os("HAL_WRITE_FIXTURES").is_some() {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n")
+                    .unwrap();
+                continue;
+            }
+            let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                value, on_disk,
+                "{name} differs: run with HAL_WRITE_FIXTURES=1 if that's on purpose"
+            );
+        }
+        // And the host reads its own events back.
+        let back: Vec<AgentEvent> =
+            serde_json::from_value(serde_json::to_value(every_event()).unwrap()).unwrap();
+        assert_eq!(back, every_event());
     }
 
     /// Fields a provider leaves out take their defaults.

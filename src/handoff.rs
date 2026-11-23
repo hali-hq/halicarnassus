@@ -243,8 +243,12 @@ pub fn discard_unclaimed_threads() {
     let Some(threads) = take(|h| std::mem::take(&mut h.threads)) else { return };
     for thread in threads {
         eprintln!("[handoff] no transcript for thread {}; ending its process", thread.id);
-        // SAFETY: plain syscall; it's our own child.
-        unsafe { libc::kill(thread.session.pid, libc::SIGTERM) };
+        // A plugin's session ends when the plugin is told it's done; nothing
+        // here holds it.
+        if let Some(session) = &thread.session {
+            // SAFETY: plain syscall; it's our own child.
+            unsafe { libc::kill(session.pid, libc::SIGTERM) };
+        }
     }
 }
 
@@ -444,8 +448,8 @@ fn hand_over_and_exec(
 
     // Still here: the exec failed. Take the descriptors back.
     let _ = std::fs::remove_dir_all(&dir);
-    for thread in &handoff.threads {
-        let fds = thread.session.fds;
+    for thread in handoff.threads.iter().filter_map(|t| t.session.as_ref()) {
+        let fds = thread.fds;
         for fd in [fds.stdin, fds.stdout, fds.stderr] {
             crate::claude::session::set_cloexec(fd, true);
         }

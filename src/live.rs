@@ -1,8 +1,9 @@
-//! The `claude` processes this app is running, listed on disk so the next
-//! launch can end any that a previous run left behind.
+//! The agent processes this app is running (`claude` sessions, and processes
+//! plugins start, such as a provider plugin's agent CLI), listed on disk so
+//! the next launch can end any that a previous run left behind.
 //!
 //! A session's process is the app's child, killed when its `ClaudeSession`
-//! drops. Quitting drops nothing, and a crash or `kill -9` runs no code at all.
+//! drops (a plugin's, by `crate::processes`). Quitting drops nothing, and a crash or `kill -9` runs no code at all.
 //! Left alone, the process is reparented to launchd and carries on mid-turn
 //! while the next launch `--resume`s the same session in a second process, both
 //! editing the same files. So:
@@ -35,6 +36,9 @@ struct Entry {
     /// build and the installed one), and each rewrites only its own entries.
     /// A restart in place keeps the app's pid.
     app: i32,
+    /// It leads its own process group (a plugin's process): signal the group.
+    #[serde(default)]
+    group: bool,
 }
 
 /// What the system says about a pid now.
@@ -95,6 +99,11 @@ fn merge(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>, me: i32) -> V
 /// Write this app's entries, keeping other apps' from `on_disk`. Called with
 /// the lock held, so this app's writes land in order.
 fn save(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>) {
+    // Tests spawn processes (`crate::processes`) but aren't the app: keep
+    // them out of the real data folder's list.
+    if cfg!(test) {
+        return;
+    }
     let entries = merge(mine, on_disk, app_pid());
     let path = file();
     if entries.is_empty() && !path.exists() {
@@ -114,13 +123,22 @@ fn save(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>) {
 
 /// List a session's process (just spawned, or adopted after a restart).
 pub fn register(pid: i32) {
+    list(pid, false);
+}
+
+/// List a process that leads its own process group (a plugin's process).
+pub fn register_group(pid: i32) {
+    list(pid, true);
+}
+
+fn list(pid: i32, group: bool) {
     let Some(state) = proc_state(pid) else {
         // Already gone: nothing to end later.
         return;
     };
     let mut live = live();
     live.retain(|e| e.pid != pid);
-    live.push(Entry { pid, started_us: state.started_us, app: app_pid() });
+    live.push(Entry { pid, started_us: state.started_us, app: app_pid(), group });
     save(&live, load());
 }
 
@@ -138,27 +156,37 @@ pub fn unregister(pid: i32) {
 /// End every session (the app is quitting): `SIGTERM`, then `SIGKILL` for any
 /// still running after `grace`. Blocks for at most `grace`.
 pub fn stop_all(grace: Duration) {
-    let pids: Vec<i32> = live().iter().map(|e| e.pid).collect();
-    if pids.is_empty() {
+    let entries: Vec<Entry> = live().clone();
+    if entries.is_empty() {
         return;
     }
+    let listed = |e: &Entry| entries.iter().any(|x| x.pid == e.pid);
     // Listed pids are our children, unlisted by their reader thread right
     // after it reaps them. A pid reaped a moment ago may still be listed, but
     // the system would have to give it to a new process within that moment
     // for a signal to go astray (the same window `ChildHandle::kill` has).
-    for &pid in &pids {
-        // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+    for entry in &entries {
+        signal(entry, libc::SIGTERM);
     }
     // Each session's reader thread reaps its process and unlists it.
-    wait_while(grace, || live().iter().any(|e| pids.contains(&e.pid)));
+    wait_while(grace, || live().iter().any(listed));
     // Not waited for: the app is about to exit, and the next launch drops
     // entries for processes that are gone.
     let live = live();
-    for entry in live.iter().filter(|e| pids.contains(&e.pid)) {
-        eprintln!("[sessions] claude (pid {}) didn't stop in time; killing it", entry.pid);
+    for entry in live.iter().filter(|e| listed(e)) {
+        eprintln!("[sessions] process {} didn't stop in time; killing it", entry.pid);
+        signal(entry, libc::SIGKILL);
+    }
+}
+
+/// Signal a listed process, or its whole group if it leads one.
+fn signal(entry: &Entry, signal: i32) {
+    if entry.group {
         // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::kill(entry.pid, libc::SIGKILL) };
+        unsafe { libc::killpg(entry.pid, signal) };
+    } else {
+        // SAFETY: plain syscall, no memory involved.
+        unsafe { libc::kill(entry.pid, signal) };
     }
 }
 
@@ -173,16 +201,14 @@ pub fn stop_leftovers() {
     // `is_leftover` checked each is the process we listed (same start time) and
     // that its app is gone (launchd adopted it), just before signalling.
     for entry in &leftovers {
-        eprintln!("[sessions] ending claude (pid {}) left running by an earlier launch", entry.pid);
-        // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::kill(entry.pid, libc::SIGTERM) };
+        eprintln!("[sessions] ending process {} left running by an earlier launch", entry.pid);
+        signal(entry, libc::SIGTERM);
     }
     // Not our children, so there's no waiting on them: watch for them to go.
     wait_while(LEFTOVER_GRACE, || leftovers.iter().any(|e| running(&e)));
     for entry in leftovers.iter().filter(running) {
-        eprintln!("[sessions] claude (pid {}) ignored SIGTERM; killing it", entry.pid);
-        // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::kill(entry.pid, libc::SIGKILL) };
+        eprintln!("[sessions] process {} ignored SIGTERM; killing it", entry.pid);
+        signal(entry, libc::SIGKILL);
     }
     // Give launchd a moment to reap them, so the list below drops them.
     wait_while(Duration::from_millis(500), || leftovers.iter().any(|e| running(&e)));
@@ -235,7 +261,7 @@ fn proc_state(_pid: i32) -> Option<ProcState> {
 mod tests {
     use super::*;
 
-    const ENTRY: Entry = Entry { pid: 4242, started_us: 1_000, app: 99 };
+    const ENTRY: Entry = Entry { pid: 4242, started_us: 1_000, app: 99, group: false };
 
     fn state(ppid: u32, started_us: u64) -> Option<ProcState> {
         Some(ProcState { ppid, started_us, zombie: false })
@@ -257,9 +283,9 @@ mod tests {
 
     #[test]
     fn merge_keeps_other_apps_and_replaces_ours() {
-        let ours_old = Entry { pid: 10, started_us: 1, app: 1 };
-        let theirs = Entry { pid: 20, started_us: 2, app: 2 };
-        let ours_new = Entry { pid: 30, started_us: 3, app: 1 };
+        let ours_old = Entry { pid: 10, started_us: 1, app: 1, group: false };
+        let theirs = Entry { pid: 20, started_us: 2, app: 2, group: false };
+        let ours_new = Entry { pid: 30, started_us: 3, app: 1, group: false };
         assert_eq!(merge(&[ours_new], [ours_old, theirs], 1), vec![theirs, ours_new]);
         assert_eq!(merge(&[], [ours_old, theirs], 1), vec![theirs]);
     }
@@ -282,7 +308,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
         let pid = i32::try_from(child.id()).expect("pid fits");
         let started_us = proc_state(pid).expect("child").started_us;
-        let entry = Entry { pid, started_us, app: app_pid() };
+        let entry = Entry { pid, started_us, app: app_pid(), group: false };
         // Our child, not launchd's: an app (this test) still holds it.
         assert!(!is_leftover(&entry, proc_state(pid)));
         child.kill().ok();

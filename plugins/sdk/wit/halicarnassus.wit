@@ -741,6 +741,8 @@ interface types {
         /// and "threads" (drive Claude threads:
         /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
         /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
+        /// "agent-provider" says the plugin runs threads on an agent CLI
+        /// (`agent-provide`, `agent-emit`); it needs no approval.
         /// Built-ins (and your copies of them) don't need to be approved
         /// for "threads" or "web".
         capabilities: list<string>,
@@ -1117,6 +1119,20 @@ interface types {
         effort-levels: list<string>,
     }
 
+    /// An agent provider: something threads can run on. Claude Code, and
+    /// every plugin with the `agent-provider` capability that said what it
+    /// offers (`agent-provide`).
+    record provider-info {
+        /// The plugin's id (`hal.claude` for Claude Code). Its models' values
+        /// in `models` are `<id>:<model>`, except Claude Code's.
+        id: string,
+        name: string,
+        /// Its agent CLI is installed and ready.
+        available: bool,
+        /// Why it isn't, or anything else to tell the user; empty if nothing.
+        note: string,
+    }
+
     record slash-command {
         name: string,
         description: string,
@@ -1490,7 +1506,7 @@ interface types {
 
 interface host {
     use types.{
-        attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info,
+        attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
         thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
         settings-section, settings-item, keybinding,
@@ -1529,7 +1545,15 @@ interface host {
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
     /// on a `/compact` once it's done (the context's size before and after).
     item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
+    /// Every provider's models: Claude Code's, then each provider plugin's
+    /// with values qualified as `<provider>:<model>`. Picking one for a new
+    /// thread makes it run on that provider; a thread that has started keeps
+    /// its provider.
     models: func() -> list<model-info>;
+    /// Claude Code first, then the provider plugins.
+    providers: func() -> list<provider-info>;
+    /// The provider a thread runs on (`hal.claude`: Claude Code).
+    thread-provider: func(thread: string) -> option<string>;
     cli-version: func() -> option<string>;
     slash-commands: func(cwd: string) -> list<slash-command>;
     /// The slash commands that are skills (user, project, plugin and bundled
@@ -1976,6 +2000,26 @@ interface host {
     process-kill: func(id: string, signal: option<s32>);
     /// Drop an exited process and its buffered output, freeing the id.
     process-forget: func(id: string);
+
+    // ---- Agent providers (needs the "agent-provider" capability) ---------------
+    // A provider runs threads on an agent CLI (see `sdk::agent`). The host
+    // drives it through `call`:
+    //   `agent.start [session, start-request]`  start an agent for a thread;
+    //   `agent.command [session, command]`      a command for it (JSON);
+    //   `agent.stop [session]`                  the thread is done with it.
+    // Answer each at once (start the work, don't wait for it): what comes of
+    // it goes back as events. Keep what you know about a session (its
+    // process, how far you've read) in your session store: it outlives your
+    // crashes and the app's restarts in place, and so do your processes.
+
+    /// Say what you provide, as JSON: `{"name", "available", "note",
+    /// "models": [{"value", "display_name", "description", "effort_levels"}]}`.
+    /// Call it again whenever that changes.
+    agent-provide: func(info: string) -> result<_, string>;
+    /// Events for one of your sessions: a JSON array of agent events. Events
+    /// for a session the app hasn't taken back yet after a restart wait for
+    /// it; those for one it has stopped (`agent.stop`) are refused.
+    agent-emit: func(session: string, events: string) -> result<_, string>;
 
     // ---- Resource usage (a task manager) ------------------------------------------
     use types.{usage-sample};

@@ -15,7 +15,7 @@ use super::{
 use crate::{
     app_state,
     attachments::{self, Attachment},
-    agent::{ContextKind, PermissionMode},
+    agent::{self, ContextKind, PermissionMode},
     git,
     project,
     thread::{
@@ -25,6 +25,22 @@ use crate::{
 };
 
 impl t::Host for HostState {}
+
+impl HostState {
+    /// The calling plugin declared the `agent-provider` capability. It needs
+    /// no approval: what a provider can do to the system, it does through
+    /// processes, which do.
+    fn is_provider(&self) -> Result<(), String> {
+        if self.capabilities.iter().any(|c| c == agent::plugins::CAPABILITY) {
+            Ok(())
+        } else {
+            Err(format!(
+                "This needs the \"{0}\" capability: add `.capability(\"{0}\")` to your manifest.",
+                agent::plugins::CAPABILITY
+            ))
+        }
+    }
+}
 
 impl Host for HostState {
     fn log(&mut self, message: String) {
@@ -186,19 +202,55 @@ impl Host for HostState {
 
     fn models(&mut self) -> Vec<t::ModelInfo> {
         let cx = self.app();
-        cx.try_global::<ModelCatalog>()
-            .map(|c| {
-                c.models
-                    .iter()
-                    .map(|m| t::ModelInfo {
-                        value: m.value.clone(),
-                        display_name: m.display_name.clone(),
-                        description: m.description.clone(),
-                        effort_levels: m.effort_levels.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let model = |m: &agent::ModelInfo, value: String| t::ModelInfo {
+            value,
+            display_name: m.display_name.clone(),
+            description: m.description.clone(),
+            effort_levels: m.effort_levels.clone(),
+        };
+        let claude = cx.try_global::<ModelCatalog>().into_iter().flat_map(|c| &c.models);
+        let mut models: Vec<t::ModelInfo> = claude.map(|m| model(m, m.value.clone())).collect();
+        // Other providers' models, qualified so a pick says whose it is.
+        for (id, info) in agent::plugins::providers(cx).iter().filter(|(_, info)| info.available) {
+            models.extend(info.models.iter().map(|m| model(m, format!("{id}:{}", m.value))));
+        }
+        models
+    }
+
+    fn providers(&mut self) -> Vec<t::ProviderInfo> {
+        let cx = self.app();
+        let claude = t::ProviderInfo {
+            id: agent::CLAUDE.into(),
+            name: "Claude Code".into(),
+            available: crate::claude::session::find_claude_binary().is_some(),
+            note: String::new(),
+        };
+        std::iter::once(claude)
+            .chain(agent::plugins::providers(cx).into_iter().map(|(id, info)| t::ProviderInfo {
+                id,
+                name: info.name,
+                available: info.available,
+                note: info.note,
+            }))
+            .collect()
+    }
+
+    fn thread_provider(&mut self, thread: String) -> Option<String> {
+        let cx = self.app();
+        let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        Some(agent::session::provider_or_default(thread.read(cx).provider.as_deref()).to_owned())
+    }
+
+    fn agent_provide(&mut self, info: String) -> Result<(), String> {
+        self.is_provider()?;
+        agent::plugins::provide(&self.plugin_id, &info)?;
+        self.effects.push(Effect::ProvidersChanged);
+        Ok(())
+    }
+
+    fn agent_emit(&mut self, session: String, events: String) -> Result<(), String> {
+        self.is_provider()?;
+        agent::plugins::emit(&self.plugin_id, &session, &events)
     }
 
     fn cli_version(&mut self) -> Option<String> {

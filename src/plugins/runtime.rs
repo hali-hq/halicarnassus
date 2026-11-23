@@ -125,6 +125,8 @@ pub enum Effect {
     SetTheme(Vec<(String, u32)>),
     SetPluginEnabled(String, bool),
     ClaudeConfigChanged,
+    /// A provider plugin said what it offers: models may have changed.
+    ProvidersChanged,
     CustomizePlugin(String),
     CreatePlugin(String, String),
     MergePluginUpdate(String),

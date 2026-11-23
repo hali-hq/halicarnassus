@@ -664,11 +664,16 @@ fn run(
 
     let waiter_shared = proc.shared.clone();
     let pid = proc.pid;
+    if reaped.is_none() {
+        // Listed so a launch after a crash ends it (it leads its own group).
+        crate::live::register_group(pid);
+    }
     std::thread::Builder::new().name("process-wait".into()).spawn(move || {
         let code = match reaped {
             Some(code) => code,
             None => {
                 let code = wait_pid(pid);
+                crate::live::unregister(pid);
                 *waiter_shared.reaped_code.lock().unwrap() = Some(code);
                 waiter_shared.reaped.store(true, Ordering::Release);
                 code

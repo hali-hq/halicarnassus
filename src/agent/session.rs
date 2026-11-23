@@ -1,18 +1,19 @@
-//! A thread's live agent, whichever provider runs it.
-//!
-//! For now Claude Code is the only provider, run natively
-//! (`crate::claude::ClaudeSession`). Provider plugins come next (see
-//! `docs/design/agent-providers.md`); a thread only ever sees this type.
+//! A thread's live agent, whichever provider runs it: Claude Code, run
+//! natively (`crate::claude::ClaudeSession`), or a provider plugin
+//! ([`super::plugins`]). A thread only ever sees [`AgentSession`].
 
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
 
-use super::protocol::{AgentCommand, AgentEvent, PermissionMode};
+use super::{
+    plugins::{PluginHandoff, PluginSession},
+    protocol::{AgentCommand, AgentEvent, HalTools, PermissionMode, StartRequest},
+};
 use crate::claude::{ClaudeSession, SessionHandoff};
 
 /// The provider of threads that don't name one: Claude Code.
@@ -23,12 +24,22 @@ pub fn provider_or_default(provider: Option<&str>) -> &str {
     provider.unwrap_or(CLAUDE)
 }
 
+/// A model value as its provider knows it: without the `<provider>:` that
+/// qualifies other providers' models in the app (`hal.codex:gpt-5.5`).
+pub fn bare_model<'a>(provider: &str, value: &'a str) -> &'a str {
+    value
+        .strip_prefix(provider)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(value)
+}
+
 /// What a provider needs to start (or resume) a thread's agent.
 #[derive(Clone, Debug)]
 pub struct StartConfig {
     /// The provider's id; `None` is Claude Code.
     pub provider: Option<String>,
     pub cwd: PathBuf,
+    /// The model, qualified as the app shows it (see [`bare_model`]).
     pub model: Option<String>,
     /// Effort level (`low`, `medium`, …); `None` means the agent's default.
     pub effort: Option<String>,
@@ -55,55 +66,94 @@ pub struct HalIntegration {
     pub rules: crate::thread::PermissionRules,
 }
 
-/// A running agent. Dropping it ends the agent's process.
+impl StartConfig {
+    /// As a provider plugin is asked for it (`agent.start`).
+    fn request(&self, provider: &str) -> StartRequest {
+        let skills = crate::plugins::skill::plugin_dir();
+        StartRequest {
+            cwd: self.cwd.display().to_string(),
+            model: self
+                .model
+                .as_deref()
+                .map(|m| bare_model(provider, m).to_owned()),
+            effort: self.effort.clone(),
+            permission_mode: self.permission_mode,
+            resume: self.resume.clone(),
+            fork_session: self.fork_session,
+            append_system_prompt: self.append_system_prompt.clone(),
+            env: self.env.iter().cloned().collect(),
+            hal: HalTools {
+                thread: self.hal.thread.clone(),
+                mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
+                rules: self.hal.rules.clone(),
+                skills_dir: skills.exists().then(|| skills.display().to_string()),
+            },
+        }
+    }
+}
+
+/// A live agent handed to the next build of the app (see `crate::handoff`).
+#[derive(Debug)]
+pub enum Handoff {
+    Claude(SessionHandoff),
+    Plugin(PluginHandoff),
+}
+
+/// A running agent. Dropping it ends the agent.
 pub struct AgentSession {
     inner: Inner,
 }
 
 enum Inner {
     Claude(ClaudeSession),
+    Plugin(PluginSession),
 }
 
 impl AgentSession {
     /// Start the provider's agent; its events arrive on the receiver.
     pub fn start(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
-        match provider_or_default(config.provider.as_deref()) {
+        let (inner, events) = match provider_or_default(config.provider.as_deref()) {
             CLAUDE => {
                 let (session, events) = ClaudeSession::spawn(config)?;
-                Ok((
-                    Self {
-                        inner: Inner::Claude(session),
-                    },
-                    events,
-                ))
+                (Inner::Claude(session), events)
             }
-            other => bail!("There's no provider `{other}`."),
-        }
+            plugin => {
+                let (session, events) = PluginSession::start(plugin, &config.request(plugin))?;
+                (Inner::Plugin(session), events)
+            }
+        };
+        Ok((Self { inner }, events))
     }
 
-    /// Take over a Claude Code session an earlier build of the app was
-    /// running (after an `exec`; see `crate::handoff`).
-    pub fn adopt(handoff: &SessionHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
-        let (session, events) = ClaudeSession::adopt(handoff);
-        (
-            Self {
-                inner: Inner::Claude(session),
-            },
-            events,
-        )
+    /// Take over an agent an earlier build of the app was running (after an
+    /// `exec`; see `crate::handoff`).
+    pub fn adopt(handoff: Handoff) -> (Self, UnboundedReceiver<AgentEvent>) {
+        let (inner, events) = match handoff {
+            Handoff::Claude(handoff) => {
+                let (session, events) = ClaudeSession::adopt(&handoff);
+                (Inner::Claude(session), events)
+            }
+            Handoff::Plugin(handoff) => {
+                let (session, events) = PluginSession::adopt(handoff);
+                (Inner::Plugin(session), events)
+            }
+        };
+        (Self { inner }, events)
     }
 
     /// Carry out a command. The outcome, if any, comes back as events.
     pub fn send(&self, command: AgentCommand) -> Result<()> {
         match &self.inner {
             Inner::Claude(session) => session.send(command),
+            Inner::Plugin(session) => session.send(&command),
         }
     }
 
-    /// The agent's process id.
-    pub fn pid(&self) -> i32 {
+    /// The agent's process id, when the app runs it itself.
+    pub fn pid(&self) -> Option<i32> {
         match &self.inner {
-            Inner::Claude(session) => session.pid(),
+            Inner::Claude(session) => Some(session.pid()),
+            Inner::Plugin(_) => None,
         }
     }
 
@@ -112,6 +162,7 @@ impl AgentSession {
     pub fn replays_user_messages(&self) -> bool {
         match &self.inner {
             Inner::Claude(session) => session.replays_user_messages(),
+            Inner::Plugin(_) => false,
         }
     }
 
@@ -120,19 +171,22 @@ impl AgentSession {
     pub fn handled_counter(&self) -> Arc<AtomicU64> {
         match &self.inner {
             Inner::Claude(session) => session.handled_counter(),
+            Inner::Plugin(session) => session.handled_counter(),
         }
     }
 
-    /// Stop reading the agent's output, at a clean point (for a handoff).
+    /// Stop taking in the agent's output, at a clean point (for a handoff).
     pub fn pause(&self) {
         match &self.inner {
             Inner::Claude(session) => session.pause(),
+            Inner::Plugin(session) => session.pause(),
         }
     }
 
     pub fn resume(&self) {
         match &self.inner {
             Inner::Claude(session) => session.resume(),
+            Inner::Plugin(session) => session.resume(),
         }
     }
 
@@ -140,14 +194,30 @@ impl AgentSession {
     pub fn is_quiet(&self) -> bool {
         match &self.inner {
             Inner::Claude(session) => session.is_quiet(),
+            Inner::Plugin(session) => session.is_quiet(),
         }
     }
 
-    /// Hand the agent to the next build (see `ClaudeSession::handoff`). The
-    /// session must be forgotten afterwards, not dropped.
-    pub fn handoff(&self) -> SessionHandoff {
+    /// Hand the agent to the next build. Call once paused and quiet; the
+    /// session must not be dropped afterwards (the app `exec`s instead).
+    pub fn handoff(&self) -> Handoff {
         match &self.inner {
-            Inner::Claude(session) => session.handoff(),
+            Inner::Claude(session) => Handoff::Claude(session.handoff()),
+            Inner::Plugin(session) => Handoff::Plugin(session.handoff()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_models() {
+        assert_eq!(bare_model("hal.codex", "hal.codex:gpt-5.5"), "gpt-5.5");
+        assert_eq!(bare_model("hal.codex", "gpt-5.5"), "gpt-5.5");
+        // A Bedrock model id isn't a provider's.
+        let bedrock = "us.anthropic.claude-sonnet-4-v1:0";
+        assert_eq!(bare_model(CLAUDE, bedrock), bedrock);
     }
 }

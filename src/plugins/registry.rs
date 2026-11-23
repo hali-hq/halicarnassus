@@ -1348,6 +1348,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 plugins_changed(cx);
             }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
+            Effect::ProvidersChanged => bump_epoch(cx),
             Effect::CustomizePlugin(id) => manager::customize(&id, cx),
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {

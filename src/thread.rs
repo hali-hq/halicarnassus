@@ -20,9 +20,10 @@ use crate::{
     background::Tasks,
     git,
     agent::{
-        AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
+        self, AgentCommand, AgentEvent, AgentSession, Handoff, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
         ModelInfo, PermissionMode, PermissionRequest, StartConfig, TurnResult, protocol,
     },
+    agent::plugins::PluginHandoff,
     claude::{SessionHandoff, config_dir, session},
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
@@ -80,21 +81,22 @@ pub fn model_label(value: Option<&str>, cx: &App) -> SharedString {
     let Some(value) = value else {
         return "Default model".into();
     };
-    cx.try_global::<ModelCatalog>()
-        .and_then(|c| c.models.iter().find(|m| m.value == value))
-        .map(|m| m.display_name.clone().into())
+    find_model(value, cx)
+        .map(|m| m.display_name.into())
         .unwrap_or_else(|| value.to_owned().into())
+}
+
+/// A model by its value: Claude Code's, or a provider plugin's (qualified).
+fn find_model(value: &str, cx: &App) -> Option<ModelInfo> {
+    cx.try_global::<ModelCatalog>()
+        .and_then(|c| c.models.iter().find(|m| m.value == value).cloned())
+        .or_else(|| agent::plugins::model(value))
 }
 
 /// Effort levels the given model accepts, per the CLI's model list.
 /// `None` means the catalog hasn't loaded or doesn't know the model.
 pub fn effort_levels(model: Option<&str>, cx: &App) -> Option<Vec<String>> {
-    let value = model.unwrap_or("default");
-    cx.try_global::<ModelCatalog>()?
-        .models
-        .iter()
-        .find(|m| m.value == value)
-        .map(|m| m.effort_levels.clone())
+    find_model(model.unwrap_or("default"), cx).map(|m| m.effort_levels)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,7 +502,12 @@ pub struct Thread {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ThreadHandoff {
     pub id: String,
-    pub session: SessionHandoff,
+    /// A Claude Code session the app runs itself.
+    #[serde(default)]
+    pub session: Option<SessionHandoff>,
+    /// Or a provider plugin's session.
+    #[serde(default)]
+    pub plugin: Option<PluginHandoff>,
     /// A turn was running, for this long.
     pub running_for_ms: Option<u64>,
     process_cost: f64,
@@ -541,7 +548,7 @@ pub enum StreamedKind {
 impl Thread {
     /// The process id of its live Claude session, if it has one.
     pub fn session_pid(&self) -> Option<i32> {
-        self.session.as_ref().map(AgentSession::pid)
+        self.session.as_ref().and_then(AgentSession::pid)
     }
 
     pub fn new(
@@ -793,7 +800,7 @@ impl Thread {
     /// message starts in the new folder (after the current turn, if one is
     /// running). The session itself carries over (see `start_session`).
     pub fn claude_config_changed(&mut self) {
-        if self.session.is_none() {
+        if self.session.is_none() || self.provider.is_some() {
             return;
         }
         if self.is_running() {
@@ -1338,6 +1345,23 @@ impl Thread {
         if self.model == model {
             return;
         }
+        // The model says which provider runs the thread, until it starts.
+        let provider = model.as_deref().and_then(agent::plugins::provider_of);
+        if provider != self.provider {
+            if self.has_started() {
+                self.notice(
+                    format!(
+                        "This thread runs on {}. Start a new thread to use {}.",
+                        agent::plugins::name(self.provider.as_deref()),
+                        agent::plugins::name(provider.as_deref()),
+                    ),
+                    true,
+                );
+                cx.notify();
+                return;
+            }
+            self.provider = provider;
+        }
         self.model = model;
         self.persist_dirty = true;
         if let Some(session) = &self.session {
@@ -1532,9 +1556,19 @@ impl Thread {
 
     // ---- Session plumbing -------------------------------------------------
 
+    /// It has had an agent, so its provider is settled.
+    fn has_started(&self) -> bool {
+        self.session.is_some() || self.session_id.is_some()
+    }
+
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        if !self.has_started() {
+            // Made with a model already picked (new-thread defaults, a plugin).
+            self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
+        }
         let claude_dir = config_dir::current();
-        if let Some(session_id) = &self.session_id {
+        let claude = self.provider.is_none();
+        if claude && let Some(session_id) = &self.session_id {
             // The transcript lives in the folder the session last ran in; bring
             // it over if that isn't the current one. If no folder has it,
             // `--resume` reports that itself.
@@ -1590,7 +1624,7 @@ impl Thread {
         self.stderr_tail.clear();
         self.listen(session, events, cx);
         self.restart_after_turn = false;
-        if self.claude_config_dir.as_ref() != Some(&claude_dir) {
+        if claude && self.claude_config_dir.as_ref() != Some(&claude_dir) {
             self.claude_config_dir = Some(claude_dir);
             self.persist_dirty = true;
         }
@@ -1657,10 +1691,14 @@ impl Thread {
     /// Describe the live process and mid-turn state for the next build (and
     /// keep its pipes open across `exec`). Call once paused and quiet.
     pub fn handoff(&self) -> Option<ThreadHandoff> {
-        let session = self.session.as_ref()?;
+        let (session, plugin) = match self.session.as_ref()?.handoff() {
+            Handoff::Claude(session) => (Some(session), None),
+            Handoff::Plugin(plugin) => (None, Some(plugin)),
+        };
         let handoff = ThreadHandoff {
             id: self.id.clone(),
-            session: session.handoff(),
+            session,
+            plugin,
             running_for_ms: self
                 .is_running()
                 .then(|| self.turn_started.map_or(0, |t| t.elapsed().as_millis() as u64)),
@@ -1692,7 +1730,15 @@ impl Thread {
     /// Take over the process and mid-turn state an earlier build handed over.
     /// `self` must come from [`Thread::from_snapshot_as_is`].
     pub fn adopt(&mut self, handoff: ThreadHandoff, cx: &mut Context<Self>) {
-        let (session, events) = AgentSession::adopt(&handoff.session);
+        let handed = match (handoff.session, handoff.plugin) {
+            (Some(session), _) => Handoff::Claude(session),
+            (None, Some(plugin)) => Handoff::Plugin(plugin),
+            (None, None) => {
+                eprintln!("[thread {}] the handoff had no session to take over", self.id);
+                return;
+            }
+        };
+        let (session, events) = AgentSession::adopt(handed);
         self.process_cost = handoff.process_cost;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
@@ -1938,7 +1984,8 @@ impl Thread {
                 self.context_poll.unsupported = true;
             }
             AgentEvent::CommandFailed { command, error } => {
-                self.notice(format!("Claude Code rejected `{command}`: {error}"), true);
+                let agent = agent::plugins::name(self.provider.as_deref());
+                self.notice(format!("{agent} rejected `{command}`: {error}"), true);
             }
             AgentEvent::ContextUsage(usage) => {
                 self.context_poll.in_flight = None;
@@ -2028,7 +2075,8 @@ impl Thread {
                 let was_running = self.is_running();
                 if was_running || code.is_some_and(|c| c != 0) {
                     let mut text = format!(
-                        "Claude Code exited unexpectedly{}.",
+                        "{} exited unexpectedly{}.",
+                        agent::plugins::name(self.provider.as_deref()),
                         code.map(|c| format!(" (code {c})")).unwrap_or_default()
                     );
                     if !self.stderr_tail.is_empty() {

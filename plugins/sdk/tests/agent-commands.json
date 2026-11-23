@@ -1,0 +1,67 @@
+[
+  {
+    "type": "send",
+    "content": [
+      {
+        "type": "text",
+        "text": "hi"
+      }
+    ]
+  },
+  {
+    "type": "interrupt"
+  },
+  {
+    "type": "stop_task",
+    "task_id": "b"
+  },
+  {
+    "type": "set_model",
+    "model": "m"
+  },
+  {
+    "type": "set_effort",
+    "effort": null
+  },
+  {
+    "type": "set_mode",
+    "mode": "AcceptEdits"
+  },
+  {
+    "type": "context_usage"
+  },
+  {
+    "type": "allow",
+    "request": {
+      "request_id": "r",
+      "tool_name": "AskUserQuestion",
+      "input": {},
+      "description": null,
+      "tool_use_id": null,
+      "suggestions": [
+        {
+          "type": "addRules"
+        }
+      ]
+    },
+    "input": {
+      "answers": {}
+    },
+    "remember": true
+  },
+  {
+    "type": "deny",
+    "request": {
+      "request_id": "r",
+      "tool_name": "AskUserQuestion",
+      "input": {},
+      "description": null,
+      "tool_use_id": null,
+      "suggestions": [
+        {
+          "type": "addRules"
+        }
+      ]
+    }
+  }
+]

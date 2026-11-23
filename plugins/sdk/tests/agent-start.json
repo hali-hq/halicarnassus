@@ -1,0 +1,31 @@
+{
+  "cwd": "/p",
+  "model": "m",
+  "effort": "high",
+  "permission_mode": "Ask",
+  "resume": "s",
+  "fork_session": true,
+  "append_system_prompt": "hi",
+  "env": {
+    "HAL_THREAD": "t"
+  },
+  "hal": {
+    "thread": "t",
+    "mcp": {
+      "name": "hal",
+      "command": "/bin/hal",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "HAL_THREAD": "t"
+      }
+    },
+    "rules": {
+      "deny": [
+        "Bash(rm:*)"
+      ]
+    },
+    "skills_dir": "/skills"
+  }
+}

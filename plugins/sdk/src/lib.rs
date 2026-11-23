@@ -75,6 +75,7 @@ pub mod bindings;
 pub mod rt;
 
 mod el;
+pub mod agent;
 pub mod json;
 pub mod mention;
 mod reference;
