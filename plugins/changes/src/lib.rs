@@ -7,6 +7,10 @@
 //! run as the user, so the plugin needs the "process" capability. A scan
 //! runs when a thread is first shown, and again a moment after its
 //! transcript changes (a tool ran) or a turn ends; `r` runs one now.
+//!
+//! The list can be grouped by folder (`g`, or the tick under it): a heading
+//! per folder, its files by name under it. Keys and the diff view's
+//! previous/next follow the order shown. The choice is saved for every thread.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -34,15 +38,18 @@ const EDITORS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const SETTLE_MS: u32 = 1200;
 /// Lines of one diff shown at most.
 const MAX_DIFF_LINES: usize = 20_000;
+/// Where the group-by-folder choice is kept (set when on).
+const GROUPED_KEY: &str = "group-by-folder";
 
 /// Keys taken while one of the views has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 6] = [
+const KEYS: [(&str, &str, &[&str]); 7] = [
     ("next", "Changes: Next file", &["down", "j"]),
     ("prev", "Changes: Previous file", &["up", "k"]),
     ("open", "Changes: Show the file's diff", &["enter"]),
     ("next-file", "Changes: Diff of the next file", &["]"]),
     ("prev-file", "Changes: Diff of the previous file", &["["]),
     ("refresh", "Changes: Ask git again", &["r"]),
+    ("group", "Changes: Group by folder", &["g"]),
 ];
 
 enum Scanned {
@@ -94,6 +101,8 @@ struct Changes {
     /// The view that last handled an event: (view id, surface, thread).
     view: Option<(u64, String, String)>,
     published: Vec<(String, String)>,
+    /// The list is grouped by folder.
+    grouped: bool,
 }
 
 impl Plugin for Changes {
@@ -123,6 +132,7 @@ impl Plugin for Changes {
                 }
             }
         }
+        self.grouped = host::kv_get(GROUPED_KEY).is_some();
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: SECTION.into(),
@@ -467,11 +477,57 @@ impl Changes {
         }
     }
 
-    /// The picked file, if it's still among the changes, else the first.
+    /// The files' indices in the order the list shows them.
+    fn order(&self, thread: &str) -> Vec<usize> {
+        let files = self.files(thread);
+        let mut order: Vec<usize> = (0..files.len()).collect();
+        if self.grouped {
+            order.sort_by_key(|&ix| split_path(&files[ix].path));
+        }
+        order
+    }
+
+    /// The picked file, if it's still among the changes, else the first shown.
     fn selected(&self, thread: &str) -> Option<usize> {
         let files = self.files(thread);
         let picked = self.threads.get(thread).and_then(|s| s.selected.as_ref());
-        picked.and_then(|p| files.iter().position(|f| &f.path == p)).or((!files.is_empty()).then_some(0))
+        picked
+            .and_then(|p| files.iter().position(|f| &f.path == p))
+            .or_else(|| self.order(thread).first().copied())
+    }
+
+    /// The file `step` places from the picked one in the list's order, and
+    /// the row that shows it in the section (folder headings count).
+    fn neighbour(&self, thread: &str, step: isize) -> Option<(usize, u32)> {
+        let here = self.selected(thread)?;
+        let order = self.order(thread);
+        let at = order.iter().position(|&ix| ix == here)?;
+        let next = at.checked_add_signed(step).filter(|at| *at < order.len())?;
+        Some((order[next], self.row_of(thread, &order, next)))
+    }
+
+    /// The section's row showing the `at`-th file shown: after the summary
+    /// line and, when grouped, the headings of its folder and those above.
+    fn row_of(&self, thread: &str, order: &[usize], at: usize) -> u32 {
+        let files = self.files(thread);
+        let headings = if self.grouped {
+            let dir = |i: usize| split_path(&files[order[i]].path).0;
+            1 + (1..=at).filter(|&i| dir(i) != dir(i - 1)).count()
+        } else {
+            0
+        };
+        u32::try_from(1 + headings + at).unwrap_or(u32::MAX)
+    }
+
+    fn set_grouped(&mut self, on: bool) {
+        self.grouped = on;
+        host::kv_set(GROUPED_KEY, on.then_some("on"));
+        if let Some((_, _, thread)) = &self.view
+            && let Some((_, row)) = self.neighbour(thread, 0)
+        {
+            host::scroll_to_child(ROWS, row);
+        }
+        host::request_render();
     }
 
     /// Pick a file, and load its diff now if it isn't (a click or a key,
@@ -540,15 +596,15 @@ impl Changes {
             "open-file" => {
                 host::open(&Ref::file(arg.to_owned()).as_string(), Placement::Beside);
             }
+            "group" => self.set_grouped(!self.grouped),
             _ => {}
         }
     }
 
     fn step(&mut self, thread: &str, step: isize) {
-        let Some(here) = self.selected(thread) else { return };
-        if let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < self.files(thread).len()) {
+        if let Some((next, row)) = self.neighbour(thread, step) {
             self.select(thread, next);
-            host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+            host::scroll_to_child(ROWS, row);
             self.publish();
         }
     }
@@ -580,20 +636,19 @@ impl Changes {
             ("next", _) => self.move_selection(&thread, 1),
             ("prev", _) => self.move_selection(&thread, -1),
             ("open", _) => self.open(&thread),
+            ("group", _) => self.set_grouped(!self.grouped),
             _ => {}
         }
     }
 
     /// The section's highlight, without loading a diff.
     fn move_selection(&mut self, thread: &str, step: isize) {
-        let Some(here) = self.selected(thread) else { return };
-        let files = self.files(thread);
-        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < files.len()) else { return };
-        let path = files[next].path.clone();
+        let Some((next, row)) = self.neighbour(thread, step) else { return };
+        let path = self.files(thread)[next].path.clone();
         if let Some(state) = self.threads.get_mut(thread) {
             state.selected = Some(path);
         }
-        host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+        host::scroll_to_child(ROWS, row);
     }
 }
 
@@ -632,38 +687,55 @@ impl Changes {
         self.sync_keys();
         let state = self.threads.get(thread);
         let running = state.is_some_and(|s| s.running);
-        let body = match state.and_then(|s| s.scan.as_ref()) {
-            _ if self.waiting => message("Waiting for you to let Changes run git.", Some("The app asked; it reads the diff and changes nothing.")),
-            None => div().p(16.).flex_row().gap(8.).items_center().child(spinner()).child(text("Asking git…").text_sm().text_color("text-muted")),
-            Some(Scanned::NoGit) => message("Not in a git checkout.", Some("Changes follows what git sees in the thread's folder.")),
-            Some(Scanned::Failed(err)) => message("git didn't answer.", Some(err)),
-            Some(Scanned::Ready(scan)) if scan.files.is_empty() => message(
+        // The scrolling box's rows, each its own child for `scroll_to_child`.
+        let rows: Vec<El> = match state.and_then(|s| s.scan.as_ref()) {
+            _ if self.waiting => vec![message("Waiting for you to let Changes run git.", Some("The app asked; it reads the diff and changes nothing."))],
+            None => vec![div().p(16.).flex_row().gap(8.).items_center().child(spinner()).child(text("Asking git…").text_sm().text_color("text-muted"))],
+            Some(Scanned::NoGit) => vec![message("Not in a git checkout.", Some("Changes follows what git sees in the thread's folder."))],
+            Some(Scanned::Failed(err)) => vec![message("git didn't answer.", Some(err))],
+            Some(Scanned::Ready(scan)) if scan.files.is_empty() => vec![message(
                 "No changes yet.",
                 Some(match scan.mode {
                     Mode::Branch => "Files this branch changes show up here.",
                     Mode::Edited => "Files this thread edits show up here, until they're committed.",
                 }),
-            ),
+            )],
             Some(Scanned::Ready(scan)) => {
                 let selected = self.selected(thread);
-                let rows = scan.files.iter().enumerate().map(|(ix, f)| file_row(thread, ix, f, Some(ix) == selected));
-                div()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(14.)
-                            .pt(10.)
-                            .pb(4.)
-                            .flex_row()
-                            .items_center()
-                            .gap(8.)
-                            .text_xs()
-                            .child(text(format!("{} files", scan.files.len())).text_color("text-muted"))
-                            .child(text(format!("+{}", scan.added())).text_color("success"))
-                            .child(text(format!("−{}", scan.removed())).text_color("danger"))
-                            .child(div().flex_1().min_w_0().truncate().text_color("text-faint").child(what_it_is(scan))),
-                    )
-                    .children(rows)
+                let mut rows = vec![
+                    div()
+                        .px(14.)
+                        .pt(10.)
+                        .pb(4.)
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .text_xs()
+                        .child(text(format!("{} files", scan.files.len())).text_color("text-muted"))
+                        .child(text(format!("+{}", scan.added())).text_color("success"))
+                        .child(text(format!("−{}", scan.removed())).text_color("danger"))
+                        .child(div().flex_1().min_w_0().truncate().text_color("text-faint").child(what_it_is(scan))),
+                ];
+                let mut per_folder: HashMap<&str, usize> = HashMap::new();
+                if self.grouped {
+                    for f in &scan.files {
+                        *per_folder.entry(split_path(&f.path).0).or_default() += 1;
+                    }
+                }
+                let mut folder = None;
+                for ix in self.order(thread) {
+                    let file = &scan.files[ix];
+                    if self.grouped {
+                        let dir = split_path(&file.path).0;
+                        if folder != Some(dir) {
+                            folder = Some(dir);
+                            let n = per_folder.get(dir).copied().unwrap_or_default();
+                            rows.push(folder_row(if dir.is_empty() { file_name(&scan.top) } else { dir }, n));
+                        }
+                    }
+                    rows.push(file_row(thread, ix, file, Some(ix) == selected, self.grouped));
+                }
+                rows
             }
         };
         let hints = [
@@ -671,6 +743,7 @@ impl Changes {
             format!("{} diff", key_label(self.keys_of("open"))),
             format!("{} refresh", key_label(self.keys_of("refresh"))),
         ];
+        let group_tip = format!("Group by folder ({})", key_label(self.keys_of("group")));
         div()
             .size_full()
             .flex_col()
@@ -683,7 +756,7 @@ impl Changes {
                     .scroll_y()
                     .flex_col()
                     .pb(6.)
-                    .child(body),
+                    .children(rows),
             )
             .child(
                 div()
@@ -699,6 +772,7 @@ impl Changes {
                     .text_color("text-faint")
                     .child(div().flex_1().min_w_0().truncate().child(hints.join("  ·  ")))
                     .when(running, |d| d.child(spinner()))
+                    .child(tick("Folders", self.grouped).tooltip(group_tip).on_click(action("group", "")))
                     .child(icon_button("refresh").tooltip("Ask git again").on_click(action("refresh", thread))),
             )
     }
@@ -711,6 +785,7 @@ impl Changes {
         };
         let file = files[ix].clone();
         let count = files.len();
+        let at = self.order(thread).iter().position(|&i| i == ix).unwrap_or(ix);
         let top = match self.threads.get(thread).and_then(|s| s.scan.as_ref()) {
             Some(Scanned::Ready(scan)) => scan.top.clone(),
             _ => String::new(),
@@ -738,7 +813,7 @@ impl Changes {
                     .child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(dir.to_owned())),
             )
             .child(counts(&file))
-            .child(text(format!("{} of {count}", ix + 1)).text_xs().text_color("text-faint"))
+            .child(text(format!("{} of {count}", at + 1)).text_xs().text_color("text-faint"))
             .child(arrow_button("↑", "Previous file ([)").on_click(action("step", format!("{thread}|-1"))))
             .child(arrow_button("↓", "Next file (])").on_click(action("step", format!("{thread}|1"))))
             .when(file.status != 'D' && !top.is_empty(), |d| {
@@ -776,10 +851,31 @@ fn what_it_is(scan: &Scan) -> String {
     }
 }
 
-fn file_row(thread: &str, ix: usize, file: &git::FileChange, selected: bool) -> El {
-    let (dir, name) = split_path(&file.path);
+/// A folder's heading in the grouped list.
+fn folder_row(dir: &str, files: usize) -> El {
     div()
         .mx(6.)
+        .mt(4.)
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(3.)
+        .text_xs()
+        .text_color("text-muted")
+        .tooltip(dir.to_owned())
+        .child(icon("folder").size(12.).text_color("text-faint"))
+        .child(div().flex_1().min_w_0().truncate().child(dir.to_owned()))
+        .child(text(files.to_string()).text_color("text-faint"))
+}
+
+/// A file's row; `grouped` leaves its folder to the heading above.
+fn file_row(thread: &str, ix: usize, file: &git::FileChange, selected: bool, grouped: bool) -> El {
+    let (dir, name) = split_path(&file.path);
+    let dir = if grouped { "" } else { dir };
+    div()
+        .mx(6.)
+        .when(grouped, |d| d.ml(18.))
         .flex_row()
         .items_center()
         .gap(8.)
@@ -852,6 +948,31 @@ fn diff_row(line: &DiffLine) -> El {
             .child(div().flex_none().w(14.).text_color("text-faint").child(sign))
             .child(div().flex_1().min_w_0().pr(12.).text_color(color).child(if line.text.is_empty() { " ".to_owned() } else { line.text.clone() })),
     }
+}
+
+/// A checkbox and its label, for a choice that's on or off.
+fn tick(label: &str, on: bool) -> El {
+    let mark = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .size(12.)
+        .rounded(3.)
+        .border(1.)
+        .border_color(if on { "accent" } else { "border-strong" })
+        .when(on, |d| d.bg("accent").child(icon("check").size(10.).text_color("app-bg")));
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(5.)
+        .px(4.)
+        .py(2.)
+        .rounded(4.)
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .child(mark)
+        .child(label.to_owned())
 }
 
 /// An `icon_button` with a character for its icon (the set has no up arrow).
