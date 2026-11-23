@@ -125,6 +125,9 @@ pub struct ThreadSnapshot {
     /// saved: the folder it was in before (`cwd` is the worktree's).
     #[serde(default)]
     pub worktree_pending: Option<PathBuf>,
+    /// The worktree Claude Code makes when the first session starts.
+    #[serde(default)]
+    pub worktree: Option<String>,
     /// Background commands, monitors and subagents its sessions ran.
     #[serde(default)]
     pub tasks: Tasks,
@@ -162,6 +165,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub fork_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_pending: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Tasks::is_empty")]
     pub tasks: &'a Tasks,
     pub items: &'a [Item],

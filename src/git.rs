@@ -247,8 +247,8 @@ fn git_in(dir: &Path) -> Command {
 
 /// Keep `.claude/worktrees/` out of `git status` in the main checkout, through
 /// the repository's own `info/exclude` (not the committed `.gitignore`), unless
-/// it's already ignored.
-fn exclude_worktrees(main: &Path) {
+/// it's already ignored. Runs `git`, so call it off the main thread.
+pub fn exclude_worktrees(main: &Path) {
     let ignored = git_in(main)
         .args(["check-ignore", "-q", ".claude/worktrees/"])
         .status()

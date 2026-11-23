@@ -14,7 +14,6 @@ use super::cli::{Progress, Reply, fail, ok};
 use crate::{
     app_state,
     agent::PermissionMode,
-    git,
     store,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},
 };
@@ -29,8 +28,9 @@ pub const HELP: &str = "\
   hal thread new [options] <prompt…>  start a thread in the background and send it the prompt;
                                     prints its id. Options: --cwd <dir> (default: here),
                                     --worktree <name> (in a new git worktree of that repository,
-                                    <main checkout>/.claude/worktrees/<name>, on branch <name>:
-                                    new from the main checkout's HEAD, or the existing branch),
+                                    <main checkout>/.claude/worktrees/<name>, which Claude Code
+                                    makes on branch worktree-<name> from the main checkout's
+                                    HEAD; the thread stays in the main checkout's project),
                                     --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
@@ -483,18 +483,7 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         Ok(dir) if dir.is_dir() => dir,
         _ => return fail(format!("{} isn't a folder.", dir.display())),
     };
-    let dir = match opts.worktree.take() {
-        Some(name) => {
-            let Some(main) = git::checkout(&dir).and_then(|c| c.main) else {
-                return fail(format!("{} isn't in a git repository with a main checkout.", dir.display()));
-            };
-            match cx.background_executor().spawn(async move { git::add_worktree(&main, name.trim()) }).await {
-                Ok(path) => path,
-                Err(err) => return fail(err),
-            }
-        }
-        None => dir,
-    };
+    let worktree = opts.worktree.take();
     let instructions = match (opts.instructions.take(), opts.instructions_file.take()) {
         (Some(_), Some(_)) => return fail("Give --instructions or --instructions-file, not both."),
         (Some(text), None) => Some(text),
@@ -556,7 +545,10 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     }
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
-        let thread = state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx));
+        let thread = match &worktree {
+            Some(name) => state.update(cx, |state, cx| state.start_in_worktree(&dir, name, None, setup, cx))?,
+            None => state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
+        };
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
         }
@@ -564,16 +556,25 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
         if opts.focus && !targeted {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
-        thread
+        Ok::<_, String>(thread)
     });
-    let (id, started) = cx.update(|cx| {
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(err) => return fail(err),
+    };
+    let (id, started, folder, worktree) = cx.update(|cx| {
         let t = thread.read(cx);
-        (t.id.clone(), last_notice_error(t))
+        let worktree = t.checkout.as_ref().filter(|c| c.is_linked()).map(|c| (c.root.clone(), c.branch.clone()));
+        (t.id.clone(), last_notice_error(t), t.cwd.clone(), worktree)
     });
     if let Some(err) = started {
         return fail(format!("Created thread {id}, but its message didn't go out:\n{err}"));
     }
-    let mut header = format!("Started thread {id} in {}.", dir.display());
+    let mut header = format!("Started thread {id} in {}.", folder.display());
+    if let Some((root, branch)) = worktree {
+        let branch = branch.map(|b| format!(" on branch {b}")).unwrap_or_default();
+        header = format!("{header} It works in the new worktree {}{branch}.", root.display());
+    }
     if targeted {
         show.reference = format!("thread:{id}");
         match cx.update(|cx| super::cli::open(&show, cx)) {

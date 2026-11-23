@@ -415,6 +415,11 @@ pub struct Thread {
     /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
     /// `cwd` is still the folder it was in.
     worktree_naming: Option<PathBuf>,
+    /// The worktree Claude Code makes when the thread's first session starts
+    /// (`--worktree`; see [`Thread::make_worktree`]). The session stays based
+    /// in `cwd`, goes back into the worktree when resumed, and can leave it,
+    /// so this is only needed until the session has started.
+    worktree: Option<String>,
     /// The agent provider running it; `None`: Claude Code (`agent::CLAUDE`).
     /// Fixed once it has a session.
     pub provider: Option<String>,
@@ -575,6 +580,7 @@ impl Thread {
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
+            worktree: None,
             provider: None,
             model,
             effort,
@@ -658,6 +664,13 @@ impl Thread {
             thread.work_dir = snapshot.work_dir;
             thread.checkout = git::checkout(thread.work_dir());
         }
+        thread.worktree = snapshot.worktree;
+        if let Some(name) = &thread.worktree
+            && thread.session_id.is_none()
+            && let Some(main) = thread.checkout.as_ref().and_then(|c| c.main.clone())
+        {
+            thread.checkout = Some(claude_worktree_checkout(main, name));
+        }
         thread.items = snapshot.items;
         thread.next_item_id = thread.items.iter().map(|i| i.id + 1).max().unwrap_or(0);
         thread.outbox = snapshot.outbox;
@@ -732,6 +745,7 @@ impl Thread {
             cache: self.cache,
             fork_pending: self.fork_pending,
             worktree_pending: self.worktree_pending.as_deref(),
+            worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             items: &self.items,
         }
@@ -1109,13 +1123,9 @@ impl Thread {
         cx.notify();
     }
 
-    /// Before its first message, move the thread into a new git worktree of
-    /// its repository, made in the background (see [`git::add_worktree`]):
-    /// `<main checkout>/.claude/worktrees/<name>` on branch `name` (an
-    /// existing branch of that name is checked out). Messages sent meanwhile
-    /// wait in the outbox and go out once git is done. If git fails, the
-    /// thread goes back to its folder, says why, and keeps them queued.
-    /// Returns the worktree's folder.
+    /// Before its first message, have the thread work in a new git worktree
+    /// of its repository, `<main checkout>/.claude/worktrees/<name>` (see
+    /// [`Thread::make_worktree`] for who makes it). Returns its folder.
     pub fn move_to_new_worktree(&mut self, name: &str, cx: &mut Context<Self>) -> Result<PathBuf, String> {
         let main = self.worktree_main()?;
         let name = name.trim();
@@ -1169,7 +1179,11 @@ impl Thread {
     /// The main checkout of the repository an untouched thread is in, for
     /// [`Thread::move_to_new_worktree`].
     fn worktree_main(&self) -> Result<PathBuf, String> {
-        if !self.items.is_empty() || self.session_id.is_some() || self.worktree_pending.is_some() {
+        if !self.items.is_empty()
+            || self.session_id.is_some()
+            || self.worktree_pending.is_some()
+            || self.worktree.is_some()
+        {
             return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
         }
         git::checkout(&self.cwd)
@@ -1186,9 +1200,22 @@ impl Thread {
         self.make_worktree(main, name, cx);
     }
 
-    /// Move into the worktree `name` of `main` and have git make it. The
-    /// name is checked already.
+    /// Work in a new worktree `name` of `main` (the name is checked already).
+    ///
+    /// Claude Code makes it itself as its session starts (`--worktree`), on
+    /// branch `worktree-<name>`: the thread stays in its folder, so the
+    /// session can leave the worktree again, and still finds its way back
+    /// after the worktree is removed. Messages that waited go out now.
+    ///
+    /// Other agents don't make worktrees: git makes it in the background, on
+    /// branch `name` (an existing branch of that name is checked out), and
+    /// the thread moves into it. Messages sent meanwhile wait in the outbox
+    /// and go out once git is done. If git fails, the thread goes back to
+    /// its folder, says why, and keeps them queued.
     fn make_worktree(&mut self, main: PathBuf, name: String, cx: &mut Context<Self>) {
+        if self.agent_makes_worktrees() {
+            return self.claude_worktree(main, name, cx);
+        }
         let path = git::worktree_path(&main, &name);
         // Already set while the name was coming.
         if self.worktree_pending.is_none() {
@@ -1214,6 +1241,40 @@ impl Thread {
         cx.notify();
     }
 
+    /// Whether the thread's agent makes its worktree itself: Claude Code,
+    /// which the thread's first session will run unless its model is a
+    /// provider plugin's (see [`Thread::start_session`]).
+    fn agent_makes_worktrees(&self) -> bool {
+        match &self.provider {
+            Some(_) => false,
+            None => !self.has_started() && self.model.as_deref().and_then(agent::plugins::provider_of).is_none(),
+        }
+    }
+
+    /// [`Thread::make_worktree`] for Claude Code, which makes it.
+    fn claude_worktree(&mut self, main: PathBuf, name: String, cx: &mut Context<Self>) {
+        self.worktree_pending = None;
+        // What it will be, so the branch shows before the session starts.
+        self.checkout = Some(claude_worktree_checkout(main.clone(), &name));
+        self.worktree = Some(name);
+        self.persist_dirty = true;
+        // Kept out of `git status` in the main checkout, as the app's own are.
+        cx.background_spawn(async move { git::exclude_worktrees(&main) }).detach();
+        self.send_waiting(cx);
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// The first message waiting for a worktree starts the turn; any others
+    /// wait for it to end, as queued messages do.
+    fn send_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
+            let next = self.outbox.remove(ix);
+            self.persist_dirty = true;
+            self.send_with(next.text, next.attachments, next.envelope, cx);
+        }
+    }
+
     /// Git is done making the worktree: send what waited, or go back.
     fn worktree_made(&mut self, made: Result<PathBuf, String>, cx: &mut Context<Self>) {
         let Some(before) = self.worktree_pending.take() else { return };
@@ -1222,13 +1283,7 @@ impl Thread {
                 // No session yet, so no transcript to follow: just the
                 // checkout, read now rather than left as guessed.
                 self.update_checkout(true, cx);
-                // The first waiting message starts the turn; any others wait
-                // for it to end, as queued messages do.
-                if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
-                    let next = self.outbox.remove(ix);
-                    self.persist_dirty = true;
-                    self.send_with(next.text, next.attachments, next.envelope, cx);
-                }
+                self.send_waiting(cx);
             }
             Err(err) => {
                 self.cwd = before;
@@ -1643,7 +1698,7 @@ impl Thread {
             permission_mode: self.mode,
             resume: self.session_id.clone(),
             fork_session: self.fork_pending && self.session_id.is_some(),
-            worktree: None,
+            worktree: self.worktree.clone(),
             // Which app this is, then (for Customize threads) the plugin
             // brief, then whatever the plugin that started it asked for.
             append_system_prompt: Some(
@@ -1938,6 +1993,8 @@ impl Thread {
                     // A fork's first turn: it has a session of its own now.
                     self.fork_pending = false;
                     self.transcript = None;
+                    // Made, and the session comes back to it on its own.
+                    self.worktree = None;
                 }
                 if let Some(cwd) = cwd {
                     self.set_work_dir(PathBuf::from(cwd), cx);
@@ -2468,6 +2525,17 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
         content.push(protocol::text_block(text));
     }
     Ok(content)
+}
+
+/// The checkout a Claude Code worktree `name` of `main` will be, before
+/// it's there (see [`Thread::claude_worktree`]).
+fn claude_worktree_checkout(main: PathBuf, name: &str) -> git::Checkout {
+    git::Checkout {
+        root: git::worktree_path(&main, name),
+        branch: Some(git::claude_branch(name)),
+        commit: None,
+        main: Some(main),
+    }
 }
 
 /// How long [`Thread::move_to_titled_worktree`] waits for the title before
