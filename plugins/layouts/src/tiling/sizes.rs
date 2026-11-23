@@ -113,8 +113,15 @@ impl Tiling {
     }
 
     /// ⌘B: hide the sidebar pane, or bring it back on the left at the width
-    /// it had.
+    /// it had. In focus mode, where it's out of sight with the rest, it
+    /// leaves focus mode with the sidebar shown.
     pub fn toggle_sidebar(&mut self) {
+        if std::mem::take(&mut self.focus_mode) {
+            if self.showing(SIDEBAR).is_none() {
+                self.dock_sidebar();
+            }
+            return;
+        }
         if let Some(id) = self.showing(SIDEBAR) {
             if self.pane_count() > 1 {
                 self.sidebar_share = self.root.extent(id).map(|(w, _)| w);

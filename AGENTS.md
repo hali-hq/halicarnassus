@@ -3,6 +3,15 @@
 Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
+## Vague feature requests: ask first
+
+When the user asks for a feature in a sentence or two and it could be built more than one way,
+question them before writing code. Ask about where it appears (which screen, panel or row),
+how it's reached (click, keys), what it replaces and what it leaves alone. Use
+`AskUserQuestion` and offer concrete options, with a sketch or screenshot when that's clearer.
+A wrong guess costs a build, a merge and a revert. A question costs one turn. Skip this only
+when there's one obvious reading.
+
 ## Plans: the task tracker (`.tasks/`)
 
 Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file

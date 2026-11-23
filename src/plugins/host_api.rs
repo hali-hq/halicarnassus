@@ -740,6 +740,10 @@ impl Host for HostState {
         self.effects.push(Effect::ScopeCommands(names));
     }
 
+    fn set_command_state(&mut self, name: String, state: t::CommandState) {
+        self.effects.push(Effect::SetCommandState(name, state));
+    }
+
     fn list_drops(&mut self, targets: Vec<(String, t::Axis)>) {
         self.effects.push(Effect::ListDrops(targets));
     }

@@ -1501,9 +1501,27 @@ interface types {
     record command-ref {
         /// Qualified: "<plugin-id>/<name>".
         id: string,
+        /// What it says now: its `command-state` title if its plugin set
+        /// one, else its manifest's.
         title: string,
         keys: option<string>,
         plugin-name: string,
+        /// For a command that turns something on and off: whether it's on
+        /// now (`command-state.on`). None: it isn't one.
+        on: option<bool>,
+    }
+
+    /// What one of your commands says now, when that depends on state
+    /// (`set-command-state`).
+    record command-state {
+        /// Shown instead of its manifest title in ⌘K (an action that
+        /// changes with state: "Exit focus mode" while it's on). None: the
+        /// manifest's. Settings › Keybindings keeps the manifest's.
+        title: option<string>,
+        /// For a command that turns something on and off, or picks one of
+        /// a few (a theme): whether it's on now. ⌘K ticks the ones that
+        /// are. None: it isn't one.
+        on: option<bool>,
     }
 }
 
@@ -1511,7 +1529,7 @@ interface host {
     use types.{
         attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
         thread-options,
-        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref,
+        slash-command, permission-mode, plugin-status, plugin-update, plugin-build, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
@@ -1866,6 +1884,11 @@ interface host {
     /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
     /// them, and running one there is up to you.
     scope-commands: func(names: list<string>);
+    /// Say what your command `name` (from your manifest) says and whether
+    /// it's on, now: ⌘K shows that (see `command-state`). Set it in `init`
+    /// and again whenever it changes; setting what it already says costs
+    /// nothing. Forgotten when your plugin reloads.
+    set-command-state: func(name: string, state: command-state);
     /// Mark some of your `drop`/`drop-reference` targets as items of a
     /// list laid out along an axis (rows: `vertical`, tabs: `horizontal`),
     /// by the start of their action (`("row-drop", vertical)` covers

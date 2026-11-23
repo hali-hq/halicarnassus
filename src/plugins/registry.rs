@@ -55,6 +55,9 @@ pub struct PluginEntry {
     /// Its commands bound only while one of its views has the keyboard
     /// (`scope-commands`). Cleared when it reloads.
     pub scoped_commands: Vec<String>,
+    /// What its commands say now, by name (`set-command-state`); one that
+    /// never said keeps its manifest's title. Cleared when it reloads.
+    pub command_states: Vec<(String, t::CommandState)>,
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
@@ -87,6 +90,28 @@ pub struct LoadedBuild {
 }
 
 impl PluginEntry {
+    /// Note what its command `name` says now (`set-command-state`). A name
+    /// its manifest doesn't have is a mistake: logged, not kept.
+    fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
+        if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
+            eprintln!("[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
+            return;
+        }
+        match self.command_states.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => old.clone_from(state),
+            None => self.command_states.push((name.to_owned(), state.clone())),
+        }
+    }
+
+    /// What its command `c` says now, and whether it's on: the state it
+    /// set, else the manifest's title (and not an on/off command).
+    fn command_now(&self, c: &t::CommandInfo) -> (String, Option<bool>) {
+        match self.command_states.iter().find(|(name, _)| *name == c.name) {
+            Some((_, state)) => (state.title.clone().unwrap_or_else(|| c.title.clone()), state.on),
+            None => (c.title.clone(), None),
+        }
+    }
+
     pub fn new(key: String, origin: Origin, source_dir: Option<PathBuf>, wasm_path: PathBuf) -> Self {
         PluginEntry {
             key,
@@ -103,6 +128,7 @@ impl PluginEntry {
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
             scoped_commands: Vec::new(),
+            command_states: Vec::new(),
             list_drops: Vec::new(),
             sliders: Vec::new(),
             mentions: Vec::new(),
@@ -481,7 +507,8 @@ impl PluginRegistry {
                 let defaults: Vec<String> = c.keys.iter().cloned().collect();
                 // The first of what it's bound to now (the user may have changed it).
                 let keys = super::keys::effective(&id, &defaults, config).into_iter().next();
-                out.push(t::CommandRef { id, title: c.title.clone(), keys, plugin_name: m.name.clone() });
+                let (title, on) = entry.command_now(c);
+                out.push(t::CommandRef { id, title, keys, plugin_name: m.name.clone(), on });
             }
         }
         out
@@ -1341,6 +1368,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     rebind_keys(cx);
                 }
             }
+            // ⌘K and `hal commands` read it when they list commands.
+            Effect::SetCommandState(name, state) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.set_command_state(&name, &state);
+                }
+            }),
             Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.list_drops.clone_from(&targets);
@@ -1658,6 +1691,23 @@ pub(crate) mod tests {
         assert!(r.builtin_of(own).is_none());
         assert!(std::ptr::eq(r.copy_of(builtin_files).unwrap(), copy));
         assert!(r.copy_of(builtin_terminal).is_none());
+    }
+
+    #[test]
+    fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
+        let mut e = project_entry(false);
+        let c = t::CommandInfo { name: "focus".into(), title: "Enter or exit focus".into(), keys: None };
+        e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
+        assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), None), "nothing set: the manifest's");
+        let state = |title: Option<&str>, on| t::CommandState { title: title.map(Into::into), on };
+        e.set_command_state("focus", &state(Some("Exit focus"), Some(true)));
+        e.set_command_state("other", &state(Some("Other"), Some(true)));
+        assert_eq!(e.command_now(&c), ("Exit focus".into(), Some(true)));
+        assert_eq!(e.command_states.len(), 1, "not one of its commands: not kept");
+        // A later state replaces it whole: no title goes back to the manifest's.
+        e.set_command_state("focus", &state(None, Some(false)));
+        assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), Some(false)));
+        assert_eq!(e.command_states.len(), 1);
     }
 
     #[test]
