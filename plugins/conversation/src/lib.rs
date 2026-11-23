@@ -36,8 +36,6 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, what else the row depends on). Saves
     /// refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows)>,
-    /// The thread whose session details popover is open (not persisted).
-    details: Option<String>,
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
@@ -134,6 +132,7 @@ impl Plugin for Conversation {
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
             .panel("thread", "Conversation")
+            .panel(drawer::SESSION, "Session")
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
@@ -151,6 +150,7 @@ impl Plugin for Conversation {
         if let Some(saved) = util::restore::<Conversation>(previous) {
             *self = saved;
         }
+        drawer::extend();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -159,6 +159,12 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
+        // The drawer's Session section. Before the bookkeeping below: it
+        // isn't a conversation, so it mustn't take a question's keys when
+        // it has the keyboard.
+        if view.surface == drawer::SESSION {
+            return thread.as_deref().and_then(host::thread).map_or_else(div, |info| drawer::session(&info));
+        }
         self.load_keys();
         if let Some(thread) = &thread
             && self.views.get(&view.id) != Some(thread)
@@ -437,15 +443,6 @@ impl Conversation {
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
-            "details" => {
-                let same = self.details.as_deref() == Some(arg);
-                self.details = (!same).then(|| arg.to_owned());
-                return;
-            }
-            "details-close" => {
-                self.details = None;
-                return;
-            }
             "drawer" => return self.toggle_drawer(arg),
             "drawer-close" => {
                 self.drawers.remove(arg);
@@ -1787,10 +1784,10 @@ fn aura() -> El {
 // ---- Header -----------------------------------------------------------------------
 
 impl Conversation {
-    /// Title and status. The model, session and cost live in a "session
-    /// details" popover: the info button or a right-click opens it. Where the
-    /// thread works is under the composer (`place_line`). Without `titled`,
-    /// everything but the title (the layout around it shows that).
+    /// Title and status. The model, session and cost are the drawer's
+    /// Session section: a right-click on the header opens it there. Where
+    /// the thread works is under the composer (`place_line`). Without
+    /// `titled`, everything but the title (the layout around it shows that).
     fn header(&self, thread: Option<&str>, width: f32, line: f32, titled: bool) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
         let Some(info) = thread.and_then(host::thread) else {
@@ -1798,105 +1795,37 @@ impl Conversation {
         };
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
         let running = info.status == ThreadStatus::Running;
-        let open = self.details.as_deref() == Some(info.id.as_str());
-        let toggle = format!("details:{}", info.id);
-        // The drawer: its button and the sections' summaries, and the drawer
-        // itself hanging from them when the pane is too narrow to dock it.
+        let session = action("drawer-open", format!("{}|{}", info.id, drawer::session_panel()));
+        // The drawer, hanging from the header when the pane is too narrow
+        // to dock it.
         let drawer_open = self.drawers.get(&info.id);
         let docked = self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
+        let floating = drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
+        // Hardly any room (a very narrow pane): the title, as much as fits,
+        // and whether it's working.
+        let tiny = width > 0. && width < TINY_HEADER_BELOW;
+        let row = row
+            .on_right_click(session)
+            .when(titled, |d| {
+                d.child(div().min_w(if tiny { 0. } else { 56. }).truncate().text_sm().medium().text_color("text").child(title))
+            })
+            .when(info.needs_input, |d| {
+                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
+            })
+            .when(running && !info.needs_input, |d| d.child(spinner()));
+        // No room for the drawer's button: it's a right-click away, and
+        // hangs from the end of the row.
+        if tiny {
+            return row.when_some(floating, |d, floating| d.child(div().relative().child(floating)));
+        }
+        // The drawer: its button and the sections' summaries.
         let controls = div()
             .relative()
             .flex_none()
             .child(drawer::header_controls(&info.id, drawer_open.is_some(), line))
-            .when_some(drawer_open.filter(|_| !docked), |d, picked| d.child(drawer::floating(&info.id, picked)));
-        let trigger = div()
-            .relative()
-            .flex_none()
-            .child(
-                icon_button("info")
-                    .tooltip("Session details")
-                    .on_click(toggle.clone())
-                    .when(open, |d| d.bg("surface-hover").text_color("text")),
-            )
-            .when(open, |d| d.child(session_details(&info)));
-        // Hardly any room (a very narrow pane): the title, as much as fits,
-        // and whether it's working. Details stay a right-click away.
-        if width > 0. && width < TINY_HEADER_BELOW {
-            return row
-                .on_right_click(toggle)
-                .when(titled, |d| d.child(div().min_w_0().truncate().text_sm().medium().text_color("text").child(title)))
-                .when(info.needs_input, |d| {
-                    d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-                })
-                .when(running && !info.needs_input, |d| d.child(spinner()))
-                .when(open, |d| d.child(div().relative().child(session_details(&info))));
-        }
-        row.on_right_click(toggle)
-            .when(titled, |d| d.child(div().min_w(56.).truncate().text_sm().medium().text_color("text").child(title)))
-            .when(info.needs_input, |d| {
-                d.child(div().flex_none().size(7.).rounded_full().bg("warning").tooltip("Waiting for you"))
-            })
-            .when(running && !info.needs_input, |d| d.child(spinner()))
-            .child(div().flex_1())
-            .child(buttons(controls, trigger))
+            .when_some(floating, |d, floating| d.child(floating));
+        row.child(div().flex_1()).child(controls)
     }
-}
-
-/// The header's buttons (the drawer's, then session details), spaced like
-/// the pane's own buttons right after them, so they read as one row.
-fn buttons(controls: El, trigger: El) -> El {
-    div().flex_none().flex_row().items_center().gap(2.).child(controls).child(trigger)
-}
-
-/// The popover under the header's info button: model, session, cost, folder.
-fn session_details(info: &ThreadInfo) -> El {
-    let (id, model) = model_name(info, &host::models());
-    let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
-    let row = |label: &str, value: El| {
-        div()
-            .flex_row()
-            .items_start()
-            .gap(12.)
-            .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
-            .child(div().flex_1().min_w_0().text_color("text").child(value))
-    };
-    let faint_mono = |s: String| sel_text(s).mono().text_color("text-muted");
-    overlay(OverlayAnchor::BelowRight)
-        .on_click_outside("details-close")
-        .id("session-details")
-        .mt(4.)
-        .w(340.)
-        .flex_col()
-        .gap(8.)
-        .p(12.)
-        .rounded(12.)
-        .bg("surface-raised")
-        .border_1()
-        .border_color("border-strong")
-        .shadow()
-        .text_xs()
-        .child(text("Session details").text_sm().medium().text_color("text"))
-        .child(row(
-            "Model",
-            div()
-                .flex_col()
-                .gap(2.)
-                .child(sel_text(model))
-                .when_some(model_id, |d, id| d.child(faint_mono(id))),
-        ))
-        .child(row(
-            "Session",
-            match info.session_id.clone() {
-                Some(session) => div()
-                    .flex_col()
-                    .gap(2.)
-                    .child(faint_mono(session).text_color("text"))
-                    .child(div().text_color("text-faint").child("Resumes with claude --resume")),
-                None => div().text_color("text-faint").child("Not started yet"),
-            },
-        ))
-        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
-        .child(row("Folder", faint_mono(info.cwd.clone())))
 }
 
 // ---- Tool details -------------------------------------------------------------------

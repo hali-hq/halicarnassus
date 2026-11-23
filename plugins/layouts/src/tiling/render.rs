@@ -399,7 +399,7 @@ impl Tiling {
             .when(top, |d| d.window_drag())
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
-            // everything in it (the session details button…) jumped about.
+            // everything in it (the drawer's button…) jumped about.
             .child(first_line(self.tools(pane, cx)));
         // A click anywhere else on the header focuses the pane (a
         // conversation's header is a view in the pane, so the host already

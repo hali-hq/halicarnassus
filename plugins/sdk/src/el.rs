@@ -17,7 +17,8 @@
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
 //! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right,
-//! circle, circle-dashed, circle-half, circle-check, circle-x (statuses). `glow` is a
+//! details (a panel with lines of text), circle, circle-dashed, circle-half,
+//! circle-check, circle-x (statuses). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
 //! app icon, drawn in its own colors (`text_color` doesn't tint it).
