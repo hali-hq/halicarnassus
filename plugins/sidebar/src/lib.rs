@@ -20,7 +20,7 @@ const LIST: &str = "sidebar-scroll";
 /// Keys the thread list takes while it has the keyboard itself (Sidebar:
 /// Focus the thread list, or a click in it): (name, title, defaults).
 /// Rebindable in Settings › Keybindings.
-const KEYS: [(&str, &str, &[&str]); 11] = [
+const KEYS: [(&str, &str, &[&str]); 12] = [
     ("next", "Sidebar: Next row", &["down", "j"]),
     ("prev", "Sidebar: Previous row", &["up", "k"]),
     ("open", "Sidebar: Open the thread, or fold the project", &["enter", "o"]),
@@ -30,6 +30,7 @@ const KEYS: [(&str, &str, &[&str]); 11] = [
     ("new-in", "Sidebar: New thread in the project", &["n"]),
     ("rename", "Sidebar: Rename the thread", &["r"]),
     ("fork", "Sidebar: Fork the thread", &["f"]),
+    ("move", "Sidebar: Move the thread to another project", &["m"]),
     ("archive", "Sidebar: Archive the thread", &["backspace", "delete"]),
     ("leave", "Sidebar: Back to the active thread", &["escape"]),
 ];
@@ -57,6 +58,8 @@ struct Sidebar {
     expanded: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
+    /// Choosing a project to move a thread to.
+    moving: Option<Moving>,
     /// The thread whose title is being edited.
     renaming: Option<Rename>,
     /// Showing archived threads instead of the projects.
@@ -71,6 +74,13 @@ struct Sidebar {
     entries: Vec<(Entry, usize)>,
     /// What `KEYS` are bound to (read on first render, again once rebound).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+}
+
+/// The "Move to project" chooser, open on a thread's row.
+struct Moving {
+    thread: String,
+    /// The choice the keyboard is on ([`move_choices`]).
+    cursor: usize,
 }
 
 #[derive(Default)]
@@ -102,7 +112,10 @@ impl Plugin for Sidebar {
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .command("show-more", "Project: Show all its threads, or fewer again", None)
-            .command("focus", "Sidebar: Focus the thread list", Some("cmd-0"));
+            .command("focus", "Sidebar: Focus the thread list", Some("cmd-0"))
+            .command("move-thread", "Thread: Move to another project…", None)
+            // Moving a thread changes where its sessions run.
+            .capability("threads");
         KEYS.iter()
             .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             .settings("settings", "Sidebar", "sidebar")
@@ -322,9 +335,11 @@ impl Plugin for Sidebar {
                     if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
                         drop_thread(dragged, target, drop.edge);
                     } else if let Some(project) = drop.action.strip_prefix("thread-to-top:") {
-                        // Only within its own project: a thread's project is its folder.
+                        // From another project: it moves to this one's folder.
                         if host::projects().iter().any(|p| p.path == project && p.threads.iter().any(|t| t == dragged)) {
                             host::move_thread(dragged, 0);
+                        } else {
+                            move_thread(dragged, project);
                         }
                     }
                 }
@@ -334,6 +349,12 @@ impl Plugin for Sidebar {
                 if let Some(rename) = &self.renaming {
                     host::set_input_text(RENAME, &rename.text);
                     host::focus_input(RENAME);
+                }
+                return;
+            }
+            UiEvent::FilesPicked((token, paths)) => {
+                if let (Some(id), Some(folder)) = (token.strip_prefix("move:"), paths.first()) {
+                    move_thread(id, folder);
                 }
                 return;
             }
@@ -418,7 +439,39 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open_in_tab(&Ref::thread(arg).as_string());
             }
-            "row-menu" => self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) },
+            "row-menu" => {
+                self.moving = None;
+                self.menu = if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) };
+            }
+            // From the row's menu or its key: choose where to.
+            "move-menu" => {
+                self.menu = None;
+                self.moving = Some(Moving { thread: arg.to_owned(), cursor: 0 });
+            }
+            // The command: the active thread, chosen in the list if it's
+            // showing, else in a folder picker.
+            "move-thread" => {
+                let Some(id) = host::active_thread() else { return };
+                // Its row shows the chooser: unfold its project.
+                if let Some(project) = host::projects().into_iter().find(|p| p.threads.contains(&id)) {
+                    self.collapsed.retain(|p| *p != project.path);
+                }
+                if self.focus() {
+                    self.moving = Some(Moving { thread: id, cursor: 0 });
+                } else {
+                    host::pick_folder(&format!("move:{id}"), "Move Here");
+                }
+            }
+            "move-to" => {
+                if let Some(moving) = self.moving.take() {
+                    match move_choices(&moving.thread).get(position_of(arg)) {
+                        Some(MoveChoice::Project { path, .. }) => move_thread(&moving.thread, path),
+                        Some(MoveChoice::Other) => host::pick_folder(&format!("move:{}", moving.thread), "Move Here"),
+                        None => {}
+                    }
+                }
+            }
+            "close-move" => self.moving = None,
             "close-menu" => self.menu = None,
             "archive" => {
                 self.menu = None;
@@ -521,7 +574,9 @@ impl Plugin for Sidebar {
             }
             "settings" => open_settings(None),
             "palette" => host::run_command("hal.palette/open"),
-            "focus" => self.focus(),
+            "focus" => {
+                self.focus();
+            }
             _ => {}
         }
     }
@@ -547,13 +602,16 @@ impl Sidebar {
     }
 
     /// Give the thread list the keyboard, on the active thread's row.
-    fn focus(&mut self) {
+    /// Give the thread list the keyboard, on the active thread. Whether the
+    /// list is showing to take it.
+    fn focus(&mut self) -> bool {
         let list = Ref::panel("hal.sidebar/threads").as_string();
-        let Some(view) = host::views().into_iter().find(|v| v.reference == list) else { return };
+        let Some(view) = host::views().into_iter().find(|v| v.reference == list) else { return false };
         self.archive = None;
         self.cursor = host::active_thread().map(Entry::Thread);
         self.scroll_to_cursor();
         host::focus_view_itself(view.id);
+        true
     }
 
     /// Keep the cursor's project in view (rows are inside their project's
@@ -573,8 +631,22 @@ impl Sidebar {
         };
         if name == "leave" {
             // View keys come before Esc closing a popup: close ours first.
-            if self.menu.take().is_none() {
+            if self.menu.take().is_none() && self.moving.take().is_none() {
                 leave();
+            }
+            return;
+        }
+        // The move chooser has the keyboard while it's open.
+        if let Some(moving) = &mut self.moving {
+            let count = move_choices(&moving.thread).len();
+            match name {
+                "next" => moving.cursor = (moving.cursor + 1).min(count.saturating_sub(1)),
+                "prev" => moving.cursor = moving.cursor.saturating_sub(1),
+                "open" => {
+                    let at = moving.cursor.to_string();
+                    self.handle(None, UiEvent::Action(action("move-to", &at)));
+                }
+                _ => {}
             }
             return;
         }
@@ -612,6 +684,7 @@ impl Sidebar {
             },
             ("rename", Entry::Thread(id)) => action("rename", id),
             ("fork", Entry::Thread(id)) => action("fork", id),
+            ("move", Entry::Thread(id)) => action("move-menu", id),
             ("archive", Entry::Thread(id)) => {
                 // Stay on the list: the row after it, else the one before.
                 let next = rows.get(at + 1).or_else(|| at.checked_sub(1).and_then(|ix| rows.get(ix)));
@@ -632,6 +705,7 @@ impl Sidebar {
             format!("{} open", key("open")),
             format!("{}{} fold", key("fold"), key("unfold")),
             format!("{} rename", key("rename")),
+            format!("{} move to project", key("move")),
             format!("{} archive", key("archive")),
             format!("{} new", key("new-in")),
         ];
@@ -925,6 +999,7 @@ impl Sidebar {
                     .text_color("text-faint")
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| d.child(row_menu(thread)))
+            .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| d.child(move_menu(m)))
     }
 }
 
@@ -1208,7 +1283,90 @@ fn row_menu(thread: &ThreadSummary) -> El {
         .child(div().h(1.).my(4.).bg("border"))
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
+        .child(item("Move to project…", "", action("move-menu", id)))
         .child(item("Archive", "", action("archive", id)))
+}
+
+/// Where the "Move to project" chooser can move a thread to.
+enum MoveChoice {
+    /// Another project, to its folder.
+    Project { path: String, name: String },
+    /// A folder picker.
+    Other,
+}
+
+/// The projects thread `id` isn't in, in the list's order, then "Other
+/// folder…".
+fn move_choices(id: &str) -> Vec<MoveChoice> {
+    host::projects()
+        .into_iter()
+        .filter(|p| !p.threads.iter().any(|t| t == id))
+        .map(|p| MoveChoice::Project { path: p.path, name: p.name })
+        .chain(std::iter::once(MoveChoice::Other))
+        .collect()
+}
+
+/// `move-to:<n>`'s choice index.
+fn position_of(arg: &str) -> usize {
+    arg.parse().unwrap_or(usize::MAX)
+}
+
+/// Move thread `id` to work in `folder`, saying why not if it can't.
+fn move_thread(id: &str, folder: &str) {
+    if let Err(err) = host::move_thread_to_folder(id, folder) {
+        let _ = host::notify(&NotificationSpec {
+            key: format!("move:{id}"),
+            kind: "thread.move-failed".into(),
+            level: NotificationLevel::Warning,
+            title: "Couldn't move the thread".into(),
+            body: Some(err),
+            open: None,
+            actions: Vec::new(),
+            sticky: false,
+        });
+    }
+}
+
+/// The chooser for moving a thread: the other projects, then a folder
+/// picker. ↑/↓ and Enter work while the list has the keyboard.
+fn move_menu(moving: &Moving) -> El {
+    let choices = move_choices(&moving.thread);
+    let mut menu = overlay(OverlayAnchor::BelowLeft)
+        .on_click_outside("close-move")
+        .id(format!("move-menu-{}", moving.thread))
+        .mt(2.)
+        .w(240.)
+        .p(4.)
+        .rounded(10.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .shadow()
+        .flex_col()
+        .child(div().px(10.).py(4.).text_xs().text_color("text-faint").child("Move to project"));
+    for (ix, choice) in choices.iter().enumerate() {
+        let (label, detail) = match choice {
+            MoveChoice::Project { path, name } => (name.clone(), Some(path.clone())),
+            MoveChoice::Other => ("Other folder…".to_owned(), None),
+        };
+        menu = menu.child(
+            div()
+                .flex_col()
+                .px(10.)
+                .py(5.)
+                .rounded(6.)
+                .text_sm()
+                .text_color("text")
+                .hover(|s| s.bg("surface-hover"))
+                .when(ix == moving.cursor, |d| d.bg("selection"))
+                .on_click(action("move-to", &ix.to_string()))
+                .child(div().truncate().child(label))
+                .when_some(detail, |d, path| {
+                    d.child(div().truncate().text_xs().text_color("text-faint").child(path))
+                }),
+        );
+    }
+    menu
 }
 
 impl Sidebar {

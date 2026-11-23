@@ -113,6 +113,10 @@ pub struct ThreadSnapshot {
     /// Where the session was last working, if it moved from `cwd`.
     #[serde(default)]
     pub work_dir: Option<PathBuf>,
+    /// The folder the session last worked in before the thread was moved to
+    /// `cwd`, until the session runs there (see `Thread::move_to_folder`).
+    #[serde(default)]
+    pub moved_from: Option<PathBuf>,
     /// Messages steered or queued and not yet in the transcript.
     #[serde(default)]
     pub outbox: Vec<Outgoing>,
@@ -164,6 +168,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub claude_config_dir: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<&'a Path>,
     pub outbox: &'a [Outgoing],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,

@@ -392,6 +392,13 @@ impl Host for HostState {
     fn move_thread(&mut self, id: String, to: u32) {
         self.effects.push(Effect::MoveThread(id, to as usize));
     }
+    fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
+        self.drive_threads("move threads to another folder")?;
+        let cx = self.app();
+        let (_, folder) = app_state::get(cx).read(cx).check_move(&id, Path::new(&folder), cx)?;
+        self.effects.push(Effect::MoveThreadToFolder(id, folder));
+        Ok(())
+    }
     fn archived_threads(&mut self) -> Vec<t::ArchivedThread> {
         let cx = self.app();
         let state = app_state::get(cx);
@@ -571,6 +578,9 @@ impl Host for HostState {
     }
     fn pick_files(&mut self, token: String, images_only: bool) {
         self.effects.push(Effect::PickFiles(token, images_only));
+    }
+    fn pick_folder(&mut self, token: String, prompt: String) {
+        self.effects.push(Effect::PickFolder(token, prompt));
     }
     fn import_attachment(&mut self, path: String) -> Result<t::Attachment, String> {
         attachments::import_file(Path::new(&path))

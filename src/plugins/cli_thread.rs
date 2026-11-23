@@ -49,6 +49,10 @@ pub const HELP: &str = "\
                                     thread, for the recipient and in the transcript
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
+  hal thread move <id> <folder>     have it work in another folder from now on, which puts it
+                                    in that folder's project (a worktree's is its repository's).
+                                    It must be idle; its next message resumes the conversation
+                                    there. Subthreads it started in its folder go with it
   hal thread show <id> [--last N]   status and the last N transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until its turn ends or it needs the user; prints its reply.
                                     Default 600 s; --timeout 0 waits as long as it takes
@@ -65,6 +69,7 @@ fn usage(sub: Option<&str>) -> String {
     let sub = match sub {
         Some("ls") => "list",
         Some("rm") => "delete",
+        Some("mv") => "move",
         Some(sub) => sub,
         None => return HELP.to_owned(),
     };
@@ -153,6 +158,24 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
                 let id = thread.read(cx).id.clone();
                 match app_state::get(cx).update(cx, |state, cx| state.fork_thread(&id, opts.focus, cx)) {
                     Ok(fork) => ok(format!("Forked {id} as {}.", fork.read(cx).id)),
+                    Err(err) => fail(err),
+                }
+            })
+        }
+        Some("move" | "mv") => {
+            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread move <id> <folder>`") };
+            let folder = opts.text();
+            if folder.trim().is_empty() {
+                return fail("Which folder? `hal thread move <id> <folder>`");
+            }
+            let folder = cwd.join(folder.trim());
+            cx.update(|cx| {
+                let id = match find(&id, cx) {
+                    Ok(thread) => thread.read(cx).id.clone(),
+                    Err(err) => return fail(err),
+                };
+                match app_state::get(cx).update(cx, |state, cx| state.move_thread_to_folder(&id, &folder, cx)) {
+                    Ok(()) => ok(format!("Moved {id} to {}.", folder.display())),
                     Err(err) => fail(err),
                 }
             })
