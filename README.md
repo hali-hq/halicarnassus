@@ -103,7 +103,9 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
   see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
-  Claude thread just before its cache expires, off by default), **Composer** (model, effort and
+  Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
+  default: turning it on adds Codex's models to the picker, and it says whether Codex was
+  found), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
   Sections can be grouped: one joins another as a tab (`host::extend` with
