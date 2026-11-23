@@ -508,58 +508,116 @@ fn refresh_later(window: &Window, cx: &mut App) {
     });
 }
 
+/// What a capability lets a plugin do: a phrase to finish "Allow it to …",
+/// and a sentence saying what that means.
+fn capability_words(capability: &str) -> (String, &'static str) {
+    let (what, detail) = match capability {
+        crate::processes::CAPABILITY => (
+            "run programs",
+            "Start processes and terminals on this Mac, as you. They can read and change your \
+             files like anything you run in a terminal.",
+        ),
+        crate::textfiles::CAPABILITY => ("read files", "Read files on this Mac that you can read, to show them."),
+        super::fs::WRITE => ("write files", "Create, change and delete files on this Mac that you can change."),
+        crate::processes::grants::THREADS => (
+            "drive Claude threads",
+            "Start Claude threads, send them messages, answer their permission prompts and switch \
+             them to full access. Those threads can then do whatever Claude may do.",
+        ),
+        crate::processes::grants::WEB => ("open web pages", "Show web pages, which can reach the network."),
+        other => return (format!("use “{other}”"), "A capability this app doesn't know."),
+    };
+    (what.to_owned(), detail)
+}
+
+/// `text` with its first letter in upper case.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// "May this plugin run programs?" over everything, until answered (here or
 /// with `hal grant`/`hal revoke`). In-app rather than a native sheet, so the
-/// app can always quit and screenshots show it.
+/// app can always quit and screenshots show it. One card asks about all a
+/// plugin wants, or about a project's plugins and all they want.
 fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
     let answer = |allow: bool| {
         let question = question.clone();
         move |cx: &mut App| crate::processes::grants::answer(&question, allow, cx)
     };
-    let (what, detail) = if question.capability == crate::processes::CAPABILITY {
-        (
-            "run programs".to_owned(),
-            "wants to start processes and terminals on this Mac, as you. \
-             They can read and change your files like anything you run in a terminal.",
-        )
-    } else if question.capability == crate::textfiles::CAPABILITY {
-        (
-            "read files".to_owned(),
-            "wants to read files on this Mac that you can read, to show them.",
-        )
-    } else if question.capability == super::fs::WRITE {
-        (
-            "write files".to_owned(),
-            "wants to create, change and delete files on this Mac that you can change.",
-        )
-    } else if question.capability == crate::processes::grants::THREADS {
-        (
-            "drive Claude threads".to_owned(),
-            "wants to start Claude threads, send them messages, answer their permission prompts \
-             and switch them to full access. Those threads can then do whatever Claude may do.",
-        )
-    } else {
-        (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
+    // A line in the card's list: a name in the text color, then what it means.
+    let item = |name: String, detail: String| {
+        div()
+            .flex()
+            .flex_col()
+            .text_sm()
+            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().text_color(theme::text_muted()).child(detail))
     };
-    let (title, body) = if question.grantee.is_none() {
-        let folder = std::path::Path::new(&question.plugin)
-            .file_name()
-            .map_or_else(|| question.plugin.clone(), |n| n.to_string_lossy().into_owned());
-        (
-            format!("Load plugins from “{folder}”?"),
-            format!(
-                "{} has plugins in .halicarnassus/plugins. They're built from the project's code and \
-                 run inside the app. Only load plugins from projects you trust.",
-                question.plugin
-            ),
-        )
-    } else {
-        (
-            format!("Allow “{}” to {what}?", question.name),
-            // Where it comes from: any plugin can declare a built-in's id.
-            format!("The plugin {}, {}, {detail} Only allow plugins you trust.", question.plugin, question.from),
-        )
+    let muted = |text: String| div().text_sm().text_color(theme::text_muted()).child(text);
+    let (title, intro, items, outro) = match question {
+        Question::Plugin {
+            id,
+            name,
+            from,
+            capabilities,
+            ..
+        } => {
+            let words: Vec<(String, &str)> = capabilities.iter().map(|c| capability_words(c)).collect();
+            let whats: Vec<String> = words.iter().map(|(what, _)| what.clone()).collect();
+            (
+                format!("Allow “{name}” to {}?", and_list(&whats)),
+                // Where it comes from: any plugin can declare a built-in's id.
+                format!("The plugin {id}, {from}, wants to:"),
+                words
+                    .into_iter()
+                    .map(|(what, detail)| item(capitalize(&what), detail.to_owned()))
+                    .collect::<Vec<_>>(),
+                "Only allow plugins you trust.",
+            )
+        }
+        Question::Project { folder, plugins } => {
+            let short = std::path::Path::new(folder)
+                .file_name()
+                .map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+            let asks = plugins.iter().any(|(_, capabilities)| !capabilities.is_empty());
+            (
+                format!("Load plugins from “{short}”?"),
+                format!(
+                    "{folder} has plugins in .halicarnassus/plugins. They're built from the project's code and \
+                     run inside the app.{}",
+                    if asks { " Allowing also lets them:" } else { "" }
+                ),
+                plugins
+                    .iter()
+                    .filter(|(_, capabilities)| !capabilities.is_empty())
+                    .map(|(key, capabilities)| {
+                        let whats: Vec<String> = capabilities.iter().map(|c| capability_words(c).0).collect();
+                        item(key.clone(), capitalize(&and_list(&whats)))
+                    })
+                    .collect(),
+                "Only load plugins from projects you trust.",
+            )
+        }
     };
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(muted(intro))
+        .children(items)
+        .child(muted(outro.to_owned()));
     div()
         .id("approval-layer")
         .absolute()
@@ -593,7 +651,7 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
-                .child(div().text_sm().text_color(theme::text_muted()).child(body))
+                .child(body)
                 .child(
                     div()
                         .text_xs()

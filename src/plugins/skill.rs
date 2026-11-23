@@ -592,7 +592,9 @@ links the app doesn't open itself (not web pages, `thread:` or `file:`) as
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.
 The app asks once whether to trust a project's plugins, then builds and loads them like your
-own. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
+own. That question also lists the capabilities each plugin's source asks for, read from its
+`.capability("…")` calls before it's built, and allowing it allows those: so pass capabilities
+to `.capability` as string literals, or the plugin asks again when it first uses one. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
 `[workspace]`; `.halicarnassus/sdk` is a link to the app's SDK that the app makes (and
 gitignores). They're scoped to that project: their panels, commands and `call` work only in
 threads inside it, unless the manifest says `.app_wide()`. The task tracker in the
