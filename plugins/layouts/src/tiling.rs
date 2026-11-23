@@ -430,9 +430,6 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
-    /// A pane a preset put the terminal panel in, waiting for the terminal
-    /// it asked for: the next `terminal:` opened goes there instead.
-    awaiting_terminal: Option<u32>,
     /// Where ⌘P's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
@@ -515,7 +512,6 @@ impl Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,

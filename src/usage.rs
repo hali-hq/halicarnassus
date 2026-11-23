@@ -240,7 +240,10 @@ mod sys {
         let info = unsafe { info.assume_init() };
         Some(Rusage {
             footprint: info.ri_phys_footprint,
-            footprint_peak: info.ri_lifetime_max_phys_footprint,
+            // The kernel updates its lifetime maximum lazily, so the current footprint
+            // can be read above it for a moment while memory grows. The peak is never
+            // below the present.
+            footprint_peak: info.ri_lifetime_max_phys_footprint.max(info.ri_phys_footprint),
             cpu_ns: mach_ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         })
     }
@@ -464,7 +467,7 @@ mod tests {
         let sample = sample();
         let app = sample.app;
         assert!(app.footprint > 1 << 20, "footprint {}", app.footprint);
-        assert!(app.footprint_peak >= app.footprint);
+        assert!(app.footprint_peak >= app.footprint, "peak {}", app.footprint_peak);
         assert!(app.heap > 0 && app.heap_in_use > 0);
         assert!(app.cpu_ns > 0);
     }

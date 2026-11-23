@@ -223,6 +223,12 @@ impl Tiling {
             .unwrap_or(ids[0])
     }
 
+    /// The slot of the pane the accent marks ([`Tiling::command_pane`]), as
+    /// the views in it are mounted.
+    pub fn command_slot(&self) -> String {
+        self.root.pane(self.command_pane()).map(slot_of).unwrap_or_default()
+    }
+
     /// The thread the pane commands act on shows, if it shows one.
     pub fn command_thread(&self) -> Option<String> {
         let show = &self.root.pane(self.command_pane())?.show;

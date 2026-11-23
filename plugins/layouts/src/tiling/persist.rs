@@ -163,7 +163,6 @@ impl Persist for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
