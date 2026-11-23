@@ -61,7 +61,7 @@ and watch the window update while you keep working.
   list, and anything carrying a reference can be dragged onto a pane. The host also keeps
   where you went lately (`visit`/`recent`), so both list the same things first.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
-  right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
+  right, ⇧⌘D down, or the pane's buttons). ⌘N adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
@@ -263,7 +263,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
-`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T`/`⌘⇧W` new/close workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T`/`⌘⇧W` new/close workspace · `⌘N` new pane (Enter, Enter: a new thread there) · `⌘⇧N` new thread beside · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Change any of them, the composer's send/queue/newline keys included, in **Settings →
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.

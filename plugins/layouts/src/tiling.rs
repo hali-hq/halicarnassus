@@ -5,9 +5,9 @@
 //! `terminal:`…). Drag a pane's grip onto another pane's edge to move it
 //! there, or onto its center to swap the two; drag a divider to resize; use the
 //! pane's buttons and menu to split, close or change what it shows.
-//! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
+//! ⌘N adds a ghost pane that the arrow keys move about, like a tiling window
 //! manager (see `move_ghost`); Enter puts it there and opens its picker.
-//! ⇧⌘P (Pane: Move) lifts the focused pane into the same ghost to move it.
+//! ⇧⌘N (Pane: Move) lifts the focused pane into the same ghost to move it.
 //! While choosing, the panes are drawn as Enter would leave them (see
 //! `chosen`), but the real tree doesn't change until Enter.
 //!
@@ -21,7 +21,7 @@
 //! Here: the types (panes, tabs, the tree) and what's in the tree. By concern:
 //! `tree` (inserting, taking, measuring), `focus` (which pane acts, the arrow
 //! keys), `open` (showing references, new threads, closing), `tabs`, `sizes`
-//! (resizing, the sidebar), `presets`, `ghost` (⌘P), `picker`, `events`
+//! (resizing, the sidebar), `presets`, `ghost` (⌘N), `picker`, `events`
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
 
@@ -397,12 +397,12 @@ pub struct Tiling {
     /// A pane a preset put the terminal panel in, waiting for the terminal
     /// it asked for: the next `terminal:` opened goes there instead.
     awaiting_terminal: Option<u32>,
-    /// Where ⌘P's ghost would go while the arrow keys move it about. The
+    /// Where ⌘N's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
     ghost: Option<Spot>,
     /// What Enter shows in the ghost's pane: a reference (⌘K's ⌘Enter), or
-    /// "" for an empty pane with its picker open (⌘P).
+    /// "" for an empty pane with its picker open (⌘N).
     ghost_shows: String,
     /// The pane Pane: Move lifted into the ghost: Enter moves it where the
     /// ghost is instead of adding a pane. Only means something with a ghost.

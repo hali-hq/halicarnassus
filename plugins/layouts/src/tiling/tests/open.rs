@@ -173,7 +173,7 @@ fn a_new_thread_replaces_the_focused_panel() {
     t.place(tasks, Placement::Auto);
     let panel = t.focused;
     assert_eq!(t.root.pane(panel).unwrap().show, tasks);
-    // ⌘N with the Tasks pane focused: the thread replaces it there.
+    // New thread with the Tasks pane focused: the thread replaces it there.
     assert!(t.fill_focused_panel("thread:x"));
     assert_eq!((t.focused, t.root.pane(panel).unwrap().show.as_str()), (panel, "thread:x"));
     assert_eq!(t.root.pane(3).unwrap().show, "thread:");

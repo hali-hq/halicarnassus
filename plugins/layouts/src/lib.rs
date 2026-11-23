@@ -183,7 +183,7 @@ impl Plugin for Layouts {
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
-            .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
+            .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-n"))
             .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
@@ -236,7 +236,7 @@ impl Plugin for Layouts {
         util::save(self)
     }
 
-    /// `open-choosing` (the host's, for `host::open_choosing`): ⌘P's ghost
+    /// `open-choosing` (the host's, for `host::open_choosing`): ⌘N's ghost
     /// carrying the reference, so the user places its pane. `open-in-tab`
     /// (`host::open_in_tab`): a new tab in the pane last used.
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
@@ -307,7 +307,7 @@ impl Plugin for Layouts {
         self.load();
         let changed = match event {
             HostEvent::FocusChanged(Some(view)) => self.tiling().focus_view(view),
-            // A thread became active without being opened (⌘N, Customize…):
+            // A thread became active without being opened (New thread, Customize…):
             // show it, unless a pane already does (in another workspace too).
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 self.active = Some(thread.clone());
