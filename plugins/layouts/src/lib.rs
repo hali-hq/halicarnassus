@@ -206,7 +206,7 @@ impl Plugin for Layouts {
             .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
             .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None)
             .command("new-workspace", "Workspace: New", Some("cmd-shift-t"))
-            .command("close-workspace", "Workspace: Close", None)
+            .command("close-workspace", "Workspace: Close", Some("cmd-shift-w"))
             .command("next-workspace", "Workspace: Next", Some("cmd-shift-]"))
             .command("previous-workspace", "Workspace: Previous", Some("cmd-shift-["))
             .command("workspace-menu", "Workspace: Rename or set project…", None);
