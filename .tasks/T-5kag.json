@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795463359,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch project-plugin-permissions (cb746a7), merged to main. The trust card for a project's plugins now lists what each plugin's source asks for (its .capability(\"…\") literals, read off the main thread before building) and allowing it allows those too (manager::declared_capabilities, grants::set_project_trust). A plugin that asks anyway (one the scan missed, or any non-project plugin) gets one card for everything its manifest declares and hasn't been answered, not one per capability (grants::request_approval, Question is now an enum; card in root.rs). Answering part of a card with hal grant shrinks it.",
+      "thread": "Project-specific plugins in git"
+    }
+  ],
   "created": 1795310496,
   "description": "An external (project) plugin should ask for every capability it needs at once, together with trusting the project, instead of a separate Allow prompt for each one (trust, read files, write files…).",
   "id": "T-5kag",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Project plugins ask for all their permissions up front",
-  "updated": 1795318980
+  "updated": 1795463359
 }
