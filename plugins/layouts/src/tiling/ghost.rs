@@ -359,10 +359,13 @@ impl Tiling {
                 true
             }
             "escape" => {
-                if let Some(pane) = self.moving {
-                    self.give_keyboard(pane);
-                }
+                // The keyboard goes back to the pane it came from: the one
+                // being moved, else the one ⌘P was pressed in. Left on the
+                // ghost's field, gone once the ghost is, the next Escape
+                // would reach the app's own binding and interrupt Claude.
+                let pane = self.moving.unwrap_or_else(|| self.command_pane());
                 self.drop_ghost();
+                self.give_keyboard(pane);
                 false
             }
             _ => false,
