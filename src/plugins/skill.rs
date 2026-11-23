@@ -672,9 +672,11 @@ Rules:
   `hal_sdk::shown(ref)` says whether it's on screen. A panel that shows a kind of reference
   declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
   `host::publish_catalog` lists things a pane can show (one entry per open item). An entry
-  `<kind>:new` ("New terminal") is a launcher in a new pane's picker: your viewer, asked to
-  show it, starts the new thing and calls `hal.layouts`' `show-instead [launcher, new ref]`
-  (`hal.terminal` and `hal.browser` do this).
+  `<kind>:new` ("New terminal") is a launcher: a new pane's picker and ⌘K both list it. Your
+  viewer, asked to show it, starts the new thing and calls `hal.layouts`' `show-instead
+  [launcher, new ref]` (`hal.terminal`, `hal.browser` and `hal.git-history` do this). A pane
+  you offer should have one, so it's in both lists. A command of yours with the same title
+  shares its row in ⌘K: Enter runs the command (its keys show), ⌘Enter places the launcher.
   `host::views()`/`focused_view()` say what's on screen and where focus is (with
   `HostEvent::ViewsChanged`/`FocusChanged`). Pane tabs behind others and workspaces in
   other window tabs aren't on screen: `host::offscreen()` lists what they show (a layout
