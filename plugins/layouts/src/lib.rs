@@ -100,7 +100,7 @@ impl Layouts {
                 // Saved before workspaces: it's the first one.
                 self.ws = workspaces::Workspaces::from_tiling(tiling);
             }
-            self.ws.publish_offscreen();
+            self.ws.publish();
         }
     }
 
@@ -108,7 +108,7 @@ impl Layouts {
         host::kv_set("workspaces", Some(&self.ws.to_json().to_string()));
         // What a build from before workspaces reads: the one on screen.
         host::kv_set("tiling", Some(&self.ws.tiling().to_json().to_string()));
-        self.ws.publish_offscreen();
+        self.ws.publish();
     }
 
     /// Draw panes as `chrome` from now on, and remember it.
@@ -444,7 +444,7 @@ impl Plugin for Layouts {
         if has_workspaces && let Some(saved) = util::restore::<Layouts>(previous) {
             *self = saved;
             self.loaded = true;
-            self.ws.publish_offscreen();
+            self.ws.publish();
         }
         self.chrome = host::kv_get(PANE_STYLE_KEY).and_then(|s| tiling::Chrome::parse(&s)).unwrap_or_default();
         self.apply_chrome();
@@ -600,6 +600,8 @@ impl Plugin for Layouts {
             self.save();
         }
         self.ws.note_elsewhere();
+        // Changes mostly come with a save, which says them; this catches the rest.
+        self.ws.publish_context();
         self.publish_accent();
         self.publish_command_states();
         // With several workspaces, their tabs take the title bar (not in

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn the_workspace_is_about_the_thread_focused_last() {
+    // Sidebar (2) · 3 (empty) · 10 · 11.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.root.pane_mut(3).unwrap().show = String::new();
+    // Never focused one showing a thread: the first in the tree.
+    t.focus(3);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t10"));
+    t.focus(11);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t11"));
+    // Going to a panel keeps the thread you were in.
+    t.root.pane_mut(10).unwrap().show = "panel:hal.files/files".into();
+    t.focus(10);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t11"));
+    // None shows a thread: nothing.
+    t.root.pane_mut(11).unwrap().show = "panel:hal.terminal/terminal".into();
+    assert_eq!(t.workspace_thread(), None);
+}
+
+#[test]
 fn neighbors_by_direction() {
     // Sidebar (2) · 3 · [10 over 11].
     let mut t = Tiling::default();

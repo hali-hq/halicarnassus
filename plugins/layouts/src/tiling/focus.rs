@@ -261,6 +261,20 @@ impl Tiling {
         self.root.pane(self.command_pane()).map(slot_of).unwrap_or_default()
     }
 
+    /// The thread this workspace is about: the one shown in the pane focused
+    /// most recently of those showing one (else the first in the tree that
+    /// does). Tabs behind others don't count.
+    pub fn workspace_thread(&self) -> Option<String> {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        Some(self.focused)
+            .into_iter()
+            .chain(self.recent.iter().copied())
+            .chain(ids.iter().copied())
+            .filter(|id| ids.contains(id))
+            .find_map(|id| self.root.pane(id)?.show.strip_prefix("thread:").filter(|t| !t.is_empty()).map(str::to_owned))
+    }
+
     /// The thread the pane commands act on shows, if it shows one.
     pub fn command_thread(&self) -> Option<String> {
         let show = &self.root.pane(self.command_pane())?.show;
