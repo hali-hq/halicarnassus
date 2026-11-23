@@ -24,9 +24,16 @@
 //! another way. `hal grant <id>` / `hal revoke <id>` answer it too, and
 //! `HAL_GRANT_ALL=1` allows everything (scripted tests).
 //!
+//! A plugin's first request asks about everything its manifest asks for
+//! that the user hasn't answered yet, on one card, rather than one card per
+//! capability as each is first used.
+//!
 //! Trusting a project's plugins ([`TRUST`](crate::plugins::manager::TRUST))
 //! goes through the same card, but is kept by the project's folder in
-//! `UiConfig::capabilities` (see [`project_trust`]).
+//! `UiConfig::capabilities` (see [`project_trust`]). That card also lists
+//! what the project's plugins will ask for (read from their source before
+//! they're built, since building runs the project's code), and allowing it
+//! allows those too: one question per project instead of one per capability.
 
 use std::path::PathBuf;
 
@@ -49,6 +56,16 @@ pub const THREADS: &str = "threads";
 /// The capability web pages need (`webview-open`): a page can reach the
 /// network, which nothing else in the sandbox can.
 pub const WEB: &str = "web";
+
+/// The capabilities the user is asked about. Any other a manifest names
+/// (`importer`, `agent-provider`) says what the plugin is, not what it may do.
+pub const ASKED: [&str; 5] = [
+    CAPABILITY,
+    crate::textfiles::CAPABILITY,
+    crate::plugins::fs::WRITE,
+    THREADS,
+    WEB,
+];
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
@@ -164,11 +181,18 @@ enum Standing {
     Unanswered(Grantee),
 }
 
-fn standing(host: &HostState, capability: &str) -> Standing {
+/// Whether built-ins (and the user's copies of them) have `capability`
+/// without asking, given what their manifest declares: see
+/// [`trusted_builtin`].
+fn builtins_have(capability: &str, declared: &[String]) -> bool {
     // Built-in agent providers run their agent CLI as the app runs Claude
     // Code: asking first would hold up every thread.
-    let provider = capability == CAPABILITY && host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
-    if (capability == THREADS || capability == WEB || provider)
+    let provider = capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
+    capability == THREADS || capability == WEB || provider
+}
+
+fn standing(host: &HostState, capability: &str) -> Standing {
+    if builtins_have(capability, &host.capabilities)
         && let Some((origin, key)) = &host.source
         && trusted_builtin(&host.plugin_id, *origin, key, host.app())
     {
@@ -283,18 +307,33 @@ pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
         .is_some_and(|entry| trusted_builtin(id, entry.origin, &entry.key, cx))
 }
 
+/// A project's plugins by crate name, each with the capabilities its source
+/// asks for ([`crate::plugins::manager::declared_capabilities`]).
+pub type ProjectPlugins = Vec<(String, Vec<String>)>;
+
 /// A question waiting for the user.
-#[derive(Clone, PartialEq)]
-pub struct Question {
-    /// The plugin's id, or the project's folder for [`TRUST`].
-    pub plugin: String,
-    /// The plugin's display name.
-    pub name: String,
-    pub capability: String,
-    /// Who the answer is for; None for [`TRUST`] (kept by `plugin`, the folder).
-    pub grantee: Option<Grantee>,
-    /// Where the plugin comes from ([`Grantee::describe`]); empty for [`TRUST`].
-    pub from: String,
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// May a plugin have these capabilities?
+    Plugin {
+        /// The plugin's id.
+        id: String,
+        /// The plugin's display name.
+        name: String,
+        /// Who the answer is for.
+        grantee: Grantee,
+        /// Where the plugin comes from ([`Grantee::describe`]).
+        from: String,
+        /// What it asks for: the one it tried to use first, then the rest
+        /// of its manifest's unanswered ones.
+        capabilities: Vec<String>,
+    },
+    /// May the project in `folder` load its plugins ([`TRUST`]), and have
+    /// what they ask for?
+    Project {
+        folder: String,
+        plugins: ProjectPlugins,
+    },
 }
 
 /// Questions waiting to be answered, oldest first. The root shows the first.
@@ -317,8 +356,12 @@ pub fn is_allowed(grantee: &Grantee, capability: &str, cx: &App) -> Option<bool>
 
 /// Whether the user is being asked about `grantee` right now.
 pub fn is_pending(grantee: &Grantee, capability: &str, cx: &App) -> bool {
-    cx.try_global::<PendingApprovals>()
-        .is_some_and(|p| p.0.iter().any(|q| q.grantee.as_ref() == Some(grantee) && q.capability == capability))
+    cx.try_global::<PendingApprovals>().is_some_and(|p| {
+        p.0.iter().any(|q| {
+            matches!(q, Question::Plugin { grantee: g, capabilities, .. }
+                if g == grantee && capabilities.iter().any(|c| c == capability))
+        })
+    })
 }
 
 /// The loaded plugins a grant to `grantee` covers (a built-in and its copy).
@@ -336,15 +379,21 @@ fn entries_of<'a>(
 /// plugin's processes. Every plugin hears `plugins-changed`, so one waiting
 /// for approval can retry.
 pub fn grant(grantee: &Grantee, capability: &str, allow: bool, cx: &mut App) {
+    grant_each(grantee, &[capability.to_owned()], allow, cx);
+}
+
+/// [`grant`] for several capabilities at once (one card's answer).
+fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut App) {
     let key = grantee.config_key();
     config::update(cx, |c| {
-        c.grants
-            .entry(key.clone())
-            .or_default()
-            .insert(capability.to_owned(), allow);
+        let grants = c.grants.entry(key.clone()).or_default();
+        for capability in capabilities {
+            grants.insert(capability.clone(), allow);
+        }
     });
     eprintln!(
-        "[processes] {key}: “{capability}” {}",
+        "[processes] {key}: “{}” {}",
+        capabilities.join("”, “"),
         if allow { "allowed" } else { "declined" }
     );
     if !allow {
@@ -359,59 +408,88 @@ pub fn grant(grantee: &Grantee, capability: &str, allow: bool, cx: &mut App) {
             .unwrap_or_default();
         ids.sort();
         ids.dedup();
+        let declined = |name: &str| capabilities.iter().any(|c| c == name);
         for id in ids {
-            if capability == CAPABILITY {
+            if declined(CAPABILITY) {
                 super::kill_plugin(&id);
             }
-            if capability == crate::textfiles::CAPABILITY {
+            if declined(crate::textfiles::CAPABILITY) {
                 crate::textfiles::close_plugin(&id);
                 crate::plugins::fs::unwatch_plugin(&id);
             }
         }
     }
-    answered(
-        |q| q.grantee.as_ref() == Some(grantee) && q.capability == capability,
-        cx,
-    );
+    settle(cx);
 }
 
-/// Take answered questions off the card, and tell every plugin.
-fn answered(question: impl Fn(&Question) -> bool, cx: &mut App) {
-    if let Some(pending) = cx.try_global::<PendingApprovals>()
-        && pending.0.iter().any(&question)
-    {
-        cx.global_mut::<PendingApprovals>()
-            .0
-            .retain(|q| !question(q));
+/// Take what's been answered off the card (a question about several
+/// capabilities may have had some answered with `hal grant`), and tell every
+/// plugin.
+fn settle(cx: &mut App) {
+    if let Some(pending) = cx.try_global::<PendingApprovals>() {
+        let mut questions = pending.0.clone();
+        for question in &mut questions {
+            if let Question::Plugin { grantee, capabilities, .. } = question {
+                capabilities.retain(|c| is_allowed(grantee, c, cx).is_none());
+            }
+        }
+        questions.retain(|q| match q {
+            Question::Plugin { capabilities, .. } => !capabilities.is_empty(),
+            Question::Project { folder, .. } => project_trust(folder, cx).is_none(),
+        });
+        if questions != pending.0 {
+            cx.global_mut::<PendingApprovals>().0 = questions;
+        }
     }
     plugins::broadcast(t::HostEvent::PluginsChanged, cx);
 }
 
-/// Ask the user (once) whether `grantee`, serving plugin `id`, may have `capability`.
+/// Ask the user (once) whether `grantee`, serving plugin `id`, may have
+/// `capability`, and on the same card about the rest of what its manifest
+/// asks for that hasn't been answered.
 pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut App) {
     if is_allowed(&grantee, capability, cx).is_some() || is_pending(&grantee, capability, cx) {
         return;
     }
+    // A card about this plugin is up already: add this to it.
+    if let Some(Question::Plugin { capabilities, .. }) = cx
+        .default_global::<PendingApprovals>()
+        .0
+        .iter_mut()
+        .find(|q| matches!(q, Question::Plugin { grantee: g, .. } if g == &grantee))
+    {
+        capabilities.push(capability.to_owned());
+        cx.refresh_windows();
+        return;
+    }
     let registry = cx.try_global::<PluginRegistry>();
-    let name = registry
-        .and_then(|r| {
-            entries_of(&grantee, r)
-                .find_map(|e| e.manifest.as_ref())
-                .map(|m| m.name.clone())
-        })
-        .unwrap_or_else(|| id.to_owned());
+    let manifest = registry.and_then(|r| entries_of(&grantee, r).find_map(|e| e.manifest.as_ref()));
+    let name = manifest.map_or_else(|| id.to_owned(), |m| m.name.clone());
+    let declared = manifest.map(|m| m.capabilities.as_slice()).unwrap_or_default();
+    let builtin = matches!(grantee, Grantee::Builtin(_));
+    let mut capabilities = vec![capability.to_owned()];
+    for other in declared {
+        if ASKED.contains(&other.as_str())
+            && !capabilities.contains(other)
+            && !(builtin && builtins_have(other, declared))
+            && is_allowed(&grantee, other, cx).is_none()
+        {
+            capabilities.push(other.clone());
+        }
+    }
     let from = registry.map(|r| grantee.describe(r)).unwrap_or_default();
     eprintln!(
-        "[processes] asking the user whether {id} ({}) may use “{capability}”",
-        grantee.config_key()
+        "[processes] asking the user whether {id} ({}) may use “{}”",
+        grantee.config_key(),
+        capabilities.join("”, “")
     );
     ask(
-        Question {
-            plugin: id.to_owned(),
+        Question::Plugin {
+            id: id.to_owned(),
             name,
-            capability: capability.to_owned(),
-            grantee: Some(grantee),
+            grantee,
             from,
+            capabilities,
         },
         cx,
     );
@@ -436,48 +514,77 @@ pub fn project_trust(folder: &str, cx: &App) -> Option<bool> {
         .copied()
 }
 
-/// Ask the user (once) whether to load the plugins of the project in `folder`.
-pub fn request_project_trust(folder: &str, cx: &mut App) {
-    let pending = cx.try_global::<PendingApprovals>().is_some_and(|p| {
+/// Whether the user is being asked to trust the project in `folder` right now.
+pub fn is_project_pending(folder: &str, cx: &App) -> bool {
+    cx.try_global::<PendingApprovals>().is_some_and(|p| {
         p.0.iter()
-            .any(|q| q.grantee.is_none() && q.plugin == folder)
-    });
-    if project_trust(folder, cx).is_some() || pending {
+            .any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
+    })
+}
+
+/// Ask the user (once) whether to load the plugins of the project in
+/// `folder`: each by crate name, with the capabilities it asks for.
+pub fn request_project_trust(folder: &str, plugins: ProjectPlugins, cx: &mut App) {
+    if project_trust(folder, cx).is_some() || is_project_pending(folder, cx) {
         return;
     }
     eprintln!("[processes] asking the user whether to load {folder}'s plugins");
     ask(
-        Question {
-            plugin: folder.to_owned(),
-            name: folder.to_owned(),
-            capability: TRUST.to_owned(),
-            grantee: None,
-            from: String::new(),
+        Question::Project {
+            folder: folder.to_owned(),
+            plugins,
         },
         cx,
     );
 }
 
-/// Record whether the user trusts the project in `folder`.
+/// Record whether the user trusts the project in `folder`. Trusting it
+/// while its card is up allows what the card listed too, except what was
+/// answered before.
 pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
+    let listed: ProjectPlugins = cx
+        .try_global::<PendingApprovals>()
+        .and_then(|p| {
+            p.0.iter().find_map(|q| match q {
+                Question::Project { folder: f, plugins } if f == folder => Some(plugins.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    let root = PathBuf::from(folder);
     config::update(cx, |c| {
         c.capabilities
             .entry(folder.to_owned())
             .or_default()
             .insert(TRUST.to_owned(), allow);
+        if allow {
+            for (key, capabilities) in &listed {
+                let grants = c
+                    .grants
+                    .entry(Grantee::Project(root.clone(), key.clone()).config_key())
+                    .or_default();
+                for capability in capabilities {
+                    grants.entry(capability.clone()).or_insert(true);
+                }
+            }
+        }
     });
     eprintln!(
         "[processes] {folder}: plugins {}",
         if allow { "trusted" } else { "not trusted" }
     );
-    answered(|q| q.grantee.is_none() && q.plugin == folder, cx);
+    settle(cx);
 }
 
 /// Answer a question on the card.
 pub fn answer(question: &Question, allow: bool, cx: &mut App) {
-    match &question.grantee {
-        Some(grantee) => grant(grantee, &question.capability, allow, cx),
-        None => set_project_trust(&question.plugin, allow, cx),
+    match question {
+        Question::Plugin {
+            grantee,
+            capabilities,
+            ..
+        } => grant_each(grantee, capabilities, allow, cx),
+        Question::Project { folder, .. } => set_project_trust(folder, allow, cx),
     }
 }
 
@@ -627,6 +734,83 @@ mod tests {
             grantee("x", Origin::Project, "gone", &r),
             None,
             "an unknown project plugin is nobody"
+        );
+    }
+
+    /// The questions up after `requests` (index into `plugins`, capability),
+    /// each plugin's manifest declaring the capabilities it's paired with,
+    /// and nothing answered yet: (grant key, capabilities asked) per card.
+    fn questions_after(
+        plugins: Vec<(PluginEntry, &[&str])>,
+        requests: &[(usize, &str)],
+    ) -> Vec<(String, Vec<String>)> {
+        let entries: Vec<PluginEntry> = plugins
+            .into_iter()
+            .map(|(mut e, declared)| {
+                if let Some(m) = e.manifest.as_mut() {
+                    m.capabilities = declared.iter().map(|c| (*c).to_owned()).collect();
+                }
+                e
+            })
+            .collect();
+        let r = registry(entries);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let grantees: Vec<Grantee> = r.entries.iter().filter_map(|e| grantee_of(e, &r)).collect();
+            let ids: Vec<String> = r.entries.iter().filter_map(|e| e.id().map(str::to_owned)).collect();
+            cx.set_global(r);
+            for &(i, capability) in requests {
+                request_approval(grantees[i].clone(), &ids[i], capability, cx);
+            }
+            cx.global::<PendingApprovals>()
+                .0
+                .iter()
+                .map(|q| match q {
+                    Question::Plugin { grantee, capabilities, .. } => (grantee.config_key(), capabilities.clone()),
+                    Question::Project { folder, .. } => (folder.clone(), Vec::new()),
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_plugin_is_asked_about_everything_it_declares_at_once() {
+        let questions = questions_after(
+            vec![(
+                entry("tasks", Origin::Project, "hal.tasks"),
+                &["importer", "write-files", "read-files", "threads"],
+            )],
+            &[(0, "read-files"), (0, "write-files"), (0, "threads")],
+        );
+        assert_eq!(
+            questions,
+            [(
+                "project:tasks@/repo".to_owned(),
+                vec!["read-files".to_owned(), "write-files".to_owned(), "threads".to_owned()]
+            )],
+            "one card: what it used first, then the rest it declares, not roles like importer"
+        );
+    }
+
+    #[test]
+    fn built_ins_are_not_asked_about_what_they_have_anyway() {
+        let questions = questions_after(
+            vec![
+                (entry("browser", Origin::Builtin, "hal.browser"), &["web", "threads", "read-files"]),
+                (entry("files", Origin::Builtin, "hal.files"), &["read-files", "process"]),
+            ],
+            &[(0, "read-files"), (1, "process")],
+        );
+        assert_eq!(
+            questions,
+            [
+                ("builtin:browser".to_owned(), vec!["read-files".to_owned()]),
+                (
+                    "builtin:files".to_owned(),
+                    vec!["process".to_owned(), "read-files".to_owned()]
+                ),
+            ],
         );
     }
 
