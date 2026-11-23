@@ -4,6 +4,7 @@
 use super::*;
 
 mod focus;
+mod focus_mode;
 mod ghost;
 mod open;
 mod persist;

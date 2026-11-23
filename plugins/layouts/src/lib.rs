@@ -206,6 +206,15 @@ impl Layouts {
         self.publish_accent();
     }
 
+    /// A command that rearranges the panes: it leaves focus mode first, so
+    /// the user sees what they arrange.
+    fn arrange(&mut self, f: impl FnOnce(&mut tiling::Tiling)) {
+        self.command(|t| {
+            t.leave_focus_mode();
+            f(t);
+        });
+    }
+
     /// ⌘W on the last pane does nothing: with other workspaces to fall back
     /// on, say that ⇧⌘W closes this one (unless that's unbound).
     fn close_pane(&mut self) {
@@ -331,6 +340,7 @@ impl Plugin for Layouts {
             .command("panes-islands", "Layout: Islands (rounded panes, gaps between them)", None)
             .command("panes-flat", "Layout: Edge to edge panes", None)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
+            .command("focus-mode", "Pane: Enter or exit focus mode (only this pane, centred)", Some("cmd-shift-f"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
             .command("pick-here", "Pane: New, in place (choose what it shows)", Some("cmd-n"))
@@ -530,8 +540,9 @@ impl Plugin for Layouts {
         }
         self.ws.note_elsewhere();
         self.publish_accent();
-        // With several workspaces, their tabs take the title bar.
-        let layout = if self.ws.shows_bar() {
+        // With several workspaces, their tabs take the title bar (not in
+        // focus mode: the pane's own tabs do).
+        let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
             div()
                 .size_full()
                 .flex_col()
@@ -563,11 +574,12 @@ impl Plugin for Layouts {
                     "panes-islands" => self.set_chrome(tiling::Chrome::Islands),
                     "panes-flat" => self.set_chrome(tiling::Chrome::Flat),
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
-                    "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
-                    "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
+                    "focus-mode" => self.command(tiling::Tiling::toggle_focus_mode),
+                    "split-right" => self.arrange(|t| t.split_focused(Axis::Horizontal)),
+                    "split-down" => self.arrange(|t| t.split_focused(Axis::Vertical)),
                     "pick-here" => self.command(tiling::Tiling::pick_here),
-                    "new-pane" => self.command(tiling::Tiling::new_pane),
-                    "move-pane" => self.command(tiling::Tiling::move_pane),
+                    "new-pane" => self.arrange(tiling::Tiling::new_pane),
+                    "move-pane" => self.arrange(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "new-tab" => self.command(tiling::Tiling::new_tab),
                     "rename-tab" => self.command(tiling::Tiling::rename_tab),
@@ -590,11 +602,11 @@ impl Plugin for Layouts {
                     "forward" => self.command(|t| {
                         t.go(true);
                     }),
-                    "reset-tiling" => self.command(tiling::Tiling::reset),
-                    "equalize" => self.command(|t| {
+                    "reset-tiling" => self.arrange(tiling::Tiling::reset),
+                    "equalize" => self.arrange(|t| {
                         t.equalize();
                     }),
-                    "flip-split" => self.command(|t| {
+                    "flip-split" => self.arrange(|t| {
                         t.flip_split();
                     }),
                     "new-workspace" => self.ws_command(workspaces::Workspaces::add),
@@ -610,18 +622,22 @@ impl Plugin for Layouts {
                     "previous-workspace" => self.ws_command(|w| {
                         w.step(false);
                     }),
-                    "workspace-menu" => self.ws_command(workspaces::Workspaces::menu_for_active),
+                    // Its menu hangs from the workspaces' bar, which focus mode hides.
+                    "workspace-menu" => self.ws_command(|w| {
+                        w.tiling_mut().leave_focus_mode();
+                        w.menu_for_active();
+                    }),
                     c if let Some(n) = c.strip_prefix("workspace-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
                         self.ws_command(|w| {
                             w.switch(n);
                         });
                     }
                     c if let Some(preset) = tiling::Preset::from_command(c) => {
-                        self.command(|t| t.apply_preset(preset));
+                        self.arrange(|t| t.apply_preset(preset));
                     }
                     // ⌃⌘ + arrow.
                     c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
-                        self.command(|t| {
+                        self.arrange(|t| {
                             if t.move_boundary(dir, tiling::RESIZE_STEP)
                                 && let Some((ms, token)) = t.flash_timer()
                             {

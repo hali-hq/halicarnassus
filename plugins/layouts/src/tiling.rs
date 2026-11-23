@@ -20,7 +20,7 @@
 //!
 //! Here: the types (panes, tabs, the tree) and what's in the tree. By concern:
 //! `tree` (inserting, taking, measuring), `focus` (which pane acts, the arrow
-//! keys), `open` (showing references, new threads, closing), `tabs`, `sizes`
+//! keys), `focus_mode` (⇧⌘F: one pane alone), `open` (showing references, new threads, closing), `tabs`, `sizes`
 //! (resizing, the sidebar), `presets`, `ghost` (⌘P), `picker`, `events`
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
@@ -36,6 +36,7 @@ use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
 
 mod events;
 mod focus;
+mod focus_mode;
 mod ghost;
 mod open;
 mod persist;
@@ -445,6 +446,8 @@ pub struct Tiling {
     stepped: Option<(Dir, Spot, Spot)>,
     /// The sidebar's width share when ⌘B hid it, to put it back the same.
     sidebar_share: Option<f32>,
+    /// Only the focused pane shows, centred (see `focus_mode`).
+    focus_mode: bool,
     /// The last pane added, with the tree's shape just before and just after:
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
@@ -514,6 +517,7 @@ impl Tiling {
             moving: None,
             stepped: None,
             sidebar_share: None,
+            focus_mode: false,
             added: None,
             flash: None,
             elsewhere: Vec::new(),
@@ -611,18 +615,21 @@ impl Tiling {
         self.collect_references(false)
     }
 
-    /// What the tabs behind others show: not on screen, though their
-    /// workspace is.
+    /// What the tabs behind others show, and in focus mode the other panes:
+    /// not on screen, though their workspace is.
     pub fn hidden_references(&self) -> Vec<String> {
         self.collect_references(true)
     }
 
     fn collect_references(&self, hidden_only: bool) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        // In focus mode the other panes are out of sight too.
+        let alone = self.focus_mode_pane();
         for id in self.pane_ids() {
             let Some(p) = self.root.pane(id) else { continue };
+            let drawn = alone.is_none_or(|a| a == id);
             for (ix, show) in p.tab_shows().into_iter().enumerate() {
-                if (hidden_only && ix == p.current_tab())
+                if (hidden_only && drawn && ix == p.current_tab())
                     || show.is_empty()
                     || show == "thread:"
                     || show == SIDEBAR
