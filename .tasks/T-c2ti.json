@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795394118,
+      "by": "Paulius Imbrasas",
+      "text": "Moved to backlog: nothing needs it yet. Its only use was the orchestrator plugin (T-kh0q, not started), whose design is report-and-stop (workers `hal call orch report`, the orchestrator messages them back), and orchestration today runs through `hal thread new` and messages, not plugin calls. Revisit once the orchestrator exists if workers should block for their next task instead of stopping.",
+      "thread": "Is Task T-c2ti Still Relevant"
+    }
+  ],
   "created": 1795311062,
   "description": "`call` must answer within the 1.5 s budget. Let a plugin answer later (`call-reply(token, result)`, with `hal` waiting), so a worker can ask the orchestrator \"what's next?\" and block. Optional: report-and-stop works without it.",
   "id": "T-c2ti",
@@ -9,7 +16,7 @@
   ],
   "priority": 4,
   "size": "m",
-  "status": "todo",
+  "status": "backlog",
   "title": "Deferred replies to hal call",
-  "updated": 1795318980
+  "updated": 1795394118
 }
