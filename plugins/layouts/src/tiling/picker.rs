@@ -101,15 +101,15 @@ impl Tiling {
     }
 
     /// A new thread in `pane` (its picker's "New thread"), in the
-    /// workspace's project, else the active thread's. It arrives as the
-    /// active thread (`thread_activated`).
+    /// workspace's project, else (no folder given) the host's pick: the
+    /// active thread's project, not the worktree it may be in. It arrives as
+    /// the active thread (`thread_activated`).
     pub(super) fn new_thread_in(&mut self, pane: u32) -> bool {
         self.menu = None;
         self.query = None;
         self.focus(pane);
-        let cwd = self.project.clone().or_else(|| host::active_thread().as_deref().and_then(host::thread).map(|t| t.cwd));
         self.awaiting_thread = Some(pane);
-        host::new_pane_thread(cwd.as_deref());
+        host::new_pane_thread(self.project.as_deref());
         false
     }
 
