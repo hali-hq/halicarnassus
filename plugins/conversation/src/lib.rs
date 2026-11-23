@@ -18,6 +18,8 @@ mod hal_call;
 mod time;
 
 const CONTENT_MAX_W: f32 = 760.;
+/// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
+const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
 const LIVE_SUBAGENT_STEPS: usize = 4;
 const OUTPUT_PREVIEW_LINES: usize = 40;
@@ -2244,8 +2246,10 @@ fn place_line(thread: &str, width: f32) -> El {
             tip.push_str(&format!("\nMoved there from {}", info.cwd));
         }
     }
-    // The composer's side padding, plus its box's inner padding.
-    let side = if width > 0. && width < 400. { 12. } else { 24. } + 12.;
+    // Laid out like the composer above it (a centered column with its side
+    // padding), and indented by its box's inner padding, so in a wide pane
+    // the line sits under the box rather than at the pane's edge.
+    let side = if width > 0. && width < 400. { 12. } else { 24. };
     div()
         .flex_none()
         .w_full()
@@ -2253,7 +2257,8 @@ fn place_line(thread: &str, width: f32) -> El {
         .pb(6.)
         .px(side)
         .flex_row()
-        .child(
+        .justify_center()
+        .child(div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
             div()
                 .min_w_0()
                 .flex_row()
@@ -2274,7 +2279,7 @@ fn place_line(thread: &str, width: f32) -> El {
                         )
                 })
                 .when(worktree, |d| d.child(div().flex_none().text_color("text-faint").child("worktree"))),
-        )
+        ))
 }
 
 fn project_name(cwd: &str) -> String {
