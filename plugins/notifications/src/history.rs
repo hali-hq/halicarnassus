@@ -1,0 +1,409 @@
+//! The History panel: every notification this plugin has seen, newest
+//! first, so a toast that faded or was withdrawn isn't lost.
+//!
+//! The host forgets a notification once it's withdrawn, dismissed or
+//! clicked, so the list is kept here, from what `host::notifications`
+//! shows each time it changes, and saved with `host::kv_set` (the newest
+//! [`MAX_KEPT`]). An entry is unread until the user clicks or dismisses it
+//! (as a toast or here) or marks them all read.
+
+use hal_sdk::*;
+
+/// The panel's name.
+pub const PANEL: &str = "history";
+/// `host::kv_*`: the saved list.
+const KV: &str = "history";
+const MAX_KEPT: usize = 200;
+/// The scrolling list, for `scroll_to_child`.
+const ROWS: &str = "history-rows";
+/// The longest body a row shows.
+const MAX_BODY: usize = 300;
+
+/// The panel's keys while it has the keyboard: (name, title, defaults).
+pub const KEYS: [(&str, &str, &[&str]); 6] = [
+    ("history-next", "Notifications: Next", &["down", "j"]),
+    ("history-prev", "Notifications: Previous", &["up", "k"]),
+    ("history-open", "Notifications: Open", &["enter"]),
+    ("history-remove", "Notifications: Remove from history", &["d", "backspace"]),
+    ("history-read", "Notifications: Mark all read", &["m"]),
+    ("history-clear", "Notifications: Clear history", &["shift-backspace"]),
+];
+
+#[derive(Clone, Default)]
+pub struct Entry {
+    pub id: u64,
+    source: String,
+    source_name: String,
+    kind: String,
+    /// "info", "success", "warning" or "error".
+    level: String,
+    title: String,
+    body: String,
+    /// What a click opens; empty for nothing.
+    open: String,
+    /// When it was sent (unix milliseconds).
+    at: u64,
+    /// Gone from the host's list (withdrawn, dismissed or clicked).
+    closed: bool,
+    read: bool,
+}
+
+persist!(Entry { id, source, source_name, kind, level, title, body, open, at, closed, read });
+
+#[derive(Default)]
+pub struct History {
+    /// Oldest first.
+    entries: Vec<Entry>,
+    /// The selected entry's id.
+    selected: Option<u64>,
+    /// The keys bound to [`KEYS`] now, once asked.
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+}
+
+impl History {
+    pub fn load() -> Self {
+        let entries = host::kv_get(KV)
+            .and_then(|saved| util::restore::<Vec<Entry>>(Some(saved)))
+            .unwrap_or_default();
+        History { entries, ..History::default() }
+    }
+
+    fn save(&self) {
+        host::kv_set(KV, util::save(&self.entries).as_deref());
+    }
+
+    /// Bring the list up to date with the host's: add new notifications,
+    /// close the ones that are gone.
+    pub fn record(&mut self, live: &[Notification]) {
+        let mut changed = false;
+        for n in live {
+            if !self.entries.iter().any(|e| e.id == n.id) {
+                self.entries.push(entry(n));
+                changed = true;
+            }
+        }
+        for e in self.entries.iter_mut().filter(|e| !e.closed) {
+            if !live.iter().any(|n| n.id == e.id) {
+                e.closed = true;
+                changed = true;
+            }
+        }
+        if self.entries.len() > MAX_KEPT {
+            let excess = self.entries.len() - MAX_KEPT;
+            self.entries.drain(..excess);
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    /// The user handled notification `id` (clicked or dismissed it).
+    pub fn mark_read(&mut self, id: u64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id && !e.read) {
+            e.read = true;
+            self.save();
+        }
+    }
+
+    pub fn unread(&self) -> usize {
+        self.entries.iter().filter(|e| !e.read).count()
+    }
+
+    pub fn keybindings_changed(&mut self) {
+        self.keys = None;
+    }
+
+    /// The entries newest first, as the panel lists them.
+    fn newest_first(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().rev()
+    }
+
+    /// Open entry `id`: still live, it's as if its toast were clicked;
+    /// otherwise what it's about is shown, if anything.
+    fn open(&mut self, id: u64) {
+        let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        self.selected = Some(id);
+        self.mark_read(id);
+        if !e.closed {
+            host::activate_notification(id, None);
+        } else if !e.open.is_empty() {
+            host::open(&e.open, Placement::Auto);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        let Some(at) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        if !self.entries[at].closed {
+            host::dismiss_notification(id);
+        }
+        // Select the next row down (an older entry), else the one above.
+        let below = at.checked_sub(1).and_then(|i| self.entries.get(i)).map(|e| e.id);
+        let above = self.entries.get(at + 1).map(|e| e.id);
+        self.entries.remove(at);
+        self.selected = below.or(above);
+        self.save();
+    }
+
+    fn mark_all_read(&mut self) {
+        for e in &mut self.entries {
+            e.read = true;
+        }
+        self.save();
+    }
+
+    fn clear(&mut self) {
+        // Only the history: live notifications stay (they'd come back anyway).
+        self.entries.retain(|e| !e.closed);
+        for e in &mut self.entries {
+            e.read = true;
+        }
+        self.selected = None;
+        self.save();
+    }
+
+    /// Move the selection `step` rows down the panel (towards older ones).
+    fn step(&mut self, step: isize) {
+        let ids: Vec<u64> = self.newest_first().map(|e| e.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let here = self.selected.and_then(|id| ids.iter().position(|&i| i == id));
+        let next = match here {
+            None => 0,
+            Some(ix) => ix.saturating_add_signed(step).min(ids.len() - 1),
+        };
+        self.selected = Some(ids[next]);
+        host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+    }
+
+    /// The selected entry, or the newest.
+    fn current(&self) -> Option<u64> {
+        self.selected
+            .filter(|id| self.entries.iter().any(|e| e.id == *id))
+            .or_else(|| self.newest_first().next().map(|e| e.id))
+    }
+
+    /// An action from the panel ("history-open:<id>", …); whether it was one.
+    pub fn action(&mut self, name: &str, arg: &str) -> bool {
+        let id = arg.parse::<u64>().ok();
+        match (name, id) {
+            ("history-focus", Some(view)) => host::focus_view_itself(view),
+            ("history-open", Some(id)) => self.open(id),
+            ("history-remove", Some(id)) => self.remove(id),
+            ("history-read", _) => self.mark_all_read(),
+            ("history-clear", _) => self.clear(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key pressed while the panel has the keyboard.
+    pub fn key(&mut self, key: &str) {
+        let Some(name) = KEYS
+            .iter()
+            .map(|(name, ..)| *name)
+            .find(|name| self.keys_of(name).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        match name {
+            "history-next" => self.step(1),
+            "history-prev" => self.step(-1),
+            "history-open" => {
+                if let Some(id) = self.current() {
+                    self.open(id);
+                }
+            }
+            "history-remove" => {
+                if let Some(id) = self.current() {
+                    self.remove(id);
+                }
+            }
+            "history-read" => self.mark_all_read(),
+            "history-clear" => self.clear(),
+            _ => {}
+        }
+    }
+
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    fn sync_keys(&mut self) {
+        if self.keys.is_none() {
+            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            self.keys = Some(keys);
+        }
+    }
+
+    /// The panel. `toasts`: the notifications whose toasts are up now.
+    pub fn render(&mut self, view: &ViewInfo, toasts: &[u64]) -> El {
+        self.sync_keys();
+        let now_ms = host::now().saturating_mul(1000);
+        let selected = self.current();
+        let unread = self.unread();
+        let rows: Vec<El> = self
+            .newest_first()
+            .map(|e| row(e, Some(e.id) == selected, toasts.contains(&e.id), now_ms))
+            .collect();
+        let header = div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(14.)
+            .py(10.)
+            .border_b(1.)
+            .border_color("border")
+            .child(text("Notifications").text_sm().semibold())
+            .when(unread > 0, |d| {
+                d.child(
+                    text(format!("{unread} unread"))
+                        .text_xs()
+                        .text_color("accent")
+                        .px(6.)
+                        .py(1.)
+                        .rounded_full()
+                        .bg("accent-soft"),
+                )
+            })
+            .child(div().flex_1())
+            .when(unread > 0, |d| {
+                d.child(ghost_button("Mark all read").on_click("history-read"))
+            })
+            .when(!self.entries.is_empty(), |d| {
+                d.child(ghost_button("Clear").on_click("history-clear"))
+            });
+        let body = if rows.is_empty() {
+            div().p(24.).flex_col().items_center().gap(6.).child(
+                text("No notifications yet.").text_sm().text_color("text-muted"),
+            ).child(
+                text("Toasts land here too, so one that faded isn't lost.")
+                    .text_xs()
+                    .text_color("text-faint"),
+            )
+        } else {
+            div().flex_col().py(4.).children(rows)
+        };
+        let label = |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| util::pretty_keys(k));
+        let hints = [
+            format!("{}{} select", label("history-prev"), label("history-next")),
+            format!("{} open", label("history-open")),
+            format!("{} remove", label("history-remove")),
+            format!("{} mark read", label("history-read")),
+            format!("{} clear", label("history-clear")),
+        ];
+        div()
+            .size_full()
+            .flex_col()
+            .on_click(action("history-focus", view.id))
+            .child(header)
+            .child(div().id(ROWS).flex_1().min_h(0.).scroll_y().flex_col().child(body))
+            .child(
+                div()
+                    .flex_none()
+                    .px(12.)
+                    .py(4.)
+                    .border_t(1.)
+                    .border_color("border")
+                    .text_xs()
+                    .text_color("text-faint")
+                    .truncate()
+                    .child(hints.join("  ·  ")),
+            )
+    }
+}
+
+fn entry(n: &Notification) -> Entry {
+    let level = match n.level {
+        NotificationLevel::Info => "info",
+        NotificationLevel::Success => "success",
+        NotificationLevel::Warning => "warning",
+        NotificationLevel::Error => "error",
+    };
+    Entry {
+        id: n.id,
+        source: n.source.clone(),
+        source_name: n.source_name.clone(),
+        kind: n.kind.clone(),
+        level: level.into(),
+        title: n.title.clone(),
+        body: n.body.clone().unwrap_or_default(),
+        open: n.open.clone().unwrap_or_default(),
+        at: n.at,
+        closed: false,
+        // Sent about what the user was looking at: they've seen it.
+        read: n.quiet,
+    }
+}
+
+fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
+    let (glyph, color) = match e.level.as_str() {
+        "success" => ("check", "success"),
+        "warning" => ("alert", "warning"),
+        "error" => ("alert", "danger"),
+        _ => ("info", "accent"),
+    };
+    let age = util::short_age(now_ms.saturating_sub(e.at) / 1000);
+    let mut meta = vec![e.source_name.clone(), age];
+    if toast {
+        meta.push("toast up".into());
+    }
+    div()
+        .id(format!("entry-{}", e.id))
+        .mx(6.)
+        .px(8.)
+        .py(8.)
+        .rounded(8.)
+        .flex_row()
+        .items_start()
+        .gap(10.)
+        .cursor_pointer()
+        .when(selected, |d| d.bg("surface-hover"))
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(action("history-open", e.id))
+        .tooltip(if e.open.is_empty() { &e.kind } else { &e.open })
+        .child(
+            div()
+                .flex_none()
+                .w(6.)
+                .h(6.)
+                .mt(6.)
+                .rounded_full()
+                .bg("accent")
+                .when(e.read, |d| d.opacity(0.)),
+        )
+        .child(icon(glyph).size(15.).text_color(color).mt(1.).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w(0.)
+                .flex_col()
+                .gap(2.)
+                .child(
+                    text(e.title.clone())
+                        .text_sm()
+                        .truncate()
+                        .when(!e.read, |t| t.semibold())
+                        .text_color(if e.read { "text-muted" } else { "text" }),
+                )
+                .when(!e.body.is_empty(), |d| {
+                    d.child(text(super::clip(&e.body, MAX_BODY)).text_xs().text_color("text-muted"))
+                })
+                .child(text(meta.join(" · ")).text_xs().text_color("text-faint")),
+        )
+        .child(
+            icon_button("x")
+                .flex_none()
+                .tooltip("Remove from history")
+                .on_click(action("history-remove", e.id)),
+        )
+}

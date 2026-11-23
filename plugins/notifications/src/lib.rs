@@ -17,6 +17,11 @@
 //!   for threads another thread started, or turns a plugin or another
 //!   thread started (idle-compact's `/compact`), which the user is not
 //!   waiting on. Withdrawn when the next turn starts.
+//!
+//! The History panel (`history`, ⇧⌘H) lists every notification seen here,
+//! so one whose toast faded or was withdrawn isn't lost.
+
+mod history;
 
 use std::collections::BTreeSet;
 
@@ -46,6 +51,7 @@ struct Notifications {
     due: BTreeSet<u64>,
     /// The pointer is over the toasts.
     hovered: bool,
+    history: history::History,
 }
 
 impl Notifications {
@@ -60,6 +66,7 @@ impl Notifications {
     /// Give each new toast that fades its timer; forget ids that are gone.
     fn sync(&mut self) {
         let all = host::notifications();
+        self.history.record(&all);
         let live: BTreeSet<u64> = all.iter().map(|n| n.id).collect();
         self.faded.retain(|id| live.contains(id));
         self.timed.retain(|id| live.contains(id));
@@ -319,11 +326,13 @@ fn first_paragraph(text: &str) -> String {
 
 impl Plugin for Notifications {
     fn manifest(&self) -> Manifest {
-        manifest(ID, "Notifications")
+        let mut m = manifest(ID, "Notifications")
             .description(
                 "Toasts for notifications, and the app's own: a thread needs you, or finished",
             )
             .panel(TOASTS, "Notifications")
+            .panel(history::PANEL, "Notification history")
+            .command("history", "Notification history", Some("cmd-shift-h"))
             .command(
                 "open-newest",
                 "Open the newest notification",
@@ -333,12 +342,16 @@ impl Plugin for Notifications {
                 "dismiss-all",
                 "Dismiss all notifications",
                 Some("cmd-shift-x"),
-            )
-            .build()
+            );
+        for (name, title, defaults) in history::KEYS {
+            m = m.key(name, title, defaults);
+        }
+        m.build()
     }
 
     fn init(&mut self, previous: Option<String>) {
         host::set_toast_panel(Some(TOASTS));
+        self.history = history::History::load();
         if let Some(previous) = previous {
             self.faded = previous
                 .split(',')
@@ -387,6 +400,10 @@ impl Plugin for Notifications {
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
             TOASTS => self.render_toasts(),
+            history::PANEL => {
+                let toasts: Vec<u64> = self.toasts(&host::notifications()).iter().map(|n| n.id).collect();
+                self.history.render(view, &toasts)
+            }
             _ => div(),
         }
     }
@@ -398,11 +415,13 @@ impl Plugin for Notifications {
                 match name {
                     "open" => {
                         if let Ok(id) = arg.parse() {
+                            self.history.mark_read(id);
                             host::activate_notification(id, None);
                         }
                     }
                     "dismiss" => {
                         if let Ok(id) = arg.parse() {
+                            self.history.mark_read(id);
                             host::dismiss_notification(id);
                         }
                     }
@@ -410,11 +429,14 @@ impl Plugin for Notifications {
                         if let Some((id, act)) = arg.split_once(':')
                             && let Ok(id) = id.parse()
                         {
+                            self.history.mark_read(id);
                             host::activate_notification(id, Some(act));
                         }
                     }
                     "stack" => self.hover(arg == "in"),
-                    _ => {}
+                    _ => {
+                        self.history.action(name, arg);
+                    }
                 }
             }
             UiEvent::Timer(token) => {
@@ -422,17 +444,28 @@ impl Plugin for Notifications {
                     self.fade(id);
                 }
             }
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.history.key(&key),
             UiEvent::Command(name) => {
                 let toasts = self.toasts(&host::notifications());
                 match name.as_str() {
                     "open-newest" => {
                         if let Some(n) = toasts.last() {
+                            self.history.mark_read(n.id);
                             host::activate_notification(n.id, None);
                         }
                     }
                     "dismiss-all" => {
                         for n in &toasts {
+                            self.history.mark_read(n.id);
                             host::dismiss_notification(n.id);
+                        }
+                    }
+                    "history" => {
+                        let reference = format!("panel:{ID}/{}", history::PANEL);
+                        if shown(&reference) {
+                            host::close(&reference);
+                        } else {
+                            host::open(&reference, Placement::Auto);
                         }
                     }
                     _ => {}
@@ -445,6 +478,10 @@ impl Plugin for Notifications {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::NotificationsChanged => self.sync(),
+            HostEvent::KeybindingsChanged => {
+                self.history.keybindings_changed();
+                host::request_render();
+            }
             HostEvent::ThreadInput(input) if input.pending => {
                 needs_input(&input.thread, input.item, input.question)
             }

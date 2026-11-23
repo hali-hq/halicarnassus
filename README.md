@@ -33,7 +33,7 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.idle-compact  /compact idle threads before their cache expires       │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
-│  hal.notifications  toasts: a thread needs you or finished, plugins' news │
+│  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -218,7 +218,8 @@ runtime (`themes`).
   question) or finishes a turn you started, unless you're looking at it. Warnings and errors
   stay until handled; the rest fade. Any plugin can send them (`host::notify`), and so can
   scripts and threads (`hal notify`). A click opens what it's about; ⇧⌘J opens the newest,
-  ⇧⌘X dismisses them all
+  ⇧⌘X dismisses them all. **Notification history** (⇧⌘H, or any pane's picker) lists them all,
+  newest first, with what's unread, so a toast that faded isn't lost
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code

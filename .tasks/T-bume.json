@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795395916,
+      "by": "Paulius Imbrasas",
+      "text": "History is done (asked for right away): a Notification history panel in hal.notifications (⇧⌘H, or any pane's picker), kept by the plugin rather than the host (it records what host::notifications shows, saved with kv, the newest 200), with unread dots and a count, Mark all read, Clear, remove, and keys. Still to do here: muting, macOS copies, live pages under toasts.",
+      "thread": "T-474m: Notification system for the app and plugins"
+    }
+  ],
   "created": 1795395473,
   "description": "Follow-up to T-474m (phase 1 landed: host queue, `host::notify`, toasts drawn by `hal.notifications`, `hal notify`).\n\n- **Muting:** per kind (`thread.finished`, `thread.needs-input`…), per source plugin, per thread; do-not-disturb and snooze. A Settings section in `hal.notifications`. The host should apply the rules (so every drawer and macOS copies agree): add the rules to `src/plugins/notifications.rs` and mark muted ones like `quiet`.\n- **History:** a panel or popover listing recent notifications with an unread count. Today the host drops a notification when it's dismissed or clicked and keeps at most 100; history needs it to keep closed ones (marked read) instead.\n- **macOS Notification Center copies**, per kind, optionally only while the app isn't focused (UNUserNotificationCenter; needs the bundle id and signing, see T-3r39). A click brings the app forward and opens the reference. Optional dock badge or bounce for needs-input.\n- **Toasts over web pages:** a page under the toasts shows its snapshot while they're there (pages are native views). A sticky toast over a browser pane therefore freezes that page until dismissed. Better: cut a hole in the page's holder view (a CALayer mask plus hitTest) so the page stays live around the toast.",
   "id": "T-bume",
@@ -11,5 +18,5 @@
   "size": "l",
   "status": "todo",
   "title": "Notifications phase 2: muting, history, macOS copies",
-  "updated": 1795395473
+  "updated": 1795395916
 }
