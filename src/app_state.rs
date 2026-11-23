@@ -23,7 +23,7 @@ use crate::{
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
-    /// Most recent first.
+    /// In the user's order: new threads go first (see [`AppState::move_thread`]).
     pub threads: Vec<Entity<Thread>>,
 }
 
@@ -214,6 +214,11 @@ impl AppState {
                     path: main,
                     threads,
                 }),
+            }
+        }
+        if !index.manual_order {
+            for project in &mut self.projects {
+                project.threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
             }
         }
     }
@@ -689,6 +694,35 @@ impl AppState {
         Ok(thread)
     }
 
+    /// Move the project at `path` to position `to` (past the end: last).
+    pub fn move_project(&mut self, path: &Path, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.projects.iter().position(|p| p.path == path) else {
+            return;
+        };
+        if move_to(&mut self.projects, from, to) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Move a thread to position `to` in its project's list (past the end:
+    /// last). Threads stay in their project: it's their folder.
+    pub fn move_thread(&mut self, id: &str, to: usize, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread(id, cx) else {
+            return;
+        };
+        let Some(project) = self.projects.iter_mut().find(|p| p.threads.contains(&thread)) else {
+            return;
+        };
+        let Some(from) = project.threads.iter().position(|t| t == &thread) else {
+            return;
+        };
+        if move_to(&mut project.threads, from, to) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
     /// The project path a live thread belongs to.
     fn project_of(&self, thread: &Entity<Thread>) -> Option<PathBuf> {
         self.projects.iter().find(|p| p.threads.contains(thread)).map(|p| p.path.clone())
@@ -846,11 +880,23 @@ impl AppState {
             });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
+        index.manual_order = true;
         index.last_mode = Some(self.last_mode);
         index.archived = self.archived.clone();
         batch.index = store::encode_index(&index).ok();
         batch
     }
+}
+
+/// Move `items[from]` to `to` (clamped to the last place). Whether it moved.
+fn move_to<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
+    let to = to.min(items.len().saturating_sub(1));
+    if from == to || from >= items.len() {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
 }
 
 fn archived_entry(t: &Thread, project: Option<PathBuf>) -> ArchivedEntry {
@@ -981,6 +1027,20 @@ mod tests {
             .status()
             .expect("git runs");
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn moving_clamps_to_the_end() {
+        let mut items = vec!['a', 'b', 'c', 'd'];
+        assert!(move_to(&mut items, 0, 2));
+        assert_eq!(items, ['b', 'c', 'a', 'd']);
+        assert!(move_to(&mut items, 3, 0));
+        assert_eq!(items, ['d', 'b', 'c', 'a']);
+        assert!(move_to(&mut items, 1, 99));
+        assert_eq!(items, ['d', 'c', 'a', 'b']);
+        assert!(!move_to(&mut items, 3, 99));
+        assert!(!move_to(&mut items, 9, 0));
+        assert_eq!(items, ['d', 'c', 'a', 'b']);
     }
 
     #[test]

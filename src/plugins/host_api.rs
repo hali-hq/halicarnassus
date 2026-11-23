@@ -272,6 +272,12 @@ impl Host for HostState {
     fn unarchive_thread(&mut self, id: String) {
         self.effects.push(Effect::UnarchiveThread(id));
     }
+    fn move_project(&mut self, path: String, to: u32) {
+        self.effects.push(Effect::MoveProject(PathBuf::from(path), to as usize));
+    }
+    fn move_thread(&mut self, id: String, to: u32) {
+        self.effects.push(Effect::MoveThread(id, to as usize));
+    }
     fn archived_threads(&mut self) -> Vec<t::ArchivedThread> {
         let cx = self.app();
         let state = app_state::get(cx);

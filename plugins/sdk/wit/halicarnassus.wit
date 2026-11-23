@@ -787,7 +787,8 @@ interface types {
     record project {
         path: string,
         name: string,
-        /// Most recent first.
+        /// In the user's order: new threads go first, and `move-thread`
+        /// reorders them.
         threads: list<string>,
     }
 
@@ -1559,6 +1560,12 @@ interface host {
     unarchive-thread: func(id: string);
     /// Archived threads, most recently archived first.
     archived-threads: func() -> list<archived-thread>;
+    /// Move the project at `path` to position `to` in `projects` (past the
+    /// end: last). The order is saved; new projects go first.
+    move-project: func(path: string, to: u32);
+    /// Move a thread to position `to` in its project's `threads` (past the
+    /// end: last). The order is saved.
+    move-thread: func(id: string, to: u32);
     /// Ask for a folder and start a thread in it.
     open-folder: func();
     /// Start a thread in a new git worktree called `name` of the repository

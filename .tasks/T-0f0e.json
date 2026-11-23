@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795401592,
+      "by": "Paulius Imbrasas",
+      "text": "Projects and threads stay in the order you put them. Drag a project's header, or a thread's row within its project; a thread dropped on its project's header goes to the top. ⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project. The user chose manual order over recency: new threads go on top. The order is the host's: new WIT calls `move-project` and `move-thread` (src/app_state.rs), saved in index.json. Old indexes are sorted most recent first once, using the `Index.manual_order` flag. Subthreads move among their siblings. Sidebar: plugins/sidebar/src/lib.rs. Branch implement-t-0f0e-reorder.",
+      "thread": "Implement T-0f0e Reorder"
+    }
+  ],
   "created": 1795311135,
   "description": "Drag projects, and threads within a project, into the order you want.\n- **Today:** projects follow the app's saved order, and threads are sorted most recent first\n  in `plugins/sidebar/src/lib.rs` (`sort_by_key(updated_at)`), so a manual order would fight\n  that sort. Decide: manual order replaces recency, or pinned threads stay on top in your\n  order and the rest stay by recency.\n- **Where the order lives:** either the sidebar keeps it in its own plugin storage (no host\n  change), or the host gets `move-project` / `move-thread` calls, so the order is the app's\n  and other plugins (⌘K) see it too. The second is the more consistent choice.\n- **Drag and drop within the sidebar** works with today's `draggable`/`drop_target` (same plugin).\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-0f0e",
@@ -8,7 +15,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Reorder projects and threads in the thread list",
-  "updated": 1795318980
+  "updated": 1795401592
 }

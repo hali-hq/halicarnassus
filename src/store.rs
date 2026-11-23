@@ -43,6 +43,11 @@ pub struct Index {
     /// `threads/`; they're only out of the projects' lists.
     #[serde(default)]
     pub archived: Vec<ArchivedEntry>,
+    /// The projects' thread lists are in the user's order. Indexes from
+    /// before they could be reordered aren't: the threads are sorted most
+    /// recent first once, as the sidebar showed them.
+    #[serde(default)]
+    pub manual_order: bool,
 }
 
 /// An archived thread: enough to list and search it without loading its file.
@@ -63,7 +68,7 @@ pub struct ArchivedEntry {
 #[derive(Serialize, Deserialize)]
 pub struct ProjectEntry {
     pub path: PathBuf,
-    /// Thread ids, most recent first.
+    /// Thread ids, in the user's order (see [`Index::manual_order`]).
     pub threads: Vec<String>,
 }
 

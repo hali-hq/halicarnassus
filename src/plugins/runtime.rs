@@ -42,6 +42,10 @@ pub enum Effect {
     DeleteThread(String),
     ArchiveThread(String),
     UnarchiveThread(String),
+    /// `move-project`: path, position.
+    MoveProject(PathBuf, usize),
+    /// `move-thread`: id, position.
+    MoveThread(String, usize),
     OpenFolder,
     /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
