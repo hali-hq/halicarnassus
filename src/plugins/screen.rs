@@ -7,7 +7,9 @@
 //!   in, or whose input got keyboard focus. The active thread follows it;
 //! - the catalog of things panes can show, as plugins publish it;
 //! - what the layout keeps shown off screen (another workspace's panes),
-//!   which counts as shown for keeping things alive (`set-offscreen`).
+//!   which counts as shown for keeping things alive (`set-offscreen`);
+//! - what the layout says the workspace on screen is about: its project and
+//!   the thread it shows (`set-workspace-context`).
 //!
 //! - the focusable widgets each view draws (inputs, terminals, file views),
 //!   and which one had keyboard focus last in each view's subtree, so
@@ -107,9 +109,13 @@ pub struct Screen {
     /// References each layout plugin keeps shown off screen (`set-offscreen`):
     /// only the current layout's count (see [`offscreen`]).
     offscreen: BTreeMap<String, Vec<String>>,
-    /// `offscreen` changed since the last finished frame: that frame's
-    /// commit tells plugins (see [`set_offscreen`]).
-    offscreen_changed: bool,
+    /// What a layout says (`offscreen`, `workspaces`) changed since the last
+    /// finished frame: that frame's commit tells plugins (see [`set_offscreen`]).
+    layout_said_changed: bool,
+    /// What each layout plugin says its workspace on screen is about
+    /// (`set-workspace-context`). Only the current layout's counts (see
+    /// [`current_workspace`]).
+    workspaces: BTreeMap<String, WorkspaceContext>,
     /// Focusable widgets each view drew in the frame being drawn, in order.
     drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The same, as of the last finished frame.
@@ -259,8 +265,8 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     }
     let drawn: Vec<u64> = screen.drawing.iter().map(|v| v.id).collect();
     screen.last_focused.retain(|id, _| drawn.contains(id));
-    let offscreen_changed = std::mem::take(&mut screen.offscreen_changed);
-    if screen.drawing == screen.views && !offscreen_changed {
+    let layout_said_changed = std::mem::take(&mut screen.layout_said_changed);
+    if screen.drawing == screen.views && !layout_said_changed {
         return;
     }
     screen.views = screen.drawing.clone();
@@ -519,7 +525,7 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     } else {
         screen.offscreen.insert(plugin.to_owned(), references);
     }
-    screen.offscreen_changed = true;
+    screen.layout_said_changed = true;
     cx.refresh_windows();
 }
 
@@ -530,9 +536,49 @@ pub fn offscreen(cx: &App) -> Vec<String> {
     if screen.offscreen.is_empty() {
         return Vec::new();
     }
-    let Some(layout) = registry::current_layout(cx) else { return Vec::new() };
-    let plugin = registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin);
-    screen.offscreen.get(plugin).cloned().unwrap_or_default()
+    let Some(plugin) = current_layout_plugin(cx) else { return Vec::new() };
+    screen.offscreen.get(&plugin).cloned().unwrap_or_default()
+}
+
+/// What a workspace is about (`workspace-context`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceContext {
+    /// The project folder it's tagged with.
+    pub project: Option<String>,
+    /// The thread it shows.
+    pub thread: Option<String>,
+}
+
+/// A layout said what the workspace on screen is about
+/// (`set-workspace-context`). As with [`set_offscreen`], plugins hear
+/// `views-changed` once the next frame is drawn.
+pub fn set_workspace_context(plugin: &str, context: Option<WorkspaceContext>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    if screen.workspaces.get(plugin) == context.as_ref() {
+        return;
+    }
+    match context {
+        Some(context) => screen.workspaces.insert(plugin.to_owned(), context),
+        None => screen.workspaces.remove(plugin),
+    };
+    screen.layout_said_changed = true;
+    cx.refresh_windows();
+}
+
+/// What the current layout says the workspace on screen is about; none if it
+/// doesn't say (or isn't the current layout).
+pub fn current_workspace(cx: &App) -> Option<WorkspaceContext> {
+    let screen = cx.try_global::<Screen>()?;
+    if screen.workspaces.is_empty() {
+        return None;
+    }
+    screen.workspaces.get(&current_layout_plugin(cx)?).cloned()
+}
+
+/// The plugin id of the current layout.
+fn current_layout_plugin(cx: &App) -> Option<String> {
+    let layout = registry::current_layout(cx)?;
+    Some(registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin).to_owned())
 }
 
 /// The threads views show, or the layout keeps off screen: the ones that

@@ -1600,6 +1600,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::Close(reference) => close(reference, cx),
             Effect::PublishCatalog(entries) => super::screen::publish(plugin_id, entries, cx),
             Effect::SetOffscreen(references) => super::screen::set_offscreen(plugin_id, references, cx),
+            Effect::SetWorkspaceContext(context) => super::screen::set_workspace_context(plugin_id, context, cx),
             Effect::Screenshot(path, max_width) => {
                 let Some(window) = cx.windows().first().copied() else {
                     plugin_log!(plugin_id, "[plugins] {plugin_id}: no window to capture");

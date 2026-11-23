@@ -236,7 +236,7 @@ impl Plugin for Files {
             return div().size_full();
         };
         let Files { sh, panes, legacy, focus_filter, .. } = self;
-        let pane = panes.entry(key.clone()).or_insert_with(|| Pane::new(key, sh.thread_now(), legacy.take()));
+        let pane = panes.entry(key.clone()).or_insert_with(|| Pane::new(key, &sh.here(), legacy.take()));
         pane.view = Some(view.id);
         let now = host::now();
         if now.saturating_sub(pane.saved.seen) >= SEEN_SECS {

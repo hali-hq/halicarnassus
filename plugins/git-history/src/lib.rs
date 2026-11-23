@@ -3,7 +3,8 @@
 //! message, the files it changed and the diff of the file picked there.
 //!
 //! *Git history* (⌥⌘G, ⌘K, or a new pane's launcher `hal.git-history:new`)
-//! opens it for the thread you're in, and
+//! opens it for the workspace you're in: the thread it shows, else the
+//! project it's tagged with (see `hal_sdk::workspace`), and
 //! `hal call git-history open [folder] [commit]` for Claude. git does the
 //! work (see [`git`]), run as the user, so it needs the "process"
 //! capability. Commits load a page at a time as you near the end of the
@@ -28,7 +29,7 @@ use graph::{Lanes, Row};
 
 const ID: &str = "hal.git-history";
 /// The launcher's id (`hal.git-history:new`): a new pane's picker and ⌘K
-/// list it; a pane asked to show it shows the history of the thread you're in.
+/// list it; a pane asked to show it shows the history of the workspace you're in.
 const LAUNCHER: &str = "new";
 /// Its title, the command's too, so ⌘K lists them as one row.
 const TITLE: &str = "Git history";
@@ -307,7 +308,10 @@ impl Plugin for History {
         let Some(dir) = self.repo_of(view) else {
             return message(
                 "No thread to show the history of.",
-                Some("Git history shows the repository of the thread you're in: pick a thread, then open it again (⌥⌘G)."),
+                Some(
+                    "Git history shows the repository of the thread this workspace shows, or of its project: \
+                     open a thread here or tag the workspace with a project, then open it again (⌥⌘G).",
+                ),
             );
         };
         self.sync_keys();
@@ -365,7 +369,10 @@ impl Plugin for History {
             UiEvent::Command(command) if command == "open" => {
                 match active_repo() {
                     Some(dir) => self.open(&dir, None),
-                    None => notify_info("No thread to show the history of", "Git history shows the repository of the thread you're in."),
+                    None => notify_info(
+                        "No thread to show the history of",
+                        "Git history shows the repository of the thread this workspace shows, or of its project.",
+                    ),
                 }
             }
             UiEvent::Action(action) => self.action(&action),
@@ -456,10 +463,10 @@ fn is_launcher(view: &ViewInfo) -> bool {
     Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER))
 }
 
-/// The repository of the thread you're in: its checkout's top folder.
+/// The repository of the workspace you're in: its thread's checkout's top
+/// folder, else its project's folder. Never another workspace's thread.
 fn active_repo() -> Option<String> {
-    let location = host::thread_location(&host::active_thread()?)?;
-    Some(location.checkout.unwrap_or(location.dir))
+    workspace::here().or_active_thread().folder()
 }
 
 fn notify_info(title: &str, body: &str) {
@@ -492,7 +499,7 @@ impl History {
     }
 
     /// View `view` shows the launcher: have its pane show the history of
-    /// the thread you're in instead (once per view).
+    /// the workspace you're in instead (once per view).
     fn launch(&mut self, view: u64) {
         let dir = active_repo().unwrap_or_default();
         if !dir.is_empty() {
@@ -762,7 +769,7 @@ impl History {
             reference: Ref::new(ID, LAUNCHER).as_string(),
             title: TITLE.into(),
             icon: Some("git-branch".into()),
-            detail: Some("The repository of the thread you're in".into()),
+            detail: Some("The repository of the workspace you're in".into()),
             busy: false,
             status: None,
         };

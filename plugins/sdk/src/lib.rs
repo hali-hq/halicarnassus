@@ -86,6 +86,7 @@ mod reference;
 pub mod process;
 pub mod session;
 pub mod util;
+pub mod workspace;
 
 pub use bindings::hal::plugin::host;
 pub use bindings::hal::plugin::types::*;
