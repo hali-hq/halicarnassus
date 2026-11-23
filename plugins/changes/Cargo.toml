@@ -1,0 +1,12 @@
+[package]
+name = "changes"
+description = "What a thread changed, with diffs, in the conversation's drawer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

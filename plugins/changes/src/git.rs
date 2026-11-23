@@ -1,0 +1,287 @@
+//! Asking git what a thread changed, and reading its answers. Pure: the
+//! plugin runs the commands (`sh -c`, as the user) and hands the output here.
+//!
+//! What counts as the thread's changes:
+//! - **On a branch of its own** (a worktree, or any branch that isn't the
+//!   main checkout's): everything on it since it left that branch,
+//!   committed or not, new files included (`git diff <merge-base>`).
+//! - **Otherwise** (working on the main checkout's branch, where other
+//!   threads work too): only the files it edited with its edit tools, as
+//!   they differ from HEAD.
+
+/// The scan: prints a header, then the changed files. Positional args are
+/// the files the thread edited (absolute), used only in the second case.
+pub const SCAN: &str = r#"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo NOGIT; exit 0; }
+top=$(git rev-parse --show-toplevel) || exit 1
+cd "$top" || exit 1
+head=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+main=$(git worktree list --porcelain | sed -n 's#^branch refs/heads/##p' | head -n 1)
+base=""
+if [ -n "$main" ] && [ "$head" != "$main" ]; then
+  base=$(git merge-base HEAD "$main" 2>/dev/null)
+fi
+if [ -n "$base" ]; then
+  echo "MODE branch"
+  echo "BASE $base $main"
+  set --
+else
+  echo "MODE edited"
+  if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
+  echo "BASE $base HEAD"
+  [ $# -eq 0 ] && { echo "TOP $top"; exit 0; }
+fi
+echo "TOP $top"
+echo "@@NUMSTAT"
+git diff --no-renames --numstat "$base" -- "$@"
+echo "@@STATUS"
+git diff --no-renames --name-status "$base" -- "$@"
+echo "@@UNTRACKED"
+git ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
+  n=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
+  printf '%s\t%s\n' "${n:-0}" "$f"
+done
+"#;
+
+/// One file's diff: `$1` the base, `$2` the path (from the top), `$3`
+/// "new" for an untracked file.
+pub const DIFF: &str = r#"
+if [ "$3" = new ]; then
+  git diff --no-index -- /dev/null "$2"
+  exit 0
+fi
+git diff --no-renames "$1" -- "$2"
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The branch's changes since it left the main checkout's branch.
+    Branch,
+    /// The thread's edits, against HEAD.
+    Edited,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    /// From the top of the checkout.
+    pub path: String,
+    /// `A`dded, `M`odified, `D`eleted, `N`ew (untracked), `T`ype changed.
+    pub status: char,
+    /// Lines; `None` for a binary file.
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+impl FileChange {
+    pub fn untracked(&self) -> bool {
+        self.status == 'N'
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    pub mode: Mode,
+    /// What the changes are against: a commit, or `HEAD`.
+    pub base: String,
+    /// Its name: the main checkout's branch, or `HEAD`.
+    pub base_name: String,
+    /// The checkout's top folder.
+    pub top: String,
+    pub files: Vec<FileChange>,
+}
+
+impl Scan {
+    pub fn added(&self) -> u32 {
+        self.files.iter().filter_map(|f| f.added).sum()
+    }
+
+    pub fn removed(&self) -> u32 {
+        self.files.iter().filter_map(|f| f.removed).sum()
+    }
+}
+
+/// Read [`SCAN`]'s output. `None`: not a git checkout. `Err`: output it
+/// didn't expect (git failed).
+pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
+    if out.trim() == "NOGIT" {
+        return Ok(None);
+    }
+    let mut mode = None;
+    let mut base = None;
+    let mut top = None;
+    let mut section = "";
+    let mut numstat: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    let mut statuses: Vec<(String, char)> = Vec::new();
+    let mut files = Vec::new();
+    for line in out.lines() {
+        if let Some(name) = line.strip_prefix("@@") {
+            section = match name {
+                "NUMSTAT" => "numstat",
+                "STATUS" => "status",
+                "UNTRACKED" => "untracked",
+                _ => "",
+            };
+            continue;
+        }
+        match section {
+            "" => {
+                if let Some(m) = line.strip_prefix("MODE ") {
+                    mode = Some(if m == "branch" { Mode::Branch } else { Mode::Edited });
+                } else if let Some(rest) = line.strip_prefix("BASE ") {
+                    let (commit, name) = rest.split_once(' ').unwrap_or((rest, rest));
+                    base = Some((commit.to_owned(), name.to_owned()));
+                } else if let Some(t) = line.strip_prefix("TOP ") {
+                    top = Some(t.to_owned());
+                }
+            }
+            "numstat" => {
+                let mut parts = line.splitn(3, '\t');
+                if let (Some(a), Some(r), Some(path)) = (parts.next(), parts.next(), parts.next()) {
+                    numstat.push((path.to_owned(), a.parse().ok(), r.parse().ok()));
+                }
+            }
+            "status" => {
+                if let Some((s, path)) = line.split_once('\t')
+                    && let Some(c) = s.chars().next()
+                {
+                    statuses.push((path.to_owned(), c));
+                }
+            }
+            "untracked" => {
+                if let Some((n, path)) = line.split_once('\t') {
+                    files.push(FileChange { path: path.to_owned(), status: 'N', added: n.parse().ok(), removed: Some(0) });
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(mode), Some((base, base_name)), Some(top)) = (mode, base, top) else {
+        return Err(format!("git said: {}", out.trim()));
+    };
+    let mut tracked: Vec<FileChange> = numstat
+        .into_iter()
+        .map(|(path, added, removed)| {
+            let status = statuses.iter().find(|(p, _)| *p == path).map_or('M', |(_, c)| *c);
+            FileChange { path, status, added, removed }
+        })
+        .collect();
+    tracked.append(&mut files);
+    tracked.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(Scan { mode, base, base_name, top, files: tracked }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// `@@ -a,b +c,d @@`: where a hunk starts.
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    /// "Binary files differ", "\ No newline at end of file", ….
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffLine {
+    pub kind: LineKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+/// Read a unified diff for one file into lines with their numbers. The
+/// file header (`diff --git`, `index`, `---`, `+++`, modes) is left out.
+pub fn parse_diff(out: &str) -> Vec<DiffLine> {
+    let mut lines = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    let mut in_hunk = false;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("@@") {
+            in_hunk = true;
+            let (o, n) = hunk_starts(rest).unwrap_or((1, 1));
+            (old, new) = (o, n);
+            lines.push(DiffLine { kind: LineKind::Hunk, old: None, new: None, text: line.to_owned() });
+            continue;
+        }
+        if !in_hunk {
+            if line.starts_with("Binary files") {
+                lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: "Binary file".into() });
+            }
+            continue;
+        }
+        let text = line.get(1..).unwrap_or_default().replace('\t', "    ");
+        match line.chars().next() {
+            Some('+') => {
+                lines.push(DiffLine { kind: LineKind::Added, old: None, new: Some(new), text });
+                new += 1;
+            }
+            Some('-') => {
+                lines.push(DiffLine { kind: LineKind::Removed, old: Some(old), new: None, text });
+                old += 1;
+            }
+            Some('\\') => lines.push(DiffLine { kind: LineKind::Note, old: None, new: None, text: line.to_owned() }),
+            Some('d') if line.starts_with("diff --git") => in_hunk = false,
+            _ => {
+                lines.push(DiffLine { kind: LineKind::Context, old: Some(old), new: Some(new), text });
+                old += 1;
+                new += 1;
+            }
+        }
+    }
+    lines
+}
+
+/// `-12,3 +14,5 @@ fn x` → (12, 14).
+fn hunk_starts(rest: &str) -> Option<(u32, u32)> {
+    let mut words = rest.split_whitespace();
+    let old = words.next()?.strip_prefix('-')?;
+    let new = words.next()?.strip_prefix('+')?;
+    let start = |s: &str| s.split(',').next()?.parse().ok();
+    Some((start(old)?, start(new)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_branch_scan() {
+        let out = "MODE branch\nBASE abc123 main\nTOP /repo\n@@NUMSTAT\n3\t1\tsrc/a.rs\n-\t-\timg.png\n@@STATUS\nM\tsrc/a.rs\nA\timg.png\n@@UNTRACKED\n12\tnotes.md\n";
+        let scan = parse_scan(out).unwrap().unwrap();
+        assert_eq!(scan.mode, Mode::Branch);
+        assert_eq!((scan.base.as_str(), scan.base_name.as_str(), scan.top.as_str()), ("abc123", "main", "/repo"));
+        let paths: Vec<_> = scan.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
+        assert_eq!(paths, [("img.png", 'A'), ("notes.md", 'N'), ("src/a.rs", 'M')]);
+        assert_eq!(scan.files[0].added, None);
+        assert_eq!((scan.added(), scan.removed()), (15, 1));
+    }
+
+    #[test]
+    fn an_edited_scan_with_nothing_edited_has_no_files() {
+        let scan = parse_scan("MODE edited\nBASE HEAD HEAD\nTOP /repo\n").unwrap().unwrap();
+        assert_eq!(scan.mode, Mode::Edited);
+        assert!(scan.files.is_empty());
+        assert_eq!(parse_scan("NOGIT\n"), Ok(None));
+        assert!(parse_scan("fatal: something\n").is_err());
+    }
+
+    #[test]
+    fn numbers_diff_lines() {
+        let out = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -10,3 +10,4 @@ fn x()\n a\n-b\n+c\n+d\n e\n\\ No newline at end of file\n";
+        let lines = parse_diff(out);
+        let got: Vec<_> = lines.iter().map(|l| (l.kind, l.old, l.new, l.text.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (LineKind::Hunk, None, None, "@@ -10,3 +10,4 @@ fn x()"),
+                (LineKind::Context, Some(10), Some(10), "a"),
+                (LineKind::Removed, Some(11), None, "b"),
+                (LineKind::Added, None, Some(11), "c"),
+                (LineKind::Added, None, Some(12), "d"),
+                (LineKind::Context, Some(12), Some(13), "e"),
+                (LineKind::Note, None, None, "\\ No newline at end of file"),
+            ]
+        );
+        assert_eq!(parse_diff("Binary files /dev/null and b/x differ\n")[0].kind, LineKind::Note);
+    }
+}
