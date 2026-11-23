@@ -84,6 +84,8 @@ const MAX_TAB_W: f32 = 180.;
 /// Islands: the space between panes (and around them), and their corners.
 const ISLAND_GAP: f32 = 8.;
 const ISLAND_RADIUS: f32 = 10.;
+/// The props an island pane mounts what it shows with.
+const ISLAND_PROPS: &str = r#"{"chrome":"islands"}"#;
 
 /// How panes are drawn, whatever the theme: Settings › Layout › Panes, ⌘K
 /// ("Layout: Islands…") or `pane-style`.

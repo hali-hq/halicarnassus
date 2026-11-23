@@ -179,7 +179,10 @@ impl Tiling {
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
+                // Island panes tell what they show, so it can frame its
+                // insides to match (the conversation's drawer, a card).
+                let props = if cx.islands { ISLAND_PROPS } else { "{}" };
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())));

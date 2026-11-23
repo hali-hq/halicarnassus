@@ -18,6 +18,10 @@ pub const DOCK_MIN_W: f32 = 880.;
 const DOCKED_W: f32 = 340.;
 const FLOATING_W: f32 = 380.;
 const FLOATING_H: f32 = 460.;
+/// The docked card's gap from the island's edges (the gap between panes)
+/// and its corners.
+const CARD_INSET: f32 = 8.;
+const CARD_RADIUS: f32 = 8.;
 
 /// The section to show: the one picked, if it's still there, else the first.
 fn current<'a>(sections: &'a [ExtensionRef], picked: &str) -> Option<&'a ExtensionRef> {
@@ -116,15 +120,24 @@ fn body(thread: &str, picked: &str) -> El {
         .child(div().flex_1().min_h_0().child(content))
 }
 
-/// Beside the transcript, in a wide pane.
-pub fn docked(thread: &str, picked: &str) -> El {
-    div()
-        .flex_none()
-        .w(DOCKED_W)
-        .h_full()
-        .border_l(1.)
-        .border_color("border")
-        .child(body(thread, picked))
+/// Beside the transcript, in a wide pane: split off by a line that meets
+/// the one under the pane's header, or, in an island pane (which has no such
+/// line), a card inset in it.
+pub fn docked(thread: &str, picked: &str, island: bool) -> El {
+    let drawer = div().flex_none().w(DOCKED_W).h_full();
+    if !island {
+        return drawer.border_l(1.).border_color("border").child(body(thread, picked));
+    }
+    drawer.pr(CARD_INSET).pb(CARD_INSET).child(
+        div()
+            .size_full()
+            .rounded(CARD_RADIUS)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .overflow_hidden()
+            .child(body(thread, picked)),
+    )
 }
 
 /// Hanging from the header's button, in a narrow pane.
