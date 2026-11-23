@@ -1,0 +1,27 @@
+{
+  "blocked-by": [
+    "T-nw97",
+    "T-8pmq",
+    "T-hybh",
+    "T-3nn9",
+    "T-r8qn"
+  ],
+  "comments": [
+    {
+      "at": 1795401197,
+      "by": "Paulius Imbrasas",
+      "text": "We should support Codex cli, Antigravity cli. We should have a generic provider concept, probably via plugins, such that Claude Code is also just a plugin (it might already be?)"
+    }
+  ],
+  "created": 1795401004,
+  "description": "Run threads on more agent CLIs than Claude Code: OpenAI Codex, Antigravity (`agy`), Gemini CLI. Generic provider concept through plugins; Claude Code becomes a plugin too (`hal.claude`).\n\nDecided with the user (2026-11-22): Claude moves behind the interface first, then Codex, then one ACP plugin for Antigravity and Gemini. The model picker chooses the provider (grouped models, fixed once a thread starts). Restart in place keeps every provider's turns running. Other providers get the `hal` MCP tool. Provider plugins are built in and stay quiet when their CLI is missing.\n\nDesign: `docs/design/agent-providers.md` (branch `implement-task-t-38xc`). Work is split into the phase issues that block this one.",
+  "id": "T-38xc",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "xl",
+  "status": "todo",
+  "title": "Add support for more providers",
+  "updated": 1795401639
+}

@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-hybh"
+  ],
+  "comments": [],
+  "created": 1795401639,
+  "description": "Phase 4 of T-38xc. `codex app-server` JSON-RPC: model/list, thread/start|resume|fork, turn/start|interrupt, approvals → permission cards, modes → approval policy + sandbox, items mapped onto Claude tool names, `hal` MCP via `-c mcp_servers.hal…`.",
+  "id": "T-3nn9",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Providers 4: Codex (hal.codex)",
+  "updated": 1795401639
+}

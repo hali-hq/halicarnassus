@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-3nn9"
+  ],
+  "comments": [],
+  "created": 1795401639,
+  "description": "Phase 5 of T-38xc. One ACP client (`agy acp`, `gemini --acp`): session/new with mcpServers, session/load, session/prompt, session/cancel, session/request_permission. Gemini CLI isn't installed on this machine yet.",
+  "id": "T-r8qn",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Providers 5: ACP plugin for Antigravity and Gemini CLI",
+  "updated": 1795401639
+}

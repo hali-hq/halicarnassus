@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795401627,
+  "description": "Phase 1 of T-38xc (docs/design/agent-providers.md). Add `plugins/agent-protocol` (serde types shared by host and SDK). `Thread` talks to an `AgentSession` with the native Claude engine behind it; `ClaudeEvent` → `AgentEvent`; `provider` in `ThreadSnapshot` (None = hal.claude). No behavior change.",
+  "id": "T-nw97",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Providers 1: host-side agent session (refactor)",
+  "updated": 1795401639
+}

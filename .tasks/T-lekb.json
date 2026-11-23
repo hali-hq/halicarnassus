@@ -1,0 +1,17 @@
+{
+  "comments": [
+    {
+      "at": 1795394235,
+      "by": "Paulius Imbrasas",
+      "text": "If a project is deleted, there should be a section for \"threads without projects\""
+    }
+  ],
+  "created": 1795394205,
+  "description": "",
+  "id": "T-lekb",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Ability to drag projects in sidebar, as well as remove them.",
+  "updated": 1795394235
+}

@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-nw97"
+  ],
+  "comments": [],
+  "created": 1795401639,
+  "description": "Phase 2 of T-38xc (docs/design/agent-providers.md). `agent-provider` capability, reserved `agent.*` calls through the `call` export, new import `agent-emit` (JSON events + consumed offset), `providers()`, `thread-provider()`, qualified model values (`codex:…`), leftover cleanup for plugin processes, SDK helpers (`sdk::agent`). Additive only.",
+  "id": "T-8pmq",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "m",
+  "status": "todo",
+  "title": "Providers 2: provider plugins in the contract",
+  "updated": 1795401639
+}

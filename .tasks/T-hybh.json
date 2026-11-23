@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-8pmq"
+  ],
+  "comments": [],
+  "created": 1795401639,
+  "description": "Phase 3 of T-38xc. Port stream-json protocol, spawn flags, probe, title suggestion, config folder and prompt-cache setting into `plugins/claude`; route Claude threads through it; native engine stays as fallback until the plugin has proven itself.",
+  "id": "T-hybh",
+  "labels": [
+    "providers"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Providers 3: Claude Code as the hal.claude plugin",
+  "updated": 1795401639
+}
