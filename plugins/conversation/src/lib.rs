@@ -443,6 +443,11 @@ impl Conversation {
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         match name {
+            // The greeting's project name: the composer's menu picks another.
+            "project-menu" => {
+                host::call_plugin("hal.composer", "project-menu", &[arg.to_owned()]);
+                return;
+            }
             "drawer" => return self.toggle_drawer(arg),
             "drawer-close" => {
                 self.drawers.remove(arg);
@@ -1742,12 +1747,32 @@ fn empty_state(thread: Option<ThreadInfo>) -> El {
     div().size_full().flex_col().items_center().justify_center().px(24.).child(greeting(thread.as_ref()))
 }
 
-/// The app icon, "Let's build", and where. (The icon has a transparent
+/// The app icon, "Let's build", and where: a new thread's folder, which a
+/// click changes (the composer's project menu). (The icon has a transparent
 /// margin, so it's drawn a little larger than it looks.)
 fn greeting(thread: Option<&ThreadInfo>) -> El {
     let subtitle = match thread {
-        Some(t) => format!("Claude Code in {}", project_name(&t.cwd)),
-        None => "Open a folder to start a thread".to_owned(),
+        Some(t) => div()
+            .flex_row()
+            .items_center()
+            .gap(1.)
+            .child("Claude Code in")
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.)
+                    .px(4.)
+                    .py(2.)
+                    .rounded(6.)
+                    .text_color("text")
+                    .hover(|s| s.bg("surface-hover"))
+                    .tooltip("Start this thread in another project")
+                    .on_click(format!("project-menu:{}", t.id))
+                    .child(project_name(&t.cwd))
+                    .child(icon("chevron-down").size(12.).text_color("text-faint")),
+            ),
+        None => div().child("Open a folder to start a thread"),
     };
     div()
         .relative()

@@ -10,7 +10,6 @@ impl Tiling {
     pub(super) fn start_picking(&mut self, pane: u32) {
         self.query = Some((pane, String::new()));
         self.picked = 0;
-        self.new_project = None;
         host::set_input_text(&filter_id(pane), "");
         focus_soon(pane);
     }
@@ -85,35 +84,17 @@ impl Tiling {
         out
     }
 
-    /// A new thread in `pane` (its picker's "New thread"), in `project`
-    /// (the folder its row named), else the workspace's project, else (no
-    /// folder given) the host's pick: the active thread's project, not the
-    /// worktree it may be in. It arrives as the active thread
-    /// (`thread_activated`).
-    pub(super) fn new_thread_in(&mut self, pane: u32, project: Option<&str>) -> bool {
+    /// A new thread in `pane` (its picker's "New thread"), in the
+    /// workspace's project, else (no folder given) the host's pick: the
+    /// active thread's project, not the worktree it may be in. It arrives as
+    /// the active thread (`thread_activated`).
+    pub(super) fn new_thread_in(&mut self, pane: u32) -> bool {
         self.menu = None;
         self.query = None;
-        self.new_project = None;
         self.focus(pane);
         self.awaiting_thread = Some(pane);
-        host::new_pane_thread(project.or(self.project.as_deref()));
+        host::new_pane_thread(self.project.as_deref());
         false
-    }
-
-    /// The projects a picker's "New thread" can start one in, and the one it
-    /// starts it in now (see [`NewIn`]).
-    fn new_in<'a>(&self, projects: &'a [Project]) -> NewIn<'a> {
-        let active = host::active_thread();
-        NewIn::pick(projects, self.new_project.as_deref(), self.project.as_deref(), active.as_deref())
-    }
-
-    /// Tab / ⇧Tab in a picker with nothing typed: "New thread" goes to the
-    /// next (previous) project, and is highlighted, ready for Enter.
-    fn cycle_new_project(&mut self, pane: u32, projects: &[Project], forward: bool) {
-        let Some(next) = self.new_in(projects).next(forward) else { return };
-        self.new_project = Some(next.path.clone());
-        self.picked = 0;
-        host::scroll_to_child(&picker_list_id(pane), 0);
     }
 
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
@@ -121,9 +102,7 @@ impl Tiling {
         let catalog = with_files(host::catalog(), self.query_for(pane));
         let (recent, active, live, open) = (host::recent(), active_ref(), live_now(), self.open_references());
         let ranking = Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
-        let projects = host::projects();
-        let new_in = self.new_in(&projects);
-        let rows = picker_items(&catalog, self.query_for(pane), &ranking, &new_in);
+        let rows = picker_items(&catalog, self.query_for(pane), &ranking);
         match key {
             "up" | "down" => {
                 self.picked = match key {
@@ -134,19 +113,13 @@ impl Tiling {
                 host::scroll_to_child(&picker_list_id(pane), picker_row(&rows, self.picked, searching));
             }
             "enter" => match rows.get(self.picked).map(|r| r.pick) {
-                Some(Pick::NewThread(project)) => {
-                    let path = project.map(|p| p.path.clone());
-                    return self.new_thread_in(pane, path.as_deref());
-                }
+                Some(Pick::NewThread) => return self.new_thread_in(pane),
                 Some(Pick::Item(item)) => {
                     let reference = item.entry.reference.clone();
                     return self.show_in(pane, &reference);
                 }
                 None => {}
             },
-            "tab" | "shift-tab" if self.query_for(pane).trim().is_empty() => {
-                self.cycle_new_project(pane, &projects, key == "tab");
-            }
             "escape" => {
                 let closed_menu = self.menu.take() == Some(pane);
                 self.query = None;
@@ -172,9 +145,7 @@ impl Tiling {
         let id = pane.id;
         let query = self.query_for(id);
         let catalog = with_files(cx.catalog.clone(), query);
-        let projects = host::projects();
-        let new_in = self.new_in(&projects);
-        let rows = picker_items(&catalog, query, &cx.ranking(), &new_in);
+        let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
         let mut list = div()
             .id(picker_list_id(id))
@@ -193,20 +164,10 @@ impl Tiling {
                 }
             }
             let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
-            // Tab changes the project of the "New thread" it highlights.
-            let tab_hint = picked && !searching && matches!(row.pick, Pick::NewThread(_)) && projects.len() > 1;
             let (icon_name, title, detail, status, current, click) = match row.pick {
-                Pick::NewThread(project) => (
-                    "plus",
-                    "New thread".to_owned(),
-                    project.map(|p| format!("in {}", p.name)).unwrap_or_default(),
-                    None,
-                    false,
-                    match project {
-                        Some(p) => format!("tile-new-thread:{id}:{}", p.path),
-                        None => action("tile-new-thread", id),
-                    },
-                ),
+                Pick::NewThread => {
+                    ("plus", "New thread".to_owned(), String::new(), None, false, action("tile-new-thread", id))
+                }
                 Pick::Item(item) => (
                     item.entry.icon.as_deref().unwrap_or("layout"),
                     item.entry.title.clone(),
@@ -231,9 +192,6 @@ impl Tiling {
                     .child(icon(icon_name).size(13.).flex_none().text_color(if current { "accent" } else { "text-faint" }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(detail))
-                    .when(tab_hint, |d| {
-                        d.child(div().flex_none().text_xs().text_color("text-faint").child("⇥ other project"))
-                    })
                     .when_some(status, |d, status| {
                         d.child(
                             div()
@@ -268,7 +226,7 @@ impl Tiling {
                     .child(
                         text_input(filter_id(id), "Search conversations, panels, terminals, files…")
                             .max_lines(1)
-                            .intercept(&["up", "down", "enter", "escape", "tab", "shift-tab"]),
+                            .intercept(&["up", "down", "enter", "escape"]),
                     ),
             )
             .child(list)
@@ -314,9 +272,8 @@ pub(super) fn picker_input(input: &str) -> Option<u32> {
 /// What a picker row does.
 #[derive(Clone, Copy)]
 pub(super) enum Pick<'a> {
-    /// Start a new thread in the pane, in this project (`None`: there are
-    /// none, so wherever the host puts it).
-    NewThread(Option<&'a Project>),
+    /// Start a new thread in the pane.
+    NewThread,
     /// Show this in the pane.
     Item(&'a CatalogItem),
 }
@@ -442,45 +399,6 @@ pub(super) fn live_now() -> Vec<String> {
     util::live_threads(&host::threads(), host::now())
 }
 
-/// Where a picker's "New thread" starts one: the projects (as the sidebar
-/// lists them) and the one it uses with nothing typed.
-#[derive(Clone, Copy, Default)]
-pub(super) struct NewIn<'a> {
-    pub(super) projects: &'a [Project],
-    /// Index into `projects`.
-    pub(super) current: Option<usize>,
-}
-
-impl<'a> NewIn<'a> {
-    /// The project picked with Tab (`picked`), else the workspace's
-    /// (`workspace`), else the active thread's (`active`, a thread id; its
-    /// project, not the worktree it may be in), else the first.
-    pub(super) fn pick(
-        projects: &'a [Project],
-        picked: Option<&str>,
-        workspace: Option<&str>,
-        active: Option<&str>,
-    ) -> Self {
-        let at = |path: Option<&str>| path.and_then(|path| projects.iter().position(|p| p.path == path));
-        let current = at(picked)
-            .or_else(|| at(workspace))
-            .or_else(|| active.and_then(|t| projects.iter().position(|p| p.threads.iter().any(|id| id == t))))
-            .or((!projects.is_empty()).then_some(0));
-        NewIn { projects, current }
-    }
-
-    pub(super) fn current(&self) -> Option<&'a Project> {
-        self.projects.get(self.current?)
-    }
-
-    /// The project after (or before) the current one, round the list.
-    pub(super) fn next(&self, forward: bool) -> Option<&'a Project> {
-        let len = self.projects.len();
-        let at = self.current?;
-        self.projects.get(if forward { (at + 1) % len } else { (at + len - 1) % len })
-    }
-}
-
 /// What a picker ranks its catalog by.
 pub(super) struct Ranking<'a> {
     /// Where the user went lately (`host::recent`), most recent first.
@@ -510,26 +428,19 @@ impl Ranking<'_> {
     }
 }
 
-/// What a picker lists, the way ⌘K does. With nothing typed: "New thread"
-/// (in `new_in`'s current project),
+/// What a picker lists, the way ⌘K does. With nothing typed: "New thread",
 /// then the threads being worked on (Active) and the places you were in
 /// lately (Recent, the active thread first), neither of them already open
 /// in a pane, then panels, what plugins list and the other conversations
 /// (most recently updated first). Else the best matches, recently used ones
-/// ahead of close calls, among them a "New thread" for each project whose
-/// name matches. Parts of a conversation pane aren't listed.
-pub(super) fn picker_items<'a>(
-    catalog: &'a [CatalogItem],
-    query: &str,
-    ranking: &Ranking,
-    new_in: &NewIn<'a>,
-) -> Vec<PickRow<'a>> {
+/// ahead of close calls. Parts of a conversation pane aren't listed.
+pub(super) fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking: &Ranking) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
         !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
     });
     let query = query.trim();
     if query.is_empty() {
-        let mut out = vec![PickRow { pick: Pick::NewThread(new_in.current()), section: Section::Actions }];
+        let mut out = vec![PickRow { pick: Pick::NewThread, section: Section::Actions }];
         out.extend(
             usable
                 .clone()
@@ -582,22 +493,8 @@ pub(super) fn picker_items<'a>(
             Some((score + bonus, PickRow { pick: Pick::Item(i), section: section_of(i) }))
         })
         .collect();
-    // "New thread" in each project ("new thread in hal", or just "hal"),
-    // the current one first among equals.
-    let current = new_in.current();
-    let others = new_in.projects.iter().filter(|p| current.is_none_or(|c| c.path != p.path));
-    for project in current.into_iter().chain(others) {
-        haystack.clear();
-        haystack.push_str("New thread in ");
-        haystack.push_str(&project.name);
-        if let Some(score) = util::fuzzy_score(query, &haystack) {
-            scored.push((score, PickRow { pick: Pick::NewThread(Some(project)), section: Section::Actions }));
-        }
-    }
-    if new_in.projects.is_empty()
-        && let Some(score) = util::fuzzy_score(query, "New thread")
-    {
-        scored.push((score, PickRow { pick: Pick::NewThread(None), section: Section::Actions }));
+    if let Some(score) = util::fuzzy_score(query, "New thread") {
+        scored.push((score, PickRow { pick: Pick::NewThread, section: Section::Actions }));
     }
     // Stable: equal scores keep the catalog's order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

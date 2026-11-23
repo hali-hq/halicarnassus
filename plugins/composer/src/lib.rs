@@ -19,6 +19,8 @@ use hal_sdk::{
     *,
 };
 
+mod project;
+
 const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
@@ -90,6 +92,10 @@ struct Composer {
     /// New threads start in a new git worktree (the tick under a new
     /// thread's composer). Kept as last chosen.
     worktree: bool,
+    /// What's typed in the open project menu's filter (see `project`).
+    project_query: String,
+    /// The highlighted row of that menu.
+    project_picked: usize,
 }
 persist!(Composer { threads, worktree });
 
@@ -113,11 +119,14 @@ enum Switch {
     Model,
     Effort,
     Mode,
+    /// Opens the project menu rather than switching: there are too many
+    /// projects to step through.
+    Project,
     Worktree,
 }
 
 impl Switch {
-    const ALL: [Switch; 4] = [Switch::Mode, Switch::Model, Switch::Effort, Switch::Worktree];
+    const ALL: [Switch; 5] = [Switch::Mode, Switch::Model, Switch::Effort, Switch::Project, Switch::Worktree];
 
     /// Its key's id in the manifest.
     fn key(self) -> &'static str {
@@ -125,6 +134,7 @@ impl Switch {
             Switch::Model => "next-model",
             Switch::Effort => "next-effort",
             Switch::Mode => "next-mode",
+            Switch::Project => "project",
             Switch::Worktree => "worktree",
         }
     }
@@ -135,6 +145,7 @@ impl Switch {
             Switch::Model => "model",
             Switch::Effort => "effort",
             Switch::Mode => "mode",
+            Switch::Project => "project",
             Switch::Worktree => "worktree",
         }
     }
@@ -241,6 +252,8 @@ enum Menu {
     Model,
     Mode,
     Context,
+    /// A new thread's project (see `project`).
+    Project,
 }
 
 impl Menu {
@@ -249,6 +262,7 @@ impl Menu {
             "model" => Some(Menu::Model),
             "mode" => Some(Menu::Mode),
             "context" => Some(Menu::Context),
+            "project" => Some(Menu::Project),
             _ => None,
         }
     }
@@ -320,6 +334,7 @@ impl Plugin for Composer {
             .key("next-mode", "Next permission mode", &["shift-tab"])
             .key("next-model", "Next model", &["alt-p"])
             .key("next-effort", "Next effort level", &["alt-t"])
+            .key("project", "New thread: start in another project…", &["alt-o"])
             .key("worktree", "New thread: start in a new git worktree (on or off)", &["alt-w"])
             // Sends, queues and switches modes. Built-ins have it without
             // asking; declared so the manifest says what it does.
@@ -354,6 +369,12 @@ impl Plugin for Composer {
             self.focus_loaded = true;
             return Ok(String::new());
         }
+        // The greeting's project name was clicked (`conversation`).
+        if method == "project-menu" {
+            let [thread] = args.as_slice() else { return Err("Usage: project-menu <thread>".into()) };
+            self.toggle_project_menu(thread);
+            return Ok(String::new());
+        }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
         match method {
             "insert" => {
@@ -369,7 +390,7 @@ impl Plugin for Composer {
                 }
                 self.mention_paths(&thread, &args);
             }
-            _ => return Err(format!("The composer has no method \"{method}\"; it has insert, mention and focused-pane.")),
+            _ => return Err(format!("The composer has no method \"{method}\"; it has insert, mention, project-menu and focused-pane.")),
         }
         host::focus_input(&input_id(&thread));
         Ok(format!("Added to the composer of thread {thread}."))
@@ -458,6 +479,14 @@ impl Plugin for Composer {
 impl Composer {
     fn on_event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::InputChanged(state) if state.id.starts_with("composer-project:") => {
+                self.project_filter(state.text);
+            }
+            UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
+                if let Some(thread) = state.id.strip_prefix("composer-project:") {
+                    self.project_key(thread, &key);
+                }
+            }
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
                 let st = self.threads.entry(thread.to_owned()).or_default();
@@ -538,6 +567,8 @@ impl Composer {
                 if let Some(thread) = token.strip_prefix("attach:") {
                     self.attach_paths(thread, paths);
                     host::focus_input(&input_id(thread));
+                } else {
+                    project::folder_picked(&token, &paths);
                 }
             }
             UiEvent::FilesDropped((action, paths)) => {
@@ -555,6 +586,8 @@ impl Composer {
                     self.tick_pending = false;
                 } else if let Some(thread) = token.strip_prefix("focus:") {
                     host::focus_input(&input_id(thread));
+                } else if let Some(thread) = token.strip_prefix("project-focus:") {
+                    host::focus_input(&project::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("spans:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.span_retry_pending = false;
@@ -628,10 +661,15 @@ impl Composer {
                 // "menu:<which>:<thread>"
                 let Some((which, thread)) = arg.split_once(':') else { return };
                 let Some(menu) = Menu::parse(which) else { return };
+                if menu == Menu::Project {
+                    self.toggle_project_menu(thread);
+                    return;
+                }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
                 self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
             }
             "close-menu" => self.menu = None,
+            "project" => self.project_clicked(arg),
             "worktree" => {
                 self.worktree = !self.worktree;
                 host::focus_input(&input_id(arg));
@@ -726,6 +764,7 @@ impl Composer {
                 let at = cycle.iter().position(|m| *m == info.mode);
                 host::set_mode(thread, cycle[at.map_or(0, |i| (i + 1) % cycle.len())]);
             }
+            Switch::Project => self.toggle_project_menu(thread),
             Switch::Worktree => {
                 if is_fresh(&info) && can_use_worktree(&info) {
                     self.worktree = !self.worktree;
@@ -1548,6 +1587,7 @@ impl Composer {
                 // Short and worth reading whole (Full access is a warning).
                 .flex_none(),
             )
+            .when(fresh, |d| d.child(self.project_chip(thread, open, tight)))
             .when(worktree_ok, |d| d.child(worktree_tick(thread, self.worktree, tight, self.keys.label(Switch::Worktree))))
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| d.child(cache_indicator(c)))
@@ -1773,6 +1813,7 @@ fn menu_trigger(
         Menu::Model => "model",
         Menu::Mode => "mode",
         Menu::Context => "context",
+        Menu::Project => "project",
     };
     div()
         .flex_row()
