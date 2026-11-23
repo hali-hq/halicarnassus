@@ -2023,7 +2023,9 @@ interface host {
     reload-plugin: func(id: string);
     set-plugin-enabled: func(id: string, enabled: bool);
     /// Which plugins have unpublished source changes, and which reload
-    /// live. One entry per `plugins()` entry with source, same ids.
+    /// live. One entry per `plugins()` entry with source, same ids, except
+    /// the app's own built-ins when it isn't running from their source
+    /// tree: those ship built and never change (customize one to edit it).
     plugin-sources: func() -> list<plugin-source>;
     /// Turn live reload of plugin `id` on or off: when on, saving its source
     /// rebuilds and reloads it right away. Remembered per plugin.

@@ -72,7 +72,9 @@ fi
 # A running copy keeps running from the old files until it restarts.
 tmp="/Applications/.Halicarnassus.app.new"
 rm -rf "$tmp"
-cp -R "$dev" "$tmp"
+# `ditto` keeps modification times: the prebuilt plugins must stay newer than
+# their sources, or the app would take them for out of date.
+ditto "$dev" "$tmp"
 rm -rf "$dest"
 mv "$tmp" "$dest"
 # Tell Launch Services (and so Spotlight) about the new build.
