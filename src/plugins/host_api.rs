@@ -611,6 +611,10 @@ impl Host for HostState {
         self.effects.push(Effect::ScopeCommands(names));
     }
 
+    fn list_drops(&mut self, targets: Vec<(String, t::Axis)>) {
+        self.effects.push(Effect::ListDrops(targets));
+    }
+
     fn scoped_commands(&mut self) -> Vec<String> {
         self.app().global::<super::registry::PluginRegistry>().scoped_commands()
     }

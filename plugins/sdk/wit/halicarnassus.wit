@@ -1497,7 +1497,7 @@ interface host {
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
-        background-task, extension, extension-ref,
+        background-task, extension, extension-ref, axis,
         notification-spec, notification,
     };
 
@@ -1811,6 +1811,15 @@ interface host {
     /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
     /// them, and running one there is up to you.
     scope-commands: func(names: list<string>);
+    /// Mark some of your `drop`/`drop-reference` targets as items of a
+    /// list laid out along an axis (rows: `vertical`, tabs: `horizontal`),
+    /// by the start of their action (`("row-drop", vertical)` covers
+    /// `row-drop:<id>`). A drag over one lands before or after it, by
+    /// which half the pointer is in (`drop-edge` top/bottom or left/right,
+    /// never center), and the host shows a line where it would go instead
+    /// of the highlight a pane gets. Replaces what you set before; set it
+    /// in `init` (it's forgotten when your plugin reloads).
+    list-drops: func(targets: list<tuple<string, axis>>);
     /// The commands that belong to their plugin's views (`scope-commands`),
     /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
     /// count one sharing keys with a global command as a conflict.

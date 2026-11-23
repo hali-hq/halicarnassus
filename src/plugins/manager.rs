@@ -793,6 +793,7 @@ fn swap_in(
             entry.runtime_theme.clear();
             entry.view_keys.clear();
             entry.scoped_commands.clear();
+            entry.list_drops.clear();
             entry.mentions.clear();
             entry.extensions.clear();
         }

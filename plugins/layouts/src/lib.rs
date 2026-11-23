@@ -220,6 +220,8 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Tabs and workspaces reorder along their strips: a line shows where.
+        host::list_drops(&[("tab-drop".into(), Axis::Horizontal), ("ws-drop".into(), Axis::Horizontal)]);
         // State from a build before workspaces has none: load what's saved instead.
         let has_workspaces = previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
         if has_workspaces && let Some(saved) = util::restore::<Layouts>(previous) {

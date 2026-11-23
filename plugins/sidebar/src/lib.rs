@@ -56,6 +56,8 @@ impl Plugin for Sidebar {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Reordering: a line shows where a project or thread would go.
+        host::list_drops(&[("drop-on-project".into(), Axis::Vertical), ("drop-on-thread".into(), Axis::Vertical)]);
         if let Some(collapsed) = util::restore(previous) {
             self.collapsed = collapsed;
         }
@@ -94,7 +96,8 @@ impl Plugin for Sidebar {
             let collapsed = self.collapsed.contains(&project.path);
             // In the user's order (drag them, or ⌃⌥↑/↓).
             let rows = project_rows(project, &threads);
-            let mut group = div().flex_col().gap(1.).child(
+            // A project dropped on the group goes before or after it.
+            let mut group = div().flex_col().gap(1.).drop_target(action("drop-on-project", &project.path)).child(
                 div()
                     .flex_row()
                     .items_center()
@@ -111,7 +114,6 @@ impl Plugin for Sidebar {
                     // Drag onto another project to reorder; a thread dropped
                     // here goes to the top of its project.
                     .draggable(action("project", &project.path))
-                    .drop_target(action("drop-on-project", &project.path))
                     .reference_drop_target(action("thread-to-top", &project.path))
                     .child(icon(if collapsed { "folder" } else { "folder-open" }).size(13.))
                     .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
@@ -502,8 +504,9 @@ impl Sidebar {
             .on_right_click(action("row-menu", &thread.id))
             .on_hover(action("hover", &thread.id))
             // Drag onto a pane: its center shows the thread there, an edge splits.
-            // Onto another thread in its project: it moves there.
-            .when(!renaming, |d| d.draggable_reference(Ref::thread(thread.id.clone())))
+            // Onto another thread in its project: it moves there. The
+            // title labels the drag.
+            .when(!renaming, |d| d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone()))
             .reference_drop_target(action("drop-on-thread", &thread.id))
             .when(thread.plugin_source.is_some(), |d| {
                 d.child(icon("puzzle").size(12.).text_color("accent"))

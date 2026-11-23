@@ -90,6 +90,8 @@ pub enum Effect {
     FocusView(u64),
     FocusViewItself(u64),
     SetViewKeys(Vec<String>),
+    /// `list-drops`: action prefixes and their list's axis.
+    ListDrops(Vec<(String, t::Axis)>),
     /// Bind these of the plugin's commands only in its views.
     ScopeCommands(Vec<String>),
     SetInputText(String, String),
