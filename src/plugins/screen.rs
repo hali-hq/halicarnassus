@@ -13,7 +13,9 @@
 //!   and which one had keyboard focus last in each view's subtree, so
 //!   `focus-view` can hand the keyboard to any view, whoever drew it;
 //! - each view's own focus handle, which has the keyboard when the view
-//!   itself does rather than a widget in it (`focus-view-itself`).
+//!   itself does rather than a widget in it (`focus-view-itself`);
+//! - the popups open (overlays with a `click-outside` handler), so Esc can
+//!   close the topmost one ([`close_top_popup`]).
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
@@ -28,11 +30,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, FocusHandle, Global, SharedString, Window};
+use gpui::{App, FocusHandle, Global, SharedString, WeakEntity, Window};
 
 use super::{
     registry::{self, PluginRegistry},
+    root,
     runtime::t,
+    view::PluginView,
 };
 use crate::app_state;
 
@@ -111,6 +115,21 @@ pub struct Screen {
     drawing_own: HashMap<u64, (FocusHandle, DrawnView)>,
     /// The same, as of the last finished frame.
     own: HashMap<u64, (FocusHandle, DrawnView)>,
+    /// Popups drawn in the frame being drawn, in drawing order: a popup
+    /// inside another, or in a view mounted inside it, comes after it.
+    drawing_popups: Vec<Popup>,
+    /// The same, as of the last finished frame.
+    popups: Vec<Popup>,
+}
+
+/// An overlay drawn with `click-outside` handlers: a menu, a popover.
+#[derive(Clone)]
+pub struct Popup {
+    /// The view that drew it.
+    pub view: u64,
+    pub owner: WeakEntity<PluginView>,
+    /// Its `click-outside` actions, which close it.
+    pub actions: Vec<String>,
 }
 
 impl Global for Screen {}
@@ -122,7 +141,37 @@ pub fn begin_frame(window: &Window, cx: &mut App) {
     screen.drawing.clear();
     screen.drawing_focusables.clear();
     screen.drawing_own.clear();
+    screen.drawing_popups.clear();
     window.defer(cx, end_frame);
+}
+
+/// A view drew a popup this frame.
+pub fn popup(popup: Popup, cx: &mut App) {
+    cx.default_global::<Screen>().drawing_popups.push(popup);
+}
+
+/// Esc: close the topmost popup, as a click outside it would. While a modal
+/// is open only a popup inside it counts; the modal covers the rest.
+/// Whether there was one.
+pub fn close_top_popup(cx: &mut App) -> bool {
+    let modal = root::modal_open(cx);
+    let screen = cx.default_global::<Screen>();
+    let in_modal = |view: u64| {
+        lineage(&screen.views, view)
+            .iter()
+            .any(|id| screen.views.iter().any(|v| v.id == *id && v.slot == "modal"))
+    };
+    let Some(ix) = screen.popups.iter().rposition(|p| !modal || in_modal(p.view)) else {
+        return false;
+    };
+    // Gone from the list now, so a second Esc before the next frame closes
+    // the one under it rather than this one again.
+    let popup = screen.popups.remove(ix);
+    let Some(owner) = popup.owner.upgrade() else {
+        return false;
+    };
+    owner.update(cx, |view, cx| view.fire_actions(popup.actions, cx));
+    true
 }
 
 /// View `view` drew itself this frame, with its own focus handle.
@@ -192,6 +241,7 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
     screen.focusables = std::mem::take(&mut screen.drawing_focusables);
     screen.own = std::mem::take(&mut screen.drawing_own);
+    screen.popups = std::mem::take(&mut screen.drawing_popups);
     // Remember the focused widget for its view and every view around it.
     let owner = focused.as_ref().and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {

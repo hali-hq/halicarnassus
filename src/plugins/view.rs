@@ -423,6 +423,13 @@ impl PluginView {
         registry::dispatch(&self.plugin, Some(&info), event, cx);
     }
 
+    /// Fire a popup's `click-outside` actions (Esc closing it).
+    pub(super) fn fire_actions(&mut self, actions: Vec<String>, cx: &mut Context<Self>) {
+        for action in actions {
+            self.fire(t::UiEvent::Action(action), cx);
+        }
+    }
+
     /// A click's action, with the modifiers it was made with readable
     /// meanwhile (`host::click-modifiers`).
     fn fire_click(&mut self, action: String, event: &ClickEvent, cx: &mut Context<Self>) {
@@ -1025,6 +1032,12 @@ impl PluginView {
         // The floating box gets the node's styles; `click-outside` handlers
         // become a backdrop so the click doesn't also hit what's below.
         let outside = handler_of(node, t::EventKind::ClickOutside).is_some();
+        if outside {
+            // Recorded before its children, so a popup opened from this one
+            // comes after it: Esc closes the topmost first.
+            let actions = node.on.iter().filter(|h| h.event == t::EventKind::ClickOutside).map(|h| h.action.clone()).collect();
+            screen::popup(screen::Popup { view: self.view_id, owner: cx.entity().downgrade(), actions }, cx);
+        }
         let mut inner_inherited = inherited.clone();
         let mut content = self
             .base(tree, ix, Part::Floating, pos, &mut inner_inherited, cx)

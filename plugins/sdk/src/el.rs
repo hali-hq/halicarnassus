@@ -396,7 +396,8 @@ pub fn split(id: impl Into<String>, axis: Axis, sizes: Vec<f32>) -> El {
 }
 
 /// Children float above everything (menus, popovers), anchored to the
-/// element this is a child of. Styles apply to the floating box.
+/// element this is a child of. Styles apply to the floating box. Give it
+/// `on_click_outside(close)`: a press outside it, or Esc, then closes it.
 pub fn overlay(anchor: OverlayAnchor) -> El {
     El::new(NodeKind::Overlay(anchor))
 }
