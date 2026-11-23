@@ -2,7 +2,7 @@
 //!
 //! It shows `http:` and `https:` references, so whatever opens one gets a
 //! page here: a link clicked in a conversation, `hal open https://…`, ⌘K's
-//! "Browser: New page" (an `about:blank#<n>` reference). The page itself is
+//! "New web page" (an `about:blank#<n>` reference). The page itself is
 //! the host's (`webview-open`), a native view the host keeps over this
 //! plugin's page node (`webview-show`); this plugin draws the toolbar, the
 //! find bar and the keys around it.
@@ -36,7 +36,7 @@ const ADDR: &str = "addr:";
 const FIND: &str = "find:";
 /// Blank pages' references: `about:blank#<n>`.
 const BLANK: &str = "about:blank";
-/// The launcher in a new pane's picker and ⌘K ("Browser"): a pane asked to
+/// The launcher in a new pane's picker and ⌘K ("New web page"): a pane asked to
 /// show it shows a new blank page instead (the layout keeps no history of it).
 const NEW: &str = "about:new";
 /// Where typed text that isn't an address goes.
@@ -131,7 +131,7 @@ impl Plugin for Browser {
             .viewer("https", "page")
             .viewer("http", "page")
             .viewer("about", "page")
-            .command("new-page", "Browser: New page", None)
+            .command("new-page", "New web page", None)
             .command("open-external", "Browser: Open the page in the default browser", None)
             .command("copy-address", "Browser: Copy the page's address", None)
             .command("focus-page", "Browser: Give the page the keyboard", None)
@@ -639,9 +639,9 @@ impl Browser {
         }
         let launcher = CatalogEntry {
             reference: NEW.into(),
-            title: "Browser".into(),
+            title: "New web page".into(),
             icon: Some("globe".into()),
-            detail: Some("A new web page".into()),
+            detail: Some("Browser".into()),
             busy: false,
             status: None,
         };

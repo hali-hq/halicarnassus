@@ -11,6 +11,9 @@ use hal_sdk::*;
 const ID: &str = "hal.terminal";
 /// The tabbed panel, as a reference.
 const PANEL: &str = "panel:hal.terminal/terminal";
+/// "New terminal" in a new pane's picker and ⌘K: a pane asked to show it
+/// starts a shell and shows that instead.
+const LAUNCHER: &str = "terminal:new";
 const SETTINGS_PANEL: &str = "panel:hal.terminal/settings";
 /// Session-state key for the tab list.
 const STATE_KEY: &str = "tabs";
@@ -58,8 +61,12 @@ struct Terminal {
     /// Whether the tabbed panel was on screen at the last `views-changed`,
     /// so opening it (by any route) can start a shell when it has none.
     panel_open: bool,
-    /// What we last put in the catalog: (id, title, exit state as in `Tab::exited`).
-    published: Vec<(String, String, Option<Option<i32>>)>,
+    /// What we last put in the catalog: (id, title, exit state as in
+    /// `Tab::exited`). `None` until the first publish, which must happen even
+    /// with no terminals: the catalog always has the launcher.
+    published: Option<Vec<(String, String, Option<Option<i32>>)>>,
+    /// Views showing the launcher, and the terminal each started.
+    launched: std::collections::BTreeMap<u64, String>,
     /// Settings (see [`SHELL_KEY`]).
     shell: String,
     font_size: f32,
@@ -100,7 +107,11 @@ impl Plugin for Terminal {
     fn render(&mut self, view: &ViewInfo) -> El {
         self.attach();
         match view.surface.as_str() {
-            "single" => return self.single(view),
+            "single" => {
+                let id = Ref::of(view).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned)).unwrap_or_default();
+                let id = if id == "new" { self.launch(view.id) } else { id };
+                return self.single(&id);
+            }
             "settings" => return self.settings(highlighted_setting(view).as_deref()),
             _ => {}
         }
@@ -207,6 +218,10 @@ impl Terminal {
             // The view index now says where the moved tab is.
             HostEvent::ViewsChanged => {
                 self.moving_out = None;
+                if !self.launched.is_empty() {
+                    let views: Vec<u64> = host::views().iter().map(|v| v.id).collect();
+                    self.launched.retain(|view, _| views.contains(view));
+                }
                 // Settings → Terminal just appeared: its shell field starts
                 // with what's saved (inputs have no initial text).
                 let settings_open = shown(SETTINGS_PANEL);
@@ -264,23 +279,29 @@ impl Terminal {
                 (t.id.clone(), title, t.exited)
             })
             .collect();
-        if now == self.published {
+        if self.published.as_ref() == Some(&now) {
             return;
         }
-        let entries: Vec<CatalogEntry> = now
-            .iter()
-            .zip(&self.tabs)
-            .map(|((id, title, exited), tab)| CatalogEntry {
+        let launcher = CatalogEntry {
+            reference: LAUNCHER.into(),
+            title: "New terminal".into(),
+            icon: Some("terminal".into()),
+            detail: Some("Terminal".into()),
+            busy: false,
+            status: None,
+        };
+        let entries: Vec<CatalogEntry> = std::iter::once(launcher)
+            .chain(now.iter().zip(&self.tabs).map(|((id, title, exited), tab)| CatalogEntry {
                 reference: Ref::terminal(id.clone()).as_string(),
                 title: title.clone(),
                 icon: Some("terminal".into()),
                 detail: Some(tab.cwd.clone()),
                 busy: exited.is_none(),
                 status: exited.map(exit_status),
-            })
+            }))
             .collect();
         host::publish_catalog(&entries);
-        self.published = now;
+        self.published = Some(now);
     }
 
     /// Whether a pane of its own shows this terminal (in another workspace
@@ -291,9 +312,30 @@ impl Terminal {
             || host::offscreen().contains(&reference)
     }
 
+    /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
+    /// shell, which the pane then shows instead (once per view). Returns its
+    /// id ("" if it couldn't start: the tabbed panel says why).
+    fn launch(&mut self, view: u64) -> String {
+        if let Some(id) = self.launched.get(&view) {
+            return id.clone();
+        }
+        let before = self.tabs.len();
+        self.new_tab();
+        let id = match self.active.clone() {
+            Some(id) if self.tabs.len() > before => id,
+            _ => {
+                host::call_plugin("hal.layouts", "show-instead", &[LAUNCHER.to_owned(), PANEL.to_owned()]);
+                self.launched.insert(view, String::new());
+                return String::new();
+            }
+        };
+        host::call_plugin("hal.layouts", "show-instead", &[LAUNCHER.to_owned(), Ref::terminal(id.clone()).as_string()]);
+        self.launched.insert(view, id.clone());
+        id
+    }
+
     /// One terminal (a `terminal:` reference), in a pane of its own.
-    fn single(&self, view: &ViewInfo) -> El {
-        let id = Ref::of(view).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned)).unwrap_or_default();
+    fn single(&self, id: &str) -> El {
         let body = match self.tabs.iter().find(|t| t.id == id) {
             Some(tab) => self.terminal_body(tab),
             None => div()

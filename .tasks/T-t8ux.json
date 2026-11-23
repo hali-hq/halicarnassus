@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "WKUIDelegate's `runOpenPanelWithParameters` isn't implemented, so file inputs do nothing. Show an NSOpenPanel (or the host's `pick-files`) and pass the URLs back. `src/ui/webview.rs`.",
+  "id": "T-t8ux",
+  "labels": [
+    "browser"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Browser: file uploads (<input type=file>)",
+  "updated": 1795393767
+}

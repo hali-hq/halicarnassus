@@ -10,6 +10,9 @@ use std::borrow::Cow;
 
 use hal_sdk::*;
 
+/// How many of the project's files a search lists.
+const SHOWN_FILES: u32 = 12;
+
 const INPUT: &str = "palette";
 /// The box of rows (it scrolls).
 const ROWS: &str = "palette-rows";
@@ -176,11 +179,31 @@ impl Palette {
             if r.kind == Ref::PANEL && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer") {
                 continue;
             }
+            // Launchers (`<kind>:new`, "New web page") are for new panes; here
+            // their plugins' commands ("New terminal") do the same, beside.
+            if r.id == "new" {
+                continue;
+            }
             let CatalogEntry { reference, title, icon, detail, status, .. } = item.entry;
             let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
             let mut entry = Entry::new(Target::Open(reference), format!("Open: {title}"), detail.unwrap_or_default(), icon);
             entry.look.status = status;
             all.push(entry);
+        }
+        // While something is typed: the active thread's project files that
+        // match it, so any file can be opened, not only the open ones.
+        let query = self.query.trim();
+        if !query.is_empty()
+            && let Some(cwd) = host::active_thread().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+        {
+            for path in host::search_files(&cwd, query, SHOWN_FILES) {
+                let reference = Ref::file(format!("{}/{path}", cwd.trim_end_matches('/'))).as_string();
+                if all.iter().any(|e| e.target.is(&reference)) {
+                    continue;
+                }
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+                all.push(Entry::new(Target::Open(reference), format!("Open: {name}"), dir.to_owned(), "file"));
+            }
         }
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.

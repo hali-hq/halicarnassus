@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Pages are native views above GPUI's drawing. Modals, approval cards, ⌘P's glass, the modifier hint and drags count as covering (pages swap for snapshots), but overlays inside the layout (a pane's menu, a tooltip, a dropdown) that overlap a neighbouring page are drawn under it. Options: report overlay bounds from `view.rs` and cut pages around them, or snapshot any page an overlay touches.",
+  "id": "T-1p6v",
+  "labels": [
+    "browser"
+  ],
+  "priority": 0,
+  "size": "m",
+  "status": "backlog",
+  "title": "Browser: menus and popups from other plugins hide under pages",
+  "updated": 1795393767
+}

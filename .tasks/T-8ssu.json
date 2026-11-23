@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1795393391,
+  "description": "",
+  "id": "T-8ssu",
+  "labels": [],
+  "priority": 2,
+  "size": "s",
+  "status": "in-progress",
+  "title": "After a hal restart the same input field and pane that were focussed before should be refocussed",
+  "updated": 1795393397
+}

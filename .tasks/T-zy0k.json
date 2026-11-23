@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Typed text that isn't an address searches DuckDuckGo (hard-coded `SEARCH` in `plugins/browser/src/lib.rs`). Links in conversations open in the app's browser; ⌥-click opens the default browser. A Settings → Browser section could pick the search engine and flip the link default.",
+  "id": "T-zy0k",
+  "labels": [
+    "browser"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "backlog",
+  "title": "Browser: settings (search engine, where conversation links open)",
+  "updated": 1795393767
+}

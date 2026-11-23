@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Without the WKUIDelegate panel methods, `alert()`/`confirm()`/`prompt()` are ignored (some sites rely on confirm before deleting). Show them in the browser pane (an in-pane bar, since nothing GPUI draws can go over a page), answering the completion handler. Needs the host to tell the plugin (a new action via `on-change` + a state/answer function: additive contract).",
+  "id": "T-jrt0",
+  "labels": [
+    "browser"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Browser: JavaScript alert, confirm and prompt dialogs",
+  "updated": 1795393767
+}

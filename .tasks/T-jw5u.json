@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Links that download (Content-Disposition, non-displayable MIME types) fail quietly. Turn them into WKDownloads (`decidePolicyForNavigationResponse` → `.download`), save to ~/Downloads, show progress/done in the browser pane (and maybe the catalog status).",
+  "id": "T-jw5u",
+  "labels": [
+    "browser"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Browser: downloads",
+  "updated": 1795393767
+}
