@@ -540,6 +540,17 @@ Code. `sdk::agent` explains it: declare `.capability("agent-provider")` (no appr
 state (process, read offset) in `session` storage so a reload or restart picks up where it was.
 `host::providers()` and `host::thread_provider(id)` say who runs what.
 
+## Importers
+
+A plugin can bring conversations in from another app as threads (`hal.import` does Claude Code,
+Claude Desktop and T3 Code). `sdk::import` explains it: declare `.capability("importer")` (no
+approval needed) plus what reading the app's store takes ("read-files", or "process" for a
+tool like `sqlite3`), answer `import.list` with `import::offer` and `import.load` with
+`import::deliver` (a `Conversation`: folder, the agent session to carry on, the transcript as
+`import::Item`s), both from `call` via `import::Request::parse`. Do the reading on timers: a
+call has a time limit. `host::home_dir()` and `host::read_file_range` help with other apps'
+files. The ⌘K window *Import conversations…* lists every importer's offers.
+
 ## Teaching Claude a plugin: `call` and skills
 
 A plugin can be driven by Claude: implement `Plugin::call(method, args, caller)`, which

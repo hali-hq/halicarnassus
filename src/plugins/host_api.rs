@@ -42,6 +42,21 @@ impl HostState {
     }
 }
 
+impl HostState {
+    /// The calling plugin declared the `importer` capability. It needs no
+    /// approval either: reading another app's files takes "read-files".
+    fn is_importer(&self) -> Result<(), String> {
+        if self.capabilities.iter().any(|c| c == crate::import::CAPABILITY) {
+            Ok(())
+        } else {
+            Err(format!(
+                "This needs the \"{0}\" capability: add `.capability(\"{0}\")` to your manifest.",
+                crate::import::CAPABILITY
+            ))
+        }
+    }
+}
+
 impl Host for HostState {
     fn log(&mut self, message: String) {
         eprintln!("[plugin {}] {message}", self.plugin_id);
@@ -251,6 +266,46 @@ impl Host for HostState {
     fn agent_emit(&mut self, session: String, events: String) -> Result<(), String> {
         self.is_provider()?;
         agent::plugins::emit(&self.plugin_id, &session, &events)
+    }
+
+    fn import_offer(&mut self, offers: String, complete: bool) -> Result<(), String> {
+        self.is_importer()?;
+        crate::import::offer(&self.plugin_id, &offers, complete)?;
+        self.effects.push(Effect::ImportsChanged);
+        Ok(())
+    }
+
+    fn import_deliver(&mut self, id: String, conversation: Result<String, String>) -> Result<(), String> {
+        self.is_importer()?;
+        let delivered = crate::import::deliver(&self.plugin_id, &id, conversation);
+        // A failure is recorded: show it.
+        self.effects.push(Effect::ImportsChanged);
+        if let Some(conversation) = delivered? {
+            self.effects.push(Effect::ImportCreate(id, Box::new(conversation)));
+        }
+        Ok(())
+    }
+
+    fn importable(&mut self) -> String {
+        crate::import::importable(self.app())
+    }
+
+    fn import_refresh(&mut self) {
+        self.effects.push(Effect::ImportRefresh);
+    }
+
+    fn import_conversation(&mut self, plugin: String, id: String) -> Result<(), String> {
+        self.drive_threads("import conversations as threads")?;
+        self.effects.push(Effect::ImportLoad(plugin, id));
+        Ok(())
+    }
+
+    fn read_file_range(&mut self, path: String, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+        super::fs::read_file_range(self, &path, offset, max_bytes)
+    }
+
+    fn home_dir(&mut self) -> String {
+        std::env::var("HOME").unwrap_or_default()
     }
 
     fn cli_version(&mut self) -> Option<String> {

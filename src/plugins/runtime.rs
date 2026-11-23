@@ -127,6 +127,14 @@ pub enum Effect {
     ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.
     ProvidersChanged,
+    /// An importer offered something new: redraw whoever lists it.
+    ImportsChanged,
+    /// `import-refresh`: ask every importer what it can import.
+    ImportRefresh,
+    /// `import-conversation`: (importer, offer id).
+    ImportLoad(String, String),
+    /// `import-deliver`, read: make it a thread (offer id, conversation).
+    ImportCreate(String, Box<crate::import::Conversation>),
     CustomizePlugin(String),
     CreatePlugin(String, String),
     MergePluginUpdate(String),
