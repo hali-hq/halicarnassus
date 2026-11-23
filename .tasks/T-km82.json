@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Working on it in worktree .claude/worktrees/files-per-pane, branch files-per-pane. Decided with the user: each Files pane opens on the thread you were last really in (focused in a pane, not one an agent opened) and stays on it; expansion, selection, filter and scroll are per pane, even on the same folder; commands without a pane act on the focused Files pane, else the last used one.",
       "thread": "Pane file selection jumps"
+    },
+    {
+      "at": 1795452597,
+      "by": "Paulius Imbrasas",
+      "text": "Each pane showing Files keeps its own folder, expanded folders, selection, filter and scroll, keyed by its slot (plugins/files/src/pane.rs). A pane opens on the thread you were last in (one you went to yourself, judged by the new host user-input-age, not one an agent opened) and stays on it; header menu: the thread you're in, follow, or pin. Commands act on the focused Files pane, else the last used, else any on screen. Lasting state also in kv, so it survives quitting. Layout saves next_id so pane ids aren't reused. Branch files-per-pane (ff3c7b7), merged into main.",
+      "thread": "Pane file selection jumps"
     }
   ],
   "created": 1795449493,
@@ -16,7 +22,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Files: each pane showing Files keeps its own state (folder, expansion, selection)",
-  "updated": 1795450710
+  "updated": 1795452597
 }
