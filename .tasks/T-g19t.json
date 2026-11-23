@@ -29,6 +29,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 2 on main (merge da0ba84): hal.changes, a Changes section (files with status and +/- counts, keys up/down, enter, r), a header summary (\"3 files +8 -1\"), and a diff view (hal.changes:<thread>, one pane per thread showing the picked file; [ ] previous/next file). What counts: on a branch of its own, everything since it left the main checkout's branch (committed or not, new files too); on the main checkout's branch, only the files the thread's edit tools wrote, against HEAD. git runs as the user (process capability, asked once). Left: subagents, PRs, artifacts.",
       "thread": "Thread Panes Unified View"
+    },
+    {
+      "at": 1795393618,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 3: the Agents section, on branch thread-agents (worktree .claude/worktrees/thread-agents).",
+      "thread": "Thread Panes Unified View"
     }
   ],
   "created": 1795386970,
@@ -41,5 +47,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Thread drawer: what a conversation has produced, in one place",
-  "updated": 1795393337
+  "updated": 1795393618
 }
