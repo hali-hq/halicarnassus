@@ -310,7 +310,7 @@ fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
         duration(now.saturating_sub(task.started_at))
     } else {
         let ran = task.ended_at.map(|end| duration(end.saturating_sub(task.started_at)));
-        let ago = task.ended_at.map(|end| ago(end, now));
+        let ago = task.ended_at.map(|end| util::ago(end, now));
         [ran, ago].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     };
     let mut meta = vec![status.to_owned()];
@@ -415,16 +415,6 @@ fn duration(secs: u64) -> String {
     }
 }
 
-/// "just now", "3 min ago", "2 h ago", "5 days ago".
-fn ago(then: u64, now: u64) -> String {
-    match now.saturating_sub(then) {
-        0..60 => "just now".into(),
-        s @ 60..3600 => format!("{} min ago", s / 60),
-        s @ 3600..86400 => format!("{} h ago", s / 3600),
-        s => format!("{} days ago", s / 86400),
-    }
-}
-
 /// How a key looks in the hint line: "↓", "↩", "x".
 fn key_label(key: &str) -> String {
     match key {
@@ -448,7 +438,5 @@ mod tests {
         assert_eq!(duration(3720), "1h 02m");
         assert_eq!(exit_code("Background command \"x\" completed (exit code 0)"), None);
         assert_eq!(exit_code("Background command \"x\" failed (exit code 2)").as_deref(), Some("exit 2"));
-        assert_eq!(ago(100, 100), "just now");
-        assert_eq!(ago(0, 7200), "2 h ago");
     }
 }

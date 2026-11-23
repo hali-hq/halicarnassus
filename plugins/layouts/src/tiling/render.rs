@@ -13,6 +13,9 @@ pub(super) struct Ctx {
     /// Threads being worked on (`util::live_threads`), also fetched when a
     /// picker is drawn.
     pub(super) live: OnceCell<Vec<String>>,
+    /// Every thread (`host::threads`), for when each was last active; also
+    /// fetched when a picker is drawn.
+    pub(super) threads: OnceCell<Vec<ThreadSummary>>,
     /// What the panes show, in every workspace (see
     /// [`Tiling::open_references`]).
     pub(super) open: Vec<String>,
@@ -52,7 +55,12 @@ impl Ctx {
 
     /// What a picker ranks by.
     pub(super) fn ranking(&self) -> Ranking<'_> {
-        Ranking { recent: self.recent(), active: self.active(), live: self.live.get_or_init(live_now), open: &self.open }
+        let live = self.live.get_or_init(|| util::live_threads(self.threads(), host::now()));
+        Ranking { recent: self.recent(), active: self.active(), live, open: &self.open }
+    }
+
+    pub(super) fn threads(&self) -> &[ThreadSummary] {
+        self.threads.get_or_init(host::threads)
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
@@ -90,6 +98,7 @@ impl Tiling {
             recent: OnceCell::new(),
             active: OnceCell::new(),
             live: OnceCell::new(),
+            threads: OnceCell::new(),
             open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),

@@ -103,7 +103,7 @@ fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
 
 /// The header's own click (its root node, last in the wire format).
 fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new(), islands: false };
+    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), threads: OnceCell::new(), open: Vec::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new(), islands: false };
     let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
     nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
 }

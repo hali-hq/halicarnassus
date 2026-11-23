@@ -194,6 +194,7 @@ impl Tiling {
         let catalog = with_files(cx.catalog.clone(), query);
         let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
+        let now = host::now();
         let mut list = div()
             .id(picker_list_id(id))
             .flex_col()
@@ -211,6 +212,10 @@ impl Tiling {
                 }
             }
             let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
+            let last_active = match row.pick {
+                Pick::Item(item) => last_active(cx.threads(), &item.entry.reference, now),
+                Pick::NewThread => None,
+            };
             let (icon_name, title, detail, status, current, click) = match row.pick {
                 Pick::NewThread => {
                     ("plus", "New thread".to_owned(), String::new(), None, false, action("tile-new-thread", id))
@@ -239,6 +244,9 @@ impl Tiling {
                     .child(icon(icon_name).size(13.).flex_none().text_color(if current { "accent" } else { "text-faint" }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(detail))
+                    .when_some(last_active, |d, ago| {
+                        d.child(div().flex_none().text_xs().text_color("text-faint").child(ago))
+                    })
                     .when_some(status, |d, status| {
                         d.child(
                             div()
@@ -452,6 +460,15 @@ pub(super) fn select_thread_of(reference: &str) {
 
 pub(super) fn active_ref() -> Option<String> {
     host::active_thread().map(|t| Ref::thread(t).as_string())
+}
+
+/// When the thread `reference` names was last active, as "5 min ago" (see
+/// [`util::ago`]); `None` if it names no thread, or one working now (its
+/// status says so).
+pub(super) fn last_active(threads: &[ThreadSummary], reference: &str, now: u64) -> Option<String> {
+    let id = reference.strip_prefix("thread:").filter(|t| !t.is_empty())?;
+    let thread = threads.iter().find(|t| t.id == id)?;
+    (thread.status != ThreadStatus::Running).then(|| util::ago(thread.updated_at, now))
 }
 
 /// Threads being worked on now (`util::live_threads`).

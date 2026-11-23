@@ -622,18 +622,6 @@ export_plugin!(Manager);
 
 // ---- Build info --------------------------------------------------------------------
 
-/// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
-fn ago(then: u64, now: u64) -> String {
-    match now.saturating_sub(then) {
-        0..5 => "just now".into(),
-        s @ 5..60 => format!("{s} s ago"),
-        s @ 60..3600 => format!("{} min ago", s / 60),
-        s @ 3600..86400 => format!("{} h ago", s / 3600),
-        s if s < 2 * 86400 => "1 day ago".into(),
-        s => format!("{} days ago", s / 86400),
-    }
-}
-
 /// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
 fn checkout_label(git: &SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
@@ -651,7 +639,7 @@ fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
         parts.push(format!("v{}", p.version));
     }
     parts.push(match build.built_at {
-        Some(at) => format!("built {}", ago(at, host::now())),
+        Some(at) => format!("built {}", util::ago(at, host::now())),
         None => "built at an unknown time".into(),
     });
     if let Some(git) = &build.git {
