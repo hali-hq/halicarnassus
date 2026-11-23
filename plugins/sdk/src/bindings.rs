@@ -21487,6 +21487,456 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// ---- Importing conversations ---------------------------------------------------
+            /// An importer brings conversations in from another app (Claude Code, Claude
+            /// Desktop, T3 Code, …) as threads; see `sdk::import`. Declare the
+            /// "importer" capability (no approval: reading another app's files needs
+            /// "read-files", which does). The host drives an importer through `call`:
+            ///   `import.list []`    say what you can import, with `import-offer`;
+            ///   `import.load [id]`  hand that conversation over, with `import-deliver`.
+            /// Answer each at once (start the work, don't wait for it).
+            /// What you can import: a JSON array of offers (`sdk::import::Offer`),
+            /// replacing what you offered before. `complete` is false while you're
+            /// still looking; offer what you have so far as you go.
+            #[allow(async_fn_in_trait)]
+            pub fn import_offer(
+                offers: &str,
+                complete: bool,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = offers;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "import-offer"]
+                        fn wit_import2(_: *mut u8, _: usize, _: i32, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import2(
+                        ptr0.cast_mut(),
+                        len0,
+                        match &complete {
+                            true => 1,
+                            false => 0,
+                        },
+                        ptr1,
+                    );
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result7 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                _rt::string_lift(bytes6)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result7
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Your offer `id` as a conversation, as JSON (`sdk::import::Conversation`),
+            /// or why it can't be imported. The host makes it a thread.
+            #[allow(async_fn_in_trait)]
+            pub fn import_deliver(
+                id: &str,
+                conversation: ::core::result::Result<&str, &str>,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = id;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let (result3_0, result3_1, result3_2) = match conversation {
+                        Ok(e) => {
+                            let vec1 = e;
+                            let ptr1 = vec1.as_ptr().cast::<u8>();
+                            let len1 = vec1.len();
+                            (0i32, ptr1.cast_mut(), len1)
+                        }
+                        Err(e) => {
+                            let vec2 = e;
+                            let ptr2 = vec2.as_ptr().cast::<u8>();
+                            let len2 = vec2.len();
+                            (1i32, ptr2.cast_mut(), len2)
+                        }
+                    };
+                    let ptr4 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "import-deliver"]
+                        fn wit_import5(
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import5(
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import5(
+                        ptr0.cast_mut(),
+                        len0,
+                        result3_0,
+                        result3_1,
+                        result3_2,
+                        ptr4,
+                    );
+                    let l6 = i32::from(*ptr4.add(0).cast::<u8>());
+                    let result10 = match l6 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l7 = *ptr4
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr4
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                _rt::string_lift(bytes9)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Everything the importers offer, as JSON (`sdk::import::Importable`):
+            /// each importer's offers, whether it's still looking, and which offers
+            /// are being imported, failed, or are threads already.
+            #[allow(async_fn_in_trait)]
+            pub fn importable() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "importable"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Ask every importer what it can import now (`import.list`). Read the
+            /// answers with `importable` as they come in.
+            #[allow(async_fn_in_trait)]
+            pub fn import_refresh() -> () {
+                unsafe {
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "import-refresh"]
+                        fn wit_import0();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import0() {
+                        unreachable!()
+                    }
+                    wit_import0();
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Import importer `plugin`'s offer `id` as a thread (needs "threads").
+            /// Follow it in `importable`, which has the thread once it's made.
+            #[allow(async_fn_in_trait)]
+            pub fn import_conversation(
+                plugin: &str,
+                id: &str,
+            ) -> ::core::result::Result<(), _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = plugin;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = id;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let ptr2 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "import-conversation"]
+                        fn wit_import3(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import3(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, ptr2);
+                    let l4 = i32::from(*ptr2.add(0).cast::<u8>());
+                    let result8 = match l4 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l5 = *ptr2
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l6 = *ptr2
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len7 = l6;
+                                let bytes7 = _rt::Vec::from_raw_parts(
+                                    l5.cast(),
+                                    len7,
+                                    len7,
+                                );
+                                _rt::string_lift(bytes7)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result8
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The user's home folder (absolute), where other apps keep their data.
+            /// Paths the host shows people (`claude-config`) start `~/` for it.
+            #[allow(async_fn_in_trait)]
+            pub fn home_dir() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "home-dir"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
+            /// (needs "read-files"). Fewer at the end of the file; none past it.
+            #[allow(async_fn_in_trait)]
+            pub fn read_file_range(
+                path: &str,
+                offset: u64,
+                max_bytes: u32,
+            ) -> ::core::result::Result<_rt::Vec<u8>, _rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "read-file-range"]
+                        fn wit_import2(_: *mut u8, _: usize, _: i64, _: i32, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(
+                        _: *mut u8,
+                        _: usize,
+                        _: i64,
+                        _: i32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    wit_import2(
+                        ptr0.cast_mut(),
+                        len0,
+                        _rt::as_i64(&offset),
+                        _rt::as_i32(&max_bytes),
+                        ptr1,
+                    );
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                <_ as From<
+                                    _rt::Vec<_>,
+                                >>::from(_rt::Vec::from_raw_parts(l4.cast(), len6, len6))
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l7 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                _rt::string_lift(bytes9)
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Memory and CPU of the app, each plugin, and every process under the
             /// app. While someone keeps calling this, a background thread measures
             /// about once a second and the call returns its newest figures, so call
@@ -24702,9 +25152,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 17414] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 17646] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x88\x87\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf0\x88\x01\x01A\x02\
 \x01AX\x01B\x9c\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02p\
 x\x01v\0\x08fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05st\
@@ -24900,7 +25350,7 @@ message-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\0\x0emention-source\x02\x0
 \0\0\x0csend-options\x02\x03\0\0\x0fbackground-task\x02\x03\0\0\x09extension\x02\
 \x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\0\x11notification-spec\x02\
 \x03\0\0\x0cnotification\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sa\
-mple\x01B\x80\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\
+mple\x01B\x8b\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\
 \x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\
 \x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\
 \0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\
@@ -25044,57 +25494,63 @@ capability\x01\xff\x01\x01@\x02\x02ids\x04opts-\0\xe8\x01\x04\0\x0dprocess-spawn
 kz\x01@\x02\x02ids\x06signal\x8c\x02\x01\0\x04\0\x0cprocess-kill\x01\x8d\x02\x04\
 \0\x0eprocess-forget\x01\x90\x01\x01@\x01\x04infos\0\xe8\x01\x04\0\x0dagent-prov\
 ide\x01\x8e\x02\x01@\x02\x07sessions\x06eventss\0\xe8\x01\x04\0\x0aagent-emit\x01\
-\x8f\x02\x01@\0\0\xe5\0\x04\0\x0eresource-usage\x01\x90\x02\x01@\x02\x03pidy\x05\
-force\x7f\0\xe8\x01\x04\0\x0bend-process\x01\x91\x02\x01p=\x01j\x01\x92\x02\x01s\
-\x01@\x01\x04paths\0\x93\x02\x04\0\x0bread-folder\x01\x94\x02\x01j\x01y\x01s\x01\
-@\x01\x04paths\0\x95\x02\x04\0\x09file-open\x01\x96\x02\x01k7\x01@\x01\x06handle\
-y\0\x97\x02\x04\0\x04file\x01\x98\x02\x01@\x04\x06handley\x05startw\x05county\x0e\
-max-line-bytesy\0\x8c\x01\x04\0\x0afile-lines\x01\x99\x02\x01@\x02\x06handley\x04\
-linew\x01\0\x04\0\x10file-view-scroll\x01\x9a\x02\x01k9\x01@\x01\x06handley\0\x9b\
-\x02\x04\0\x0ffile-view-state\x01\x9c\x02\x01@\x01\x04keys\x81\x01\x01\0\x04\0\x0e\
-file-view-keys\x01\x9d\x02\x01@\x03\x06handley\x05querys\x0ecase-sensitive\x7f\x01\
-\0\x04\0\x09file-find\x01\x9e\x02\x01@\x01\x06handley\0\xe6\0\x04\0\x12file-view\
--language\x01\x9f\x02\x01@\x02\x06handley\x08language\xe6\0\x01\0\x04\0\x16set-f\
-ile-view-language\x01\xa0\x02\x01@\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set\
--file-view-wrap\x01\xa1\x02\x04\0\x09languages\x01\xd1\x01\x01k;\x01@\x01\x06han\
-dley\0\xa2\x02\x04\0\x0ffile-find-state\x01\xa3\x02\x01@\x02\x06handley\x07forwa\
-rd\x7f\0\x83\x01\x04\0\x0efile-find-next\x01\xa4\x02\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\xa5\x02\x04\0\x0escroll-to-node\x01\x90\x01\x01k\
-\xc9\0\x01@\x02\x02ids\x04spec\xa6\x02\x01\0\x04\0\x0dbackdrop-blur\x01\xa7\x02\x01\
-@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\xa8\x02\x01@\x01\x06handley\x01\0\x04\
-\0\x0afile-close\x01\xa9\x02\x01j\x01\x89\x02\x01s\x01@\x01\x04paths\0\xaa\x02\x04\
-\0\x09read-file\x01\xab\x02\x01@\x02\x04paths\x02on\x7f\0\xe8\x01\x04\0\x05watch\
-\x01\xac\x02\x01@\x02\x04paths\x04data\x89\x02\0\xe8\x01\x04\0\x0awrite-file\x01\
-\xad\x02\x01@\x02\x03srcs\x03dsts\0\xe8\x01\x04\0\x09copy-file\x01\xae\x02\x01@\x01\
-\x04paths\0\xe8\x01\x04\0\x0bremove-file\x01\xaf\x02\x01@\x02\x04paths\x09max-wi\
-dthy\0\xe8\x01\x04\0\x0ascreenshot\x01\xb0\x02\x01@\x02\x03cwds\x06prompts\0s\x04\
-\0\x0cstart-thread\x01\xb1\x02\x01@\x03\x03cwds\x06prompts\x07options\x13\0\x97\x01\
-\x04\0\x11start-thread-with\x01\xb2\x02\x01@\x02\x03urls\x09on-changes\0\x95\x02\
-\x04\0\x0cwebview-open\x01\xb3\x02\x01@\x02\x02ids\x06handle\x85\x02\x01\0\x04\0\
-\x0cwebview-show\x01\xb4\x02\x01@\x02\x06handley\x03urls\x01\0\x04\0\x10webview-\
-navigate\x01\xb5\x02\x04\0\x0cwebview-back\x01\xa9\x02\x04\0\x0fwebview-forward\x01\
-\xa9\x02\x04\0\x0ewebview-reload\x01\xa9\x02\x04\0\x0cwebview-stop\x01\xa9\x02\x01\
-k\xe8\0\x01@\x01\x06handley\0\xb6\x02\x04\0\x0dwebview-state\x01\xb7\x02\x04\0\x0d\
-webview-focus\x01\xa9\x02\x01@\x02\x06handley\x04zoomv\x01\0\x04\0\x10webview-se\
-t-zoom\x01\xb8\x02\x04\0\x0cselect-input\x01\x90\x01\x01@\x03\x06handley\x05quer\
-ys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\xb9\x02\x04\0\x0dwebview-close\
-\x01\xa9\x02\x01k\xea\0\x01@\x01\x06handley\0\xba\x02\x04\0\x0ewebview-dialog\x01\
-\xbb\x02\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\x04\0\x15webview-answer-di\
-alog\x01\xbc\x02\x01p\xec\0\x01@\0\0\xbd\x02\x04\0\x11webview-downloads\x01\xbe\x02\
-\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-cancel\x01\xbf\x02\x04\0\x17web\
-view-download-reveal\x01\xbf\x02\x04\0\x17webview-download-forget\x01\xbf\x02\x03\
-\0\x15hal:plugin/host@0.1.0\x054\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\
-5\x02\x03\0\0\x04node\x03\0\x04node\x03\07\x02\x03\0\0\x09view-info\x03\0\x09vie\
-w-info\x03\09\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0;\x02\x03\0\0\x0aho\
-st-event\x03\0\x0ahost-event\x03\0=\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0?\
-\x01@\0\06\x04\0\x08manifest\x01A\x01ks\x01@\x01\x08previous\xc2\0\x01\0\x04\0\x04\
-init\x01C\x01p8\x01@\x01\x04view:\0\xc4\0\x04\0\x06render\x01E\x01@\x03\x04view:\
-\x04lists\x03keys\0\xc4\0\x04\0\x0brender-item\x01F\x01k:\x01@\x02\x04view\xc7\0\
-\x05event<\x01\0\x04\0\x06handle\x01H\x01@\x01\x05event>\x01\0\x04\0\x0don-host-\
-event\x01I\x01@\0\0\xc2\0\x04\0\x0asave-state\x01J\x01ps\x01j\x01s\x01s\x01@\x03\
-\x06methods\x04args\xcb\0\x06caller\xc0\0\0\xcc\0\x04\0\x04call\x01M\x04\0\x17ha\
-l:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0c\
-processed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+\x8f\x02\x01@\x02\x06offerss\x08complete\x7f\0\xe8\x01\x04\0\x0cimport-offer\x01\
+\x90\x02\x01@\x02\x02ids\x0cconversation\x97\x01\0\xe8\x01\x04\0\x0eimport-deliv\
+er\x01\x91\x02\x04\0\x0aimportable\x01\xdf\x01\x04\0\x0eimport-refresh\x01\x96\x01\
+\x01@\x02\x06plugins\x02ids\0\xe8\x01\x04\0\x13import-conversation\x01\x92\x02\x04\
+\0\x08home-dir\x01\xdf\x01\x01j\x01\x89\x02\x01s\x01@\x03\x04paths\x06offsetw\x09\
+max-bytesy\0\x93\x02\x04\0\x0fread-file-range\x01\x94\x02\x01@\0\0\xe5\0\x04\0\x0e\
+resource-usage\x01\x95\x02\x01@\x02\x03pidy\x05force\x7f\0\xe8\x01\x04\0\x0bend-\
+process\x01\x96\x02\x01p=\x01j\x01\x97\x02\x01s\x01@\x01\x04paths\0\x98\x02\x04\0\
+\x0bread-folder\x01\x99\x02\x01j\x01y\x01s\x01@\x01\x04paths\0\x9a\x02\x04\0\x09\
+file-open\x01\x9b\x02\x01k7\x01@\x01\x06handley\0\x9c\x02\x04\0\x04file\x01\x9d\x02\
+\x01@\x04\x06handley\x05startw\x05county\x0emax-line-bytesy\0\x8c\x01\x04\0\x0af\
+ile-lines\x01\x9e\x02\x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scro\
+ll\x01\x9f\x02\x01k9\x01@\x01\x06handley\0\xa0\x02\x04\0\x0ffile-view-state\x01\xa1\
+\x02\x01@\x01\x04keys\x81\x01\x01\0\x04\0\x0efile-view-keys\x01\xa2\x02\x01@\x03\
+\x06handley\x05querys\x0ecase-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xa3\x02\
+\x01@\x01\x06handley\0\xe6\0\x04\0\x12file-view-language\x01\xa4\x02\x01@\x02\x06\
+handley\x08language\xe6\0\x01\0\x04\0\x16set-file-view-language\x01\xa5\x02\x01@\
+\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set-file-view-wrap\x01\xa6\x02\x04\0\x09\
+languages\x01\xd1\x01\x01k;\x01@\x01\x06handley\0\xa7\x02\x04\0\x0ffile-find-sta\
+te\x01\xa8\x02\x01@\x02\x06handley\x07forward\x7f\0\x83\x01\x04\0\x0efile-find-n\
+ext\x01\xa9\x02\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\xaa\
+\x02\x04\0\x0escroll-to-node\x01\x90\x01\x01k\xc9\0\x01@\x02\x02ids\x04spec\xab\x02\
+\x01\0\x04\0\x0dbackdrop-blur\x01\xac\x02\x01@\x01\x06radiusv\x01\0\x04\0\x08set\
+-blur\x01\xad\x02\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xae\x02\x01@\
+\x01\x04paths\0\x93\x02\x04\0\x09read-file\x01\xaf\x02\x01@\x02\x04paths\x02on\x7f\
+\0\xe8\x01\x04\0\x05watch\x01\xb0\x02\x01@\x02\x04paths\x04data\x89\x02\0\xe8\x01\
+\x04\0\x0awrite-file\x01\xb1\x02\x01@\x02\x03srcs\x03dsts\0\xe8\x01\x04\0\x09cop\
+y-file\x01\xb2\x02\x01@\x01\x04paths\0\xe8\x01\x04\0\x0bremove-file\x01\xb3\x02\x01\
+@\x02\x04paths\x09max-widthy\0\xe8\x01\x04\0\x0ascreenshot\x01\xb4\x02\x01@\x02\x03\
+cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\xb5\x02\x01@\x03\x03cwds\x06prompts\
+\x07options\x13\0\x97\x01\x04\0\x11start-thread-with\x01\xb6\x02\x01@\x02\x03url\
+s\x09on-changes\0\x9a\x02\x04\0\x0cwebview-open\x01\xb7\x02\x01@\x02\x02ids\x06h\
+andle\x85\x02\x01\0\x04\0\x0cwebview-show\x01\xb8\x02\x01@\x02\x06handley\x03url\
+s\x01\0\x04\0\x10webview-navigate\x01\xb9\x02\x04\0\x0cwebview-back\x01\xae\x02\x04\
+\0\x0fwebview-forward\x01\xae\x02\x04\0\x0ewebview-reload\x01\xae\x02\x04\0\x0cw\
+ebview-stop\x01\xae\x02\x01k\xe8\0\x01@\x01\x06handley\0\xba\x02\x04\0\x0dwebvie\
+w-state\x01\xbb\x02\x04\0\x0dwebview-focus\x01\xae\x02\x01@\x02\x06handley\x04zo\
+omv\x01\0\x04\0\x10webview-set-zoom\x01\xbc\x02\x04\0\x0cselect-input\x01\x90\x01\
+\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\xbd\
+\x02\x04\0\x0dwebview-close\x01\xae\x02\x01k\xea\0\x01@\x01\x06handley\0\xbe\x02\
+\x04\0\x0ewebview-dialog\x01\xbf\x02\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\
+\x04\0\x15webview-answer-dialog\x01\xc0\x02\x01p\xec\0\x01@\0\0\xc1\x02\x04\0\x11\
+webview-downloads\x01\xc2\x02\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-ca\
+ncel\x01\xc3\x02\x04\0\x17webview-download-reveal\x01\xc3\x02\x04\0\x17webview-d\
+ownload-forget\x01\xc3\x02\x03\0\x15hal:plugin/host@0.1.0\x054\x02\x03\0\0\x08ma\
+nifest\x03\0\x08manifest\x03\05\x02\x03\0\0\x04node\x03\0\x04node\x03\07\x02\x03\
+\0\0\x09view-info\x03\0\x09view-info\x03\09\x02\x03\0\0\x08ui-event\x03\0\x08ui-\
+event\x03\0;\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0=\x02\x03\0\0\x06\
+caller\x03\0\x06caller\x03\0?\x01@\0\06\x04\0\x08manifest\x01A\x01ks\x01@\x01\x08\
+previous\xc2\0\x01\0\x04\0\x04init\x01C\x01p8\x01@\x01\x04view:\0\xc4\0\x04\0\x06\
+render\x01E\x01@\x03\x04view:\x04lists\x03keys\0\xc4\0\x04\0\x0brender-item\x01F\
+\x01k:\x01@\x02\x04view\xc7\0\x05event<\x01\0\x04\0\x06handle\x01H\x01@\x01\x05e\
+vent>\x01\0\x04\0\x0don-host-event\x01I\x01@\0\0\xc2\0\x04\0\x0asave-state\x01J\x01\
+ps\x01j\x01s\x01s\x01@\x03\x06methods\x04args\xcb\0\x06caller\xc0\0\0\xcc\0\x04\0\
+\x04call\x01M\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\
+\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-\
+bindgen-rust\x060.63.0";
         };
     };
 }
@@ -25107,8 +25563,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 17235] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb5\x85\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 17467] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9d\x87\x01\x01A\x02\
 \x01AC\x01B\x9c\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02p\
 x\x01v\0\x08fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05st\
@@ -25304,7 +25760,7 @@ message-sender\x02\x03\0\0\x0dwork-location\x02\x03\0\0\x0emention-source\x02\x0
 \0\0\x0csend-options\x02\x03\0\0\x0fbackground-task\x02\x03\0\0\x09extension\x02\
 \x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\0\x11notification-spec\x02\
 \x03\0\0\x0cnotification\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sa\
-mple\x01B\x80\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\
+mple\x01B\x8b\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\
 \x02\x04\0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\
 \x04\x02\x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\
 \0\x0bthread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\
@@ -25448,52 +25904,58 @@ capability\x01\xff\x01\x01@\x02\x02ids\x04opts-\0\xe8\x01\x04\0\x0dprocess-spawn
 kz\x01@\x02\x02ids\x06signal\x8c\x02\x01\0\x04\0\x0cprocess-kill\x01\x8d\x02\x04\
 \0\x0eprocess-forget\x01\x90\x01\x01@\x01\x04infos\0\xe8\x01\x04\0\x0dagent-prov\
 ide\x01\x8e\x02\x01@\x02\x07sessions\x06eventss\0\xe8\x01\x04\0\x0aagent-emit\x01\
-\x8f\x02\x01@\0\0\xe5\0\x04\0\x0eresource-usage\x01\x90\x02\x01@\x02\x03pidy\x05\
-force\x7f\0\xe8\x01\x04\0\x0bend-process\x01\x91\x02\x01p=\x01j\x01\x92\x02\x01s\
-\x01@\x01\x04paths\0\x93\x02\x04\0\x0bread-folder\x01\x94\x02\x01j\x01y\x01s\x01\
-@\x01\x04paths\0\x95\x02\x04\0\x09file-open\x01\x96\x02\x01k7\x01@\x01\x06handle\
-y\0\x97\x02\x04\0\x04file\x01\x98\x02\x01@\x04\x06handley\x05startw\x05county\x0e\
-max-line-bytesy\0\x8c\x01\x04\0\x0afile-lines\x01\x99\x02\x01@\x02\x06handley\x04\
-linew\x01\0\x04\0\x10file-view-scroll\x01\x9a\x02\x01k9\x01@\x01\x06handley\0\x9b\
-\x02\x04\0\x0ffile-view-state\x01\x9c\x02\x01@\x01\x04keys\x81\x01\x01\0\x04\0\x0e\
-file-view-keys\x01\x9d\x02\x01@\x03\x06handley\x05querys\x0ecase-sensitive\x7f\x01\
-\0\x04\0\x09file-find\x01\x9e\x02\x01@\x01\x06handley\0\xe6\0\x04\0\x12file-view\
--language\x01\x9f\x02\x01@\x02\x06handley\x08language\xe6\0\x01\0\x04\0\x16set-f\
-ile-view-language\x01\xa0\x02\x01@\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set\
--file-view-wrap\x01\xa1\x02\x04\0\x09languages\x01\xd1\x01\x01k;\x01@\x01\x06han\
-dley\0\xa2\x02\x04\0\x0ffile-find-state\x01\xa3\x02\x01@\x02\x06handley\x07forwa\
-rd\x7f\0\x83\x01\x04\0\x0efile-find-next\x01\xa4\x02\x01@\x02\x02ids\x05childy\x01\
-\0\x04\0\x0fscroll-to-child\x01\xa5\x02\x04\0\x0escroll-to-node\x01\x90\x01\x01k\
-\xc9\0\x01@\x02\x02ids\x04spec\xa6\x02\x01\0\x04\0\x0dbackdrop-blur\x01\xa7\x02\x01\
-@\x01\x06radiusv\x01\0\x04\0\x08set-blur\x01\xa8\x02\x01@\x01\x06handley\x01\0\x04\
-\0\x0afile-close\x01\xa9\x02\x01j\x01\x89\x02\x01s\x01@\x01\x04paths\0\xaa\x02\x04\
-\0\x09read-file\x01\xab\x02\x01@\x02\x04paths\x02on\x7f\0\xe8\x01\x04\0\x05watch\
-\x01\xac\x02\x01@\x02\x04paths\x04data\x89\x02\0\xe8\x01\x04\0\x0awrite-file\x01\
-\xad\x02\x01@\x02\x03srcs\x03dsts\0\xe8\x01\x04\0\x09copy-file\x01\xae\x02\x01@\x01\
-\x04paths\0\xe8\x01\x04\0\x0bremove-file\x01\xaf\x02\x01@\x02\x04paths\x09max-wi\
-dthy\0\xe8\x01\x04\0\x0ascreenshot\x01\xb0\x02\x01@\x02\x03cwds\x06prompts\0s\x04\
-\0\x0cstart-thread\x01\xb1\x02\x01@\x03\x03cwds\x06prompts\x07options\x13\0\x97\x01\
-\x04\0\x11start-thread-with\x01\xb2\x02\x01@\x02\x03urls\x09on-changes\0\x95\x02\
-\x04\0\x0cwebview-open\x01\xb3\x02\x01@\x02\x02ids\x06handle\x85\x02\x01\0\x04\0\
-\x0cwebview-show\x01\xb4\x02\x01@\x02\x06handley\x03urls\x01\0\x04\0\x10webview-\
-navigate\x01\xb5\x02\x04\0\x0cwebview-back\x01\xa9\x02\x04\0\x0fwebview-forward\x01\
-\xa9\x02\x04\0\x0ewebview-reload\x01\xa9\x02\x04\0\x0cwebview-stop\x01\xa9\x02\x01\
-k\xe8\0\x01@\x01\x06handley\0\xb6\x02\x04\0\x0dwebview-state\x01\xb7\x02\x04\0\x0d\
-webview-focus\x01\xa9\x02\x01@\x02\x06handley\x04zoomv\x01\0\x04\0\x10webview-se\
-t-zoom\x01\xb8\x02\x04\0\x0cselect-input\x01\x90\x01\x01@\x03\x06handley\x05quer\
-ys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\xb9\x02\x04\0\x0dwebview-close\
-\x01\xa9\x02\x01k\xea\0\x01@\x01\x06handley\0\xba\x02\x04\0\x0ewebview-dialog\x01\
-\xbb\x02\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\x04\0\x15webview-answer-di\
-alog\x01\xbc\x02\x01p\xec\0\x01@\0\0\xbd\x02\x04\0\x11webview-downloads\x01\xbe\x02\
-\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-cancel\x01\xbf\x02\x04\0\x17web\
-view-download-reveal\x01\xbf\x02\x04\0\x17webview-download-forget\x01\xbf\x02\x03\
-\0\x15hal:plugin/host@0.1.0\x054\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0\
-5\x02\x03\0\0\x04node\x03\0\x04node\x03\07\x02\x03\0\0\x09view-info\x03\0\x09vie\
-w-info\x03\09\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0;\x02\x03\0\0\x0aho\
-st-event\x03\0\x0ahost-event\x03\0=\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0?\
-\x04\07hal:plugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&\
-plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-\
-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+\x8f\x02\x01@\x02\x06offerss\x08complete\x7f\0\xe8\x01\x04\0\x0cimport-offer\x01\
+\x90\x02\x01@\x02\x02ids\x0cconversation\x97\x01\0\xe8\x01\x04\0\x0eimport-deliv\
+er\x01\x91\x02\x04\0\x0aimportable\x01\xdf\x01\x04\0\x0eimport-refresh\x01\x96\x01\
+\x01@\x02\x06plugins\x02ids\0\xe8\x01\x04\0\x13import-conversation\x01\x92\x02\x04\
+\0\x08home-dir\x01\xdf\x01\x01j\x01\x89\x02\x01s\x01@\x03\x04paths\x06offsetw\x09\
+max-bytesy\0\x93\x02\x04\0\x0fread-file-range\x01\x94\x02\x01@\0\0\xe5\0\x04\0\x0e\
+resource-usage\x01\x95\x02\x01@\x02\x03pidy\x05force\x7f\0\xe8\x01\x04\0\x0bend-\
+process\x01\x96\x02\x01p=\x01j\x01\x97\x02\x01s\x01@\x01\x04paths\0\x98\x02\x04\0\
+\x0bread-folder\x01\x99\x02\x01j\x01y\x01s\x01@\x01\x04paths\0\x9a\x02\x04\0\x09\
+file-open\x01\x9b\x02\x01k7\x01@\x01\x06handley\0\x9c\x02\x04\0\x04file\x01\x9d\x02\
+\x01@\x04\x06handley\x05startw\x05county\x0emax-line-bytesy\0\x8c\x01\x04\0\x0af\
+ile-lines\x01\x9e\x02\x01@\x02\x06handley\x04linew\x01\0\x04\0\x10file-view-scro\
+ll\x01\x9f\x02\x01k9\x01@\x01\x06handley\0\xa0\x02\x04\0\x0ffile-view-state\x01\xa1\
+\x02\x01@\x01\x04keys\x81\x01\x01\0\x04\0\x0efile-view-keys\x01\xa2\x02\x01@\x03\
+\x06handley\x05querys\x0ecase-sensitive\x7f\x01\0\x04\0\x09file-find\x01\xa3\x02\
+\x01@\x01\x06handley\0\xe6\0\x04\0\x12file-view-language\x01\xa4\x02\x01@\x02\x06\
+handley\x08language\xe6\0\x01\0\x04\0\x16set-file-view-language\x01\xa5\x02\x01@\
+\x02\x06handley\x04wrap\x7f\x01\0\x04\0\x12set-file-view-wrap\x01\xa6\x02\x04\0\x09\
+languages\x01\xd1\x01\x01k;\x01@\x01\x06handley\0\xa7\x02\x04\0\x0ffile-find-sta\
+te\x01\xa8\x02\x01@\x02\x06handley\x07forward\x7f\0\x83\x01\x04\0\x0efile-find-n\
+ext\x01\xa9\x02\x01@\x02\x02ids\x05childy\x01\0\x04\0\x0fscroll-to-child\x01\xaa\
+\x02\x04\0\x0escroll-to-node\x01\x90\x01\x01k\xc9\0\x01@\x02\x02ids\x04spec\xab\x02\
+\x01\0\x04\0\x0dbackdrop-blur\x01\xac\x02\x01@\x01\x06radiusv\x01\0\x04\0\x08set\
+-blur\x01\xad\x02\x01@\x01\x06handley\x01\0\x04\0\x0afile-close\x01\xae\x02\x01@\
+\x01\x04paths\0\x93\x02\x04\0\x09read-file\x01\xaf\x02\x01@\x02\x04paths\x02on\x7f\
+\0\xe8\x01\x04\0\x05watch\x01\xb0\x02\x01@\x02\x04paths\x04data\x89\x02\0\xe8\x01\
+\x04\0\x0awrite-file\x01\xb1\x02\x01@\x02\x03srcs\x03dsts\0\xe8\x01\x04\0\x09cop\
+y-file\x01\xb2\x02\x01@\x01\x04paths\0\xe8\x01\x04\0\x0bremove-file\x01\xb3\x02\x01\
+@\x02\x04paths\x09max-widthy\0\xe8\x01\x04\0\x0ascreenshot\x01\xb4\x02\x01@\x02\x03\
+cwds\x06prompts\0s\x04\0\x0cstart-thread\x01\xb5\x02\x01@\x03\x03cwds\x06prompts\
+\x07options\x13\0\x97\x01\x04\0\x11start-thread-with\x01\xb6\x02\x01@\x02\x03url\
+s\x09on-changes\0\x9a\x02\x04\0\x0cwebview-open\x01\xb7\x02\x01@\x02\x02ids\x06h\
+andle\x85\x02\x01\0\x04\0\x0cwebview-show\x01\xb8\x02\x01@\x02\x06handley\x03url\
+s\x01\0\x04\0\x10webview-navigate\x01\xb9\x02\x04\0\x0cwebview-back\x01\xae\x02\x04\
+\0\x0fwebview-forward\x01\xae\x02\x04\0\x0ewebview-reload\x01\xae\x02\x04\0\x0cw\
+ebview-stop\x01\xae\x02\x01k\xe8\0\x01@\x01\x06handley\0\xba\x02\x04\0\x0dwebvie\
+w-state\x01\xbb\x02\x04\0\x0dwebview-focus\x01\xae\x02\x01@\x02\x06handley\x04zo\
+omv\x01\0\x04\0\x10webview-set-zoom\x01\xbc\x02\x04\0\x0cselect-input\x01\x90\x01\
+\x01@\x03\x06handley\x05querys\x07forward\x7f\x01\0\x04\0\x0cwebview-find\x01\xbd\
+\x02\x04\0\x0dwebview-close\x01\xae\x02\x01k\xea\0\x01@\x01\x06handley\0\xbe\x02\
+\x04\0\x0ewebview-dialog\x01\xbf\x02\x01@\x03\x06handley\x02ok\x7f\x04texts\x01\0\
+\x04\0\x15webview-answer-dialog\x01\xc0\x02\x01p\xec\0\x01@\0\0\xc1\x02\x04\0\x11\
+webview-downloads\x01\xc2\x02\x01@\x01\x02idy\x01\0\x04\0\x17webview-download-ca\
+ncel\x01\xc3\x02\x04\0\x17webview-download-reveal\x01\xc3\x02\x04\0\x17webview-d\
+ownload-forget\x01\xc3\x02\x03\0\x15hal:plugin/host@0.1.0\x054\x02\x03\0\0\x08ma\
+nifest\x03\0\x08manifest\x03\05\x02\x03\0\0\x04node\x03\0\x04node\x03\07\x02\x03\
+\0\0\x09view-info\x03\0\x09view-info\x03\09\x02\x03\0\0\x08ui-event\x03\0\x08ui-\
+event\x03\0;\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0=\x02\x03\0\0\x06\
+caller\x03\0\x06caller\x03\0?\x04\07hal:plugin/plugin-with-all-of-its-exports-re\
+moved@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\0\0G\x09\
+producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rus\
+t\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

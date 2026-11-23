@@ -1397,7 +1397,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 plugins_changed(cx);
             }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
-            Effect::ProvidersChanged => bump_epoch(cx),
+            Effect::ProvidersChanged | Effect::ImportsChanged => bump_epoch(cx),
+            Effect::ImportRefresh => crate::import::refresh(cx),
+            Effect::ImportLoad(plugin, id) => crate::import::load(&plugin, &id, cx),
+            Effect::ImportCreate(id, conversation) => crate::import::create(plugin_id, &id, *conversation, cx),
             Effect::CustomizePlugin(id) => manager::customize(&id, cx),
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {

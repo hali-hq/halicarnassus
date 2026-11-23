@@ -13,6 +13,7 @@ mod dev;
 mod git;
 mod handoff;
 mod highlight;
+mod import;
 mod instance;
 mod live;
 mod locations;

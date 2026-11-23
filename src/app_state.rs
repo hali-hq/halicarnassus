@@ -16,8 +16,9 @@ use gpui::{
 use crate::{
     agent::PermissionMode,
     git,
+    import::{self, ImportOrigin},
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
-    thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
+    thread::{ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
 };
 
 /// How often idle sessions are looked for.
@@ -615,6 +616,8 @@ impl AppState {
         snapshot.total_cost = 0.;
         snapshot.outbox.clear();
         snapshot.fork_pending = true;
+        // The original stands for the import; a fork is a thread of its own.
+        snapshot.imported = None;
         let fork = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&fork, cx);
         let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
@@ -632,6 +635,72 @@ impl AppState {
         self.schedule_save(cx);
         cx.notify();
         Ok(fork)
+    }
+
+    /// A thread from a conversation an importer delivered (see
+    /// `crate::import`), in its folder's project. It's old work, so it goes
+    /// where its last activity puts it among the project's threads rather
+    /// than on top. Returns its id.
+    pub fn import_thread(
+        &mut self,
+        origin: ImportOrigin,
+        conversation: import::Conversation,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let mut notes = Vec::new();
+        let cwd = if conversation.cwd.is_dir() {
+            conversation.cwd.clone()
+        } else {
+            let instead = conversation
+                .project
+                .clone()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.live_folder(conversation.cwd.clone()));
+            if !instead.is_dir() {
+                return Err(format!("{} is gone, and there's no folder to carry on in.", conversation.cwd.display()));
+            }
+            notes.push(format!(
+                "This conversation ran in {}, which is gone, so it carries on in {}.",
+                conversation.cwd.display(),
+                instead.display()
+            ));
+            instead
+        };
+        let ix = self.ensure_project(cwd.clone());
+        let (_, _, mode) = self.new_thread_settings(cx);
+        let now = store::now_unix();
+        let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
+        let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
+        let mut items = import::items(conversation.items, &cwd);
+        items.extend(notes.into_iter().map(|text| ItemKind::Notice { text, error: false }));
+        let thread = cx.new(|_| {
+            Thread::imported(ImportedThread {
+                title: conversation.title.filter(|t| !t.trim().is_empty()),
+                model: conversation.model.filter(|m| !m.trim().is_empty()),
+                effort: conversation.effort.filter(|e| !e.trim().is_empty()),
+                mode,
+                provider: conversation.provider.filter(|p| !p.is_empty()),
+                session: conversation.session.filter(|s| !s.is_empty()),
+                claude_config_dir: conversation.claude_config_dir,
+                created_at,
+                updated_at,
+                origin,
+                items,
+                cwd,
+            })
+        });
+        self.register_thread(&thread, cx);
+        let at = self.projects[ix]
+            .threads
+            .iter()
+            .position(|t| t.read(cx).updated_at <= updated_at)
+            .unwrap_or(self.projects[ix].threads.len());
+        self.projects[ix].threads.insert(at, thread.clone());
+        let id = thread.read(cx).id.clone();
+        cx.emit(AppEvent::ThreadCreated(id.clone()));
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(id)
     }
 
     /// Delete a thread for good, live or archived: its file goes too.

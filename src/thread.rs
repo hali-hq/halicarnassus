@@ -19,6 +19,7 @@ use crate::{
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
     git,
+    import::ImportOrigin,
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, Handoff, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
         ModelInfo, PermissionMode, PermissionRequest, StartConfig, TurnResult, protocol,
@@ -479,6 +480,8 @@ pub struct Thread {
     quiet_turn: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
+    /// Imported from another app: where from (see `crate::import`).
+    pub imported: Option<ImportOrigin>,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -508,6 +511,25 @@ pub struct Thread {
     _ticker: Option<Task<()>>,
     /// The running [`Thread::refresh_location`].
     _location: Option<Task<()>>,
+}
+
+/// What [`Thread::imported`] makes a thread from.
+pub struct ImportedThread {
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+    /// The agent provider plugin; `None`: Claude Code.
+    pub provider: Option<String>,
+    /// The session to carry on from (forked on the first message).
+    pub session: Option<String>,
+    /// Where a Claude Code session's transcript is.
+    pub claude_config_dir: Option<PathBuf>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub origin: ImportOrigin,
+    pub items: Vec<ItemKind>,
 }
 
 /// A thread's live process and mid-turn state, handed from one build of the
@@ -614,6 +636,7 @@ impl Thread {
             request_started: None,
             quiet_turn: false,
             fork_pending: false,
+            imported: None,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -630,6 +653,27 @@ impl Thread {
             _ticker: None,
             _location: None,
         }
+    }
+
+    /// A thread made from a conversation imported from another app (see
+    /// `crate::import`): its transcript as given, and the session it
+    /// continues, which its first message forks so the original is left
+    /// alone.
+    pub fn imported(setup: ImportedThread) -> Self {
+        let mut thread = Thread::new(setup.cwd, setup.model, setup.effort, setup.mode);
+        thread.title = setup.title.map(Into::into);
+        thread.provider = setup.provider;
+        thread.fork_pending = setup.session.is_some();
+        thread.session_id = setup.session;
+        thread.claude_config_dir = setup.claude_config_dir;
+        thread.created_at = setup.created_at;
+        thread.updated_at = setup.updated_at;
+        thread.imported = Some(setup.origin);
+        for kind in setup.items {
+            thread.push(kind);
+        }
+        thread.persist_dirty = true;
+        thread
     }
 
     /// Restore a saved thread. The Claude Code session is resumed lazily on
@@ -681,6 +725,7 @@ impl Thread {
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
+        thread.imported = snapshot.imported;
         if let Some(path) = moved_to {
             let waiting = if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
             // Still where it was: the worktree was waiting for its name.
@@ -748,6 +793,7 @@ impl Thread {
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
+            imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,

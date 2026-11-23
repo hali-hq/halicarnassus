@@ -2061,6 +2061,39 @@ interface host {
     /// it; those for one it has stopped (`agent.stop`) are refused.
     agent-emit: func(session: string, events: string) -> result<_, string>;
 
+    // ---- Importing conversations ---------------------------------------------------
+    // An importer brings conversations in from another app (Claude Code, Claude
+    // Desktop, T3 Code, …) as threads; see `sdk::import`. Declare the
+    // "importer" capability (no approval: reading another app's files needs
+    // "read-files", which does). The host drives an importer through `call`:
+    //   `import.list []`    say what you can import, with `import-offer`;
+    //   `import.load [id]`  hand that conversation over, with `import-deliver`.
+    // Answer each at once (start the work, don't wait for it).
+
+    /// What you can import: a JSON array of offers (`sdk::import::Offer`),
+    /// replacing what you offered before. `complete` is false while you're
+    /// still looking; offer what you have so far as you go.
+    import-offer: func(offers: string, complete: bool) -> result<_, string>;
+    /// Your offer `id` as a conversation, as JSON (`sdk::import::Conversation`),
+    /// or why it can't be imported. The host makes it a thread.
+    import-deliver: func(id: string, conversation: result<string, string>) -> result<_, string>;
+    /// Everything the importers offer, as JSON (`sdk::import::Importable`):
+    /// each importer's offers, whether it's still looking, and which offers
+    /// are being imported, failed, or are threads already.
+    importable: func() -> string;
+    /// Ask every importer what it can import now (`import.list`). Read the
+    /// answers with `importable` as they come in.
+    import-refresh: func();
+    /// Import importer `plugin`'s offer `id` as a thread (needs "threads").
+    /// Follow it in `importable`, which has the thread once it's made.
+    import-conversation: func(plugin: string, id: string) -> result<_, string>;
+    /// The user's home folder (absolute), where other apps keep their data.
+    /// Paths the host shows people (`claude-config`) start `~/` for it.
+    home-dir: func() -> string;
+    /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
+    /// (needs "read-files"). Fewer at the end of the file; none past it.
+    read-file-range: func(path: string, offset: u64, max-bytes: u32) -> result<list<u8>, string>;
+
     // ---- Resource usage (a task manager) ------------------------------------------
     use types.{usage-sample};
 
