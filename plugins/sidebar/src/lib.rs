@@ -6,6 +6,14 @@ use hal_sdk::*;
 const RENAME: &str = "rename";
 /// The archive's search field.
 const SEARCH: &str = "archive-search";
+/// `host::kv_*`: how many top-level threads a project shows before "Show
+/// more" (a number; "0": all of them). Unset: [`DEFAULT_LIMIT`].
+const LIMIT_KEY: &str = "threads-per-project";
+const DEFAULT_LIMIT: usize = 10;
+/// The limits Settings offers, besides no limit.
+const LIMITS: [usize; 4] = [5, 10, 20, 50];
+/// `session`: the projects showing all their threads (paths).
+const EXPANDED_KEY: &str = "expanded";
 
 #[derive(Default)]
 struct Sidebar {
@@ -13,6 +21,11 @@ struct Sidebar {
     hovered: Option<String>,
     /// Projects the user folded away.
     collapsed: Vec<String>,
+    /// How many top-level threads a project shows before "Show more"
+    /// (`None`: all).
+    limit: Option<usize>,
+    /// Projects showing all their threads past the limit ("Show more").
+    expanded: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
     /// The thread whose title is being edited.
@@ -52,6 +65,13 @@ impl Plugin for Sidebar {
             .command("thread-down", "Thread: Move down in the list", Some("ctrl-alt-down"))
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
+            .command("show-more", "Project: Show all its threads, or fewer again", None)
+            .settings("settings", "Sidebar", "sidebar")
+            .setting(
+                "thread-limit",
+                "Threads shown per project",
+                "sidebar threads limit show more fewer collapse project list long",
+            )
             .build()
     }
 
@@ -61,13 +81,18 @@ impl Plugin for Sidebar {
         if let Some(collapsed) = util::restore(previous) {
             self.collapsed = collapsed;
         }
+        self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
+        self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
     }
 
     fn save_state(&self) -> Option<String> {
         util::save(&self.collapsed)
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == "settings" {
+            return self.settings(highlighted_setting(view).as_deref());
+        }
         if let Some(archive) = &self.archive {
             return self.render_archive(archive);
         }
@@ -125,10 +150,22 @@ impl Plugin for Sidebar {
                     ),
             );
             if !collapsed {
-                for (thread, depth) in nest(&rows) {
+                let expanded = self.expanded.contains(&project.path);
+                // The active thread, and any that's working or waiting for
+                // you, stay in sight past the limit.
+                let keep = |t: &ThreadSummary| {
+                    active.as_deref() == Some(&t.id) || t.needs_input || t.status == ThreadStatus::Running
+                };
+                let (shown, hidden) = limit_rows(nest(&rows), if expanded { None } else { self.limit }, keep);
+                for (thread, depth) in shown {
                     let active = active.as_deref() == Some(&thread.id);
                     let location = host::thread_location(&thread.id);
                     group = group.child(self.thread_row(thread, depth, location.as_ref(), active, Shown::of(&thread.id, &open, &elsewhere), now));
+                }
+                // "Show fewer" only where the limit would hide some.
+                let fewer = expanded && limit_rows(nest(&rows), self.limit, keep).1 > 0;
+                if hidden > 0 || fewer {
+                    group = group.child(more_row(&project.path, hidden));
                 }
             }
             list = list.child(group);
@@ -369,6 +406,20 @@ impl Plugin for Sidebar {
                 // Once the editor has rendered.
                 host::set_timer(30, "focus-rename");
             }
+            "show-more" if !arg.is_empty() => self.toggle_more(arg),
+            // The command: the active thread's project.
+            "show-more" => {
+                let active = host::active_thread();
+                if let Some(project) =
+                    host::projects().into_iter().find(|p| active.as_ref().is_some_and(|a| p.threads.contains(a)))
+                {
+                    self.toggle_more(&project.path);
+                }
+            }
+            "limit" => {
+                self.limit = parse_limit(Some(arg));
+                host::kv_set(LIMIT_KEY, Some(&self.limit.unwrap_or(0).to_string()));
+            }
             "toggle-project" => {
                 if let Some(ix) = self.collapsed.iter().position(|p| p == arg) {
                     self.collapsed.remove(ix);
@@ -428,6 +479,61 @@ impl Shown {
 }
 
 impl Sidebar {
+    /// Show all of a project's threads, or back to the limit.
+    fn toggle_more(&mut self, project: &str) {
+        if let Some(ix) = self.expanded.iter().position(|p| p == project) {
+            self.expanded.remove(ix);
+        } else {
+            self.expanded.push(project.to_owned());
+        }
+        session::save(EXPANDED_KEY, &self.expanded);
+    }
+
+    /// Settings → Sidebar.
+    fn settings(&self, hl: Option<&str>) -> El {
+        let option = |label: String, on: bool, value: String| {
+            div()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(10.)
+                .py(8.)
+                .rounded(8.)
+                .border_1()
+                .border_color(if on { "accent" } else { "border" })
+                .when(on, |d| d.bg("accent-soft"))
+                .hover(|s| s.bg("surface-hover"))
+                .on_click(action("limit", value))
+                .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+                .child(text(label).text_sm())
+        };
+        let limits = LIMITS.iter().map(|&n| option(n.to_string(), self.limit == Some(n), n.to_string()));
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Threads shown per project", hl == Some("thread-limit")))
+            .child(
+                text(
+                    "A project with more threads than this shows the first ones and a \"Show more\" \
+                     row for the rest. Subthreads count with the thread that started them. The \
+                     thread you're in, and any that's working or waiting for you, always show.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .children(limits)
+                    .child(option("All".into(), self.limit.is_none(), "0".into())),
+            )
+    }
+
     /// `active`: the thread you're in; `shown`: whether a pane shows it.
     /// `depth`: how many parents up (nested rows indent). `worktree`: its
     /// folder, when that isn't the project's (a git worktree of it).
@@ -617,6 +723,64 @@ fn plugin_name<'a>(names: &'a [(String, String)], id: &'a str) -> &'a str {
         .iter()
         .find(|(p, _)| p == id)
         .map_or_else(|| id.rsplit('.').next().unwrap_or(id), |(_, name)| name.as_str())
+}
+
+/// The limit saved under [`LIMIT_KEY`]: `None` for no limit.
+fn parse_limit(saved: Option<&str>) -> Option<usize> {
+    match saved.map(str::parse::<usize>) {
+        Some(Ok(0)) => None,
+        Some(Ok(n)) => Some(n),
+        None | Some(Err(_)) => Some(DEFAULT_LIMIT),
+    }
+}
+
+/// The rows of a project to show: the first `limit` top-level threads, each
+/// with its subthreads, and any later family with a thread to `keep` in
+/// sight. Also how many rows are left out.
+fn limit_rows(
+    rows: Vec<(&ThreadSummary, usize)>,
+    limit: Option<usize>,
+    keep: impl Fn(&ThreadSummary) -> bool,
+) -> (Vec<(&ThreadSummary, usize)>, usize) {
+    let Some(limit) = limit else {
+        return (rows, 0);
+    };
+    // Families: a top-level row and the nested rows after it.
+    let mut families: Vec<Vec<(&ThreadSummary, usize)>> = Vec::new();
+    for row in rows {
+        match families.last_mut() {
+            Some(family) if row.1 > 0 => family.push(row),
+            _ => families.push(vec![row]),
+        }
+    }
+    let (mut shown, mut hidden) = (Vec::new(), 0);
+    for (ix, family) in families.into_iter().enumerate() {
+        if ix < limit || family.iter().any(|(t, _)| keep(t)) {
+            shown.extend(family);
+        } else {
+            hidden += family.len();
+        }
+    }
+    (shown, hidden)
+}
+
+/// Below a project's threads: "Show N more", or "Show fewer" once they're
+/// all out.
+fn more_row(project: &str, hidden: usize) -> El {
+    let label = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_owned() };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .pl(28.)
+        .pr(6.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-faint")
+        .hover(|s| s.bg("surface-hover").text_color("text-muted"))
+        .on_click(action("show-more", project))
+        .child(label)
 }
 
 /// A project's threads, in its order.
@@ -1087,6 +1251,38 @@ mod tests {
         assert_eq!(to("w1", "a", DropEdge::Top), None);
         assert_eq!(to("o", "o", DropEdge::Center), None);
         assert_eq!(to("o", "sub", DropEdge::Center), None);
+    }
+
+    #[test]
+    fn the_limit_counts_top_level_threads() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            thread("a", None),
+            thread("b", None),
+            thread("b1", child("b")),
+            thread("c", None),
+            thread("d", None),
+            thread("d1", child("d")),
+            thread("e", None),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let ids = |(shown, hidden): (Vec<(&ThreadSummary, usize)>, usize)| {
+            (shown.iter().map(|(t, _)| t.id.as_str()).collect::<Vec<_>>().join(" "), hidden)
+        };
+        // Subthreads come with their parent.
+        assert_eq!(ids(limit_rows(nest(&rows), Some(2), |_| false)), ("a b b1".into(), 4));
+        // A later family with one to keep shows, whole.
+        assert_eq!(ids(limit_rows(nest(&rows), Some(2), |t| t.id == "d1")), ("a b b1 d d1".into(), 2));
+        assert_eq!(ids(limit_rows(nest(&rows), None, |_| false)), ("a b b1 c d d1 e".into(), 0));
+        assert_eq!(ids(limit_rows(nest(&rows), Some(9), |_| false)).1, 0);
+    }
+
+    #[test]
+    fn limits_parse_with_a_default() {
+        assert_eq!(parse_limit(None), Some(DEFAULT_LIMIT));
+        assert_eq!(parse_limit(Some("0")), None);
+        assert_eq!(parse_limit(Some("20")), Some(20));
+        assert_eq!(parse_limit(Some("lots")), Some(DEFAULT_LIMIT));
     }
 
     #[test]
