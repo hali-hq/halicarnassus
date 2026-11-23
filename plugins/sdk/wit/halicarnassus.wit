@@ -1172,6 +1172,25 @@ interface types {
         hints: list<tuple<string, string>>,
     }
 
+    // ---- Capabilities ----------------------------------------------------------
+
+    /// Where one of your plugin's capabilities stands (`host.capability`).
+    enum capability-state {
+        /// Usable now.
+        allowed,
+        /// The user is being asked (a call that needs it just asked, or an
+        /// earlier one did) and hasn't answered. Every plugin gets
+        /// `plugins-changed` once they do: retry then.
+        waiting,
+        /// Nobody has asked the user yet: the next call that needs it does.
+        unasked,
+        /// The user said no. They can allow it with `hal grant <id> <capability>`.
+        declined,
+        /// Your manifest doesn't ask for it, or the app can't tell where your
+        /// plugin was loaded from (so it can't be granted).
+        unavailable,
+    }
+
     // ---- Processes -------------------------------------------------------------
 
     record spawn-options {
@@ -1791,6 +1810,16 @@ interface host {
     state-set: func(key: string, value: option<string>);
     state-keys: func() -> list<string>;
 
+    // ---- Capabilities ------------------------------------------------------------
+    use types.{capability-state};
+
+    /// Where `name` ("process", "read-files", "write-files", "threads",
+    /// "web") stands for your plugin. Calls that need a capability fail with
+    /// text written for people; ask this after one fails to tell waiting
+    /// for the user from declined without reading the text. Never asks the
+    /// user itself.
+    capability: func(name: string) -> capability-state;
+
     // ---- Processes (needs the "process" capability) -----------------------------
     // Processes belong to your plugin, not to the running build: they keep
     // running across hot reloads and crashes. After `init`, call `processes`
@@ -1840,7 +1869,7 @@ interface host {
     read-folder: func(path: string) -> result<list<folder-entry>, string>;
 
     /// Open a file for reading. The first time, the user is asked to allow
-    /// it; until they answer this fails with "Waiting for the user…" and
+    /// it; until they answer this fails (`capability` says `waiting`) and
     /// every plugin gets `plugins-changed` when they do.
     file-open: func(path: string) -> result<u32, string>;
     file: func(handle: u32) -> option<file-info>;

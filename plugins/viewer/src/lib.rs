@@ -669,16 +669,14 @@ impl Viewer {
                 session::save(FILES_KEY, &self.files);
                 Some(handle)
             }
-            Err(err) if err.contains("Waiting for the user") => {
-                self.waiting = true;
-                None
-            }
-            Err(err) if err.contains("declined") => {
-                self.declined = true;
-                None
-            }
             Err(err) => {
-                self.errors.insert(path.to_owned(), err);
+                match host::capability("read-files") {
+                    CapabilityState::Waiting | CapabilityState::Unasked => self.waiting = true,
+                    CapabilityState::Declined => self.declined = true,
+                    CapabilityState::Allowed | CapabilityState::Unavailable => {
+                        self.errors.insert(path.to_owned(), err);
+                    }
+                }
                 None
             }
         }
