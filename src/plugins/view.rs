@@ -45,6 +45,27 @@ pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// `webview-show` requests: (plugin, node id) → the page shown there.
+#[derive(Default)]
+struct Webviews(HashMap<(String, String), u32>);
+
+impl Global for Webviews {}
+
+/// `webview-show`: show (or stop showing) a plugin's page over its node `id`.
+pub fn set_webview(plugin: &str, id: String, handle: Option<u32>, cx: &mut App) {
+    let key = (plugin.to_owned(), id);
+    let pages = &mut cx.default_global::<Webviews>().0;
+    match handle {
+        Some(handle) => {
+            pages.insert(key, handle);
+        }
+        None => {
+            pages.remove(&key);
+        }
+    }
+    registry::bump_epoch(cx);
+}
+
 /// `backdrop-blur` requests: (plugin, node id) → the glass.
 #[derive(Default)]
 struct Backdrops(HashMap<(String, String), t::BackdropSpec>);
@@ -523,6 +544,7 @@ impl PluginView {
         }
         if let Some(id) = &node.id {
             el = self.backdrop(el, id, cx);
+            el = self.webview(el, id, cx);
         }
         for style in &node.style {
             match style {
@@ -731,6 +753,32 @@ impl PluginView {
 
     #[cfg(not(target_os = "macos"))]
     fn backdrop(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
+        el
+    }
+
+    /// The page the plugin showed over node `id` (`webview-show`), put there
+    /// when the node paints; a snapshot of it while it's covered.
+    #[cfg(target_os = "macos")]
+    fn webview(&mut self, el: Stateful<Div>, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(&handle) = cx.default_global::<Webviews>().0.get(&(self.plugin.clone(), id.to_owned())) else {
+            return el;
+        };
+        let view = self.view_id;
+        let fill = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                if let Some(image) = crate::ui::webview::place(handle, view, bounds, window)
+                    && let Err(err) = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false)
+                {
+                    eprintln!("[webview] couldn't draw a page's snapshot: {err:#}");
+                }
+            },
+        );
+        el.relative().child(fill.absolute().top_0().left_0().size_full())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn webview(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
         el
     }
 
@@ -1276,6 +1324,12 @@ impl PluginView {
     }
 
     fn copy_selection(&mut self, _: &text_input::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        // A page with the keyboard copies its own selection.
+        #[cfg(target_os = "macos")]
+        if crate::ui::webview::page_has_keyboard() {
+            cx.propagate();
+            return;
+        }
         if let Some(text) = self.selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }

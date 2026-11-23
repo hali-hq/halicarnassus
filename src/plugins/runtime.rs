@@ -135,6 +135,12 @@ pub enum Effect {
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.
     SetBlur(f32),
+    /// `webview-show`: (node id, the page, or none to stop).
+    WebviewShow(String, Option<u32>),
+    /// `select-input`: focus an input with its text selected.
+    SelectInput(String),
+    /// `webview-focus`: give the page the keyboard.
+    WebviewFocus(u32),
     /// `set-keybinding` (already checked).
     SetKeybinding(String, Option<Vec<String>>),
     /// `capture-keys`.

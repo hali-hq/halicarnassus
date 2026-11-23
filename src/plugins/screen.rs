@@ -108,6 +108,13 @@ pub fn focused_itself(window: &Window, cx: &App) -> Option<(String, t::ViewInfo)
     Some((plugin, info.clone()))
 }
 
+/// Whether view `view` has the keyboard itself (not a widget in it).
+pub fn view_focused_itself(view: u64, window: &Window, cx: &App) -> bool {
+    cx.try_global::<Screen>()
+        .and_then(|s| s.own.get(&view))
+        .is_some_and(|(handle, _)| handle.is_focused(window))
+}
+
 /// `handle` got the keyboard: if it's a view's own, focus moves to that view.
 pub fn focus_owner(handle: &FocusHandle, cx: &mut App) {
     let owner = cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
