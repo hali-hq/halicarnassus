@@ -24,6 +24,13 @@ mod project;
 const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
+/// `host::kv_*`: the models left out of the picker, a JSON array of their
+/// values (`haiku`, `hal.codex:gpt-6.2-sol`). By value, so a hidden Claude
+/// family stays hidden at its next version, and models that are new show.
+const HIDDEN_MODELS_KEY: &str = "hidden-models";
+/// The panel listing a provider's models to tick or untick (prop
+/// `provider`), which the providers' Settings tabs mount.
+const MODELS_PANEL: &str = "models";
 const CONTENT_MAX_W: f32 = 780.;
 /// Below this card width the toolbar's cache timer folds into the context chip.
 const COMPACT_BELOW: f32 = 480.;
@@ -327,6 +334,8 @@ impl Plugin for Composer {
             .setting("model", "Model for new threads", "default opus sonnet haiku")
             .setting("effort", "Effort for new threads", "default thinking reasoning low medium high max")
             .setting("mode", "Permission mode for new threads", "default ask auto accept edits full access")
+            // Mounted in each provider's tab in Settings › Providers.
+            .panel(MODELS_PANEL, "Models in the picker")
             .command("focus", "Focus composer", Some("cmd-l"))
             .key("send", "Send (steers while Claude works)", &["enter"])
             .key("queue", "Queue until Claude is done", &["cmd-enter"])
@@ -399,6 +408,10 @@ impl Plugin for Composer {
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == "settings" {
             return settings_section(highlighted_setting(view).as_deref());
+        }
+        if view.surface == MODELS_PANEL {
+            let provider = prop(view, "provider").unwrap_or_else(|| CLAUDE.to_owned());
+            return models_section(&provider, highlighted_setting(view).as_deref() == Some("models"));
         }
         self.keys.ensure();
         let Some(thread) = view_thread(view) else { return div() };
@@ -621,6 +634,15 @@ impl Composer {
                     host::log(&format!("couldn't save new thread defaults: {err}"));
                 }
             }
+            // Settings › Providers: "show-model:<value>", "hide-model:<value>".
+            "show-model" | "hide-model" => {
+                let mut hidden = hidden_models();
+                hidden.retain(|v| v != arg);
+                if name == "hide-model" {
+                    hidden.push(arg.to_owned());
+                }
+                set_hidden_models(&hidden);
+            }
             // A mention chip was clicked: "open:<reference>".
             "open" => open_mention(arg),
             // A plugin's mention chip: "call:<plugin>:<method>:<token>".
@@ -748,7 +770,7 @@ impl Composer {
             Switch::Model => {
                 let (current, label) = model_name(&info, &models);
                 let offered = offered_models(&info, &models);
-                let list = latest_models(&offered, current.as_deref());
+                let list = shown_models(latest_models(&offered, current.as_deref()), current.as_deref());
                 // Nothing picked yet: the default, known only by name ("Opus 5.5").
                 let family = |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
                 let at = match &current {
@@ -1698,7 +1720,7 @@ impl Composer {
         let current = current.as_deref();
         let offered = offered_models(info, &models);
         // With more than one provider, each one's models under its name.
-        let latest = latest_models(&offered, current);
+        let latest = shown_models(latest_models(&offered, current), current);
         let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
         let grouped = latest.iter().any(|m| provider(m) != latest.first().and_then(|f| provider(f)));
         let mut rows: Vec<El> = Vec::new();
@@ -2595,6 +2617,25 @@ mod tests {
     }
 
     #[test]
+    fn hidden_models_leave_the_picker_but_never_empty_it() {
+        let m = |name: &str| ModelInfo {
+            value: name.to_lowercase(),
+            display_name: name.into(),
+            description: format!("{name} 5.5 · …"),
+            effort_levels: Vec::new(),
+        };
+        let (opus, haiku) = (m("Opus"), m("Haiku"));
+        let names = |list: Vec<&ModelInfo>| list.iter().map(|m| m.value.clone()).collect::<Vec<_>>();
+        let hidden = vec!["haiku".to_owned()];
+        assert_eq!(names(filter_hidden(vec![&opus, &haiku], &hidden, None)), ["opus"]);
+        // A thread on a hidden model still sees it.
+        assert_eq!(names(filter_hidden(vec![&opus, &haiku], &hidden, Some("claude-haiku-5-5"))), ["opus", "haiku"]);
+        // All hidden: all shown, rather than an empty picker.
+        let all = vec!["opus".to_owned(), "haiku".to_owned()];
+        assert_eq!(names(filter_hidden(vec![&opus, &haiku], &all, None)), ["opus", "haiku"]);
+    }
+
+    #[test]
     fn recalled_messages_drop_thread_context() {
         assert_eq!(without_thread_context("fix it"), "fix it");
         assert_eq!(
@@ -2631,6 +2672,93 @@ const CLAUDE: &str = "hal.claude";
 fn plugin_provider(value: &str) -> Option<(String, String)> {
     let (id, _) = value.split_once(':')?;
     PROVIDERS.with(|p| p.borrow().iter().find(|(p, _)| p == id).cloned())
+}
+
+/// The values of the models the user left out of the picker.
+fn hidden_models() -> Vec<String> {
+    let Some(saved) = host::kv_get(HIDDEN_MODELS_KEY) else { return Vec::new() };
+    json::Value::parse(&saved)
+        .as_ref()
+        .and_then(json::Value::as_array)
+        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+fn set_hidden_models(hidden: &[String]) {
+    let values = hidden.iter().map(|v| json::Value::String(v.clone())).collect();
+    let saved = (!hidden.is_empty()).then(|| json::Value::Array(values).to_string());
+    host::kv_set(HIDDEN_MODELS_KEY, saved.as_deref());
+}
+
+/// The models the picker lists: all but the hidden ones, keeping the
+/// thread's own model (`current`). If that leaves none, all of them, so a
+/// thread always has something to pick.
+fn shown_models<'a>(models: Vec<&'a ModelInfo>, current: Option<&str>) -> Vec<&'a ModelInfo> {
+    filter_hidden(models, &hidden_models(), current)
+}
+
+fn filter_hidden<'a>(models: Vec<&'a ModelInfo>, hidden: &[String], current: Option<&str>) -> Vec<&'a ModelInfo> {
+    let shown: Vec<&ModelInfo> = models
+        .iter()
+        .copied()
+        .filter(|m| !hidden.contains(&m.value) || current == Some(model_id(m).as_str()))
+        .collect();
+    if shown.is_empty() { models } else { shown }
+}
+
+/// Settings › Providers › `provider`: its models, each ticked if the picker
+/// lists it. The last one ticked can't be unticked.
+fn models_section(provider: &str, highlighted: bool) -> El {
+    let models = all_models();
+    let theirs = |m: &&ModelInfo| plugin_provider(&m.value).map(|(id, _)| id).as_deref().unwrap_or(CLAUDE) == provider;
+    let mine: Vec<&ModelInfo> = latest_models(&models, None).into_iter().filter(theirs).collect();
+    if mine.is_empty() {
+        return div();
+    }
+    let hidden = hidden_models();
+    let shown = mine.iter().filter(|m| !hidden.contains(&m.value)).count();
+    let rows = mine.iter().map(|m| {
+        let on = !hidden.contains(&m.value);
+        let locked = on && shown == 1;
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(10.)
+            .py(6.)
+            .rounded(8.)
+            .when(!locked, |d| {
+                d.hover(|s| s.bg("surface-hover")).on_click(action(if on { "hide-model" } else { "show-model" }, &m.value))
+            })
+            .when(locked, |d| d.opacity(0.6))
+            .child(
+                div()
+                    .size(16.)
+                    .flex_none()
+                    .rounded(4.)
+                    .border_1()
+                    .border_color(if on { "accent" } else { "border-strong" })
+                    .when(on, |d| d.bg("accent-soft"))
+                    .items_center()
+                    .justify_center()
+                    .child(icon("check").size(12.).text_color("accent").when(!on, |d| d.opacity(0.))),
+            )
+            .child(text(m.display_name.clone()).text_sm().flex_none())
+            .child(text(m.description.clone()).text_xs().text_color("text-faint").flex_1().min_w_0().truncate())
+    });
+    div()
+        .flex_col()
+        .gap(6.)
+        .child(settings_heading("Models in the picker", highlighted))
+        .child(
+            text(
+                "Untick a model to leave it out of the model picker and Alt-P. Models that are new show up \
+                 by themselves. A thread already on a model you untick keeps it.",
+            )
+            .text_xs()
+            .text_color("text-muted"),
+        )
+        .child(div().flex_col().gap(2.).children(rows))
 }
 
 /// The models a thread can switch to: once it has started, only its own

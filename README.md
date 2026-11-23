@@ -111,7 +111,9 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
   Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
-  found), **Composer** (model, effort and
+  found). Each provider's tab also lists its models to tick or untick for the model picker
+  (the composer's `models` panel, mounted there; unticked ones are kept in its `host::kv`).
+  **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
   Sections can be grouped: one joins another as a tab (`host::extend` with

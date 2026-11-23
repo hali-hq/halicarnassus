@@ -32,6 +32,9 @@ const PREVIOUS_TAB: &str = "previous-tab";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
+/// The composer: its `models` panel, at the end of the Claude section, lists
+/// Claude's models to tick or untick for the picker.
+const COMPOSER: &str = "hal.composer";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
 /// The idle-session slider's preset stops, in minutes (0: never, the last),
@@ -120,6 +123,7 @@ impl Plugin for Settings {
             .settings("claude", "Claude", "sparkle")
             .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
+            .setting("models", "Models in the picker", "hide show model list picker opus sonnet haiku fable")
             // Drawn by hal.idle-compact's panel, mounted in this section.
             .setting(
                 "compact",
@@ -608,6 +612,11 @@ impl Settings {
                     .child(number_field(text_input(IDLE_INPUT, "never").max_lines(1), "minutes")),
             )
             .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when(loaded(COMPOSER), |d| {
+                let props = props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
+                d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
+            })
     }
 
     /// Save the idle-session timeout, and show it in its field.
