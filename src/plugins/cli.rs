@@ -243,8 +243,15 @@ hal: drive the running Halicarnassus app.
   hal build <id>                    build now and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
   hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>…
-                                    (the layout picks the pane)
-  hal views                         every view on screen: what it shows, where; * = focused
+                                    (the layout picks the pane: the one used last)
+  hal open <ref> --workspace <n|name|new> | --pane <pane> [--beside|--replace|--tab] [--focus]
+                                    put it in that workspace (its number, name or project; new:
+                                    a new one) or pane (as `hal views` lists them) without going
+                                    there or taking the focus, unless --focus. In a pane: --tab
+                                    a new tab, --replace instead of what it shows, --beside a
+                                    pane next to it; by default, shown there (its tab, if any)
+  hal views                         every view on screen: what it shows, where; * = focused;
+                                    then every workspace's panes and what their tabs show
   hal commands                      plugin commands
   hal run <command>                 run a plugin command
   hal screenshot <file.png>         capture the window
@@ -296,7 +303,7 @@ pub(super) fn usage(help: &str, command: &str) -> Option<String> {
 /// (before a `--`) is refused, rather than taken as a name or text.
 fn known_options(command: &str) -> &'static [&'static str] {
     match command {
-        "open" => &["--beside", "--replace", "--tab"],
+        "open" => &["--beside", "--replace", "--tab", "--workspace", "--pane", "--focus"],
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
         _ => &[],
@@ -399,29 +406,15 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             registry::apply_effects("hal", vec![Effect::SetLayout(layout.to_owned())], cx);
             ok(format!("Switched to {layout}."))
         }),
-        (Some("open"), Some(reference)) => {
-            let placement = if args.iter().any(|a| a == "--beside") {
-                t::Placement::Beside
-            } else if args.iter().any(|a| a == "--replace") {
-                t::Placement::Replace
-            } else {
-                t::Placement::Auto
-            };
-            let reference = reference.to_owned();
-            let tab = args.iter().any(|a| a == "--tab");
-            let reply = cx.update(|cx| match registry::resolve_reference(&reference, cx) {
-                Ok(panel) => {
-                    let window = registry::window_of(&panel, cx).is_some();
-                    let effect = if tab { Effect::OpenInTab(reference.clone()) } else { Effect::Open(reference.clone(), placement) };
-                    registry::apply_effects("hal", vec![effect], cx);
-                    Ok(if window {
-                        format!("Opened {reference} (a window).")
-                    } else {
-                        format!("Asked the layout to open {reference}.")
-                    })
+        (Some("open"), Some(_)) => {
+            let opts = match OpenArgs::parse(&args[1..]) {
+                Ok(opts) => opts,
+                Err(why) => {
+                    let usage = usage(HELP, "hal open").unwrap_or_default();
+                    return fail(format!("{why}\n\n{usage}"));
                 }
-                Err(why) => Err(why),
-            });
+            };
+            let reply = cx.update(|cx| open(&opts, cx));
             settled(reply, cx).await
         }
         (Some("views"), _) => {
@@ -609,8 +602,136 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     }
 }
 
-/// The view tree as of the last frame, indented by depth.
-fn views(cx: &App) -> String {
+/// How `hal open` shows something: `--beside`, `--replace` or `--tab`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum How {
+    Beside,
+    Replace,
+    Tab,
+}
+
+impl How {
+    fn from_flag(flag: &str) -> Option<Self> {
+        match flag {
+            "--beside" => Some(How::Beside),
+            "--replace" => Some(How::Replace),
+            "--tab" => Some(How::Tab),
+            _ => None,
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            How::Beside => "--beside",
+            How::Replace => "--replace",
+            How::Tab => "--tab",
+        }
+    }
+}
+
+/// `hal open`'s arguments.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct OpenArgs {
+    pub reference: String,
+    /// None: reveal it, else show it in the pane.
+    pub how: Option<How>,
+    /// `--workspace <n|name|new>`.
+    pub workspace: Option<String>,
+    /// `--pane <pane>`.
+    pub pane: Option<String>,
+    pub focus: bool,
+}
+
+impl OpenArgs {
+    /// From the words after `open` (options already checked by name).
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut out = OpenArgs::default();
+        let mut reference = None;
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let mut value = || it.next().cloned().ok_or_else(|| format!("`{arg}` needs a value."));
+            if let Some(how) = How::from_flag(arg) {
+                if out.how.is_some_and(|h| h != how) {
+                    return Err("Give one of --beside, --replace and --tab.".into());
+                }
+                out.how = Some(how);
+                continue;
+            }
+            match arg.as_str() {
+                "--workspace" => out.workspace = Some(value()?),
+                "--pane" => out.pane = Some(value()?),
+                "--focus" => out.focus = true,
+                _ if reference.is_none() => reference = Some(arg.clone()),
+                _ => return Err(format!("`hal open` shows one thing: “{arg}” is one too many.")),
+            }
+        }
+        out.reference = reference.ok_or("`hal open` needs a reference.")?;
+        Ok(out)
+    }
+
+    /// Whether it names where to put it (`--workspace`, `--pane`), rather
+    /// than leaving it to the layout.
+    pub(super) fn targeted(&self) -> bool {
+        self.workspace.is_some() || self.pane.is_some()
+    }
+
+    /// The layout's `open-at` arguments: the reference, then the options.
+    fn layout_args(&self) -> Vec<String> {
+        let mut args = vec![self.reference.clone()];
+        args.extend(self.how.map(|h| h.flag().to_owned()));
+        for (option, value) in [("--workspace", &self.workspace), ("--pane", &self.pane)] {
+            if let Some(value) = value {
+                args.extend([option.to_owned(), value.clone()]);
+            }
+        }
+        if self.focus {
+            args.push("--focus".into());
+        }
+        args
+    }
+}
+
+/// `hal open` (and `hal thread new --workspace/--pane`): show a reference.
+/// Left to the layout, it goes where `host::open` puts things; aimed at a
+/// workspace or pane, the layout's `open-at` puts it there, without taking
+/// the user anywhere unless `--focus`. Returns what to say.
+pub(super) fn open(opts: &OpenArgs, cx: &mut App) -> Result<String, String> {
+    let reference = &opts.reference;
+    let panel = registry::resolve_reference(reference, cx)?;
+    if registry::window_of(&panel, cx).is_some() {
+        registry::apply_effects("hal", vec![Effect::Open(reference.clone(), t::Placement::Auto)], cx);
+        return Ok(format!("Opened {reference} (a window)."));
+    }
+    if opts.targeted() {
+        let landed = registry::call_layout("open-at", &opts.layout_args(), cx)?;
+        registry::bump_epoch(cx);
+        return Ok(format!("Opened {reference} in {landed}."));
+    }
+    let effect = match opts.how {
+        Some(How::Tab) => Effect::OpenInTab(reference.clone()),
+        Some(How::Beside) => Effect::Open(reference.clone(), t::Placement::Beside),
+        Some(How::Replace) => Effect::Open(reference.clone(), t::Placement::Replace),
+        None => Effect::Open(reference.clone(), t::Placement::Auto),
+    };
+    registry::apply_effects("hal", vec![effect], cx);
+    Ok(format!("Asked the layout to open {reference}."))
+}
+
+/// Whether the workspace and pane `opts` aims at are there (the layout's
+/// `open-at --check`), before anything is made to show there: `hal thread
+/// new` checks before it starts a thread. Nothing to check if it isn't aimed.
+pub(super) fn check_target(opts: &OpenArgs, cx: &mut App) -> Result<(), String> {
+    if !opts.targeted() {
+        return Ok(());
+    }
+    let mut args = opts.layout_args();
+    args.push("--check".into());
+    registry::call_layout("open-at", &args, cx).map(drop)
+}
+
+/// The view tree as of the last frame, indented by depth; then every
+/// workspace's panes, if the layout has workspaces (else what's off screen).
+fn views(cx: &mut App) -> String {
     let Some(screen) = cx.try_global::<super::screen::Screen>() else {
         return "Nothing has been drawn yet.".into();
     };
@@ -628,9 +749,17 @@ fn views(cx: &App) -> String {
     if out.is_empty() {
         out.push("No views on screen.".into());
     }
-    let offscreen = super::screen::offscreen(cx);
-    if !offscreen.is_empty() {
-        out.push(format!("\nOff screen (in a tab behind another, or another workspace):\n  {}", offscreen.join("\n  ")));
+    match registry::call_layout("workspaces", &[], cx) {
+        Ok(workspaces) => out.push(format!("\n{workspaces}")),
+        Err(_) => {
+            let offscreen = super::screen::offscreen(cx);
+            if !offscreen.is_empty() {
+                out.push(format!(
+                    "\nOff screen (in a tab behind another, or another workspace):\n  {}",
+                    offscreen.join("\n  ")
+                ));
+            }
+        }
     }
     out.join("\n")
 }
@@ -1075,6 +1204,7 @@ mod tests {
         let (ok, out) = check("open thread:abc --besides").unwrap();
         assert!(!ok && out.contains("no option `--besides`"), "{out}");
         assert!(check("open thread:abc --beside").is_none());
+        assert!(check("open thread:abc --workspace 2 --pane pane-3 --tab --focus").is_none());
         assert!(check("mouse move -5 10 --pressed").is_none());
         assert!(check("keys --verbose").is_some());
         // After `--`, it's text.
@@ -1114,5 +1244,32 @@ mod tests {
         assert!(warning.contains("/repo/.claude/worktrees/tasks") && warning.contains("not the main checkout (/repo)"));
         let branch = off_main_warning(&build(Some(git(None, None)), true)).unwrap();
         assert!(branch.contains("branch tasks, not the default branch"));
+    }
+
+    #[test]
+    fn open_reads_where_to_put_it() {
+        let parse = |line: &str| OpenArgs::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        // Options go anywhere around the reference.
+        let opts = parse("--workspace Workers thread:abc --tab --focus").unwrap();
+        assert_eq!(
+            opts,
+            OpenArgs {
+                reference: "thread:abc".into(),
+                how: Some(How::Tab),
+                workspace: Some("Workers".into()),
+                pane: None,
+                focus: true,
+            }
+        );
+        assert!(opts.targeted());
+        assert_eq!(opts.layout_args(), ["thread:abc", "--tab", "--workspace", "Workers", "--focus"]);
+        let opts = parse("file:/a.rs --pane pane-7 --beside").unwrap();
+        assert_eq!(opts.layout_args(), ["file:/a.rs", "--beside", "--pane", "pane-7"]);
+        // Left to the layout, as before.
+        let opts = parse("thread:abc --replace").unwrap();
+        assert!(!opts.targeted() && opts.how == Some(How::Replace));
+        for bad in ["--tab", "thread:a thread:b", "thread:a --tab --beside", "thread:a --pane"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

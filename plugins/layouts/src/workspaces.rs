@@ -16,7 +16,10 @@ use hal_sdk::{
     *,
 };
 
-use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W, tiling::Tiling};
+use crate::{
+    TITLEBAR_H, TRAFFIC_LIGHTS_W,
+    tiling::{How, Tiling},
+};
 
 /// Ids each workspace's tree has to itself: workspace `n`'s are
 /// `n * SPAN + 1 .. (n + 1) * SPAN`. The first workspace keeps the ids its
@@ -153,9 +156,7 @@ impl Workspaces {
     /// ⌘⇧T: a new workspace after this one, with one empty pane asking what
     /// to show.
     pub fn add(&mut self) {
-        // The lowest id no workspace has, so ids (and the id ranges of their
-        // trees) stay small however many come and go.
-        let id = (0..).find(|id| self.index_of(*id).is_none()).unwrap_or(0);
+        let id = self.free_id();
         let tiling = Tiling::for_workspace(id * SPAN, None);
         self.list
             .insert(self.active + 1, Workspace::new(id, tiling));
@@ -245,6 +246,114 @@ impl Workspaces {
             host::set_offscreen(&refs);
             self.sent_offscreen = Some(refs);
         }
+    }
+
+    // ---- `hal open --workspace/--pane` ------------------------------------------------
+
+    /// Show `reference` in a workspace (`workspace`: its number from 1, its
+    /// name or project, or `new` for a new one after the others) and/or a
+    /// pane of one (`pane`), as `how` says. The window stays as it is unless
+    /// `focus`: then it goes there, as if the user had. `projects` name
+    /// workspaces tagged with one. Returns where it landed, as `hal open`
+    /// reports it.
+    pub fn open_at(
+        &mut self,
+        reference: &str,
+        how: How,
+        workspace: Option<&str>,
+        pane: Option<u32>,
+        focus: bool,
+        projects: &[Project],
+    ) -> Result<String, String> {
+        let ix = match self.locate(workspace, pane, projects)? {
+            Some(ix) => ix,
+            None => {
+                let id = self.free_id();
+                let sidebar = self.tiling().sidebar_width();
+                self.list.push(Workspace::new(id, Tiling::for_workspace(id * SPAN, sidebar)));
+                self.list.len() - 1
+            }
+        };
+        let landed = self.list[ix].tiling.put(reference, how, pane)?;
+        if focus {
+            self.go(ix);
+            self.tiling_mut().focus_on(landed);
+        }
+        let label = self.label(ix, projects).map(|l| format!(" ({l})")).unwrap_or_default();
+        Ok(format!("workspace {}{label}, pane-{landed}", ix + 1))
+    }
+
+    /// The workspace [`Workspaces::open_at`] would put something in, and
+    /// whether it has pane `pane`: `None` for a new one (`new`), else its
+    /// index. Changes nothing, so `hal thread new` can check first.
+    pub fn locate(&self, workspace: Option<&str>, pane: Option<u32>, projects: &[Project]) -> Result<Option<usize>, String> {
+        let ix = match (workspace, pane) {
+            (Some(w), Some(_)) if w.eq_ignore_ascii_case("new") => {
+                return Err("A new workspace has no panes yet: give --workspace new or --pane, not both.".into());
+            }
+            (Some(w), None) if w.eq_ignore_ascii_case("new") => return Ok(None),
+            (Some(w), _) => self.find(w, projects)?,
+            (None, Some(p)) => self
+                .list
+                .iter()
+                .position(|ws| ws.tiling.has_pane(p))
+                .ok_or_else(|| format!("There's no pane-{p}. `hal views` lists them."))?,
+            (None, None) => self.active,
+        };
+        if let Some(p) = pane
+            && !self.list[ix].tiling.has_pane(p)
+        {
+            return Err(format!("Workspace {} has no pane-{p}. `hal views` lists them.", ix + 1));
+        }
+        Ok(Some(ix))
+    }
+
+    /// The workspace `which` names: its number from 1, or its name or
+    /// project, whatever the case.
+    fn find(&self, which: &str, projects: &[Project]) -> Result<usize, String> {
+        if let Ok(n) = which.parse::<usize>() {
+            return n
+                .checked_sub(1)
+                .filter(|ix| *ix < self.list.len())
+                .ok_or_else(|| format!("There's no workspace {n}: they go from 1 to {}.", self.list.len()));
+        }
+        let named: Vec<usize> = (0..self.list.len())
+            .filter(|ix| self.label(*ix, projects).is_some_and(|l| l.eq_ignore_ascii_case(which)))
+            .collect();
+        match named.as_slice() {
+            [ix] => Ok(*ix),
+            [] => Err(format!("No workspace is called “{which}”. `hal views` lists them.")),
+            _ => Err(format!("Several workspaces are called “{which}”: give its number.")),
+        }
+    }
+
+    /// The lowest id no workspace has, so ids (and the id ranges of their
+    /// trees) stay small however many come and go.
+    fn free_id(&self) -> u32 {
+        (0..).find(|id| self.index_of(*id).is_none()).unwrap_or(0)
+    }
+
+    /// Every workspace, its panes and what their tabs show, for `hal views`:
+    /// what `hal open --workspace/--pane` can aim at.
+    pub fn describe(&self) -> String {
+        let catalog = host::catalog();
+        let projects = host::projects();
+        let mut out = vec!["Workspaces (* on screen; → the pane `hal open` uses there):".to_owned()];
+        for (ix, ws) in self.list.iter().enumerate() {
+            let mark = if ix == self.active { '*' } else { ' ' };
+            out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog, &projects)));
+            let target = ws.tiling.open_target();
+            for pane in ws.tiling.panes() {
+                let arrow = if target == Some(pane.id) { '→' } else { ' ' };
+                let slot = format!("pane-{}", pane.id);
+                for (t, show) in pane.tab_shows().into_iter().enumerate() {
+                    let lead = if t == 0 { format!("   {arrow} {slot}") } else { " ".repeat(5 + slot.len()) };
+                    let behind = if t == pane.current_tab() { "" } else { "  (a tab behind)" };
+                    out.push(format!("{lead}  {}{behind}", shown_as(&catalog, show)));
+                }
+            }
+        }
+        out.join("\n")
     }
 
     // ---- The tab menu -------------------------------------------------------------
@@ -412,23 +521,25 @@ impl Workspaces {
     /// What workspace `ix`'s tab says: its name, else its project's, else
     /// what its focused pane shows.
     fn title(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> String {
+        self.label(ix, projects)
+            .unwrap_or_else(|| crate::tiling::title_of(catalog, self.list[ix].tiling.command_reference()))
+    }
+
+    /// Workspace `ix`'s name, else its project's: what `--workspace <name>`
+    /// matches.
+    fn label(&self, ix: usize, projects: &[Project]) -> Option<String> {
         let ws = &self.list[ix];
         if let Some(name) = &ws.name {
-            return name.clone();
+            return Some(name.clone());
         }
-        if let Some(path) = &ws.project {
-            return projects
+        let path = ws.project.as_ref()?;
+        Some(
+            projects
                 .iter()
                 .find(|p| &p.path == path)
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| {
-                    path.rsplit('/')
-                        .find(|s| !s.is_empty())
-                        .unwrap_or(path)
-                        .to_owned()
-                });
-        }
-        crate::tiling::title_of(catalog, ws.tiling.command_reference())
+                .unwrap_or_else(|| path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned()),
+        )
     }
 
     /// The most pressing status among what workspace `ix`'s panes show:
@@ -697,6 +808,19 @@ impl Persist for Workspaces {
     }
 }
 
+/// What a pane's tab shows, for `hal views`: the reference, and its title
+/// when something names it.
+fn shown_as(catalog: &[CatalogItem], show: &str) -> String {
+    match show {
+        "" => "(empty: its picker asks what to show)".into(),
+        "thread:" => "thread: (stands for the active thread)".into(),
+        _ => match catalog.iter().find(|i| i.entry.reference == show) {
+            Some(item) if !item.entry.title.is_empty() => format!("{show}  “{}”", item.entry.title),
+            _ => show.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +836,44 @@ mod tests {
 
     fn ids(w: &Workspaces) -> Vec<u32> {
         w.list.iter().map(|ws| ws.id).collect()
+    }
+
+    #[test]
+    fn open_at_lands_in_a_workspace_without_going_there() {
+        let mut w = three();
+        let pane = 2 * SPAN + 1;
+        // By number: its one pane is empty, so it shows it there.
+        assert_eq!(
+            w.open_at("thread:a", How::Auto, Some("3"), None, false, &[]),
+            Ok(format!("workspace 3, pane-{pane}"))
+        );
+        assert_eq!(w.active, 0);
+        assert!(w.list[2].tiling.shows("thread:a"));
+        // By pane: the workspace is the one that has it.
+        assert!(w.open_at("thread:b", How::Tab, None, Some(pane), false, &[]).is_ok());
+        assert_eq!(w.list[2].tiling.panes()[0].tab_shows(), ["thread:a", "thread:b"]);
+        // By name, whatever the case.
+        w.list[1].name = Some("Workers".into());
+        let landed = w.open_at("thread:c", How::Auto, Some("workers"), None, false, &[]);
+        assert_eq!(landed, Ok(format!("workspace 2 (Workers), pane-{}", SPAN + 1)));
+        // Nothing that isn't there.
+        assert!(w.open_at("thread:d", How::Auto, Some("1"), Some(pane), false, &[]).is_err());
+        assert!(w.open_at("thread:d", How::Auto, None, Some(99), false, &[]).is_err());
+        assert!(w.open_at("thread:d", How::Auto, Some("4"), None, false, &[]).is_err());
+        assert!(w.open_at("thread:d", How::Auto, Some("0"), None, false, &[]).is_err());
+        assert!(w.open_at("thread:d", How::Auto, Some("nope"), None, false, &[]).is_err());
+        assert!(w.open_at("thread:d", How::Auto, Some("new"), Some(pane), false, &[]).is_err());
+        assert_eq!(w.list.len(), 3);
+        // Checking first changes nothing.
+        assert_eq!(w.locate(Some("new"), None, &[]), Ok(None));
+        assert_eq!(w.locate(None, Some(pane), &[]), Ok(Some(2)));
+        assert_eq!(w.list.len(), 3);
+        // `new`: one more after the others, still not gone to.
+        let landed = w.open_at("thread:e", How::Auto, Some("new"), None, false, &[]).unwrap();
+        assert!(landed.starts_with("workspace 4,"), "{landed}");
+        assert_eq!((w.list.len(), w.active), (4, 0));
+        assert!(w.list[3].tiling.shows("thread:e"));
+        assert_eq!(w.list[3].tiling.sidebar_width(), w.tiling().sidebar_width());
     }
 
     #[test]
