@@ -33,7 +33,7 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
-│  hal.idle-compact  /compact idle threads before their cache expires       │
+│  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  …your own                                                                │
@@ -101,8 +101,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
-  see-through, blur), **Claude** (config folder, prompt cache), **Compact when idle** (compact an idle
-  thread just before its prompt cache expires, off by default), **Composer** (model, effort and
+  see-through, blur), **Claude** (config folder, prompt cache, and compacting an idle
+  Claude thread just before its cache expires, off by default), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
 - **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors,
