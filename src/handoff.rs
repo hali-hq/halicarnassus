@@ -13,6 +13,7 @@
 //! - each plugin process (descriptors, output buffer, title, exit);
 //! - plugins' `save_state` and session store, and the text in their inputs
 //!   (a draft in the composer…);
+//! - which view had focus, and which widget in it the keyboard;
 //! - the window's position.
 //!
 //! Before writing it, every output reader is paused between reads and every
@@ -75,6 +76,9 @@ pub struct Handoff {
     /// Older builds didn't hand these over.
     #[serde(default)]
     inputs: Vec<plugins::inputs::InputHandoff>,
+    /// Older builds didn't hand this over.
+    #[serde(default)]
+    focus: Option<plugins::screen::FocusHandoff>,
     window: Option<SavedWindow>,
     /// When the old build called `exec` (unix ms), to log how long the window was gone.
     #[serde(default)]
@@ -250,12 +254,20 @@ pub fn take_processes() -> Vec<processes::ProcHandoff> {
 
 /// Plugins' `save_state` and session store; call before plugins load.
 pub fn restore_plugin_state() {
-    if let Some((states, store, inputs)) = take(|h| {
-        (std::mem::take(&mut h.plugin_states), std::mem::take(&mut h.session_store), std::mem::take(&mut h.inputs))
+    if let Some((states, store, inputs, focus)) = take(|h| {
+        (
+            std::mem::take(&mut h.plugin_states),
+            std::mem::take(&mut h.session_store),
+            std::mem::take(&mut h.inputs),
+            h.focus.take(),
+        )
     }) {
         plugins::manager::set_handed_over_state(states);
         plugins::session_store::import(store);
         plugins::inputs::import(inputs);
+        if let Some(focus) = focus {
+            plugins::screen::import_focus(focus);
+        }
     }
 }
 
@@ -310,6 +322,13 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
             }
             cx.background_executor().timer(Duration::from_millis(10)).await;
         }
+        // Note where focus is before the restart screen takes it away.
+        let focus = cx.update(|cx| {
+            cx.windows()
+                .first()
+                .and_then(|w| w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok())
+                .flatten()
+        });
         // Put up the restart screen and let it paint before the code is replaced.
         cx.update(|cx| {
             LEAVING.store(true, Ordering::Relaxed);
@@ -317,7 +336,7 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
         });
         cx.background_executor().timer(Duration::from_millis(60)).await;
         cx.update(|cx| {
-            if let Err(err) = hand_over_and_exec(&exe, cx) {
+            if let Err(err) = hand_over_and_exec(&exe, focus, cx) {
                 eprintln!("[handoff] restart failed: {err}");
                 LEAVING.store(false, Ordering::Relaxed);
                 cx.refresh_windows();
@@ -353,7 +372,11 @@ fn all_quiet(cx: &mut App) -> bool {
 
 /// Write the handoff and `exec` the new binary. Only returns on failure; then
 /// nothing has been given up (descriptors are made close-on-exec again).
-fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String> {
+fn hand_over_and_exec(
+    exe: &std::path::Path,
+    focus: Option<plugins::screen::FocusHandoff>,
+    cx: &mut App,
+) -> Result<(), String> {
     let dir = dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
@@ -398,6 +421,7 @@ fn hand_over_and_exec(exe: &std::path::Path, cx: &mut App) -> Result<(), String>
         plugin_states: plugins::manager::collect_states(cx),
         session_store: plugins::session_store::export(),
         inputs: plugins::inputs::export(cx),
+        focus,
         window,
         exec_at_ms: now_ms(),
     };
