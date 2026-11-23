@@ -79,7 +79,8 @@ struct Composer {
     /// The pane holding the last focused view that was in a pane, by its
     /// layout slot (see [`pane_of`]); its composer's card is outlined in the
     /// accent. Focus moving outside the panes (a modal, the palette) leaves
-    /// it as it was.
+    /// it as it was. The tiling layout also tells us (`focused-pane`), for
+    /// the panes whose focus lands in its own view (an empty pane's picker).
     focused_pane: Option<String>,
     /// `focused_pane` has been read from the host once.
     focus_loaded: bool,
@@ -344,6 +345,15 @@ impl Plugin for Composer {
     /// - `mention <path>…`: an `@mention` per file, relative to the thread's
     ///   folder when it's inside it (absolute paths are best).
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        // The layout's accent moved to pane `slot` (`call-plugin` from the
+        // tiling layout). It knows when that's an empty pane's picker or a
+        // header it draws itself, which focus alone can't tell us.
+        if method == "focused-pane" {
+            let [slot] = args.as_slice() else { return Err("Usage: focused-pane <slot>".into()) };
+            self.focused_pane = Some(slot.clone()).filter(|s| !s.is_empty());
+            self.focus_loaded = true;
+            return Ok(String::new());
+        }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
         match method {
             "insert" => {
@@ -359,7 +369,7 @@ impl Plugin for Composer {
                 }
                 self.mention_paths(&thread, &args);
             }
-            _ => return Err(format!("The composer has no method \"{method}\"; it has insert and mention.")),
+            _ => return Err(format!("The composer has no method \"{method}\"; it has insert, mention and focused-pane.")),
         }
         host::focus_input(&input_id(&thread));
         Ok(format!("Added to the composer of thread {thread}."))

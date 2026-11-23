@@ -47,6 +47,8 @@ struct Layouts {
     /// How panes are drawn, edge to edge or as islands (saved as
     /// `pane-style`; Settings › Layout and ⌘K change it).
     chrome: tiling::Chrome,
+    /// The pane slot last told to the composer (`publish_accent`).
+    published_accent: Option<String>,
 }
 persist!(Layouts { ws });
 
@@ -173,6 +175,21 @@ impl Layouts {
         }
     }
 
+    /// Tell the composer which pane the accent marks when that changes, so
+    /// it outlines only that pane's card. It can't tell from focus alone
+    /// when the keyboard goes to something we draw ourselves: an empty
+    /// pane's picker, a panel pane's header.
+    fn publish_accent(&mut self) {
+        if !Self::showing() {
+            return;
+        }
+        let slot = self.ws.tiling().command_slot();
+        if self.published_accent.as_ref() != Some(&slot) {
+            host::call_plugin("hal.composer", "focused-pane", std::slice::from_ref(&slot));
+            self.published_accent = Some(slot);
+        }
+    }
+
     /// Whether the window shows our layout (the user may have picked another).
     fn showing() -> bool {
         host::current_layout() == LAYOUT
@@ -186,6 +203,7 @@ impl Layouts {
         f(self.tiling());
         self.save();
         self.note_visit();
+        self.publish_accent();
     }
 
     /// ⌘W on the last pane does nothing: with other workspaces to fall back
@@ -486,6 +504,7 @@ impl Plugin for Layouts {
             self.save();
             self.note_visit();
         }
+        self.publish_accent();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -510,6 +529,7 @@ impl Plugin for Layouts {
             self.save();
         }
         self.ws.note_elsewhere();
+        self.publish_accent();
         // With several workspaces, their tabs take the title bar.
         let layout = if self.ws.shows_bar() {
             div()
@@ -648,6 +668,7 @@ impl Plugin for Layouts {
             self.save();
         }
         self.note_visit();
+        self.publish_accent();
     }
 }
 
