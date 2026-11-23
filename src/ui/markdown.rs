@@ -656,6 +656,10 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
                 .id(ctx.next_id())
                 .flex()
                 .overflow_x_scroll()
+                // Without this, GPUI turns a vertical wheel over a block that
+                // only scrolls sideways into a sideways scroll, so scrolling
+                // the conversation past a code block would slide it too.
+                .restrict_scroll_to_axis()
                 .px_3()
                 .py_2()
                 .font_family(theme::MONO_FONT)
