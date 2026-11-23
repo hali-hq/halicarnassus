@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795473773,
+  "description": "Seen in Git history's search box (`hal.git-history`): it intercepts Enter and calls `host::focus_view_itself` so j/k work on the results. When the text and Enter arrive together (`hal keys \"drawer{enter}\"` in one call), the search runs but the input keeps the keyboard, every time. Sent as two calls (`hal keys drawer`, then `hal keys {enter}`), it works every time, so normal typing is fine; Escape always works.\n\nLikely cause: `Effect::FocusViewItself` is applied through `inputs::with_window` (`src/plugins/registry.rs`), which does `window.update(...).ok()`. If the effect runs while the window is already being updated (the key burst dispatched in the same update), the update fails silently and focus never moves. Check whether these focus effects should be deferred (`cx.defer` / `window.defer`) rather than dropped, and whether `FocusInput`/`FocusView` have the same problem.\n\nRepro: open Git history (⌥⌘G), click the list, then `hal keys /`, `hal keys \"drawer{enter}\"`, `hal ui hal.git-history` shows the search input `[focused]`.",
+  "id": "T-inwy",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Focus: a view taking the keyboard back right after fast typing loses it to the input",
+  "updated": 1795473773
+}
