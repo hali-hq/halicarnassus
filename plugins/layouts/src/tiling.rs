@@ -124,6 +124,9 @@ const SIDEBAR_SHARE: f32 = 0.2;
 /// How far back a pane remembers what it showed.
 const MAX_HISTORY: usize = 30;
 
+/// How many panes ⌃-digit reaches: ⌃1…⌃9, then ⌃0 for the tenth.
+pub const PANE_NUMBERS: usize = 10;
+
 /// A pane's tab that isn't the one shown: what it shows and its history.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Tab {

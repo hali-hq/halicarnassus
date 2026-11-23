@@ -630,7 +630,10 @@ Rules:
 - A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
-  and takes it away on release, any key or click; it draws its own card.
+  and takes it away on release, any key or click; it draws its own card. To draw something in
+  your own views while modifiers are held instead (the layout numbers its panes while ⌃ is),
+  `host::watch_modifiers(Some("<token>"), delay_ms)` in `init`: you get `UiEvent::Timer(token)`
+  when the hold starts, changes or ends, and read it with `host::held_modifiers()`.
 - Tell the user something with `host::notify(&NotificationSpec {{ key, kind, level, title, body,
   open, actions, sticky }})`: a toast in the corner, and an entry in `host::notifications()`
   until it's withdrawn (`host::withdraw_notification(key)`), dismissed or clicked. A later one

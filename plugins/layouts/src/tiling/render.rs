@@ -28,6 +28,9 @@ pub(super) struct Ctx {
     pub(super) islands: bool,
     /// Focus mode: the tab strip has no fill or line under it.
     pub(super) bare: bool,
+    /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
+    /// digit. Empty otherwise.
+    pub(super) numbered: Vec<u32>,
 }
 
 impl Ctx {
@@ -84,7 +87,8 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
 impl Tiling {
     /// The layout, `width` px wide (0 until it's known). `titlebar`: its
     /// top row doubles as the window's title bar (nothing is drawn above it).
-    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome) -> El {
+    /// `numbered`: ⌃ is held, so each pane shows the digit that goes to it.
+    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome, numbered: bool) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -98,6 +102,7 @@ impl Tiling {
             widths: Vec::new(),
             islands: chrome == Chrome::Islands,
             bare: false,
+            numbered: Vec::new(),
         };
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
@@ -114,6 +119,13 @@ impl Tiling {
             }
             None => &self.root,
         };
+        // One pane has nothing to choose between.
+        if numbered && cx.ghost.is_none() {
+            cx.numbered = self.numbered();
+            if cx.numbered.len() < 2 {
+                cx.numbered.clear();
+            }
+        }
         if width > 0. {
             cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
         }
@@ -185,7 +197,8 @@ impl Tiling {
                 div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
             // The pane being moved, in its new place under the glass.
-            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())));
+            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+            .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| d.child(number_badge(n, cx.focused == id)));
         if cx.islands { div().size_full().p(ISLAND_GAP / 2.).child(el) } else { el }
     }
 
@@ -592,6 +605,31 @@ impl Tiling {
 /// The slot a pane mounts what it shows in. The sidebar's is the same in
 /// every workspace, so switching keeps its one view (scroll position and
 /// all); only one workspace is drawn at a time.
+/// The digit that goes to the pane numbered `n` (from 0: ⌃1…⌃9, then ⌃0),
+/// big in the middle of it while ⌃ is held. The focused pane's is
+/// accented.
+fn number_badge(n: usize, focused: bool) -> El {
+    let digit = (n + 1) % PANE_NUMBERS;
+    div().absolute().inset(0.).flex_row().items_center().justify_center().child(
+        div()
+            .min_w(56.)
+            .h(56.)
+            .px(16.)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(12.)
+            .bg("surface-raised")
+            .shadow()
+            .border(2.)
+            .border_color(if focused { "accent" } else { "border-strong" })
+            .text_size(28.)
+            .semibold()
+            .text_color(if focused { "accent" } else { "text" })
+            .child(digit.to_string()),
+    )
+}
+
 pub(super) fn slot_of(pane: &Pane) -> String {
     if pane.show == SIDEBAR { SIDEBAR_SLOT.to_owned() } else { format!("pane-{}", pane.id) }
 }

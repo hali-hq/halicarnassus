@@ -51,6 +51,9 @@ struct Layouts {
     published_accent: Option<String>,
     /// What the on/off commands were last said to be (`publish_command_states`).
     published_states: Option<CommandStates>,
+    /// ⌃ alone has been held a moment: each pane shows the digit that goes
+    /// to it (`host::watch_modifiers`).
+    numbered: bool,
 }
 
 /// Where the commands ⌘K ticks stand: focus mode, the sidebar, the pane style.
@@ -65,6 +68,12 @@ persist!(Layouts { ws });
 /// How long the last-pane notice stays, as long as ⌘Q's.
 const NOTICE_MS: u32 = 1500;
 const NOTICE_TIMER: &str = "last-pane-notice:";
+/// What `host::watch_modifiers` tells us with.
+const MODIFIERS_TIMER: &str = "modifiers";
+/// How long ⌃ is held before the panes show their numbers: long enough
+/// that ⌃C in a terminal or ⌃Tab doesn't flash them, short enough to look
+/// before pressing a digit (the shortcut card comes later).
+const NUMBERS_DELAY_MS: u32 = 300;
 const PANE_STYLE_KEY: &str = "pane-style";
 /// The focus mode command's title (Settings › Keybindings); ⌘K says which
 /// way it goes now (`publish_command_states`).
@@ -408,6 +417,11 @@ impl Plugin for Layouts {
         let manifest = (1..=9).fold(manifest, |m, n| {
             m.command(&format!("workspace-{n}"), &format!("Workspace: Go to {n}"), Some(&format!("cmd-{n}")))
         });
+        // ⌃1…⌃9, then ⌃0 for the tenth: panes row by row, left to right.
+        let manifest = (1..=tiling::PANE_NUMBERS).fold(manifest, |m, n| {
+            let key = n % tiling::PANE_NUMBERS;
+            m.command(&format!("focus-pane-{n}"), &format!("Pane: Focus pane {n}"), Some(&format!("ctrl-{key}")))
+        });
         tiling::Preset::ALL
             .iter()
             .fold(manifest, |m, (_, name, title)| m.command(name, &format!("Layout: {title}"), None))
@@ -426,6 +440,7 @@ impl Plugin for Layouts {
         }
         self.chrome = host::kv_get(PANE_STYLE_KEY).and_then(|s| tiling::Chrome::parse(&s)).unwrap_or_default();
         self.apply_chrome();
+        host::watch_modifiers(Some(MODIFIERS_TIMER), NUMBERS_DELAY_MS);
         // Before anything draws: ⌘K may be what the user opens first.
         self.load();
         self.publish_command_states();
@@ -586,9 +601,9 @@ impl Plugin for Layouts {
                 .size_full()
                 .flex_col()
                 .child(self.ws.render_bar(self.chrome))
-                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false, self.chrome)))
+                .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false, self.chrome, self.numbered)))
         } else {
-            self.ws.tiling().render(view.width, true, self.chrome)
+            self.ws.tiling().render(view.width, true, self.chrome, self.numbered)
         };
         match self.notice(view.width) {
             Some(notice) => div().relative().size_full().child(layout).child(notice),
@@ -696,6 +711,11 @@ impl Plugin for Layouts {
                     "focus-down" => self.command(|t| {
                         t.focus_dir(tiling::Dir::Down);
                     }),
+                    c if let Some(n) = c.strip_prefix("focus-pane-").and_then(|n| n.parse::<usize>().ok()?.checked_sub(1)) => {
+                        self.command(|t| {
+                            t.focus_number(n);
+                        });
+                    }
                     _ => {}
                 }
                 self.publish_command_states();
@@ -704,6 +724,10 @@ impl Plugin for Layouts {
             UiEvent::Action(a) if let Some(chrome) = a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) => {
                 self.set_chrome(chrome);
                 self.publish_command_states();
+                return;
+            }
+            UiEvent::Timer(token) if token == MODIFIERS_TIMER => {
+                self.numbered = host::held_modifiers() == ["ctrl"];
                 return;
             }
             UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {

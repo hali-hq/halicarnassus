@@ -1414,6 +1414,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::CloseModal => super::root::close_modal(cx),
             Effect::SetModifierHint(panel, delay_ms) => super::hint::set(plugin_id, panel, delay_ms, cx),
+            Effect::WatchModifiers(token, delay_ms) => super::hint::watch(plugin_id, token, delay_ms, cx),
             Effect::Notify(id, name, spec) => super::notifications::notify(id, plugin_id, &name, spec, cx),
             Effect::WithdrawNotification(key) => super::notifications::withdraw(plugin_id, &key, cx),
             Effect::DismissNotification(id) => super::notifications::dismiss(id, cx),

@@ -116,6 +116,8 @@ pub enum Effect {
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),
+    /// `watch-modifiers`: (token, delay in ms).
+    WatchModifiers(Option<String>, u32),
     /// `notify`: the id it was given, the sender's name, and what to show.
     Notify(u64, String, t::NotificationSpec),
     /// `withdraw-notification`: the key.
