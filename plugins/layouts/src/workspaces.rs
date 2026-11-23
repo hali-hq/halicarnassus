@@ -105,6 +105,13 @@ impl Workspaces {
         self.list.len() > 1
     }
 
+    /// Whether the title bar shows the workspaces' tabs: with several, and
+    /// while a tab's menu is open (Workspace: Rename with only one, which
+    /// otherwise has no tab to hang the menu on).
+    pub fn shows_bar(&self) -> bool {
+        self.has_tabs() || self.menu.is_some()
+    }
+
     /// Another workspace whose panes show `reference`.
     pub fn elsewhere(&self, reference: &str) -> Option<usize> {
         (0..self.list.len()).find(|&ix| ix != self.active && self.list[ix].tiling.shows(reference))
@@ -537,7 +544,8 @@ impl Workspaces {
                 })
             }
             UiEvent::Timer(token) if token == "ws-focus-name" => {
-                host::focus_input(NAME_INPUT);
+                // Selected, so typing replaces the name.
+                host::select_input(NAME_INPUT);
                 Some(false)
             }
             _ => None,
