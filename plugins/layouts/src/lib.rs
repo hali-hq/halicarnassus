@@ -124,6 +124,57 @@ impl Layouts {
     }
 }
 
+/// The options of `open-at <reference> [options]`, as `hal open` takes
+/// them: `--beside`, `--replace` or `--tab` (else reveal or show it in the
+/// pane), `--workspace <n|name|new>`, `--pane <pane>` (`pane-<id>`, as
+/// `hal views` lists them, or just the id) and `--focus` (go there).
+/// `--check` only says whether that workspace and pane are there, changing
+/// nothing (the reference is ignored).
+#[derive(Debug, PartialEq)]
+struct OpenAt<'a> {
+    how: tiling::How,
+    workspace: Option<&'a str>,
+    pane: Option<u32>,
+    focus: bool,
+    check: bool,
+}
+
+impl<'a> OpenAt<'a> {
+    fn parse(options: &'a [String]) -> Result<Self, String> {
+        let mut target = OpenAt { how: tiling::How::Auto, workspace: None, pane: None, focus: false, check: false };
+        let mut how = None;
+        let mut it = options.iter();
+        while let Some(option) = it.next() {
+            let mut value = || it.next().map(String::as_str).ok_or_else(|| format!("{option} needs a value."));
+            match option.as_str() {
+                "--beside" | "--replace" | "--tab" if how.is_some_and(|h| h != option.as_str()) => {
+                    return Err("Give one of --beside, --replace and --tab.".into());
+                }
+                "--beside" | "--replace" | "--tab" => how = Some(option.as_str()),
+                "--workspace" => target.workspace = Some(value()?),
+                "--pane" => {
+                    let pane = value()?;
+                    let id = pane.strip_prefix("pane-").unwrap_or(pane);
+                    target.pane = Some(
+                        id.parse()
+                            .map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))?,
+                    );
+                }
+                "--focus" => target.focus = true,
+                "--check" => target.check = true,
+                other => return Err(format!("open-at has no option “{other}”.")),
+            }
+        }
+        target.how = match how {
+            Some("--beside") => tiling::How::Beside,
+            Some("--replace") => tiling::How::Replace,
+            Some("--tab") => tiling::How::Tab,
+            _ => tiling::How::Auto,
+        };
+        Ok(target)
+    }
+}
+
 impl Plugin for Layouts {
     fn manifest(&self) -> Manifest {
         let manifest = manifest(ID, "Layouts")
@@ -184,7 +235,9 @@ impl Plugin for Layouts {
     /// carrying the reference, so the user places its pane. `open-in-tab`
     /// (`host::open_in_tab`): a new tab in the pane last used.
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
-    /// pane showing `old`, else beside.
+    /// pane showing `old`, else beside. `open-at <reference> [options]`
+    /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
+    /// (`hal views`).
     fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
             ("open-choosing", [reference]) if Self::showing() => {
@@ -206,9 +259,36 @@ impl Plugin for Layouts {
                 self.save();
                 Ok(String::new())
             }
+            // `hal open --workspace/--pane`: where it's told, quietly.
+            ("open-at", [reference, options @ ..]) if Self::showing() => {
+                self.load();
+                let target = OpenAt::parse(options)?;
+                let projects = host::projects();
+                if target.check {
+                    self.ws.locate(target.workspace, target.pane, &projects)?;
+                    return Ok(String::new());
+                }
+                let landed = self.ws.open_at(reference, target.how, target.workspace, target.pane, target.focus, &projects)?;
+                self.save();
+                if target.focus {
+                    self.note_visit();
+                }
+                Ok(landed)
+            }
+            // `hal views`: every workspace's panes and tabs.
+            ("workspaces", []) if Self::showing() => {
+                self.load();
+                Ok(self.ws.describe())
+            }
             // Another layout is shown: the host opens it beside instead.
-            ("open-choosing" | "open-in-tab", [_]) => Err("The tiling layout isn't shown.".into()),
-            ("show-instead", [_, _]) => Err("The tiling layout isn't shown.".into()),
+            ("open-choosing" | "open-in-tab", [_]) | ("show-instead", [_, _]) | ("open-at", [_, ..]) | ("workspaces", []) => {
+                Err("The tiling layout isn't shown.".into())
+            }
+            ("open-at", []) => Err(
+                "open-at takes a reference, then [--beside|--replace|--tab] [--workspace <n|name|new>] [--pane <pane>] [--focus] [--check]."
+                    .into(),
+            ),
+            ("workspaces", _) => Err("workspaces takes nothing.".into()),
             ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
             ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
             _ => Err(format!("No method \"{method}\".")),
@@ -392,3 +472,34 @@ impl Plugin for Layouts {
 }
 
 export_plugin!(Layouts);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(options: &[&str]) -> Vec<String> {
+        options.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn open_at_reads_hal_opens_options() {
+        let all = args(&["--tab", "--workspace", "Workers", "--pane", "pane-1048577", "--focus"]);
+        assert_eq!(
+            OpenAt::parse(&all),
+            Ok(OpenAt {
+                how: tiling::How::Tab,
+                workspace: Some("Workers"),
+                pane: Some(1_048_577),
+                focus: true,
+                check: false
+            })
+        );
+        assert!(OpenAt::parse(&args(&["--check"])).unwrap().check);
+        assert_eq!(OpenAt::parse(&args(&["--pane", "7"])).unwrap().pane, Some(7));
+        assert_eq!(OpenAt::parse(&[]).unwrap().how, tiling::How::Auto);
+        assert_eq!(OpenAt::parse(&args(&["--beside", "--beside"])).unwrap().how, tiling::How::Beside);
+        for bad in [&["--beside", "--tab"][..], &["--pane", "sidebar"], &["--workspace"], &["--wat"]] {
+            assert!(OpenAt::parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -7,7 +7,10 @@ use gpui::App;
 
 use super::{
     registry::{self, PluginRegistry},
-    runtime::{Effect, HostState, t, wit::hal::plugin::host::Host},
+    runtime::{
+        Effect, HostState, t,
+        wit::hal::plugin::host::{Host, WebviewInfo},
+    },
 };
 use crate::{
     app_state,
@@ -809,6 +812,15 @@ impl Host for HostState {
         crate::processes::forget(self, &id)
     }
 
+    // ---- Resource usage (src/usage.rs) ------------------------------------------
+
+    fn resource_usage(&mut self) -> t::UsageSample {
+        resource_usage(self)
+    }
+    fn end_process(&mut self, pid: u32, force: bool) -> Result<(), String> {
+        crate::processes::end(self, pid, force)
+    }
+
     fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
         crate::textfiles::read_folder(self, &path)
     }
@@ -856,6 +868,79 @@ impl Host for HostState {
     }
     fn backdrop_blur(&mut self, id: String, spec: Option<t::BackdropSpec>) {
         self.effects.push(Effect::BackdropBlur(id, spec));
+    }
+    fn webview_open(&mut self, url: String, on_change: String) -> Result<u32, String> {
+        crate::processes::grants::gate(self, crate::processes::grants::WEB, "open web pages", true)?;
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::open(&self.plugin_id, &url, &on_change);
+        #[cfg(not(target_os = "macos"))]
+        return Err(format!("Web pages need macOS (asked for {url}, {on_change})."));
+    }
+    fn webview_show(&mut self, id: String, handle: Option<u32>) {
+        self.effects.push(Effect::WebviewShow(id, handle));
+    }
+    fn webview_navigate(&mut self, handle: u32, url: String) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::navigate(&self.plugin_id, handle, &url);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, url);
+    }
+    fn webview_back(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::back(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_forward(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::forward(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_reload(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::reload(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_stop(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::stop(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_state(&mut self, handle: u32) -> Option<WebviewInfo> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::state(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let _ = handle;
+            None
+        };
+    }
+    fn webview_focus(&mut self, handle: u32) {
+        self.effects.push(Effect::WebviewFocus(handle));
+    }
+    fn webview_set_zoom(&mut self, handle: u32, zoom: f32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::set_zoom(&self.plugin_id, handle, zoom);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, zoom);
+    }
+    fn select_input(&mut self, id: String) {
+        self.effects.push(Effect::SelectInput(id));
+    }
+    fn webview_find(&mut self, handle: u32, query: String, forward: bool) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::find(&self.plugin_id, handle, &query, forward);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, query, forward);
+    }
+    fn webview_close(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::close(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
@@ -1127,6 +1212,82 @@ fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
 }
 
 /// Seconds east of UTC for the local timezone, right now.
+/// `resource-usage`: the latest OS sample, each running plugin's own
+/// figures, and who owns each process.
+fn resource_usage(host: &HostState) -> t::UsageSample {
+    let cx = host.app();
+    let plugins = plugin_usage(host);
+    let sample = crate::usage::latest();
+
+    let sessions: std::collections::HashMap<u32, String> = app_state::get(cx)
+        .read(cx)
+        .all_threads()
+        .filter_map(|t| {
+            let t = t.read(cx);
+            Some((u32::try_from(t.session_pid()?).ok()?, t.id.clone()))
+        })
+        .collect();
+    let mut owners = crate::processes::owners();
+    let app = &sample.app;
+    t::UsageSample {
+        sampled_at: sample.at_ms,
+        app: t::AppUsage {
+            pid: std::process::id(),
+            footprint: app.footprint,
+            footprint_peak: app.footprint_peak,
+            cpu_ns: app.cpu_ns,
+            graphics: app.graphics,
+            heap: app.heap,
+            heap_in_use: app.heap_in_use,
+        },
+        plugins,
+        processes: sample
+            .processes
+            .iter()
+            .map(|p| t::ProcessUsage {
+                pid: p.pid,
+                parent: p.ppid,
+                // A session's executable is named for its version ("2.1.3").
+                name: if sessions.contains_key(&p.pid) { "claude".into() } else { p.name.clone() },
+                footprint: p.footprint,
+                cpu_ns: p.cpu_ns,
+                thread: sessions.get(&p.pid).cloned(),
+                plugin_process: owners.remove(&p.pid),
+            })
+            .collect(),
+    }
+}
+
+/// Every running plugin's memory and time. The caller's own instance is
+/// borrowed for this call, so its figures come from `host`.
+fn plugin_usage(host: &HostState) -> Vec<t::PluginUsage> {
+    let cx = host.app();
+    let Some(registry) = cx.try_global::<PluginRegistry>() else { return Vec::new() };
+    let config = cx.global::<super::config::UiConfig>();
+    let mut ids: Vec<&str> = registry.entries.iter().filter_map(|e| e.id()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            let entry = registry.active(id, config)?;
+            let instance = entry.instance.as_ref()?;
+            let usage = match instance.try_borrow() {
+                Ok(instance) => instance.usage(),
+                Err(_) if id == host.plugin_id => host.usage,
+                // In a call further up the stack: no figures to read.
+                Err(_) => return None,
+            };
+            Some(t::PluginUsage {
+                id: id.to_owned(),
+                name: entry.manifest.as_ref().map_or_else(|| id.to_owned(), |m| m.name.clone()),
+                memory: usage.memory,
+                busy_ns: u64::try_from(usage.cpu.as_nanos()).unwrap_or(u64::MAX),
+                calls: usage.calls,
+            })
+        })
+        .collect()
+}
+
 fn local_utc_offset() -> i32 {
     let now = crate::store::now_unix() as libc::time_t;
     // SAFETY: `localtime_r` only writes into the `tm` we pass it.

@@ -213,8 +213,10 @@ impl Pane {
             return;
         }
         let old = std::mem::replace(&mut self.show, reference.to_owned());
-        // An empty pane, or one standing for the active thread, isn't a place.
-        if !old.is_empty() && old != "thread:" {
+        // An empty pane, one standing for the active thread, or a launcher
+        // (the browser's `about:new`, which swaps itself for a new page)
+        // isn't a place.
+        if !old.is_empty() && old != "thread:" && old != "about:new" {
             self.back.retain(|r| *r != old);
             self.back.push(old);
             if self.back.len() > MAX_HISTORY {
@@ -246,6 +248,19 @@ impl Pane {
     fn is_fixed(&self) -> bool {
         self.show.starts_with("panel:")
     }
+}
+
+/// How [`Tiling::put`] shows something in the pane it targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Reveal a tab that shows it already, else show it in the pane.
+    Auto,
+    /// Show it in the pane even if a tab there shows it.
+    Replace,
+    /// In a new pane beside it.
+    Beside,
+    /// In a new tab of the pane.
+    Tab,
 }
 
 #[derive(Clone, Debug)]
@@ -1355,7 +1370,8 @@ impl Tiling {
         let catalog = host::catalog();
         let alive = |reference: &str| match Ref::parse(reference) {
             Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
-            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE => true,
+            // Files and web pages can always be shown again.
+            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE || matches!(r.kind.as_str(), "http" | "https") => true,
             Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
             None => false,
         };
@@ -1519,6 +1535,105 @@ impl Tiling {
         self.focus(pane);
         self.after_tab_change(pane, reference);
         true
+    }
+
+    /// `hal open --workspace/--pane`: show `reference` in pane `pane`, else
+    /// where `open` (or, for [`How::Tab`], `open-in-tab`) would. Quietly:
+    /// the focus, the pane `open` uses next and the active thread stay as
+    /// they were, so it can land in a workspace that isn't on screen, or
+    /// beside the user's work in this one. Returns the pane it's in.
+    pub fn put(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+        let (focused, recent) = (self.focused, self.recent.clone());
+        let landed = self.put_focusing(reference, how, pane);
+        self.focused = focused;
+        self.recent = recent;
+        landed
+    }
+
+    /// [`Tiling::put`], leaving the pane it lands in focused.
+    fn put_focusing(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+        let gone = || format!("“{reference}” didn't land in a pane.");
+        let Some(target) = pane else {
+            let placement = match how {
+                How::Tab => match self.target_pane() {
+                    Some(id) => return self.put_in_tab(id, reference),
+                    None => Placement::Beside,
+                },
+                How::Auto => Placement::Auto,
+                How::Replace => Placement::Replace,
+                How::Beside => Placement::Beside,
+            };
+            self.place(reference, placement);
+            // `place` focused the pane it used, so it's the most recent of
+            // those that show it.
+            return self.showing(reference).ok_or_else(gone);
+        };
+        let Some(p) = self.root.pane(target) else {
+            return Err(format!("There's no pane-{target} here."));
+        };
+        if p.show == SIDEBAR && how != How::Beside {
+            return Err(format!("pane-{target} is the sidebar, which shows nothing else: use --beside."));
+        }
+        match how {
+            How::Beside => {
+                let pane = Pane::new(self.next_id, reference);
+                self.next_id += 1;
+                let id = pane.id;
+                if !self.add_beside(target, pane, self.longer_side(target), false) {
+                    return Err(gone());
+                }
+                Ok(id)
+            }
+            How::Tab => self.put_in_tab(target, reference),
+            How::Auto | How::Replace => {
+                let Some(p) = self.root.pane_mut(target) else { return Err(gone()) };
+                match p.tab_showing(reference) {
+                    Some(ix) if how == How::Auto => {
+                        p.switch_tab(ix);
+                    }
+                    _ => p.navigate(reference),
+                }
+                Ok(target)
+            }
+        }
+    }
+
+    /// `reference` in a new tab of `pane` (the tab that shows it already
+    /// comes to the front; an empty pane just shows it).
+    fn put_in_tab(&mut self, pane: u32, reference: &str) -> Result<u32, String> {
+        let Some(p) = self.root.pane_mut(pane) else { return Err(format!("There's no pane-{pane} here.")) };
+        match p.tab_showing(reference) {
+            Some(ix) => {
+                p.switch_tab(ix);
+            }
+            None if p.show.is_empty() => p.navigate(reference),
+            None => p.add_tab(reference),
+        }
+        Ok(pane)
+    }
+
+    /// Make `pane` the focused one and give it the keyboard, as if the user
+    /// went there; what it shows becomes the active thread if it's one
+    /// (`hal open --focus`).
+    pub fn focus_on(&mut self, pane: u32) {
+        let Some(show) = self.root.pane(pane).map(|p| p.show.clone()) else { return };
+        self.focus(pane);
+        self.after_tab_change(pane, &show);
+    }
+
+    /// Whether pane `pane` is in this tree.
+    pub fn has_pane(&self, pane: u32) -> bool {
+        self.root.pane(pane).is_some()
+    }
+
+    /// Every pane, in reading order.
+    pub fn panes(&self) -> Vec<&Pane> {
+        self.pane_ids().into_iter().filter_map(|id| self.root.pane(id)).collect()
+    }
+
+    /// The pane `open` would use: see [`Tiling::target_pane`].
+    pub fn open_target(&self) -> Option<u32> {
+        self.target_pane()
     }
 
     /// `show-instead` (the Files panel's click): show `new` in the pane
@@ -3450,6 +3565,8 @@ fn section_of(item: &CatalogItem) -> Section {
     match Ref::parse(&item.entry.reference).map(|r| r.kind).as_deref() {
         Some(Ref::THREAD) => Section::Conversations,
         Some(Ref::PANEL) => Section::Panels,
+        // A launcher (the browser's `about:new`) opens something new, like a panel.
+        Some("about") if item.entry.reference == "about:new" => Section::Panels,
         _ => Section::Open,
     }
 }
@@ -4628,6 +4745,37 @@ mod tests {
         t.place("thread:y", Placement::Beside);
         assert_eq!(ids(&t).len(), 4);
         assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:y");
+    }
+
+    #[test]
+    fn put_lands_where_told_and_leaves_the_focus() {
+        let mut t = Tiling::default();
+        let mut next = t.next_id;
+        t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+        t.next_id = next;
+        t.focus(10);
+        let (focused, recent) = (t.focused, t.recent.clone());
+        // Into a named pane: shown there instead.
+        assert_eq!(t.put("thread:a", How::Auto, Some(3)), Ok(3));
+        assert_eq!(t.root.pane(3).unwrap().show, "thread:a");
+        // A new tab there.
+        assert_eq!(t.put("file:/x.rs", How::Tab, Some(3)), Ok(3));
+        assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:a", "file:/x.rs"]);
+        // A tab that shows it comes to the front rather than another.
+        assert_eq!(t.put("thread:a", How::Auto, Some(3)), Ok(3));
+        let p = t.root.pane(3).unwrap();
+        assert_eq!((p.show.as_str(), p.tab_count()), ("thread:a", 2));
+        // Beside: a pane of its own, next to it.
+        let id = t.put("thread:b", How::Beside, Some(3)).unwrap();
+        assert!(id != 3 && t.root.pane(id).unwrap().show == "thread:b");
+        // No pane named: the one `open` would use.
+        assert_eq!(t.put("thread:c", How::Replace, None), Ok(10));
+        assert_eq!(t.put("thread:c", How::Auto, None), Ok(10));
+        // The sidebar shows nothing else; a pane that isn't here.
+        assert!(t.put("thread:d", How::Tab, Some(2)).is_err());
+        assert!(t.put("thread:d", How::Auto, Some(99)).is_err());
+        // None of it moved the focus, or what `open` uses next.
+        assert_eq!((t.focused, t.recent.clone()), (focused, recent));
     }
 
     #[test]

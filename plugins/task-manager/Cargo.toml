@@ -1,0 +1,12 @@
+[package]
+name = "task-manager"
+description = "What the app and everything it runs costs: memory and CPU per thread, plugin and process"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

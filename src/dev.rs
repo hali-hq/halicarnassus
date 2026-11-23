@@ -261,6 +261,29 @@ pub fn capture(
     save_png(render_window(window, cx)?, path, max_width)
 }
 
+/// [`capture`], with the web pages on screen painted in (GPUI's render of
+/// the window can't see them: they're native views above it).
+pub async fn capture_with_pages(
+    window: gpui::AnyWindowHandle,
+    path: &std::path::Path,
+    max_width: u32,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    #[allow(unused_mut, reason = "only macOS paints pages in")]
+    let mut image = render_window(window, cx)?;
+    #[cfg(target_os = "macos")]
+    {
+        let width = window.update(cx, |_, window, _| window.viewport_size().width.as_f32()).unwrap_or(0.);
+        let pages = cx.update(|_| crate::ui::webview::capture_pages());
+        for (bounds, visible, picture) in pages {
+            if let Ok(Some(picture)) = picture.await {
+                crate::ui::webview::paste_page(&mut image, width, bounds, visible, &picture);
+            }
+        }
+    }
+    save_png(image, path, max_width)
+}
+
 /// Draw a fresh frame of `window` and return it. Main thread only.
 #[cfg(feature = "window-capture")]
 pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {

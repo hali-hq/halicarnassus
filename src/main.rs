@@ -22,6 +22,7 @@ mod store;
 mod textfiles;
 mod thread;
 mod ui;
+mod usage;
 
 use std::path::PathBuf;
 
@@ -66,6 +67,8 @@ fn main() {
             project::ensure(&path, cx);
         }
         plugins::init(cx);
+        #[cfg(target_os = "macos")]
+        ui::webview::init(cx);
         handoff::mark("plugins started");
         cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::QuitNow)])]);
         cx.on_window_closed(|cx, _| {

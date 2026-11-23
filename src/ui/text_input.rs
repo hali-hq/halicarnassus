@@ -525,6 +525,11 @@ impl TextInput {
         self.select_to(self.content.len(), window, cx)
     }
 
+    /// Select all of the text (`select-input`).
+    pub fn select_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(&SelectAll, window, cx);
+    }
+
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.line_start(self.cursor_offset()), window, cx);
     }

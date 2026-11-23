@@ -1,0 +1,12 @@
+[package]
+name = "browser"
+description = "Web pages in panes: docs, dev servers, previews, links from conversations"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
