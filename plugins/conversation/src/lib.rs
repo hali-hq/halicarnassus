@@ -15,6 +15,7 @@ use hal_sdk::json::Value;
 
 mod drawer;
 mod hal_call;
+mod time;
 
 const CONTENT_MAX_W: f32 = 760.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
@@ -211,7 +212,7 @@ impl Plugin for Conversation {
             Item::TurnEnd(_) if previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) => {
                 return div();
             }
-            Item::TurnEnd(end) => turn_end(&end),
+            Item::TurnEnd(end) => turn_end(&end, host::item_time(thread, id)),
             Item::Notice((text, error)) => notice(text, error),
         };
         div()
@@ -754,6 +755,7 @@ fn user_message(
         None => sel_text(body.clone()),
     };
     let from = sender.is_some();
+    let at = host::item_time(thread, item);
     // Everything sits on the sender's side: the user's right, others' left.
     let side = if from { Justify::Start } else { Justify::End };
     div()
@@ -819,6 +821,20 @@ fn user_message(
                     .text_color("text")
                     .child(body_el),
             )
+        })
+        // When Claude got it, under the message while it's hovered: the
+        // message's text color is see-through until then, and the time is
+        // the one thing here that doesn't set its own.
+        .when_some(at, |d, at| {
+            let when = div()
+                .mt(-4.)
+                .px(4.)
+                .text_xs()
+                .tooltip(time::full(at))
+                .child(time::when(at, host::now()));
+            d.text_color(faded("text-faint", 0.))
+                .hover(|s| s.text_color("text-faint"))
+                .child(when)
         })
 }
 
@@ -1338,7 +1354,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         )
 }
 
-fn turn_end(end: &TurnEnd) -> El {
+fn turn_end(end: &TurnEnd, at: Option<u64>) -> El {
     let label = if end.is_error {
         match end.subtype.as_str() {
             "error_max_turns" => "Stopped: max turns",
@@ -1358,11 +1374,15 @@ fn turn_end(end: &TurnEnd) -> El {
     if let Some(cost) = end.cost.filter(|c| *c > 0.) {
         parts.push(format!("${cost:.4}"));
     }
+    if let Some(at) = at {
+        parts.push(time::when(at, host::now()));
+    }
     div()
         .flex_row()
         .items_center()
         .gap(12.)
         .py(8.)
+        .when_some(at, |d, at| d.tooltip(time::full(at)))
         .text_xs()
         .text_color(if end.is_error && end.subtype != "error_during_execution" { "danger" } else { "text-faint" })
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))

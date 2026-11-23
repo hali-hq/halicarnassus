@@ -524,7 +524,8 @@ user's copies of them have it without asking.
   message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
   your own messages differently in a transcript (the conversation draws an `auto-compact` one as
   a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
-  `/compact` once it's done.
+  `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
+  transcript (unix seconds; none for items from before the app recorded times).
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
   question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
