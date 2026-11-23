@@ -82,10 +82,14 @@ Layout (details in `README.md`):
 
 ## Logging and errors
 
-- **Diagnostics use `eprintln!("[tag] what happened: {err}")`,** where the tag names the module
-  (`[store]`, `[skill]`, `[dev]`). Print anyhow chains with `{err:#}`. There's no `log` or
-  `tracing` in the host, so don't suggest adding one in a review.
-- **The user sees nothing from `eprintln!`.** A failure the user needs to know about (a save
+- **Diagnostics use `log!("[tag] what happened: {err}")`,** where the tag names the module
+  (`[store]`, `[skill]`, `[dev]`); `plugin_log!(id, …)` when the line is about a plugin, so it
+  shows in that plugin's log too (`src/log.rs`; `hal log`). Both still print to stderr. Print
+  anyhow chains with `{err:#}`. A bare `eprintln!` is a finding, except for trace output
+  behind a dev flag (`HAL_TRACE_VIEWS`). There's no `log` or `tracing` crate in the host, so
+  don't suggest adding one in a review.
+- **The user sees little of the log.** It's for Claude (`hal log`) and the Plugins panel's Log
+  panes. A failure the user needs to know about (a save
   failed, a plugin didn't build) has to reach the UI as well, through the plugin manager's
   error state or the thread.
 

@@ -103,7 +103,7 @@ impl PluginEntry {
     /// its manifest doesn't have is a mistake: logged, not kept.
     fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
         if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
-            eprintln!("[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
+            plugin_log!(self.key, "[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
             return;
         }
         match self.command_states.iter_mut().find(|(n, _)| n == name) {
@@ -799,7 +799,7 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
         return;
     }
     let Some((plugin, _)) = layout_surface(cx) else {
-        eprintln!("[plugins] no layout to open {reference} in");
+        log!("[plugins] no layout to open {reference} in");
         return;
     };
     let caller = host_caller();
@@ -810,7 +810,7 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
         // The layout can't (or has no such method): beside the pane last used.
         Ok(Err(_)) => open(reference, t::Placement::Beside, from, cx),
         Err(why) => {
-            eprintln!("[plugins] {plugin} failed {method} {reference}: {why}");
+            plugin_log!(plugin, "[plugins] {plugin} failed {method} {reference}: {why}");
             open(reference, t::Placement::Beside, from, cx);
         }
     }
@@ -896,7 +896,7 @@ pub fn close(reference: String, cx: &mut App) {
 /// there's no layout to take it.
 fn to_layout(event: t::UiEvent, cx: &mut App) -> bool {
     let Some((plugin, surface)) = layout_surface(cx) else {
-        eprintln!("[plugins] no layout to take {event:?}");
+        log!("[plugins] no layout to take {event:?}");
         return false;
     };
     let drawn = cx.try_global::<super::screen::Screen>().and_then(|s| {
@@ -1007,7 +1007,7 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
     };
     let caller = t::Caller { thread: None, cwd };
     if let Err(err) = call_method(target, method, args, &caller, cx) {
-        eprintln!("[plugin {from}] call-plugin {target} {method}: {err}");
+        plugin_log!(from, "[plugin {from}] call-plugin {target} {method}: {err}");
     }
 }
 
@@ -1036,7 +1036,7 @@ pub fn call_method(
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
     if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
-        eprintln!("[plugins] {plugin_id} failed handling an event: {err}");
+        plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
     bump_epoch(cx);
 }
@@ -1128,7 +1128,7 @@ pub fn rebind_keys(cx: &mut App) {
             if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
                 bindings.push(KeyBinding::new(keys, RunPluginCommand { id: binding.id.clone() }, Some(context)));
             } else {
-                eprintln!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
+                log!("[plugins] ignoring invalid keybinding {keys:?} for {}", binding.id);
             }
         }
     }
@@ -1148,7 +1148,7 @@ fn extend(plugin_id: &str, mut extensions: Vec<t::Extension>, cx: &mut App) {
                     && declared(&x.panel)
                     && (x.summary.is_empty() || declared(&x.summary));
                 if !ok {
-                    eprintln!("[plugin {plugin_id}] extend: ignoring {:?} at {:?}: not a panel it declares", x.panel, x.point);
+                    plugin_log!(plugin_id, "[plugin {plugin_id}] extend: ignoring {:?} at {:?}: not a panel it declares", x.panel, x.point);
                 }
                 ok
             });
@@ -1161,11 +1161,11 @@ fn extend(plugin_id: &str, mut extensions: Vec<t::Extension>, cx: &mut App) {
 /// what it offered of that kind before (none: withdraw them).
 fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App) {
     if let Err(err) = check_mention_kind(&source.kind) {
-        eprintln!("[plugin {plugin_id}] set-mentionables: {err}");
+        plugin_log!(plugin_id, "[plugin {plugin_id}] set-mentionables: {err}");
         return;
     }
     if source.open_method.contains(|c: char| c == ':' || c.is_whitespace()) {
-        eprintln!("[plugin {plugin_id}] set-mentionables: the open method {:?} has a colon or a space", source.open_method);
+        plugin_log!(plugin_id, "[plugin {plugin_id}] set-mentionables: the open method {:?} has a colon or a space", source.open_method);
         return;
     }
     source.plugin = plugin_id.to_owned();
@@ -1315,19 +1315,19 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
             Effect::ArchiveThread(id) => {
                 if let Err(err) = state.update(cx, |s, cx| s.archive_thread(&id, cx)) {
-                    eprintln!("[plugins] archive-thread: {err}");
+                    plugin_log!(plugin_id, "[plugins] archive-thread: {err}");
                 }
             }
             Effect::UnarchiveThread(id) => {
                 if let Err(err) = state.update(cx, |s, cx| s.unarchive_thread(&id, cx)) {
-                    eprintln!("[plugins] unarchive-thread: {err}");
+                    plugin_log!(plugin_id, "[plugins] unarchive-thread: {err}");
                 }
             }
             Effect::MoveProject(path, to) => state.update(cx, |s, cx| s.move_project(&path, to, cx)),
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::MoveThreadToFolder(id, folder) => {
                 if let Err(err) = state.update(cx, |s, cx| s.move_thread_to_folder(&id, &folder, cx)) {
-                    eprintln!("[plugins] move-thread-to-folder: {err}");
+                    plugin_log!(plugin_id, "[plugins] move-thread-to-folder: {err}");
                 }
             }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
@@ -1358,7 +1358,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ForkThread(id) => {
                 let state = crate::app_state::get(cx);
                 if let Err(err) = state.update(cx, |state, cx| state.fork_thread(&id, true, cx)) {
-                    eprintln!("[plugins] fork-thread: {err}");
+                    plugin_log!(plugin_id, "[plugins] fork-thread: {err}");
                 }
             }
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
@@ -1554,7 +1554,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::CreatePlugin(name, idea) => manager::create(&name, &idea, cx),
             Effect::MergePluginUpdate(id) => {
                 if let Err(err) = manager::merge_update(&id, cx) {
-                    eprintln!("[plugins] {err}");
+                    plugin_log!(plugin_id, "[plugins] {err}");
                 }
             }
             Effect::RequestCapability(grantee, capability) => {
@@ -1575,7 +1575,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::SetKeybinding(id, keys) => {
                 if let Err(err) = super::keys::set(&id, keys, cx) {
-                    eprintln!("[plugins] {plugin_id}: {err}");
+                    plugin_log!(plugin_id, "[plugins] {plugin_id}: {err}");
                 }
             }
             Effect::CaptureKeys(on) => super::keys::capture(plugin_id, on, cx),
@@ -1603,7 +1603,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetWorkspaceContext(context) => super::screen::set_workspace_context(plugin_id, context, cx),
             Effect::Screenshot(path, max_width) => {
                 let Some(window) = cx.windows().first().copied() else {
-                    eprintln!("[plugins] {plugin_id}: no window to capture");
+                    plugin_log!(plugin_id, "[plugins] {plugin_id}: no window to capture");
                     continue;
                 };
                 let plugin = plugin_id.to_owned();
@@ -1621,7 +1621,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                         Err(err) => Err(err),
                     };
                     if let Err(err) = saved {
-                        eprintln!("[plugins] {plugin}: screenshot {}: {err}", path.display());
+                        plugin_log!(plugin, "[plugins] {plugin}: screenshot {}: {err}", path.display());
                     }
                 })
                 .detach();
@@ -1631,7 +1631,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 if let Some(thread) = found
                     && let Err(err) = thread.update(cx, |t, cx| t.move_to_titled_worktree(&text, cx))
                 {
-                    eprintln!("[plugins] move-to-new-worktree: {err}");
+                    plugin_log!(plugin_id, "[plugins] move-to-new-worktree: {err}");
                 }
             }
             Effect::WorktreeThread {
@@ -1651,7 +1651,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     thread.update(cx, |t, cx| t.send_from(prompt, Vec::new(), sender, cx));
                 }
                 if let Err(err) = made {
-                    eprintln!("[plugins] new-worktree-thread: {err}");
+                    plugin_log!(plugin_id, "[plugins] new-worktree-thread: {err}");
                 }
             }
             Effect::StartThread { id, cwd, prompt, sender, setup } => {
@@ -1663,7 +1663,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::Visit(key) => super::recent::visit(&key, cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
-                    eprintln!("[plugins] {err}");
+                    plugin_log!(plugin_id, "[plugins] {err}");
                 }
             }
         }

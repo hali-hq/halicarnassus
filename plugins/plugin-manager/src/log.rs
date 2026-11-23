@@ -1,0 +1,390 @@
+//! The Log pane: the app's log (`hal.plugins:log`) or a plugin's
+//! (`hal.plugins:log/<id>`), the same lines `hal log` prints, kept up to
+//! date while it's on screen. Also the switch for writing logs to disk.
+
+use std::collections::HashMap;
+
+use hal_sdk::{host::LogLine, *};
+
+pub const ID: &str = "hal.plugins";
+pub const PANEL: &str = "log";
+const LIST: &str = "log-lines";
+const TICK: &str = "log-tick";
+/// How often an open log asks for new lines.
+const TICK_MS: u32 = 500;
+/// The most lines a pane keeps (the host keeps 2000 of the app's).
+const KEEP: u32 = 2000;
+/// How long the buttons turn disk logging on for.
+pub const DISK_MINUTES: [(u32, &str); 2] = [(30, "30 min"), (120, "2 hours")];
+
+/// Keys a log pane takes when it has the keyboard: (name, title, defaults).
+pub const KEYS: [(&str, &str, &[&str]); 3] = [
+    ("log-copy", "Log: Copy the lines shown", &["c"]),
+    ("log-clear", "Log: Clear the pane (the log keeps its lines)", &["x"]),
+    ("log-disk", "Log: Write logs to disk for 30 minutes, or stop", &["d"]),
+];
+
+/// The reference of a log: `None`, the app's.
+pub fn reference(plugin: Option<&str>) -> String {
+    Ref::new(ID, plugin.map_or_else(|| "log".to_owned(), |p| format!("log/{p}"))).as_string()
+}
+
+/// The log a view shows: `Some(None)` the app's (also the panel opened
+/// on its own, from a pane's picker), `Some(Some(id))` a plugin's, `None`
+/// not a log.
+fn log_of(view: &ViewInfo) -> Option<Option<String>> {
+    if view.surface != PANEL {
+        return None;
+    }
+    let id = Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned));
+    Some(id.and_then(|id| id.strip_prefix("log/").map(str::to_owned)))
+}
+
+#[derive(Default)]
+pub struct Logs {
+    /// What each open log has, by reference.
+    shown: HashMap<String, Shown>,
+    ticking: bool,
+    /// What's in the catalog now (references).
+    published: Option<Vec<String>>,
+    /// Its keys, as bound now (`None`: ask again).
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+}
+
+struct Shown {
+    plugin: Option<String>,
+    lines: Vec<LogLine>,
+    /// The newest line's `seq`, even after the pane is cleared.
+    last: u64,
+    /// The user cleared the pane.
+    cleared: bool,
+}
+
+impl Logs {
+    pub fn render(&mut self, view: &ViewInfo) -> Option<El> {
+        let plugin = log_of(view)?;
+        self.sync_keys();
+        let key = reference(plugin.as_deref());
+        if !self.shown.contains_key(&key) {
+            self.shown.insert(
+                key.clone(),
+                Shown {
+                    plugin: plugin.clone(),
+                    lines: Vec::new(),
+                    last: 0,
+                    cleared: false,
+                },
+            );
+            self.fetch();
+            self.publish();
+        }
+        if !self.ticking {
+            self.ticking = true;
+            host::set_timer(TICK_MS, TICK);
+        }
+        let shown = &self.shown[&key];
+        let title = match &plugin {
+            None => "App log".to_owned(),
+            Some(id) => format!("Log · {}", plugin_name(id)),
+        };
+        let about = match &plugin {
+            None => "What the app said: builds, loads, crashes and errors. Each plugin's own log has what it printed.",
+            Some(_) => "What it printed (stdout, stderr, host::log), and the app's lines about it.",
+        };
+        let rows: Vec<String> = shown.lines.iter().map(|l| l.seq.to_string()).collect();
+        let empty = rows.is_empty();
+        Some(
+            div()
+                .size_full()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .px(14.)
+                        .py(10.)
+                        .border_b(1.)
+                        .border_color("border")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .child(text(title).text_sm().medium().truncate())
+                                .child(text(about).text_xs().text_color("text-faint").truncate()),
+                        )
+                        .child(
+                            ghost_button("Copy")
+                                .tooltip(format!("Copy the lines shown ({})", self.keys_hint("log-copy")))
+                                .on_click("log-copy"),
+                        )
+                        .child(
+                            ghost_button("Clear")
+                                .tooltip(format!(
+                                    "Clear this pane; the log keeps its lines ({})",
+                                    self.keys_hint("log-clear")
+                                ))
+                                .on_click("log-clear"),
+                        ),
+                )
+                .child(if empty {
+                    div().flex_1().p(14.).child(
+                        text(match &plugin {
+                            _ if shown.cleared => "Cleared. New lines show here as they come.",
+                            Some(_) => "Nothing yet: it hasn't printed anything, and the app hasn't said anything about it, since the app started.",
+                            None => "Nothing yet.",
+                        })
+                        .text_xs()
+                        .text_color("text-faint"),
+                    )
+                } else {
+                    list(LIST, rows, true).flex_1().min_h_0()
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .px(14.)
+                        .py(8.)
+                        .border_t(1.)
+                        .border_color("border")
+                        .child(Self::disk_bar()),
+                ),
+        )
+    }
+
+    pub fn render_item(&self, view: &ViewInfo, key: &str) -> El {
+        let Some(plugin) = log_of(view) else { return div() };
+        let Some(shown) = self.shown.get(&reference(plugin.as_deref())) else { return div() };
+        let found = key.parse().ok().and_then(|seq: u64| shown.lines.binary_search_by_key(&seq, |l| l.seq).ok());
+        let Some(line) = found.map(|ix| &shown.lines[ix]) else {
+            return div();
+        };
+        let app_line = plugin.is_some() && line.host;
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_row()
+            .gap(10.)
+            .px(14.)
+            .py(1.)
+            .text_xs()
+            .mono()
+            .child(text(clock(line.at_ms)).flex_none().text_color("text-faint"))
+            .when(app_line, |d| d.child(text("app").flex_none().text_color("accent")))
+            .child(
+                sel_text(line.text.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(if app_line { "text-muted" } else { "text" }),
+            )
+    }
+
+    /// "Logs are kept in memory · Write to disk for 30 min / 2 hours", or
+    /// "Writing to <file> until 17:40 · Stop".
+    pub fn disk_bar() -> El {
+        let bar = div().flex_row().items_center().gap(8.).text_xs();
+        match host::log_to_disk() {
+            Some(until) => bar
+                .child(icon("file").size(12.).text_color("warning").flex_none())
+                .child(
+                    text(format!("Writing every log to {} until {}", host::log_file(), hh_mm(until)))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color("text-muted"),
+                )
+                .child(ghost_button("Stop").on_click("log-disk:0")),
+            None => DISK_MINUTES.iter().fold(
+                bar.child(
+                    text("Kept in memory only. Write to disk for")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color("text-faint"),
+                ),
+                |bar, (minutes, label)| bar.child(ghost_button(*label).on_click(format!("log-disk:{minutes}"))),
+            ),
+        }
+    }
+
+    /// Ask every open log for its new lines; keep asking while any is on
+    /// screen.
+    pub fn tick(&mut self) {
+        let views = host::views();
+        let offscreen = host::offscreen();
+        let before = self.shown.len();
+        self.shown
+            .retain(|reference, _| views.iter().any(|v| v.reference == *reference) || offscreen.contains(reference));
+        if self.shown.len() != before {
+            self.publish();
+        }
+        if self.fetch() {
+            host::request_render();
+        }
+        self.ticking = !self.shown.is_empty();
+        if self.ticking {
+            host::set_timer(TICK_MS, TICK);
+        }
+    }
+
+    /// New lines for every open log. Whether any came.
+    fn fetch(&mut self) -> bool {
+        let mut any = false;
+        for shown in self.shown.values_mut() {
+            let new = host::log_lines(shown.plugin.as_deref(), shown.last, KEEP);
+            if let Some(last) = new.last() {
+                shown.last = last.seq;
+                shown.lines.extend(new);
+                let extra = shown.lines.len().saturating_sub(KEEP as usize);
+                shown.lines.drain(..extra);
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn is_timer(token: &str) -> bool {
+        token == TICK
+    }
+
+    /// An action from a log pane (or the disk switch in Settings). Whether
+    /// it was one.
+    pub fn action(&mut self, view: Option<&ViewInfo>, action: &str) -> bool {
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        match name {
+            "log-copy" => {
+                if let Some(shown) = view.and_then(|v| self.shown_for(v)) {
+                    let text: Vec<String> = shown
+                        .lines
+                        .iter()
+                        .map(|l| format!("{}  {}{}", clock(l.at_ms), if shown.plugin.is_some() && l.host { "app: " } else { "" }, l.text))
+                        .collect();
+                    host::copy_to_clipboard(&text.join("\n"));
+                }
+            }
+            "log-clear" => {
+                if let Some(plugin) = view.and_then(log_of)
+                    && let Some(shown) = self.shown.get_mut(&reference(plugin.as_deref()))
+                {
+                    shown.lines.clear();
+                    shown.cleared = true;
+                }
+            }
+            "log-disk" => {
+                let minutes = arg.parse().unwrap_or(0);
+                // Only refused to plugins that aren't built-ins.
+                if let Err(err) = host::set_log_to_disk(minutes) {
+                    host::log(&err);
+                }
+                host::request_render();
+            }
+            "open-log" => {
+                host::close_modal();
+                let plugin = (!arg.is_empty()).then_some(arg);
+                host::open(&reference(plugin), Placement::Auto);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key a log pane took (see [`KEYS`]).
+    pub fn key(&mut self, view: Option<&ViewInfo>, key: &str) {
+        // The keys are the plugin's, so Settings › Plugins gets them too: only
+        // a Log pane acts on them.
+        if view.and_then(log_of).is_none() {
+            return;
+        }
+        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+            return;
+        };
+        match *name {
+            "log-disk" => {
+                let minutes = if host::log_to_disk().is_some() { 0 } else { DISK_MINUTES[0].0 };
+                self.action(view, &format!("log-disk:{minutes}"));
+            }
+            other => {
+                self.action(view, other);
+            }
+        }
+    }
+
+    pub fn keybindings_changed(&mut self) {
+        self.keys = None;
+    }
+
+    fn shown_for(&self, view: &ViewInfo) -> Option<&Shown> {
+        let plugin = log_of(view)?;
+        self.shown.get(&reference(plugin.as_deref()))
+    }
+
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    fn keys_hint(&self, name: &str) -> String {
+        self.keys_of(name).first().map_or_else(String::new, |k| util::pretty_keys(k))
+    }
+
+    fn sync_keys(&mut self) {
+        if self.keys.is_none() {
+            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            self.keys = Some(keys);
+        }
+    }
+
+    /// The app log, always; and each plugin log that's open, so its pane
+    /// has a title.
+    pub fn publish(&mut self) {
+        let mut open: Vec<String> = self.shown.values().filter_map(|s| s.plugin.clone()).collect();
+        open.sort();
+        if self.published.as_ref() == Some(&open) {
+            return;
+        }
+        let app = CatalogEntry {
+            reference: reference(None),
+            title: "App log".into(),
+            icon: Some("list".into()),
+            detail: Some("What the app said: builds, loads, crashes, errors".into()),
+            busy: false,
+            status: None,
+        };
+        let entries: Vec<CatalogEntry> = std::iter::once(app)
+            .chain(open.iter().map(|id| CatalogEntry {
+                reference: reference(Some(id)),
+                title: format!("Log · {}", plugin_name(id)),
+                icon: Some("list".into()),
+                detail: Some(id.clone()),
+                busy: false,
+                status: None,
+            }))
+            .collect();
+        host::publish_catalog(&entries);
+        self.published = Some(open);
+    }
+}
+
+fn plugin_name(id: &str) -> String {
+    host::plugins()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map_or_else(|| id.to_owned(), |p| p.name)
+}
+
+/// "17:03:01.123", local time.
+fn clock(at_ms: u64) -> String {
+    let local = i64::try_from(at_ms / 1000).unwrap_or(0) + i64::from(host::utc_offset());
+    let secs = local.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}.{:03}", secs / 3600, secs / 60 % 60, secs % 60, at_ms % 1000)
+}
+
+/// "17:40", local time.
+fn hh_mm(at_ms: u64) -> String {
+    clock(at_ms).chars().take(5).collect()
+}

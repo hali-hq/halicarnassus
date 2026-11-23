@@ -62,7 +62,7 @@ impl ModelCatalog {
             .map_err(anyhow::Error::from)
             .and_then(|bytes| store::write_atomic(&Self::file(), &bytes));
         if let Err(err) = saved {
-            eprintln!("[models] couldn't save the model list: {err:#}");
+            log!("[models] couldn't save the model list: {err:#}");
         }
         cx.set_global(catalog);
     }
@@ -73,7 +73,7 @@ impl ModelCatalog {
         match serde_json::from_slice::<ModelCatalog>(&bytes) {
             Ok(catalog) if !catalog.models.is_empty() => cx.set_global(catalog),
             Ok(_) => {}
-            Err(err) => eprintln!("[models] ignoring an unreadable models.json: {err}"),
+            Err(err) => log!("[models] ignoring an unreadable models.json: {err}"),
         }
     }
 }
@@ -916,7 +916,7 @@ impl Thread {
         if self.session.is_none() || !self.is_idle(now) || now.saturating_sub(self.active_at) < timeout {
             return false;
         }
-        eprintln!(
+        log!(
             "[thread {}] ending its session, idle for {} min",
             self.id,
             now.saturating_sub(self.active_at) / 60
@@ -1012,7 +1012,7 @@ impl Thread {
                         cx.notify();
                     }
                     Ok(_) => {}
-                    Err(err) => eprintln!("thread title: {err:#}"),
+                    Err(err) => log!("thread title: {err:#}"),
                 }
                 // After the title: Haiku's, or the user's if they renamed it
                 // meanwhile. Still the placeholder (no title came): after the
@@ -1457,7 +1457,7 @@ impl Thread {
             if let Some(o) = self.outbox.iter().find(|o| o.id == id)
                 && wire_text(&o.text, &o.envelope).trim() != text.trim()
             {
-                eprintln!("[thread {}] echo doesn't match the oldest steered message", self.id);
+                log!("[thread {}] echo doesn't match the oldest steered message", self.id);
             }
             self.deliver(id);
         }
@@ -1804,7 +1804,7 @@ impl Thread {
             // it over if that isn't the current one. If no folder has it,
             // `--resume` reports that itself.
             match config_dir::prepare_resume(session_id, self.claude_config_dir.as_deref(), &claude_dir) {
-                Ok(config_dir::Resume::CopiedFrom(from)) => eprintln!(
+                Ok(config_dir::Resume::CopiedFrom(from)) => log!(
                     "[thread {}] copied session {session_id} from {} to {}",
                     self.id,
                     from.display(),
@@ -1979,7 +1979,7 @@ impl Thread {
             (Some(session), _) => Handoff::Claude(session),
             (None, Some(plugin)) => Handoff::Plugin(plugin),
             (None, None) => {
-                eprintln!("[thread {}] the handoff had no session to take over", self.id);
+                log!("[thread {}] the handoff had no session to take over", self.id);
                 return;
             }
         };

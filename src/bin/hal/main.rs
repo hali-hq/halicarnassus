@@ -47,6 +47,9 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    if is_follow_log(&args) {
+        return follow_log(&args);
+    }
     match ask(&args) {
         Ok((true, output)) => {
             if !output.is_empty() {
@@ -77,6 +80,69 @@ pub fn ask(args: &[String]) -> Result<(bool, String), String> {
 /// rules for `hal` commands (it refuses what they deny).
 pub fn ask_as_tool(args: &[String]) -> Result<(bool, String), String> {
     ask_at(&socket(), args, true)
+}
+
+/// How often `hal log --follow` asks for new lines.
+const FOLLOW_EVERY: Duration = Duration::from_millis(500);
+
+/// `hal log … --follow` (or `-f`), before any `--`.
+fn is_follow_log(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a == "log")
+        && args.iter().take_while(|a| *a != "--").any(|a| a == "--follow" || a == "-f")
+}
+
+/// `hal log [id] --follow`: print the log, then what's new twice a second,
+/// until stopped. The app answers `--cursor` requests with the newest line's
+/// number last (`#cursor <seq>`), and `--after <seq>` with what came since.
+/// Across a restart in place it carries on where it was: the app hands its
+/// log over, numbers and all.
+fn follow_log(args: &[String]) -> ExitCode {
+    let mut base = Vec::new();
+    let mut first = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--follow" | "-f" => {}
+            // How many to start with; after that, everything new.
+            "-n" | "--lines" => first.extend([word.clone(), words.next().cloned().unwrap_or_default()]),
+            _ => base.push(word.clone()),
+        }
+    }
+    let mut request: Vec<String> = base.iter().chain(&first).cloned().chain(["--cursor".to_owned()]).collect();
+    let mut reached = false;
+    let mut lost: Option<Instant> = None;
+    let mut out = std::io::stdout();
+    loop {
+        match ask(&request) {
+            Ok((true, output)) => {
+                reached = true;
+                lost = None;
+                let (lines, cursor) = match output.rsplit_once("#cursor ") {
+                    Some((lines, cursor)) => (lines.trim_end(), cursor.trim()),
+                    None => (output.as_str(), "0"),
+                };
+                if !lines.is_empty() && writeln!(out, "{lines}").and_then(|()| out.flush()).is_err() {
+                    // Whatever read it has gone (`| head`).
+                    return ExitCode::SUCCESS;
+                }
+                request.clone_from(&base);
+                request.extend(["--after", cursor, "--cursor", "-n", "1000000"].map(str::to_owned));
+            }
+            Ok((false, output)) => {
+                eprintln!("{output}");
+                return ExitCode::FAILURE;
+            }
+            Err(why) => {
+                // Gone mid-follow (a restart in place): try again for a while.
+                let since = *lost.get_or_insert_with(Instant::now);
+                if !reached || since.elapsed() > RECONNECT_FOR {
+                    eprintln!("{why}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        std::thread::sleep(FOLLOW_EVERY);
+    }
 }
 
 /// The socket of the app to talk to.

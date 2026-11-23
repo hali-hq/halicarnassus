@@ -83,6 +83,9 @@ pub struct Handoff {
     /// When the old build called `exec` (unix ms), to log how long the window was gone.
     #[serde(default)]
     exec_at_ms: u64,
+    /// The app's and plugins' logs. Older builds didn't hand them over.
+    #[serde(default)]
+    log: crate::log::LogHandoff,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -127,7 +130,7 @@ pub fn curtain(ready: bool) -> bool {
     ARRIVING.store(false, Ordering::Relaxed);
     let exec_at = take(|h| h.exec_at_ms).unwrap_or(0);
     if exec_at > 0 {
-        eprintln!("[handoff] back after {} ms", now_ms().saturating_sub(exec_at));
+        log!("[handoff] back after {} ms", now_ms().saturating_sub(exec_at));
     }
     false
 }
@@ -143,7 +146,7 @@ pub fn mark(step: &str) {
         .as_ref()
         .map_or(0, |h| h.exec_at_ms);
     if exec_at > 0 {
-        eprintln!("[handoff] {step} at +{} ms", now_ms().saturating_sub(exec_at));
+        log!("[handoff] {step} at +{} ms", now_ms().saturating_sub(exec_at));
     }
 }
 
@@ -177,9 +180,11 @@ pub fn take_from_env() {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     match serde_json::from_str::<Handoff>(&text) {
-        Ok(handoff) if handoff.version == VERSION => {
+        Ok(mut handoff) if handoff.version == VERSION => {
+            // First, so what this build logs goes after what the last one did.
+            crate::log::import(std::mem::take(&mut handoff.log));
             ARRIVING.store(true, Ordering::Relaxed);
-            eprintln!(
+            log!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
                 handoff.processes.len()
@@ -187,7 +192,7 @@ pub fn take_from_env() {
             *RECEIVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handoff);
         }
         _ => {
-            eprintln!("[handoff] couldn't read {}; ending the processes it lists", path.display());
+            log!("[handoff] couldn't read {}; ending the processes it lists", path.display());
             kill_listed(&text);
         }
     }
@@ -242,7 +247,7 @@ pub fn take_thread(id: &str) -> Option<ThreadHandoff> {
 pub fn discard_unclaimed_threads() {
     let Some(threads) = take(|h| std::mem::take(&mut h.threads)) else { return };
     for thread in threads {
-        eprintln!("[handoff] no transcript for thread {}; ending its process", thread.id);
+        log!("[handoff] no transcript for thread {}; ending its process", thread.id);
         // A plugin's session ends when the plugin is told it's done; nothing
         // here holds it.
         if let Some(session) = &thread.session {
@@ -320,7 +325,7 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
                 break;
             }
             if Instant::now() > deadline {
-                eprintln!("[handoff] output didn't settle in time; not restarting");
+                log!("[handoff] output didn't settle in time; not restarting");
                 cx.update(resume_all);
                 return;
             }
@@ -341,7 +346,7 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
         cx.background_executor().timer(Duration::from_millis(60)).await;
         cx.update(|cx| {
             if let Err(err) = hand_over_and_exec(&exe, focus, cx) {
-                eprintln!("[handoff] restart failed: {err}");
+                log!("[handoff] restart failed: {err}");
                 LEAVING.store(false, Ordering::Relaxed);
                 cx.refresh_windows();
                 resume_all(cx);
@@ -428,12 +433,13 @@ fn hand_over_and_exec(
         focus,
         window,
         exec_at_ms: now_ms(),
+        log: crate::log::export(),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;
     std::fs::write(&path, json).map_err(|err| format!("Can't write {}: {err}", path.display()))?;
 
-    eprintln!(
+    log!(
         "[handoff] restarting in place: {} conversation(s), {} process(es), {} input(s) with text",
         handoff.threads.len(),
         handoff.processes.len(),

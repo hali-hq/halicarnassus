@@ -3,6 +3,8 @@
 //! create new ones from an idea, and arrange the window: pick a layout and
 //! open any panel in a pane.
 
+mod log;
+
 use hal_sdk::*;
 
 const NAME_INPUT: &str = "new-plugin-name";
@@ -23,17 +25,20 @@ struct Manager {
     idea: String,
     /// The Plugins section view that last took Settings' `setting` prop.
     took_prop: Option<u64>,
+    /// The Log panes.
+    logs: log::Logs,
 }
 persist!(Manager { creating, name, idea });
 
 impl Plugin for Manager {
     fn manifest(&self) -> Manifest {
-        manifest("hal.plugins", "Plugins")
+        let mut m = manifest(log::ID, "Plugins")
             .description("Manage, customize and create plugins; arrange the window")
             .settings("plugins", "Plugins", "puzzle")
             .setting("installed", "Installed plugins", "customize reload load changes publish live reload turn off disable reset update merge")
             .setting("new", "New plugin", "create build idea scaffold")
             .setting("toolchain", "Plugin toolchain", "rust wasm install remove compiler")
+            .setting("logs", "Logs", "log app log debug output print stderr stdout disk file")
             .settings("layout", "Layout", "layout")
             .setting("layout", "Window layout", "tiling switch")
             // Drawn by hal.layouts' panel, mounted in this section with tiling on.
@@ -41,13 +46,21 @@ impl Plugin for Manager {
             .setting("panels", "Panels", "open in a pane sidebar terminal files")
             .command("open", "Plugins…", None)
             .command("new", "New plugin…", None)
-            .build()
+            .command("log", "App log", None)
+            .panel(log::PANEL, "Log")
+            .viewer(log::ID, log::PANEL);
+        for (name, title, defaults) in log::KEYS {
+            m = m.key(name, title, defaults);
+        }
+        m.build()
     }
 
     fn init(&mut self, previous: Option<String>) {
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
+        // The app log, for pickers and ⌘K.
+        self.logs.publish();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -55,6 +68,9 @@ impl Plugin for Manager {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if let Some(log) = self.logs.render(view) {
+            return log;
+        }
         let hl = highlighted_setting(view);
         // Search opened Plugins at "New plugin" (or the list): show it, once
         // per view so "All plugins" still works.
@@ -69,14 +85,35 @@ impl Plugin for Manager {
         let body = match view.surface.as_str() {
             "layout" => self.layout_tab(hl.as_deref()),
             _ if self.creating => self.create_tab(),
-            _ => self.plugins_tab(),
+            _ => self.plugins_tab(hl.as_deref()),
         };
         div().size_full().scroll_y().p(18.).child(body)
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn render_item(&mut self, view: &ViewInfo, _list: &str, key: &str) -> El {
+        self.logs.render_item(view, key)
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::KeybindingsChanged = event {
+            self.logs.keybindings_changed();
+            host::request_render();
+        }
+    }
+
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
+            UiEvent::Action(a) if self.logs.action(view, &a) => return,
             UiEvent::Action(a) => a,
+            UiEvent::Timer(t) if log::Logs::is_timer(&t) => {
+                self.logs.tick();
+                return;
+            }
+            // A key a Log pane asked for, while it has the keyboard.
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => {
+                self.logs.key(view, &key);
+                return;
+            }
             UiEvent::Command(c) => match c.as_str() {
                 "open" => {
                     self.creating = false;
@@ -87,6 +124,10 @@ impl Plugin for Manager {
                     self.creating = true;
                     open_settings(Some(PLUGINS));
                     host::set_timer(30, "focus-name");
+                    return;
+                }
+                "log" => {
+                    self.logs.action(view, "open-log");
                     return;
                 }
                 _ => return,
@@ -177,7 +218,7 @@ impl Manager {
         host::close_modal();
     }
 
-    fn plugins_tab(&self) -> El {
+    fn plugins_tab(&self, hl: Option<&str>) -> El {
         let mut statuses = host::plugins();
         let sources = host::plugin_sources();
         let has_unpublished = |id: &str| sources.iter().any(|s| s.id == id && s.unpublished);
@@ -208,7 +249,8 @@ impl Manager {
                     )
                     .child(primary_button("New plugin").flex_none().on_click("new-plugin")),
             )
-            .child(toolchain_card(true));
+            .child(toolchain_card(true))
+            .child(self.logs_card(hl == Some("logs")));
         // Built-ins share a source tree, so one banner covers them.
         let mut warnings: Vec<String> = Vec::new();
         for warning in statuses.iter().filter_map(|p| p.build.as_ref().and_then(off_main_warning)) {
@@ -305,6 +347,11 @@ impl Manager {
                                 )
                             })
                             .child(
+                                icon_button("list")
+                                    .tooltip("Log: what it printed, and the app's lines about it")
+                                    .on_click(action("open-log", &p.id)),
+                            )
+                            .child(
                                 icon_button("refresh")
                                     .tooltip("Rebuild and reload")
                                     .on_click(action("reload", &p.id)),
@@ -376,6 +423,38 @@ impl Manager {
             );
         }
         col
+    }
+
+    /// Where the logs are: the app's, each plugin's (its card's Log button),
+    /// and the switch for writing them to disk.
+    fn logs_card(&self, highlighted: bool) -> El {
+        div()
+            .p(12.)
+            .rounded(10.)
+            .bg("surface")
+            .border_1()
+            .border_color(if highlighted { "accent" } else { "border" })
+            .flex_col()
+            .gap(6.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("list").size(14.).text_color("text-faint").flex_none())
+                    .child(text("Logs").text_sm().medium().flex_1())
+                    .child(ghost_button("App log").on_click("open-log")),
+            )
+            .child(
+                text(
+                    "The app's log has what it said about builds, loads, crashes and errors. Each \
+                     plugin's Log button shows what it printed, with the app's lines about it. \
+                     Claude reads them with `hal log`.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(log::Logs::disk_bar())
     }
 
     fn layout_tab(&self, hl: Option<&str>) -> El {

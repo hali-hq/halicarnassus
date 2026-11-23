@@ -49,6 +49,10 @@ libc = "0.2"
 # The plugin runtime: every panel of the UI is a WebAssembly component.
 wasmtime = { version = "51", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "component-model", "parallel-compilation", "addr2line", "demangle", "backtrace"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+# What a plugin prints goes to its log: the stream traits wasmtime-wasi takes
+# (already in the tree through it; no extra features).
+bytes = "1"
+tokio = { version = "1", default-features = false }
 # Keybindings that carry data (plugin command ids).
 schemars = "1"
 diffy = "0.4"

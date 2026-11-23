@@ -1565,6 +1565,7 @@ interface host {
         notification-spec, notification,
     };
 
+    /// A line in your log, as if printed (see `log-lines`).
     log: func(message: string);
 
     // ---- Reading app state (always current) ----------------------------------
@@ -2458,6 +2459,37 @@ interface host {
     webview-download-reveal: func(id: u32);
     /// Take download `id` off the list (cancelling it if it's running).
     webview-download-forget: func(id: u32);
+
+    /// A line of a log (see `log-lines`).
+    record log-line {
+        /// Grows by one per line, across every log: ask for what came after
+        /// the last one you have.
+        seq: u64,
+        /// When, in Unix milliseconds.
+        at-ms: u64,
+        /// The app said it (in a plugin's log: about that plugin), rather
+        /// than the plugin printing it.
+        host: bool,
+        /// Can hold several lines (a compiler error).
+        text: string,
+    }
+
+    /// A log's last `limit` lines after line `after` (0: from the start),
+    /// oldest first. `plugin` none: the app's log, what it said about builds,
+    /// loads, crashes and errors. A plugin's id: what that plugin printed
+    /// (stdout, stderr, `log`) and the app's lines about it. Logs are kept in
+    /// memory while the app runs (the last 2000 lines of the app's, 1000 of
+    /// each plugin's); `hal log` prints the same.
+    log-lines: func(plugin: option<string>, after: u64, limit: u32) -> list<log-line>;
+    /// Until when every log is also being written to `log-file` (Unix ms),
+    /// if it is.
+    log-to-disk: func() -> option<u64>;
+    /// Where the logs are written while `log-to-disk` is on.
+    log-file: func() -> string;
+    /// Write every log to `log-file` for the next `minutes` (at most 480),
+    /// or stop now (0). It turns itself off when the time is up. Built-in
+    /// plugins only, for a switch the user flipped; others get an error.
+    set-log-to-disk: func(minutes: u32) -> result<_, string>;
 }
 
 world plugin {

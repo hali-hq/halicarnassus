@@ -210,7 +210,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Interrupt => cx.update(|cx| with_active(cx, |t, cx| t.interrupt(cx))),
         Step::Restart => cx.update(|cx| {
             if let Err(err) = crate::handoff::restart(cx) {
-                eprintln!("[dev] restart: {err}");
+                log!("[dev] restart: {err}");
             }
         }),
         Step::Exit => cx.update(|cx| cx.quit()),
@@ -228,7 +228,7 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
             let parsed = gpui::Keystroke::parse(name).map_err(|e| e.to_string());
             match parsed {
                 Ok(k) => out.push(k),
-                Err(err) => eprintln!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),
+                Err(err) => log!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),
             }
             continue;
         }
@@ -244,8 +244,8 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
 
 fn screenshot(window: WindowHandle<Root>, path: &str, cx: &mut AsyncApp) {
     match capture(window.into(), std::path::Path::new(path), 0, cx) {
-        Ok(()) => eprintln!("[dev] saved screenshot {path}"),
-        Err(err) => eprintln!("[dev] screenshot {path}: {err}"),
+        Ok(()) => log!("[dev] saved screenshot {path}"),
+        Err(err) => log!("[dev] screenshot {path}: {err}"),
     }
 }
 

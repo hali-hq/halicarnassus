@@ -95,7 +95,7 @@ pub(super) fn fail(output: impl Into<String>) -> Reply {
 pub fn start(cx: &mut App) {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
-        eprintln!(
+        log!(
             "[hal] another Halicarnassus is answering on {}",
             path.display()
         );
@@ -108,7 +108,7 @@ pub fn start(cx: &mut App) {
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("[hal] couldn't listen on {}: {err}", path.display());
+            log!("[hal] couldn't listen on {}: {err}", path.display());
             return;
         }
     };
@@ -281,6 +281,14 @@ hal: drive the running Halicarnassus app.
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
+  hal log [id] [-n <lines>]         the app's log: what it said about builds, loads, crashes and
+                                    errors (last 100 lines). With a plugin id: what that plugin
+                                    printed (stdout, stderr, host::log), and the app's lines about
+                                    it marked `app:`. Kept in memory while the app runs
+  hal log [id] --follow             keep printing new lines as they come, until stopped (a
+                                    terminal only: in the hal tool, run `hal log` again)
+  hal log --disk [minutes|off]      also write every log to a file for that long (default 30, at
+                                    most 480), once the user allows it in the window; off: stop
   hal notify <title…> [--body <text>] [--level info|success|warning|error] [--open <ref>]
              [--key <key>] [--kind <kind>] [--sticky]
                                     tell the user something: a toast in the window's corner. A
@@ -328,6 +336,8 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
         "browser" => &["--page"],
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
+        // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
+        "log" => &["--follow", "--lines", "--disk", "--after", "--cursor"],
         _ => &[],
     }
 }
@@ -564,6 +574,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        (Some("log"), _) => super::cli_log::run(&args[1..], &usage(HELP, "hal log").unwrap_or_default(), cx).await,
         (Some("notify"), _) => match notify_spec(&args[1..]) {
             Ok(spec) => cx.update(|cx| match super::notifications::notify_from_hal(spec, cx) {
                 Ok(id) => ok(format!("Sent notification {id}.")),
@@ -1079,6 +1090,9 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     }
     if let Some(err) = &p.error {
         out.push_str(&format!("  error:\n{err}\n"));
+    }
+    if let Some(tail) = super::cli_log::tail(&p.id, 8) {
+        out.push_str(&format!("  log (the last lines; `hal log {}` for more):\n{tail}\n", p.id));
     }
     ok(out)
 }

@@ -383,7 +383,7 @@ impl Registry {
                     proc.shared.poke();
                     procs.insert(key, Arc::new(proc));
                 }
-                Err(err) => eprintln!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
+                Err(err) => log!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
             }
         }
     }

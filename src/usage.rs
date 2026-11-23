@@ -95,7 +95,7 @@ pub fn latest() -> Arc<Sample> {
         std::thread::Builder::new()
             .name("usage-sampler".into())
             .spawn(run_sampler)
-            .inspect_err(|err| eprintln!("[usage] can't start the sampler: {err}"))
+            .inspect_err(|err| log!("[usage] can't start the sampler: {err}"))
             .ok()
             .map(|handle| handle.thread().clone())
     });

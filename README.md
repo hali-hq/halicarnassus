@@ -164,6 +164,8 @@ hal screenshot <file.png>          capture the window (macOS asks for Screen Rec
 hal merge <id>                     hand a pending update to a new Claude thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
 hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
+hal log [id] [-n …] [--follow]     the app's log, or a plugin's: what it printed and what the app said about it
+hal log --disk [minutes|off]       also write every log to a file for a while (the user approves it in the window)
 hal notify <title> [--body …] [--level …] [--open <ref>]  a toast in the window's corner
 hal notifications [click|dismiss <id>]  the notifications not yet dismissed
 hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files)
@@ -266,6 +268,17 @@ runtime (`themes`).
   `$CLAUDE_CONFIG_DIR` is used, else `~/.claude`. Threads survive a switch: each one records the
   folder its session ran in, and when it resumes under another, the session (transcript,
   subagents, file history) is copied over. The old folder keeps its copy.
+- **Logs**: what each plugin prints (stdout, stderr, `host::log`) goes to its log, with the app's
+  lines about it (builds and compiler errors, loads, crashes, refused calls); the app's own lines
+  (everything it used to print to stderr) make the app log. They're kept in memory while the app
+  runs (2000 lines of the app's, 1000 of each plugin's, carried over a restart in place), so
+  Claude can read them with `hal log [id]` even when the app was opened from Finder. Settings ›
+  Plugins shows them: **App log**, and a **Log** button on each plugin's card, in a pane that
+  follows new lines (c copies, x clears the pane). Nothing is written to disk unless asked for:
+  **Write them to disk** there, or `hal log --disk [minutes]` once you allow it on the card it
+  puts up, writes every log to `~/Library/Logs/Halicarnassus/app.log` (`logs/` in the data folder
+  for an instance with `HAL_DATA_DIR`) for 30 minutes or so, at most 8 hours, then stops by itself;
+  the file is kept under about 40 MB.
 - Panics are logged to `~/Library/Logs/Halicarnassus/panic.log`
 
 ## Requirements
@@ -304,10 +317,12 @@ src/
   thread.rs            conversation model: transcript items, streaming, permissions
   claude/              stream-json protocol and the CLI child process
   store.rs, project.rs, attachments.rs
+  log.rs               the app's and plugins' logs (`hal log`), in memory; to disk only when allowed
   textfiles.rs         files plugins open: background line index, reads by line range, search, follows growth
   highlight.rs         syntax highlighting (syntect grammars) for file views and code blocks
   plugins/
     runtime.rs         wasmtime, WIT bindings, time-limited calls
+    output.rs          a plugin's stdout and stderr, on their way to its log
     host_api.rs        the functions plugins import
     registry.rs        loaded plugins, events, effects, keybindings, theme
     manager.rs         discover · build · watch · hot-swap · customize · create
@@ -321,6 +336,7 @@ src/
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load
     cli.rs             the socket `hal` talks to, and its commands
+    cli_log.rs         `hal log`
   bin/hal/             the `hal` CLI (a thin client of cli.rs; also the sessions' hooks)
   locations.rs         data folder and socket path (shared with bin/hal/)
   ui/                  primitives: text_input, markdown, selection, icons, theme,

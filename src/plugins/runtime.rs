@@ -15,7 +15,9 @@ use wasmtime::{
     Config, Engine, ResourceLimiter, Store,
     component::{Component, HasSelf, Linker, ResourceTable},
 };
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use super::output::Output;
 
 pub mod wit {
     wasmtime::component::bindgen!({
@@ -236,7 +238,8 @@ pub struct HostState {
     pub plugin_name: String,
     wasi: WasiCtx,
     table: ResourceTable,
-    stderr: MemoryOutputPipe,
+    /// Its stdout and stderr, on their way to its log.
+    pub(super) output: Output,
     app: AppPtr,
     pub effects: Vec<Effect>,
     pub kv: BTreeMap<String, String>,
@@ -373,8 +376,8 @@ impl Runtime {
         kv: BTreeMap<String, String>,
         cx: &mut App,
     ) -> Result<(Instance, t::Manifest)> {
-        let stderr = MemoryOutputPipe::new(64 * 1024);
-        let wasi = WasiCtxBuilder::new().stderr(stderr.clone()).build();
+        let output = Output::default();
+        let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
         let mut store = Store::new(
             &self.engine,
             HostState {
@@ -382,7 +385,7 @@ impl Runtime {
                 plugin_name: String::new(),
                 wasi,
                 table: ResourceTable::new(),
-                stderr,
+                output,
                 app: AppPtr(std::ptr::null_mut()),
                 effects: Vec::new(),
                 kv,
@@ -408,6 +411,8 @@ impl Runtime {
         instance.store.data_mut().plugin_id = manifest.id.clone();
         instance.store.data_mut().plugin_name = manifest.name.clone();
         instance.store.data_mut().capabilities = manifest.capabilities.clone();
+        // What it printed before it said who it is.
+        instance.flush_output(false);
         Ok((instance, manifest))
     }
 }
@@ -467,35 +472,48 @@ impl Instance {
         state.app = AppPtr(std::ptr::null_mut());
         state.usage.cpu += started.elapsed();
         state.usage.calls += 1;
-        result.map_err(|err| {
-            let message = describe_trap(&err, &self.store.data().stderr);
-            self.poisoned = Some(message.clone());
-            message
-        })
+        match result {
+            Ok(value) => {
+                self.flush_output(false);
+                Ok(value)
+            }
+            Err(err) => {
+                let trap = describe_trap(&err);
+                let printed = self.store.data().output.crash_tail();
+                self.flush_output(true);
+                let id = &self.store.data().plugin_id;
+                if !id.is_empty() {
+                    plugin_log!(id, "[plugins] {id} crashed: {trap}");
+                }
+                let message = match printed.trim() {
+                    "" => format!("The plugin crashed: {trap}"),
+                    printed => format!("The plugin crashed: {trap}\n{printed}"),
+                };
+                self.poisoned = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Move what the plugin printed to its log: the finished lines, or
+    /// everything (`all`). Kept until it has said its id (in `manifest`).
+    fn flush_output(&mut self, all: bool) {
+        let state = self.store.data();
+        if state.plugin_id.is_empty() {
+            return;
+        }
+        let lines = state.output.take_lines(all);
+        if !lines.is_empty() {
+            crate::log::printed(&state.plugin_id, lines);
+        }
     }
 }
 
-/// A readable account of why a call failed: the panic message the guest
-/// printed (if any), else the trap.
-fn describe_trap(err: &wasmtime::Error, stderr: &MemoryOutputPipe) -> String {
-    let output = String::from_utf8_lossy(&stderr.contents()).into_owned();
-    let panic = output
-        .lines()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let trap = match err.downcast_ref::<wasmtime::Trap>() {
+/// Why a call failed, readably.
+fn describe_trap(err: &wasmtime::Error) -> String {
+    match err.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => "it took too long (over 1.5s) and was stopped".to_owned(),
         Some(trap) => format!("{trap}"),
         None => format!("{err:#}"),
-    };
-    if panic.trim().is_empty() {
-        format!("The plugin crashed: {trap}")
-    } else {
-        format!("The plugin crashed: {trap}\n{}", panic.trim())
     }
 }

@@ -51,7 +51,7 @@ pub fn write(cx: &App) {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, contents));
         if let Err(err) = written {
-            eprintln!("[skill] couldn't write {}: {err}", path.display());
+            log!("[skill] couldn't write {}: {err}", path.display());
         }
     }
     write_plugin_skills(&dir, cx);
@@ -75,7 +75,7 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
                 .collect();
             if name.is_empty() || name == "ui-plugins" || wanted.iter().any(|(n, _)| *n == name) {
-                eprintln!("[skill] {}: skipping skill {:?} (empty or taken)", manifest.id, skill.name);
+                plugin_log!(manifest.id, "[skill] {}: skipping skill {:?} (empty or taken)", manifest.id, skill.name);
                 continue;
             }
             let scope = root.as_ref().map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
@@ -104,7 +104,7 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
             .and_then(|()| std::fs::write(folder.join(FROM_PLUGIN), ""))
             .and_then(|()| std::fs::write(&path, markdown));
         if let Err(err) = written {
-            eprintln!("[skill] couldn't write {}: {err}", path.display());
+            log!("[skill] couldn't write {}: {err}", path.display());
         }
     }
     let Ok(entries) = std::fs::read_dir(&skills_dir) else { return };
@@ -315,6 +315,12 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   waits. Prints compiler errors and exits non-zero if it fails (the previous version keeps
   running). Run it after every round of edits, and fix what it reports: until it succeeds,
   the user's window doesn't have your changes.
+- `hal log <id>` prints a plugin's log: what it printed (stdout, stderr, `host::log`) and
+  the app's lines about it, marked `app:` (its builds and compiler errors, loads, crashes,
+  rejected calls). `hal log` alone is the app's own log. Last 100 lines, `-n <lines>` for
+  more; `hal status <id>` ends with the last few. Kept in memory while the app runs.
+  `hal log --disk [minutes]` also writes every log to a file for a while, once the user
+  allows it in the window; ask for it only when the user wants a log that outlives the app.
 - `hal layout <layout>` switches layout (tiling is the built-in one).
 - `hal open <ref> [--beside|--replace|--tab]` shows something: `thread:<id>`, `file:<path>`,
   `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane; `--tab` adds
@@ -705,10 +711,11 @@ Rules:
   app you're running in. A separate test instance you started yourself (above) is the
   exception.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.
-- There's no log to read. Whatever a plugin prints to stderr is kept only for the report of
-  a crash (`hal status <id>` shows it). To see what a plugin is doing, show it on screen and
-  read it with `hal ui <id> --text`, or answer a `call` method (`hal call <id> debug`) with
-  its state.
+- To see what a plugin is doing, print it: `eprintln!` (or `host::log`) lines go to its log,
+  and `hal log <id>` reads them. So the loop is: edit, `hal build <id>`, do the thing (in the
+  window, or with `hal click`, `hal keys`, `hal call`), then `hal log <id>`. Take debugging
+  prints out again before you finish. For state rather than events, show it on screen and
+  read it with `hal ui <id> --text`, or answer a `call` method (`hal call <id> debug`).
 
 Building by hand, if `hal` isn't available (it compiles but doesn't load: the build runs once
 the user clicks Load changes in Settings › Plugins, or at the next launch):

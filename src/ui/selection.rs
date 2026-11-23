@@ -382,7 +382,7 @@ fn paint_icons(layout: &TextLayout, icons: &[InlineIcon], window: &mut Window, c
         if let Err(err) =
             window.paint_svg(bounds, icon.path.clone(), None, TransformationMatrix::unit(), icon.color, cx)
         {
-            eprintln!("[markdown] icon {}: {err}", icon.path);
+            log!("[markdown] icon {}: {err}", icon.path);
         }
     }
 }
