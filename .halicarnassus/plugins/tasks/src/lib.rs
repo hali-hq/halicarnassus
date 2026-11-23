@@ -818,6 +818,8 @@ impl Tasks {
                 }
             }
             "filter" => host::focus_input(FILTER),
+            // View keys come before Esc closing a popup: close ours first.
+            "clear-filter" if self.sort_menu => self.sort_menu = false,
             "clear-filter" => {
                 self.filter.clear();
                 self.selected = 0;

@@ -572,7 +572,11 @@ impl Sidebar {
             return;
         };
         if name == "leave" {
-            return leave();
+            // View keys come before Esc closing a popup: close ours first.
+            if self.menu.take().is_none() {
+                leave();
+            }
+            return;
         }
         let rows: Vec<&Entry> = self.entries.iter().map(|(e, _)| e).collect();
         let at = self.cursor.as_ref().and_then(|c| rows.iter().position(|e| *e == c));
