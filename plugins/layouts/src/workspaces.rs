@@ -373,10 +373,11 @@ impl Workspaces {
             for pane in ws.tiling.panes() {
                 let arrow = if target == Some(pane.id) { '→' } else { ' ' };
                 let slot = format!("pane-{}", pane.id);
-                for (t, show) in pane.tab_shows().into_iter().enumerate() {
+                for (t, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
                     let lead = if t == 0 { format!("   {arrow} {slot}") } else { " ".repeat(5 + slot.len()) };
                     let behind = if t == pane.current_tab() { "" } else { "  (a tab behind)" };
-                    out.push(format!("{lead}  {}{behind}", shown_as(&catalog, show)));
+                    let named = name.map(|n| format!("  (tab named “{n}”)")).unwrap_or_default();
+                    out.push(format!("{lead}  {}{named}{behind}", shown_as(&catalog, show)));
                 }
             }
         }
@@ -549,7 +550,7 @@ impl Workspaces {
     /// what its focused pane shows.
     fn title(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> String {
         self.label(ix, projects)
-            .unwrap_or_else(|| crate::tiling::title_of(catalog, self.list[ix].tiling.command_reference()))
+            .unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
     }
 
     /// Workspace `ix`'s name, else its project's: what `--workspace <name>`
@@ -636,12 +637,9 @@ impl Workspaces {
         let ws = &self.list[ix];
         let active = ix == self.active;
         let title = self.title(ix, catalog, projects);
-        // Background tabs say what's going on in them.
-        let badge = if active {
-            None
-        } else {
-            self.badge(ix, catalog)
-        };
+        // What's going on in it, on the active tab too, so a tab doesn't
+        // change width as it's picked.
+        let badge = self.badge(ix, catalog);
         let digit = (ix < 9).then(|| format!("⌘{}", ix + 1));
         div()
             .relative()

@@ -235,6 +235,16 @@ impl Tiling {
         self.root.pane(self.command_pane()).map_or("", |p| p.show.as_str())
     }
 
+    /// What the pane the commands act on is called: the name the user gave
+    /// its tab, else what it shows (a workspace without a name of its own
+    /// goes by it).
+    pub fn command_title(&self, catalog: &[CatalogItem]) -> String {
+        match self.root.pane(self.command_pane()).and_then(Pane::shown_name) {
+            Some(name) => name.to_owned(),
+            None => title_of(catalog, self.command_reference()),
+        }
+    }
+
     /// Give the keyboard back to the focused pane once it's drawn (its
     /// workspace was just switched to): what it shows, or its picker.
     pub fn refocus_soon(&mut self) {

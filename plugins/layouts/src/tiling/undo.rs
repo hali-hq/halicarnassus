@@ -300,6 +300,7 @@ impl Pane {
                 show: self.show.clone(),
                 back: self.back.clone(),
                 forward: self.forward.clone(),
+                name: self.name.clone(),
             });
         }
         self.tabs

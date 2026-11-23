@@ -159,7 +159,7 @@ impl Tiling {
             .reference_drop_target(action("tile-drop", id))
             // With tabs, their strip is the top row (the title bar's, in the
             // top row of panes) and the header sits under it.
-            .when(pane.tab_count() > 1, |d| d.child(Self::tab_strip(pane, top, left, cx)))
+            .when(pane.tab_count() > 1, |d| d.child(self.tab_strip(pane, top, left, cx)))
             .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
@@ -170,10 +170,10 @@ impl Tiling {
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
     }
 
-    /// A pane's tabs: click one to show it, drag to reorder, drop something
-    /// on the strip for a new tab. Tabs behind others say what's going on
-    /// in them.
-    pub(super) fn tab_strip(pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+    /// A pane's tabs: click one to show it, right-click for its menu (its
+    /// name), drag to reorder, drop something on the strip for a new tab.
+    /// Each says what's going on in it.
+    pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let height = if top { TITLEBAR_H } else { TAB_STRIP_H };
         let mut strip = div()
@@ -190,16 +190,20 @@ impl Tiling {
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
-        for (ix, show) in pane.tab_shows().into_iter().enumerate() {
+        let menu = self.tab_menu_target();
+        for (ix, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
             let current = ix == pane.current_tab();
-            let title = cx.title(show);
-            let status = if current {
-                None
-            } else {
-                cx.catalog.iter().find(|i| i.entry.reference == show).and_then(|i| i.entry.status.clone())
+            let shown = cx.title(show);
+            // A name the user gave it; the tooltip still says what it shows.
+            let (title, tooltip) = match name {
+                Some(name) => (name.to_owned(), format!("{name} — {shown}")),
+                None => (shown.clone(), shown.clone()),
             };
+            // The shown tab too, so a tab doesn't change width as it's picked.
+            let status = cx.catalog.iter().find(|i| i.entry.reference == show).and_then(|i| i.entry.status.clone());
             strip = strip.child(
                 div()
+                    .relative()
                     .flex_row()
                     .items_center()
                     .gap(6.)
@@ -220,8 +224,9 @@ impl Tiling {
                             .text_color("text-muted")
                             .hover(|s| s.bg("surface-hover").text_color("text"))
                     })
-                    .tooltip(title.clone())
+                    .tooltip(tooltip)
                     .on_click(format!("tab-go:{id}:{ix}"))
+                    .on_right_click(format!("tab-menu:{id}:{ix}"))
                     .draggable(format!("tab:{id}:{ix}"))
                     .drop_target(format!("tab-drop:{id}:{ix}"))
                     .reference_drop_target(format!("tab-drop:{id}:{ix}"))
@@ -242,7 +247,8 @@ impl Tiling {
                             .tooltip("Close tab")
                             .on_click(format!("tab-close:{id}:{ix}"))
                             .child(icon("x").size(10.)),
-                    ),
+                    )
+                    .when(menu == Some((id, ix)), |d| d.child(self.tab_menu(id, &shown))),
             );
         }
         strip.child(
@@ -324,9 +330,15 @@ impl Tiling {
                         .hover(|s| s.text_color("text"))
                         .tooltip("Change what this pane shows")
                         .on_click(action("tile-menu", id))
-                        .child(cx.title(&pane.show)),
+                        .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned)),
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
+        };
+        // Pane: Rename tab in a pane with one tab (no strip): its menu
+        // hangs under the header's title.
+        let title = match self.tab_menu_target() {
+            Some((menu, _)) if menu == id && pane.tab_count() < 2 => title.relative().child(self.tab_menu(id, &cx.title(&pane.show))),
+            _ => title,
         };
         // Everything sits on the first line, `height` tall (beside the
         // traffic lights in the top row); a conversation's header may add a
@@ -491,6 +503,62 @@ impl Tiling {
         }
         if cx.panes > 1 {
             menu = menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
+        }
+        menu
+    }
+}
+
+impl Tiling {
+    /// A tab's menu: a field with its name (empty for none: then it's
+    /// called `shown`, what it shows), then Close tab.
+    pub(super) fn tab_menu(&self, pane: u32, shown: &str) -> El {
+        let picked = self.tab_menu.as_ref().and_then(|m| m.picked);
+        let mut menu = overlay(OverlayAnchor::BelowLeft)
+            .on_click_outside("tab-close-menu")
+            .id(format!("tab-menu-{pane}"))
+            .mt(4.)
+            .w(280.)
+            .p(4.)
+            .rounded(10.)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .flex_col()
+            .child(div().px(10.).pt(4.).pb(4.).text_xs().text_color("text-muted").child("Tab name"))
+            .child(
+                div()
+                    .px(8.)
+                    .py(6.)
+                    .rounded(6.)
+                    .border_1()
+                    .border_color(if picked.is_none() { "accent" } else { "border" })
+                    .child(
+                        text_input(tab_name_input(pane), shown)
+                            .max_lines(1)
+                            .intercept(&["up", "down", "enter", "escape"]),
+                    ),
+            );
+        for (row, item) in self.tab_menu_rows(pane).into_iter().enumerate() {
+            let label = match item {
+                TabMenuRow::Close => {
+                    menu = menu.child(div().h(1.).my(4.).bg("border"));
+                    "Close tab"
+                }
+            };
+            menu = menu.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .px(10.)
+                    .py(5.)
+                    .rounded(6.)
+                    .text_sm()
+                    .when(picked == Some(row), |d| d.bg("surface-hover"))
+                    .hover(|s| s.bg("surface-hover"))
+                    .on_click(format!("tab-menu-pick:{pane}:{row}"))
+                    .child(div().flex_1().min_w_0().truncate().child(label)),
+            );
         }
         menu
     }

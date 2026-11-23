@@ -161,6 +161,142 @@ impl Tiling {
     }
 }
 
+// ---- A tab's menu: its name, closing it ----------------------------------------
+
+/// A tab's open menu (right-click, or Pane: Rename tab for the shown one).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TabMenu {
+    pub(super) pane: u32,
+    pub(super) ix: usize,
+    /// What the tab showed when the menu opened: if the tabs move about
+    /// meanwhile, the menu follows it, or closes when it's gone.
+    pub(super) show: String,
+    /// The highlighted row under the name field (Close tab), `None` for the
+    /// field itself.
+    pub(super) picked: Option<usize>,
+}
+
+/// The rows of a tab's menu, under its name field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabMenuRow {
+    Close,
+}
+
+/// The field in pane `pane`'s tab menu that names the tab.
+pub(super) fn tab_name_input(pane: u32) -> String {
+    format!("tab-name-{pane}")
+}
+
+impl Tiling {
+    /// The tab whose menu is open, as the tabs are now: its pane and place.
+    pub(super) fn tab_menu_target(&self) -> Option<(u32, usize)> {
+        let menu = self.tab_menu.as_ref()?;
+        let p = self.root.pane(menu.pane)?;
+        let shows = p.tab_shows();
+        if shows.get(menu.ix) == Some(&menu.show.as_str()) {
+            return Some((menu.pane, menu.ix));
+        }
+        Some((menu.pane, p.tab_showing(&menu.show)?))
+    }
+
+    /// The rows under a tab menu's name field.
+    pub(super) fn tab_menu_rows(&self, pane: u32) -> Vec<TabMenuRow> {
+        let tabs = self.root.pane(pane).map_or(0, Pane::tab_count);
+        if tabs > 1 { vec![TabMenuRow::Close] } else { Vec::new() }
+    }
+
+    /// Open (or close) tab `ix` of `pane`'s menu, with its name field
+    /// focused and selected.
+    pub fn toggle_tab_menu(&mut self, pane: u32, ix: usize) {
+        if self.tab_menu_target() == Some((pane, ix)) {
+            self.close_tab_menu();
+            return;
+        }
+        let Some(p) = self.root.pane(pane) else { return };
+        let Some(show) = p.tab_shows().get(ix).map(|s| (*s).to_owned()) else { return };
+        let name = p.tab_names()[ix].unwrap_or_default().to_owned();
+        self.menu = None;
+        self.tab_menu = Some(TabMenu { pane, ix, show, picked: None });
+        host::set_input_text(&tab_name_input(pane), &name);
+        host::set_timer(30, &format!("tab-focus-name:{pane}"));
+    }
+
+    /// Pane: Rename tab: the menu of the shown tab of the pane the commands
+    /// act on (in its header, when it has only the one tab).
+    pub fn rename_tab(&mut self) {
+        let pane = self.command_pane();
+        let Some(ix) = self.root.pane(pane).map(Pane::current_tab) else { return };
+        self.toggle_tab_menu(pane, ix);
+    }
+
+    /// Close the tab menu and give the keyboard back to the pane it had.
+    pub(super) fn close_tab_menu(&mut self) {
+        if self.tab_menu.take().is_some() {
+            self.refocus_soon();
+        }
+    }
+
+    /// Name the tab whose menu is open `text`. Returns whether it changed.
+    fn rename_menu_tab(&mut self, text: &str) -> bool {
+        let Some((pane, ix)) = self.tab_menu_target() else { return false };
+        self.root.pane_mut(pane).is_some_and(|p| p.rename_tab(ix, text))
+    }
+
+    /// Row `row` of the tab menu, clicked or picked with Enter. Returns
+    /// whether the tree changed.
+    pub(super) fn pick_tab_menu(&mut self, row: usize) -> bool {
+        let Some((pane, ix)) = self.tab_menu_target() else {
+            self.tab_menu = None;
+            return false;
+        };
+        match self.tab_menu_rows(pane).get(row) {
+            Some(TabMenuRow::Close) => {
+                self.tab_menu = None;
+                self.close_tab(pane, ix)
+            }
+            None => false,
+        }
+    }
+
+    /// The tab menu's name field changed, or got a key it intercepts
+    /// (`key`). `None` if `input` isn't that field; else whether the tree
+    /// changed.
+    pub(super) fn tab_menu_input(&mut self, input: &str, text: &str, key: Option<&str>) -> Option<bool> {
+        let pane = self.tab_menu.as_ref().map(|m| m.pane)?;
+        if input != tab_name_input(pane) {
+            return None;
+        }
+        let Some(key) = key else { return Some(self.rename_menu_tab(text)) };
+        let rows = self.tab_menu_rows(pane).len();
+        let picked = self.tab_menu.as_ref().and_then(|m| m.picked);
+        Some(match key {
+            "down" | "up" => {
+                let picked = match key {
+                    "down" if rows > 0 => Some(picked.map_or(0, |p| (p + 1).min(rows - 1))),
+                    "down" => None,
+                    _ => picked.and_then(|p| p.checked_sub(1)),
+                };
+                if let Some(menu) = &mut self.tab_menu {
+                    menu.picked = picked;
+                }
+                false
+            }
+            "enter" => match picked {
+                Some(row) => self.pick_tab_menu(row),
+                None => {
+                    self.close_tab_menu();
+                    false
+                }
+            },
+            "escape" => {
+                self.close_tab_menu();
+                false
+            }
+            _ => false,
+        })
+    }
+}
+
 /// `<prefix><pane>:<tab>` (a tab's drag payload or drop action).
 pub(super) fn pane_and_tab(s: &str, prefix: &str) -> Option<(u32, usize)> {
     let (pane, tab) = s.strip_prefix(prefix)?.split_once(':')?;

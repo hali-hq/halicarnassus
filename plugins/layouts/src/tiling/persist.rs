@@ -15,6 +15,9 @@ impl Persist for Tile {
                 if !p.forward.is_empty() {
                     map.insert("forward".into(), p.forward.to_json());
                 }
+                if let Some(name) = &p.name {
+                    name.save(&mut map);
+                }
                 if !p.tabs.is_empty() {
                     let tabs = p.tabs.iter().map(|t| {
                         let mut tab = std::collections::BTreeMap::new();
@@ -24,6 +27,9 @@ impl Persist for Tile {
                         }
                         if !t.forward.is_empty() {
                             tab.insert("forward".into(), t.forward.to_json());
+                        }
+                        if let Some(name) = &t.name {
+                            name.save(&mut tab);
                         }
                         Value::Object(tab)
                     });
@@ -56,6 +62,8 @@ impl Persist for Tile {
                 (None, None, None) => return None,
             };
             let history = |v: &Value, key: &str| v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            // Named since tabs can be renamed.
+            let name = TabName::load;
             // Its other tabs (saved since panes have tabs).
             let tabs: Vec<Tab> = value
                 .get("tabs")
@@ -64,13 +72,21 @@ impl Persist for Tile {
                     tabs.iter()
                         .filter_map(|t| {
                             let show = t.get("show").and_then(String::from_json)?;
-                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward") })
+                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward"), name: name(t) })
                         })
                         .collect()
                 })
                 .unwrap_or_default();
             let at = value.get("tab").and_then(usize::from_json).unwrap_or(0).min(tabs.len());
-            return Some(Tile::Pane(Pane { id, show, back: history(value, "back"), forward: history(value, "forward"), tabs, at }));
+            return Some(Tile::Pane(Pane {
+                id,
+                show,
+                back: history(value, "back"),
+                forward: history(value, "forward"),
+                name: name(value),
+                tabs,
+                at,
+            }));
         }
         let id = value.get("split").and_then(u32::from_json)?;
         let axis = match value.get("axis")?.as_str()? {
@@ -92,6 +108,22 @@ impl Persist for Tile {
         let mut tile = Tile::Split { id, axis, sizes, children };
         tile.simplify();
         Some(tile)
+    }
+}
+
+impl TabName {
+    /// Into a tab's (or pane's) saved map: `name`, and `named`, the
+    /// reference it names.
+    fn save(&self, map: &mut std::collections::BTreeMap<String, Value>) {
+        map.insert("name".into(), self.text.to_json());
+        map.insert("named".into(), self.of.to_json());
+    }
+
+    fn load(value: &Value) -> Option<TabName> {
+        Some(TabName {
+            text: value.get("name").and_then(String::from_json)?,
+            of: value.get("named").and_then(String::from_json)?,
+        })
     }
 }
 
@@ -126,6 +158,7 @@ impl Persist for Tiling {
             recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
+            tab_menu: None,
             confirm_close: None,
             query: None,
             picked: 0,

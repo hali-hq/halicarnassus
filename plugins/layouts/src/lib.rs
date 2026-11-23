@@ -192,6 +192,7 @@ impl Plugin for Layouts {
             .command("new-tab", "Pane: New tab", Some("cmd-t"))
             .command("next-tab", "Pane: Next tab", Some("ctrl-tab"))
             .command("previous-tab", "Pane: Previous tab", Some("ctrl-shift-tab"))
+            .command("rename-tab", "Pane: Rename tab…", None)
             .command("back", "Pane: Back to what it showed before", Some("cmd-["))
             .command("forward", "Pane: Forward", Some("cmd-]"))
             .command("focus-left", "Pane: Focus the one to the left", Some("cmd-alt-left"))
@@ -397,6 +398,7 @@ impl Plugin for Layouts {
                     "move-pane" => self.command(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
                     "new-tab" => self.command(tiling::Tiling::new_tab),
+                    "rename-tab" => self.command(tiling::Tiling::rename_tab),
                     "next-tab" => self.command(|t| {
                         t.cycle_tab(true);
                     }),

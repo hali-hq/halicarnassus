@@ -89,3 +89,72 @@ fn closing_a_reference_closes_its_tabs_first() {
     // A pane's last tab isn't closed by it (the pane is, when it isn't the last).
     assert!(!t.close_reference("thread:x"));
 }
+
+#[test]
+fn names_stay_with_their_tabs_and_what_they_named() {
+    let mut p = tabbed(&["a", "b", "c"], 1);
+    assert!(p.rename_tab(0, "  First "));
+    assert!(p.rename_tab(1, "Second"));
+    assert!(!p.rename_tab(1, "Second"), "no change");
+    assert!(!p.rename_tab(3, "Nowhere"));
+    assert_eq!(p.tab_names(), [Some("First"), Some("Second"), None]);
+    // Switching and moving keep each name on its tab.
+    p.switch_tab(0);
+    p.move_tab(0, 2);
+    assert_eq!(p.tab_shows(), ["b", "c", "a"]);
+    assert_eq!(p.tab_names(), [Some("Second"), None, Some("First")]);
+    // Showing something else, the tab says what that is; back, it's named again.
+    p.navigate("a2");
+    assert_eq!(p.tab_names(), [Some("Second"), None, None]);
+    assert!(p.step(false, |_| true));
+    assert_eq!(p.tab_names(), [Some("Second"), None, Some("First")]);
+    // Closing the shown tab brings the next one's name forward.
+    p.switch_tab(0);
+    p.close_tab(0);
+    assert_eq!((p.show.as_str(), p.shown_name()), ("c", None));
+    p.switch_tab(1);
+    assert_eq!((p.show.as_str(), p.shown_name()), ("a", Some("First")));
+    // An empty name takes it away.
+    assert!(p.rename_tab(1, " "));
+    assert_eq!(p.tab_names(), [None, None]);
+}
+
+#[test]
+fn named_tabs_round_trip_and_reopen_with_their_names() {
+    let mut t = Tiling::default();
+    let mut p = tabbed(&["thread:a", "file:/b"], 0);
+    p.id = 3;
+    p.rename_tab(0, "Shown");
+    p.rename_tab(1, "Behind");
+    *t.root.pane_mut(3).unwrap() = p;
+    let back = Tiling::from_json(&Value::parse(&t.to_json().to_string()).unwrap()).unwrap();
+    assert_eq!(back.root.pane(3).unwrap().tab_names(), [Some("Shown"), Some("Behind")]);
+    // ⌘W then ⌘Z: the tab comes back named.
+    assert!(t.close_tab_undoably(3, 1));
+    assert_eq!(t.reopen(), Some(3));
+    assert_eq!(t.root.pane(3).unwrap().tab_names(), [Some("Shown"), Some("Behind")]);
+}
+
+#[test]
+fn a_tab_menu_follows_its_tab_and_renames_it() {
+    let mut t = Tiling::default();
+    *t.root.pane_mut(3).unwrap() = { let mut p = tabbed(&["a", "b", "c"], 0); p.id = 3; p };
+    t.tab_menu = Some(TabMenu { pane: 3, ix: 1, show: "b".into(), picked: None });
+    assert_eq!(t.tab_menu_target(), Some((3, 1)));
+    // Its tab moved while the menu was open: the menu goes with it.
+    t.root.pane_mut(3).unwrap().move_tab(1, 2);
+    assert_eq!(t.tab_menu_target(), Some((3, 2)));
+    let input = tab_name_input(3);
+    assert_eq!(t.tab_menu_input(&input, "Bee", None), Some(true));
+    assert_eq!(t.root.pane(3).unwrap().tab_names(), [None, None, Some("Bee")]);
+    assert_eq!(t.tab_menu_input("tab-name-4", "x", None), None, "another field");
+    // Down picks Close tab; Enter closes the tab.
+    assert_eq!(t.tab_menu_input(&input, "Bee", Some("down")), Some(false));
+    assert_eq!(t.tab_menu.as_ref().and_then(|m| m.picked), Some(0));
+    assert_eq!(t.tab_menu_input(&input, "Bee", Some("enter")), Some(true));
+    assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["a", "c"]);
+    assert!(t.tab_menu.is_none());
+    // Its tab gone, the menu has nothing to rename.
+    t.tab_menu = Some(TabMenu { pane: 3, ix: 1, show: "b".into(), picked: None });
+    assert_eq!(t.tab_menu_target(), None);
+}

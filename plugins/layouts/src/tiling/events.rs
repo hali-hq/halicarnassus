@@ -9,15 +9,15 @@ impl Tiling {
         }
         let (axis, before) = match edge {
             DropEdge::Center => {
-                // Swap what the two panes show.
-                let (Some(a), Some(b)) =
-                    (self.root.pane(source).map(|p| p.show.clone()), self.root.pane(target).map(|p| p.show.clone()))
-                else {
+                // Swap what the two panes show (and the names the user gave it).
+                let shown = |p: &Pane| (p.show.clone(), p.name.clone());
+                let (Some(a), Some(b)) = (self.root.pane(source).map(shown), self.root.pane(target).map(shown)) else {
                     return;
                 };
-                for (id, show) in [(source, b), (target, a)] {
+                for (id, (show, name)) in [(source, b), (target, a)] {
                     if let Some(pane) = self.root.pane_mut(id) {
                         pane.show = show;
+                        pane.name = name;
                     }
                 }
                 self.focus(target);
@@ -93,6 +93,9 @@ impl Tiling {
             }
             UiEvent::Action(action) => self.action(action),
             UiEvent::InputChanged(state) => {
+                if let Some(changed) = self.tab_menu_input(&state.id, &state.text, None) {
+                    return changed;
+                }
                 if state.id == GHOST_INPUT {
                     // A ghost only moves: what's typed goes nowhere.
                     if !state.text.is_empty() {
@@ -114,12 +117,17 @@ impl Tiling {
             UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => self.ghost_key(key),
             UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
                 Some(id) => self.picker_key(id, key),
-                None => false,
+                None => self.tab_menu_input(&state.id, &state.text, Some(key)).unwrap_or(false),
             },
             UiEvent::Timer(token) => {
                 if let Some(generation) = token.strip_prefix("tile-flash:").and_then(|g| g.parse::<u32>().ok()) {
                     if self.flash.is_some_and(|f| f.generation == generation) {
                         self.flash = None;
+                    }
+                } else if let Some(pane) = token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok()) {
+                    if self.tab_menu.as_ref().is_some_and(|m| m.pane == pane) {
+                        // Selected, so typing replaces the name.
+                        host::select_input(&tab_name_input(pane));
                     }
                 } else if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
@@ -216,6 +224,17 @@ impl Tiling {
             ("tab-go", Some(id)) => rest.parse().is_ok_and(|ix| self.show_tab(id, ix)),
             ("tab-close", Some(id)) => rest.parse().is_ok_and(|ix| self.close_tab(id, ix)),
             ("tab-new", Some(id)) => self.new_tab_in(id),
+            ("tab-menu", Some(id)) => {
+                if let Ok(ix) = rest.parse() {
+                    self.toggle_tab_menu(id, ix);
+                }
+                false
+            }
+            ("tab-close-menu", _) => {
+                self.tab_menu = None;
+                false
+            }
+            ("tab-menu-pick", _) => rest.parse().is_ok_and(|row| self.pick_tab_menu(row)),
             ("tile-preset", Some(id)) => match Preset::from_command(rest) {
                 Some(preset) => {
                     // Its conversation is the one in this pane.
