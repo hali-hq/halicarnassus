@@ -1471,6 +1471,10 @@ impl Composer {
         let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
         let fresh = is_fresh(info);
         let worktree_ok = fresh && can_use_worktree(info);
+        // The first message of a thread waiting for its worktree shows in the
+        // transcript already (the conversation draws it), not as queued.
+        let starting = is_starting(thread, info);
+        let waiting = if starting { &info.outbox[1..] } else { &info.outbox[..] };
 
         // The composer's own keys (send, queue, newline, as bound), plus the
         // popup's or the menu's while one is open.
@@ -1629,7 +1633,8 @@ impl Composer {
             .max_w(CONTENT_MAX_W)
             .flex_col()
             .when(running, |d| d.child(status_line(thread, info)))
-            .when(!info.outbox.is_empty(), |d| d.child(outbox(thread, &info.outbox)))
+            .when(starting, |d| d.child(starting_line()))
+            .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting)))
             .child(
                 // Zero-height strip at the card's top edge: the completion
                 // popup hangs above it at the card's full width.
@@ -1853,6 +1858,20 @@ fn status_line(thread: &str, info: &ThreadInfo) -> El {
         .child(spinner())
         .child(label)
         .child(text("esc to interrupt").text_color("text-faint"))
+}
+
+/// Under a thread waiting for its worktree before its first turn.
+fn starting_line() -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(8.)
+        .pb(8.)
+        .text_xs()
+        .text_color("text-muted")
+        .child(spinner())
+        .child("Starting in a new worktree")
 }
 
 /// Is the pending prompt an AskUserQuestion (vs. a tool permission)?
@@ -2332,6 +2351,16 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
 /// A thread that hasn't started: nothing sent, nothing waiting.
 fn is_fresh(info: &ThreadInfo) -> bool {
     info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+}
+
+/// The thread hasn't started, but its first message is on its way: it waits
+/// for the thread's worktree (and the title it's named after). Nothing else
+/// leaves a message in the outbox of a thread with an empty transcript.
+fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
+    info.session_id.is_none()
+        && info.status != ThreadStatus::Running
+        && !info.outbox.is_empty()
+        && host::thread_items(thread).is_empty()
 }
 
 /// The thread could move into a new worktree: it hasn't started, and it's
