@@ -1472,9 +1472,9 @@ impl PluginView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
-                handle.top_0().bottom_0().left(relative(edge)).ml(px(-(DIVIDER_HANDLE / 2.).floor())).w(px(DIVIDER_HANDLE)).cursor_col_resize()
+                handle.top_0().bottom_0().left(relative(edge)).ml(px(-DIVIDER_HANDLE / 2.)).w(px(DIVIDER_HANDLE)).cursor_col_resize()
             } else {
-                handle.left_0().right_0().top(relative(edge)).mt(px(-(DIVIDER_HANDLE / 2.).floor())).h(px(DIVIDER_HANDLE)).cursor_row_resize()
+                handle.left_0().right_0().top(relative(edge)).mt(px(-DIVIDER_HANDLE / 2.)).h(px(DIVIDER_HANDLE)).cursor_row_resize()
             };
             let handle = if gapped {
                 // No line to light: a short rounded grip in the middle of the
@@ -1582,7 +1582,8 @@ impl PluginView {
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
                     .cursor(CursorStyle::Crosshair)
-                    .when(lit, |s| s.children(junction_bars(j.arms, gapped)))
+                    // Without islands the lit lines already cross here.
+                    .when(lit && gapped, |s| s.children(junction_bars(j.arms)))
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -2140,9 +2141,13 @@ struct SplitBounds {
 }
 
 /// A divider (or junction) under the pointer or being dragged: a neutral
-/// tint, so it doesn't read as the accent's "selected".
+/// tint, so it doesn't read as the accent's "selected". Between islands it's
+/// drawn on the window's background, so it's mixed with that up front: a
+/// junction's bars and a divider's pill can overlap without the overlap
+/// showing darker.
 fn divider_highlight() -> Hsla {
-    theme::text_muted().opacity(0.45)
+    let tint = theme::text_muted().opacity(0.45);
+    if gapped() { theme::app_bg().blend(tint) } else { tint }
 }
 
 /// Whether the lines between a split's panes are hidden (a transparent
@@ -2165,12 +2170,12 @@ const DIVIDER_HANDLE: f32 = 7.;
 /// Junction handles grab this square, centered where the dividers meet.
 const JUNCTION: f32 = 21.;
 
-/// What a lit junction handle draws: a bar along each way a divider runs on
-/// from it (a cross, or a T where one ends on another), as thick as the
-/// dividers' own highlight, so it reads as part of them and stays in the
-/// gaps between islands rather than spilling over the panes.
-fn junction_bars(arms: dividers::Arms, gapped: bool) -> [Div; 2] {
-    let thick = if gapped { PILL_THICKNESS } else { DIVIDER_HANDLE };
+/// What a lit junction handle draws between islands: a bar along each way a
+/// divider runs on from it (a cross, or a T where one ends on another), as
+/// thick as the dividers' pills, so it reads as part of them and stays in
+/// the gaps rather than spilling over the panes.
+fn junction_bars(arms: dividers::Arms) -> [Div; 2] {
+    let thick = PILL_THICKNESS;
     let mid = JUNCTION / 2.;
     // From the handle's edge on each side that has an arm, else from just
     // past the middle (so a T's stem meets the bar it ends on).
@@ -2183,7 +2188,7 @@ fn junction_bars(arms: dividers::Arms, gapped: bool) -> [Div; 2] {
         div()
             .absolute()
             .bg(divider_highlight())
-            .when(gapped, |s| s.rounded_full())
+            .rounded_full()
     };
     let (top, height) = span(arms.up, arms.down);
     let (left, width) = span(arms.left, arms.right);
