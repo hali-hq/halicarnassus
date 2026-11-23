@@ -90,8 +90,13 @@ pub struct LoadedBuild {
 }
 
 impl PluginEntry {
-    /// Note what its command `name` says now (`set-command-state`).
+    /// Note what its command `name` says now (`set-command-state`). A name
+    /// its manifest doesn't have is a mistake: logged, not kept.
     fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
+        if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
+            eprintln!("[plugins] {}: set-command-state for “{name}”, which isn't one of its commands", self.key);
+            return;
+        }
         match self.command_states.iter_mut().find(|(n, _)| n == name) {
             Some((_, old)) => old.clone_from(state),
             None => self.command_states.push((name.to_owned(), state.clone())),
@@ -1670,15 +1675,17 @@ pub(crate) mod tests {
     fn a_commands_state_changes_what_it_says_until_it_says_otherwise() {
         let mut e = project_entry(false);
         let c = t::CommandInfo { name: "focus".into(), title: "Enter or exit focus".into(), keys: None };
+        e.manifest.as_mut().expect("a manifest").commands = vec![c.clone()];
         assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), None), "nothing set: the manifest's");
         let state = |title: Option<&str>, on| t::CommandState { title: title.map(Into::into), on };
         e.set_command_state("focus", &state(Some("Exit focus"), Some(true)));
         e.set_command_state("other", &state(Some("Other"), Some(true)));
         assert_eq!(e.command_now(&c), ("Exit focus".into(), Some(true)));
+        assert_eq!(e.command_states.len(), 1, "not one of its commands: not kept");
         // A later state replaces it whole: no title goes back to the manifest's.
         e.set_command_state("focus", &state(None, Some(false)));
         assert_eq!(e.command_now(&c), ("Enter or exit focus".into(), Some(false)));
-        assert_eq!(e.command_states.len(), 2);
+        assert_eq!(e.command_states.len(), 1);
     }
 
     #[test]
