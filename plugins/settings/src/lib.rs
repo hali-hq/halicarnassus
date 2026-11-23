@@ -1,8 +1,8 @@
 //! Settings (⌘,): a list of sections on the left and the picked one beside
 //! it. Sections come from plugins: any manifest can add one with
 //! `.settings(panel, title, icon)`, and its panel is mounted here. This
-//! plugin adds the Claude section itself (config folder, prompt cache): app
-//! settings no other plugin owns.
+//! plugin adds the Claude section itself (config folder, prompt cache, idle
+//! sessions): app settings no other plugin owns.
 //!
 //! Open it at a section with `hal_sdk::open_settings(Some("<plugin>/<panel>"))`.
 //!
@@ -19,6 +19,9 @@ const SEARCH_INPUT: &str = "settings-search";
 const KEYBINDINGS: &str = "hal.settings/keybindings";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
+/// The idle-session timeouts offered, in minutes (0: never), and their labels.
+const IDLE_CHOICES: &[(u32, &str)] =
+    &[(15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (1440, "1 day"), (0, "Never")];
 
 /// A search result: a section, or a setting in one.
 struct Hit {
@@ -55,6 +58,8 @@ struct Settings {
     claude_dir_error: Option<String>,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
+    /// Why the last idle-session change wasn't saved.
+    idle_error: Option<String>,
     /// What's typed in the search box, and the highlighted result.
     query: String,
     selected: usize,
@@ -73,6 +78,7 @@ impl Plugin for Settings {
             .settings("claude", "Claude", "sparkle")
             .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
+            .setting("idle-sessions", "End idle sessions", "process memory timeout quit stop agent codex")
             .settings("keybindings", "Keybindings", "command")
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
@@ -171,6 +177,11 @@ impl Plugin for Settings {
                 }
             }
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
+            "idle-sessions" => {
+                if let Ok(minutes) = arg.parse() {
+                    self.idle_error = host::set_idle_session_minutes(minutes).err();
+                }
+            }
             // "claude-dir:<path>"; an empty path is the default.
             "claude-dir" => self.set_claude_dir(arg),
             "use-claude-dir" => self.use_typed_claude_dir(),
@@ -378,6 +389,7 @@ impl Settings {
                 .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
         });
         let one_hour = host::prompt_cache_1h();
+        let idle = host::idle_session_minutes();
         div()
             .size_full()
             .scroll_y()
@@ -425,6 +437,18 @@ impl Settings {
                     ),
             )
             .when_some(self.cache_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .child(div().h(6.))
+            .child(settings_heading("End idle sessions", hl == Some("idle-sessions")))
+            .child(note(
+                "Every thread you've written in keeps its agent running (Claude Code, its MCP \
+                 servers). After this long with nothing running or waiting, the thread lets it \
+                 go; the next message starts it again and picks up the conversation, after a few \
+                 seconds' wait. Threads with background tasks, crons or loops keep theirs.",
+            ))
+            .child(div().flex_row().gap(6.).children(IDLE_CHOICES.iter().map(|&(minutes, label)| {
+                choice(idle == minutes, action("idle-sessions", minutes)).flex_1().child(text(label).text_sm())
+            })))
+            .when_some(self.idle_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
     }
 
     /// The typed folder (empty does nothing; the default has its own row).

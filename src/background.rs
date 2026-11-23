@@ -1,11 +1,13 @@
 //! What a thread's session runs beside the conversation: background shell
 //! commands and monitors, subagents, workflows. The CLI reports them in the
 //! stream (see [`TaskEvent`]); [`Tasks`] keeps the list, saved with the
-//! thread so it survives restarts in place.
+//! thread so it survives restarts in place. [`Scheduled`] keeps what the
+//! session has set to run later.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{agent::TaskEvent, store};
 
@@ -294,10 +296,84 @@ impl Tasks {
     }
 }
 
+/// A wakeup still counts this long after it was due: the turn it starts
+/// may take a moment to begin.
+const WAKEUP_GRACE_SECS: u64 = 60;
+
+/// What a session has scheduled for later, which lives only in its process:
+/// cron jobs (`CronCreate`) and `/loop` wakeups (`ScheduleWakeup`). Ending
+/// the process drops them, so a session holding any isn't idle (see
+/// `Thread::end_if_idle`). Kept per process, not saved with the thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scheduled {
+    /// Cron jobs created and not deleted since. One that ran once and
+    /// removed itself still counts: the stream doesn't say when it does.
+    crons: u32,
+    /// When the latest wakeup is due (unix seconds).
+    wakeup_at: Option<u64>,
+}
+
+impl Scheduled {
+    /// A tool call finished at `now`: note what it scheduled or cancelled.
+    pub fn tool_done(&mut self, name: &str, input: &Value, failed: bool, now: u64) {
+        if failed {
+            return;
+        }
+        match name {
+            "CronCreate" => self.crons = self.crons.saturating_add(1),
+            "CronDelete" => self.crons = self.crons.saturating_sub(1),
+            "ScheduleWakeup" if input["stop"].as_bool() == Some(true) => self.wakeup_at = None,
+            // The CLI clamps the delay to a minute .. an hour; a fractional
+            // one counts as the longest.
+            "ScheduleWakeup" => {
+                let delay = input["delaySeconds"].as_u64().unwrap_or(3600).clamp(60, 3600);
+                self.wakeup_at = Some(now + delay);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether anything is still to run at `now`.
+    pub fn pending(&self, now: u64) -> bool {
+        self.crons > 0 || self.wakeup_at.is_some_and(|at| at + WAKEUP_GRACE_SECS > now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::protocol::TaskBrief;
+    use serde_json::json;
+
+    #[test]
+    fn crons_and_wakeups_hold_the_session() {
+        let mut s = Scheduled::default();
+        assert!(!s.pending(0));
+        s.tool_done("Bash", &json!({}), false, 0);
+        assert!(!s.pending(0));
+        // A failed call scheduled nothing.
+        s.tool_done("CronCreate", &json!({"cron": "*/5 * * * *"}), true, 0);
+        assert!(!s.pending(0));
+        s.tool_done("CronCreate", &json!({"cron": "*/5 * * * *"}), false, 0);
+        s.tool_done("CronCreate", &json!({"cron": "0 9 * * *"}), false, 0);
+        s.tool_done("CronDelete", &json!({"id": "a"}), false, 0);
+        assert!(s.pending(1_000_000));
+        s.tool_done("CronDelete", &json!({"id": "b"}), false, 0);
+        s.tool_done("CronDelete", &json!({"id": "b"}), false, 0);
+        assert!(!s.pending(0));
+
+        s.tool_done("ScheduleWakeup", &json!({"delaySeconds": 1200, "prompt": "go"}), false, 100);
+        assert!(s.pending(1300));
+        assert!(s.pending(1300 + WAKEUP_GRACE_SECS - 1));
+        assert!(!s.pending(1300 + WAKEUP_GRACE_SECS));
+        // Clamped like the CLI does.
+        s.tool_done("ScheduleWakeup", &json!({"delaySeconds": 5}), false, 0);
+        assert_eq!(s.wakeup_at, Some(60));
+        s.tool_done("ScheduleWakeup", &json!({"delaySeconds": 270.5}), false, 0);
+        assert_eq!(s.wakeup_at, Some(3600));
+        s.tool_done("ScheduleWakeup", &json!({"stop": true}), false, 10);
+        assert!(!s.pending(10));
+    }
 
     fn started(id: &str) -> TaskEvent {
         TaskEvent::Started {

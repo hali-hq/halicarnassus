@@ -18,6 +18,11 @@ pub struct Settings {
     /// (`ENABLE_PROMPT_CACHING_1H`). On by default.
     #[serde(default = "yes")]
     pub prompt_cache_1h: bool,
+    /// End a thread's agent process once it has been idle this many minutes
+    /// (see `Thread::end_if_idle`); its next message starts it again. `0`:
+    /// never.
+    #[serde(default = "idle_session_minutes")]
+    pub idle_session_minutes: u32,
     /// What new threads start with. `None`: carried over, i.e. the model and
     /// effort of the thread you're in and the mode you picked last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,11 +37,16 @@ fn yes() -> bool {
     true
 }
 
+fn idle_session_minutes() -> u32 {
+    60
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             claude_config_dir: None,
             prompt_cache_1h: true,
+            idle_session_minutes: idle_session_minutes(),
             new_thread_model: None,
             new_thread_effort: None,
             new_thread_mode: None,
@@ -91,5 +101,14 @@ mod tests {
         assert_eq!(s.claude_config_dir, Some(PathBuf::from("/x")));
         let s: Settings = serde_json::from_str(r#"{"prompt_cache_1h":false}"#).unwrap();
         assert!(!s.prompt_cache_1h);
+    }
+
+    #[test]
+    fn idle_sessions_end_after_an_hour_unless_set() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.idle_session_minutes, 60);
+        assert_eq!(Settings::default().idle_session_minutes, 60);
+        let s: Settings = serde_json::from_str(r#"{"idle_session_minutes":0}"#).unwrap();
+        assert_eq!(s.idle_session_minutes, 0);
     }
 }
