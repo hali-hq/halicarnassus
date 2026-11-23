@@ -294,7 +294,10 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.
 - `hal whoami` says which instance this is: version, build, app path, data dir. Check it
-  before quitting, rebuilding or installing the app.
+  before quitting, rebuilding or installing the app. When the app runs from a source tree, its
+  `host:` line also says whether the native host is behind that tree. Plugin changes are live as
+  soon as they're in the tree (the app rebuilds and hot-swaps them); only host changes (`src/`,
+  the WIT, `Cargo.lock`…) need a rebuild and a restart.
 - `hal status` lists every plugin: id, state, source folder, errors, pending updates.
   `hal status <id>` shows one in full.
 - `hal panels` lists layouts, panels, and which kinds of reference plugins show.

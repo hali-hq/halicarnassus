@@ -131,7 +131,7 @@ fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
     } else {
         commit.to_owned()
     };
-    format!("behind its source tree, a rebuild and restart applies them: {count} changed since {since}: {files}")
+    format!("behind its source tree ({count} changed since {since}: {files}): rebuild and restart to apply")
 }
 
 /// Appended to every thread's system prompt. Keep it short: every thread pays

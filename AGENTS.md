@@ -112,6 +112,10 @@ The user usually has several threads working on this repo at once.
   `hal restart`; restarting in place is safe, so you don't need to ask first. The app restarts in place on the new build. Every conversation keeps
   running, turns in progress included (yours too), and so do terminals. Run `hal whoami` first
   to check which instance you're talking to.
+- **Plugin changes need no restart.** The app rebuilds and hot-swaps a built-in plugin as soon
+  as its source changes in the tree it runs from (the main checkout, for the installed app).
+  `hal whoami`'s `host:` line says whether the host is behind that tree, and so whether a
+  rebuild and restart would change anything.
 
 ## "Merge and install"
 
@@ -130,9 +134,12 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    with ToolSearch) and the session moves back to the main checkout, with the branch and
    worktree kept, then merge from there.
 4. Close out the docs: mark the issue done and log it in today's history file.
-5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
-   Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
-   swaps the bundle and restarts that app in place, so every conversation keeps running. Never
+5. Run `scripts/install.sh`. If only plugins changed, it says so and stops: they went live
+   when the merge landed, since the app hot-swaps built-ins from the main checkout. If the
+   host changed (`hal whoami`'s `host:` line says "behind"), it builds the bundle and puts it
+   in `/Applications`, where Spotlight finds it. If the app is running (from `/Applications`
+   or `target/release`), it swaps the bundle and restarts that app in place, so every
+   conversation keeps running. `--rebuild` installs even when nothing host-side changed. Never
    quit the app yourself: other threads may be running in it. Run it from the main checkout on
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.

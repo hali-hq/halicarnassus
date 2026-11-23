@@ -231,7 +231,9 @@ fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<D
 const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
-  hal whoami                        this instance: version, build, app path, data dir
+  hal whoami                        this instance: version, build, app path, data dir, and whether
+                                    its host is behind its source (plugins hot-reload; host changes
+                                    need a rebuild and restart)
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
