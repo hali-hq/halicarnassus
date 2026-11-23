@@ -483,6 +483,17 @@ interface types {
         slot: string,
     }
 
+    /// What the workspace on screen is about, as the layout says it
+    /// (`set-workspace-context`): what a panel that opens on a folder (git
+    /// history, files, an issue tracker) should open on.
+    record workspace-context {
+        /// The project folder the workspace is tagged with.
+        project: option<string>,
+        /// The thread shown in the workspace's pane focused most recently of
+        /// those showing one; none if no pane there shows a thread.
+        thread: option<string>,
+    }
+
     /// Something a pane can show, listed in the catalog (`publish-catalog`).
     record catalog-entry {
         reference: reference,
@@ -1548,7 +1559,7 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
-        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
+        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref, axis,
         notification-spec, notification,
@@ -1883,6 +1894,18 @@ interface host {
     /// mark threads open in another workspace. `views` lists only what's
     /// on screen.
     offscreen: func() -> list<reference>;
+    /// Layouts: say what the workspace on screen is about, whenever that
+    /// changes (switching workspaces, focusing a pane showing another
+    /// thread, tagging it with a project); none for a layout without
+    /// workspaces. Only the current layout's counts. Plugins hear
+    /// `host-event::views-changed` once the next frame is drawn.
+    set-workspace-context: func(context: option<workspace-context>);
+    /// What the current layout says the workspace on screen is about
+    /// (`set-workspace-context`); none if it doesn't say. Open a panel on its
+    /// thread (when the workspace has a project, one in that project), else
+    /// on its project, rather than on `active-thread`, which can be one in
+    /// another workspace. `hal_sdk::workspace::here` does that.
+    current-workspace: func() -> option<workspace-context>;
     /// The modifier keys held for the click that delivered the
     /// `ui-event::action` you're handling ("cmd", "alt", "ctrl", "shift"),
     /// e.g. ⌥-click to open something here rather than where it's shown.

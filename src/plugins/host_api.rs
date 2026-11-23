@@ -726,6 +726,16 @@ impl Host for HostState {
         super::screen::offscreen(self.app())
     }
 
+    fn set_workspace_context(&mut self, context: Option<t::WorkspaceContext>) {
+        let context = context.map(|c| super::screen::WorkspaceContext { project: c.project, thread: c.thread });
+        self.effects.push(Effect::SetWorkspaceContext(context));
+    }
+
+    fn current_workspace(&mut self) -> Option<t::WorkspaceContext> {
+        let super::screen::WorkspaceContext { project, thread } = super::screen::current_workspace(self.app())?;
+        Some(t::WorkspaceContext { project, thread })
+    }
+
     fn click_modifiers(&mut self) -> Vec<String> {
         self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
     }

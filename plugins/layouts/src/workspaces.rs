@@ -63,6 +63,8 @@ pub struct Workspaces {
     menu: Option<(u32, Option<usize>)>,
     /// What was last sent with `set_offscreen`.
     sent_offscreen: Option<Vec<String>>,
+    /// What was last sent with `set_workspace_context`: (project, thread).
+    sent_context: Option<(Option<String>, Option<String>)>,
 }
 
 impl Default for Workspaces {
@@ -85,6 +87,7 @@ impl Workspaces {
             active: 0,
             menu: None,
             sent_offscreen: None,
+            sent_context: None,
         }
     }
 
@@ -256,9 +259,30 @@ impl Workspaces {
         }
     }
 
+    /// Tell the host what changed of what it's told: what's shown off
+    /// screen, and what the workspace on screen is about.
+    pub fn publish(&mut self) {
+        self.publish_offscreen();
+        self.publish_context();
+    }
+
+    /// Tell the host what the workspace on screen is about, if that changed:
+    /// its project, and the thread its most recently focused pane showing
+    /// one shows. Panels that open on a folder go by it rather than by the
+    /// active thread, which may be one in another workspace.
+    pub fn publish_context(&mut self) {
+        let ws = &self.list[self.active];
+        let context = (ws.project.clone(), ws.tiling.workspace_thread());
+        if self.sent_context.as_ref() != Some(&context) {
+            let (project, thread) = context.clone();
+            host::set_workspace_context(Some(&WorkspaceContext { project, thread }));
+            self.sent_context = Some(context);
+        }
+    }
+
     /// Tell the host what's shown but not on screen, if that changed: the
     /// other workspaces' tabs, and tabs behind others in this one.
-    pub fn publish_offscreen(&mut self) {
+    fn publish_offscreen(&mut self) {
         let mut refs: Vec<String> = Vec::new();
         for (ix, ws) in self.list.iter().enumerate() {
             if ix == self.active {
@@ -830,6 +854,7 @@ impl Persist for Workspaces {
             active,
             menu: None,
             sent_offscreen: None,
+            sent_context: None,
         })
     }
 }

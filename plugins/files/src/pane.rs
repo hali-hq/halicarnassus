@@ -3,15 +3,18 @@
 //! by the slot it's mounted in ([`pane_key`]), so two Files panes don't
 //! mirror each other: each can sit beside its own thread.
 //!
-//! A pane opens on the thread you were last in ([`Shared::last_thread`]) and
-//! stays on it, following it into a worktree, until you pick something else
-//! in its header's menu: a project or worktree (pinned), the thread you're in
-//! now, or following whichever thread you're in.
+//! A pane opens on the thread the workspace you're in shows ([`Shared::here`])
+//! and stays on it, following it into a worktree, until you pick something
+//! else in its header's menu: a project or worktree (pinned), the thread
+//! you're in now, or following whichever thread you're in. In a workspace
+//! tagged with a project that shows none of its threads, it opens pinned to
+//! that project.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     process::{self, Output, Spawn},
+    workspace::{self, Here},
     *,
 };
 
@@ -85,16 +88,42 @@ pub struct Shared {
     /// rebound).
     pub tree_keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The thread you were last in: one you went to or picked yourself, not
-    /// one an agent opened (see `by_user`).
+    /// one an agent opened (see `by_user`). What [`Shared::here`] goes by
+    /// when the layout doesn't say what the workspace is about.
     pub last_thread: Option<String>,
     /// Threads' folders, and when they were asked for.
     cwds: BTreeMap<String, (String, u64)>,
 }
 
 impl Shared {
-    /// The thread a new pane opens on, or one following shows.
+    /// What a new pane opens on, or one following shows: what the workspace
+    /// you're in is about (`workspace::here`), never another workspace's
+    /// thread. A layout without workspaces doesn't say: then the thread you
+    /// were last in.
+    pub fn here(&self) -> Here {
+        match workspace::here() {
+            Here::Unknown => self
+                .last_thread
+                .clone()
+                .filter(|t| host::thread(t).is_some())
+                .or_else(host::active_thread)
+                .map_or(Here::Nothing, Here::Thread),
+            here => here,
+        }
+    }
+
+    /// The thread you're in ([`Shared::here`]), if it's one.
     pub fn thread_now(&self) -> Option<String> {
-        self.last_thread.clone().filter(|t| host::thread(t).is_some()).or_else(host::active_thread)
+        self.here().thread().map(str::to_owned)
+    }
+
+    /// The folder a following pane shows: its thread's, else its project.
+    fn folder_now(&mut self) -> Option<String> {
+        match self.here() {
+            Here::Thread(thread) => self.cwd_of(&thread),
+            Here::Project(project) => Some(project),
+            Here::Nothing | Here::Unknown => None,
+        }
     }
 
     /// The folder to show for thread `id` ([`thread_folder`]); `None` once
@@ -227,8 +256,15 @@ pub struct Pane {
 impl Pane {
     /// A pane seen for the first time, on `thread`; or, from before panes
     /// had their own state, carrying on with `legacy`.
-    pub fn new(key: String, thread: Option<String>, legacy: Option<Saved>) -> Pane {
-        let saved = Saved { thread, ..legacy.unwrap_or_default() };
+    /// A new pane, on what the workspace is about (`here`): its thread, or
+    /// pinned to its project.
+    pub fn new(key: String, here: &Here, legacy: Option<Saved>) -> Pane {
+        let mut saved = Saved { thread: here.thread().map(str::to_owned), ..legacy.unwrap_or_default() };
+        if let Here::Project(project) = here
+            && saved.pinned.is_none()
+        {
+            saved.pinned = Some(project.clone());
+        }
         Pane::restored(key, saved)
     }
 
@@ -269,12 +305,20 @@ impl Pane {
             return Some(pinned.clone());
         }
         if self.saved.follow {
-            return sh.thread_now().and_then(|t| sh.cwd_of(&t));
+            return sh.folder_now();
         }
-        // Opened before there was any thread: it takes the first you go to.
+        // Opened while the workspace was about nothing: it takes the first
+        // thread you go to there, or the project it gets.
         if self.saved.thread.is_none() && self.saved.folder.is_none() {
-            self.saved.thread = sh.thread_now();
-            self.changed |= self.saved.thread.is_some();
+            match sh.here() {
+                Here::Thread(thread) => self.saved.thread = Some(thread),
+                Here::Project(project) => self.saved.pinned = Some(project),
+                Here::Nothing | Here::Unknown => {}
+            }
+            self.changed |= self.saved.thread.is_some() || self.saved.pinned.is_some();
+            if let Some(pinned) = &self.saved.pinned {
+                return Some(pinned.clone());
+            }
         }
         let cwd = self.saved.thread.clone().and_then(|t| sh.cwd_of(&t));
         match cwd {
@@ -1017,7 +1061,7 @@ impl Pane {
 
     fn projects_menu(&self, sh: &Shared) -> El {
         let free = self.saved.pinned.is_none();
-        let on_yours = free && !self.saved.follow && self.saved.thread.is_some() && self.saved.thread == sh.last_thread;
+        let on_yours = free && !self.saved.follow && self.saved.thread.is_some() && self.saved.thread == sh.thread_now();
         let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-projects-menu", "projects-menu-box")
             .child(menu_item("The thread you're in", on_yours, "this-thread".into()))
             .child(menu_item("Follow the thread you're in", free && self.saved.follow, "follow".into()));
@@ -1285,16 +1329,21 @@ mod tests {
         // What the one panel saved before panes had their own.
         let legacy = json::Value::parse(r#"{"pinned":"/w","expanded":{"/w":["src"]},"selected":"src/a.rs"}"#)
             .and_then(|v| Saved::from_json(&v));
-        let pane = Pane::new("k".into(), Some("t".into()), legacy);
+        let pane = Pane::new("k".into(), &Here::Thread("t".into()), legacy);
         assert_eq!(pane.saved.thread.as_deref(), Some("t"));
         assert_eq!(pane.saved.pinned.as_deref(), Some("/w"));
         assert_eq!(pane.saved.selected.as_deref(), Some("src/a.rs"));
         assert!(pane.saved.expanded["/w"].contains("src"));
         assert!(!pane.saved.follow);
         // A new one starts on its thread with nothing else.
-        let pane = Pane::new("k2".into(), Some("u".into()), None);
+        let pane = Pane::new("k2".into(), &Here::Thread("u".into()), None);
         assert_eq!(pane.saved, Saved { thread: Some("u".into()), ..Saved::default() });
         assert_eq!((pane.filter_id(), pane.list_id()), ("filter:k2".into(), "files:k2".into()));
+        // In a workspace about a project but none of its threads: pinned to it.
+        let pane = Pane::new("k3".into(), &Here::Project("/p".into()), None);
+        assert_eq!(pane.saved, Saved { pinned: Some("/p".into()), ..Saved::default() });
+        let pane = Pane::new("k4".into(), &Here::Nothing, None);
+        assert_eq!(pane.saved, Saved::default());
     }
 
     #[test]

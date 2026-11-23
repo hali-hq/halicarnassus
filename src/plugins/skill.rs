@@ -682,6 +682,10 @@ Rules:
   other window tabs aren't on screen: `host::offscreen()` lists what they show (a layout
   reports it with `host::set_offscreen`), so count those too before closing something no
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
+  The active thread may be one in another workspace: a panel that opens on a folder (git
+  history, files, an issue tracker) goes by `hal_sdk::workspace::here()` instead, which
+  reads what the layout says the workspace on screen is about (`host::current_workspace`,
+  reported with `host::set_workspace_context`): the thread it shows, else its project.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
   `host::user_input_age()` is how long ago the user clicked or pressed a key that moves
   about: a focus or active-thread change right after it was the user's, not an agent's.

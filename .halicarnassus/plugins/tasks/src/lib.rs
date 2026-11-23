@@ -111,12 +111,20 @@ struct Tasks {
 }
 
 impl Tasks {
-    /// Follow the active thread's repository; reload if it changed.
+    /// Follow the workspace you're in: the repository of the thread it
+    /// shows, else of the project it's tagged with, never another
+    /// workspace's (`workspace::here`). Reload if it changed.
     fn sync_place(&mut self) {
-        let cwd = host::active_thread()
-            .and_then(|id| host::thread(&id))
-            .map(|t| t.cwd)
-            .or_else(|| host::projects().into_iter().next().map(|p| p.path));
+        let cwd = match workspace::here() {
+            workspace::Here::Thread(id) => host::thread(&id).map(|t| t.cwd),
+            workspace::Here::Project(path) => Some(path),
+            workspace::Here::Nothing => None,
+            // A layout without workspaces: the active thread's.
+            workspace::Here::Unknown => host::active_thread()
+                .and_then(|id| host::thread(&id))
+                .map(|t| t.cwd)
+                .or_else(|| host::projects().into_iter().next().map(|p| p.path)),
+        };
         let place = cwd.map(|cwd| store::locate(&cwd));
         if place != self.place {
             // The first time (after loading) keeps the issue a reload restored.
@@ -762,7 +770,7 @@ impl Tasks {
     }
 
     /// `open <id>`: show the issue in a Tasks pane (opening one if none is on
-    /// screen), from the active thread's repository.
+    /// screen), from the workspace's repository.
     fn show_issue(&mut self, args: &[String]) -> Result<String, String> {
         let [raw] = args else { return Err("Usage: open <id>".into()) };
         self.sync_place();
@@ -934,7 +942,7 @@ impl Tasks {
                 .child(text(blocked.clone()).text_xs().text_color("text-faint"));
         }
         let Some(place) = &self.place else {
-            return out.child(text("Open a thread in a project to see its tasks.").text_sm());
+            return out.child(text("Open a thread here, or tag this workspace with a project, to see its tasks.").text_sm());
         };
         out = out
             .child(text(format!("{} has no task tracker yet.", place.main)).text_sm())
@@ -1296,7 +1304,11 @@ impl Plugin for Tasks {
                 self.reload();
             }
             HostEvent::PathChanged(_) => self.reload(),
-            HostEvent::ViewsChanged => self.note_views(),
+            // Perhaps another workspace, or this one got a project.
+            HostEvent::ViewsChanged => {
+                self.sync_place();
+                self.note_views();
+            }
             // Read them again on the next render.
             HostEvent::KeybindingsChanged => self.keys = None,
             _ => {}

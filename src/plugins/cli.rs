@@ -872,6 +872,14 @@ fn views(cx: &mut App) -> String {
     if out.is_empty() {
         out.push("No views on screen.".into());
     }
+    if let Some(super::screen::WorkspaceContext { project, thread }) = super::screen::current_workspace(cx) {
+        let none = || "none".to_owned();
+        out.push(format!(
+            "\nThis workspace is about: project {}, thread {}",
+            project.unwrap_or_else(none),
+            thread.unwrap_or_else(none)
+        ));
+    }
     match registry::call_layout("workspaces", &[], cx) {
         Ok(workspaces) => out.push(format!("\n{workspaces}")),
         Err(_) => {
