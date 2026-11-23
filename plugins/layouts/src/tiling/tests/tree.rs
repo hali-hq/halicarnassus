@@ -59,6 +59,7 @@ fn narrow_panes_are_cramped() {
         widths: vec![(2, 200.), (3, 900.)],
         islands: false,
         bare: false,
+        numbered: Vec::new(),
     };
     assert!(cx.cramped(2));
     assert!(!cx.cramped(3));

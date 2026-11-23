@@ -1768,6 +1768,22 @@ interface host {
     /// One plugin's panel at a time: the latest call wins. `none` stops
     /// yours. Set it in `init`: it's forgotten when your plugin reloads.
     set-modifier-hint: func(panel: option<string>, delay-ms: u32);
+    /// Be told when the user holds modifier keys and nothing else, on the
+    /// modifier hint's terms (see `set-modifier-hint`) but with no panel:
+    /// once the same modifiers have been held for `delay-ms` milliseconds
+    /// (at most 10 s), when one is added or released while you've been
+    /// told, and when the hold ends (all released, a key or the mouse
+    /// pressed, the window loses focus, a modal comes up…). Each time you
+    /// get `ui-event::timer(token)`; read what's held with
+    /// `held-modifiers`. For drawing something in your own views while a
+    /// modifier is held (numbers on what a ⌃-digit goes to, say). Any
+    /// number of plugins can watch. `none` stops it. Set it in `init`:
+    /// it's forgotten when your plugin reloads.
+    watch-modifiers: func(token: option<string>, delay-ms: u32);
+    /// The modifiers held, as `watch-modifiers` last told you: those of
+    /// "ctrl", "alt", "shift", "cmd" and "fn", in that order. Empty when
+    /// the hold ended, hasn't lasted your delay yet, or you don't watch.
+    held-modifiers: func() -> list<string>;
 
     // ---- Notifications --------------------------------------------------------
     /// Tell the user something: a toast in the window's corner, kept in the

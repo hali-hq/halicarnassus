@@ -650,6 +650,12 @@ impl Host for HostState {
     fn set_modifier_hint(&mut self, panel: Option<String>, delay_ms: u32) {
         self.effects.push(Effect::SetModifierHint(panel, delay_ms));
     }
+    fn watch_modifiers(&mut self, token: Option<String>, delay_ms: u32) {
+        self.effects.push(Effect::WatchModifiers(token, delay_ms));
+    }
+    fn held_modifiers(&mut self) -> Vec<String> {
+        super::hint::held_for(&self.plugin_id, self.app())
+    }
 
     // ---- Notifications ------------------------------------------------------------
 
