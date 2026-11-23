@@ -2224,6 +2224,30 @@ interface host {
     webview-find: func(handle: u32, query: string, forward: bool);
     /// Close the page.
     webview-close: func(handle: u32);
+
+    /// A JavaScript dialog a page is waiting on (see `webview-dialog`).
+    record webview-dialog-info {
+        /// "alert" (OK only), "confirm" (OK or Cancel) or "prompt" (a line
+        /// of text, or Cancel).
+        kind: string,
+        message: string,
+        /// A prompt's suggested answer; empty for the others.
+        default-text: string,
+        /// Who's asking: the host (and port) of the frame that opened it,
+        /// e.g. "localhost:3000"; empty for a page with none (a file).
+        origin: string,
+    }
+
+    /// The dialog page `handle` is waiting on (`alert()`, `confirm()`,
+    /// `prompt()`), if any. The page's scripts wait until it's answered.
+    /// When one opens or goes you get the page's `on-change`, and the page
+    /// gives up the keyboard (it can't take keys meanwhile). Nothing can draw
+    /// over a page, so show it beside it. It goes unanswered (as Cancel) if
+    /// the page navigates or closes.
+    webview-dialog: func(handle: u32) -> option<webview-dialog-info>;
+    /// Answer page `handle`'s dialog: `ok` is OK (false: Cancel), and `text`
+    /// is a prompt's answer. Does nothing if it has none.
+    webview-answer-dialog: func(handle: u32, ok: bool, text: string);
 }
 
 world plugin {

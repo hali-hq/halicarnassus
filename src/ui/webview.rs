@@ -38,7 +38,7 @@ use objc2::{
     AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _,
     define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
+    runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
@@ -57,7 +57,10 @@ use objc2_web_kit::{
     WKWindowFeatures,
 };
 
-use crate::plugins::runtime::{t, wit::hal::plugin::host::WebviewInfo};
+use crate::plugins::runtime::{
+    t,
+    wit::hal::plugin::host::{WebviewDialogInfo, WebviewInfo},
+};
 
 /// The key paths of `WKWebView` that change what `webview-state` says.
 const OBSERVED: [&str; 6] = [
@@ -75,6 +78,9 @@ enum Event {
     Changed(u32),
     /// Page `handle` took the keyboard.
     Focused(u32),
+    /// Page `handle` opened a JavaScript dialog: it gives up the keyboard,
+    /// and its plugin is told.
+    Dialog(u32),
     /// Page `handle` wants `url` in a new window: open it in a new tab.
     NewWindow(u32, String),
     /// Page `handle` followed a link the browser can't show (mailto:…).
@@ -116,6 +122,47 @@ impl Drop for FilesReply {
         if let Some(done) = self.0.take() {
             done.call((std::ptr::null_mut(),));
         }
+    }
+}
+
+/// A JavaScript dialog a page waits on (`webview-dialog`), and WebKit's
+/// completion handler for it.
+struct Dialog {
+    info: WebviewDialogInfo,
+    reply: DialogReply,
+}
+
+/// WebKit's completion handler for a JavaScript dialog. It's called exactly
+/// once: with the answer given to [`DialogReply::answer`], or as Cancel when
+/// it's dropped unanswered (the page navigated or closed), so a page's
+/// scripts are never left waiting.
+struct DialogReply(Option<DialogBlock>);
+
+enum DialogBlock {
+    Alert(RcBlock<dyn Fn()>),
+    Confirm(RcBlock<dyn Fn(Bool)>),
+    Prompt(RcBlock<dyn Fn(*mut NSString)>),
+}
+
+impl DialogReply {
+    fn answer(&mut self, ok: bool, text: &str) {
+        match self.0.take() {
+            None => {}
+            Some(DialogBlock::Alert(done)) => done.call(()),
+            Some(DialogBlock::Confirm(done)) => done.call((Bool::new(ok),)),
+            Some(DialogBlock::Prompt(done)) if ok => {
+                let text = NSString::from_str(text);
+                // WebKit copies the string during the call.
+                done.call((Retained::as_ptr(&text).cast_mut(),));
+            }
+            Some(DialogBlock::Prompt(done)) => done.call((std::ptr::null_mut(),)),
+        }
+    }
+}
+
+impl Drop for DialogReply {
+    fn drop(&mut self) {
+        self.answer(false, "");
     }
 }
 
@@ -161,6 +208,12 @@ define_class!(
             self.failed(error);
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            // The page it was asked from is gone.
+            dismiss_dialog(self.ivars().handle);
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             send(Event::Changed(self.ivars().handle));
@@ -204,6 +257,40 @@ define_class!(
             // Answered once the user has picked; if the event goes nowhere
             // (the app is shutting down), dropping it answers "none".
             send(Event::PickFiles { multiple, directories, reply: FilesReply(Some(done.copy())) });
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_alert(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn()>,
+        ) {
+            self.dialog("alert", message, None, frame, DialogBlock::Alert(done.copy()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_confirm(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(Bool)>,
+        ) {
+            self.dialog("confirm", message, None, frame, DialogBlock::Confirm(done.copy()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_prompt(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            self.dialog("prompt", prompt, default_text, frame, DialogBlock::Prompt(done.copy()));
         }
     }
 
@@ -253,6 +340,48 @@ impl Delegate {
             return WKNavigationActionPolicy::Cancel;
         }
         WKNavigationActionPolicy::Allow
+    }
+
+    /// A JavaScript dialog: kept on the page until its plugin answers it.
+    fn dialog(
+        &self,
+        kind: &str,
+        message: &NSString,
+        default_text: Option<&NSString>,
+        frame: &WKFrameInfo,
+        block: DialogBlock,
+    ) {
+        let handle = self.ivars().handle;
+        // SAFETY: plain getters on a live frame and its origin, on the main thread.
+        let origin = unsafe {
+            let origin = frame.securityOrigin();
+            let host = origin.host().to_string();
+            match origin.port() {
+                port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
+                _ => host,
+            }
+        };
+        let dialog = Dialog {
+            info: WebviewDialogInfo {
+                kind: kind.to_owned(),
+                message: message.to_string(),
+                default_text: default_text.map(|t| t.to_string()).unwrap_or_default(),
+                origin,
+            },
+            reply: DialogReply(Some(block)),
+        };
+        // One at a time: a page's scripts wait for each. Anything left over
+        // (an earlier one, or this one with no page to keep it) is answered
+        // as it drops, outside the borrow.
+        let left_over = PAGES.with(|pages| match pages.try_borrow_mut() {
+            Ok(mut pages) => match pages.get_mut(&handle) {
+                Some(page) => page.dialog.replace(dialog),
+                None => Some(dialog),
+            },
+            Err(_) => Some(dialog),
+        });
+        drop(left_over);
+        send(Event::Dialog(handle));
     }
 
     fn failed(&self, error: &NSError) {
@@ -374,6 +503,8 @@ struct Page {
     /// It had the keyboard when it was covered: it gets it back when it's
     /// uncovered, if GPUI's focus is back on its view by then.
     regain_keyboard: bool,
+    /// The JavaScript dialog it's waiting on.
+    dialog: Option<Dialog>,
 }
 
 impl Drop for Page {
@@ -456,6 +587,15 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     for event in batch {
         match event {
             Event::Changed(handle) => changed.push(handle),
+            Event::Dialog(handle) => {
+                // A page waiting on a dialog can't take keys: they go to
+                // GPUI, for the plugin's dialog.
+                let web = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone()));
+                if let Some(web) = web {
+                    release_keyboard(&web);
+                }
+                changed.push(handle);
+            }
             Event::Focused(handle) => {
                 PENDING_FOCUS.set(None);
                 let view = PAGES.with_borrow(|pages| pages.get(&handle).and_then(|p| p.view));
@@ -648,6 +788,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         snapshotting: false,
         covered: false,
         regain_keyboard: false,
+        dialog: None,
     };
     load(&page.web, url);
     PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
@@ -701,12 +842,15 @@ fn web_of(plugin: &str, handle: u32) -> Option<Retained<HalWebView>> {
 
 pub fn navigate(plugin: &str, handle: u32, url: &str) {
     if let Some(web) = web_of(plugin, handle) {
+        // Leaving the page: its dialog goes (it might hold up the load).
+        dismiss_dialog(handle);
         load(&web, url);
     }
 }
 
 pub fn back(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         // SAFETY: a live web view, on the main thread.
         unsafe { web.goBack() };
     }
@@ -714,6 +858,7 @@ pub fn back(plugin: &str, handle: u32) {
 
 pub fn forward(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         // SAFETY: as above.
         unsafe { web.goForward() };
     }
@@ -721,6 +866,7 @@ pub fn forward(plugin: &str, handle: u32) {
 
 pub fn reload(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         set_error(handle, None);
         // SAFETY: as above.
         unsafe { web.reload() };
@@ -799,12 +945,61 @@ pub fn close_plugin(plugin: &str) {
 
 /// A page that's going away gives the keyboard back to GPUI's view.
 fn release_keyboard_from(page: Option<&Page>) {
-    let Some(page) = page else { return };
-    if has_keyboard(&page.web)
-        && let Some(window) = page.web.window()
+    if let Some(page) = page {
+        release_keyboard(&page.web);
+    }
+}
+
+/// If `web` has the keyboard, it goes back to GPUI's view.
+fn release_keyboard(web: &HalWebView) {
+    if has_keyboard(web)
+        && let Some(window) = web.window()
         && let Some(gpui_view) = GPUI_VIEW.with_borrow(Clone::clone)
     {
         window.makeFirstResponder(Some(&gpui_view));
+    }
+}
+
+/// `webview-dialog`.
+pub fn dialog(plugin: &str, handle: u32) -> Option<WebviewDialogInfo> {
+    PAGES.with_borrow(|pages| {
+        pages
+            .get(&handle)
+            .filter(|p| p.plugin == plugin)
+            .and_then(|p| p.dialog.as_ref())
+            .map(|d| d.info.clone())
+    })
+}
+
+/// `webview-answer-dialog`.
+pub fn answer_dialog(plugin: &str, handle: u32, ok: bool, text: &str) {
+    let dialog = PAGES.with_borrow_mut(|pages| {
+        pages
+            .get_mut(&handle)
+            .filter(|p| p.plugin == plugin)
+            .and_then(|p| p.dialog.take())
+    });
+    // Answered outside the borrow: WebKit may call back meanwhile.
+    if let Some(mut dialog) = dialog {
+        dialog.reply.answer(ok, text);
+        send(Event::Changed(handle));
+    }
+}
+
+/// Page `handle` navigated away from its dialog, or is about to: it goes
+/// unanswered (Cancel).
+fn dismiss_dialog(handle: u32) {
+    // Called from WebKit's callbacks too, which may come while the pages
+    // are borrowed (a page being set up has no dialog).
+    let dialog = PAGES.with(|pages| {
+        pages
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut pages| pages.get_mut(&handle)?.dialog.take())
+    });
+    if dialog.is_some() {
+        drop(dialog);
+        send(Event::Changed(handle));
     }
 }
 
@@ -1180,15 +1375,32 @@ pub fn default_page() -> Option<u32> {
         .map(|p| p.handle)
 }
 
+/// Page `handle` (any plugin's), for `hal browser`. Not while it waits on a
+/// JavaScript dialog: its scripts and pictures wait too, so nothing would
+/// come back until someone answered it.
+fn web_for_hal(handle: u32) -> Result<Retained<HalWebView>, String> {
+    PAGES.with_borrow(|pages| match pages.get(&handle) {
+        None => Err(format!(
+            "There's no page {handle}. `hal browser` lists them."
+        )),
+        Some(page) if page.dialog.is_some() => Err(format!(
+            "Page {handle} is waiting on a JavaScript dialog (alert, confirm or prompt): \
+             answer it in its pane first."
+        )),
+        Some(page) => Ok(page.web.clone()),
+    })
+}
+
 /// Run `js` in page `handle` (any plugin's) and get its result as text:
 /// strings as they are, other values as JSON.
 pub fn eval(handle: u32, js: &str) -> oneshot::Receiver<Result<String, String>> {
     let (tx, rx) = oneshot::channel();
-    let Some(web) = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone())) else {
-        let _ = tx.send(Err(format!(
-            "There's no page {handle}. `hal browser` lists them."
-        )));
-        return rx;
+    let web = match web_for_hal(handle) {
+        Ok(web) => web,
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return rx;
+        }
     };
     let tx = RefCell::new(Some(tx));
     let done = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
@@ -1255,11 +1467,12 @@ fn js_value(value: &AnyObject) -> String {
 /// Save a picture of page `handle` (what's visible of it) as a PNG.
 pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Result<(), String>> {
     let (tx, rx) = oneshot::channel();
-    let Some(web) = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone())) else {
-        let _ = tx.send(Err(format!(
-            "There's no page {handle}. `hal browser` lists them."
-        )));
-        return rx;
+    let web = match web_for_hal(handle) {
+        Ok(web) => web,
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return rx;
+        }
     };
     let tx = RefCell::new(Some(tx));
     let done = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
@@ -1290,6 +1503,8 @@ pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Re
 /// Pictures of the pages on screen, for a window capture (GPUI's render of
 /// the window can't see them): where each is (its bounds, and the part of it
 /// that's visible, in window points) and its picture, when WebKit has it.
+/// A page waiting on a JavaScript dialog is left out: WebKit can't take its
+/// picture until the dialog's answered.
 #[allow(clippy::type_complexity, reason = "one use, spelled out in the doc")]
 pub fn capture_pages() -> Vec<(
     Bounds<Pixels>,
@@ -1299,6 +1514,7 @@ pub fn capture_pages() -> Vec<(
     let shown: Vec<(Placed, Retained<HalWebView>)> = PAGES.with_borrow(|pages| {
         pages
             .values()
+            .filter(|p| p.dialog.is_none())
             .filter_map(|p| Some((p.shown?.0, p.web.clone())))
             .collect()
     });
