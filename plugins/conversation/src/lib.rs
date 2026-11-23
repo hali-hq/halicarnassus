@@ -215,12 +215,15 @@ impl Plugin for Conversation {
                 if view.width > 0. && self.docked.insert(thread.clone(), docked) != Some(docked) {
                     host::request_render();
                 }
+                // The tiling layout mounts island panes with
+                // `{"chrome":"islands"}`: no line under their header to meet.
+                let island = prop(view, "chrome").as_deref() == Some("islands");
                 match self.drawers.get(&thread) {
                     Some(picked) if docked => div()
                         .size_full()
                         .flex_row()
                         .child(div().flex_1().min_w_0().h_full().child(conversation))
-                        .child(drawer::docked(&thread, picked)),
+                        .child(drawer::docked(&thread, picked, island)),
                     _ => conversation,
                 }
             }
