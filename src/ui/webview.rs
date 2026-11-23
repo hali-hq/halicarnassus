@@ -688,13 +688,23 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     }
     changed.sort_unstable();
     changed.dedup();
-    let targets: Vec<(String, String)> = PAGES.with_borrow(|pages| {
+    let mut targets: Vec<(String, String)> = PAGES.with_borrow(|pages| {
         changed
             .iter()
-            .filter_map(|h| pages.get(h))
+            .filter_map(|h| match pages.get(h) {
+                Some(page) => Some(page),
+                // A page that's closed, with downloads that carry on: its
+                // plugin hears through another of its pages, if it has one.
+                None => {
+                    let plugin = downloads::plugin_of(*h)?;
+                    pages.values().find(|p| p.plugin == plugin)
+                }
+            })
             .map(|p| (p.plugin.clone(), p.on_change.clone()))
             .collect()
     });
+    targets.sort_unstable();
+    targets.dedup();
     for (plugin, action) in targets {
         crate::plugins::registry::dispatch(&plugin, None, t::UiEvent::Action(action), cx);
     }

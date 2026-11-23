@@ -24235,8 +24235,10 @@ pub mod hal {
             /// file sent as an attachment, a type WebKit doesn't display, a link
             /// with `download`) is saved to the Downloads folder under a name no
             /// file there has. You get the page's `on-change` when one starts, a few
-            /// times a second while it runs, and when it ends. They're kept until
-            /// you forget them (or the app quits).
+            /// times a second while it runs, and when it ends; once that page is
+            /// closed, another of your pages' (with none open, nothing: read the list
+            /// when you next open one). They're kept until you forget them (or the
+            /// app quits).
             #[allow(async_fn_in_trait)]
             pub fn webview_downloads() -> _rt::Vec<WebviewDownload> {
                 unsafe {
