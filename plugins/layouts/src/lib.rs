@@ -359,6 +359,7 @@ impl Plugin for Layouts {
         if changed {
             self.save();
         }
+        self.ws.note_elsewhere();
         // With several workspaces, their tabs take the title bar.
         if self.ws.has_tabs() {
             div()
@@ -461,7 +462,11 @@ impl Plugin for Layouts {
             }
             event => match self.ws.handle(&event) {
                 Some(changed) => changed,
-                None => self.tiling().handle(&event),
+                None => {
+                    self.ws.note_elsewhere();
+                    let changed = self.tiling().handle(&event);
+                    self.ws.follow_jump() || changed
+                }
             },
         };
         if changed {
