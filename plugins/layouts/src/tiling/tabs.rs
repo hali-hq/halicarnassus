@@ -47,15 +47,19 @@ impl Tiling {
     }
 
     /// Close tab `ix` of `pane` (the pane itself if it's the last). What it
-    /// showed goes on running. Returns whether anything closed.
+    /// showed goes on running, and ⌘Z reopens it. Returns whether anything
+    /// closed.
     pub fn close_tab(&mut self, pane: u32, ix: usize) -> bool {
-        let Some(p) = self.root.pane_mut(pane) else { return false };
+        let Some(p) = self.root.pane(pane) else { return false };
         if p.tab_count() < 2 {
             return ix == 0 && self.request_close(pane);
         }
         let shown = ix == p.current_tab();
-        p.close_tab(ix);
-        let show = p.show.clone();
+        self.forget_redo();
+        if !self.close_tab_undoably(pane, ix) {
+            return false;
+        }
+        let show = self.root.pane(pane).map(|p| p.show.clone()).unwrap_or_default();
         if shown {
             self.focus(pane);
             self.after_tab_change(pane, &show);

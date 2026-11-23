@@ -187,6 +187,8 @@ impl Plugin for Layouts {
             .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
+            .command("undo-close", "Pane: Reopen the pane or tab just closed (undo)", Some("cmd-z"))
+            .command("redo-close", "Pane: Close again what was reopened (redo)", Some("cmd-shift-z"))
             .command("new-tab", "Pane: New tab", Some("cmd-t"))
             .command("next-tab", "Pane: Next tab", Some("ctrl-tab"))
             .command("previous-tab", "Pane: Previous tab", Some("ctrl-shift-tab"))
@@ -401,6 +403,12 @@ impl Plugin for Layouts {
                     }),
                     "close-pane" => self.command(|t| {
                         t.close_focused();
+                    }),
+                    "undo-close" => self.command(|t| {
+                        t.undo_close();
+                    }),
+                    "redo-close" => self.command(|t| {
+                        t.redo_close();
                     }),
                     "back" => self.command(|t| {
                         t.go(false);

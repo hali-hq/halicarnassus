@@ -140,6 +140,7 @@ impl Persist for Tiling {
             flash: None,
             elsewhere: Vec::new(),
             jump: None,
+            history: History::default(),
         })
     }
 }

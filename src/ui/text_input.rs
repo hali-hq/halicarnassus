@@ -50,6 +50,8 @@ actions!(
         Cut,
         Copy,
         ShowCharacterPalette,
+        Undo,
+        Redo,
     ]
 );
 
@@ -91,6 +93,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
+        // A field with nothing to undo or redo passes these on (to the
+        // layout's undo of closed panes): see `TextInput::undo`.
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
     ]);
 }
 
@@ -135,6 +141,72 @@ enum Snap {
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
+/// How many steps back ⌘Z goes in a field.
+const MAX_UNDO: usize = 200;
+/// How much text those steps may hold between them: each keeps a copy of
+/// the whole text, and a pasted log can be large.
+const MAX_UNDO_BYTES: usize = 16 << 20;
+
+/// The text, selection and chips at one moment, for ⌘Z to go back to.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    content: String,
+    selected_range: Range<usize>,
+    spans: Vec<Span>,
+}
+
+/// What an edit did: a run of typing, or of deleting a character at a
+/// time, is one ⌘Z step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    /// One character typed, nothing replaced.
+    Typing,
+    /// One character deleted.
+    Deleting,
+    Other,
+}
+
+/// What ⌘Z and ⌘⇧Z go back and forward through. Only the user's edits go
+/// on it: text a plugin sets (`set-input-text`) starts it afresh.
+#[derive(Debug, Default)]
+struct EditHistory {
+    /// The text before each step, the latest last.
+    undo: Vec<Snapshot>,
+    /// What ⌘Z went back from, the latest last. A new edit forgets it.
+    redo: Vec<Snapshot>,
+    /// The kind of the last edit and where it left the cursor: an edit of
+    /// the same kind right there joins its step.
+    last: Option<(EditKind, usize)>,
+}
+
+impl EditHistory {
+    /// Note `before`, the text as it is before an edit of `kind` that
+    /// replaces `range` with `inserted` bytes: a new step, unless the edit
+    /// carries on the last one's run.
+    fn will_edit(&mut self, before: impl FnOnce() -> Snapshot, kind: EditKind, range: &Range<usize>, inserted: usize) {
+        let carries_on = match (kind, self.last) {
+            (EditKind::Typing, Some((EditKind::Typing, at))) => range.start == at,
+            // Backspace (the range ends there) or Delete (it starts there).
+            (EditKind::Deleting, Some((EditKind::Deleting, at))) => range.end == at || range.start == at,
+            _ => false,
+        };
+        if !carries_on {
+            self.undo.push(before());
+            let mut bytes: usize = self.undo.iter().map(|s| s.content.len()).sum();
+            // The latest step stays, however large.
+            while self.undo.len() > 1 && (self.undo.len() > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+                bytes -= self.undo.remove(0).content.len();
+            }
+        }
+        self.redo.clear();
+        self.last = Some((kind, range.start + inserted));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -156,6 +228,8 @@ pub struct TextInput {
     /// The chip a mouse press landed on (its range): a release on the same
     /// chip, without dragging, clicks it.
     pressed_span: Option<Range<usize>>,
+    /// The user's edits, for ⌘Z and ⌘⇧Z.
+    history: EditHistory,
 }
 
 /// The last painted layout: one wrapped line per `\n`-separated paragraph
@@ -315,6 +389,7 @@ impl TextInput {
             was_focused: false,
             spans: Vec::new(),
             pressed_span: None,
+            history: EditHistory::default(),
         }
     }
 
@@ -375,6 +450,7 @@ impl TextInput {
         self.selected_range = at..at;
         self.selection_reversed = false;
         self.spans.clear();
+        self.history = EditHistory::default();
     }
 
     /// If `key` is intercepted, report it to the owner instead of handling it.
@@ -421,6 +497,7 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let range = self.clamp_offset(range.start)..self.clamp_offset(range.end);
+        self.will_edit(&range, text);
         self.content.replace_range(range.clone(), text);
         self.adjust_spans(&range, text.len());
         let cursor = range.start + text.len();
@@ -442,9 +519,13 @@ impl TextInput {
         &self.content
     }
 
+    /// Replace the text (a plugin's `set-input-text`). ⌘Z doesn't go back
+    /// past it: after a message is sent and the field cleared, ⌘Z reaches the
+    /// layout again.
     pub fn set_text(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.content = text.into();
         self.spans.clear();
+        self.history = EditHistory::default();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -676,6 +757,74 @@ impl TextInput {
         _: &mut Context<Self>,
     ) {
         window.show_character_palette();
+    }
+
+    /// ⌘Z: back a step. A field with nothing to undo or redo passes the key
+    /// on, so ⌘Z reopens a closed pane while a fresh composer has the
+    /// keyboard; one with a history keeps it, so undoing all the typing
+    /// doesn't run on into the layout.
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.is_empty() {
+            cx.propagate();
+            return;
+        }
+        // Mid-composition the text belongs to the IME.
+        if self.marked_range.is_some() {
+            return;
+        }
+        if let Some(earlier) = self.history.undo.pop() {
+            let now = self.snapshot();
+            self.history.redo.push(now);
+            self.go_to(earlier, window, cx);
+        }
+    }
+
+    /// ⌘⇧Z: forward a step (see [`TextInput::undo`]).
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.is_empty() {
+            cx.propagate();
+            return;
+        }
+        if self.marked_range.is_some() {
+            return;
+        }
+        if let Some(later) = self.history.redo.pop() {
+            let now = self.snapshot();
+            self.history.undo.push(now);
+            self.go_to(later, window, cx);
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { content: self.content.clone(), selected_range: self.selected_range.clone(), spans: self.spans.clone() }
+    }
+
+    /// Put the text, selection and chips back as `snapshot` has them.
+    fn go_to(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = snapshot.content;
+        self.selected_range = snapshot.selected_range;
+        self.spans = snapshot.spans;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.preferred_x = None;
+        self.history.last = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Note the text before `range` is replaced with `new_text`, for ⌘Z.
+    fn will_edit(&mut self, range: &Range<usize>, new_text: &str) {
+        let kind = if new_text.is_empty() && !range.is_empty() && self.next_boundary(range.start) == range.end {
+            EditKind::Deleting
+        } else if range.is_empty() && new_text != "\n" && new_text.graphemes(true).count() == 1 {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        };
+        let (content, selected_range, spans) = (&self.content, &self.selected_range, &self.spans);
+        let before = || Snapshot { content: content.clone(), selected_range: selected_range.clone(), spans: spans.clone() };
+        self.history.will_edit(before, kind, range, new_text.len());
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1025,6 +1174,12 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        if self.marked_range.is_some() {
+            // Committing a composition: its step began with it.
+            self.history.last = None;
+        } else {
+            self.will_edit(&range, new_text);
+        }
         self.content.replace_range(range.clone(), new_text);
         self.adjust_spans(&range, new_text.len());
         let cursor = range.start + new_text.len();
@@ -1051,6 +1206,11 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        // A composition starting is a step; its updates aren't.
+        if self.marked_range.is_none() {
+            self.will_edit(&range, new_text);
+            self.history.last = None;
+        }
         self.content.replace_range(range.clone(), new_text);
         self.adjust_spans(&range, new_text.len());
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
@@ -1146,6 +1306,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
@@ -1501,6 +1663,50 @@ mod tests {
 
     fn ranges(spans: &[Span]) -> Vec<Range<usize>> {
         spans.iter().map(|s| s.range.clone()).collect()
+    }
+
+    fn snap(text: &str) -> Snapshot {
+        Snapshot { content: text.into(), selected_range: text.len()..text.len(), spans: Vec::new() }
+    }
+
+    #[test]
+    fn runs_of_typing_or_deleting_are_one_undo_step() {
+        let mut h = EditHistory::default();
+        // "ab" typed, then a paste: two steps.
+        h.will_edit(|| snap(""), EditKind::Typing, &(0..0), 1);
+        h.will_edit(|| snap("a"), EditKind::Typing, &(1..1), 1);
+        h.will_edit(|| snap("ab"), EditKind::Other, &(2..2), 5);
+        assert_eq!(h.undo, [snap(""), snap("ab")]);
+        // Typing elsewhere, after a move, is a new step.
+        h.will_edit(|| snap("abhello"), EditKind::Typing, &(7..7), 1);
+        h.will_edit(|| snap("abhello!"), EditKind::Typing, &(0..0), 1);
+        assert_eq!(h.undo.len(), 4);
+        // Backspaces in a row are one step, and Deletes too.
+        h.will_edit(|| snap("!abhello!"), EditKind::Deleting, &(8..9), 0);
+        h.will_edit(|| snap("!abhello"), EditKind::Deleting, &(7..8), 0);
+        h.will_edit(|| snap("!abhell"), EditKind::Deleting, &(7..8), 0);
+        assert_eq!(h.undo.len(), 5);
+        // An edit forgets what ⌘Z went back from.
+        h.redo.push(snap("x"));
+        h.will_edit(|| snap("y"), EditKind::Other, &(0..1), 0);
+        assert!(h.redo.is_empty());
+    }
+
+    #[test]
+    fn undo_history_stays_bounded() {
+        let mut h = EditHistory::default();
+        for i in 0..MAX_UNDO + 10 {
+            h.will_edit(|| snap(&i.to_string()), EditKind::Other, &(0..0), 0);
+        }
+        assert_eq!(h.undo.len(), MAX_UNDO);
+        assert_eq!(h.undo[0], snap("10"));
+        // And so does the text they keep.
+        let big = "x".repeat(MAX_UNDO_BYTES / 3);
+        for _ in 0..5 {
+            h.will_edit(|| snap(&big), EditKind::Other, &(0..0), 0);
+        }
+        assert!(h.undo.iter().map(|s| s.content.len()).sum::<usize>() <= MAX_UNDO_BYTES);
+        assert_eq!(h.undo.len(), 3);
     }
 
     #[test]
