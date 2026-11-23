@@ -45,6 +45,27 @@ const DETAIL_KEYS: [(&str, &str, &[&str], &str); 11] = [
     ("comment", "Tasks: Write a comment", &["c"], "comment"),
 ];
 
+/// Keys the list takes while it has the keyboard (not the filter): (name,
+/// title, default keys, hint). The filter moves the selection with ↑↓ and
+/// page keys too, and Esc in an empty filter hands the keyboard to the list.
+const LIST_KEYS: [(&str, &str, &[&str], &str); 11] = [
+    ("select-next", "Tasks: Select the next issue in the list", &["down", "j"], ""),
+    ("select-prev", "Tasks: Select the previous issue in the list", &["up", "k"], ""),
+    ("select-page-down", "Tasks: Select a page down the list", &["pagedown"], ""),
+    ("select-page-up", "Tasks: Select a page up the list", &["pageup"], ""),
+    ("select-first", "Tasks: Select the first issue in the list", &["home", "cmd-up"], ""),
+    ("select-last", "Tasks: Select the last issue in the list", &["end", "cmd-down"], ""),
+    ("open-selected", "Tasks: Open the selected issue", &["enter", "o"], "open"),
+    ("filter", "Tasks: Filter, or type a new issue's title", &["/", "n"], "filter"),
+    ("toggle-closed", "Tasks: Show or hide done and canceled", &["a"], "show done"),
+    ("sort-next", "Tasks: Sort by the next order", &["s"], "sort"),
+    ("clear-filter", "Tasks: Clear the filter", &["escape"], ""),
+];
+/// Rows a page key moves at least.
+const MIN_PAGE_ROWS: usize = 3;
+/// About how tall a row of the list is, for page keys.
+const ROW_HEIGHT: f32 = 30.;
+
 #[derive(Default)]
 struct Tasks {
     /// The repository shown: from the active thread's folder.
@@ -83,6 +104,8 @@ struct Tasks {
     /// is empty during `init`), and what we last asked the host for.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     view_keys: Vec<String>,
+    /// Rows a page key moves (from the view's height).
+    page_rows: usize,
     /// The view that last handled an event, to give the keyboard back to.
     view: Option<u64>,
 }
@@ -130,7 +153,12 @@ impl Tasks {
             }
         }
         let (issues, errors) = store::load_all(&shown.tasks());
+        // Keep the same issue selected, wherever it moved to.
+        let selected = self.visible().get(self.selected).map(|i| i.id.clone());
         self.issues = issues;
+        if let Some(ix) = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)) {
+            self.selected = ix;
+        }
         self.errors = errors;
         self.claims = store::load_claims(&shown);
         let want = vec![shown.tasks()];
@@ -354,7 +382,7 @@ impl Tasks {
             .child(
                 div().flex_1().min_w_0().child(
                     text_input(FILTER, "Filter, or type a title and ⌘⏎ to create")
-                        .intercept(&["up", "down", "enter", "cmd-enter", "escape"])
+                        .intercept(&["up", "down", "pageup", "pagedown", "enter", "cmd-enter", "escape"])
                         .max_lines(1),
                 ),
             )
@@ -505,7 +533,20 @@ impl Tasks {
                 );
             }
         }
-        out.child(line)
+        out.child(line).child(self.list_hints())
+    }
+
+    /// The list's keys, as bound now, in a faint line.
+    fn list_hints(&self) -> El {
+        let first = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
+        let mut hints = vec![format!("{}{} select", first("select-prev"), first("select-next"))];
+        hints.extend(
+            LIST_KEYS
+                .iter()
+                .filter(|(name, _, _, hint)| !hint.is_empty() && !self.keys_of(name).is_empty())
+                .map(|(name, _, _, hint)| format!("{} {hint}", first(name))),
+        );
+        text(hints.join(" · ")).text_xs().text_color("text-faint").truncate()
     }
 
     fn detail_view(&self, id: &str) -> El {
@@ -671,15 +712,21 @@ impl Tasks {
 
     /// Read the keys (the first render after loading, or after they were
     /// rebound), and tell the host which ones the view takes: the issue
-    /// view's while it shows an issue (not while editing), none otherwise.
+    /// view's while it shows an issue (not while editing), the list's while
+    /// it shows the list.
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            self.keys = Some(DETAIL_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect());
+            let names = DETAIL_KEYS.iter().chain(&LIST_KEYS).map(|(name, ..)| *name);
+            self.keys = Some(names.map(|name| (name, host::keys_for(name))).collect());
         }
-        let want: Vec<String> = match (&self.open, &self.keys) {
-            (Some(_), Some(keys)) if !self.editing => keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
-            _ => Vec::new(),
+        let names: Vec<&str> = if self.blocked.is_some() || !self.has_tracker || self.editing {
+            Vec::new()
+        } else if self.open.is_some() {
+            DETAIL_KEYS.iter().map(|(name, ..)| *name).collect()
+        } else {
+            LIST_KEYS.iter().map(|(name, ..)| *name).collect()
         };
+        let want: Vec<String> = names.iter().flat_map(|name| self.keys_of(name).iter().cloned()).collect();
         if want != self.view_keys {
             host::set_view_keys(&want);
             self.view_keys = want;
@@ -739,20 +786,73 @@ impl Tasks {
         self.open_issue(id);
     }
 
-    /// A key the issue view took (`set_view_keys`).
-    fn detail_key(&mut self, key: &str) {
-        let Some((name, ..)) = DETAIL_KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
-            return;
+    /// Select row `ix` of the list (clamped to it), scrolled into view.
+    fn select(&mut self, ix: usize) {
+        let rows = self.visible();
+        let Some(last) = rows.len().checked_sub(1) else { return };
+        let ix = ix.min(last);
+        // The scroller's children are the rows, with a heading before each
+        // status group: count the headings up to this row's.
+        let statuses: Vec<Status> = rows[..=ix].iter().map(|i| self.status_of(i)).collect();
+        let headings = 1 + statuses.windows(2).filter(|w| w[0] != w[1]).count();
+        // A group's first row brings its heading into view with it.
+        let first_in_group = ix == 0 || statuses[ix - 1] != statuses[ix];
+        let child = ix + headings - usize::from(first_in_group);
+        self.selected = ix;
+        host::scroll_to_child(ROWS, u32::try_from(child).unwrap_or(u32::MAX));
+    }
+
+    /// One of `LIST_KEYS` (by name), from the list or the filter.
+    fn list_key(&mut self, name: &str) {
+        let page = self.page_rows.max(MIN_PAGE_ROWS);
+        match name {
+            "select-next" => self.select(self.selected + 1),
+            "select-prev" => self.select(self.selected.saturating_sub(1)),
+            "select-page-down" => self.select(self.selected + page),
+            "select-page-up" => self.select(self.selected.saturating_sub(page)),
+            "select-first" => self.select(0),
+            "select-last" => self.select(usize::MAX),
+            "open-selected" => {
+                if let Some(id) = self.visible().get(self.selected).map(|i| i.id.clone()) {
+                    self.open_issue(id);
+                }
+            }
+            "filter" => host::focus_input(FILTER),
+            "clear-filter" => {
+                self.filter.clear();
+                self.selected = 0;
+                host::set_input_text(FILTER, "");
+            }
+            "toggle-closed" => self.action("toggle-closed"),
+            "sort-next" => {
+                let sort = cycle(&Sort::ALL, self.sort, true);
+                self.action(&format!("sort:{}", sort.key()));
+            }
+            _ => {}
+        }
+    }
+
+    /// A key the view took (`set_view_keys`): the list's or the issue view's.
+    fn view_key(&mut self, key: &str) {
+        let bound = |keys: &[(&'static str, &str, &[&str], &str)]| {
+            keys.iter().map(|(name, ..)| *name).find(|name| self.keys_of(name).iter().any(|k| k == key))
         };
+        if self.open.is_none() {
+            if let Some(name) = bound(&LIST_KEYS) {
+                self.list_key(name);
+            }
+            return;
+        }
+        let Some(name) = bound(&DETAIL_KEYS) else { return };
         // Back works on an issue that's gone too.
-        if *name == "back" {
+        if name == "back" {
             return self.action("back");
         }
         let Some(issue) = self.open.as_deref().and_then(|id| self.issue(id)) else {
             return;
         };
         let forward = name.ends_with("-next");
-        let action = match name.split_once('-').map_or(*name, |(stem, _)| stem) {
+        let action = match name.split_once('-').map_or(name, |(stem, _)| stem) {
             "next" => return self.step_issue(1),
             "prev" => return self.step_issue(-1),
             "status" => format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key()),
@@ -947,6 +1047,9 @@ fn key_label(key: &str) -> String {
     let base = match base {
         "escape" => "esc".to_owned(),
         "backspace" => "⌫".to_owned(),
+        "enter" => "⏎".to_owned(),
+        "up" => "↑".to_owned(),
+        "down" => "↓".to_owned(),
         b if shift.is_empty() => b.to_owned(),
         b => b.to_uppercase(),
     };
@@ -1066,6 +1169,7 @@ impl Plugin for Tasks {
             .command("open", "Tasks: Open", Some("cmd-shift-i"));
         DETAIL_KEYS
             .iter()
+            .chain(&LIST_KEYS)
             .fold(built, |m, (name, title, defaults, _)| m.key(name, title, defaults))
             .capability("read-files")
             .capability("write-files")
@@ -1095,7 +1199,9 @@ impl Plugin for Tasks {
         Some(format!("{}\n{}", self.open.as_deref().unwrap_or_default(), self.sort.key()))
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        // The list's rows: the view less its toolbar and footer.
+        self.page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
         if self.place.is_none() {
             self.sync_place();
         }
@@ -1136,31 +1242,32 @@ impl Plugin for Tasks {
                     self.post_comment(&id, false);
                 }
             }
-            // The issue view's own keys (it has the keyboard, not an input).
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.detail_key(&key),
+            // The view's own keys (it has the keyboard, not an input).
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.view_key(&key),
             UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => self.focus_view_itself(),
             UiEvent::InputKey((input, key)) if input.id == EDIT_TITLE || input.id == EDIT_DESC => {
                 self.action(if key == "cmd-enter" { "save" } else { "cancel-edit" });
                 self.focus_view_itself();
             }
-            UiEvent::InputKey((input, key)) if input.id == FILTER => {
-                let count = self.visible().len();
-                match key.as_str() {
-                    "up" => self.selected = self.selected.saturating_sub(1),
-                    "down" => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
-                    "enter" => match self.visible().get(self.selected).map(|i| i.id.clone()) {
-                        Some(id) => self.open_issue(id),
-                        None => self.create(),
-                    },
-                    "cmd-enter" => self.create(),
-                    "escape" => {
-                        self.filter.clear();
-                        host::set_input_text(FILTER, "");
-                    }
-                    _ => {}
+            UiEvent::InputKey((input, key)) if input.id == FILTER => match key.as_str() {
+                "up" => self.list_key("select-prev"),
+                "down" => self.list_key("select-next"),
+                "pageup" => self.list_key("select-page-up"),
+                "pagedown" => self.list_key("select-page-down"),
+                "enter" => match self.visible().get(self.selected).map(|i| i.id.clone()) {
+                    Some(id) => self.open_issue(id),
+                    None => self.create(),
+                },
+                "cmd-enter" => self.create(),
+                // Esc clears the filter, then hands the keyboard to the list.
+                "escape" if self.filter.is_empty() => self.focus_view_itself(),
+                "escape" => {
+                    self.filter.clear();
+                    self.selected = 0;
+                    host::set_input_text(FILTER, "");
                 }
-                host::scroll_to_child(ROWS, self.selected as u32);
-            }
+                _ => {}
+            },
             UiEvent::Action(a) => self.action(&a),
             UiEvent::Timer(t) if t == "sync" => self.sync_place(),
             UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => host::focus_input(FILTER),
@@ -1224,7 +1331,12 @@ impl Tasks {
                 self.act(result);
             }
             "create" => self.create(),
-            "toggle-closed" => self.show_closed = !self.show_closed,
+            "toggle-closed" => {
+                // Keep the selected issue selected if it's still shown.
+                let selected = self.visible().get(self.selected).map(|i| i.id.clone());
+                self.show_closed = !self.show_closed;
+                self.selected = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)).unwrap_or(0);
+            }
             "sort-menu" => self.sort_menu = !self.sort_menu,
             "sort-close" => self.sort_menu = false,
             "sort" => {
@@ -1239,7 +1351,7 @@ impl Tasks {
                 self.open = None;
                 self.editing = false;
                 self.notice = None;
-                host::scroll_to_child(ROWS, self.selected as u32);
+                self.select(self.selected);
                 focus_filter_soon();
             }
             "edit" => {
