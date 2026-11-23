@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795394943,
+      "by": "Paulius Imbrasas",
+      "text": "New host.capability(name) -> capability-state { allowed, waiting, unasked, declined, unavailable } in the WIT (additive: the gated calls keep their string errors, worded as before, for older plugins). grants.rs splits gate into standing/state/gate; waiting means the question is up or queued by this call. Terminal, viewer, files, changes, browser and the Tasks plugin use it instead of matching error text. Merged in 424f401.",
+      "thread": "Typed Capability Errors Task"
+    }
+  ],
   "created": 1795311135,
   "description": "`hal.terminal` tells \"waiting for approval\" from \"declined\" by matching the host's error text.\nA typed result (an error variant in the WIT) would be sturdier.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-hx08",
@@ -9,7 +16,7 @@
   ],
   "priority": 0,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Typed capability errors",
-  "updated": 1795318980
+  "updated": 1795394943
 }
