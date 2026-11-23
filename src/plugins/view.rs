@@ -1347,10 +1347,18 @@ impl PluginView {
                     .left(px(j.x - origin.x - JUNCTION / 2.))
                     .top(px(j.y - origin.y - JUNCTION / 2.))
                     .size(px(JUNCTION))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor(CursorStyle::Crosshair)
-                    .when(lit, |s| s.bg(divider_highlight()))
-                    // Between pills, a dot rather than a square.
-                    .when(gapped, |s| s.rounded_full())
+                    // What lights: smaller than what grabs, so it stays in the gap.
+                    .child(
+                        div()
+                            .size(px(JUNCTION_MARK))
+                            .when(lit, |s| s.bg(divider_highlight()))
+                            // Between pills, a dot rather than a square.
+                            .when(gapped, |s| s.rounded_full()),
+                    )
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1919,8 +1927,10 @@ const DIVIDER_GROUP: &str = "split-divider";
 /// How long a gapped divider's grip is (panes are at least twice as long).
 const PILL_LENGTH: f32 = 64.;
 
-/// Junction handles are this square, centered where the dividers meet.
-const JUNCTION: f32 = 11.;
+/// Junction handles grab this square, centered where the dividers meet.
+const JUNCTION: f32 = 21.;
+/// The mark a junction handle lights, centered in it.
+const JUNCTION_MARK: f32 = 13.;
 /// How far apart (px) dividers can be and still meet: a nested split sits
 /// inside its cell's 1px border.
 const JUNCTION_SLACK: f32 = 4.;
