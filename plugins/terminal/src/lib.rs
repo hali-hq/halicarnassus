@@ -316,9 +316,6 @@ impl Terminal {
             || host::offscreen().contains(&reference)
     }
 
-    /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
-    /// shell, which the pane then shows instead (once per view). Returns its
-    /// id ("" if it couldn't start: the tabbed panel says why).
     /// View `view` shows the tabbed panel. The first time we see it, with
     /// nothing in it, start a shell rather than show an empty panel. Not
     /// after closing the last tab (the panel stays as it is), nor while
@@ -333,6 +330,9 @@ impl Terminal {
         }
     }
 
+    /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
+    /// shell, which the pane then shows instead (once per view). Returns its
+    /// id ("" if it couldn't start: the tabbed panel says why).
     fn launch(&mut self, view: u64) -> String {
         if let Some(id) = self.launched.get(&view) {
             return id.clone();
