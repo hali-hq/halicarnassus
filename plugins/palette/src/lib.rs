@@ -1,10 +1,11 @@
 //! The ⌘K command palette: every plugin's commands, threads, and layouts in
 //! one fuzzy list. Plugins contribute entries just by declaring commands.
 //!
-//! Where you are comes first, then what you used last: the threads, files,
-//! terminals and panels you've been in and the commands and layouts you ran
-//! from here. "Last" is the host's list (`host::recent`), which the tiling
-//! layout's pane picker uses too, so both agree.
+//! Where you are comes first, then the threads being worked on (running,
+//! waiting for you, or started lately), then what you used last: the
+//! threads, files, terminals and panels you've been in and the commands and
+//! layouts you ran from here. "Last" is the host's list (`host::recent`),
+//! which the tiling layout's pane picker uses too, so both agree.
 
 use std::borrow::Cow;
 
@@ -18,6 +19,18 @@ const INPUT: &str = "palette";
 const ROWS: &str = "palette-rows";
 /// Rows shown at most.
 const MAX_ROWS: usize = 60;
+
+/// Why an entry leads the list with nothing typed, in the order listed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Recent {
+    /// Where you are.
+    Here,
+    /// A thread being worked on (`util::live_threads`), by its place there.
+    Live(usize),
+    /// Where you went, by its `util::recency`.
+    Visited(usize),
+}
+
 /// Where the palette kept its own recent list before the host had one
 /// (`host::kv_*`): moved to the host's once, then cleared.
 const OLD_RECENT_KEY: &str = "recent";
@@ -164,6 +177,8 @@ impl Palette {
             .collect();
         let mut threads = host::threads();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        // Threads being worked on, listed right after where you are.
+        let live = util::live_threads(&threads, host::now());
         for thread in threads {
             let project = thread.cwd.rsplit('/').next().unwrap_or_default().to_owned();
             let status = statuses.iter().position(|(id, _)| *id == thread.id).map(|ix| statuses.swap_remove(ix).1);
@@ -224,22 +239,33 @@ impl Palette {
         // host's list in order (as the tiling layout's pane picker ranks).
         let recent = host::recent();
         let current = self.current.as_deref();
-        let rank = |e: &Entry| util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k));
+        let visited = |e: &Entry| util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k));
+        let live_at = |e: &Entry| live.iter().position(|k| e.target.is(k));
         let query = self.query.trim();
         if query.is_empty() {
-            let mut ranked: Vec<(usize, Entry)> = Vec::new();
+            // Where you are, then the live threads, then where you went.
+            let mut ranked: Vec<(Recent, Entry)> = Vec::new();
             let mut rest = Vec::with_capacity(all.len());
             for e in all {
-                match rank(&e) {
-                    Some(r) => ranked.push((r, e)),
-                    None => rest.push(e),
-                }
+                let rank = match (visited(&e), live_at(&e)) {
+                    (Some(0), _) => Recent::Here,
+                    (_, Some(ix)) if ix < util::SHOWN_LIVE => Recent::Live(ix),
+                    (Some(r), _) => Recent::Visited(r),
+                    (None, _) => {
+                        rest.push(e);
+                        continue;
+                    }
+                };
+                ranked.push((rank, e));
             }
             ranked.sort_by_key(|(r, _)| *r);
-            let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
+            let mut visits = 0;
             let mut out = Vec::with_capacity(ranked.len() + rest.len());
-            for (ix, (_, mut e)) in ranked.into_iter().enumerate() {
-                if ix < shown {
+            for (rank, mut e) in ranked {
+                if let Recent::Visited(_) = rank {
+                    visits += 1;
+                }
+                if visits <= util::SHOWN_RECENT {
                     e.recent = true;
                     out.push(e);
                 } else {
@@ -249,6 +275,8 @@ impl Palette {
             out.extend(rest);
             return out;
         }
+        // A live thread counts as visited at its place among them.
+        let rank = |e: &Entry| visited(e).into_iter().chain(live_at(e).map(|ix| ix + 1)).min();
         let mut haystack = String::new();
         let mut scored: Vec<(i32, Entry)> = all
             .into_iter()

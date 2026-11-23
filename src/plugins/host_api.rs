@@ -127,6 +127,12 @@ impl Host for HostState {
             .collect()
     }
 
+    fn task_report(&mut self, thread: String, task: String) -> Option<String> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        entity.read(cx).tasks.get(&task)?.report.clone()
+    }
+
     fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
         let cx = self.app();
         let state = app_state::get(cx);
@@ -807,6 +813,12 @@ impl Host for HostState {
     }
     fn state_keys(&mut self) -> Vec<String> {
         super::session_store::keys(&self.plugin_id)
+    }
+
+    // ---- Capabilities (src/processes/grants.rs) ------------------------------------
+
+    fn capability(&mut self, name: String) -> t::CapabilityState {
+        crate::processes::grants::state(self, &name)
     }
 
     // ---- Processes (src/processes) -------------------------------------------------

@@ -118,6 +118,23 @@ impl Workspaces {
         true
     }
 
+    /// Tell the workspace on screen what the others show
+    /// ([`Tiling::elsewhere`]), so its pickers leave that out and go there.
+    pub fn note_elsewhere(&mut self) {
+        let refs: Vec<String> = (0..self.list.len())
+            .filter(|&ix| ix != self.active)
+            .flat_map(|ix| self.list[ix].tiling.references())
+            .collect();
+        self.tiling_mut().elsewhere = refs;
+    }
+
+    /// Go where the on-screen workspace's picker asked to: something another
+    /// workspace shows ([`Tiling::take_jump`]). Returns whether it went.
+    pub fn follow_jump(&mut self) -> bool {
+        let Some(reference) = self.tiling_mut().take_jump() else { return false };
+        self.elsewhere(&reference).is_some_and(|ix| self.reveal_in(ix, &reference))
+    }
+
     /// Go to workspace `ix` and focus the pane there showing `reference`
     /// (the sidebar's click on a thread another workspace shows).
     pub fn reveal_in(&mut self, ix: usize, reference: &str) -> bool {

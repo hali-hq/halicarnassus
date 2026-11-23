@@ -446,14 +446,18 @@ impl Terminal {
             Err(err) => {
                 // Permission problems get their own friendly state (the
                 // host's messages are written for developers).
-                if err.contains("Waiting for the user") {
-                    self.pending = Some(cwd.to_owned());
-                    self.declined = false;
-                } else if err.contains("declined") {
-                    self.pending = Some(cwd.to_owned());
-                    self.declined = true;
-                } else {
-                    self.error = Some(format!("Couldn't start a shell: {err}"));
+                match host::capability("process") {
+                    CapabilityState::Waiting | CapabilityState::Unasked => {
+                        self.pending = Some(cwd.to_owned());
+                        self.declined = false;
+                    }
+                    CapabilityState::Declined => {
+                        self.pending = Some(cwd.to_owned());
+                        self.declined = true;
+                    }
+                    CapabilityState::Allowed | CapabilityState::Unavailable => {
+                        self.error = Some(format!("Couldn't start a shell: {err}"));
+                    }
                 }
                 None
             }

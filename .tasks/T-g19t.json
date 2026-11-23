@@ -35,6 +35,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 3: the Agents section, on branch thread-agents (worktree .claude/worktrees/thread-agents).",
       "thread": "Thread Panes Unified View"
+    },
+    {
+      "at": 1795394105,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 3 on main (merge 8092e20): hal.agents, an Agents section (each Agent/Task call: type, status, tools, tokens, time, what it's doing; the selected one shows its prompt, latest steps and result; go to call, transcript, stop) and \"N agents\" in the header while any work. Host: subagent hand-backs name their task (senderTaskId) and carry the bare report (handbackReportText); the thread keeps it on the task and the new task-report function reads it, so background agents show their real result. Background now lists commands and monitors only. Left: PRs, artifacts.",
+      "thread": "Thread Panes Unified View"
     }
   ],
   "created": 1795386970,
@@ -47,5 +53,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Thread drawer: what a conversation has produced, in one place",
-  "updated": 1795393618
+  "updated": 1795394105
 }

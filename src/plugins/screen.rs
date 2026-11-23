@@ -17,8 +17,16 @@
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
+//!
+//! A restart in place hands over which view had focus, and which widget in
+//! it the keyboard ([`export_focus`]); the new build puts both back once that
+//! view is drawn again ([`import_focus`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use gpui::{App, FocusHandle, Global, Window};
 
@@ -153,6 +161,11 @@ pub fn record(view: ViewRecord, cx: &mut App) {
 }
 
 fn end_frame(window: &mut Window, cx: &mut App) {
+    commit_frame(window, cx);
+    restore_focus(window, cx);
+}
+
+fn commit_frame(window: &mut Window, cx: &mut App) {
     let focused = window.focused(cx);
     let screen = cx.default_global::<Screen>();
     screen.focusables = std::mem::take(&mut screen.drawing_focusables);
@@ -175,6 +188,8 @@ fn end_frame(window: &mut Window, cx: &mut App) {
 
 /// A mouse press reached view `id` (capture phase: outer views first).
 pub fn press(id: u64, cx: &mut App) {
+    // The user picked where to be: a restart's focus doesn't come back over it.
+    restoring().take();
     let screen = cx.default_global::<Screen>();
     let first = screen.pending_focus.is_none();
     screen.pending_focus = Some(id);
@@ -305,13 +320,19 @@ fn pick_focus(
     view: u64,
 ) -> Option<Option<(u64, FocusHandle)>> {
     views.iter().find(|v| v.id == view)?;
-    // `view` and the views inside it, in drawing order (parents first).
-    let subtree: Vec<u64> =
-        views.iter().filter(|v| lineage(views, v.id).contains(&view)).map(|v| v.id).collect();
-    let all: Vec<(u64, &FocusHandle)> =
-        subtree.iter().flat_map(|id| focusables.get(id).into_iter().flatten().map(move |h| (*id, h))).collect();
+    let all = subtree_focusables(views, focusables, view);
     let pick = last.and_then(|last| all.iter().find(|(_, h)| *h == last)).or_else(|| all.first());
     Some(pick.map(|(id, h)| (*id, (*h).clone())))
+}
+
+/// The focusable widgets `view` and the views inside it draw, in drawing
+/// order (parents first), with the view that drew each.
+fn subtree_focusables<'a, H>(views: &[ViewRecord], focusables: &'a HashMap<u64, Vec<H>>, view: u64) -> Vec<(u64, &'a H)> {
+    views
+        .iter()
+        .filter(|v| lineage(views, v.id).contains(&view))
+        .flat_map(|v| focusables.get(&v.id).into_iter().flatten().map(move |h| (v.id, h)))
+        .collect()
 }
 
 /// `id` and its ancestors, innermost first.
@@ -535,6 +556,150 @@ pub fn forget_plugin(plugin: &str, cx: &mut App) {
     cx.default_global::<Screen>().catalogs.remove(plugin);
 }
 
+// ---- Across a restart in place --------------------------------------------------------
+
+/// Where focus was when the app restarted in place. View ids don't survive a
+/// restart, so the view is named by what it and the views around it are.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FocusHandoff {
+    /// The focused view and its ancestors, outermost first.
+    path: Vec<ViewKey>,
+    /// What had the keyboard in it; `None` when nothing in it did.
+    widget: Option<Widget>,
+}
+
+/// What a view is, as far as a restart can tell: its plugin view, the slot
+/// it's in and what it shows (props are left out: they change as it updates).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ViewKey {
+    plugin: String,
+    surface: String,
+    slot: String,
+    reference: String,
+}
+
+impl ViewKey {
+    fn of(view: &ViewRecord) -> Self {
+        Self {
+            plugin: view.plugin.clone(),
+            surface: view.surface.clone(),
+            slot: view.slot.clone(),
+            reference: view.reference.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Widget {
+    /// The nth focusable widget the view at `by` draws: the focused view or
+    /// one inside it. Counted in the view that drew it, so views inside it
+    /// drawing a frame later don't shift it.
+    Drawn { by: Vec<ViewKey>, nth: usize },
+    /// The view's own focus handle (`focus-view-itself`).
+    Itself,
+}
+
+/// How long after the first frame with views in it the new build keeps
+/// looking for the view and widget that had focus (a pane can take a few
+/// frames to draw what's in it).
+const RESTORE_WINDOW: Duration = Duration::from_secs(3);
+
+struct Restoring {
+    focus: FocusHandoff,
+    /// Set at the first frame with views in it.
+    deadline: Option<Instant>,
+}
+
+/// Focus handed over by the previous build, until it's put back (or the
+/// user presses somewhere first).
+static RESTORING: Mutex<Option<Restoring>> = Mutex::new(None);
+
+fn restoring() -> std::sync::MutexGuard<'static, Option<Restoring>> {
+    RESTORING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where focus is now, for the restart handoff.
+pub fn export_focus(window: &Window, cx: &App) -> Option<FocusHandoff> {
+    let screen = cx.try_global::<Screen>()?;
+    let view = screen.focused?;
+    let path = path_of(&screen.views, view)?;
+    let widget = window.focused(cx).and_then(|handle| {
+        if screen.own.get(&view).is_some_and(|(own, _)| *own == handle) {
+            return Some(Widget::Itself);
+        }
+        let (drew, _) = subtree_focusables(&screen.views, &screen.focusables, view)
+            .into_iter()
+            .find(|(_, h)| **h == handle)?;
+        let nth = screen.focusables.get(&drew)?.iter().position(|h| *h == handle)?;
+        Some(Widget::Drawn { by: path_of(&screen.views, drew)?, nth })
+    });
+    Some(FocusHandoff { path, widget })
+}
+
+/// Focus from the previous build: put back once its view is drawn.
+pub fn import_focus(focus: FocusHandoff) {
+    *restoring() = Some(Restoring { focus, deadline: None });
+}
+
+/// `view` and its ancestors as keys, outermost first.
+fn path_of(views: &[ViewRecord], view: u64) -> Option<Vec<ViewKey>> {
+    lineage(views, view)
+        .iter()
+        .rev()
+        .map(|id| views.iter().find(|v| v.id == *id).map(ViewKey::of))
+        .collect()
+}
+
+/// The view at `path`, if it's on screen.
+fn find_path(views: &[ViewRecord], path: &[ViewKey]) -> Option<u64> {
+    let last = path.last()?;
+    views
+        .iter()
+        .filter(|v| ViewKey::of(v) == *last)
+        .find(|v| path_of(views, v.id).as_deref() == Some(path))
+        .map(|v| v.id)
+}
+
+/// After a frame: put back the focus the previous build handed over, once
+/// its view (and widget) is drawn. Gives up after [`RESTORE_WINDOW`], then
+/// focusing the view if it found that much.
+fn restore_focus(window: &mut Window, cx: &mut App) {
+    let Some(mut pending) = restoring().take() else { return };
+    let screen = cx.default_global::<Screen>();
+    if screen.views.is_empty() {
+        // Still on the restart screen or the splash.
+        *restoring() = Some(pending);
+        return;
+    }
+    let late = Instant::now() > *pending.deadline.get_or_insert_with(|| Instant::now() + RESTORE_WINDOW);
+    let Some(view) = find_path(&screen.views, &pending.focus.path) else {
+        if !late {
+            *restoring() = Some(pending);
+        }
+        return;
+    };
+    let handle = match &pending.focus.widget {
+        None => None,
+        Some(Widget::Itself) => screen.own.get(&view).map(|(h, _)| h.clone()),
+        Some(Widget::Drawn { by, nth }) => find_path(&screen.views, by)
+            .and_then(|drew| screen.focusables.get(&drew))
+            .and_then(|hs| hs.get(*nth))
+            .cloned(),
+    };
+    match handle {
+        Some(handle) => {
+            window.focus(&handle, cx);
+            focus(Some(view), cx);
+        }
+        // Nothing had the keyboard.
+        None if pending.focus.widget.is_none() => focus(Some(view), cx),
+        // Not drawn yet: wait for it.
+        None if !late => *restoring() = Some(pending),
+        // The widget is gone: the view's first one gets it.
+        None => focus_view(view, window, cx),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +755,34 @@ mod tests {
         // Not drawn in the last frame yet (just created): the view that drew it.
         assert_eq!(widget_owner(&focusables, Some(1), &"c", Some(6)), Some(6));
         assert_eq!(widget_owner(&focusables, Some(1), &"c", None), None);
+    }
+
+    #[test]
+    fn a_handed_over_view_is_found_by_its_path_not_its_id() {
+        let with_slot = |mut v: ViewRecord, slot: &str| {
+            v.slot = slot.into();
+            v
+        };
+        // Before: two panes with a composer each; the second one's had focus.
+        let before = vec![
+            view(1, None, ""),
+            with_slot(view(2, Some(1), "thread:a"), "pane-1"),
+            with_slot(view(3, Some(2), "panel:c"), "composer"),
+            with_slot(view(4, Some(1), "thread:b"), "pane-2"),
+            with_slot(view(5, Some(4), "panel:c"), "composer"),
+        ];
+        let path = path_of(&before, 5).unwrap();
+        // After: the same views under new ids, in another order.
+        let after = vec![
+            view(10, None, ""),
+            with_slot(view(11, Some(10), "thread:b"), "pane-2"),
+            with_slot(view(12, Some(11), "panel:c"), "composer"),
+            with_slot(view(13, Some(10), "thread:a"), "pane-1"),
+            with_slot(view(14, Some(13), "panel:c"), "composer"),
+        ];
+        assert_eq!(find_path(&after, &path), Some(12));
+        // Its pane is gone: not found.
+        assert_eq!(find_path(&after[..1], &path), None);
     }
 
     #[test]

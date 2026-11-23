@@ -1,6 +1,6 @@
 //! A thread's background work: the commands Claude ran with
-//! `run_in_background`, its Monitors, and subagents running in the
-//! background. A section of the conversation's drawer (`extend` at
+//! `run_in_background`, and its Monitors. (Subagents, background ones
+//! included, have their own section: `hal.agents`.) A section of the conversation's drawer (`extend` at
 //! [`DRAWER`]), with a summary in the conversation's header ("2 running").
 //!
 //! The host follows them from Claude Code's stream (`host::thread_tasks`);
@@ -43,7 +43,7 @@ struct Background {
 impl Plugin for Background {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Background")
-            .description("A thread's background commands, monitors and agents, in the conversation's drawer")
+            .description("A thread's background commands and monitors, in the conversation's drawer")
             .panel(SECTION, "Background tasks")
             .panel(SUMMARY, "Background tasks: summary");
         for (name, title, defaults) in KEYS {
@@ -143,8 +143,8 @@ impl Background {
                 .child(text("Nothing in the background").text_sm().text_color("text-muted"))
                 .child(
                     text(
-                        "Commands Claude runs in the background, its monitors and background agents show up \
-                         here while they run, and for a while after.",
+                        "Commands Claude runs in the background and its monitors show up here while they \
+                         run, and for a while after. Agents have their own tab.",
                     )
                     .text_xs()
                     .text_color("text-faint"),
@@ -255,9 +255,11 @@ impl Background {
     }
 }
 
-/// The thread's background tasks: running ones first, then the newest.
+/// The thread's background commands and monitors: running ones first, then
+/// the newest.
 fn background_tasks(thread: &str) -> Vec<BackgroundTask> {
-    let mut tasks: Vec<BackgroundTask> = host::thread_tasks(thread).into_iter().filter(|t| t.background).collect();
+    let mut tasks: Vec<BackgroundTask> =
+        host::thread_tasks(thread).into_iter().filter(|t| t.background && t.kind != "local_agent").collect();
     tasks.sort_by(|a, b| is_running(b).cmp(&is_running(a)).then(b.started_at.cmp(&a.started_at)));
     tasks
 }

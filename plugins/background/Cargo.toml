@@ -1,6 +1,6 @@
 [package]
 name = "background"
-description = "A thread's background commands, monitors and agents, in the conversation's drawer"
+description = "A thread's background commands and monitors, in the conversation's drawer"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

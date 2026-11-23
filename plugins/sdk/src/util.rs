@@ -127,6 +127,31 @@ pub fn recency_by(is_current: bool, recent: &[String], is: impl Fn(&str) -> bool
     recent.iter().take(RECENT_DEPTH).position(|k| is(k)).map(|ix| ix + 1)
 }
 
+/// How long an idle thread counts as live (see [`live_threads`]) after it was
+/// started or last updated: long enough to come back to a worker's result.
+pub const LIVE_FOR_SECS: u64 = 30 * 60;
+
+/// Live threads a list shows first with nothing typed (see [`live_threads`]).
+pub const SHOWN_LIVE: usize = 6;
+
+/// Threads being worked on, as `thread:<id>` references, most recently
+/// updated first: working now, waiting for the user, or started or updated
+/// in the last [`LIVE_FOR_SECS`] (`now` in Unix seconds, `host::now`). Lists
+/// put them first, so a thread just started (a worker, a subthread) shows
+/// before the user has been to it.
+pub fn live_threads(threads: &[crate::ThreadSummary], now: u64) -> Vec<String> {
+    let mut live: Vec<&crate::ThreadSummary> = threads
+        .iter()
+        .filter(|t| {
+            t.status == crate::ThreadStatus::Running
+                || t.needs_input
+                || now.saturating_sub(t.updated_at) < LIVE_FOR_SECS
+        })
+        .collect();
+    live.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    live.into_iter().map(|t| crate::Ref::thread(t.id.as_str()).as_string()).collect()
+}
+
 /// What to add to a [`fuzzy_score`] for an entry of this [`recency`], so
 /// recently used entries win close matches: about one well-placed character
 /// for the latest, fading to nothing at [`RECENT_DEPTH`].
@@ -175,5 +200,29 @@ mod tests {
         assert!(recency_bonus(Some(0)) > recency_bonus(Some(1)));
         assert_eq!(recency_bonus(Some(RECENT_DEPTH)), 0);
         assert_eq!(recency_bonus(None), 0);
+    }
+
+    #[test]
+    fn live_threads_are_busy_waiting_or_fresh_newest_first() {
+        let now = 100_000;
+        let thread = |id: &str, status, needs_input, age: u64| crate::ThreadSummary {
+            id: id.into(),
+            title: None,
+            cwd: "/p".into(),
+            status,
+            updated_at: now - age,
+            needs_input,
+            plugin_source: None,
+            parent: None,
+        };
+        use crate::ThreadStatus::{Idle, Running};
+        let threads = [
+            thread("old", Idle, false, LIVE_FOR_SECS),
+            thread("working", Running, false, 2 * LIVE_FOR_SECS),
+            thread("new", Idle, false, 5),
+            thread("asking", Idle, true, 3 * LIVE_FOR_SECS),
+            thread("fresh", Idle, false, LIVE_FOR_SECS - 1),
+        ];
+        assert_eq!(live_threads(&threads, now), ["thread:new", "thread:fresh", "thread:working", "thread:asking"]);
     }
 }
