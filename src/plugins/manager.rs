@@ -794,6 +794,7 @@ fn swap_in(
             entry.view_keys.clear();
             entry.scoped_commands.clear();
             entry.list_drops.clear();
+            entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();
         }

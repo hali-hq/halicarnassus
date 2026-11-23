@@ -1850,6 +1850,19 @@ interface host {
     /// of the highlight a pane gets. Replaces what you set before; set it
     /// in `init` (it's forgotten when your plugin reloads).
     list-drops: func(targets: list<tuple<string, axis>>);
+    /// Draw some of your nodes as sliders, by the start of their `click`
+    /// action: `("idle", 8)` makes a node whose click is `idle:<stop>` a
+    /// slider with stops 0 to 7, at the stop its action names. The node's
+    /// box is the slider (give it a width, and a height of about 20px;
+    /// `hal_sdk::slider` does), its children aren't drawn, and the host
+    /// draws the track and thumb in the theme's colors. Pressing or dragging
+    /// along it, or the arrow keys, Home and End once it has the keyboard,
+    /// send `ui-event::action("idle:<stop>")` each time the stop changes:
+    /// render the new stop back (it's a controlled component). Map stops to
+    /// values yourself, so a scale can be uneven (15 minutes, an hour, a
+    /// day). Replaces what you set before; set it in `init` (it's
+    /// forgotten when your plugin reloads).
+    sliders: func(sliders: list<tuple<string, u32>>);
     /// The commands that belong to their plugin's views (`scope-commands`),
     /// as "<plugin-id>/<name>". Settings shows them as such, and doesn't
     /// count one sharing keys with a global command as a conflict.

@@ -24,6 +24,7 @@ use super::{
     registry::{self, RenderEpoch},
     runtime::t,
     screen::{self, ViewRecord},
+    slider,
 };
 use crate::ui::{
     icons::{self, Icon},
@@ -92,6 +93,20 @@ struct ListEntry {
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
+/// A slider's keyboard focus and where its track was laid out.
+struct SliderState {
+    focus: FocusHandle,
+    track: slider::TrackBounds,
+}
+
+/// A slider being dragged: its prefix, its number of stops, and the stop
+/// last sent for it.
+struct SliderDrag {
+    prefix: String,
+    stops: u32,
+    sent: u32,
+}
+
 struct ScrollBox {
     handle: ScrollHandle,
     /// The last render drew it (`scrolls` keeps boxes that are gone too).
@@ -274,6 +289,12 @@ pub struct PluginView {
     dragged_dividers: Vec<(String, usize)>,
     /// The plugin's scrolling boxes that have ids, by id.
     scrolls: HashMap<String, ScrollBox>,
+    /// The plugin's sliders (`sliders`), by action prefix.
+    sliders: HashMap<String, SliderState>,
+    /// The slider being dragged.
+    slider_drag: Option<SliderDrag>,
+    /// The slider with the keyboard (its prefix), as of this render.
+    focused_slider: Option<String>,
     /// Group names of nodes with hover styles, by node index: made once,
     /// not on every frame.
     hover_groups: HashMap<usize, SharedString>,
@@ -354,6 +375,9 @@ impl PluginView {
             hovered_dividers: Vec::new(),
             dragged_dividers: Vec::new(),
             scrolls: HashMap::new(),
+            sliders: HashMap::new(),
+            slider_drag: None,
+            focused_slider: None,
             hover_groups: HashMap::new(),
             backdrops: Default::default(),
             selection: Rc::new(RefCell::new(SelectionState::default())),
@@ -517,6 +541,8 @@ impl PluginView {
 
         let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
         match &node.kind {
+            // A slider draws its own insides (`handlers`).
+            t::NodeKind::Container if self.slider_of(node, cx).is_some() => {}
             t::NodeKind::Container => {
                 for (pos, &child) in node.children.iter().enumerate() {
                     el = el.child(self.build(tree, child as usize, pos, sel, &inherited, window, cx));
@@ -611,7 +637,10 @@ impl PluginView {
                 );
             }
             t::NodeKind::Slot(spec) => {
-                el = el.child(self.build_slot(spec, cx));
+                // `h-auto` on a slot: as tall as what it shows (a panel in a
+                // scrolling column), not filling the box it's in.
+                let fit = node.style.iter().any(|s| matches!(s, t::Style::H(t::Length::Auto)));
+                el = el.child(self.build_slot(spec, fit, cx));
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
@@ -734,6 +763,9 @@ impl PluginView {
                 cx.new(|_| Tooltip(text)).into()
             });
         }
+        if let Some(slider) = self.slider_of(node, cx) {
+            el = self.slider(el, slider, cx);
+        }
         self.handlers(el, tree, ix, part, cx)
     }
 
@@ -750,11 +782,14 @@ impl PluginView {
         let node = &tree.nodes[ix];
         let at = || NodeAt { tree: tree.clone(), ix };
         let mut dragging = false;
+        let slider = self.slider_of(node, cx).is_some();
         for (h, handler) in node.on.iter().enumerate() {
             if part == Part::Floating && handler.event == t::EventKind::ClickOutside {
                 continue;
             }
             el = match handler.event {
+                // A slider's press moves it (see `base`); its ⌘-click goes unused.
+                t::EventKind::Click if slider => el,
                 t::EventKind::Click => {
                     // With ⌘ held, the node's `cmd-click` action instead.
                     let with_cmd = handler_of(node, t::EventKind::CmdClick);
@@ -853,6 +888,110 @@ impl PluginView {
             el = Self::drop_target(el, targets, cx);
         }
         el
+    }
+
+    /// The slider `node` is (`sliders`), if it's one: by its click action.
+    fn slider_of(&self, node: &t::Node, cx: &App) -> Option<registry::Slider> {
+        let h = handler_of(node, t::EventKind::Click)?;
+        cx.try_global::<registry::PluginRegistry>()?.slider(&self.plugin, &node.on[h].action)
+    }
+
+    /// Make `el` the slider: draw its track and thumb, and move it by
+    /// pointer (press, drag) and keys (once pressed, it has the keyboard).
+    fn slider(&mut self, el: Stateful<Div>, slider: registry::Slider, cx: &mut Context<Self>) -> Stateful<Div> {
+        let state = self
+            .sliders
+            .entry(slider.prefix.clone())
+            .or_insert_with(|| SliderState { focus: cx.focus_handle(), track: Rc::default() });
+        let (focus, track) = (state.focus.clone(), state.track.clone());
+        screen::focusable(self.view_id, focus.clone(), cx);
+        let focused = self.focused_slider.as_deref() == Some(slider.prefix.as_str());
+        let dragging = self.slider_drag.as_ref().is_some_and(|drag| drag.prefix == slider.prefix);
+        let registry::Slider { prefix, stops, stop } = slider;
+        let mut el = el
+            .relative()
+            .cursor_pointer()
+            .track_focus(&focus)
+            .child(slider::track(stop, stops, focused, track.clone()))
+            .on_mouse_down(MouseButton::Left, {
+                let prefix = prefix.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // Keep the press from starting a window drag or a text selection.
+                    cx.stop_propagation();
+                    window.focus(&focus, cx);
+                    let at = track.get().map_or(stop, |b| slider::stop_at(event.position.x, b, stops));
+                    this.slider_drag = Some(SliderDrag { prefix: prefix.clone(), stops, sent: at });
+                    this.slide(&prefix, stop, at, cx);
+                })
+            })
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.modifiers.modified() {
+                    return;
+                }
+                if let Some(to) = slider::key_stop(&keystroke.key, stop, stops) {
+                    cx.stop_propagation();
+                    this.slide(&prefix, stop, to, cx);
+                }
+            }));
+        // While dragging: follow the pointer anywhere in the window, and stop
+        // on release (or once the button is found up).
+        if dragging {
+            let view = cx.entity().downgrade();
+            el = el.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let moved = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let _ = moved.update(cx, |this, cx| this.slider_moved(event, cx));
+                        });
+                        let released = view;
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = released.update(cx, |this, cx| {
+                                    this.slider_drag = None;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
+        el
+    }
+
+    /// The pointer moved while a slider is dragged: send the stop under it,
+    /// if it's a new one.
+    fn slider_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.slider_drag = None;
+            cx.notify();
+            return;
+        }
+        let Some(drag) = &self.slider_drag else { return };
+        let Some(bounds) = self.sliders.get(&drag.prefix).and_then(|s| s.track.get()) else { return };
+        let (prefix, from) = (drag.prefix.clone(), drag.sent);
+        let at = slider::stop_at(event.position.x, bounds, drag.stops);
+        if let Some(drag) = &mut self.slider_drag {
+            drag.sent = at;
+        }
+        self.slide(&prefix, from, at, cx);
+    }
+
+    /// Move the slider with `prefix` from stop `from` to `to`: tell the
+    /// plugin, which renders it there.
+    fn slide(&mut self, prefix: &str, from: u32, to: u32, cx: &mut Context<Self>) {
+        if from != to {
+            self.fire(t::UiEvent::Action(format!("{prefix}:{to}")), cx);
+        }
+        cx.notify();
     }
 
     /// The group name for node `ix`'s hover styles: icons inside it light up
@@ -1098,7 +1237,7 @@ impl PluginView {
             .into_any_element()
     }
 
-    fn build_slot(&mut self, spec: &t::SlotSpec, cx: &mut Context<Self>) -> AnyElement {
+    fn build_slot(&mut self, spec: &t::SlotSpec, fit: bool, cx: &mut Context<Self>) -> AnyElement {
         let reference = &spec.show;
         if reference.is_empty() {
             return div().into_any_element();
@@ -1134,8 +1273,11 @@ impl PluginView {
                 view
             }
         };
+        if view.read(cx).fit_height != fit {
+            view.update(cx, |view, _| view.fit_height = fit);
+        }
         self.mounted_slots.push(view.clone());
-        div().size_full().child(view).into_any_element()
+        div().w_full().when(!fit, |d| d.h_full()).child(view).into_any_element()
     }
 
     // ---- Splits & drops ------------------------------------------------------------
@@ -1645,6 +1787,8 @@ impl Render for PluginView {
         self.refresh(cx);
         screen::record(self.record.clone(), cx);
         screen::own_handle(&self.focus_handle, self.drawn(), cx);
+        self.focused_slider =
+            self.sliders.iter().find(|(_, s)| s.focus.is_focused(window)).map(|(prefix, _)| prefix.clone());
         // Only views with slots (the layout) keep any for off screen.
         let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
         self.prune_slots(&offscreen, cx);
