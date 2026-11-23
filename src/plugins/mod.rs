@@ -118,6 +118,7 @@ pub fn init(cx: &mut App) {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
         // A key ends a modifier hint; the key itself goes on as usual.
         hint::interrupted(event.keystroke.modifiers, cx);
+        screen::note_user_input(Some(&event.keystroke), cx);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
         // An approval card covers everything: its keys come first.

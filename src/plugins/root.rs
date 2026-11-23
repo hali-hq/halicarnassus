@@ -772,6 +772,7 @@ impl Render for Root {
             .on_modifiers_changed(|event, window, cx| hint::modifiers_changed(event.modifiers, window, cx))
             .capture_any_mouse_down(|event, window, cx| {
                 hint::interrupted(event.modifiers, cx);
+                super::screen::note_user_input(None, cx);
                 #[cfg(target_os = "macos")]
                 crate::ui::webview::window_pressed(window);
                 let _ = window;

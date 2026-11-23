@@ -638,6 +638,10 @@ Rules:
   reports it with `host::set_offscreen`), so count those too before closing something no
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
+  `host::user_input_age()` is how long ago the user clicked or pressed a key that moves
+  about: a focus or active-thread change right after it was the user's, not an agent's.
+  A panel mounted twice gets a view each (`view.id`): keep per-view state keyed by its
+  slot (from `views()`), and give each its own input and list ids.
   Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
   palette. A command about what a pane of yours shows (Go to line, Find) should
   belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while

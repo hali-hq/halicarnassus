@@ -50,3 +50,17 @@ fn reads_tiles_saved_before_references() {
     assert_eq!(shows, ["panel:hal.sidebar/threads", "thread:", "thread:abc"]);
     assert_eq!(t.recent, [4]);
 }
+
+#[test]
+fn a_closed_panes_id_is_not_given_out_again_after_reloading() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
+    t.next_id = 11;
+    t.close(10);
+    // Pane 10 is gone, but a new pane mustn't be 10: plugins keep state
+    // keyed by its slot (`pane-10`).
+    let back = Tiling::from_json(&Value::parse(&t.to_json().to_string()).unwrap()).unwrap();
+    assert!(back.root.pane(10).is_none());
+    assert_eq!(back.next_id, 11);
+}

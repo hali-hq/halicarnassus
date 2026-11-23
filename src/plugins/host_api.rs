@@ -654,6 +654,11 @@ impl Host for HostState {
         self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
     }
 
+    fn user_input_age(&mut self) -> Option<u64> {
+        let age = super::screen::user_input_age(self.app())?;
+        Some(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+    }
+
     fn focus_view(&mut self, view: u64) {
         self.effects.push(Effect::FocusView(view));
     }
