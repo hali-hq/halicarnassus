@@ -58,9 +58,11 @@ struct Terminal {
     /// A tab just moved into its own pane: shown as such here until the
     /// next `views-changed` confirms it, so it's never drawn twice meanwhile.
     moving_out: Option<String>,
-    /// Whether the tabbed panel was on screen at the last `views-changed`,
-    /// so opening it (by any route) can start a shell when it has none.
-    panel_open: bool,
+    /// The views showing the tabbed panel that we've seen, so each new one
+    /// (opened by any route: a command, a layout's preset, a restored pane)
+    /// starts a shell when there's none. A view is mounted afresh each time
+    /// a pane shows the panel again.
+    panel_views: std::collections::BTreeSet<u64>,
     /// What we last put in the catalog: (id, title, exit state as in
     /// `Tab::exited`). `None` until the first publish, which must happen even
     /// with no terminals: the catalog always has the launcher.
@@ -95,6 +97,9 @@ impl Plugin for Terminal {
     fn init(&mut self, previous: Option<String>) {
         if let Some(saved) = util::restore::<Terminal>(previous) {
             *self = saved;
+            // A reload: the panels on screen were seen before it, with or
+            // without a shell; drawing them again doesn't start one.
+            self.panel_views = host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
         }
         self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
         self.font_size = host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
@@ -115,6 +120,8 @@ impl Plugin for Terminal {
             "settings" => return self.settings(highlighted_setting(view).as_deref()),
             _ => {}
         }
+        // Drawn before `views-changed` told us of it (or that was missed).
+        self.panel_mounted(view.id);
         div()
             .size_full()
             .flex_col()
@@ -229,14 +236,11 @@ impl Terminal {
                     host::set_input_text(SHELL_INPUT, &self.shell);
                 }
                 self.settings_open = settings_open;
-                let open = shown(PANEL);
-                // Just opened with nothing in it: start a shell rather than
-                // showing an empty panel. Not after closing the last tab
-                // (it stays open), nor while waiting on permission or an error.
-                if open && !self.panel_open && self.tabs.is_empty() && self.pending.is_none() && self.error.is_none() {
-                    self.new_tab();
+                let panels: Vec<u64> = host::views().iter().filter(|v| v.reference == PANEL).map(|v| v.id).collect();
+                self.panel_views.retain(|view| panels.contains(view));
+                for view in panels {
+                    self.panel_mounted(view);
                 }
-                self.panel_open = open;
             }
             HostEvent::ProcessExited((id, code)) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -315,6 +319,20 @@ impl Terminal {
     /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
     /// shell, which the pane then shows instead (once per view). Returns its
     /// id ("" if it couldn't start: the tabbed panel says why).
+    /// View `view` shows the tabbed panel. The first time we see it, with
+    /// nothing in it, start a shell rather than show an empty panel. Not
+    /// after closing the last tab (the panel stays as it is), nor while
+    /// waiting on permission or with an error showing.
+    fn panel_mounted(&mut self, view: u64) {
+        if self.panel_views.insert(view)
+            && self.tabs.is_empty()
+            && self.pending.is_none()
+            && self.error.is_none()
+        {
+            self.new_tab();
+        }
+    }
+
     fn launch(&mut self, view: u64) -> String {
         if let Some(id) = self.launched.get(&view) {
             return id.clone();
