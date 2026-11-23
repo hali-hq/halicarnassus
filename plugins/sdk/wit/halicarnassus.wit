@@ -1547,6 +1547,10 @@ interface host {
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
     /// on a `/compact` once it's done (the context's size before and after).
     item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
+    /// When an item entered the transcript (unix seconds): a message when
+    /// Claude read it, a turn's end when the turn ended. None for items from
+    /// before the app recorded times.
+    item-time: func(thread: string, item: u64) -> option<u64>;
     /// Every provider's models: Claude Code's, then each provider plugin's
     /// with values qualified as `<provider>:<model>`. Picking one for a new
     /// thread makes it run on that provider; a thread that has started keeps

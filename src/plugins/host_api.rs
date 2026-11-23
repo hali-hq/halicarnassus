@@ -200,6 +200,13 @@ impl Host for HostState {
         }
     }
 
+    fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        let thread = entity.read(cx);
+        thread.items[thread.item_index(item)?].at
+    }
+
     fn models(&mut self) -> Vec<t::ModelInfo> {
         let cx = self.app();
         let model = |m: &agent::ModelInfo, value: String| t::ModelInfo {
