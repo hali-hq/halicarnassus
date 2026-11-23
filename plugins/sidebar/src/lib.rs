@@ -48,6 +48,10 @@ impl Plugin for Sidebar {
             .command("new-thread", "New thread", Some("cmd-n"))
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
+            .command("thread-up", "Thread: Move up in the list", Some("ctrl-alt-up"))
+            .command("thread-down", "Thread: Move down in the list", Some("ctrl-alt-down"))
+            .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
+            .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .build()
     }
 
@@ -88,12 +92,8 @@ impl Plugin for Sidebar {
         let mut list = div().id("sidebar-scroll").flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
         for project in &projects {
             let collapsed = self.collapsed.contains(&project.path);
-            let mut rows: Vec<&ThreadSummary> = project
-                .threads
-                .iter()
-                .filter_map(|id| threads.iter().find(|t| &t.id == id))
-                .collect();
-            rows.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+            // In the user's order (drag them, or ⌃⌥↑/↓).
+            let rows = project_rows(project, &threads);
             let mut group = div().flex_col().gap(1.).child(
                 div()
                     .flex_row()
@@ -108,6 +108,11 @@ impl Plugin for Sidebar {
                     .hover(|s| s.text_color("text-muted"))
                     .on_click(action("toggle-project", &project.path))
                     .tooltip(project.path.clone())
+                    // Drag onto another project to reorder; a thread dropped
+                    // here goes to the top of its project.
+                    .draggable(action("project", &project.path))
+                    .drop_target(action("drop-on-project", &project.path))
+                    .reference_drop_target(action("thread-to-top", &project.path))
                     .child(icon(if collapsed { "folder" } else { "folder-open" }).size(13.))
                     .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
                     .child(
@@ -197,6 +202,27 @@ impl Plugin for Sidebar {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
+            UiEvent::Dropped(drop) => {
+                if let (Some(dragged), Some(target)) =
+                    (drop.payload.strip_prefix("project:"), drop.action.strip_prefix("drop-on-project:"))
+                {
+                    drop_project(dragged, target, drop.edge);
+                }
+                return;
+            }
+            UiEvent::ReferenceDropped(drop) => {
+                if let Some(dragged) = Ref::parse(&drop.payload).as_ref().and_then(|r| r.id_of(Ref::THREAD)) {
+                    if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
+                        drop_thread(dragged, target, drop.edge);
+                    } else if let Some(project) = drop.action.strip_prefix("thread-to-top:") {
+                        // Only within its own project: a thread's project is its folder.
+                        if host::projects().iter().any(|p| p.path == project && p.threads.iter().any(|t| t == dragged)) {
+                            host::move_thread(dragged, 0);
+                        }
+                    }
+                }
+                return;
+            }
             UiEvent::Timer(t) if t == "focus-rename" => {
                 if let Some(rename) = &self.renaming {
                     host::set_input_text(RENAME, &rename.text);
@@ -358,6 +384,16 @@ impl Plugin for Sidebar {
                     }
                 }
             }
+            "thread-up" | "thread-down" => {
+                if let Some(id) = host::active_thread() {
+                    step_thread(&id, name == "thread-down");
+                }
+            }
+            "project-up" | "project-down" => {
+                if let Some(id) = host::active_thread() {
+                    step_project(&id, name == "project-down");
+                }
+            }
             "settings" => open_settings(None),
             "palette" => host::run_command("hal.palette/open"),
             _ => {}
@@ -466,7 +502,9 @@ impl Sidebar {
             .on_right_click(action("row-menu", &thread.id))
             .on_hover(action("hover", &thread.id))
             // Drag onto a pane: its center shows the thread there, an edge splits.
+            // Onto another thread in its project: it moves there.
             .when(!renaming, |d| d.draggable_reference(Ref::thread(thread.id.clone())))
+            .reference_drop_target(action("drop-on-thread", &thread.id))
             .when(thread.plugin_source.is_some(), |d| {
                 d.child(icon("puzzle").size(12.).text_color("accent"))
             })
@@ -576,6 +614,134 @@ fn plugin_name<'a>(names: &'a [(String, String)], id: &'a str) -> &'a str {
         .iter()
         .find(|(p, _)| p == id)
         .map_or_else(|| id.rsplit('.').next().unwrap_or(id), |(_, name)| name.as_str())
+}
+
+/// A project's threads, in its order.
+fn project_rows<'a>(project: &Project, threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
+    project.threads.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
+}
+
+/// The project holding thread `id`, and that project's threads in order.
+fn rows_around(id: &str, threads: &[ThreadSummary]) -> Option<Vec<ThreadSummary>> {
+    let project = host::projects().into_iter().find(|p| p.threads.iter().any(|t| t == id))?;
+    Some(project_rows(&project, threads).into_iter().cloned().collect())
+}
+
+/// Thread `dragged` was dropped on `target`'s row.
+fn drop_thread(dragged: &str, target: &str, edge: DropEdge) {
+    let threads = host::threads();
+    let Some(rows) = rows_around(dragged, &threads) else {
+        return;
+    };
+    let rows: Vec<&ThreadSummary> = rows.iter().collect();
+    if let Some(to) = thread_landing(&rows, dragged, target, edge) {
+        host::move_thread(dragged, position(to));
+    }
+}
+
+/// Project `dragged` was dropped on `target`'s header.
+fn drop_project(dragged: &str, target: &str, edge: DropEdge) {
+    let projects = host::projects();
+    let from = projects.iter().position(|p| p.path == dragged);
+    let at = projects.iter().position(|p| p.path == target);
+    if let (Some(from), Some(at)) = (from, at)
+        && from != at
+    {
+        host::move_project(dragged, position(landing(from, at, edge)));
+    }
+}
+
+/// The active thread's project, one place up or down.
+fn step_project(thread: &str, down: bool) {
+    let projects = host::projects();
+    let Some(from) = projects.iter().position(|p| p.threads.iter().any(|t| t == thread)) else {
+        return;
+    };
+    let to = if down { from + 1 } else { from.wrapping_sub(1) };
+    if to < projects.len() {
+        host::move_project(&projects[from].path, position(to));
+    }
+}
+
+/// Thread `id`, one place up or down among the threads shown at its level
+/// (its project's top-level threads, or its parent's children).
+fn step_thread(id: &str, down: bool) {
+    let threads = host::threads();
+    let Some(rows) = rows_around(id, &threads) else {
+        return;
+    };
+    let rows: Vec<&ThreadSummary> = rows.iter().collect();
+    let parent = parent_in(&rows, id);
+    let siblings: Vec<&str> =
+        rows.iter().map(|t| t.id.as_str()).filter(|t| parent_in(&rows, t) == parent).collect();
+    let Some(at) = siblings.iter().position(|t| *t == id) else {
+        return;
+    };
+    let neighbour = if down { siblings.get(at + 1) } else { at.checked_sub(1).and_then(|i| siblings.get(i)) };
+    let edge = if down { DropEdge::Bottom } else { DropEdge::Top };
+    if let Some(to) = neighbour.and_then(|n| thread_landing(&rows, id, n, edge)) {
+        host::move_thread(id, position(to));
+    }
+}
+
+/// A list index for `move-project`/`move-thread`. One past `u32` is past
+/// the end anyway, which they take as last.
+fn position(ix: usize) -> u32 {
+    u32::try_from(ix).unwrap_or(u32::MAX)
+}
+
+/// Where in a list an item at `from` lands when dropped on the item at
+/// `at`: before it on its top (or left) edge, after it on its bottom (or
+/// right) one, and in its place on its center, as when reordering tabs.
+/// The position is in the list with the item moved.
+fn landing(from: usize, at: usize, edge: DropEdge) -> usize {
+    let after = match edge {
+        DropEdge::Top | DropEdge::Left => false,
+        DropEdge::Bottom | DropEdge::Right => true,
+        DropEdge::Center => from < at,
+    };
+    match (after, from < at) {
+        (false, true) => at - 1,
+        (true, false) => at + 1,
+        _ => at,
+    }
+}
+
+/// The parent `id` is nested under in `rows`, if it's one of them.
+fn parent_in<'a>(rows: &[&'a ThreadSummary], id: &str) -> Option<&'a str> {
+    let thread: &'a ThreadSummary = rows.iter().find(|t| t.id == id)?;
+    match &thread.parent {
+        Some(ThreadParent::Thread(p)) if p != id && rows.iter().any(|t| &t.id == p) => Some(p.as_str()),
+        _ => None,
+    }
+}
+
+/// Where thread `dragged` goes in `rows` (its project's threads, in order)
+/// when dropped on `target`'s row: a thread moves among the threads at its
+/// own level ([`nest`] keeps children under their parent). Dropped on a
+/// thread nested deeper, it goes after that thread's ancestor at its level.
+/// `None` when it can't land there: on itself or its own subthreads, or
+/// under another parent.
+fn thread_landing(rows: &[&ThreadSummary], dragged: &str, target: &str, edge: DropEdge) -> Option<usize> {
+    let level = parent_in(rows, dragged);
+    // `target`, or its ancestor at `dragged`'s level.
+    let mut anchor = target;
+    let mut steps = 0;
+    while parent_in(rows, anchor) != level {
+        anchor = parent_in(rows, anchor)?;
+        steps += 1;
+        // A cycle: never at that level.
+        if steps > rows.len() {
+            return None;
+        }
+    }
+    if anchor == dragged {
+        return None;
+    }
+    let edge = if anchor == target { edge } else { DropEdge::Bottom };
+    let from = rows.iter().position(|t| t.id == dragged)?;
+    let at = rows.iter().position(|t| t.id == anchor)?;
+    Some(landing(from, at, edge))
 }
 
 /// How far each level of nesting indents a thread row.
@@ -878,6 +1044,46 @@ mod tests {
         assert_eq!(plugin_name(&names, "halicarnassus.tasks"), "Tasks");
         assert_eq!(plugin_name(&names, "someone.gone"), "gone");
         assert_eq!(plugin_name(&names, "bare"), "bare");
+    }
+
+    #[test]
+    fn landing_before_after_and_in_place() {
+        // Moving down: before the target is one short of its place.
+        assert_eq!(landing(0, 2, DropEdge::Top), 1);
+        assert_eq!(landing(0, 2, DropEdge::Bottom), 2);
+        assert_eq!(landing(0, 2, DropEdge::Center), 2);
+        // Moving up.
+        assert_eq!(landing(3, 1, DropEdge::Top), 1);
+        assert_eq!(landing(3, 1, DropEdge::Bottom), 2);
+        assert_eq!(landing(3, 1, DropEdge::Center), 1);
+    }
+
+    #[test]
+    fn threads_move_within_their_level() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            thread("a", None),
+            thread("o", None),
+            thread("w1", child("o")),
+            thread("sub", child("w1")),
+            thread("w2", child("o")),
+            thread("b", None),
+        ];
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let to = |d: &str, t: &str, e: DropEdge| thread_landing(&rows, d, t, e);
+        // Top level among top level.
+        assert_eq!(to("b", "a", DropEdge::Top), Some(0));
+        assert_eq!(to("a", "b", DropEdge::Center), Some(5));
+        // Onto a nested thread: after its top-level ancestor.
+        assert_eq!(to("b", "sub", DropEdge::Top), Some(2));
+        assert_eq!(to("a", "w2", DropEdge::Top), Some(1));
+        // Siblings.
+        assert_eq!(to("w2", "w1", DropEdge::Top), Some(2));
+        assert_eq!(to("w1", "sub", DropEdge::Center), None);
+        // Not under another parent, nor onto itself.
+        assert_eq!(to("w1", "a", DropEdge::Top), None);
+        assert_eq!(to("o", "o", DropEdge::Center), None);
+        assert_eq!(to("o", "sub", DropEdge::Center), None);
     }
 
     #[test]

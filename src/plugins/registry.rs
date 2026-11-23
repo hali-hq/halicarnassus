@@ -1159,6 +1159,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     eprintln!("[plugins] unarchive-thread: {err}");
                 }
             }
+            Effect::MoveProject(path, to) => state.update(cx, |s, cx| s.move_project(&path, to, cx)),
+            Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
             Effect::Send {
                 thread,
