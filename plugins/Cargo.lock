@@ -38,6 +38,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "composer"
 version = "0.1.0"
 dependencies = [

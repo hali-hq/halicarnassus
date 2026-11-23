@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
     json::{Persist, Value},
-    process::{self, Output, Spawn},
+    process::{self, Spawn},
     *,
 };
 use protocol::{CONTEXT_USAGE_REQUEST, object};
@@ -27,10 +27,6 @@ const ID: &str = "hal.claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
-
-/// Most bytes of an unfinished line kept between reads. A line past this
-/// (a giant tool result) is dropped rather than held on to.
-const MAX_LINE: usize = 64 << 20;
 
 /// One agent: the `claude` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
@@ -45,20 +41,12 @@ persist!(Sess {
     next_request
 });
 
-/// Reading in progress: kept in memory only, since a fresh instance can read
-/// the unfinished line again from [`Sess::offset`].
-#[derive(Default)]
-struct Reading {
-    /// Read up to here.
-    to: u64,
-    /// The unfinished line so far.
-    partial: Vec<u8>,
-}
-
 #[derive(Default)]
 struct Claude {
     sessions: BTreeMap<String, Sess>,
-    reading: BTreeMap<String, Reading>,
+    /// Readers of each session's output (a fresh instance starts them at
+    /// [`Sess::offset`]).
+    lines: BTreeMap<String, process::Lines>,
 }
 
 /// Write one message (a line of JSON) to a session's CLI.
@@ -160,7 +148,7 @@ impl Claude {
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
         Spawn::new(command(config)?).cwd(&config.cwd).start(id)?;
         self.sessions.insert(id.to_owned(), Sess::default());
-        self.reading.remove(id);
+        self.lines.remove(id);
         self.control(
             id,
             "initialize",
@@ -256,7 +244,7 @@ impl Claude {
             process::forget(id);
         }
         self.sessions.remove(id);
-        self.reading.remove(id);
+        self.lines.remove(id);
         self.save();
     }
 
@@ -265,38 +253,17 @@ impl Claude {
         let Some(sess) = self.sessions.get_mut(id) else {
             return;
         };
-        let reading = self.reading.entry(id.to_owned()).or_default();
-        if reading.to < sess.offset {
-            // A fresh instance: read the unfinished line again.
-            *reading = Reading {
-                to: sess.offset,
-                partial: Vec::new(),
-            };
-        }
-        let mut out = Output::from_offset(id, reading.to);
-        let bytes = out.read();
-        if out.missed > 0 {
-            // The host dropped output we hadn't read: the line is lost.
-            host::log(&format!(
-                "[claude] {id}: {} bytes of output lost",
-                out.missed
-            ));
-            reading.partial.clear();
-        }
-        reading.to = out.offset;
-        reading.partial.extend_from_slice(&bytes);
-        let Some(end) = reading.partial.iter().rposition(|&b| b == b'\n') else {
-            if reading.partial.len() > MAX_LINE {
-                reading.partial.clear();
-                sess.offset = reading.to;
-            }
+        let lines = self
+            .lines
+            .entry(id.to_owned())
+            .or_insert_with(|| process::Lines::from_offset(id, sess.offset));
+        let read = lines.read();
+        sess.offset = lines.start();
+        if read.is_empty() {
             return;
-        };
-        let rest = reading.partial.split_off(end + 1);
-        let lines = std::mem::replace(&mut reading.partial, rest);
-        sess.offset = reading.to - reading.partial.len() as u64;
-        let events: Vec<Event> = String::from_utf8_lossy(&lines)
-            .lines()
+        }
+        let events: Vec<Event> = read
+            .iter()
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| match protocol::parse_line(line) {
                 Some(event) => Some(event),
