@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795393994,
+      "by": "Paulius Imbrasas",
+      "text": "Working on it in worktree .claude/worktrees/notifications (branch notifications). Phase 1 first: host queue, WIT notify/withdraw, toasts plugin, the app's needs-input/finished notifications, hal notify/notifications.",
+      "thread": "T-474m: Notification system for the app and plugins"
+    }
+  ],
   "created": 1795311062,
   "description": "One notification system for the app itself and for plugins. Use cases: a conversation finished, or it needs you (a permission prompt or a question); errors (a plugin failed to build or crashed, a process exited badly); \"a worker needs you\" or \"merge conflict\" from the orchestrator; \"update available\" (T-3r39); \"plugin X was updated upstream, merge?\" (T-gkjf).\n\n**A notification has:** a source (the app, or a plugin id), a kind (e.g. `thread.needs-input`, `thread.finished`, `plugin.error`, so it can be muted on its own), a level (info, success, warning, error), a title and optional body, an optional reference to open on click (`thread:<id>`, `panel:…`), optional action buttons (sent back to the plugin as actions), and a **key**. A new notification with the same key replaces the old one, and the source can withdraw it by key. For example, \"needs input\" for a thread disappears by itself once you answer it.\n\n**How it shows:** in-app notifications are the core. Sending to macOS is an optional extra on top.\n- **Toasts in the window**, stacked in a corner. Info and success fade after a few seconds (hover keeps them). \"Needs input\" and errors stay until handled or dismissed.\n- **Optionally also sent to macOS Notification Center**, chosen per kind in settings (e.g. on for \"needs input\", off for everything else), and possibly only when the app isn't focused. Uses UNUserNotificationCenter, which needs the bundle id and signing (see T-3r39). Optionally a dock badge or bounce for \"needs input\". Clicking one brings the app forward and opens the reference. Everything works without it: no part of the system depends on macOS notifications.\n- **Don't notify about what you're looking at:** no toast for a thread that is visible in the focused window.\n- **History:** a list of recent notifications (a panel or popover) with unread counts, so a missed toast isn't lost.\n\n**Muting:** per kind (e.g. mute \"finished\" but keep \"needs input\"), per source/plugin, per thread, plus do-not-disturb or snooze. Settings section with defaults: needs input = toast, plus macOS if turned on; finished = toast only when not visible; errors = toast.\n\n**Plugins:** a WIT call (`notify(spec)` → id, `withdraw(key)`) and an event when the user clicks a notification or one of its actions. Possibly behind a `notifications` capability, with rate limiting so a plugin can't spam. Following \"everything is a plugin\", the host keeps the queue, mute rules and system notifications, while a built-in plugin draws the toasts and the history, so both can be customised. `hal notify \"<title>\" [--body …] [--level …] [--open <ref>]` lets threads and scripts notify too, and `hal notifications` lists them (useful for tests).\n\n**Phases:** (1) the host queue + WIT API + toasts, with the app's own needs-input/finished notifications; (2) mute settings, history, and the optional macOS copies; (3) the other sources (errors, background tasks T-jg32, orchestrator, updates). Related: T-jg32, T-spsf, T-kh0q.",
   "id": "T-474m",
@@ -11,5 +18,5 @@
   "size": "l",
   "status": "todo",
   "title": "Notification system for the app and plugins",
-  "updated": 1795316621
+  "updated": 1795393994
 }

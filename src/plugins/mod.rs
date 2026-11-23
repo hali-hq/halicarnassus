@@ -11,6 +11,7 @@
 //! - `inputs`: native text inputs owned by plugins
 //! - `root`: the window root (layout, modal, modifier hint, native fallbacks)
 //! - `hint`: a plugin's panel shown while modifier keys are held
+//! - `notifications`: what plugins and `hal notify` tell the user; toasts
 //! - `session_store`: per-plugin state that survives reloads and crashes
 //! - `config`: the user's layout and disabled-plugin choices
 //! - `recent`: where the user went lately (`visit` / `recent`)
@@ -32,6 +33,7 @@ mod host_api;
 pub mod inputs;
 pub mod keys;
 pub mod manager;
+pub mod notifications;
 pub mod quit;
 pub mod recent;
 pub mod registry;

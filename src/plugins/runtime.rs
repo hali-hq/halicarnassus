@@ -102,6 +102,14 @@ pub enum Effect {
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),
+    /// `notify`: the id it was given, and what to show.
+    Notify(u64, t::NotificationSpec),
+    /// `withdraw-notification`: the key.
+    WithdrawNotification(String),
+    DismissNotification(u64),
+    /// `activate-notification`: (id, action).
+    ActivateNotification(u64, Option<String>),
+    SetToastPanel(Option<String>),
     SetLayout(String),
     RunCommand(String),
     /// `call-plugin`: (plugin, method, args).
@@ -208,6 +216,8 @@ pub struct HostState {
     pub source: Option<(super::registry::Origin, String)>,
     /// What this instance has cost so far (the task manager shows it).
     pub usage: Usage,
+    /// When it last sent notifications (`notify`).
+    pub notify_limit: super::notifications::RateLimit,
 }
 
 /// What one plugin instance has cost: its WebAssembly memory and the time
@@ -347,6 +357,7 @@ impl Runtime {
                 capabilities: Vec::new(),
                 source: None,
                 usage: Usage::default(),
+                notify_limit: Default::default(),
             },
         );
         store.limiter(|state| &mut state.usage);

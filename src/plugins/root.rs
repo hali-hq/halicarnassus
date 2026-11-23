@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::{
-    hint, manager, quit,
+    hint, manager, notifications::Notifications, quit,
     registry::{self, PluginRegistry, RenderEpoch},
     runtime::t,
     view::{Mount, PluginView},
@@ -51,6 +51,8 @@ pub struct Root {
     modal: Option<(String, String, Entity<PluginView>)>,
     /// The modifier hint showing (`set-modifier-hint`): panel, props, view.
     hint: Option<(String, String, Entity<PluginView>)>,
+    /// The panel drawing notifications' toasts (`set-toast-panel`), and its view.
+    toasts: Option<(String, Entity<PluginView>)>,
     /// Holds the keyboard when nothing else does, so key events (modifier
     /// changes included) still travel through the root's listeners: GPUI
     /// sends them along the focused element's path, which is otherwise
@@ -69,13 +71,14 @@ pub struct Root {
 }
 
 impl Root {
-    /// The layout's view, the open modal's and the modifier hint's, for
-    /// `hal ui` / `hal click`.
+    /// The layout's view, the open modal's, the modifier hint's and the
+    /// toasts', for `hal ui` / `hal click`.
     pub fn top_views(&self) -> Vec<Entity<PluginView>> {
         self.layout
             .iter()
             .map(|(_, v)| v.clone())
             .chain(self.modal.iter().chain(&self.hint).map(|(_, _, v)| v.clone()))
+            .chain(self.toasts.iter().map(|(_, v)| v.clone()))
             .collect()
     }
 
@@ -84,6 +87,7 @@ impl Root {
         cx.default_global::<PendingApprovals>();
         cx.default_global::<hint::ModifierHint>();
         cx.default_global::<quit::QuitPrompt>();
+        cx.default_global::<Notifications>();
         // The focused widget stopped being drawn (an input a plugin took
         // away): the view around it takes the keyboard, so its keys and
         // scrolling still work.
@@ -98,6 +102,7 @@ impl Root {
             layout: None,
             modal: None,
             hint: None,
+            toasts: None,
             focus: cx.focus_handle(),
             focus_lost: false,
             return_focus: None,
@@ -110,6 +115,7 @@ impl Root {
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
                 cx.observe_global::<hint::ModifierHint>(|_, cx| cx.notify()),
                 cx.observe_global::<quit::QuitPrompt>(|_, cx| cx.notify()),
+                cx.observe_global::<Notifications>(|_, cx| cx.notify()),
                 cx.observe_window_activation(window, |_, window, cx| {
                     if !window.is_window_active() {
                         hint::deactivated(cx);
@@ -163,6 +169,25 @@ impl Root {
                     view
                 });
                 Some((panel, props, view))
+            });
+        }
+        let toasts = cx
+            .global::<Notifications>()
+            .toast_panel()
+            .filter(|panel| registry::has_surface(panel, cx))
+            .map(str::to_owned);
+        if self.toasts.as_ref().map(|(p, _)| p) != toasts.as_ref() {
+            self.toasts = toasts.and_then(|panel| {
+                let (plugin, surface) = registry::split_qualified(&panel)?;
+                let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
+                let view = cx.new(|cx| {
+                    let mut view = PluginView::new(plugin, surface, Mount::top("toasts", "{}".into()), cx);
+                    view.fit_height = true;
+                    // Clicking a toast leaves the keyboard where it was.
+                    view.passive = true;
+                    view
+                });
+                Some((panel, view))
             });
         }
     }
@@ -344,6 +369,46 @@ impl Root {
             .into_any_element()
     }
 
+    /// The bottom-right corner: notifications' toasts (not while a modal
+    /// is up), then plugin problems.
+    fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toasts = self
+            .toasts
+            .as_ref()
+            .filter(|_| !modal_open(cx))
+            .map(|(_, view)| {
+                // Takes the clicks over what it covers (as tall as the toasts
+                // drawn, so nothing when there are none).
+                div()
+                    .id("toasts")
+                    .occlude()
+                    .relative()
+                    .w_full()
+                    // As tall as the view (a flex column sizes it to its content).
+                    .flex()
+                    .flex_col()
+                    .child(view.clone())
+                    .child(toasts_over_pages())
+            });
+        let problems = self.render_problems(cx);
+        if toasts.is_none() && problems.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .bottom_4()
+                .right_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w(px(380.))
+                .children(toasts)
+                .children(problems)
+                .into_any_element(),
+        )
+    }
+
     /// Build failures and crashes, so a broken plugin can't fail silently.
     fn render_problems(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let problems: Vec<(String, registry::Origin, String, String)> = cx
@@ -364,7 +429,7 @@ impl Root {
         if problems.is_empty() {
             return None;
         }
-        let mut stack = div().absolute().bottom_4().right_4().flex().flex_col().gap_2().w(px(420.));
+        let mut stack = div().flex().flex_col().gap_2().w_full();
         for (key, origin, name, err) in problems {
             let dismiss = (key.clone(), err.clone());
             stack = stack.child(
@@ -679,7 +744,7 @@ impl Render for Root {
             .children(quit::notice(cx).map(quit_notice))
             .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
             // Above the modal too: a broken plugin may be the reason it's open.
-            .children(self.render_problems(cx).map(|p| deferred(p).priority(4)))
+            .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
             .children(
                 cx.global::<PendingApprovals>()
                     .0
@@ -713,6 +778,22 @@ fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (hint, cx);
+        div().into_any_element()
+    }
+}
+
+/// Web pages are native views over the window's drawing: one under the
+/// toasts shows its snapshot while they're there, so they show.
+fn toasts_over_pages() -> AnyElement {
+    #[cfg(target_os = "macos")]
+    {
+        gpui::canvas(|_, _, _| (), |bounds, (), _, _| crate::ui::webview::obstruct(bounds))
+            .absolute()
+            .size_full()
+            .into_any_element()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         div().into_any_element()
     }
 }

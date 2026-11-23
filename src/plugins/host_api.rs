@@ -515,6 +515,33 @@ impl Host for HostState {
         self.effects.push(Effect::SetModifierHint(panel, delay_ms));
     }
 
+    // ---- Notifications ------------------------------------------------------------
+
+    fn notify(&mut self, spec: t::NotificationSpec) -> Result<u64, String> {
+        self.notify_limit.admit(std::time::Instant::now())?;
+        let id = super::notifications::next_id();
+        self.effects.push(Effect::Notify(id, spec));
+        Ok(id)
+    }
+    fn withdraw_notification(&mut self, key: String) {
+        self.effects.push(Effect::WithdrawNotification(key));
+    }
+    fn notifications(&mut self) -> Vec<t::Notification> {
+        self.app()
+            .try_global::<super::notifications::Notifications>()
+            .map(|n| n.items().to_vec())
+            .unwrap_or_default()
+    }
+    fn dismiss_notification(&mut self, id: u64) {
+        self.effects.push(Effect::DismissNotification(id));
+    }
+    fn activate_notification(&mut self, id: u64, action: Option<String>) {
+        self.effects.push(Effect::ActivateNotification(id, action));
+    }
+    fn set_toast_panel(&mut self, panel: Option<String>) {
+        self.effects.push(Effect::SetToastPanel(panel));
+    }
+
     // ---- What's shown ------------------------------------------------------------
 
     fn open(&mut self, reference: String, placement: t::Placement) {

@@ -313,6 +313,9 @@ struct Page {
     /// Shown in place of the page while it's covered.
     snapshot: Option<Arc<RenderImage>>,
     snapshotting: bool,
+    /// Covered in the last frame (see `end_frame`): its snapshot is drawn
+    /// in its place.
+    covered: bool,
 }
 
 impl Drop for Page {
@@ -338,8 +341,9 @@ thread_local! {
     /// A page took the keyboard, and GPUI hasn't been told yet: don't hand
     /// the keyboard back to GPUI in the meantime.
     static PENDING_FOCUS: Cell<Option<u32>> = const { Cell::new(None) };
-    /// Pages were covered in the last frame (see `end_frame`).
-    static COVERED: Cell<bool> = const { Cell::new(false) };
+    /// What GPUI drew this frame over part of the window, that pages under
+    /// it must not hide (see `obstruct`).
+    static OBSTRUCTIONS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
     static DATA_STORE: RefCell<Option<Retained<WKWebsiteDataStore>>> = const { RefCell::new(None) };
     /// GPUI's view, where the keyboard goes back to (as of the last frame).
     static GPUI_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
@@ -557,6 +561,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         error: None,
         snapshot: None,
         snapshotting: false,
+        covered: false,
     };
     load(&page.web, url);
     PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
@@ -775,7 +780,7 @@ pub fn place(
         let page = pages.get_mut(&handle)?;
         page.drawn = Some(Placed { bounds, visible });
         page.view = Some(view);
-        if COVERED.get() {
+        if page.covered {
             page.snapshot.clone()
         } else {
             None
@@ -783,15 +788,25 @@ pub fn place(
     })
 }
 
+/// GPUI drew something over `bounds` this frame (the toasts) that pages
+/// would hide: a page under it is covered (its snapshot drawn instead) until
+/// a frame draws nothing over it. Call while painting, before `end_frame`.
+pub fn obstruct(bounds: Bounds<Pixels>) {
+    if bounds.size.width > gpui::px(0.) && bounds.size.height > gpui::px(0.) {
+        OBSTRUCTIONS.with_borrow_mut(|o| o.push(bounds));
+    }
+}
+
 /// After everything else is painted: show the pages drawn this frame where
-/// they were drawn, hide the rest, or hide them all when `covered`. Also
-/// hands the keyboard back to GPUI when its focus moved off a page's view.
+/// they were drawn, hide the rest, or hide them all when `covered`. A page
+/// under something `obstruct` named is hidden too. Also hands the keyboard
+/// back to GPUI when its focus moved off a page's view.
 pub fn end_frame(window: &Window, covered: bool, cx: &App) {
+    let obstructions = OBSTRUCTIONS.take();
     let Some((container, gpui_view)) = super::backdrop::container(window) else {
         return;
     };
     GPUI_VIEW.set(Some(gpui_view.clone()));
-    let was_covered = COVERED.replace(covered);
     let mut to_snapshot = Vec::new();
     let mut give_back = false;
     let pending = PENDING_FOCUS.get();
@@ -799,6 +814,9 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     PAGES.with_borrow_mut(|pages| {
         for (&handle, page) in pages.iter_mut() {
             let drawn = page.drawn.take();
+            let covered = covered
+                || drawn.is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
+            let was_covered = std::mem::replace(&mut page.covered, covered);
             let show = drawn
                 .filter(|p| {
                     !covered
@@ -1233,3 +1251,4 @@ mod tests {
         );
     }
 }
+

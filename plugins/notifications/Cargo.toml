@@ -1,0 +1,12 @@
+[package]
+name = "notifications"
+description = "Toasts for notifications, and the app's own: a thread needs you, or finished"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

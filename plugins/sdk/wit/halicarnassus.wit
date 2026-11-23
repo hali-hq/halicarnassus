@@ -390,6 +390,68 @@ interface types {
         %from: string,
     }
 
+    // ---- Notifications --------------------------------------------------------
+
+    /// How much a notification matters. Toasts for `info` and `success` fade
+    /// after a few seconds; `warning` and `error` ones stay until handled.
+    enum notification-level { info, success, warning, error }
+
+    /// A button on a notification. Pressing it sends its source
+    /// `ui-event::notification-activated` with `id`.
+    record notification-action {
+        id: string,
+        label: string,
+    }
+
+    /// What `host.notify` sends.
+    record notification-spec {
+        /// Replaces your earlier notification with the same key, and
+        /// `withdraw-notification(key)` takes it away (say, "needs input" for
+        /// a thread once it's answered). Empty: always a new one.
+        key: string,
+        /// What sort it is, e.g. "thread.needs-input", "build.failed", so the
+        /// user can mute one sort on its own.
+        kind: string,
+        level: notification-level,
+        title: string,
+        body: option<string>,
+        /// What a click on it opens (`thread:<id>`, `panel:…`, a web page).
+        open: option<reference>,
+        actions: list<notification-action>,
+        /// Stays until handled or dismissed, even at `info` or `success`.
+        sticky: bool,
+    }
+
+    /// A notification as the host keeps it (`host.notifications`).
+    record notification {
+        id: u64,
+        /// The plugin that sent it, or "hal" for `hal notify`.
+        source: string,
+        /// Its name as the user knows it (the plugin's name).
+        source-name: string,
+        key: string,
+        kind: string,
+        level: notification-level,
+        title: string,
+        body: option<string>,
+        open: option<reference>,
+        actions: list<notification-action>,
+        sticky: bool,
+        /// When it was sent (unix milliseconds).
+        at: u64,
+        /// Sent while what it's about (`open`) was on screen in the focused
+        /// window: the user has seen it, so it shows no toast.
+        quiet: bool,
+    }
+
+    /// See `ui-event::notification-activated`.
+    record notification-activation {
+        id: u64,
+        key: string,
+        /// The action's id, or none for a click on the notification itself.
+        action: option<string>,
+    }
+
     /// A view on screen (see `host.views`).
     record view-entry {
         id: u64,
@@ -498,6 +560,11 @@ interface types {
         /// While you capture keys (`capture-keys`): a keystroke, e.g.
         /// "cmd-shift-k". It did nothing else.
         key-captured(string),
+        /// The user clicked one of your notifications or one of its actions
+        /// (`host.activate-notification`). It's gone from the list by now,
+        /// and its `open` reference, if any, has been opened (for a click on
+        /// the notification itself).
+        notification-activated(notification-activation),
     }
 
     variant host-event {
@@ -539,6 +606,9 @@ interface types {
         /// `thread-items` revisions to see which. Coalesced: at most about
         /// one per thread per frame.
         thread-items-changed(tuple<string, u64>),
+        /// A notification was sent, replaced, withdrawn or dismissed: read
+        /// them with `notifications`.
+        notifications-changed,
     }
 
     /// See `host-event::thread-input`.
@@ -1389,6 +1459,7 @@ interface host {
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
         background-task, extension, extension-ref,
+        notification-spec, notification,
     };
 
     log: func(message: string);
@@ -1582,6 +1653,35 @@ interface host {
     /// One plugin's panel at a time: the latest call wins. `none` stops
     /// yours. Set it in `init`: it's forgotten when your plugin reloads.
     set-modifier-hint: func(panel: option<string>, delay-ms: u32);
+
+    // ---- Notifications --------------------------------------------------------
+    /// Tell the user something: a toast in the window's corner, kept in the
+    /// list (`notifications`) until it's withdrawn, dismissed or clicked.
+    /// One with the same `key` as an earlier one of yours replaces it.
+    /// Returns its id. Fails when you've sent too many lately (more than 20
+    /// in 10 seconds), so a loop can't bury the user.
+    notify: func(spec: notification-spec) -> result<u64, string>;
+    /// Take back your notification with this key, if it's still there.
+    withdraw-notification: func(key: string);
+    /// The notifications not yet withdrawn, dismissed or clicked, oldest
+    /// first (the newest 100). Changes arrive as `host-event::notifications-changed`.
+    notifications: func() -> list<notification>;
+    /// Remove one, whoever sent it: the user closed it.
+    dismiss-notification: func(id: u64);
+    /// The user clicked notification `id` (`action`: none), or one of its
+    /// actions. It's removed; a click on it opens its `open` reference; and
+    /// its source hears `ui-event::notification-activated`.
+    activate-notification: func(id: u64, action: option<string>);
+    /// Draw the toasts: your panel `panel` (unqualified) is mounted in the
+    /// window's bottom-right corner, over the app, in a column 380 px wide
+    /// and as tall as what you draw (draw nothing to show nothing). It's
+    /// hidden while a window (⌘K, Settings) is open. A web page under it
+    /// shows a still picture of itself meanwhile, since pages are drawn over
+    /// the app. It reads `notifications` and draws what it likes. It never
+    /// takes the keyboard, and isn't offered to panes. One plugin at
+    /// a time: the latest call wins; `none` stops yours. Set it in `init`:
+    /// it's forgotten when your plugin reloads.
+    set-toast-panel: func(panel: option<string>);
 
     // ---- What's shown --------------------------------------------------------
     /// Ask for something to be shown. The current layout decides where

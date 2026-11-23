@@ -279,6 +279,16 @@ hal: drive the running Halicarnassus app.
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
+  hal notify <title…> [--body <text>] [--level info|success|warning|error] [--open <ref>]
+             [--key <key>] [--kind <kind>] [--sticky]
+                                    tell the user something: a toast in the window's corner. A
+                                    click opens <ref>; a later one with the same --key replaces
+                                    it; --sticky (or a warning or error) stays until dismissed
+  hal notifications                 the notifications not yet dismissed, oldest first: id,
+                                    level, source, title [kind, key, opens, sticky, quiet]
+  hal notifications click <id> [action]  as if the user clicked it (or one of its actions)
+  hal notifications dismiss <id>|all  close one, or all of them
+  hal notifications withdraw <key>  take back `hal notify --key <key>`'s notification
   hal grant <id> [capability]       allow a plugin a capability (default: process;
                                     also read-files, write-files, threads)
   hal revoke <id> [capability]      decline it (stops the plugin's processes)
@@ -315,6 +325,7 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
         "browser" => &["--page"],
+        "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
         _ => &[],
     }
 }
@@ -546,6 +557,14 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        (Some("notify"), _) => match notify_spec(&args[1..]) {
+            Ok(spec) => cx.update(|cx| match super::notifications::notify_from_hal(spec, cx) {
+                Ok(id) => ok(format!("Sent notification {id}.")),
+                Err(err) => fail(err),
+            }),
+            Err(why) => fail(format!("{why}\n\n{}", usage(HELP, "hal notify").unwrap_or_default())),
+        },
+        (Some("notifications"), _) => cx.update(|cx| notifications(&args[1..], cx)),
         (Some("browser"), _) => browser(&args[1..], cwd, cx).await,
         // For `hal hook hal-tool` (not in the help: sessions ask it): what to
         // do about a call of the `hal` tool, given as a JSON list of words.
@@ -609,6 +628,87 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             fail(format!("`hal {command}` needs an argument.\n\n{usage}"))
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
+    }
+}
+
+/// `hal notify`'s arguments as a notification: the words that aren't
+/// options make the title.
+fn notify_spec(args: &[String]) -> Result<t::NotificationSpec, String> {
+    let mut spec = t::NotificationSpec {
+        key: String::new(),
+        kind: "hal.notify".into(),
+        level: t::NotificationLevel::Info,
+        title: String::new(),
+        body: None,
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    };
+    let mut title = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().cloned().ok_or_else(|| format!("`{arg}` needs a value."));
+        match arg.as_str() {
+            "--body" => spec.body = Some(value()?),
+            "--level" => {
+                let level = value()?;
+                spec.level = super::notifications::parse_level(&level)
+                    .ok_or_else(|| format!("No level “{level}”: info, success, warning or error."))?;
+            }
+            "--open" => spec.open = Some(value()?),
+            "--key" => spec.key = value()?,
+            "--kind" => spec.kind = value()?,
+            "--sticky" => spec.sticky = true,
+            _ => title.push(arg.as_str()),
+        }
+    }
+    spec.title = title.join(" ");
+    if spec.title.trim().is_empty() {
+        return Err("A notification needs a title.".into());
+    }
+    Ok(spec)
+}
+
+/// `hal notifications [click <id> [action] | dismiss <id>|all | withdraw <key>]`.
+fn notifications(args: &[String], cx: &mut App) -> Reply {
+    use super::notifications as n;
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    let id = |i: usize| arg(i).and_then(|a| a.parse::<u64>().ok());
+    let exists = |id: u64, cx: &App| {
+        cx.try_global::<n::Notifications>()
+            .is_some_and(|all| all.items().iter().any(|x| x.id == id))
+    };
+    match (arg(0), arg(1)) {
+        (None, _) => ok(n::describe(cx)),
+        (Some("click"), Some(_)) => match id(1) {
+            Some(id) if exists(id, cx) => {
+                n::activate(id, arg(2).map(str::to_owned), cx);
+                ok(format!("Clicked notification {id}."))
+            }
+            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+        },
+        (Some("dismiss"), Some("all")) => {
+            let ids: Vec<u64> = cx
+                .try_global::<n::Notifications>()
+                .map(|all| all.items().iter().map(|x| x.id).collect())
+                .unwrap_or_default();
+            for id in &ids {
+                n::dismiss(*id, cx);
+            }
+            ok(format!("Dismissed {} notifications.", ids.len()))
+        }
+        (Some("dismiss"), Some(_)) => match id(1) {
+            Some(id) if exists(id, cx) => {
+                n::dismiss(id, cx);
+                ok(format!("Dismissed notification {id}."))
+            }
+            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+        },
+        (Some("withdraw"), Some(key)) => {
+            n::withdraw(n::HAL, key, cx);
+            ok(format!("Withdrew {key}, if it was there."))
+        }
+        _ => fail(usage(HELP, "hal notifications").unwrap_or_else(|| HELP.to_owned())),
     }
 }
 
@@ -1320,6 +1420,20 @@ mod tests {
         assert!(check("thread new --help").is_none());
         // Unknown commands are left to say so themselves.
         assert!(check("frobnicate --help").is_none());
+    }
+
+    #[test]
+    fn notify_takes_the_title_from_the_words_that_arent_options() {
+        let spec = notify_spec(&args("Build done --level success --open thread:t1 --key build --sticky")).unwrap();
+        assert_eq!(spec.title, "Build done");
+        assert_eq!(spec.level, t::NotificationLevel::Success);
+        assert_eq!(spec.open.as_deref(), Some("thread:t1"));
+        assert_eq!(spec.key, "build");
+        assert_eq!(spec.kind, "hal.notify");
+        assert!(spec.sticky && spec.body.is_none());
+        assert!(notify_spec(&args("--level loud hi")).unwrap_err().contains("loud"));
+        assert!(notify_spec(&args("hi --body")).unwrap_err().contains("--body"));
+        assert!(notify_spec(&args("--body text")).is_err());
     }
 
     #[test]

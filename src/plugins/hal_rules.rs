@@ -45,6 +45,10 @@ pub const PREAPPROVED: &[&str] = &[
     "panels",
     "commands",
     "processes",
+    // Toasts in the user's own window: telling them something, or reading
+    // and closing what's there (as a test does), changes nothing else.
+    "notify",
+    "notifications",
     "ui",
     "build",
     "restart",
