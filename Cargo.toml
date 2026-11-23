@@ -70,6 +70,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
 raw-window-handle = "0.6"
+# Splitting the app's memory up by VM region for the task manager (`src/usage.rs`).
+mach2 = "0.6"
 
 [features]
 default = ["window-capture"]

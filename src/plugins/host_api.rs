@@ -801,6 +801,15 @@ impl Host for HostState {
         crate::processes::forget(self, &id)
     }
 
+    // ---- Resource usage (src/usage.rs) ------------------------------------------
+
+    fn resource_usage(&mut self) -> t::UsageSample {
+        resource_usage(self)
+    }
+    fn end_process(&mut self, pid: u32, force: bool) -> Result<(), String> {
+        crate::processes::end(self, pid, force)
+    }
+
     fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
         crate::textfiles::read_folder(self, &path)
     }
@@ -1116,6 +1125,82 @@ fn thread_info(t: &Thread, cx: &App) -> t::ThreadInfo {
 }
 
 /// Seconds east of UTC for the local timezone, right now.
+/// `resource-usage`: the latest OS sample, each running plugin's own
+/// figures, and who owns each process.
+fn resource_usage(host: &HostState) -> t::UsageSample {
+    let cx = host.app();
+    let plugins = plugin_usage(host);
+    let sample = crate::usage::latest();
+
+    let sessions: std::collections::HashMap<u32, String> = app_state::get(cx)
+        .read(cx)
+        .all_threads()
+        .filter_map(|t| {
+            let t = t.read(cx);
+            Some((u32::try_from(t.session_pid()?).ok()?, t.id.clone()))
+        })
+        .collect();
+    let mut owners = crate::processes::owners();
+    let app = &sample.app;
+    t::UsageSample {
+        sampled_at: sample.at_ms,
+        app: t::AppUsage {
+            pid: std::process::id(),
+            footprint: app.footprint,
+            footprint_peak: app.footprint_peak,
+            cpu_ns: app.cpu_ns,
+            graphics: app.graphics,
+            heap: app.heap,
+            heap_in_use: app.heap_in_use,
+        },
+        plugins,
+        processes: sample
+            .processes
+            .iter()
+            .map(|p| t::ProcessUsage {
+                pid: p.pid,
+                parent: p.ppid,
+                // A session's executable is named for its version ("2.1.3").
+                name: if sessions.contains_key(&p.pid) { "claude".into() } else { p.name.clone() },
+                footprint: p.footprint,
+                cpu_ns: p.cpu_ns,
+                thread: sessions.get(&p.pid).cloned(),
+                plugin_process: owners.remove(&p.pid),
+            })
+            .collect(),
+    }
+}
+
+/// Every running plugin's memory and time. The caller's own instance is
+/// borrowed for this call, so its figures come from `host`.
+fn plugin_usage(host: &HostState) -> Vec<t::PluginUsage> {
+    let cx = host.app();
+    let Some(registry) = cx.try_global::<PluginRegistry>() else { return Vec::new() };
+    let config = cx.global::<super::config::UiConfig>();
+    let mut ids: Vec<&str> = registry.entries.iter().filter_map(|e| e.id()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            let entry = registry.active(id, config)?;
+            let instance = entry.instance.as_ref()?;
+            let usage = match instance.try_borrow() {
+                Ok(instance) => instance.usage(),
+                Err(_) if id == host.plugin_id => host.usage,
+                // In a call further up the stack: no figures to read.
+                Err(_) => return None,
+            };
+            Some(t::PluginUsage {
+                id: id.to_owned(),
+                name: entry.manifest.as_ref().map_or_else(|| id.to_owned(), |m| m.name.clone()),
+                memory: usage.memory,
+                busy_ns: u64::try_from(usage.cpu.as_nanos()).unwrap_or(u64::MAX),
+                calls: usage.calls,
+            })
+        })
+        .collect()
+}
+
 fn local_utc_offset() -> i32 {
     let now = crate::store::now_unix() as libc::time_t;
     // SAFETY: `localtime_r` only writes into the `tm` we pass it.

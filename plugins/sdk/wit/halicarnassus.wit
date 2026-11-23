@@ -1237,6 +1237,65 @@ interface types {
         items: list<settings-item>,
     }
 
+    /// What the app costs right now (`resource-usage`), for a task manager.
+    /// Memory is in bytes of *physical footprint*, the figure Activity
+    /// Monitor shows as "Memory". Times are totals so far, in nanoseconds:
+    /// compare two samples to get a rate.
+    record usage-sample {
+        /// When the app and its processes were measured (ms since the epoch).
+        sampled-at: u64,
+        app: app-usage,
+        /// Every plugin running now.
+        plugins: list<plugin-usage>,
+        /// Every process under the app, parents before their children: each
+        /// thread's Claude session and what it runs, plugins' processes.
+        processes: list<process-usage>,
+    }
+
+    /// The app's own process. `graphics`, `heap` and the rest add up to
+    /// about `footprint`.
+    record app-usage {
+        pid: u32,
+        footprint: u64,
+        /// The most it has used since it started.
+        footprint-peak: u64,
+        /// CPU time it has used (all threads).
+        cpu-ns: u64,
+        /// Window buffers and GPU memory: textures, glyph atlases.
+        graphics: u64,
+        /// The heap: what's in use (`heap-in-use`) plus memory freed but
+        /// kept for reuse.
+        heap: u64,
+        heap-in-use: u64,
+    }
+
+    record plugin-usage {
+        id: string,
+        name: string,
+        /// Its WebAssembly memory, as big as it ever grew (it can't shrink).
+        /// An upper bound: pages it never touched cost nothing.
+        memory: u64,
+        /// Time spent in calls into it (rendering, events, host functions).
+        busy-ns: u64,
+        /// How many calls into it.
+        calls: u64,
+    }
+
+    record process-usage {
+        pid: u32,
+        /// Its parent: the app's pid for the app's own children.
+        parent: u32,
+        /// Its executable's name.
+        name: string,
+        footprint: u64,
+        cpu-ns: u64,
+        /// The thread whose Claude session this is (on the session's own
+        /// process, not on what it runs).
+        thread: option<string>,
+        /// (plugin id, process id) when a plugin started it.
+        plugin-process: option<tuple<string, string>>,
+    }
+
     record process-read-result {
         data: list<u8>,
         /// Offset of `data[0]`: larger than requested if older output was
@@ -1731,6 +1790,20 @@ interface host {
     process-kill: func(id: string, signal: option<s32>);
     /// Drop an exited process and its buffered output, freeing the id.
     process-forget: func(id: string);
+
+    // ---- Resource usage (a task manager) ------------------------------------------
+    use types.{usage-sample};
+
+    /// Memory and CPU of the app, each plugin, and every process under the
+    /// app. While someone keeps calling this, a background thread measures
+    /// about once a second and the call returns its newest figures, so call
+    /// it on a timer of about a second. The first call (or the first after a
+    /// pause of a few seconds) measures on the spot.
+    resource-usage: func() -> usage-sample;
+    /// End a process under the app (not the app itself; needs the "process"
+    /// capability): SIGTERM, or SIGKILL with `force`. Ending a thread's
+    /// Claude session stops its turn, as if it had crashed.
+    end-process: func(pid: u32, force: bool) -> result<_, string>;
 
     // ---- Reading files (needs the "read-files" capability) ----------------------
     // Files are read from disk as they're needed, never loaded whole, so

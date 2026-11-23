@@ -410,6 +410,10 @@ A plugin can run programs as the user, which the host owns for it. This is a cap
   keeps the last 4 MB of each process's output.
 - To show an interactive terminal, spawn with a PTY and render a `terminal` node on that id: the
   host emulates the terminal, sends keys and paste, and resizes the PTY to fit.
+- What things cost: `host::resource_usage()` gives the app's memory (split into window/GPU and
+  heap) and CPU, each plugin's WebAssembly memory and time, and every process under the app,
+  tagged with its thread or plugin. Call it on a ~1 s timer. `host::end_process(pid, force)`
+  ends one (needs "process"). `hal.task-manager` is the example.
 
 ## Reading files
 

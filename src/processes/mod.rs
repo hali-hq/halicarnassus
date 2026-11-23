@@ -213,6 +213,40 @@ pub fn forget(host: &mut HostState, id: &str) {
     global().forget(&host.plugin_id, id);
 }
 
+/// `end-process`: end any process under the app (the task manager's "End
+/// process"). A process a plugin started is ended through its owner's entry,
+/// which signals its whole group, as `process-kill` would.
+pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
+    grants::gate(host, CAPABILITY, "end processes", true)?;
+    if !crate::usage::is_descendant(pid) {
+        return Err(format!("Process {pid} isn't one of the app's."));
+    }
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    if let Some(owned) = global().list_all().into_iter().find(|p| u32::try_from(p.pid).ok() == Some(pid)) {
+        global().kill(&owned.plugin, &owned.info.id, Some(signal));
+        return Ok(());
+    }
+    let pid = i32::try_from(pid).map_err(|err| format!("No process {pid}: {err}"))?;
+    // SAFETY: plain syscall. The pid was one of the app's descendants a moment
+    // ago; it could only belong to someone else if the process exited, was
+    // reaped and its pid was reused in between, which the kernel makes
+    // unlikely by handing out pids in turn.
+    if unsafe { libc::kill(pid, signal) } != 0 {
+        return Err(format!("Couldn't end process {pid}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// The (plugin, process id) of every running process plugins started, by pid.
+pub fn owners() -> HashMap<u32, (String, String)> {
+    global()
+        .list_all()
+        .into_iter()
+        .filter(|p| p.info.running)
+        .filter_map(|p| Some((u32::try_from(p.pid).ok()?, (p.plugin, p.info.id))))
+        .collect()
+}
+
 // ---- Native seam (used by the terminal element, src/ui/terminal.rs) -----------
 
 /// A chunk of buffered output.
