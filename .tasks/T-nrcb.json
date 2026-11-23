@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795474713,
+  "description": "Opening Git history (⌥⌘G, ⌘K, a new pane's launcher), Files or Tasks takes its folder from the active thread, which is the pane last focused, possibly in another window tab or another workspace. In a workspace tagged with a project (say example-app), they should default to that project's folder, or to the thread shown in this workspace, never one from elsewhere.\n\nWhere it comes from today: `host::active_thread()` + `thread_location` (`plugins/git-history/src/lib.rs` `active_repo`; check `hal.files` and the Tasks plugin's `sync_place`). Needs a way for a plugin to ask what the current workspace is about: its project tag, or the thread its focused pane shows. The layout knows (workspaces live in `hal.layouts`); maybe a host call or a `hal.layouts` method that says the current workspace's project folder.\n\nAsked by the user while building the Git history launcher.",
+  "id": "T-nrcb",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Workspace-aware defaults: Git history, Files, Tasks open on the workspace's project",
+  "updated": 1795474713
+}
