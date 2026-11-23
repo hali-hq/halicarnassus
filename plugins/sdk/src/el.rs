@@ -4,7 +4,8 @@
 //! tokens (`"accent"`, `"text-muted"`, …) or `rgba(0xRRGGBBAA)`.
 //!
 //! Theme tokens: app-bg, sidebar-bg, surface, surface-raised, surface-hover,
-//! code-bg, user-bubble, border, border-strong, text, text-muted, text-faint,
+//! code-bg, user-bubble, border, border-strong, divider (between a split's
+//! panes), text, text-muted, text-faint,
 //! accent, accent-hover, accent-soft, selection, success, danger, danger-soft,
 //! warning, warning-soft, info, series-1 … series-8, diff-add-bg, diff-del-bg,
 //! ansi-0 … ansi-15 (terminal colors: black … white, then bright), syntax-comment,

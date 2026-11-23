@@ -80,6 +80,38 @@ const TAB_STRIP_H: f32 = 32.;
 
 const MAX_TAB_W: f32 = 180.;
 
+/// Islands: the space between panes (and around them), and their corners.
+const ISLAND_GAP: f32 = 8.;
+const ISLAND_RADIUS: f32 = 10.;
+
+/// How panes are drawn, as the theme asks (`hal.themes` calls `pane-style`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chrome {
+    /// Edge to edge, lines between them and under each header.
+    #[default]
+    Flat,
+    /// Small windows with gaps between them and rounded corners; the focused
+    /// one's frame is lit.
+    Islands,
+}
+
+impl Chrome {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "flat" => Some(Chrome::Flat),
+            "islands" => Some(Chrome::Islands),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Chrome::Flat => "flat",
+            Chrome::Islands => "islands",
+        }
+    }
+}
+
 const MIN_PANE: f32 = 160.;
 
 /// The sidebar's share of the window when it comes back and we don't know better.
