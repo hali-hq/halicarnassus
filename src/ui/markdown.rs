@@ -654,6 +654,7 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
         .child(
             div()
                 .id(ctx.next_id())
+                .flex()
                 .overflow_x_scroll()
                 .px_3()
                 .py_2()
@@ -661,7 +662,9 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
                 .text_size(px(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())
-                .child(div().whitespace_nowrap().child(code_text(lang, text, ctx))),
+                // `flex_none` sizes the text to its longest line, so the scroll
+                // container has something wider than itself to scroll.
+                .child(div().flex_none().min_w_full().whitespace_nowrap().child(code_text(lang, text, ctx))),
         )
         .into_any_element()
 }
