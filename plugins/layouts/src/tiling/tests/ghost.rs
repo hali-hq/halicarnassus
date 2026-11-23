@@ -66,6 +66,18 @@ fn a_ghost_for_a_reference_places_a_pane_showing_it() {
 }
 
 #[test]
+fn a_ghost_for_a_new_thread_places_an_empty_pane_for_it() {
+    // ⌘K's New thread with ⌘Enter: the pane is empty until the thread
+    // arrives (Enter then starts it there), and so is its preview.
+    let mut t = two_panes_and_a_ghost();
+    t.ghost_shows = NEW_THREAD.into();
+    assert_eq!(t.chosen().unwrap().tree.pane(t.next_id).unwrap().show, "");
+    let id = t.place_ghost().unwrap();
+    assert_eq!(t.root.pane(id).unwrap().show, "");
+    assert_eq!(t.focused, id);
+}
+
+#[test]
 fn down_from_beside_a_pane_goes_under_it_then_out_to_the_edge() {
     // Sidebar · 3 · 10, ghost right of 10.
     let mut t = two_panes_and_a_ghost();

@@ -11,6 +11,8 @@ use hal_sdk::*;
 
 /// Where plugins add sections.
 pub const POINT: &str = "hal.conversation/drawer";
+/// The slot the picked section is mounted in.
+pub const SECTION_SLOT: &str = "drawer-section";
 /// The conversation view docks the drawer from this width (px) up.
 pub const DOCK_MIN_W: f32 = 880.;
 const DOCKED_W: f32 = 340.;
@@ -20,6 +22,12 @@ const FLOATING_H: f32 = 460.;
 /// The section to show: the one picked, if it's still there, else the first.
 fn current<'a>(sections: &'a [ExtensionRef], picked: &str) -> Option<&'a ExtensionRef> {
     sections.iter().find(|s| s.panel == picked).or_else(|| sections.first())
+}
+
+/// The section the drawer shows for `picked` ("<plugin-id>/<panel>"), if
+/// any plugin adds one.
+pub fn shown_panel(picked: &str) -> Option<String> {
+    current(&host::extensions(POINT), picked).map(|s| s.panel.clone())
 }
 
 fn thread_props(thread: &str) -> String {
@@ -94,7 +102,7 @@ fn body(thread: &str, picked: &str) -> El {
         .child(div().flex_1())
         .child(icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)));
     let content = match shown {
-        Some(section) => mount(Ref::panel(section.panel.clone()), "drawer-section", thread_props(thread)),
+        Some(section) => mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread)),
         None => div()
             .p(16.)
             .text_sm()

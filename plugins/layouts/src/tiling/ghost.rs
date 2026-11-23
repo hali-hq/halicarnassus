@@ -44,7 +44,8 @@ impl Tiling {
     }
 
     /// ⌘P's ghost, for `reference` (⌘Enter in ⌘K): Enter puts a pane
-    /// showing it where the ghost is. "" is ⌘P's empty pane.
+    /// showing it where the ghost is. "" is ⌘P's empty pane; [`NEW_THREAD`]
+    /// a pane that starts a new thread.
     pub fn new_pane_showing(&mut self, reference: &str) {
         if self.moving.take().is_some() {
             self.ghost = None;
@@ -56,7 +57,11 @@ impl Tiling {
             self.menu = None;
             self.stepped = None;
         }
-        Self::show_ghost(if reference.is_empty() { "New pane" } else { "Open in a new pane" });
+        Self::show_ghost(match reference {
+            "" => "New pane",
+            NEW_THREAD => "New thread in a new pane",
+            _ => "Open in a new pane",
+        });
     }
 
     /// Pane: Move: lift the pane commands act on (never the sidebar, which
@@ -130,7 +135,9 @@ impl Tiling {
         }
         let pane = next_id;
         next_id += 1;
-        spot.apply(&mut tree, Pane::new(pane, &self.ghost_shows), &mut next_id)
+        // A new thread's pane is empty until the thread arrives.
+        let shows = if self.ghost_shows == NEW_THREAD { "" } else { &self.ghost_shows };
+        spot.apply(&mut tree, Pane::new(pane, shows), &mut next_id)
             .then_some(Chosen { tree, next_id, pane, changed: true })
     }
 
@@ -339,6 +346,9 @@ impl Tiling {
                 }
                 match self.place_ghost() {
                     Some(id) if shows.is_empty() => self.start_picking(id),
+                    Some(id) if shows == NEW_THREAD => {
+                        self.new_thread_in(id);
+                    }
                     Some(id) => {
                         // Shown like any `open`: a thread becomes the active one.
                         select_thread_of(&shows);
@@ -391,6 +401,10 @@ impl Tiling {
         )
     }
 }
+
+/// What the ghost carries for ⌘K's New thread with ⌘Enter (the palette's
+/// `thread:new` launcher): Enter starts a new thread in the pane it places.
+pub(super) const NEW_THREAD: &str = "thread:new";
 
 /// The field that takes the keys while ⌘P's ghost is about.
 pub(super) const GHOST_INPUT: &str = "tile-ghost";

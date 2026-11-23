@@ -600,7 +600,10 @@ Rules:
   `hal_sdk::open_settings(Some("<plugin-id>/<panel>"))` opens Settings at it. Follow it with
   `.setting(id, title, keywords)` for each setting in it, so Settings' search finds them;
   search opens the section with `highlighted_setting(view) == Some(id)` (draw headings with
-  `settings_heading(label, highlighted)`).
+  `settings_heading(label, highlighted)`). To group sections, put yours in another as one of its
+  tabs: in `init`, `host::extend(&[settings_subsection(group, panel, title, icon, order)])`,
+  where `group` is that section's qualified panel. Agent providers go in
+  `SETTINGS_PROVIDERS` (Providers, next to Claude). Any section can be a group.
 - A panel that should open over the app instead of in a pane (a picker, a dialog) is declared
   with `.window(name, title, WindowSize::Compact)` (⌘K-like: near the top, as tall as its
   content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;

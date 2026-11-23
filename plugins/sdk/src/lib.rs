@@ -433,6 +433,32 @@ pub fn highlighted_setting(view: &ViewInfo) -> Option<String> {
     prop(view, "setting").filter(|s| !s.is_empty())
 }
 
+/// The Providers group in Settings (`hal.settings`): agent providers (Claude
+/// Code, Codex, …) put their sections in it with [`settings_subsection`].
+pub const SETTINGS_PROVIDERS: &str = "hal.settings/providers";
+
+/// Put your Settings section `panel` (declared with
+/// [`ManifestBuilder::settings`]) inside a group: another section, such as
+/// [`SETTINGS_PROVIDERS`], whose qualified panel is `group`. Settings then
+/// lists the group, not your section, on its left, and shows your section as
+/// one of the group's tabs, titled `title`, lower `order` first. Search and
+/// [`open_settings`] still find your section by its own panel.
+///
+/// Pass it to `host::extend` in `init`, with any other extensions you have
+/// (each call replaces the last). Any section can be a group: declare one and
+/// others can join it. A group that declares settings of its own shows them
+/// in a first tab, "General".
+pub fn settings_subsection(group: &str, panel: &str, title: &str, icon: &str, order: i32) -> Extension {
+    Extension {
+        point: group.into(),
+        panel: panel.into(),
+        title: title.into(),
+        icon: icon.into(),
+        summary: String::new(),
+        order,
+    }
+}
+
 /// A Settings heading: small and faint, or in the accent color when
 /// Settings' search opened the section at it.
 pub fn settings_heading(label: &str, highlighted: bool) -> El {
