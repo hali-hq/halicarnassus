@@ -233,3 +233,17 @@ fn open_with_only_fixed_panels_splits() {
     assert_eq!(ids(&t).len(), 3);
     assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:x");
 }
+
+#[test]
+fn a_thread_started_beside_another_goes_in_its_project_not_its_worktree() {
+    let project = |path: &str, threads: &[&str]| Project {
+        path: path.into(),
+        name: String::new(),
+        threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+    };
+    // `wt` works in `/repo/.claude/worktrees/wt`, but it's /repo's thread.
+    let projects = [project("/other", &["o1"]), project("/repo", &["main", "wt"])];
+    assert_eq!(crate::tiling::open::project_holding(&projects, "wt").as_deref(), Some("/repo"));
+    assert_eq!(crate::tiling::open::project_holding(&projects, "o1").as_deref(), Some("/other"));
+    assert_eq!(crate::tiling::open::project_holding(&projects, "gone"), None);
+}

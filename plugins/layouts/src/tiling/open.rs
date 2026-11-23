@@ -148,9 +148,10 @@ impl Tiling {
         changed
     }
 
-    /// ⌘⇧N: a new thread in a new pane beside the one used last (in that
-    /// pane's project), focused, with the composer ready. The thread arrives
-    /// as the active one (see `thread_activated`).
+    /// ⌘⇧N: a new thread in a new pane beside the one used last (in the
+    /// project of the thread that pane shows, else the workspace's), focused,
+    /// with the composer ready. The thread arrives as the active one (see
+    /// `thread_activated`).
     pub fn new_thread_pane(&mut self) {
         let beside = self.command_pane();
         let cwd = self
@@ -158,8 +159,7 @@ impl Tiling {
             .pane(beside)
             .and_then(|p| p.show.strip_prefix("thread:"))
             .filter(|t| !t.is_empty())
-            .and_then(host::thread)
-            .map(|t| t.cwd)
+            .and_then(|t| project_holding(&host::projects(), t))
             .or_else(|| self.project.clone());
         let pane = Pane::new(self.next_id, "");
         self.next_id += 1;
@@ -450,4 +450,11 @@ impl Tiling {
     pub fn awaits_thread(&self) -> bool {
         self.awaiting_thread.is_some()
     }
+}
+
+/// The folder of the project that holds `thread`: where a thread started
+/// from beside it goes. Not the thread's own folder, which may be a git
+/// worktree made for that thread's work alone.
+pub(super) fn project_holding(projects: &[Project], thread: &str) -> Option<String> {
+    projects.iter().find(|p| p.threads.iter().any(|t| t == thread)).map(|p| p.path.clone())
 }
