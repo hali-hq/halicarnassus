@@ -24,6 +24,10 @@ const PANEL: &str = "preview";
 const PAGE_NODE: &str = "preview-page";
 /// `ui-event::action` when the page changes (loads, fails): draw again.
 const PAGE_CHANGED: &str = "page-changed";
+/// The timer that hides what the last button did (`DONE_TIMER:<n>`).
+const DONE_TIMER: &str = "done";
+/// How long that shows.
+const DONE_MS: u32 = 1600;
 
 /// The keys the preview takes while it has the keyboard: (name, title, defaults).
 const KEYS: [(&str, &str, &[&str]); 6] = [
@@ -119,6 +123,11 @@ struct Preview {
     seen_open: bool,
     /// The keys bound to `KEYS` now, once asked.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// What the last button or key did ("Path copied"), shown beside the
+    /// buttons for a moment, and its number: the timer that hides it hides
+    /// only that one. (The app's toasts are hidden while a window is open.)
+    done: Option<(String, u64)>,
+    done_count: u64,
 }
 
 // The page is kept over a reload (so it can be closed or reused); the host
@@ -249,6 +258,15 @@ impl Plugin for Preview {
                     name => self.run(name),
                 }
             }
+            UiEvent::Timer(token) => {
+                let n = token
+                    .strip_prefix(&format!("{DONE_TIMER}:"))
+                    .and_then(|n| n.parse::<u64>().ok());
+                if n.is_some() && self.done.as_ref().map(|(_, k)| *k) == n {
+                    self.done = None;
+                    host::request_render();
+                }
+            }
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 let name = KEYS
                     .iter()
@@ -350,11 +368,28 @@ impl Preview {
             ("close", _) => host::close_modal(),
             ("prev", _) => self.go(self.index.saturating_sub(1)),
             ("next", _) => self.go(self.index + 1),
-            ("open", Some(path)) => host::open_url(&file_url(&path)),
-            ("reveal", Some(path)) => host::open_url(&file_url(parent(&path))),
-            ("copy-path", Some(path)) => host::copy_to_clipboard(&path),
+            ("open", Some(path)) => {
+                host::open_url(&file_url(&path));
+                self.say("Opened in its app");
+            }
+            ("reveal", Some(path)) => {
+                host::open_url(&file_url(parent(&path)));
+                self.say("Shown in Finder");
+            }
+            ("copy-path", Some(path)) => {
+                host::copy_to_clipboard(&path);
+                self.say("Path copied");
+            }
             _ => {}
         }
+    }
+
+    /// Confirm what just happened, beside the buttons, for `DONE_MS`.
+    fn say(&mut self, what: &str) {
+        self.done_count += 1;
+        self.done = Some((what.to_owned(), self.done_count));
+        host::set_timer(DONE_MS, &format!("{DONE_TIMER}:{}", self.done_count));
+        host::request_render();
     }
 
     /// Show `path` in the page. Each file gets a page of its own: WebKit lets
@@ -442,8 +477,30 @@ impl Preview {
             )
             .child(
                 div()
+                    .relative()
                     .flex_row()
                     .gap(4.)
+                    // Beside the buttons, out of the flow so the name stays put.
+                    .when_some(self.done.as_ref(), |d, (what, _)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(140.)
+                                .top(2.)
+                                .flex_row()
+                                .items_center()
+                                .gap(6.)
+                                .h(26.)
+                                .px(10.)
+                                .rounded_full()
+                                .bg(rgba(0xffffff1f))
+                                .text_color(rgba(0xffffffee))
+                                .text_xs()
+                                .nowrap()
+                                .child(icon("check").size(12.))
+                                .child(text(what.clone())),
+                        )
+                    })
                     .child(bar_button(
                         "copy",
                         "copy-path",
