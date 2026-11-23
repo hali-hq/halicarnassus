@@ -326,7 +326,7 @@ impl Palette {
 
     /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
     /// `choose` (⌘Enter, ⌘-click) opens a thread or catalog entry in a new
-    /// pane the user places with ⌘N's ghost; commands and layouts run as
+    /// pane the user places with ⌘P's ghost; commands and layouts run as
     /// usual.
     fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {

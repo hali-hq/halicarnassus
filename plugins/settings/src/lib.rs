@@ -2,7 +2,8 @@
 //! it. Sections come from plugins: any manifest can add one with
 //! `.settings(panel, title, icon)`, and its panel is mounted here. This
 //! plugin adds the Claude section itself (config folder, prompt cache, idle
-//! sessions): app settings no other plugin owns.
+//! sessions): app settings no other plugin owns. Under Prompt cache it mounts
+//! `hal.idle-compact`'s panel, which is about Claude's cache too.
 //!
 //! Open it at a section with `hal_sdk::open_settings(Some("<plugin>/<panel>"))`.
 //!
@@ -17,6 +18,9 @@ use hal_sdk::*;
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 const SEARCH_INPUT: &str = "settings-search";
 const KEYBINDINGS: &str = "hal.settings/keybindings";
+/// Compacting idle threads before Claude's cache expires: its own plugin,
+/// whose panel the Claude section shows under Prompt cache.
+const IDLE_COMPACT: &str = "hal.idle-compact";
 /// Search results shown at most.
 const MAX_HITS: usize = 40;
 /// The idle-session timeouts offered, in minutes (0: never), and their labels.
@@ -36,7 +40,6 @@ struct Hit {
 const ORDER: &[&str] = &[
     "hal.themes/themes",
     "hal.settings/claude",
-    "hal.idle-compact/settings",
     "hal.composer/settings",
     "hal.terminal/settings",
     "hal.files/settings",
@@ -78,6 +81,12 @@ impl Plugin for Settings {
             .settings("claude", "Claude", "sparkle")
             .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
             .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
+            // Drawn by hal.idle-compact's panel, mounted in this section.
+            .setting(
+                "compact",
+                "Compact before the cache expires",
+                "prompt cache expire expiry idle compact summary cost tokens",
+            )
             .setting("idle-sessions", "End idle sessions", "process memory timeout quit stop agent codex")
             .settings("keybindings", "Keybindings", "command")
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
@@ -437,6 +446,11 @@ impl Settings {
                     ),
             )
             .when_some(self.cache_error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when(loaded(IDLE_COMPACT), |d| {
+                let props = props(&[("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
+                d.child(div().h(6.)).child(mount(panel, "idle-compact", props))
+            })
             .child(div().h(6.))
             .child(settings_heading("End idle sessions", hl == Some("idle-sessions")))
             .child(note(
@@ -492,6 +506,12 @@ fn match_score(query: &str, title: &str, more: &str) -> Option<i32> {
         };
     }
     Some(score)
+}
+
+/// Whether plugin `id` is running (a mount of a panel it doesn't have draws
+/// an error box).
+fn loaded(id: &str) -> bool {
+    host::plugins().iter().any(|p| p.id == id && p.state == PluginState::Loaded)
 }
 
 /// A selectable row: a check when picked. Add its label.

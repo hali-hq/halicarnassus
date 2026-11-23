@@ -1,6 +1,6 @@
 [package]
 name = "idle-compact"
-description = "Compact idle threads just before Claude's prompt cache expires"
+description = "Compact idle Claude threads just before their prompt cache expires"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

@@ -38,11 +38,20 @@ struct Layouts {
     /// host makes another thread active next, which shouldn't take over a
     /// pane that's left.
     closed_active: bool,
+    /// ⌘W on the last pane, with other workspaces open: a notice saying
+    /// ⇧⌘W closes the workspace, while it lasts.
+    last_pane_notice: bool,
+    /// Bumped on each showing, so an earlier timer doesn't take down a
+    /// later notice.
+    notice_generation: u32,
     /// How panes are drawn, as the theme last asked (saved as `pane-style`).
     chrome: tiling::Chrome,
 }
 persist!(Layouts { ws });
 
+/// How long the last-pane notice stays, as long as ⌘Q's.
+const NOTICE_MS: u32 = 1500;
+const NOTICE_TIMER: &str = "last-pane-notice:";
 const PANE_STYLE_KEY: &str = "pane-style";
 
 impl Layouts {
@@ -117,6 +126,52 @@ impl Layouts {
         self.note_visit();
     }
 
+    /// ⌘W on the last pane does nothing: with other workspaces to fall back
+    /// on, say that ⇧⌘W closes this one (unless that's unbound).
+    fn close_pane(&mut self) {
+        let last = Self::showing() && self.ws.tiling().closing_last();
+        self.command(|t| {
+            t.close_focused();
+        });
+        if last && self.ws.has_tabs() && close_workspace_keys().is_some() {
+            self.notice_generation = self.notice_generation.wrapping_add(1);
+            self.last_pane_notice = true;
+            host::set_timer(NOTICE_MS, &format!("{NOTICE_TIMER}{}", self.notice_generation));
+        }
+    }
+
+    /// "Press ⇧⌘W to close this workspace": a pill at the top centre, like
+    /// the one ⌘Q shows.
+    fn notice(&self, width: f32) -> Option<El> {
+        if !self.last_pane_notice {
+            return None;
+        }
+        let label = format!("Last pane: press {} to close this workspace", close_workspace_keys()?);
+        // Plugins can't size to content and centre at once: estimate.
+        #[allow(clippy::cast_precision_loss, reason = "a label's length is tiny")]
+        let w = (label.chars().count() as f32 * 7.4 + 34.).min(width);
+        Some(
+            div().absolute().top(48.).left(((width - w) / 2.).max(0.)).w(w).child(
+                div()
+                    .w_full()
+                    .flex_row()
+                    .justify_center()
+                    .px(16.)
+                    .py(8.)
+                    .rounded_full()
+                    .bg("surface-raised")
+                    .border_1()
+                    .border_color("border-strong")
+                    .shadow()
+                    .text_sm()
+                    .medium()
+                    .text_color("text")
+                    .nowrap()
+                    .child(text(label)),
+            ),
+        )
+    }
+
     /// A workspace command; it also switches back to tiling.
     fn ws_command(&mut self, f: impl FnOnce(&mut workspaces::Workspaces)) {
         if !Self::showing() {
@@ -126,6 +181,13 @@ impl Layouts {
         self.save();
         self.note_visit();
     }
+}
+
+/// What closes a workspace now, as macOS writes it ("⇧⌘W"); none if unbound.
+fn close_workspace_keys() -> Option<String> {
+    let id = format!("{ID}/close-workspace");
+    let binding = host::keybindings().into_iter().find(|k| k.id == id)?;
+    binding.keys.first().map(|k| util::pretty_keys(k))
 }
 
 /// The options of `open-at <reference> [options]`, as `hal open` takes
@@ -187,7 +249,8 @@ impl Plugin for Layouts {
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
-            .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-n"))
+            .command("pick-here", "Pane: New, in place (choose what it shows)", Some("cmd-n"))
+            .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
@@ -241,7 +304,7 @@ impl Plugin for Layouts {
         util::save(self)
     }
 
-    /// `open-choosing` (the host's, for `host::open_choosing`): ⌘N's ghost
+    /// `open-choosing` (the host's, for `host::open_choosing`): ⌘P's ghost
     /// carrying the reference, so the user places its pane. `open-in-tab`
     /// (`host::open_in_tab`): a new tab in the pane last used.
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
@@ -381,7 +444,7 @@ impl Plugin for Layouts {
         }
         self.ws.note_elsewhere();
         // With several workspaces, their tabs take the title bar.
-        if self.ws.shows_bar() {
+        let layout = if self.ws.shows_bar() {
             div()
                 .size_full()
                 .flex_col()
@@ -389,6 +452,10 @@ impl Plugin for Layouts {
                 .child(div().flex_1().min_h_0().child(self.ws.tiling().render(view.width, false, self.chrome)))
         } else {
             self.ws.tiling().render(view.width, true, self.chrome)
+        };
+        match self.notice(view.width) {
+            Some(notice) => div().relative().size_full().child(layout).child(notice),
+            None => layout,
         }
     }
 
@@ -409,6 +476,7 @@ impl Plugin for Layouts {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "split-right" => self.command(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.command(|t| t.split_focused(Axis::Vertical)),
+                    "pick-here" => self.command(tiling::Tiling::pick_here),
                     "new-pane" => self.command(tiling::Tiling::new_pane),
                     "move-pane" => self.command(tiling::Tiling::move_pane),
                     "new-thread-pane" => self.command(tiling::Tiling::new_thread_pane),
@@ -420,9 +488,7 @@ impl Plugin for Layouts {
                     "previous-tab" => self.command(|t| {
                         t.cycle_tab(false);
                     }),
-                    "close-pane" => self.command(|t| {
-                        t.close_focused();
-                    }),
+                    "close-pane" => self.close_pane(),
                     "undo-close" => self.command(|t| {
                         t.undo_close();
                     }),
@@ -443,9 +509,12 @@ impl Plugin for Layouts {
                         t.flip_split();
                     }),
                     "new-workspace" => self.ws_command(workspaces::Workspaces::add),
-                    "close-workspace" => self.ws_command(|w| {
-                        w.close(w.active);
-                    }),
+                    "close-workspace" => {
+                        self.last_pane_notice = false;
+                        self.ws_command(|w| {
+                            w.close(w.active);
+                        });
+                    }
                     "next-workspace" => self.ws_command(|w| {
                         w.step(true);
                     }),
@@ -486,6 +555,12 @@ impl Plugin for Layouts {
                     _ => {}
                 }
                 return;
+            }
+            UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {
+                if token.strip_prefix(NOTICE_TIMER).and_then(|g| g.parse().ok()) == Some(self.notice_generation) {
+                    self.last_pane_notice = false;
+                }
+                false
             }
             event => match self.ws.handle(&event) {
                 Some(changed) => changed,
