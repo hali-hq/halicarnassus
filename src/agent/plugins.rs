@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
     },
 };
 
@@ -80,10 +80,15 @@ struct Route {
     /// Paused for a handoff: events wait in `held` instead.
     paused: bool,
     held: Vec<AgentEvent>,
+    /// The agent's process, once the plugin said (0: not yet).
+    pid: Arc<AtomicI32>,
 }
 
 impl Route {
     fn deliver(&mut self, event: AgentEvent) {
+        if let AgentEvent::ProcessStarted { pid } = event {
+            self.pid.store(pid, Ordering::Release);
+        }
         if self.paused {
             self.held.push(event);
         } else if self.tx.unbounded_send(event).is_ok() {
@@ -209,12 +214,21 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
     }
 }
 
-/// The providers that told the host about themselves and are loaded now:
+/// `plugin` has said what it provides and is loaded and working.
+pub fn ready(plugin: &str, cx: &App) -> bool {
+    lock(&PROVIDERS).contains_key(plugin)
+        && registry::instance(plugin, cx)
+            .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
+}
+
+/// The provider plugins (other than Claude Code's) that told the host about
+/// themselves and are loaded now:
 /// (plugin id, what it said).
 pub fn providers(cx: &App) -> Vec<(String, ProviderInfo)> {
     lock(&PROVIDERS)
         .iter()
-        .filter(|(id, _)| registry::instance(id, cx).is_some())
+        // Claude Code's plugin is the app's own provider, listed apart.
+        .filter(|(id, _)| id.as_str() != super::CLAUDE && registry::instance(id, cx).is_some())
         .map(|(id, info)| (id.clone(), info.clone()))
         .collect()
 }
@@ -257,6 +271,9 @@ pub struct PluginSession {
     caller: t::Caller,
     sent: Arc<AtomicU64>,
     handled: Arc<AtomicU64>,
+    pid: Arc<AtomicI32>,
+    /// Its agent echoes user messages ([`ProviderInfo::echoes`]).
+    echoes: bool,
 }
 
 /// A plugin session handed to the next build (see `crate::handoff`).
@@ -268,6 +285,11 @@ pub struct PluginHandoff {
     pub cwd: String,
     /// Events that arrived while paused, not yet handled.
     pub held: Vec<AgentEvent>,
+    /// The agent's process id (0: not known).
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
+    pub echoes: bool,
 }
 
 impl PluginSession {
@@ -281,7 +303,8 @@ impl PluginSession {
             thread: Some(request.hal.thread.clone()),
             cwd: request.cwd.clone(),
         };
-        let (session, events) = Self::open(plugin, id, caller, Vec::new());
+        let echoes = lock(&PROVIDERS).get(plugin).is_some_and(|p| p.echoes);
+        let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
         session.queue(
             "agent.start",
             serde_json::to_string(request)?,
@@ -296,7 +319,7 @@ impl PluginSession {
             thread: Some(handoff.thread),
             cwd: handoff.cwd,
         };
-        Self::open(&handoff.plugin, handoff.id, caller, handoff.held)
+        Self::open(&handoff.plugin, handoff.id, caller, handoff.held, handoff.pid, handoff.echoes)
     }
 
     /// Route the session's events to a new channel, those already in first.
@@ -305,15 +328,19 @@ impl PluginSession {
         id: String,
         caller: t::Caller,
         held: Vec<AgentEvent>,
+        pid: i32,
+        echoes: bool,
     ) -> (Self, UnboundedReceiver<AgentEvent>) {
         let (tx, rx) = unbounded();
         let sent = Arc::new(AtomicU64::new(0));
+        let pid = Arc::new(AtomicI32::new(pid));
         let mut route = Route {
             plugin: plugin.to_owned(),
             tx,
             sent: sent.clone(),
             paused: false,
             held: Vec::new(),
+            pid: pid.clone(),
         };
         let orphaned = lock(&ORPHANS)
             .remove(&id)
@@ -329,6 +356,8 @@ impl PluginSession {
             caller,
             sent,
             handled: Arc::new(AtomicU64::new(0)),
+            pid,
+            echoes,
         };
         (session, rx)
     }
@@ -361,6 +390,15 @@ impl PluginSession {
             .unwrap_or("command")
             .to_owned();
         self.queue("agent.command", json.to_string(), what)
+    }
+
+    /// The agent's process id, once the plugin has said.
+    pub fn pid(&self) -> Option<i32> {
+        Some(self.pid.load(Ordering::Acquire)).filter(|&pid| pid > 0)
+    }
+
+    pub fn echoes(&self) -> bool {
+        self.echoes
     }
 
     pub fn handled_counter(&self) -> Arc<AtomicU64> {
@@ -397,6 +435,8 @@ impl PluginSession {
             thread: self.caller.thread.clone().unwrap_or_default(),
             cwd: self.caller.cwd.clone(),
             held,
+            pid: self.pid.load(Ordering::Acquire),
+            echoes: self.echoes,
         }
     }
 }
@@ -433,7 +473,7 @@ mod tests {
             thread: None,
             cwd: String::new(),
         };
-        let (session, mut events) = PluginSession::open("p", "s-early".into(), caller, Vec::new());
+        let (session, mut events) = PluginSession::open("p", "s-early".into(), caller, Vec::new(), 0, false);
         assert_eq!(
             events.try_recv().ok(),
             Some(AgentEvent::Stderr { line: "a".into() })

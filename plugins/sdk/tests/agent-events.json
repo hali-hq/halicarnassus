@@ -237,6 +237,10 @@
     "line": "warn"
   },
   {
+    "type": "process_started",
+    "pid": 42
+  },
+  {
     "type": "exited",
     "code": 1
   }

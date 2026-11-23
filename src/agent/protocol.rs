@@ -250,6 +250,9 @@ pub enum AgentEvent {
     Stderr {
         line: String,
     },
+    /// The agent's process started: its id (for the task manager, and to
+    /// tell which thread a peer message came from).
+    ProcessStarted { pid: i32 },
     /// The agent's process ended.
     Exited {
         code: Option<i32>,
@@ -386,6 +389,10 @@ pub struct ProviderInfo {
     pub note: String,
     /// The models it offers, with its own (unqualified) values.
     pub models: Vec<ModelInfo>,
+    /// Its agents echo each user message as they read it
+    /// ([`AgentEvent::UserEcho`]), so a message sent mid-turn joins the
+    /// transcript where the agent took it in.
+    pub echoes: bool,
 }
 
 /// How a provider plugin is asked to start a thread's agent (`agent.start`).
@@ -426,6 +433,10 @@ pub struct HalTools {
     /// A Claude Code plugin folder with the app's skills, if there is one.
     #[serde(default)]
     pub skills_dir: Option<String>,
+    /// Claude Code `--settings` for the thread: the rules above, the `hal`
+    /// commands that are safe to run unasked, and hooks for the `hal` tool.
+    #[serde(default)]
+    pub claude_settings: Option<String>,
 }
 
 /// An MCP server run over stdio.
@@ -654,12 +665,13 @@ mod tests {
                     },
                     rules: crate::thread::PermissionRules::default(),
                     skills_dir: None,
+                    claude_settings: None,
                 },
             },
             json!({"cwd": "/p", "model": "gpt-5.5", "effort": null, "permission_mode": "Ask", "resume": null,
                 "fork_session": false, "append_system_prompt": "hi", "env": {"HAL_THREAD": "t"},
                 "hal": {"thread": "t", "mcp": {"name": "hal", "command": "/bin/hal", "args": ["mcp"], "env": {}},
-                    "rules": {}, "skills_dir": null}}),
+                    "rules": {}, "skills_dir": null, "claude_settings": null}}),
         );
         let info: ProviderInfo = serde_json::from_value(json!({"name": "Codex", "available": true,
             "models": [{"value": "gpt-5.5", "display_name": "GPT-5.5"}]}))
@@ -832,6 +844,7 @@ mod tests {
             AgentEvent::Stderr {
                 line: "warn".into(),
             },
+            AgentEvent::ProcessStarted { pid: 42 },
             AgentEvent::Exited { code: Some(1) },
         ]
     }
@@ -891,6 +904,7 @@ mod tests {
                     ..Default::default()
                 },
                 skills_dir: Some("/skills".into()),
+                claude_settings: Some("{}".into()),
             },
         }
     }

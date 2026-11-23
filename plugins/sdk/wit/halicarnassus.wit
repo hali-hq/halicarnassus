@@ -1991,6 +1991,8 @@ interface host {
     processes: func() -> list<process-info>;
     process: func(id: string) -> option<process-info>;
     /// Output from byte offset `offset` (0 = everything still buffered).
+    /// Its process id, to tell the app which process is whose.
+    process-pid: func(id: string) -> option<u32>;
     process-read: func(id: string, offset: u64, max-bytes: u32) -> option<process-read-result>;
     process-write: func(id: string, data: list<u8>) -> result<_, string>;
     process-close-stdin: func(id: string);

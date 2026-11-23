@@ -31,6 +31,7 @@ and watch the window update while you keep working.
 │  hal.browser   web pages in panes (system WebKit), links from threads     │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
+│  hal.claude    runs threads on Claude Code (an agent provider)            │
 │  hal.idle-compact  /compact idle threads before their cache expires       │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │

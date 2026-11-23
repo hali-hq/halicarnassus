@@ -66,13 +66,16 @@ pub struct ProviderInfo {
     /// Why it isn't available, or anything else the user should know.
     pub note: String,
     pub models: Vec<Model>,
+    /// Your agents echo each user message as they read it
+    /// ([`Event::UserEcho`]): a message sent mid-turn then joins the
+    /// transcript where the agent took it in, not when it was sent.
+    pub echoes: bool,
 }
 persist!(ProviderInfo {
     name,
     available,
     note,
-    models
-});
+    models, echoes });
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -208,13 +211,15 @@ pub struct HalTools {
     pub rules: Rules,
     /// A Claude Code plugin folder with the app's skills, if there is one.
     pub skills_dir: Option<String>,
+    /// Claude Code `--settings` for the thread: the rules, the `hal` commands
+    /// that are safe to run unasked, and hooks for the `hal` tool.
+    pub claude_settings: Option<String>,
 }
 persist!(HalTools {
     thread,
     mcp,
     rules,
-    skills_dir
-});
+    skills_dir, claude_settings });
 
 /// An MCP server run over stdio.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -411,6 +416,9 @@ pub enum Event {
     Stderr {
         line: String,
     },
+    /// The agent's process started: its id (for the task manager, and to
+    /// tell which thread a peer message came from).
+    ProcessStarted { pid: i32 },
     /// The agent's process ended.
     Exited {
         code: Option<i32>,
@@ -532,6 +540,7 @@ impl Event {
             Event::Task(task) => ("task", task.to_json()),
             Event::Result(result) => ("result", result.to_json()),
             Event::Stderr { line } => ("stderr", object([("line", line.to_json())])),
+            Event::ProcessStarted { pid } => ("process_started", object([("pid", pid.to_json())])),
             Event::Exited { code } => ("exited", object([("code", code.to_json())])),
         };
         tagged("type", ty, fields)
@@ -1052,6 +1061,7 @@ mod tests {
             Event::Stderr {
                 line: "warn".into(),
             },
+            Event::ProcessStarted { pid: 42 },
             Event::Exited { code: Some(1) },
         ]
     }

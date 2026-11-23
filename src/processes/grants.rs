@@ -165,7 +165,10 @@ enum Standing {
 }
 
 fn standing(host: &HostState, capability: &str) -> Standing {
-    if (capability == THREADS || capability == WEB)
+    // Built-in agent providers run their agent CLI as the app runs Claude
+    // Code: asking first would hold up every thread.
+    let provider = capability == CAPABILITY && host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
+    if (capability == THREADS || capability == WEB || provider)
         && let Some((origin, key)) = &host.source
         && trusted_builtin(&host.plugin_id, *origin, key, host.app())
     {

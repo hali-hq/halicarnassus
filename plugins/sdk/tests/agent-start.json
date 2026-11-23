@@ -26,6 +26,7 @@
         "Bash(rm:*)"
       ]
     },
-    "skills_dir": "/skills"
+    "skills_dir": "/skills",
+    "claude_settings": "{}"
   }
 }
