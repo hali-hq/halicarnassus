@@ -84,7 +84,8 @@ const MAX_TAB_W: f32 = 180.;
 const ISLAND_GAP: f32 = 8.;
 const ISLAND_RADIUS: f32 = 10.;
 
-/// How panes are drawn, as the theme asks (`hal.themes` calls `pane-style`).
+/// How panes are drawn, whatever the theme: Settings › Layout › Panes, ⌘K
+/// ("Layout: Islands…") or `pane-style`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Chrome {
     /// Edge to edge, lines between them and under each header.

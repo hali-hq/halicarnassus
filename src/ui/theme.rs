@@ -64,7 +64,7 @@ macro_rules! colors {
 }
 
 /// The lines between a split's panes: `border`, unless a theme sets its own
-/// (one with gaps between panes makes them transparent).
+/// (the tiling layout makes them transparent when its panes are islands).
 pub fn divider() -> Hsla {
     overridden("divider").unwrap_or_else(border)
 }

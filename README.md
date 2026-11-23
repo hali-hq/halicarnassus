@@ -19,7 +19,8 @@ and watch the window update while you keep working.
 └──────────────▲──────────────────────────────────────────▲─────────────────┘
                │ host API (read state, act)               │ nodes to draw
 ┌──────────────┴──────────────── plugins (wasm32-wasip2) ─┴─────────────────┐
-│  hal.layouts   tiling: panes that show any reference                      │
+│  hal.layouts   tiling: panes that show any reference, edge to edge or     │
+│                as islands (Settings → Layout)                             │
 │  hal.sidebar   projects and threads             (panel)                   │
 │  hal.conversation  header + transcript          (panels, Esc)             │
 │  hal.composer  input, @/ completion, pickers    (panel, ⌘L)               │

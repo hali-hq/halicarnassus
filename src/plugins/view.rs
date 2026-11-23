@@ -1213,21 +1213,38 @@ impl PluginView {
         }
 
         let dragging = self.split_drag.contains_key(&spec.id);
+        let gapped = gapped();
         let mut edge = 0.;
         for ix in 0..count.saturating_sub(1) {
             edge += sizes[ix];
             let drag = DividerDrag { view: self.view_id, dividers: vec![(spec.id.clone(), ix)] };
+            let lit = self.divider_lit(&spec.id, ix);
             let handle = div()
                 .id(ElementId::NamedInteger("divider".into(), ix as u64))
                 .absolute()
-                .when(self.divider_lit(&spec.id, ix), |s| s.bg(divider_highlight()))
-                .hover(|s| s.bg(divider_highlight()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
                 handle.top_0().bottom_0().left(relative(edge)).ml(px(-3.)).w(px(7.)).cursor_col_resize()
             } else {
                 handle.left_0().right_0().top(relative(edge)).mt(px(-3.)).h(px(7.)).cursor_row_resize()
+            };
+            let handle = if gapped {
+                // No line to light: a short rounded grip in the middle of the
+                // gap lights up instead (the whole divider still drags).
+                let pill = div()
+                    .absolute()
+                    .rounded_full()
+                    .when(lit, |s| s.bg(divider_highlight()))
+                    .group_hover(DIVIDER_GROUP, |s| s.bg(divider_highlight()));
+                let pill = if horizontal {
+                    pill.top(relative(0.5)).mt(px(-PILL_LENGTH / 2.)).h(px(PILL_LENGTH)).left(px(1.5)).w(px(4.))
+                } else {
+                    pill.left(relative(0.5)).ml(px(-PILL_LENGTH / 2.)).w(px(PILL_LENGTH)).top(px(1.5)).h(px(4.))
+                };
+                handle.group(DIVIDER_GROUP).child(pill)
+            } else {
+                handle.when(lit, |s| s.bg(divider_highlight())).hover(|s| s.bg(divider_highlight()))
             };
             el = el.child(handle);
         }
@@ -1291,6 +1308,7 @@ impl PluginView {
         if self.drawn_splits.len() < 2 {
             return Vec::new();
         }
+        let gapped = gapped();
         let bounds = self.split_bounds.borrow();
         let lines: Vec<dividers::Divider> = self
             .drawn_splits
@@ -1318,6 +1336,8 @@ impl PluginView {
                     .size(px(JUNCTION))
                     .cursor(CursorStyle::Crosshair)
                     .when(lit, |s| s.bg(divider_highlight()))
+                    // Between pills, a dot rather than a square.
+                    .when(gapped, |s| s.rounded_full())
                     // Light every divider it moves, not just the handle.
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1873,6 +1893,18 @@ struct SplitBounds {
 fn divider_highlight() -> Hsla {
     theme::text_muted().opacity(0.45)
 }
+
+/// Whether the lines between a split's panes are hidden (a transparent
+/// `divider`, as the tiling layout's islands set): the panes have gaps
+/// between them, and the dividers' handles are drawn as pills in the gaps.
+fn gapped() -> bool {
+    theme::divider().a <= 0.
+}
+
+/// The group a gapped divider's handle hovers its pill by.
+const DIVIDER_GROUP: &str = "split-divider";
+/// How long a gapped divider's grip is (panes are at least twice as long).
+const PILL_LENGTH: f32 = 64.;
 
 /// Junction handles are this square, centered where the dividers meet.
 const JUNCTION: f32 = 11.;
