@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Working on it in worktree .claude/worktrees/notifications (branch notifications). Phase 1 first: host queue, WIT notify/withdraw, toasts plugin, the app's needs-input/finished notifications, hal notify/notifications.",
       "thread": "T-474m: Notification system for the app and plugins"
+    },
+    {
+      "at": 1795395482,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 1 landed on branch notifications (merged to main). Host: src/plugins/notifications.rs keeps the list (replace by key, withdraw, dismiss, clicks routed back as ui-event::notification-activated, 20 per 10 s per sender, text capped). Nothing toasts (quiet) about a reference on screen in the focused window. WIT: notify, withdraw-notification, notifications, dismiss-notification, activate-notification, set-toast-panel, host-event::notifications-changed. New built-in hal.notifications draws the toasts bottom-right (info/success fade after 6 s, not while hovered; warnings, errors and sticky stay) and sends thread.needs-input and thread.finished (only for turns the user started, not child threads). ⇧⌘J opens the newest, ⇧⌘X dismisses all. A web page under the toasts shows its snapshot meanwhile. hal notify / hal notifications. Phase 2 (muting, history, macOS) is T-bume, phase 3 (other sources) T-gys0.",
+      "thread": "T-474m: Notification system for the app and plugins"
     }
   ],
   "created": 1795311062,
@@ -16,7 +22,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Notification system for the app and plugins",
-  "updated": 1795393994
+  "updated": 1795395482
 }
