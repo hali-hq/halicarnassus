@@ -23,6 +23,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 2 (T-8pmq) merged to main in 012f3f6. Next: T-hybh, Claude Code as the hal.claude plugin.",
       "thread": "Implement task T-38xc"
+    },
+    {
+      "at": 1795404899,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 3 (T-hybh) merged to main in 412c42f. Next: T-3nn9, Codex.",
+      "thread": "Implement task T-38xc"
     }
   ],
   "created": 1795401004,
@@ -35,5 +41,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Add support for more providers",
-  "updated": 1795404064
+  "updated": 1795404899
 }
