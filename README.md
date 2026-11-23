@@ -114,6 +114,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
   found). Each provider's tab also lists its models to tick or untick for the model picker
   (the composer's `models` panel, mounted there; unticked ones are kept in its `host::kv`).
+  Claude's models are named by version ("Opus 5.5"). A model the app hasn't seen before
+  raises a notification that stays until dismissed; clicking it opens that list.
   **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
