@@ -648,11 +648,12 @@ interface types {
         theme: list<tuple<string, u32>>,
         /// Powers beyond the sandbox, which the user approves once per plugin.
         /// Known: "process" (spawn processes and terminals, as the user),
-        /// "read-files", "write-files", and "threads" (drive Claude threads:
+        /// "read-files", "write-files", "web" (open web pages: `webview-open`),
+        /// and "threads" (drive Claude threads:
         /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
         /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
         /// Built-ins (and your copies of them) don't need to be approved
-        /// for "threads".
+        /// for "threads" or "web".
         capabilities: list<string>,
         /// The kinds of reference your panels show (`thread`, `file`, …).
         viewers: list<viewer-info>,
@@ -1858,6 +1859,65 @@ interface host {
     /// project. Errors if "threads" isn't allowed, `cwd` isn't a folder, or
     /// `options.parent` isn't a thread.
     start-thread-with: func(cwd: string, prompt: string, options: thread-options) -> result<string, string>;
+
+    // ---- Web pages (needs "web") --------------------------------------------------
+
+    /// A page you opened with `webview-open` (see `webview-state`).
+    record webview-info {
+        /// Where the page is now (after redirects and in-page navigation).
+        url: string,
+        /// Its title; empty until it has one.
+        title: string,
+        loading: bool,
+        /// How far the load has got, 0 to 1.
+        progress: f32,
+        can-go-back: bool,
+        can-go-forward: bool,
+        /// Why the last load failed (no such host, refused…), until the
+        /// next one starts.
+        error: option<string>,
+        /// The page has the keyboard.
+        focused: bool,
+        /// Page zoom (1 = 100%).
+        zoom: f32,
+    }
+
+    /// Open a web page in the system's WebKit and get a handle to it. It
+    /// shows nowhere until you put it over one of your nodes with
+    /// `webview-show`. Pages share one profile (cookies, storage) per app
+    /// data folder. Whenever something about the page changes (where it is,
+    /// its title, loading), you get `ui-event::action(on-change)` (with no
+    /// view): read `webview-state`. A link that opens a new window (or
+    /// `window.open`) opens its address in a new tab (`open-in-tab`).
+    webview-open: func(url: string, on-change: string) -> result<u32, string>;
+    /// Show page `handle` over your node `id` (a box with that id), sized and
+    /// clipped to it, whenever the node is drawn; `none` stops. The page is a
+    /// native view above the window's drawing: nothing of yours draws over
+    /// it, and while a window (⌘K, Settings…) is open over the app it's
+    /// hidden. A page shows in one place at a time.
+    webview-show: func(id: string, handle: option<u32>);
+    /// Load `url` in the page (an address, or a search: see the browser
+    /// plugin for turning typed text into one).
+    webview-navigate: func(handle: u32, url: string);
+    webview-back: func(handle: u32);
+    webview-forward: func(handle: u32);
+    webview-reload: func(handle: u32);
+    webview-stop: func(handle: u32);
+    /// The page now; `none` if there's no such page (closed, or the app
+    /// restarted since: open it again).
+    webview-state: func(handle: u32) -> option<webview-info>;
+    /// Give the page the keyboard (it takes it itself when clicked).
+    webview-focus: func(handle: u32);
+    /// Zoom the page (1 = 100%).
+    webview-set-zoom: func(handle: u32, zoom: f32);
+    /// Give your input `id` the keyboard with all of its text selected, so
+    /// typing replaces it (an address bar).
+    select-input: func(id: string);
+    /// Find `query` in the page and select the next match (or the previous
+    /// one); an empty query clears it.
+    webview-find: func(handle: u32, query: string, forward: bool);
+    /// Close the page.
+    webview-close: func(handle: u32);
 }
 
 world plugin {

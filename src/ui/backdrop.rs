@@ -331,7 +331,7 @@ pub fn hide(key: &str) {
 }
 
 /// The view GPUI draws into, and the container it sits in.
-fn container(window: &Window) -> Option<(Retained<NSView>, Retained<NSView>)> {
+pub(crate) fn container(window: &Window) -> Option<(Retained<NSView>, Retained<NSView>)> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
     // SAFETY: `ns_view` is GPUI's live NSView for this window (raw-window-handle's
     // contract), and we're on the main thread, where AppKit objects live.

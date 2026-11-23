@@ -10,6 +10,8 @@ pub mod selection;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+#[cfg(target_os = "macos")]
+pub mod webview;
 
 use std::{path::Path, time::Duration};
 

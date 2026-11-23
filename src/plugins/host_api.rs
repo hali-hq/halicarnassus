@@ -7,7 +7,10 @@ use gpui::App;
 
 use super::{
     registry::{self, PluginRegistry},
-    runtime::{Effect, HostState, t, wit::hal::plugin::host::Host},
+    runtime::{
+        Effect, HostState, t,
+        wit::hal::plugin::host::{Host, WebviewInfo},
+    },
 };
 use crate::{
     app_state,
@@ -856,6 +859,79 @@ impl Host for HostState {
     }
     fn backdrop_blur(&mut self, id: String, spec: Option<t::BackdropSpec>) {
         self.effects.push(Effect::BackdropBlur(id, spec));
+    }
+    fn webview_open(&mut self, url: String, on_change: String) -> Result<u32, String> {
+        crate::processes::grants::gate(self, crate::processes::grants::WEB, "open web pages", true)?;
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::open(&self.plugin_id, &url, &on_change);
+        #[cfg(not(target_os = "macos"))]
+        return Err(format!("Web pages need macOS (asked for {url}, {on_change})."));
+    }
+    fn webview_show(&mut self, id: String, handle: Option<u32>) {
+        self.effects.push(Effect::WebviewShow(id, handle));
+    }
+    fn webview_navigate(&mut self, handle: u32, url: String) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::navigate(&self.plugin_id, handle, &url);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, url);
+    }
+    fn webview_back(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::back(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_forward(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::forward(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_reload(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::reload(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_stop(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::stop(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    }
+    fn webview_state(&mut self, handle: u32) -> Option<WebviewInfo> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::state(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let _ = handle;
+            None
+        };
+    }
+    fn webview_focus(&mut self, handle: u32) {
+        self.effects.push(Effect::WebviewFocus(handle));
+    }
+    fn webview_set_zoom(&mut self, handle: u32, zoom: f32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::set_zoom(&self.plugin_id, handle, zoom);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, zoom);
+    }
+    fn select_input(&mut self, id: String) {
+        self.effects.push(Effect::SelectInput(id));
+    }
+    fn webview_find(&mut self, handle: u32, query: String, forward: bool) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::find(&self.plugin_id, handle, &query, forward);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, query, forward);
+    }
+    fn webview_close(&mut self, handle: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::close(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
