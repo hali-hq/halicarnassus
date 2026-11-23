@@ -51,11 +51,14 @@ use objc2_foundation::{
     NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKOpenPanelParameters,
+    WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters,
     WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     WKWindowFeatures,
 };
+
+pub mod downloads;
 
 use crate::plugins::runtime::{
     t,
@@ -81,6 +84,9 @@ enum Event {
     /// Page `handle` opened a JavaScript dialog: it gives up the keyboard,
     /// and its plugin is told.
     Dialog(u32),
+    /// Page `handle` started a download: tell its plugin, and keep telling
+    /// it while downloads run.
+    Download(u32),
     /// Page `handle` wants `url` in a new window: open it in a new tab.
     NewWindow(u32, String),
     /// Page `handle` followed a link the browser can't show (mailto:…).
@@ -190,6 +196,36 @@ define_class!(
             decision: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             decision.call((self.decide(action),));
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response_policy(
+            &self,
+            _web_view: &WKWebView,
+            response: &WKNavigationResponse,
+            decision: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            decision.call((downloads::response_policy(response),));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            downloads::start(self.mtm(), self.ivars().handle, download);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            downloads::start(self.mtm(), self.ivars().handle, download);
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
@@ -316,7 +352,7 @@ impl Delegate {
     }
 
     /// Links WebKit can't show go to their app; ⌘-clicked links open in a
-    /// new tab, as in a browser.
+    /// new tab, as in a browser; links with `download` are saved.
     fn decide(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
         let Some(url) = action_url(action) else {
             return WKNavigationActionPolicy::Allow;
@@ -333,7 +369,12 @@ impl Delegate {
             return WKNavigationActionPolicy::Cancel;
         }
         // SAFETY: plain getters on a live action, on the main thread.
-        let (kind, flags) = unsafe { (action.navigationType(), action.modifierFlags()) };
+        let (kind, flags, download) = unsafe {
+            (action.navigationType(), action.modifierFlags(), action.shouldPerformDownload())
+        };
+        if download {
+            return WKNavigationActionPolicy::Download;
+        }
         if kind == WKNavigationType::LinkActivated && flags.contains(NSEventModifierFlags::Command)
         {
             send(Event::NewWindow(self.ivars().handle, url));
@@ -587,6 +628,10 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     for event in batch {
         match event {
             Event::Changed(handle) => changed.push(handle),
+            Event::Download(handle) => {
+                downloads::tick(cx);
+                changed.push(handle);
+            }
             Event::Dialog(handle) => {
                 // A page waiting on a dialog can't take keys: they go to
                 // GPUI, for the plugin's dialog.

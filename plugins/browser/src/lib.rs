@@ -23,11 +23,15 @@
 //! A page's JavaScript dialogs (`alert()`, `confirm()`, `prompt()`) show as a
 //! bar under the toolbar, since nothing can draw over the page: Enter answers
 //! OK, Escape Cancel, and a prompt's field gets the keyboard.
+//!
+//! Downloads (saved by the host to the Downloads folder) are listed under the
+//! toolbar of the page that started them, or every pane's once that page is
+//! gone, until dismissed: progress, then Show in Finder.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
-    host::{WebviewDialogInfo, WebviewInfo},
+    host::{WebviewDialogInfo, WebviewDownload, WebviewInfo},
     *,
 };
 
@@ -52,8 +56,11 @@ const NEW: &str = "about:new";
 const SEARCH: &str = "https://duckduckgo.com/?q=";
 const ZOOMS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
 
+/// Downloads listed in a pane, at most (the newest).
+const MAX_DOWNLOADS: usize = 4;
+
 /// The view's keys, as (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 11] = [
+const KEYS: [(&str, &str, &[&str]); 13] = [
     ("address", "Browser: Edit the address", &["cmd-l"]),
     ("reload", "Browser: Reload", &["cmd-r"]),
     ("stop", "Browser: Stop loading", &["cmd-."]),
@@ -65,6 +72,16 @@ const KEYS: [(&str, &str, &[&str]); 11] = [
     ("zoom-in", "Browser: Zoom in", &["cmd-="]),
     ("zoom-out", "Browser: Zoom out", &["cmd--"]),
     ("zoom-reset", "Browser: Actual size", &["cmd-0"]),
+    (
+        "show-download",
+        "Browser: Show the latest download in Finder",
+        &["cmd-alt-l"],
+    ),
+    (
+        "dismiss-downloads",
+        "Browser: Dismiss downloads (cancelling running ones)",
+        &["cmd-alt-k"],
+    ),
 ];
 
 const SKILL: &str = r#"The app has a browser: web pages open in panes, next to conversations, using the
@@ -122,6 +139,8 @@ struct Browser {
     dialog_focus: BTreeSet<u64>,
     /// What's typed in each view's prompt.
     dialog_text: BTreeMap<u64, String>,
+    /// Our pages' downloads, oldest first (as of the last `changed`).
+    downloads: Vec<WebviewDownload>,
     /// Waiting for the user to allow web pages; retried on `plugins-changed`.
     waiting: bool,
     /// Why pages can't be opened (declined, or the host can't).
@@ -228,6 +247,7 @@ impl Plugin for Browser {
             .child(toolbar(view.id, info.as_ref()))
             .child(progress(info.as_ref()))
             .when_some(dialog, |d, dialog| d.child(dialog_bar(view.id, &dialog)))
+            .when_some(self.downloads_bar(view.id), |d, bar| d.child(bar))
             .when(find.is_some(), |d| d.child(find_bar(view.id)))
             .when_some(info.as_ref().and_then(|i| i.error.clone()), |d, err| {
                 d.child(error_bar(view.id, &err))
@@ -267,7 +287,11 @@ impl Browser {
             UiEvent::Action(action) if action == CHANGED => self.changed(),
             UiEvent::Action(action) => {
                 let (name, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-                if let Ok(id) = arg.parse::<u64>() {
+                if let Some(op) = name.strip_prefix("download-") {
+                    if let Ok(id) = arg.parse::<u32>() {
+                        self.download_op(op, id);
+                    }
+                } else if let Ok(id) = arg.parse::<u64>() {
                     self.run(name, id);
                 }
             }
@@ -383,6 +407,23 @@ impl Browser {
                 self.answer(id, true, &text);
             }
             ("dialog-cancel", _) => self.answer(id, false, ""),
+            ("show-download", _) => {
+                let latest = self
+                    .downloads_of(id)
+                    .into_iter()
+                    .rev()
+                    .find(|d| d.state == "done")
+                    .map(|d| d.id);
+                if let Some(download) = latest {
+                    host::webview_download_reveal(download);
+                }
+            }
+            ("dismiss-downloads", _) => {
+                let ids: Vec<u32> = self.downloads_of(id).iter().map(|d| d.id).collect();
+                for download in ids {
+                    self.download_op("forget", download);
+                }
+            }
             ("zoom-in" | "zoom-out" | "zoom-reset", Some(h)) => {
                 let now = info.as_ref().map_or(1., |i| i.zoom);
                 let zoom = match name {
@@ -448,6 +489,66 @@ impl Browser {
         host::webview_focus(handle);
     }
 
+    /// A download's button: "reveal", "cancel" or "forget".
+    fn download_op(&mut self, op: &str, id: u32) {
+        match op {
+            "reveal" => host::webview_download_reveal(id),
+            "cancel" => host::webview_download_cancel(id),
+            "forget" => host::webview_download_forget(id),
+            _ => return,
+        }
+        self.downloads = host::webview_downloads();
+    }
+
+    /// The downloads view `view` lists: its page's, and those whose page is
+    /// gone.
+    fn downloads_of(&self, view: u64) -> Vec<&WebviewDownload> {
+        let handle = self.handle_of(view);
+        let open: BTreeSet<u32> = self.pages.values().map(|p| p.handle).collect();
+        self.downloads
+            .iter()
+            .filter(|d| Some(d.page) == handle || !open.contains(&d.page))
+            .collect()
+    }
+
+    /// The newest of view `view`'s downloads, if it has any.
+    fn downloads_bar(&self, view: u64) -> Option<El> {
+        let downloads = self.downloads_of(view);
+        if downloads.is_empty() {
+            return None;
+        }
+        let hint = [("show-download", "show"), ("dismiss-downloads", "dismiss")]
+            .iter()
+            .map(|(name, what)| (self.keys_of(name), what))
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, what)| format!("{k} {what}"))
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let rows = downloads
+            .iter()
+            .rev()
+            .take(MAX_DOWNLOADS)
+            .fold(div().flex_col().gap(4.), |list, d| {
+                list.child(download_row(d))
+            });
+        Some(
+            div()
+                .flex_none()
+                .flex_col()
+                .gap(4.)
+                .px(10.)
+                .py(6.)
+                .border_b(1.)
+                .border_color("border")
+                .bg("surface")
+                .text_sm()
+                .child(rows)
+                .when(!hint.is_empty(), |d| {
+                    d.child(div().text_xs().text_color("text-faint").child(text(hint)))
+                }),
+        )
+    }
+
     fn dialog_of(&self, view: u64) -> Option<&WebviewDialogInfo> {
         self.handle_of(view).and_then(|h| self.dialogs.get(&h))
     }
@@ -460,8 +561,10 @@ impl Browser {
         }
     }
 
-    /// A page's address, title or loading changed, or a dialog came or went.
+    /// A page's address, title or loading changed, a dialog came or went, or
+    /// a download moved on.
     fn changed(&mut self) {
+        self.downloads = host::webview_downloads();
         let mut dirty = false;
         let mut dialogs = BTreeMap::new();
         for page in self.pages.values_mut() {
@@ -920,6 +1023,99 @@ fn find_bar(view: u64) -> El {
         )
 }
 
+/// One download: its name, how far it's got, and what can be done with it.
+fn download_row(d: &WebviewDownload) -> El {
+    let name = if d.name.is_empty() {
+        host_of(&d.url).unwrap_or_else(|| "Download".into())
+    } else {
+        d.name.clone()
+    };
+    let (glyph, color, status) = match d.state.as_str() {
+        "downloading" if d.total > 0 => (
+            "circle-dashed",
+            "text-muted",
+            format!("{} of {}", size(d.received), size(d.total)),
+        ),
+        "downloading" => ("circle-dashed", "text-muted", size(d.received)),
+        "done" => ("circle-check", "success", size(d.received.max(d.total))),
+        "failed" => (
+            "circle-x",
+            "danger",
+            d.error.clone().unwrap_or_else(|| "Failed".into()),
+        ),
+        _ => ("circle-x", "text-faint", "Cancelled".to_owned()),
+    };
+    let running = d.state == "downloading";
+    let id = d.id;
+    let row = div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .child(icon(glyph).size(14.).text_color(color))
+        .child(
+            div()
+                .flex_1()
+                .min_w(0.)
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(div().min_w(0.).truncate().child(text(name)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color("text-muted")
+                        .child(text(status)),
+                ),
+        )
+        .when(d.state == "done", |r| {
+            r.child(ghost_button("Show in Finder").on_click(format!("download-reveal:{id}")))
+        })
+        .when(running, |r| {
+            r.child(ghost_button("Cancel").on_click(format!("download-cancel:{id}")))
+        })
+        .when(!running, |r| {
+            r.child(
+                icon_button("x")
+                    .tooltip("Dismiss")
+                    .on_click(format!("download-forget:{id}")),
+            )
+        });
+    let fraction = if d.total > 0 {
+        (d.received as f32 / d.total as f32).clamp(0.02, 1.)
+    } else {
+        0.02
+    };
+    div().flex_col().gap(2.).child(row).when(running, |c| {
+        c.child(
+            div()
+                .h(2.)
+                .w_full()
+                .bg("surface-raised")
+                .child(div().h(2.).w_frac(fraction).bg("accent")),
+        )
+    })
+}
+
+/// Bytes, for people: `512 B`, `1.4 MB`.
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.;
+    let mut unit = 0;
+    while value >= 1000. && unit < UNITS.len() - 1 {
+        value /= 1000.;
+        unit += 1;
+    }
+    if value < 10. {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
 fn same_dialog(a: &WebviewDialogInfo, b: &WebviewDialogInfo) -> bool {
     (&a.kind, &a.message, &a.default_text, &a.origin)
         == (&b.kind, &b.message, &b.default_text, &b.origin)
@@ -1120,6 +1316,15 @@ mod tests {
         );
         assert_eq!(to_url("about:blank").as_deref(), Some("about:blank"));
         assert_eq!(to_url("  "), None);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(1_400_000), "1.4 MB");
+        assert_eq!(size(52_000_000), "52 MB");
+        assert_eq!(size(3_000_000_000_000_000), "3000 TB");
     }
 
     #[test]

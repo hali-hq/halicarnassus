@@ -2248,6 +2248,40 @@ interface host {
     /// Answer page `handle`'s dialog: `ok` is OK (false: Cancel), and `text`
     /// is a prompt's answer. Does nothing if it has none.
     webview-answer-dialog: func(handle: u32, ok: bool, text: string);
+
+    /// A file one of your pages is downloading or downloaded (see
+    /// `webview-downloads`).
+    record webview-download {
+        id: u32,
+        /// The page that started it (it may have closed since; the download
+        /// carries on).
+        page: u32,
+        /// Where it comes from.
+        url: string,
+        /// The file's name in the Downloads folder; empty until it's known.
+        name: string,
+        /// Bytes received so far, and in all (0 if the server didn't say).
+        received: u64,
+        total: u64,
+        /// "downloading", "done", "failed" or "cancelled".
+        state: string,
+        /// Why it failed.
+        error: option<string>,
+    }
+
+    /// Your pages' downloads, oldest first. A link the page can't show (a
+    /// file sent as an attachment, a type WebKit doesn't display, a link
+    /// with `download`) is saved to the Downloads folder under a name no
+    /// file there has. You get the page's `on-change` when one starts, a few
+    /// times a second while it runs, and when it ends. They're kept until
+    /// you forget them (or the app quits).
+    webview-downloads: func() -> list<webview-download>;
+    /// Stop download `id`; what it had saved is deleted.
+    webview-download-cancel: func(id: u32);
+    /// Show download `id`'s file in Finder.
+    webview-download-reveal: func(id: u32);
+    /// Take download `id` off the list (cancelling it if it's running).
+    webview-download-forget: func(id: u32);
 }
 
 world plugin {
