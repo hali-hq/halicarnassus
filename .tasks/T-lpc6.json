@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "User (2026-11-22): not yet. Principle: Tasks is just a plugin, so no task-specific logic in the host; only do this as a general mechanism. Shape that satisfies it (additive): (1) a plugin registers a reference kind it handles (new host call); opens of '<kind>:…' go to that plugin's existing call export (as host.open-choosing does with the layout), and the plugin decides what open means; (2) a plugin registers text patterns (regex → reference template); the host's markdown renderer linkifies matches outside fenced code without knowing their meaning; optionally the plugin resolves a reference to exists/title for tooltips and to skip dead links. Tasks then only registers T-[a-z0-9]{4} and handles its own opens; GitHub/Linear/git plugins could reuse it (#123, ENG-42, commit hashes). Moved to backlog.",
       "thread": "Visualising Hal task tool calls"
+    },
+    {
+      "at": 1795395268,
+      "by": "Paulius Imbrasas",
+      "text": "Parts 1 and 2 (a plugin handles a reference kind and its opens) are covered by T-f1jx: mention sources already declare a kind and an open method, and markdown links of the form mention:<kind>:<token> go back to the plugin that drew them. What's left here is part 3, a text pattern on the mention source, linked the same way.",
+      "thread": "Is Task T-c2ti Still Relevant"
     }
   ],
   "created": 1795359525,
@@ -19,5 +25,5 @@
   "size": "l",
   "status": "backlog",
   "title": "Task ids in conversations are links that open the task in the Tasks pane",
-  "updated": 1795366440
+  "updated": 1795395268
 }

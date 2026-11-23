@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-f1jx"
+  ],
+  "comments": [],
+  "created": 1795395265,
+  "description": "Hovering a plugin mention chip in a sent message (T-f1jx) shows a card drawn entirely by the plugin that owns it, e.g. Tasks shows the task's status, description and buttons.\n\n**How:** the conversation opens an overlay on hover with a `slot(show: \"<kind>:<token>\")`. A slot already mounts whichever panel declared that it shows that kind (`manifest.viewers`), so the plugin needs a panel that shows its references (Tasks: a compact task view for `task:<id>`). No host change expected beyond what T-f1jx adds. Only shown on demand, so a long transcript doesn't keep a plugin view mounted per mention.\n\n**Maybe later:** a plugin asks for a card under the message (like an attachment) for mentions that deserve one. Decided with the user on 2026-11-22, as the part of plugin-drawn mentions that can be split from T-f1jx.",
+  "id": "T-hb5c",
+  "labels": [
+    "composer",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "todo",
+  "title": "Mention chips: hover card drawn by the owning plugin",
+  "updated": 1795395265
+}
