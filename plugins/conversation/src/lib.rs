@@ -48,8 +48,39 @@ struct Conversation {
     /// section): its section gets the keyboard once it's on screen, so its
     /// keys work without a click in it.
     focus_drawer: Option<String>,
+    /// What `QUESTION_KEYS` are bound to now (read on first use: `keys_for`
+    /// is empty during `init`), and what we last asked the host for.
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    view_keys: Vec<String>,
+    /// This plugin's views on screen → the thread each shows.
+    views: HashMap<u64, String>,
+    /// The thread whose conversation has the keyboard while it asks a
+    /// question: its card shows the highlight and takes `QUESTION_KEYS`.
+    keyboard: Option<String>,
+    /// Bumped when keys are rebound, so question cards draw their keys again.
+    keys_rev: u64,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev });
+
+/// Keys a question card takes while its conversation has the keyboard
+/// (`set_view_keys`): (name, title, default keys). Rebindable in Settings.
+const QUESTION_KEYS: &[(&str, &str, &[&str])] = &[
+    ("q-submit", "Question: submit the answers", &["cmd-enter"]),
+    ("q-down", "Question: highlight the next option", &["down"]),
+    ("q-up", "Question: highlight the previous option", &["up"]),
+    ("q-next", "Question: go to the next question", &["tab"]),
+    ("q-prev", "Question: go to the previous question", &["shift-tab"]),
+    ("q-pick", "Question: choose the highlighted option", &["space", "enter"]),
+    ("q-1", "Question: choose option 1", &["1"]),
+    ("q-2", "Question: choose option 2", &["2"]),
+    ("q-3", "Question: choose option 3", &["3"]),
+    ("q-4", "Question: choose option 4", &["4"]),
+    ("q-5", "Question: choose option 5", &["5"]),
+    ("q-6", "Question: choose option 6", &["6"]),
+    ("q-7", "Question: choose option 7", &["7"]),
+    ("q-8", "Question: choose option 8", &["8"]),
+    ("q-9", "Question: choose option 9", &["9"]),
+];
 
 /// What a transcript row shows besides its own item, so its key has to
 /// change with it too.
@@ -63,6 +94,9 @@ enum Follows {
     Next,
     /// What plugins offer to mention (a message mentions some).
     Mentions,
+    /// Whether its conversation has the keyboard (a question waiting for
+    /// an answer shows the highlight then), and the keys it shows.
+    Keyboard,
 }
 
 /// `send-options.meta` key the "Compact when idle" plugin tags its
@@ -84,12 +118,15 @@ struct Draft {
     /// Per question: the "Other" free text.
     other: Vec<String>,
     rev: u64,
+    /// The highlighted option (question, option), moved with the keys.
+    at_q: usize,
+    at_o: usize,
 }
-persist!(Draft { selected, other, rev });
+persist!(Draft { selected, other, rev, at_q, at_o });
 
 impl Plugin for Conversation {
     fn manifest(&self) -> Manifest {
-        manifest("hal.conversation", "Conversation")
+        let built = manifest("hal.conversation", "Conversation")
             .description("Thread header and transcript")
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
@@ -97,7 +134,10 @@ impl Plugin for Conversation {
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt Claude", Some("escape"))
             .command("fork", "Fork thread", None)
-            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"))
+            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
+        QUESTION_KEYS
+            .iter()
+            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             // Answers permission prompts and questions. Built-ins have it
             // without asking; declared so the manifest says what it does.
             .capability("threads")
@@ -116,6 +156,13 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
+        self.load_keys();
+        if let Some(thread) = &thread
+            && self.views.get(&view.id) != Some(thread)
+        {
+            self.views.insert(view.id, thread.clone());
+            self.sync_keyboard();
+        }
         match view.surface.as_str() {
             "header" => {
                 // The height of the pane header's first line (the layout says).
@@ -222,7 +269,7 @@ impl Plugin for Conversation {
             .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(content))
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Command(c) if c == "fork" => {
                 if let Some(thread) = host::active_thread() {
@@ -241,10 +288,32 @@ impl Plugin for Conversation {
                     host::interrupt(&thread);
                 }
             }
-            UiEvent::Action(a) => self.action(&a),
+            UiEvent::Action(a) => {
+                // A click on a question's option gives the card the keyboard
+                // (the option takes the press, so the view wouldn't).
+                if a.starts_with("opt:")
+                    && let Some(view) = view
+                {
+                    host::focus_view_itself(view.id);
+                }
+                self.action(&a);
+            }
             UiEvent::Timer(t) => {
                 if let Some(input) = t.strip_prefix("focus:") {
                     host::focus_input(input);
+                }
+            }
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.question_key(view, &key),
+            // An "Other…" answer: Esc hands the keyboard back to the card.
+            UiEvent::InputKey((input, key)) => {
+                let Some((slot, _)) = parse_other_input(&input.id) else { return };
+                if key == "escape" {
+                    if let Some(view) = view {
+                        host::focus_view_itself(view.id);
+                    }
+                } else {
+                    self.other_changed(&input.id, &input.text);
+                    self.submit_question(&slot);
                 }
             }
             UiEvent::InputChanged(state) => self.other_changed(&state.id, &state.text),
@@ -264,7 +333,27 @@ impl Plugin for Conversation {
                 self.mentions_rev += 1;
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.focus_drawer_section(),
+            HostEvent::ViewsChanged => {
+                self.focus_drawer_section();
+                let on_screen: BTreeSet<u64> = host::views().iter().map(|v| v.id).collect();
+                self.views.retain(|id, _| on_screen.contains(id));
+                self.sync_keyboard();
+            }
+            HostEvent::FocusChanged(_) | HostEvent::ThreadStatusChanged(_) => self.sync_keyboard(),
+            HostEvent::ThreadInput(input) if input.question => {
+                if input.pending {
+                    self.take_keyboard(&input.thread);
+                }
+                self.sync_keyboard();
+            }
+            HostEvent::KeybindingsChanged => {
+                self.keys = None;
+                self.load_keys();
+                self.sync_keyboard();
+                // The cards show their keys.
+                self.keys_rev += 1;
+                host::request_render();
+            }
             _ => {}
         }
     }
@@ -299,6 +388,9 @@ impl Conversation {
             Some(&(rev, follows)) if rev == key.rev => follows,
             _ => {
                 let follows = match host::thread_item(thread, key.id) {
+                    Some(Item::Tool(t)) if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending => {
+                        Follows::Keyboard
+                    }
                     // A tool call without output spins while the thread runs and
                     // goes quiet when it stops, without its own revision changing.
                     Some(Item::Tool(t)) if t.output.is_none() && t.permission != PermissionState::Denied => {
@@ -316,6 +408,10 @@ impl Conversation {
         match follows {
             Follows::Nothing => {}
             Follows::Mentions => out.push_str(&format!("~m{}", self.mentions_rev)),
+            Follows::Keyboard => {
+                let lit = if self.keyboard.as_deref() == Some(thread) { "*" } else { "" };
+                out.push_str(&format!("~k{}{lit}", self.keys_rev));
+            }
             Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
             // "Compacting…" until its turn ends, then how it went.
             Follows::Next => match next {
@@ -390,6 +486,7 @@ impl Conversation {
                 self.drafts.remove(&slot);
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, false, false);
+                    self.return_keyboard(thread);
                 }
             }
             _ => {}
@@ -443,11 +540,9 @@ impl Conversation {
         let Some(q) = questions.get(qi) else { return };
         let other_ix = q.options.len();
         let slot = format!("{thread}|{id}");
-        let draft = self.drafts.entry(slot.clone()).or_default();
-        if draft.selected.len() < questions.len() {
-            draft.selected.resize_with(questions.len(), BTreeSet::new);
-            draft.other.resize_with(questions.len(), String::new);
-        }
+        let draft = self.draft_mut(&slot, questions.len());
+        // A click moves the highlight there too.
+        (draft.at_q, draft.at_o) = (qi, oi);
         let set = &mut draft.selected[qi];
         if q.multi {
             if !set.remove(&oi) {
@@ -511,6 +606,143 @@ impl Conversation {
         let Some(answers) = self.answers(slot, &questions) else { return };
         self.drafts.remove(slot);
         host::answer_question(thread, &tool.id, &answers);
+        self.return_keyboard(thread);
+    }
+
+    /// The draft for card `slot` of `questions` questions, made if need be.
+    fn draft_mut(&mut self, slot: &str, questions: usize) -> &mut Draft {
+        let draft = self.drafts.entry(slot.to_owned()).or_default();
+        if draft.selected.len() < questions {
+            draft.selected.resize_with(questions, BTreeSet::new);
+            draft.other.resize_with(questions, String::new);
+        }
+        draft
+    }
+
+    // ---- Answering from the keyboard ------------------------------------------------
+
+    fn load_keys(&mut self) {
+        if self.keys.is_none() {
+            self.keys = Some(QUESTION_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect());
+        }
+    }
+
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    /// The first key bound to `name`, as macOS shows it ("⌘↩").
+    fn key_hint(&self, name: &str) -> Option<String> {
+        self.keys_of(name).first().map(|k| util::pretty_keys(k))
+    }
+
+    /// Note which thread's conversation has the keyboard while it asks a
+    /// question, and take the question keys only then: elsewhere the arrows
+    /// scroll the transcript as usual.
+    fn sync_keyboard(&mut self) {
+        let keyboard = host::focused_view()
+            .and_then(|view| self.views.get(&view))
+            .filter(|thread| pending_question(thread).is_some())
+            .cloned();
+        if keyboard != self.keyboard {
+            self.keyboard = keyboard;
+            host::request_render();
+        }
+        let want: Vec<String> = match (&self.keyboard, &self.keys) {
+            (Some(_), Some(keys)) => keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
+            _ => Vec::new(),
+        };
+        if want != self.view_keys {
+            host::set_view_keys(&want);
+            self.view_keys = want;
+        }
+    }
+
+    /// The conversation of `thread` that holds the keyboard, or a view
+    /// inside it (its composer): ours, or none.
+    fn view_with_keyboard(&self, thread: &str) -> Option<u64> {
+        let views = host::views();
+        let mut at = host::focused_view();
+        while let Some(id) = at {
+            if self.views.get(&id).is_some_and(|t| t == thread) {
+                return Some(id);
+            }
+            at = views.iter().find(|v| v.id == id).and_then(|v| v.parent);
+        }
+        None
+    }
+
+    /// Claude asked a question in `thread`: if the user is in its
+    /// conversation (typing in the composer, say), the card takes the
+    /// keyboard so it can be answered without the mouse.
+    fn take_keyboard(&self, thread: &str) {
+        if let Some(view) = self.view_with_keyboard(thread) {
+            host::focus_view_itself(view);
+        }
+    }
+
+    /// The question in `thread` was answered: the keyboard goes back to its
+    /// composer, if the card had it.
+    fn return_keyboard(&self, thread: &str) {
+        let Some(view) = self.view_with_keyboard(thread) else { return };
+        let composer = host::views().into_iter().find(|v| v.parent == Some(view) && v.slot == "composer");
+        if let Some(composer) = composer {
+            host::focus_view(composer.id);
+        }
+    }
+
+    /// A key the conversation took while asking a question (`QUESTION_KEYS`).
+    fn question_key(&mut self, view: Option<&ViewInfo>, key: &str) {
+        let Some(name) = QUESTION_KEYS.iter().map(|(name, ..)| *name).find(|n| self.keys_of(n).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        let Some(thread) = view.and_then(view_thread).or_else(|| self.keyboard.clone()) else { return };
+        let Some(id) = pending_question(&thread) else { return };
+        let Some(Item::Tool(tool)) = host::thread_item(&thread, id) else { return };
+        let questions = questions_of(&parse_input(&tool.input));
+        if questions.is_empty() {
+            return;
+        }
+        let slot = format!("{thread}|{id}");
+        let (at_q, at_o) = self.drafts.get(&slot).map_or((0, 0), |d| (d.at_q, d.at_o));
+        let at_q = at_q.min(questions.len() - 1);
+        // Each question's options, "Other…" included.
+        let count = |qi: usize| questions[qi].options.len() + 1;
+        let at_o = at_o.min(count(at_q) - 1);
+        let to = match name {
+            "q-submit" => return self.submit_question(&slot),
+            "q-pick" => return self.pick(&thread, id, &questions, at_q, at_o),
+            "q-down" if at_o + 1 < count(at_q) => (at_q, at_o + 1),
+            "q-down" | "q-next" if at_q + 1 < questions.len() => (at_q + 1, 0),
+            "q-up" if at_o > 0 => (at_q, at_o - 1),
+            "q-up" if at_q > 0 => (at_q - 1, count(at_q - 1) - 1),
+            "q-prev" if at_q > 0 => (at_q - 1, 0),
+            _ => match name.strip_prefix("q-").and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) if (1..=count(at_q)).contains(&n) => return self.pick(&thread, id, &questions, at_q, n - 1),
+                _ => return,
+            },
+        };
+        let draft = self.draft_mut(&slot, questions.len());
+        (draft.at_q, draft.at_o) = to;
+        self.bump(&slot);
+    }
+
+    /// Choose option `oi` of question `qi` (toggle it, if it takes several).
+    /// Choosing the one answer to a question moves on to the next question.
+    fn pick(&mut self, thread: &str, id: u64, questions: &[Question], qi: usize, oi: usize) {
+        self.toggle_option(thread, id, qi, oi);
+        let other = oi == questions[qi].options.len();
+        if !questions[qi].multi && !other && qi + 1 < questions.len() {
+            let slot = format!("{thread}|{id}");
+            if let Some(draft) = self.drafts.get_mut(&slot) {
+                (draft.at_q, draft.at_o) = (qi + 1, 0);
+            }
+            self.bump(&slot);
+        }
     }
 
     fn question(&self, thread: &str, id: u64, tool: &ToolItem) -> El {
@@ -551,6 +783,9 @@ impl Conversation {
 
         let slot = format!("{thread}|{id}");
         let draft = self.drafts.get(&slot);
+        // With the keyboard, the card shows where it is and the keys to pick.
+        let keyboard = self.keyboard.as_deref() == Some(thread);
+        let at = draft.map_or((0, 0), |d| (d.at_q, d.at_o));
         let mut card = div()
             .flex_col()
             .gap(12.)
@@ -574,6 +809,11 @@ impl Conversation {
                     }),
             );
 
+        // In an "Other…" answer: Esc goes back to the options; ↩ (as the
+        // input does anyway) and the submit keys submit.
+        let other_keys: Vec<String> =
+            std::iter::once("escape".to_owned()).chain(self.keys_of("q-submit").iter().cloned()).collect();
+        let other_keys: Vec<&str> = other_keys.iter().map(String::as_str).collect();
         for (qi, q) in questions.iter().enumerate() {
             let chosen = draft.and_then(|d| d.selected.get(qi)).cloned().unwrap_or_default();
             let other_ix = q.options.len();
@@ -611,6 +851,8 @@ impl Conversation {
                 .chain(std::iter::once(("Other…".to_owned(), String::new())));
             for (oi, (label, desc)) in options.enumerate() {
                 let on = chosen.contains(&oi);
+                let lit = keyboard && at == (qi, oi);
+                let digit = keyboard.then(|| self.key_hint(&format!("q-{}", oi + 1))).flatten();
                 block = block.child(
                     div()
                         .id(format!("q-{slot}-{qi}-{oi}"))
@@ -625,6 +867,7 @@ impl Conversation {
                         .when(!on, |d| {
                             d.border_color("border").bg("app-bg").hover(|s| s.bg("surface"))
                         })
+                        .when(lit, |d| d.bg("surface-hover").border_color(if on { "accent" } else { "border-strong" }))
                         .on_click(action("opt", format!("{slot}|{qi}|{oi}")))
                         .child(choice_mark(on, q.multi))
                         .child(
@@ -636,7 +879,10 @@ impl Conversation {
                                 .when(!desc.is_empty(), |d| {
                                     d.child(div().text_xs().text_color("text-faint").child(desc))
                                 }),
-                        ),
+                        )
+                        .when_some(digit, |d, digit| {
+                            d.child(div().flex_none().mt(2.).text_xs().mono().text_color("text-faint").child(digit))
+                        }),
                 );
             }
             if chosen.contains(&other_ix) {
@@ -650,7 +896,11 @@ impl Conversation {
                         .bg("app-bg")
                         .text_sm()
                         .text_color("text")
-                        .child(text_input(other_input_id(&slot, qi), "Type your answer…").max_lines(6)),
+                        .child(
+                            text_input(other_input_id(&slot, qi), "Type your answer…")
+                                .intercept(&other_keys)
+                                .max_lines(6),
+                        ),
                 );
             }
             card = card.child(block);
@@ -663,10 +913,15 @@ impl Conversation {
                 .justify_end()
                 .gap(8.)
                 .child(ghost_button("Skip").on_click(action("q-skip", &slot)))
-                .child(if ready {
-                    primary_button("Submit").on_click(action("q-submit", &slot))
-                } else {
-                    button("Submit").opacity(0.5).tooltip("Answer every question first")
+                .child({
+                    let submit = if ready {
+                        primary_button("Submit").on_click(action("q-submit", &slot))
+                    } else {
+                        button("Submit").opacity(0.5).tooltip("Answer every question first")
+                    };
+                    submit.flex_row().items_center().gap(6.).when_some(self.key_hint("q-submit"), |d, keys| {
+                        d.child(text(keys).opacity(0.7))
+                    })
                 }),
         )
     }
@@ -1858,6 +2113,19 @@ fn parse_input(input: &str) -> Value {
 }
 
 /// The "Other" answer field of question `qi` on a card.
+/// The AskUserQuestion in `thread` waiting for an answer, if there is one.
+fn pending_question(thread: &str) -> Option<u64> {
+    if !host::thread(thread).is_some_and(|t| t.needs_input) {
+        return None;
+    }
+    host::thread_items(thread).iter().rev().take(40).map(|key| key.id).find(|&id| {
+        matches!(
+            host::thread_item(thread, id),
+            Some(Item::Tool(tool)) if tool.name == "AskUserQuestion" && tool.permission == PermissionState::Pending
+        )
+    })
+}
+
 fn other_input_id(slot: &str, qi: usize) -> String {
     format!("q-other|{slot}|{qi}")
 }
