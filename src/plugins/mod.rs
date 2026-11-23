@@ -124,6 +124,10 @@ pub fn init(cx: &mut App) {
             || registry::intercept_view_key(&keys, window, cx)
         {
             cx.stop_propagation();
+        } else if keys == "escape" && screen::close_top_popup(cx) {
+            // Esc closes the topmost popup (a menu, the drawer…), as a click
+            // outside it would, before the modal or any binding sees it.
+            cx.stop_propagation();
         } else if keys == "escape" && root::modal_open(cx) {
             // Esc closes the modal (Plugins, ⌘K…) before any plugin's
             // binding sees it: it shouldn't interrupt the thread behind.

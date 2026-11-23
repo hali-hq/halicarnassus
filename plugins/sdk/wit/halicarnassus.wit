@@ -118,7 +118,9 @@ interface types {
 
     enum event-kind {
         click,
-        /// A mouse press anywhere outside this node (close menus).
+        /// A mouse press anywhere outside this node (close menus). On an
+        /// `overlay`, Esc fires it too: the topmost such popup's, unless an
+        /// input or a view's keys took the Esc first.
         click-outside,
         right-click,
         /// Files dragged from Finder were dropped on this node.
