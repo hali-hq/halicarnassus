@@ -1,0 +1,16 @@
+{
+  "comments": [],
+  "created": 1795475277,
+  "description": "**Found** simulating a release install (a copy of the bundle, `HAL_AS_INSTALLED=1 HAL_NO_SYSTEM_RUST=1`, fresh data dir): every built-in was marked \"unpublished changes\". `scripts/install.sh` copies the bundle with `cp -R`, which doesn't keep timestamps, so some source files (the SDK's included, which counts for every plugin) end up a fraction of a second newer than the prebuilt `.wasm`. `rebuild_stale` then calls the built-ins stale:\n- **without Rust:** each gets a \"no toolchain\" error that loading the prebuilt `.wasm` then clears, so it runs fine, but the Plugins panel shows every built-in as unpublished, with a Load changes button that can't work;\n- **with Rust** (any developer, or a user who installed the toolchain to customize): first launch rebuilds every built-in into `Contents/Resources/plugins/target`, inside the app bundle. That breaks a signed app's signature, fails when macOS runs the app read-only (App Translocation), and costs a full build at launch.\n\n**Fix:** when not running from source, bundled built-ins are prebuilt and read-only. `rebuild_stale` never builds them, `PluginEntry::unpublished` is false for them, and Load changes and Reload just reload. Customizing still copies the source into the user's plugin folder, and that copy builds as usual. Also make `install.sh` keep timestamps (`cp -Rp` or `ditto`), and check the same for whatever packages releases (zip/DMG).",
+  "id": "T-k27l",
+  "labels": [
+    "plugins",
+    "host",
+    "release"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "Treat bundled built-ins as prebuilt: never rebuild them at launch",
+  "updated": 1795475277
+}
