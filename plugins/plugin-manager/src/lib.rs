@@ -8,6 +8,9 @@ use hal_sdk::*;
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
 const PLUGINS: &str = "hal.plugins/plugins";
+/// The tiling layout, and its panel of settings (shown under the layouts).
+const TILING: &str = "hal.layouts/tiling";
+const TILING_SETTINGS: &str = "hal.layouts/settings";
 
 #[derive(Default)]
 struct Manager {
@@ -33,6 +36,8 @@ impl Plugin for Manager {
             .setting("toolchain", "Plugin toolchain", "rust wasm install remove compiler")
             .settings("layout", "Layout", "layout")
             .setting("layout", "Window layout", "tiling switch")
+            // Drawn by hal.layouts' panel, mounted in this section with tiling on.
+            .setting("panes", "Panes", "islands gaps rounded corners edge to edge lines between panes")
             .setting("panels", "Panels", "open in a pane sidebar terminal files")
             .command("open", "Plugins…", None)
             .command("new", "New plugin…", None)
@@ -406,6 +411,11 @@ impl Manager {
             .gap(14.)
             .child(settings_heading("Layout", hl == Some("layout")))
             .child(div().flex_col().gap(6.).children(layouts))
+            // The tiling layout's own settings (how panes are drawn).
+            .when(current == TILING && surfaces.iter().any(|s| s.id == TILING_SETTINGS), |d| {
+                let props = props(&[("setting", hl.unwrap_or_default())]);
+                d.child(mount(Ref::panel(TILING_SETTINGS).as_string(), "tiling-settings", props))
+            })
             .child(settings_heading("Panels", hl == Some("panels")))
             .child(
                 text("Any plugin's panel can go in a pane. You can also pick one from a pane's menu or ⌘K.")
