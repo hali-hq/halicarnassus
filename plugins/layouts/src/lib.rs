@@ -366,7 +366,7 @@ impl Plugin for Layouts {
         }
         self.ws.note_elsewhere();
         // With several workspaces, their tabs take the title bar.
-        if self.ws.has_tabs() {
+        if self.ws.shows_bar() {
             div()
                 .size_full()
                 .flex_col()
