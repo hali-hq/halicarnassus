@@ -93,7 +93,8 @@ pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
         )
 }
 
-/// The drawer's content: a tab per section, the picked section under them.
+/// The drawer's content: a tab per section (the picked one named, the
+/// others an icon), the picked section under them.
 fn body(thread: &str, picked: &str) -> El {
     let sections = host::extensions(POINT);
     let shown = current(&sections, picked);
@@ -112,12 +113,13 @@ fn body(thread: &str, picked: &str) -> El {
             .text_color(if on { "text" } else { "text-muted" })
             .when(on, |d| d.bg("surface-hover"))
             .hover(|h| h.bg("surface-hover"))
-            .tooltip(s.plugin_name.clone())
+            // The others' names would rarely all fit: just their icons.
+            .tooltip(if on { s.plugin_name.clone() } else { s.title.clone() })
             .on_click(action("drawer-open", format!("{thread}|{}", s.panel)))
             .child(icon(&s.icon).size(13.))
-            .child(s.title.clone())
+            .when(on, |d| d.child(s.title.clone()))
     });
-    // More tabs than fit scroll sideways; ✕ stays put.
+    // More tabs than fit even so scroll sideways; ✕ stays put.
     let tabs = div().flex_1().min_w_0().flex_row().items_center().gap(2.).scroll_x().id("drawer-tabs").children(tabs);
     let bar = div()
         .flex_none()
