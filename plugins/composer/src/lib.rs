@@ -683,11 +683,12 @@ impl Composer {
     /// or the worktree tick (only where it shows).
     fn switch(&mut self, thread: &str, switch: Switch) {
         let Some(info) = host::thread(thread) else { return };
-        let models = host::models();
+        let models = all_models();
         match switch {
             Switch::Model => {
                 let (current, label) = model_name(&info, &models);
-                let list = latest_models(&models, current.as_deref());
+                let offered = offered_models(&info, &models);
+                let list = latest_models(&offered, current.as_deref());
                 // Nothing picked yet: the default, known only by name ("Opus 5.5").
                 let family = |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
                 let at = match &current {
@@ -1435,7 +1436,7 @@ impl Composer {
         }
         let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
-        let models = host::models();
+        let models = all_models();
         let (_, model_label) = model_name(info, &models);
         let model = match &pinned_effort(info, &models) {
             Some(effort) => format!("{model_label} · {}", effort_label(effort)),
@@ -1619,20 +1620,35 @@ impl Composer {
     }
 
     fn model_menu(&self, info: &ThreadInfo) -> El {
-        let models = host::models();
+        let models = all_models();
         // Models are always named and pinned to an exact id: an unselected
         // thread highlights the model the CLI default resolved to, "Default"
         // isn't offered, and only the latest of each family is listed (plus
         // the thread's own model, if older).
         let (current, _) = model_name(info, &models);
         let current = current.as_deref();
-        let entries: Vec<(String, String, bool, String)> = latest_models(&models, current)
-            .into_iter()
-            .map(|m| {
-                let id = model_id(m);
-                (m.display_name.clone(), m.description.clone(), current == Some(id.as_str()), action("model", &id))
-            })
-            .collect();
+        let offered = offered_models(info, &models);
+        // With more than one provider, each one's models under its name.
+        let latest = latest_models(&offered, current);
+        let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
+        let grouped = latest.iter().any(|m| provider(m) != latest.first().and_then(|f| provider(f)));
+        let mut rows: Vec<El> = Vec::new();
+        let mut group: Option<Option<String>> = None;
+        for m in &latest {
+            let name = provider(m);
+            if grouped && group.as_ref() != Some(&name) {
+                let title = name.clone().unwrap_or_else(|| "Claude Code".to_owned());
+                rows.push(div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child(title));
+                group = Some(name);
+            }
+            let id = model_id(m);
+            rows.push(menu_item(
+                m.display_name.clone(),
+                m.description.clone(),
+                current == Some(id.as_str()),
+                action("model", &id),
+            ));
+        }
 
         let levels = effort_levels(info, &models);
         let effort = pinned_effort(info, &models);
@@ -1663,12 +1679,12 @@ impl Composer {
             }))
         };
 
-        let loading = entries.is_empty();
+        let loading = rows.is_empty();
         menu_panel("model-menu")
             .when(loading, |d| {
                 d.child(div().px(8.).py(6.).text_xs().text_color("text-muted").child("Models load once Claude Code starts"))
             })
-            .children(entries.into_iter().map(|(label, desc, selected, act)| menu_item(label, desc, selected, act)))
+            .children(rows)
             .child(
                 div()
                     .mt(4.)
@@ -2309,7 +2325,7 @@ fn worktree_tick(thread: &str, on: bool, tight: bool, key: Option<String>) -> El
 /// Store the pinned effort on the thread, so the CLI never picks its own.
 fn pin_effort(thread: &str) {
     let Some(info) = host::thread(thread) else { return };
-    let effort = pinned_effort(&info, &host::models());
+    let effort = pinned_effort(&info, &all_models());
     if effort != info.effort {
         host::set_effort(thread, effort.as_deref());
     }
@@ -2318,7 +2334,7 @@ fn pin_effort(thread: &str) {
 /// Settings → Composer: what new threads start with.
 fn settings_section(hl: Option<&str>) -> El {
     let defaults = host::new_thread_defaults();
-    let models = host::models();
+    let models = all_models();
     let model_options: Vec<(String, String)> = std::iter::once((String::new(), "Same as the current thread".to_owned()))
         .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
             let id = model_id(m);
@@ -2500,6 +2516,41 @@ mod tests {
     }
 }
 
+thread_local! {
+    /// The provider plugins' ids (not Claude Code's), as of the last
+    /// [`all_models`]: their models' values are `<id>:<model>`.
+    static PROVIDERS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every provider's models (see `host::models`), noting who provides what.
+fn all_models() -> Vec<ModelInfo> {
+    let providers = host::providers().into_iter().filter(|p| p.id != CLAUDE).map(|p| (p.id, p.name)).collect();
+    PROVIDERS.with(|p| *p.borrow_mut() = providers);
+    host::models()
+}
+
+const CLAUDE: &str = "hal.claude";
+
+/// The provider plugin a model value is qualified with, if any.
+fn plugin_provider(value: &str) -> Option<(String, String)> {
+    let (id, _) = value.split_once(':')?;
+    PROVIDERS.with(|p| p.borrow().iter().find(|(p, _)| p == id).cloned())
+}
+
+/// The models a thread can switch to: once it has started, only its own
+/// provider's (a thread can't change provider).
+fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
+    if info.session_id.is_none() {
+        return models.to_vec();
+    }
+    let provider = host::thread_provider(&info.id).filter(|p| p != CLAUDE);
+    models
+        .iter()
+        .filter(|m| plugin_provider(&m.value).map(|(id, _)| id) == provider)
+        .cloned()
+        .collect()
+}
+
 /// The model a thread runs, always by its exact id and versioned name. A
 /// thread with no model selected runs the CLI default, shown as the model it
 /// resolved to. Returns the exact id (if known) and the display name.
@@ -2534,7 +2585,7 @@ fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, Strin
 /// A catalog entry's exact model id: its value when that's already an id,
 /// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
 fn model_id(m: &ModelInfo) -> String {
-    if m.value.starts_with("claude-") {
+    if m.value.starts_with("claude-") || plugin_provider(&m.value).is_some() {
         return m.value.clone();
     }
     match family_version(m) {
@@ -2550,6 +2601,10 @@ fn model_id(m: &ModelInfo) -> String {
 /// family alone ("Opus"), with the version only at the start of the
 /// description ("Opus 5.5 · Best for…"): then that's used.
 fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
+    // Families and versions are how Claude's models are named.
+    if plugin_provider(&m.value).is_some() {
+        return None;
+    }
     fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
         let (family, version) = name.trim().split_once(' ')?;
         let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();

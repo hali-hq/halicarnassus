@@ -68,7 +68,7 @@ impl ChildHandle {
                 continue;
             }
             self.reaped.store(true, Ordering::Release);
-            super::live::unregister(self.pid);
+            crate::live::unregister(self.pid);
             if rc == -1 {
                 return None;
             }
@@ -259,7 +259,7 @@ impl ClaudeSession {
         let (tx, rx) = unbounded();
         let child = Arc::new(ChildHandle { pid, reaped: AtomicBool::new(false) });
         // Listed so quitting ends it, and so a launch after a crash can.
-        super::live::register(pid);
+        crate::live::register(pid);
         let reader = Arc::new(ReaderCtl { partial: Mutex::new(partial), ..Default::default() });
         spawn_stdout_reader(stdout, tx.clone(), child.clone(), reader.clone());
         spawn_stderr_reader(stderr, tx);

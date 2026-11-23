@@ -142,7 +142,7 @@ impl AppState {
             }
             // Nothing drops the threads on the way out, so end their `claude`
             // processes here, or they'd carry on without the app.
-            crate::claude::live::stop_all(std::time::Duration::from_millis(500));
+            crate::live::stop_all(std::time::Duration::from_millis(500));
             async {}
         });
         this._subscriptions.push(quit);

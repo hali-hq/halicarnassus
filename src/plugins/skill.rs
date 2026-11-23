@@ -164,20 +164,32 @@ pub fn session_settings(rules: &PermissionRules) -> String {
     .to_string()
 }
 
-/// `--mcp-config` for a thread's session: the `hal` tool (`hal mcp`), told
-/// which app and which thread it serves. They're in the session's
-/// environment too, but Claude Code needn't pass all of it on to a server.
+/// The `hal` tool (`hal mcp`) for a thread's agent, told which app and which
+/// thread it serves. They're in the agent's environment too, but an agent
+/// needn't pass all of it on to a server.
+pub fn hal_mcp_server(thread: &str) -> crate::agent::protocol::McpServer {
+    crate::agent::protocol::McpServer {
+        name: "hal".into(),
+        command: cli_path().display().to_string(),
+        args: vec!["mcp".into()],
+        env: [
+            ("HAL_SOCKET".to_owned(), cli::socket_path().display().to_string()),
+            ("HAL_THREAD".to_owned(), thread.to_owned()),
+        ]
+        .into(),
+    }
+}
+
+/// `--mcp-config` for a thread's Claude Code session: the `hal` tool.
 pub fn mcp_config(thread: &str) -> String {
+    let hal = hal_mcp_server(thread);
     serde_json::json!({
         "mcpServers": {
-            "hal": {
+            hal.name: {
                 "type": "stdio",
-                "command": cli_path().display().to_string(),
-                "args": ["mcp"],
-                "env": {
-                    "HAL_SOCKET": cli::socket_path().display().to_string(),
-                    "HAL_THREAD": thread,
-                },
+                "command": hal.command,
+                "args": hal.args,
+                "env": hal.env,
             },
         },
     })
@@ -517,6 +529,16 @@ user's copies of them have it without asking.
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
   about once a frame per thread; compare `host::thread_items` revisions), plus `TurnStarted`/
   `TurnFinished`.
+
+## Agent providers
+
+A plugin can run threads on another agent CLI (Codex, Gemini CLI, …), the way the app runs Claude
+Code. `sdk::agent` explains it: declare `.capability("agent-provider")` (no approval needed) and
+"process", say what you offer with `agent::provide` (its models show in the model picker as
+`<plugin-id>:<model>`), answer `agent.start`/`agent.command`/`agent.stop` in `call` with
+`agent::Request::parse`, and report what the agent does with `agent::emit`. Keep each session's
+state (process, read offset) in `session` storage so a reload or restart picks up where it was.
+`host::providers()` and `host::thread_provider(id)` say who runs what.
 
 ## Teaching Claude a plugin: `call` and skills
 

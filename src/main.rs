@@ -14,6 +14,7 @@ mod git;
 mod handoff;
 mod highlight;
 mod instance;
+mod live;
 mod locations;
 mod plugins;
 mod processes;
@@ -46,7 +47,7 @@ fn main() {
         // Sessions an earlier run left running (it crashed or was killed):
         // end them before any thread resumes one. After a restart in place
         // they're ours, handed over.
-        claude::live::stop_leftovers();
+        live::stop_leftovers();
     }
     // After a restart in place, carry on where we were (not in a new thread).
     let explicit = if handoff::restarted() { None } else { explicit_project() };
@@ -67,6 +68,7 @@ fn main() {
         if let Some(path) = front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone())) {
             project::ensure(&path, cx);
         }
+        agent::plugins::init(cx);
         plugins::init(cx);
         #[cfg(target_os = "macos")]
         ui::webview::init(cx);

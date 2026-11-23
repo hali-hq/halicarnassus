@@ -49,25 +49,31 @@ The contract may only grow by adding things (no new record fields or variant cas
   the same sample JSON. New event kinds can be added later without breaking plugins. Unknown
   event kinds are ignored.
 - **A plugin declares itself a provider** with the capability `agent-provider` (an existing
-  manifest field). The host then calls `call("agent.describe")` for its name, icon and CLI
-  status.
-- **Host → provider** goes through the existing `call` export, with reserved methods:
-  `agent.describe`, `agent.models`, `agent.probe` (commands and skills for a folder),
-  `agent.start` (cwd, model, effort, mode, resume/fork token, system prompt, env, MCP servers,
-  hal integration), `agent.send`, `agent.interrupt`, `agent.set-model`, `agent.set-effort`,
-  `agent.set-mode`, `agent.answer` (permission or question), `agent.stop-task`,
-  `agent.context-usage`, `agent.stop`, and optionally `agent.title`. Calls return at once.
-  Results come back as events.
-- **Provider → host** goes through one new import, `agent-emit(session: string, events:
-  string)`, a JSON array. Each batch carries the process output offset it has consumed, so a
-  plugin that crashed or was reloaded resumes from the last offset the host recorded and
-  doesn't replay or lose output.
+  manifest field, no approval: what a provider can do to the system it does through
+  processes, which need it). It *pushes* what it offers with `agent-provide(info)`: name,
+  whether its CLI is ready, a note, its models. Asking would need a synchronous call, and
+  listing models means asking the CLI, which takes a while.
+- **Host → provider** goes through the existing `call` export, three reserved methods:
+  `agent.start [session, start-request]`, `agent.command [session, command]` (every
+  `AgentCommand`: send, interrupt, stop-task, set-model/effort/mode, context-usage, allow,
+  deny) and `agent.stop [session]`. They're queued and delivered in order from the main
+  thread, never reentrantly. Calls return at once; results come back as events. A failed call
+  becomes a `command_failed` event (and `exited`, for a start).
+- **Provider → host** goes through `agent-emit(session, events)`, a JSON array. No offsets in
+  it: the plugin keeps its read offsets in its session store, which survives its crashes and
+  restarts in place like its processes do. Events for a session no thread has adopted yet
+  (just after a restart) wait for it; events that arrive while a thread is paused for a
+  handoff are handed over with it.
 - **For plugins**, with new functions only:
-  - `providers() -> list<provider-info>`
-  - `thread-provider(thread) -> string`
-  - model values of providers other than Claude are qualified as `<provider>:<model>` (e.g.
-    `codex:gpt-5.5`), so `models()`, `set-model` and `start-thread` work unchanged.
+  - `providers() -> list<provider-info>`: Claude Code first.
+  - `thread-provider(thread) -> option<string>`
+  - model values of providers other than Claude are qualified as `<plugin-id>:<model>` (e.g.
+    `hal.codex:gpt-5.5`), so `models()`, `set-model` and `start-thread` work unchanged. Only
+    registered provider ids count as a prefix: Bedrock model ids have colons too.
   - Claude models keep their bare values, so saved threads and settings still mean the same.
+- **Picking:** a thread takes its provider from its model until it has had a session; after
+  that, a model of another provider is refused with a notice. The composer offers a started
+  thread only its provider's models, and groups a new thread's by provider.
 
 ## Claude-specific pieces and where they go
 
