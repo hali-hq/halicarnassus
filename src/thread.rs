@@ -1241,6 +1241,9 @@ impl Thread {
         let sender = Self::peer_sender(peer, cx);
         let text = Sender::strip_header(&peer.body).trim().to_owned();
         self.push(ItemKind::User { text, attachments: Vec::new(), sender: Some(sender), meta: Meta::new() });
+        if let Some((task, report)) = &peer.handback {
+            self.tasks.handback(task, report);
+        }
         self.updated_at = store::now_unix();
         self.persist_dirty = true;
         if !self.is_running() {

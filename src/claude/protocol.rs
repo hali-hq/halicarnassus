@@ -340,6 +340,9 @@ pub struct PeerMessage {
     /// The name Claude Code gave that session, if it said.
     pub name: Option<String>,
     pub body: String,
+    /// A subagent handing its report back: its task id (`senderTaskId`) and
+    /// the report alone (`handbackReportText`, without the frame around it).
+    pub handback: Option<(String, String)>,
 }
 
 impl PeerMessage {
@@ -364,6 +367,7 @@ impl PeerMessage {
             from: str_field(origin, "from").unwrap_or_default(),
             name: str_field(origin, "name"),
             body,
+            handback: str_field(origin, "senderTaskId").zip(str_field(origin, "handbackReportText")),
         })
     }
 }
@@ -831,6 +835,14 @@ mod tests {
         assert!(parse_line(line).is_none());
     }
 
+    /// As Claude Code 2.1.330 writes a background subagent's report.
+    #[test]
+    fn subagent_handbacks_name_their_task() {
+        let line = r#"{"type":"user","message":{"role":"user","content":"x"},"parent_tool_use_id":null,"origin":{"kind":"peer","from":"a06aba","senderTaskId":"a06aba","name":"Explore","body":"[Subagent hand-back] … The report follows:\n  There are 2 files.","handback":true,"handbackReportText":"There are 2 files.","handbackToolUseId":"toolu_1"}}"#;
+        let Some(ClaudeEvent::PeerMessage(peer)) = parse_line(line) else { panic!("not a peer message") };
+        assert_eq!(peer.handback, Some(("a06aba".into(), "There are 2 files.".into())));
+    }
+
     #[test]
     fn peer_messages_are_not_echoes() {
         // As Claude Code 2.1 writes one SendMessage delivered to an idle session.
@@ -840,6 +852,7 @@ mod tests {
             from: "uds:/tmp/cc-socks/6485.sock".into(),
             name: Some("proj-67".into()),
             body: "ping".into(),
+            handback: None,
         };
         let peer = |line: &str| match parse_line(line) {
             Some(ClaudeEvent::PeerMessage(peer)) => peer,
