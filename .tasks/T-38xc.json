@@ -29,6 +29,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phase 3 (T-hybh) merged to main in 412c42f. Next: T-3nn9, Codex.",
       "thread": "Implement task T-38xc"
+    },
+    {
+      "at": 1795405703,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 4 (T-3nn9) merged to main in f8b55fd. Next: T-r8qn, the ACP plugin for Antigravity and Gemini CLI.",
+      "thread": "Implement task T-38xc"
     }
   ],
   "created": 1795401004,
@@ -41,5 +47,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Add support for more providers",
-  "updated": 1795404899
+  "updated": 1795405703
 }
