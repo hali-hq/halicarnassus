@@ -284,7 +284,8 @@ impl History {
     pub fn render(&mut self, view: &ViewInfo, toasts: &[u64]) -> El {
         self.sync_keys();
         let now_ms = host::now().saturating_mul(1000);
-        let selected = self.current();
+        // The selection shows only while the panel has the keyboard.
+        let selected = self.current().filter(|_| host::focused_view() == Some(view.id));
         let unread = self.unread();
         let rows: Vec<El> = self
             .newest_first()
@@ -335,7 +336,7 @@ impl History {
                         .text_color("text-faint"),
                 )
         } else {
-            div().flex_col().py(4.).children(rows)
+            div().flex_col().gap(8.).p(10.).children(rows)
         };
         let label = |name: &str| {
             self.keys_of(name)
@@ -413,57 +414,73 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
     if toast {
         meta.push("toast up".into());
     }
+    // One card per entry: the icon, then the title with who and when on
+    // its line, and the body on one line below.
     div()
         .id(format!("entry-{}", e.id))
-        .mx(6.)
-        .px(8.)
-        .py(8.)
+        .px(10.)
+        .py(7.)
         .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color(if selected { "accent" } else { "border" })
         .flex_row()
         .items_start()
-        .gap(10.)
+        .gap(8.)
         .cursor_pointer()
-        .when(selected, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("history-open", e.id))
         .tooltip(if e.open.is_empty() { &e.kind } else { &e.open })
-        .child(
-            div()
-                .flex_none()
-                .w(6.)
-                .h(6.)
-                .mt(6.)
-                .rounded_full()
-                .bg("accent")
-                .when(e.read, |d| d.opacity(0.)),
-        )
-        .child(icon(glyph).size(15.).text_color(color).mt(1.).flex_none())
+        .child(icon(glyph).size(13.).text_color(color).mt(2.).flex_none())
         .child(
             div()
                 .flex_1()
                 .min_w(0.)
                 .flex_col()
-                .gap(2.)
+                .gap(1.)
                 .child(
-                    text(e.title.clone())
-                        .text_sm()
-                        .truncate()
-                        .when(!e.read, |t| t.semibold())
-                        .text_color(if e.read { "text-muted" } else { "text" }),
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .child(
+                            text(e.title.clone())
+                                .flex_1()
+                                .min_w(0.)
+                                .text_sm()
+                                .truncate()
+                                .when(!e.read, |t| t.semibold())
+                                .text_color(if e.read { "text-muted" } else { "text" }),
+                        )
+                        .when(!e.read, |d| {
+                            d.child(div().flex_none().w(6.).h(6.).rounded_full().bg("accent"))
+                        })
+                        .child(
+                            text(meta.join(" · "))
+                                .flex_none()
+                                .nowrap()
+                                .text_xs()
+                                .text_color("text-faint"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .p(2.)
+                                .rounded(4.)
+                                .text_color("text-faint")
+                                .hover(|s| s.bg("surface-raised").text_color("text"))
+                                .tooltip("Remove from history")
+                                .on_click(action("history-remove", e.id))
+                                .child(icon("x").size(11.)),
+                        ),
                 )
                 .when(!e.body.is_empty(), |d| {
                     d.child(
                         text(super::clip(&e.body, MAX_BODY))
                             .text_xs()
+                            .truncate()
                             .text_color("text-muted"),
                     )
-                })
-                .child(text(meta.join(" · ")).text_xs().text_color("text-faint")),
-        )
-        .child(
-            icon_button("x")
-                .flex_none()
-                .tooltip("Remove from history")
-                .on_click(action("history-remove", e.id)),
+                }),
         )
 }
