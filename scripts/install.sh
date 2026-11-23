@@ -13,10 +13,11 @@
 # when the worktree goes). Test branches on a separate instance (AGENTS.md).
 # `--force` installs from anywhere.
 #
-# A plugin-only change needs no install: the app rebuilds and hot-swaps its
-# built-in plugins from this tree by itself. So when the installed app is
+# A plugin-only change needs no install: publishing a built-in (`hal build`)
+# rebuilds it from this tree and hot-swaps it. So when the installed app is
 # running from this tree and `hal whoami` says its host is up to date, this
-# says so and stops. `--rebuild` installs anyway.
+# publishes the built-ins `hal status` says have unpublished changes (what a
+# merge brought in) and stops. `--rebuild` installs anyway.
 set -eu
 cd "$(dirname "$0")/.."
 force="" rebuild=""
@@ -47,8 +48,21 @@ if [ -z "$rebuild" ] && [ -x "$dest/Contents/MacOS/hal" ]; then
     host=$(printf '%s\n' "$info" | sed -n 's/^host: *//p')
     case "$app|$kind|$host" in
         "$dest|built from the source tree at $PWD|up to date"*)
-            echo "The installed app's host is up to date with this tree, and plugin changes are already live"
-            echo "(they hot-reload). Nothing to install. scripts/install.sh --rebuild installs anyway."
+            echo "The installed app's host is up to date with this tree: no install or restart needed."
+            # Built-ins with unpublished changes: `hal status` puts an
+            # "unpublished changes" line under each one's header line.
+            changed=$(env -u HAL_SOCKET -u HAL_DATA_DIR "$dest/Contents/MacOS/hal" status 2>/dev/null | awk '
+                /^[^ ]/ { id = ($0 ~ /\[built-in\]/) ? $1 : "" }
+                /^    unpublished changes/ && id != "" { print id }')
+            for id in $changed; do
+                if env -u HAL_SOCKET -u HAL_DATA_DIR "$dest/Contents/MacOS/hal" build "$id" >/dev/null; then
+                    echo "published $id"
+                else
+                    echo "couldn't publish $id: see hal build $id" >&2
+                fi
+            done
+            [ -n "$changed" ] || echo "No built-in plugin has unpublished changes."
+            echo "(scripts/install.sh --rebuild installs anyway.)"
             exit 0
             ;;
     esac

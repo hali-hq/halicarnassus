@@ -118,7 +118,7 @@ fn host_status(repo: &Path) -> String {
 fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
     const SHOWN: usize = 3;
     if changed.is_empty() {
-        return "up to date with its source tree: plugin changes hot-reload, no restart needed".to_owned();
+        return "up to date with its source tree: no restart needed (`hal build <id>` publishes plugin changes)".to_owned();
     }
     let files = changed[..changed.len().min(SHOWN)].join(", ");
     let files = match changed.len().saturating_sub(SHOWN) {
