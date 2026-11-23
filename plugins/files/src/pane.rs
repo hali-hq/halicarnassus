@@ -97,13 +97,18 @@ impl Shared {
         self.last_thread.clone().filter(|t| host::thread(t).is_some()).or_else(host::active_thread)
     }
 
-    /// Thread `id`'s folder; `None` once the thread is gone.
+    /// The folder to show for thread `id` ([`thread_folder`]); `None` once
+    /// the thread is gone.
     fn cwd_of(&mut self, id: &str) -> Option<String> {
         let now = host::now();
         match self.cwds.get(id) {
             Some((cwd, at)) if now.saturating_sub(*at) < CWD_SECS => Some(cwd.clone()),
             _ => {
-                let cwd = host::thread(id).map(|t| t.cwd).filter(|cwd| !cwd.is_empty());
+                let cwd = host::thread(id).map(|t| t.cwd).filter(|cwd| !cwd.is_empty()).map(|home| {
+                    let location = host::thread_location(id);
+                    let at = location.as_ref().map(|l| (l.dir.as_str(), l.checkout.as_deref(), l.worktree));
+                    thread_folder(&home, at)
+                });
                 match &cwd {
                     Some(cwd) => self.cwds.insert(id.to_owned(), (cwd.clone(), now)),
                     None => self.cwds.remove(id),
@@ -124,6 +129,26 @@ impl Shared {
             .as_ref()
             .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
             .map_or(&[], |(_, k)| k.as_slice())
+    }
+}
+
+/// The folder Files shows for a thread whose own folder is `home` and that
+/// is working `at` (`host::thread_location`: folder, checkout's top folder,
+/// whether that's a linked worktree). In a worktree Claude moved into, the
+/// worktree's top folder, which is where its changes are (the main checkout
+/// shows no marks); `cd`'d somewhere inside its folder, its folder; anywhere
+/// else, that checkout's top (or the folder, outside git).
+fn thread_folder(home: &str, at: Option<(&str, Option<&str>, bool)>) -> String {
+    let Some((dir, checkout, worktree)) = at else { return home.to_owned() };
+    let inside = |root: &str| {
+        let root = root.trim_end_matches('/');
+        dir == root || dir.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+    };
+    match checkout {
+        Some(top) if worktree => top.to_owned(),
+        _ if inside(home) => home.to_owned(),
+        Some(top) => top.to_owned(),
+        None => dir.to_owned(),
     }
 }
 
@@ -1174,6 +1199,24 @@ mod tests {
             view(4, "hal.files", "panel:hal.files/files", Some(1), "pane-7"),
             view(5, "hal.sidebar", "panel:hal.sidebar/sidebar", Some(1), "sidebar"),
         ]
+    }
+
+    #[test]
+    fn a_thread_shows_where_it_works() {
+        let home = "/r";
+        // Not moved, or moved into a subfolder: its own folder.
+        assert_eq!(thread_folder(home, None), "/r");
+        assert_eq!(thread_folder(home, Some(("/r", Some("/r"), false))), "/r");
+        assert_eq!(thread_folder(home, Some(("/r/src", Some("/r"), false))), "/r");
+        // Into a worktree, even one kept inside the main checkout: the worktree.
+        let wt = "/r/.claude/worktrees/x";
+        assert_eq!(thread_folder(home, Some((wt, Some(wt), true))), wt);
+        assert_eq!(thread_folder(home, Some(("/r/.claude/worktrees/x/src", Some(wt), true))), wt);
+        // Somewhere else: that checkout's top, or the folder outside git.
+        assert_eq!(thread_folder(home, Some(("/other/a", Some("/other"), false))), "/other");
+        assert_eq!(thread_folder(home, Some(("/tmp/x", None, false))), "/tmp/x");
+        // `/rx` isn't inside `/r`.
+        assert_eq!(thread_folder(home, Some(("/rx", None, false))), "/rx");
     }
 
     #[test]
