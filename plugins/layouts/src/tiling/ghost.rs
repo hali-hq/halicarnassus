@@ -107,6 +107,11 @@ impl Tiling {
             }),
         );
         host::set_input_text(GHOST_INPUT, "");
+        // Now, not only on the timers: closing ⌘K (its ⌘Enter) hands the
+        // keyboard back to where it was a frame or two later, unless
+        // something on screen has it. Back in a pane, it would give the
+        // ghost up. The host focuses the field once it's drawn.
+        host::focus_input(GHOST_INPUT);
         host::set_timer(30, "tile-focus-ghost");
         host::set_timer(250, "tile-focus-ghost:again");
     }
