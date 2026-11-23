@@ -105,6 +105,10 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   thread just before its prompt cache expires, off by default), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
+  Sections can be grouped: one joins another as a tab (`host::extend` with
+  `settings_subsection`), and the list shows only the group. **Providers** is one: Claude's
+  section is a tab in it, and other agent providers (Codex, …) add theirs there. Ctrl-Tab and
+  Ctrl-Shift-Tab move between a group's tabs.
 - **Settings → Plugins** (or *Plugins…* in ⌘K) lists every plugin with its status and errors,
   and which build is running: its version, when it was built, the git branch and commit of its
   source (and its worktree, if it's in one) and uncommitted changes. A banner warns when the
@@ -233,7 +237,7 @@ runtime (`themes`).
   model / effort / permission-mode pickers and a context-window meter
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
   session (`--resume`)
-- **Settings → Claude → Claude config folder** picks the
+- **Settings → Providers → Claude → Claude config folder** picks the
   `CLAUDE_CONFIG_DIR` sessions run against, e.g. `~/.claude-work` for another account. It's
   saved in `settings.json` in the data folder. With none chosen, the app's own
   `$CLAUDE_CONFIG_DIR` is used, else `~/.claude`. Threads survive a switch: each one records the
