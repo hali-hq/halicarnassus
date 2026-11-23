@@ -124,6 +124,11 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
     if config.resume.is_some() && config.fork_session {
         cmd.push("--fork-session".into());
     }
+    if config.resume.is_none()
+        && let Some(name) = &config.worktree
+    {
+        cmd.extend(["--worktree".to_owned(), name.clone()]);
+    }
     // The `hal` tool, for this thread. `=` keeps it to this one value.
     let mcp = &config.hal.mcp;
     let server = object([
@@ -356,3 +361,22 @@ impl Plugin for Claude {
 }
 
 export_plugin!(Claude);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_session_starts_in_its_worktree() {
+        let mut config = StartRequest {
+            env: BTreeMap::from([("CLAUDE_BIN".to_owned(), "claude".to_owned())]),
+            worktree: Some("fix-it".to_owned()),
+            ..StartRequest::default()
+        };
+        let cmd = command(&config).unwrap();
+        assert!(cmd.windows(2).any(|w| w == ["--worktree", "fix-it"]));
+        // A resumed session goes back into its own.
+        config.resume = Some("s".to_owned());
+        assert!(!command(&config).unwrap().iter().any(|a| a == "--worktree"));
+    }
+}

@@ -1594,26 +1594,30 @@ interface host {
     open-folder: func();
     /// Start a thread in a new git worktree called `name` of the repository
     /// `cwd` is in, and make it the active thread. The worktree goes in
-    /// `<main checkout>/.claude/worktrees/<name>`, on branch `name`: made
-    /// from the main checkout's HEAD, or the existing branch of that name.
-    /// The thread joins the main checkout's project and shows at once; git
-    /// runs in the background, and if it fails the thread says why.
-    /// `prompt`, unless empty, is its first message, sent once the worktree
-    /// is ready (needs "threads", as `send` does). Returns the thread's id.
-    /// Errors if `cwd` isn't in a git repository, the name won't do as a
-    /// branch, or the folder exists.
+    /// `<main checkout>/.claude/worktrees/<name>`. Claude Code makes it as
+    /// its session starts, on branch `worktree-<name>` from the main
+    /// checkout's HEAD; the thread's `cwd` stays the main checkout and
+    /// `thread-location` follows the session into the worktree. A thread
+    /// another agent runs moves into it instead, made by git in the
+    /// background on branch `name` (or the existing branch of that name);
+    /// if git fails, the thread says why. The thread joins the main
+    /// checkout's project and shows at once. `prompt`, unless empty, is its
+    /// first message (needs "threads", as `send` does). Returns the thread's
+    /// id. Errors if `cwd` isn't in a git repository, the name won't do as
+    /// a branch, or the folder exists.
     new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
-    /// Before a thread's first message: move it into a new git worktree of
-    /// its repository, at `<main checkout>/.claude/worktrees/<name>` on a new
-    /// branch from the main checkout's HEAD. `text` is the message about to
+    /// Before a thread's first message: have it work in a new git worktree
+    /// of its repository, at `<main checkout>/.claude/worktrees/<name>` on a
+    /// new branch from the main checkout's HEAD. `text` is the message about to
     /// be sent: the thread's title is made from it first (by a small model,
     /// a few seconds), and the worktree named after the title, made clear of
     /// existing branches and folders; if no title comes soon, after the first
-    /// few words of `text`. Then git runs in the background. Messages sent
-    /// meanwhile wait (queued in `outbox`) and go out once it's done. If git
-    /// fails, the thread stays where it was and says why. Returns the folder
-    /// the worktree goes in (`<main checkout>/.claude/worktrees`); the
-    /// thread's `cwd` names it once it has a name. Errors if the thread has
+    /// few words of `text`. Messages sent meanwhile wait (queued in
+    /// `outbox`). Then, as for `new-worktree-thread`, Claude Code makes the
+    /// worktree as its session starts (the thread's `cwd` stays put), or
+    /// for another agent git makes it in the background and the thread
+    /// moves into it once it's done. Returns the folder the worktree goes in
+    /// (`<main checkout>/.claude/worktrees`). Errors if the thread has
     /// started already or isn't in a git repository.
     move-to-new-worktree: func(thread: string, text: string) -> result<string, string>;
     /// `send`, `queue-message`, `send-queued`, `answer-permission`,

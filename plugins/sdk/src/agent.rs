@@ -165,6 +165,10 @@ pub struct StartRequest {
     pub resume: Option<String>,
     /// With `resume`: start a new session from that one's history.
     pub fork_session: bool,
+    /// Start a new session in a new git worktree of this name (Claude Code's
+    /// `--worktree`); never set with `resume`. A provider that can't make
+    /// one starts in `cwd`.
+    pub worktree: Option<String>,
     /// Add this to the agent's system prompt (or its first message).
     pub append_system_prompt: Option<String>,
     /// Environment for the agent's process.
@@ -182,6 +186,7 @@ impl Default for StartRequest {
             permission_mode: PermissionMode::Auto,
             resume: None,
             fork_session: false,
+            worktree: None,
             append_system_prompt: None,
             env: BTreeMap::new(),
             hal: HalTools::default(),
@@ -195,6 +200,7 @@ persist!(StartRequest {
     permission_mode,
     resume,
     fork_session,
+    worktree,
     append_system_prompt,
     env,
     hal
