@@ -1450,8 +1450,11 @@ fn chip_rows(layout: &InputLayout, text: &str, range: &Range<usize>) -> Vec<Boun
         .collect()
 }
 
-/// How far a chip's pill reaches past its text on each side.
-const CHIP_PAD_X: Pixels = px(3.);
+/// How far a chip's pill reaches past its text on each side (in markdown
+/// too: `selection::paint_chip`).
+pub(crate) const CHIP_PAD_X: Pixels = px(3.);
+/// The corner radius of a chip's pill.
+pub(crate) const CHIP_RADIUS: Pixels = px(4.);
 
 impl Element for InputElement {
     type RequestLayoutState = ();
@@ -1618,7 +1621,7 @@ impl Element for InputElement {
         let chip_bg = theme::accent_soft();
         for chip in &state.layout.chips {
             let rect = Bounds::new(bounds.origin + chip.bounds.origin, chip.bounds.size);
-            window.paint_quad(fill(rect, chip_bg).corner_radii(px(4.)));
+            window.paint_quad(fill(rect, chip_bg).corner_radii(CHIP_RADIUS));
         }
         for hitbox in &state.chip_hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);

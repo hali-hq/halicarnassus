@@ -18,7 +18,10 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::ui::theme;
+use crate::ui::{
+    text_input::{CHIP_PAD_X, CHIP_RADIUS},
+    theme,
+};
 
 pub type BlockKey = (usize, usize);
 
@@ -222,13 +225,15 @@ impl SelCtx {
     pub fn wrap(&mut self, text: SharedString, layout: TextLayout, inner: AnyElement) -> Selectable {
         let key = (self.item, self.seq);
         self.seq += 1;
-        self.state.borrow_mut().texts.insert(key, text);
+        self.state.borrow_mut().texts.insert(key, text.clone());
         Selectable {
             key,
+            text,
             layout,
             inner,
             state: self.state.clone(),
             icons: Vec::new(),
+            chips: Vec::new(),
         }
     }
 }
@@ -245,16 +250,25 @@ pub struct InlineIcon {
 
 pub struct Selectable {
     key: BlockKey,
+    text: SharedString,
     layout: TextLayout,
     inner: AnyElement,
     state: SharedSelection,
     icons: Vec<InlineIcon>,
+    chips: Vec<Range<usize>>,
 }
 
 impl Selectable {
     /// Draw `icons` over the text, once it's laid out.
     pub fn with_icons(mut self, icons: Vec<InlineIcon>) -> Self {
         self.icons = icons;
+        self
+    }
+
+    /// Draw a pill behind each of these byte ranges of the text, like the
+    /// composer's chips.
+    pub fn with_chips(mut self, chips: Vec<Range<usize>>) -> Self {
+        self.chips = chips;
         self
     }
 }
@@ -308,12 +322,45 @@ impl Element for Selectable {
         window: &mut Window,
         cx: &mut App,
     ) {
+        for chip in &self.chips {
+            paint_chip(&self.layout, &self.text, bounds, chip, window);
+        }
         let range = self.state.borrow().range_in(self.key, self.layout.len());
         if let Some(range) = range {
             paint_highlight(&self.layout, bounds, range, window);
         }
         self.inner.paint(window, cx);
         paint_icons(&self.layout, &self.icons, window, cx);
+    }
+}
+
+/// A rounded pill behind `range`, one per line it wraps onto, as the
+/// composer's input draws its chips.
+fn paint_chip(layout: &TextLayout, text: &str, bounds: Bounds<Pixels>, range: &Range<usize>, window: &mut Window) {
+    let Some(chip_text) = text.get(range.clone()) else { return };
+    let line_height = layout.line_height();
+    // (top, left, right) per line, from where each character starts and
+    // where the last one ends.
+    let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
+    let offsets = chip_text.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
+    for offset in offsets {
+        let Some(p) = layout.position_for_index(offset) else { continue };
+        match rows.last_mut() {
+            Some((top, left, right)) if *top == p.y => {
+                *left = (*left).min(p.x);
+                *right = (*right).max(p.x);
+            }
+            // Wrapped: this line starts at the text's left edge.
+            Some(_) => rows.push((p.y, bounds.left(), p.x)),
+            None => rows.push((p.y, p.x, p.x)),
+        }
+    }
+    for (top, left, right) in rows.into_iter().filter(|(_, left, right)| right > left) {
+        let pill = Bounds::from_corners(
+            point(left - CHIP_PAD_X, top + px(1.)),
+            point(right + CHIP_PAD_X, top + line_height - px(1.)),
+        );
+        window.paint_quad(fill(pill, theme::accent_soft()).corner_radii(CHIP_RADIUS));
     }
 }
 

@@ -58,6 +58,8 @@ struct Link {
     url: String,
     /// Shown when the link is hovered. Empty: nothing.
     title: String,
+    /// Drawn as a chip (see `Style::reference`).
+    chip: bool,
 }
 
 #[derive(Debug, Default)]
@@ -285,7 +287,8 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                     if let (Some((start, url, title)), Some(inline)) = (link_stack.pop(), inline.as_mut()) {
                         let end = inline.text.len();
                         if end > start {
-                            inline.links.push(Link { range: start..end, url, title });
+                            let chip = chip(&url);
+                            inline.links.push(Link { range: start..end, url, title, chip });
                         }
                     }
                     style.link = !link_stack.is_empty();
@@ -533,11 +536,8 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
             } else {
                 color
             },
-            background_color: if style.reference {
-                Some(theme::accent_soft())
-            } else {
-                style.code.then(theme::surface_raised)
-            },
+            // Chips get a rounded pill instead (`Selectable::with_chips`).
+            background_color: (style.code && !style.reference).then(theme::surface_raised),
             underline: (style.link && !style.reference).then(|| UnderlineStyle {
                 color: Some(theme::info().opacity(0.4)),
                 thickness: px(1.),
@@ -609,7 +609,8 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
             Some(cx.new(|_| Tooltip(title)).into())
         });
     }
-    ctx.sel.wrap(source, layout, interactive.into_any_element()).with_icons(icons).into_any_element()
+    let chips = inline.links.iter().filter(|l| l.chip).map(|l| l.range.clone()).collect();
+    ctx.sel.wrap(source, layout, interactive.into_any_element()).with_icons(icons).with_chips(chips).into_any_element()
 }
 
 fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement {
