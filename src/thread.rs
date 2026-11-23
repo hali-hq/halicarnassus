@@ -1589,6 +1589,11 @@ impl Thread {
                 ),
             }
         }
+        // Claude Code runs through its plugin when that's working, else
+        // natively (`HAL_NATIVE_CLAUDE` asks for native).
+        let claude_plugin = claude
+            && std::env::var_os("HAL_NATIVE_CLAUDE").is_none()
+            && agent::plugins::ready(agent::CLAUDE, cx);
         let config = StartConfig {
             provider: self.provider.clone(),
             cwd: self.cwd.clone(),
@@ -1614,8 +1619,13 @@ impl Thread {
                 let mut env = crate::instance::env();
                 // So `hal call` can tell plugins which thread is calling.
                 env.push(("HAL_THREAD".into(), self.id.clone()));
+                if claude_plugin {
+                    // What the native engine sets on its own command.
+                    env.extend(crate::claude::session::plugin_env());
+                }
                 env
             },
+            claude_plugin,
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
         };
         let (session, events) = AgentSession::start(&config)?;
@@ -2061,7 +2071,8 @@ impl Thread {
                 self.stderr_tail.push_back(line);
             }
             // Only the probe asks for these (`project::ensure`).
-            AgentEvent::Skills { .. } => {}
+            // The session keeps it (see `AgentSession::pid`).
+            AgentEvent::ProcessStarted { .. } | AgentEvent::Skills { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;

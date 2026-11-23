@@ -1,0 +1,12 @@
+[package]
+name = "claude"
+description = "Claude Code as an agent provider: threads run the claude CLI over stream-json"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

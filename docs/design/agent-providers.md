@@ -130,6 +130,14 @@ The contract may only grow by adding things (no new record fields or variant cas
 3. **`hal.claude`.** Port the protocol, spawning, probe, title, config folder and prompt-cache
    setting into the plugin, and route Claude threads through it. Keep the native engine as a
    fallback while the plugin fails to load. Remove it once `hal.claude` has run for a while.
+   *Done (T-hybh):* Claude threads' sessions run through `hal.claude` (`plugins/claude`). It
+   spawns `claude -p` as a plugin process, through `env` so variables the app wants unset are
+   (`HAL_UNSET`), and finds the CLI in `CLAUDE_BIN`, both set by the host. It reports the
+   process id (`process_started`, via the new `process-pid`) for the task manager and for
+   peer messages. The model catalog, slash commands, title suggestions and the config-folder
+   setting stay in the host for now. New sessions fall back to the native engine while
+   `hal.claude` isn't loaded or has crashed, or with `HAL_NATIVE_CLAUDE=1`. Built-in
+   providers may run processes without asking.
 4. **`hal.codex`**: `codex app-server` over JSON-RPC.
    - The model list comes from `model/list`.
    - Threads map to `thread/start`, `thread/resume` and `thread/fork`.

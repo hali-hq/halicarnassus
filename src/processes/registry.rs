@@ -210,6 +210,10 @@ impl Registry {
         self.get(plugin, id).map(|p| p.info(id.to_owned()))
     }
 
+    pub fn pid(&self, plugin: &str, id: &str) -> Option<i32> {
+        self.get(plugin, id).map(|p| p.pid)
+    }
+
     pub fn is_pty(&self, plugin: &str, id: &str) -> Option<bool> {
         self.get(plugin, id).map(|p| p.master.is_some())
     }

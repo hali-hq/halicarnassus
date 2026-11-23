@@ -54,6 +54,8 @@ pub struct StartConfig {
     pub env: Vec<(String, String)>,
     /// What the agent gets of the app itself.
     pub hal: HalIntegration,
+    /// Run Claude Code through its plugin (`hal.claude`) rather than natively.
+    pub claude_plugin: bool,
 }
 
 /// The app's own tools for a thread's agent: the `hal` MCP server, the
@@ -87,6 +89,7 @@ impl StartConfig {
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
                 rules: self.hal.rules.clone(),
                 skills_dir: skills.exists().then(|| skills.display().to_string()),
+                claude_settings: Some(crate::plugins::skill::session_settings(&self.hal.rules)),
             },
         }
     }
@@ -113,7 +116,7 @@ impl AgentSession {
     /// Start the provider's agent; its events arrive on the receiver.
     pub fn start(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
         let (inner, events) = match provider_or_default(config.provider.as_deref()) {
-            CLAUDE => {
+            CLAUDE if !config.claude_plugin => {
                 let (session, events) = ClaudeSession::spawn(config)?;
                 (Inner::Claude(session), events)
             }
@@ -153,7 +156,7 @@ impl AgentSession {
     pub fn pid(&self) -> Option<i32> {
         match &self.inner {
             Inner::Claude(session) => Some(session.pid()),
-            Inner::Plugin(_) => None,
+            Inner::Plugin(session) => session.pid(),
         }
     }
 
@@ -162,7 +165,7 @@ impl AgentSession {
     pub fn replays_user_messages(&self) -> bool {
         match &self.inner {
             Inner::Claude(session) => session.replays_user_messages(),
-            Inner::Plugin(_) => false,
+            Inner::Plugin(session) => session.echoes(),
         }
     }
 

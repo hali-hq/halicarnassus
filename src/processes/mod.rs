@@ -177,6 +177,11 @@ pub fn info(host: &mut HostState, id: &str) -> Option<t::ProcessInfo> {
     global().info(&host.plugin_id, id)
 }
 
+pub fn pid(host: &mut HostState, id: &str) -> Option<u32> {
+    gate(host, false).ok()?;
+    global().pid(&host.plugin_id, id).and_then(|pid| u32::try_from(pid).ok())
+}
+
 pub fn read(host: &mut HostState, id: &str, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
     gate(host, false).ok()?;
     let chunk = global().read(&host.plugin_id, id, offset, max_bytes as usize)?;

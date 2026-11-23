@@ -659,6 +659,30 @@ fn clean_title(raw: &str) -> Option<String> {
 
 /// Locate the CLI. GUI apps launched from Finder get a minimal PATH, so we
 /// also check the usual install locations.
+/// The environment the `hal.claude` plugin runs Claude Code with, which the
+/// native engine sets on its own command: where the CLI is (`CLAUDE_BIN`),
+/// the config folder and the prompt cache's lifetime. Variables to unset are
+/// listed in `HAL_UNSET` (comma-separated), since an environment can't say so.
+pub fn plugin_env() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let mut unset = Vec::new();
+    if let Some(bin) = find_claude_binary() {
+        env.push(("CLAUDE_BIN".to_owned(), bin.display().to_string()));
+    }
+    match super::config_dir::chosen() {
+        None => {}
+        Some(dir) if dir == super::config_dir::cli_default() => unset.push(super::config_dir::ENV),
+        Some(dir) => env.push((super::config_dir::ENV.to_owned(), dir.display().to_string())),
+    }
+    if crate::settings::get(|s| s.prompt_cache_1h) {
+        env.push((PROMPT_CACHE_1H_ENV.to_owned(), "1".to_owned()));
+    } else {
+        unset.push(PROMPT_CACHE_1H_ENV);
+    }
+    env.push(("HAL_UNSET".to_owned(), unset.join(",")));
+    env
+}
+
 pub fn find_claude_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("CLAUDE_BIN") {
         return Some(PathBuf::from(path));

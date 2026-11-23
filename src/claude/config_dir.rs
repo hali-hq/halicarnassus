@@ -18,14 +18,14 @@ use std::{
 
 use anyhow::{Context as _, Result};
 
-const ENV: &str = "CLAUDE_CONFIG_DIR";
+pub const ENV: &str = "CLAUDE_CONFIG_DIR";
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 /// `~/.claude`: what the CLI uses when `CLAUDE_CONFIG_DIR` isn't set.
-fn cli_default() -> PathBuf {
+pub fn cli_default() -> PathBuf {
     home().join(".claude")
 }
 

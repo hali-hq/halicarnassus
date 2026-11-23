@@ -894,6 +894,9 @@ impl Host for HostState {
     fn process(&mut self, id: String) -> Option<t::ProcessInfo> {
         crate::processes::info(self, &id)
     }
+    fn process_pid(&mut self, id: String) -> Option<u32> {
+        crate::processes::pid(self, &id)
+    }
     fn process_read(&mut self, id: String, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
         crate::processes::read(self, &id, offset, max_bytes)
     }

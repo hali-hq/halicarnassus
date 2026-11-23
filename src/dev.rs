@@ -18,6 +18,7 @@
 //! - `HAL_APPROVE_AT="8"`, `HAL_INTERRUPT_AT="6"`, `HAL_EXPAND_TOOLS_AT="10"`
 //! - `HAL_NO_REPLAY=1`               start Claude sessions without `--replay-user-messages`,
 //!   like builds before steering did (tests how steered messages are placed then)
+//! - `HAL_NATIVE_CLAUDE=1`           run Claude Code natively, not through its plugin (`hal.claude`)
 //! - `HAL_RESTART_AT="12"`           restart in place (like `hal restart`). One-shot
 //!   hooks aren't run again after it; `HAL_SCREENSHOTS`, `HAL_EXIT_AFTER`,
 //!   `HAL_APPROVE_AT`, `HAL_INTERRUPT_AT` and `HAL_EXPAND_TOOLS_AT` start over,
