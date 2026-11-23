@@ -44,6 +44,10 @@ struct Conversation {
     /// Bumped whenever plugins offer different things to `@`-mention, so
     /// the chips for them in sent messages draw again.
     mentions_rev: u64,
+    /// A thread whose drawer was just opened (or switched to another
+    /// section): its section gets the keyboard once it's on screen, so its
+    /// keys work without a click in it.
+    focus_drawer: Option<String>,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev });
 
@@ -255,9 +259,13 @@ impl Plugin for Conversation {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if let HostEvent::MentionablesChanged = event {
-            self.mentions_rev += 1;
-            host::request_render();
+        match event {
+            HostEvent::MentionablesChanged => {
+                self.mentions_rev += 1;
+                host::request_render();
+            }
+            HostEvent::ViewsChanged => self.focus_drawer_section(),
+            _ => {}
         }
     }
 
@@ -342,6 +350,7 @@ impl Conversation {
             "drawer-open" => {
                 if let Some((thread, section)) = arg.split_once('|') {
                     self.drawers.insert(thread.to_owned(), section.to_owned());
+                    self.want_drawer_focus(thread);
                 }
                 return;
             }
@@ -390,6 +399,32 @@ impl Conversation {
     fn toggle_drawer(&mut self, thread: &str) {
         if self.drawers.remove(thread).is_none() {
             self.drawers.insert(thread.to_owned(), String::new());
+            self.want_drawer_focus(thread);
+        }
+    }
+
+    /// Give the keyboard to the thread's drawer section: now if it's on
+    /// screen already (a click on the tab that's showing), else when it is.
+    fn want_drawer_focus(&mut self, thread: &str) {
+        self.focus_drawer = Some(thread.to_owned());
+        self.focus_drawer_section();
+    }
+
+    fn focus_drawer_section(&mut self) {
+        let Some(thread) = self.focus_drawer.as_deref() else { return };
+        // Closed, or nothing to show: nothing to focus.
+        let Some(panel) = self.drawers.get(thread).and_then(|picked| drawer::shown_panel(picked)) else {
+            self.focus_drawer = None;
+            return;
+        };
+        let section = host::views().into_iter().find(|v| {
+            v.slot == drawer::SECTION_SLOT
+                && panel == format!("{}/{}", v.plugin, v.surface)
+                && Value::parse(&v.props).is_some_and(|p| p.get("thread").and_then(Value::as_str) == Some(thread))
+        });
+        if let Some(view) = section {
+            host::focus_view_itself(view.id);
+            self.focus_drawer = None;
         }
     }
 
