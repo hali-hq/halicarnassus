@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Native input to a page couldn't be scripted (`hal mouse`/`hal keys` go through GPUI, not AppKit), so T-ktrl shipped without it being tried. Check by hand: clicking into a page and typing (incl. IME), ⌘C/⌘V/⌘X/⌘A/⌘Z in a page (handled by `HalWebView.performKeyEquivalent`, since the app has no Edit menu), app shortcuts (⌘K, ⌘B, ⌘[) while a page has the keyboard, and a click on the composer taking the keyboard back. See `src/ui/webview.rs` module docs.",
+  "id": "T-0ovl",
+  "labels": [
+    "browser"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "Browser: check real clicks, typing and ⌘C/⌘V inside pages",
+  "updated": 1795393767
+}

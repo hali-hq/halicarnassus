@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "The browser claims its keys with `set-view-keys` (written before `scope-commands` landed on main). Scoped commands would show them in Settings → Keybindings as 'in Browser panes' and in ⌘K, like the viewer's. Check they still reach the plugin while the page (not GPUI) has the keyboard: AppKit offers ⌘-keys to GPUI's view first, so they should.",
+  "id": "T-z2iv",
+  "labels": [
+    "browser"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "backlog",
+  "title": "Browser: use scoped commands for its keys",
+  "updated": 1795393767
+}

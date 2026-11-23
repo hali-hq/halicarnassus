@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "A page loses the keyboard while it's covered (⌘K, Settings…); when the modal closes, GPUI focus returns to the browser view but the page stays unfocused, so typing needs a click. If the page had the keyboard before the cover, give it back (`end_frame` in `src/ui/webview.rs`).",
+  "id": "T-ll2r",
+  "labels": [
+    "browser"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Browser: give a page its keyboard back after a modal closes",
+  "updated": 1795393767
+}

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795393767,
+  "description": "Sites asking for the camera/mic get WebKit's default answer, and notifications aren't supported. Decide what to allow (ask per site in the pane?) via `requestMediaCapturePermissionForOrigin`.",
+  "id": "T-4hwk",
+  "labels": [
+    "browser"
+  ],
+  "priority": 0,
+  "size": "s",
+  "status": "backlog",
+  "title": "Browser: camera, microphone and notification permissions",
+  "updated": 1795393767
+}
