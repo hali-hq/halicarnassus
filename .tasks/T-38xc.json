@@ -11,6 +11,12 @@
       "at": 1795401197,
       "by": "Paulius Imbrasas",
       "text": "We should support Codex cli, Antigravity cli. We should have a generic provider concept, probably via plugins, such that Claude Code is also just a plugin (it might already be?)"
+    },
+    {
+      "at": 1795402686,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 1 (T-nw97) merged to main in 94732e6. Next: T-8pmq, provider plugins in the contract.",
+      "thread": "Implement task T-38xc"
     }
   ],
   "created": 1795401004,
@@ -23,5 +29,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Add support for more providers",
-  "updated": 1795401639
+  "updated": 1795402686
 }
