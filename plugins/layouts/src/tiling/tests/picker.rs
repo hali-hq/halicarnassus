@@ -145,9 +145,29 @@ fn picker_fields_name_their_pane() {
 
 #[test]
 fn titles_never_show_bare_ids() {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false, bare: false, numbered: Vec::new() };
+    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), threads: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false, bare: false, numbered: Vec::new() };
     assert_eq!(cx.title("terminal:term-2"), "Terminal");
     assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
     assert_eq!(cx.title("panel:hal.files/files"), "files");
     assert_eq!(cx.title("me.todo:42"), "todo");
+}
+
+#[test]
+fn threads_say_when_they_were_last_active() {
+    let thread = |id: &str, status, updated_at| ThreadSummary {
+        id: id.into(),
+        title: None,
+        cwd: "/p".into(),
+        status,
+        updated_at,
+        needs_input: false,
+        plugin_source: None,
+        parent: None,
+    };
+    let threads = [thread("a", ThreadStatus::Idle, 1_000), thread("b", ThreadStatus::Running, 1_000)];
+    assert_eq!(last_active(&threads, "thread:a", 1_300).as_deref(), Some("5 min ago"));
+    // Working now: its status says so.
+    assert_eq!(last_active(&threads, "thread:b", 1_300), None);
+    assert_eq!(last_active(&threads, "thread:c", 1_300), None);
+    assert_eq!(last_active(&threads, "panel:hal.files/files", 1_300), None);
 }
