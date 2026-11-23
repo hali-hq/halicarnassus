@@ -2,14 +2,21 @@
   "blocked-by": [
     "T-8pmq"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795407180,
+      "by": "Paulius Imbrasas",
+      "text": "Done. A thread ends its agent process once it has been idle for `idle_session_minutes` (src/settings.rs, 60 by default, 0: never). Idle means no turn, background task, outbox or written message, permission card or question, and nothing scheduled in the process: crons (CronCreate minus CronDelete) and `/loop` wakeups (ScheduleWakeup, until due) are tracked in `background::Scheduled` and carried across restarts in place. `Thread::end_if_idle` (src/thread.rs) ends it through `end_process()`; `AppState::end_idle_sessions` (src/app_state.rs) sweeps once a minute. Settings → Claude → End idle sessions (15 min, 1 h, 4 h, 1 day, never) through the new `idle-session-minutes` / `set-idle-session-minutes` host functions. Tested on a separate instance with Claude Code (ends, then resumes with context; a cron holds the session, including across a restart in place; CronDelete lets it go) and Codex (ends, `thread/resume` picks it up).",
+      "thread": "Implement task T-2bcj"
+    }
+  ],
   "created": 1795403880,
   "description": "Every thread you've written in keeps its agent process (\\`claude\\`, a full Node process, plus any MCP servers it starts) until you archive or delete the thread, its process exits, or the app quits. A restart in place keeps them too, so after a few days dozens of idle sessions sit in the task manager.\n\n**What:** end a thread's session once it has been idle for a while. The next message starts the process again and resumes the conversation, which already happens after a config-folder change (\\`end_process\\`, then \\`start_session\\` on the next send). Nothing is lost, but the first message after a long gap waits a few seconds for startup.\n\n**Idle means all of these:**\n- no turn running\n- no background tasks (\\`tasks.running_in_background()\\`)\n- nothing in the outbox or queued\n- no permission card or question waiting\n\nThe session can also hold state that lives only in the process: scheduled cron jobs (\\`CronCreate\\`), Monitors and similar. Ending the session would silently drop them. Either count them as \"not idle\" or don't end those sessions.\n\n**Where:**\n- \\`src/thread.rs\\`: record when the thread went idle; end it through \\`end_process()\\`\n- \\`src/app_state.rs\\`: one periodic sweep over all threads\n- \\`src/settings.rs\\`: the timeout length, and \\`0\\` turns it off (and a field in the settings plugin)\n\n**Why it waits for T-8pmq:** the providers rework (T-38xc) is changing the session types and \\`thread.rs\\`. Build this on the provider-neutral session so it works for every provider. Ending a plugin provider's session means its next message depends on that provider resuming (e.g. Codex \\`thread/resume\\`), so test it with each provider that has landed.",
   "id": "T-2bcj",
   "labels": [],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "End idle agent sessions after a timeout",
-  "updated": 1795403880
+  "updated": 1795407180
 }
