@@ -216,6 +216,16 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
     send(Event::Download(page));
 }
 
+/// The plugin whose page `page` started downloads, if it did.
+pub(super) fn plugin_of(page: u32) -> Option<String> {
+    DOWNLOADS.with_borrow(|downloads| {
+        downloads
+            .values()
+            .find(|d| d.page == page)
+            .map(|d| d.plugin.clone())
+    })
+}
+
 /// The folder downloads go to: `~/Downloads`, or `$HAL_DOWNLOADS_DIR` (for
 /// tests, see `src/dev.rs`).
 fn folder() -> PathBuf {
