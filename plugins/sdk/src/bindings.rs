@@ -20161,7 +20161,9 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Which plugins have unpublished source changes, and which reload
-            /// live. One entry per `plugins()` entry with source, same ids.
+            /// live. One entry per `plugins()` entry with source, same ids, except
+            /// the app's own built-ins when it isn't running from their source
+            /// tree: those ship built and never change (customize one to edit it).
             #[allow(async_fn_in_trait)]
             pub fn plugin_sources() -> _rt::Vec<PluginSource> {
                 unsafe {

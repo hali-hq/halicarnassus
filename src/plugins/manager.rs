@@ -69,14 +69,17 @@ pub fn collect_states(cx: &mut App) -> std::collections::HashMap<String, String>
 // ---- Locations -------------------------------------------------------------------
 
 /// The source tree's `plugins/` dir when running from it: built-ins are then
-/// edited in place.
-fn dev_root() -> Option<PathBuf> {
-    // Testing hook: behave like the installed app (run the bundle with it).
-    if std::env::var_os("HAL_AS_INSTALLED").is_some() {
-        return None;
-    }
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
-    dir.join("Cargo.toml").exists().then_some(dir)
+/// edited in place. Decided once per run (a restart in place decides again).
+fn dev_root() -> Option<&'static Path> {
+    static DEV_ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        // Testing hook: behave like the installed app (run the bundle with it).
+        if std::env::var_os("HAL_AS_INSTALLED").is_some() {
+            return None;
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+        dir.join("Cargo.toml").exists().then_some(dir)
+    });
+    DEV_ROOT.as_deref()
 }
 
 /// Running from the source tree (built-ins are edited in place there).
@@ -86,7 +89,7 @@ pub fn running_from_source() -> bool {
 
 /// Where the built-in plugins are: the source tree, else the app bundle.
 pub fn builtin_root() -> Option<PathBuf> {
-    dev_root().or_else(|| {
+    dev_root().map(Path::to_path_buf).or_else(|| {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?.parent()?.join("Resources/plugins");
         dir.exists().then_some(dir)
@@ -407,6 +410,8 @@ async fn probe_sources(cx: &mut AsyncApp) {
             cx.global::<PluginRegistry>()
                 .entries
                 .iter()
+                // A bundled built-in's source is the app's, and never changes.
+                .filter(|e| !e.bundled())
                 .filter_map(|e| Some((e.key.clone(), e.origin, e.source_dir.clone()?)))
                 .collect()
         });
@@ -638,7 +643,8 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
         registry
             .entries
             .iter()
-            .filter(|e| !e.building)
+            // A bundled built-in ships built; building would write into the app.
+            .filter(|e| !e.building && !e.bundled())
             .filter(|e| match &which {
                 Which::All => true,
                 Which::Live => live(e, registry, config),
@@ -1200,6 +1206,18 @@ pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
     let Some((key, origin)) = target else {
         return Err(format!("There's no plugin called {id}."));
     };
+    let bundled = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .any(|e| e.key == key && e.origin == origin && e.bundled())
+    });
+    if bundled {
+        return Err(format!(
+            "{id} ships built with the app, which doesn't rebuild its own plugins. To change it, \
+             `hal customize {id}` makes your own copy of it to edit and build."
+        ));
+    }
     let set_quiet = |quiet: bool, cx: &mut AsyncApp| {
         cx.update(|cx| {
             cx.update_global::<PluginRegistry, _>(|r, _| {

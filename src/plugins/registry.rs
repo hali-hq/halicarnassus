@@ -167,7 +167,7 @@ impl PluginEntry {
     /// build, or never loaded. Saving doesn't load them; publishing does
     /// (`hal build`, Load changes), or live reload.
     pub fn unpublished(&self) -> bool {
-        if self.source_dir.is_none() {
+        if self.source_dir.is_none() || self.bundled() {
             return false;
         }
         let Some(loaded) = self.loaded else { return true };
@@ -183,6 +183,15 @@ impl PluginEntry {
 
     pub fn id(&self) -> Option<&str> {
         self.manifest.as_ref().map(|m| m.id.as_str())
+    }
+
+    /// A built-in from the app's bundle (the app isn't running from its
+    /// source tree). It ships built, inside a bundle that's read-only (and
+    /// signed), so it's never rebuilt: its source is there for Customize,
+    /// which copies it into the user's plugin folder, and for merging
+    /// updates into such copies.
+    pub fn bundled(&self) -> bool {
+        self.origin == Origin::Builtin && !manager::running_from_source()
     }
 
     /// For a project plugin: the project it came from (the folder holding
@@ -639,7 +648,8 @@ impl PluginRegistry {
     pub fn sources(&self, config: &UiConfig) -> Vec<t::PluginSource> {
         self.rows()
             .into_iter()
-            .filter(|row| row.main.source_dir.is_some())
+            // A bundled built-in's source never changes: nothing to publish.
+            .filter(|row| row.main.source_dir.is_some() && !row.main.bundled())
             .map(|row| t::PluginSource {
                 unpublished: row.main.unpublished(),
                 live_reload: config.live_reload.contains(&row.id),
