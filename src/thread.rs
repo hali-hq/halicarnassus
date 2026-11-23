@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::{
     attachments::{self, Attachment},
-    background::Tasks,
+    background::{Scheduled, Tasks},
     git,
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, Handoff, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
@@ -479,6 +479,11 @@ pub struct Thread {
     session: Option<AgentSession>,
     /// Bumped on every spawn so events from a dead process are ignored.
     generation: u64,
+    /// When the process last reported anything (unix seconds): once nothing
+    /// is running or waiting, it has been idle since (see [`Thread::end_if_idle`]).
+    active_at: u64,
+    /// What the process has scheduled to run later.
+    scheduled: Scheduled,
     /// Cumulative cost reported by the current process (resets on respawn).
     process_cost: f64,
     stderr_tail: VecDeque<String>,
@@ -525,6 +530,9 @@ pub struct ThreadHandoff {
     written: Vec<Option<u64>>,
     #[serde(default)]
     request_started: Option<u64>,
+    /// Crons and wakeups the process holds (see `Thread::scheduled`).
+    #[serde(default)]
+    scheduled: Scheduled,
 }
 
 /// Bookkeeping for `get_context_usage` requests.
@@ -601,6 +609,8 @@ impl Thread {
             persist_dirty: false,
             session: None,
             generation: 0,
+            active_at: now,
+            scheduled: Scheduled::default(),
             process_cost: 0.,
             stderr_tail: VecDeque::new(),
             current_message: String::new(),
@@ -818,8 +828,39 @@ impl Thread {
         }
         self.session = None;
         self._events = None;
+        self.scheduled = Scheduled::default();
         self.restart_after_turn = false;
         self.generation += 1;
+    }
+
+    /// End the process if it has been idle for `timeout` seconds at `now`.
+    /// The next message starts it again and resumes the session. Whether it
+    /// ended.
+    pub fn end_if_idle(&mut self, timeout: u64, now: u64) -> bool {
+        if self.session.is_none() || !self.is_idle(now) || now.saturating_sub(self.active_at) < timeout {
+            return false;
+        }
+        eprintln!(
+            "[thread {}] ending its session, idle for {} min",
+            self.id,
+            now.saturating_sub(self.active_at) / 60
+        );
+        self.end_process();
+        true
+    }
+
+    /// Nothing is running in the session or waiting on it or the user: no
+    /// turn, background task, message on its way, permission card or
+    /// question, nor anything scheduled to run later.
+    fn is_idle(&self, now: u64) -> bool {
+        !self.is_running()
+            && self.tasks.running_in_background() == 0
+            && self.outbox.is_empty()
+            && self.written.is_empty()
+            && self.worktree_pending.is_none()
+            && self.worktree_naming.is_none()
+            && !self.scheduled.pending(now)
+            && !self.has_pending_permission()
     }
 
     /// Whether the thread changed since the last save (and reset the flag).
@@ -1651,6 +1692,8 @@ impl Thread {
         self.generation += 1;
         let generation = self.generation;
         let handled = session.handled_counter();
+        self.active_at = store::now_unix();
+        self.scheduled = Scheduled::default();
         self._events = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = events.next().await {
                 // Drain whatever else is queued so a burst of deltas costs one update.
@@ -1733,6 +1776,7 @@ impl Thread {
             mode_before_plan: self.mode_before_plan,
             written: self.written.iter().copied().collect(),
             request_started: self.request_started,
+            scheduled: self.scheduled.clone(),
         };
         Some(handoff)
     }
@@ -1765,6 +1809,7 @@ impl Thread {
         self.written = handoff.written.into();
         self.request_started = handoff.request_started;
         self.listen(session, events, cx);
+        self.scheduled = handoff.scheduled;
         if let Some(ms) = handoff.running_for_ms {
             self.set_running(true, cx);
             self.turn_started = Instant::now().checked_sub(Duration::from_millis(ms));
@@ -1857,6 +1902,10 @@ impl Thread {
     fn handle_event(&mut self, generation: u64, event: AgentEvent, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
+        }
+        // What it writes to stderr isn't work (an MCP server's logging, say).
+        if !matches!(event, AgentEvent::Stderr { .. }) {
+            self.active_at = store::now_unix();
         }
         match event {
             AgentEvent::Initialized {
@@ -1952,6 +2001,7 @@ impl Thread {
                         if self.tasks.tool_result(&result.tool_use_id, &result.content) {
                             self.persist_dirty = true;
                         }
+                        self.scheduled.tool_done(&tool.name, &tool.input, result.is_error, store::now_unix());
                         tool.output = Some(ToolOutput {
                             content: result.content,
                             is_error: result.is_error,
@@ -2076,6 +2126,7 @@ impl Thread {
             AgentEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;
+                self.scheduled = Scheduled::default();
                 if self.tasks.session_ended() {
                     self.persist_dirty = true;
                     cx.emit(ThreadEvent::MetadataChanged);
@@ -2510,6 +2561,60 @@ mod tests {
         let queued = Outgoing { envelope: envelope.clone(), ..outgoing };
         let back: Outgoing = serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
         assert_eq!(back.envelope, envelope);
+    }
+
+    #[test]
+    fn idle_means_nothing_running_waiting_or_scheduled() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        assert!(thread.is_idle(0));
+        // Without a process there's nothing to end.
+        assert!(!thread.end_if_idle(0, u64::MAX));
+
+        thread.status = ThreadStatus::Running;
+        assert!(!thread.is_idle(0));
+        thread.status = ThreadStatus::Idle;
+
+        thread.outbox.push(Outgoing {
+            id: 0,
+            text: "Later".into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            envelope: Envelope::default(),
+        });
+        assert!(!thread.is_idle(0));
+        thread.outbox.clear();
+
+        thread.tasks.apply(crate::agent::TaskEvent::Started {
+            id: "b1".into(),
+            tool_use_id: None,
+            description: "Watch the build".into(),
+            kind: "local_bash".into(),
+            background: true,
+        });
+        assert!(!thread.is_idle(0));
+        thread.tasks.session_ended();
+        assert!(thread.is_idle(0));
+
+        thread.scheduled.tool_done("CronCreate", &serde_json::json!({"cron": "0 * * * *"}), false, 0);
+        assert!(!thread.is_idle(0));
+        thread.scheduled = Scheduled::default();
+
+        thread.push(ItemKind::Tool(Box::new(ToolCall {
+            id: "t1".into(),
+            name: "AskUserQuestion".into(),
+            partial_input: String::new(),
+            input: Value::Null,
+            output: None,
+            permission: Some(PermissionState::Pending(serde_json::from_value(serde_json::json!({
+                "request_id": "r1",
+                "tool_name": "AskUserQuestion",
+                "input": {},
+            })).unwrap())),
+            subagent: Vec::new(),
+            answers: None,
+            expanded: false,
+        })));
+        assert!(!thread.is_idle(0));
     }
 
     #[test]

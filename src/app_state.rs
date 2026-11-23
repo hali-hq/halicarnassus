@@ -20,6 +20,9 @@ use crate::{
     thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
 };
 
+/// How often idle sessions are looked for.
+const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
@@ -103,6 +106,8 @@ pub struct AppState {
     revs: HashMap<String, Revs>,
     next_rev: u64,
     _subscriptions: Vec<Subscription>,
+    /// Ends idle sessions (see [`AppState::end_idle_sessions`]).
+    _idle_sweep: Task<()>,
 }
 
 /// The app state, reachable from anywhere (plugins' host calls in particular).
@@ -134,6 +139,14 @@ impl AppState {
             revs: HashMap::new(),
             next_rev: 1,
             _subscriptions: Vec::new(),
+            _idle_sweep: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(IDLE_SWEEP_EVERY).await;
+                    if this.update(cx, |this, cx| this.end_idle_sessions(cx)).is_err() {
+                        break;
+                    }
+                }
+            }),
         };
         let quit = cx.on_app_quit(|this, cx| {
             // Flush synchronously; the app is about to exit.
@@ -804,6 +817,27 @@ impl AppState {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    // ---- Idle sessions ---------------------------------------------------------
+
+    /// End the processes of threads idle longer than the setting allows (see
+    /// `Thread::end_if_idle`), so a few days of threads don't leave dozens
+    /// of agent processes running.
+    fn end_idle_sessions(&mut self, cx: &mut Context<Self>) {
+        let minutes = crate::settings::get(|s| s.idle_session_minutes);
+        if minutes == 0 {
+            return;
+        }
+        let timeout = u64::from(minutes) * 60;
+        let now = store::now_unix();
+        let mut ended = false;
+        for thread in self.all_threads() {
+            ended |= thread.update(cx, |thread, _| thread.end_if_idle(timeout, now));
+        }
+        if ended {
+            self.schedule_save(cx);
+        }
     }
 
     // ---- Persistence ---------------------------------------------------------

@@ -836,6 +836,12 @@ impl Host for HostState {
     fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
         crate::settings::update(|s| s.prompt_cache_1h = on)
     }
+    fn idle_session_minutes(&mut self) -> u32 {
+        crate::settings::get(|s| s.idle_session_minutes)
+    }
+    fn set_idle_session_minutes(&mut self, minutes: u32) -> Result<(), String> {
+        crate::settings::update(|s| s.idle_session_minutes = minutes)
+    }
     fn new_thread_defaults(&mut self) -> t::ThreadDefaults {
         crate::settings::get(|s| t::ThreadDefaults {
             model: s.new_thread_model.clone(),

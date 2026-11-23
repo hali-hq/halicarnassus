@@ -1953,6 +1953,14 @@ interface host {
     /// Turn the 1-hour prompt cache on or off. Applies to sessions started
     /// afterwards; running ones keep what they started with.
     set-prompt-cache-1h: func(on: bool) -> result<_, string>;
+    /// End a thread's agent process (Claude Code, or a provider plugin's)
+    /// once it has been idle this many minutes: no turn, background task,
+    /// queued message, permission card or question, and nothing it scheduled
+    /// (crons, `/loop` wakeups). Its next message starts it again and resumes
+    /// the conversation. 0: never. 60 by default.
+    idle-session-minutes: func() -> u32;
+    /// Change it (0 turns it off). Checked once a minute.
+    set-idle-session-minutes: func(minutes: u32) -> result<_, string>;
     /// What new threads start with.
     new-thread-defaults: func() -> thread-defaults;
     /// Change what new threads start with. Threads already open keep theirs.
