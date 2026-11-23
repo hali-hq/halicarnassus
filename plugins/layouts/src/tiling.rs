@@ -43,12 +43,12 @@ mod presets;
 mod render;
 mod sizes;
 mod tabs;
-mod tree;
 #[cfg(test)]
 mod tests;
+mod tree;
 
-use self::{focus::*, ghost::*, picker::*, render::*, sizes::*, tabs::*, tree::*};
 pub use self::{focus::Dir, presets::Preset, render::title_of, sizes::RESIZE_STEP};
+use self::{focus::*, ghost::*, picker::*, render::*, sizes::*, tabs::*, tree::*};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
 
