@@ -14,6 +14,33 @@ impl Tiling {
         focus_soon(pane);
     }
 
+    /// ⌘N: the pane the commands act on shows its picker instead, in place,
+    /// with "New thread" ready for Enter. What it showed goes in its history,
+    /// so ⌘[ or Escape brings it back.
+    pub fn pick_here(&mut self) {
+        let pane = self.command_pane();
+        if self.show_picker(pane) {
+            self.start_picking(pane);
+        }
+    }
+
+    /// [`Tiling::pick_here`]'s change to the tree: `pane`'s shown tab
+    /// shows nothing (so its picker), focused. Returns whether there was
+    /// such a pane.
+    pub(super) fn show_picker(&mut self, pane: u32) -> bool {
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        p.navigate("");
+        self.menu = None;
+        self.focus(pane);
+        true
+    }
+
+    /// Whether `pane`'s shown tab is ⌘N's picker: it shows nothing, but
+    /// showed something before, which it can go back to.
+    fn picking_in_place(&self, pane: u32) -> bool {
+        self.root.pane(pane).is_some_and(|p| p.show.is_empty() && p.can_step(false))
+    }
+
     pub(super) fn query_for(&self, pane: u32) -> &str {
         match &self.query {
             Some((id, q)) if *id == pane => q,
@@ -64,8 +91,12 @@ impl Tiling {
 
     /// Close `pane`'s shown tab if it shows nothing (it was opened to pick
     /// something), or the pane if that's its only tab and another pane is
-    /// left. Returns whether anything closed.
+    /// left. A tab ⌘N turned into its picker goes back to what it showed
+    /// instead. Returns whether anything changed.
     pub(super) fn close_if_empty(&mut self, pane: u32) -> bool {
+        if self.picking_in_place(pane) && self.step_shown(pane, false) {
+            return true;
+        }
         let pane_count = self.pane_count();
         let Some(p) = self.root.pane_mut(pane).filter(|p| p.show.is_empty()) else { return false };
         if p.tab_count() > 1 {
@@ -143,6 +174,8 @@ impl Tiling {
                 // what the pane shows.
                 if closed_menu {
                     self.give_keyboard(pane);
+                } else if self.picking_in_place(pane) {
+                    return self.step_pane(pane, false);
                 }
             }
             _ => {}
@@ -348,6 +381,13 @@ pub(super) const SHOWN_CONVERSATIONS: usize = 30;
 /// for the new thing (`show-instead`), so it's never a place of its own.
 pub fn is_launcher(reference: &str) -> bool {
     Ref::parse(reference).is_some_and(|r| r.id == "new")
+}
+
+/// Whether a pane's history keeps `reference` for ⌘[ / ⌘]: an empty pane
+/// (its picker), one standing for the active thread, or a launcher isn't a
+/// place.
+pub(super) fn is_place(reference: &str) -> bool {
+    !reference.is_empty() && reference != "thread:" && !is_launcher(reference)
 }
 
 /// How many of the project's files a search lists.

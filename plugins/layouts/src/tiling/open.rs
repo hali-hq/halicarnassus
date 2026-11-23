@@ -219,6 +219,29 @@ impl Tiling {
     pub fn go(&mut self, forward: bool) -> bool {
         let focused = self.focused();
         let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) { focused } else { self.command_pane() };
+        self.step_pane(pane, forward)
+    }
+
+    /// [`Tiling::go`] in `pane`: step it back or forward, skipping places
+    /// that are gone, focus it and give the keyboard to what it shows now.
+    /// Returns whether it moved.
+    pub(super) fn step_pane(&mut self, pane: u32, forward: bool) -> bool {
+        if !self.step_shown(pane, forward) {
+            return false;
+        }
+        let show = self.root.pane(pane).map(|p| p.show.clone()).unwrap_or_default();
+        self.menu = None;
+        self.query = None;
+        self.focus(pane);
+        select_thread_of(&show);
+        // Give the keyboard to what it shows now, once it's mounted.
+        focus_view_soon(pane);
+        true
+    }
+
+    /// Step `pane` back or forward, skipping places that are gone, and
+    /// nothing else. Returns whether it moved.
+    pub(super) fn step_shown(&mut self, pane: u32, forward: bool) -> bool {
         let catalog = host::catalog();
         let alive = |reference: &str| match Ref::parse(reference) {
             Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
@@ -227,18 +250,7 @@ impl Tiling {
             Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
             None => false,
         };
-        let Some(p) = self.root.pane_mut(pane) else { return false };
-        if !p.step(forward, alive) {
-            return false;
-        }
-        let show = p.show.clone();
-        self.menu = None;
-        self.query = None;
-        self.focus(pane);
-        select_thread_of(&show);
-        // Give the keyboard to what it shows now, once it's mounted.
-        focus_view_soon(pane);
-        true
+        self.root.pane_mut(pane).is_some_and(|p| p.step(forward, alive))
     }
 
     /// ⌘W. Returns whether the tree changed.

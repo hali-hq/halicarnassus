@@ -247,3 +247,19 @@ fn a_thread_started_beside_another_goes_in_its_project_not_its_worktree() {
     assert_eq!(crate::tiling::open::project_holding(&projects, "o1").as_deref(), Some("/other"));
     assert_eq!(crate::tiling::open::project_holding(&projects, "gone"), None);
 }
+
+#[test]
+fn cmd_n_shows_the_picker_in_place_and_goes_back() {
+    let mut t = Tiling::default();
+    t.place("thread:x", Placement::Auto);
+    let pane = t.focused;
+    // ⌘N: the same pane shows its picker; what it showed is in its history.
+    assert!(t.show_picker(pane));
+    let p = t.root.pane(pane).unwrap();
+    assert_eq!((t.focused, p.show.as_str(), p.back.clone()), (pane, "", vec!["thread:x".to_owned()]));
+    // Back again (Escape, ⌘[): the picker isn't a place to come forward to.
+    let p = t.root.pane_mut(pane).unwrap();
+    assert!(p.step(false, |_| true));
+    assert_eq!(p.show, "thread:x");
+    assert!(!p.can_step(true));
+}

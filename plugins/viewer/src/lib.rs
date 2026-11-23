@@ -1,7 +1,7 @@
 //! Viewer: shows `file:` references, read-only, whatever their size.
 //!
 //! It's the app's viewer for files: whatever opens a `file:` reference (the
-//! Files panel, a file mentioned or linked in a conversation, ⌘N, `hal open`)
+//! Files panel, a file mentioned or linked in a conversation, ⌘P, `hal open`)
 //! gets a pane drawn here. The text itself is a host `file-view` node, which
 //! reads and draws only the lines on screen, so a multi-GB log opens
 //! instantly and scrolls smoothly; this plugin adds the header, Go to line
@@ -767,7 +767,7 @@ impl Viewer {
         }
     }
 
-    /// Put the open files in the catalog, so a pane's picker and ⌘N offer
+    /// Put the open files in the catalog, so a pane's picker and ⌘P offer
     /// them. Only when they changed (never from `render`: publishing
     /// re-renders).
     fn publish(&mut self) {

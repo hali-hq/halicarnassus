@@ -757,7 +757,7 @@ impl Render for Root {
 
 /// Painted after everything else: web pages go where their nodes were drawn
 /// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
-/// the app covers them: a modal, an approval card, ⌘N's glass with its keys,
+/// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
 /// the modifier hint (`hint`), something being dragged.
 fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
     #[cfg(target_os = "macos")]
