@@ -24,6 +24,8 @@ pub(super) struct Ctx {
     /// Each pane's width in px, as the window is now (none before the
     /// layout knows its own width).
     pub(super) widths: Vec<(u32, f32)>,
+    /// Panes float apart as rounded islands (see [`Chrome`]).
+    pub(super) islands: bool,
 }
 
 impl Ctx {
@@ -81,7 +83,7 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
 impl Tiling {
     /// The layout, `width` px wide (0 until it's known). `titlebar`: its
     /// top row doubles as the window's title bar (nothing is drawn above it).
-    pub fn render(&self, width: f32, titlebar: bool) -> El {
+    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -93,6 +95,7 @@ impl Tiling {
             focused: self.command_pane(),
             ghost: None,
             widths: Vec::new(),
+            islands: chrome == Chrome::Islands,
         };
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
@@ -107,7 +110,8 @@ impl Tiling {
         if width > 0. {
             cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
         }
-        div().size_full().relative().child(self.tile(tree, titlebar, true, &cx))
+        // Islands: half the gap around the layout, and half around each pane.
+        div().size_full().relative().when(cx.islands, |d| d.p(ISLAND_GAP / 2.)).child(self.tile(tree, titlebar, true, &cx))
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -150,10 +154,14 @@ impl Tiling {
             return Self::ghost().size_full();
         }
         let sidebarish = pane.show == SIDEBAR;
-        div()
+        // Islands have no line under the header: the focused pane's frame
+        // lights up instead.
+        let frame = if cx.panes > 1 && cx.focused == id { faded("accent", 0.6) } else { Color::from("border") };
+        let el = div()
             .size_full()
             .flex_col()
             .relative()
+            .when(cx.islands, |d| d.rounded(ISLAND_RADIUS).border_1().border_color(frame).overflow_hidden())
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
@@ -167,7 +175,8 @@ impl Tiling {
                 div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
             })
             // The pane being moved, in its new place under the glass.
-            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())));
+        if cx.islands { div().size_full().p(ISLAND_GAP / 2.).child(el) } else { el }
     }
 
     /// A pane's tabs: click one to show it, right-click for its menu (its
@@ -184,9 +193,8 @@ impl Tiling {
             .gap(2.)
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(6.)
-            .bg("sidebar-bg")
-            .border_b(1.)
-            .border_color("border")
+            // Islands: no line under it, and no fill over the frame's corners.
+            .when(!cx.islands, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
@@ -353,8 +361,7 @@ impl Tiling {
             .gap(2.)
             .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 6. })
             .pr(if sliver { 2. } else { 8. })
-            .border_b(1.)
-            .border_color(if focused { "accent" } else { "border" })
+            .when(!cx.islands, |d| d.border_b(1.).border_color(if focused { "accent" } else { "border" }))
             .when(top, |d| d.window_drag())
             .when(!sliver, |d| d.child(first_line(
                 div()

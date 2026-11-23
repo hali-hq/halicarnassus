@@ -315,7 +315,7 @@ pub fn set_window_blur(window: &Window, radius: f32) {
     }
 }
 
-/// Whether a glass with a card of keys is showing (⌘N's ghost): something
+/// Whether a glass with a card of keys is showing (⌘P's ghost): something
 /// that takes the keys is up.
 pub fn legend_shown() -> bool {
     SHOWN.with_borrow(|shown| shown.values().any(|s| s.glass.card.is_some()))

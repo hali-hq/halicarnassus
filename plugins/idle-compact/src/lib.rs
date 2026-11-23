@@ -1,4 +1,5 @@
-//! Compact idle threads just before Claude's prompt cache expires.
+//! Compact idle Claude Code threads just before Claude's prompt cache
+//! expires.
 //!
 //! Coming back to a conversation after its cache has expired means paying to
 //! write all of it again. With this on, a thread that has sat idle until a
@@ -7,6 +8,13 @@
 //! the much smaller summary. It costs a request each time, and the thread
 //! keeps only the summary of what came before, so it's off by default and
 //! only applies to threads at least as large as the chosen size.
+//!
+//! It's for Claude only. Anthropic charges extra to write the cache (2x
+//! input for the hour-long one), so writing a whole conversation again is
+//! what this saves. Other providers' caches work differently (OpenAI's has no
+//! write premium and can last much longer), so their threads are left alone.
+//! Its setting lives in Settings › Claude, under Prompt cache: the Claude
+//! section mounts this plugin's `settings` panel there.
 //!
 //! The host tracks the cache (`thread-info.cache-expires-at`); this plugin
 //! only watches it with a timer and sends the command. It sends on its own
@@ -18,6 +26,8 @@
 use hal_sdk::*;
 
 const ID: &str = "hal.idle-compact";
+/// The provider whose threads are compacted (`host::thread-provider`).
+const CLAUDE: &str = "hal.claude";
 const SETTINGS: &str = "settings";
 /// `host::kv_*`: the smallest context (in tokens) worth compacting. Unset: off.
 const MIN_TOKENS_KEY: &str = "min-tokens";
@@ -135,7 +145,10 @@ impl IdleCompact {
         let now = host::now();
         let mut next = now + MAX_WAIT_SECS;
         for summary in host::threads() {
-            if summary.status != ThreadStatus::Idle || summary.needs_input {
+            if summary.status != ThreadStatus::Idle
+                || summary.needs_input
+                || host::thread_provider(&summary.id).as_deref() != Some(CLAUDE)
+            {
                 continue;
             }
             let Some(info) = host::thread(&summary.id) else {
@@ -175,7 +188,8 @@ impl IdleCompact {
         format!("check:{}", self.generation)
     }
 
-    /// Settings → Compact when idle.
+    /// Settings › Claude, under Prompt cache (mounted there, so it sizes to
+    /// its content).
     fn settings(&self, hl: Option<&str>) -> El {
         let option = |label: String, on: bool, value: String| {
             div()
@@ -207,18 +221,14 @@ impl IdleCompact {
             )
         });
         div()
-            .size_full()
-            .scroll_y()
-            .p(18.)
             .flex_col()
             .gap(10.)
             .child(settings_heading("Compact before the cache expires", hl == Some("compact")))
             .child(
                 text(
-                    "Claude keeps a conversation cached for an hour after the last message (5 \
-                     minutes if Claude › Prompt cache says so). Coming back later means paying to \
-                     write all of it again. With this on, a thread left idle gets /compact a minute \
-                     or two before its cache expires, so what's written again is only the summary.",
+                    "With this on, a thread left idle gets /compact a minute or two before its \
+                     cache expires (after the time picked above), so coming back later only pays \
+                     to write the summary again, not the whole conversation.",
                 )
                 .text_xs()
                 .text_color("text-muted"),
@@ -227,7 +237,8 @@ impl IdleCompact {
                 text(
                     "Each compact costs a request, even if you never come back, and the thread then \
                      keeps only a summary of what came before. Only threads whose context is over \
-                     the size you pick are compacted.",
+                     the size you pick are compacted. Threads on other agents are left alone: \
+                     their caches cost and last differently.",
                 )
                 .text_xs()
                 .text_color("text-muted"),
@@ -244,14 +255,11 @@ impl IdleCompact {
 
 impl Plugin for IdleCompact {
     fn manifest(&self) -> Manifest {
+        // No section of its own: Settings › Claude mounts the panel (and
+        // lists the setting for search).
         manifest(ID, "Compact when idle")
-            .description("Compact idle threads just before Claude's prompt cache expires")
-            .settings(SETTINGS, "Compact when idle", "refresh")
-            .setting(
-                "compact",
-                "Compact before the cache expires",
-                "prompt cache expire expiry idle compact summary cost tokens",
-            )
+            .description("Compact idle Claude threads just before their prompt cache expires")
+            .panel(SETTINGS, "Compact when idle")
             .build()
     }
 

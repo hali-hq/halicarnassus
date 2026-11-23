@@ -1207,7 +1207,7 @@ impl PluginView {
             cell = if horizontal { cell.h_full().min_w(px(0.)) } else { cell.w_full().min_h(px(0.)) };
             if ix > 0 {
                 cell = if horizontal { cell.border_l_1() } else { cell.border_t_1() }
-                    .border_color(theme::border());
+                    .border_color(theme::divider());
             }
             el = el.child(cell.child(self.build(tree, child as usize, ix, sel, inherited, window, cx)));
         }

@@ -33,7 +33,7 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
-│  hal.idle-compact  /compact idle threads before their cache expires       │
+│  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  …your own                                                                │
@@ -61,7 +61,7 @@ and watch the window update while you keep working.
   list, and anything carrying a reference can be dragged onto a pane. The host also keeps
   where you went lately (`visit`/`recent`), so both list the same things first.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
-  right, ⇧⌘D down, or the pane's buttons). ⌘N adds a ghost pane that the arrow keys move
+  right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
   Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
@@ -101,8 +101,8 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 - **Settings** (⌘, or the sidebar footer) has a section list that plugins add to: a manifest's
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
-  see-through, blur), **Claude** (config folder, prompt cache), **Compact when idle** (compact an idle
-  thread just before its prompt cache expires, off by default), **Composer** (model, effort and
+  see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
+  Claude thread just before its cache expires, off by default), **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
   Sections can be grouped: one joins another as a tab (`host::extend` with
@@ -267,7 +267,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
-`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T`/`⌘⇧W` new/close workspace · `⌘N` new pane (Enter, Enter: a new thread there) · `⌘⇧N` new thread beside · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T`/`⌘⇧W` new/close workspace · `⌘N` the pane shows its picker instead (Enter: a new thread there; Esc goes back) · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Change any of them, the composer's send/queue/newline keys included, in **Settings →
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.

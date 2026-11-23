@@ -4,13 +4,17 @@
 //!
 //! To add a theme, add an entry to [`THEMES`]: tokens it doesn't mention keep
 //! the dark values (the full list is at the top of the SDK's `el.rs`, plus
-//! `ansi-0` … `ansi-15` for terminals).
+//! `ansi-0` … `ansi-15` for terminals). Besides colors, a theme says how the
+//! layout draws panes: edge to edge, or as islands (`hal.layouts`'
+//! `pane-style`).
 
 use hal_sdk::*;
 
 const THEME_KEY: &str = "theme";
 const SEE_THROUGH_KEY: &str = "see-through";
 const BLUR_KEY: &str = "blur";
+/// Draws the panes: told whether a theme wants them as islands.
+const LAYOUTS: &str = "hal.layouts";
 
 /// How see-through the window is, for any theme: (name, the background's
 /// opacity). Above "Off" the desktop shows through the panes, blurred.
@@ -18,7 +22,7 @@ const SEE_THROUGH: [(&str, u8); 5] =
     [("Off", 0xff), ("Frosted", 0xe0), ("Smoky", 0xbe), ("Clear", 0x96), ("Crystal", 0x6c)];
 /// Glass is always see-through: "Off" means this level for it.
 const GLASS_SEE_THROUGH: usize = 2;
-/// How strongly what shows through is blurred (and ⌘N's glass): (name, radius).
+/// How strongly what shows through is blurred (and ⌘P's glass): (name, radius).
 const BLUR: [(&str, f32); 4] = [("Off", 0.), ("Soft", 12.), ("Medium", 30.), ("Strong", 60.)];
 const BLUR_DEFAULT: usize = 2;
 /// Dark's own panes (it overrides nothing), for making them see-through.
@@ -33,6 +37,9 @@ struct Theme {
     /// Colors for the preview card: app-bg, sidebar-bg, surface, border,
     /// text, text-muted, accent.
     preview: [u32; 7],
+    /// Panes are small windows: gaps between them, rounded corners, no lines
+    /// between them or under their headers (`hal.layouts` draws them so).
+    islands: bool,
 }
 
 const THEMES: &[Theme] = &[
@@ -41,6 +48,7 @@ const THEMES: &[Theme] = &[
         name: "Dark",
         description: "Neutral zinc surfaces with a sand accent",
         tokens: &[],
+        islands: false,
         preview: [0x0e0e10ff, 0x131315ff, 0x18181bff, 0x26262bff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff],
     },
     Theme {
@@ -48,6 +56,7 @@ const THEMES: &[Theme] = &[
         name: "Light",
         description: "White and light zinc, with darker accents for contrast",
         tokens: LIGHT,
+        islands: false,
         preview: [0xffffffff, 0xf6f6f7ff, 0xf4f4f5ff, 0xe4e4e7ff, 0x18181bff, 0x52525bff, 0x8b6b3dff],
     },
     Theme {
@@ -55,13 +64,23 @@ const THEMES: &[Theme] = &[
         name: "OLED Black",
         description: "Pure black backgrounds, so OLED screens switch pixels off",
         tokens: OLED,
+        islands: false,
         preview: [0x000000ff, 0x000000ff, 0x0b0b0cff, 0x1f1f23ff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff],
+    },
+    Theme {
+        id: "oled-islands",
+        name: "OLED Islands",
+        description: "OLED Black, with panes as rounded windows apart from each other",
+        tokens: OLED,
+        islands: true,
+        preview: [0x000000ff, 0x000000ff, 0x0b0b0cff, 0x2e2e33ff, 0xe7e7eaff, 0xa1a1aaff, 0xd8bc8cff],
     },
     Theme {
         id: "glass",
         name: "Glass",
         description: "See-through frosted panels over your blurred desktop",
         tokens: GLASS,
+        islands: false,
         preview: [0x2a2d3aff, 0x23252fff, 0x343744ff, 0x4a4d5cff, 0xf2f2f5ff, 0xb4b6c2ff, 0xdfc69aff],
     },
 ];
@@ -189,6 +208,11 @@ impl Themes {
         }
         let alpha = SEE_THROUGH[level].1 as u32;
         let mut tokens: Vec<(String, u32)> = theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
+        if theme.islands {
+            // The panes' gaps take the place of the lines between them.
+            tokens.push(("divider".to_owned(), 0x0000_0000));
+        }
+        host::call_plugin(LAYOUTS, "pane-style", &[if theme.islands { "islands" } else { "flat" }.to_owned()]);
         if level > 0 {
             // The panes go see-through: the background at the level's opacity,
             // the sidebar a lighter tint over it (it's drawn on top). Glass's
@@ -265,6 +289,8 @@ impl Themes {
     fn card(&self, theme: &Theme) -> El {
         let [app, sidebar, surface, border, fg, muted, accent] = theme.preview.map(rgba);
         let line = |width: f32, color: Color| div().w(width).h(4.).rounded(2.).bg(color);
+        // Islands: the two panes apart, each a rounded window of its own.
+        let island = |d: El| d.rounded(4.).border(1.).border_color(border.clone());
         let preview = div()
             .flex_row()
             .w(88.)
@@ -275,13 +301,14 @@ impl Themes {
             .border(1.)
             .border_color("border-strong")
             .bg(app.clone())
+            .when(theme.islands, |d| d.p(3.).gap(3.))
             .child(
                 div()
                     .w(24.)
                     .h_full()
                     .bg(sidebar)
-                    .border_r(1.)
-                    .border_color(border.clone())
+                    .when(theme.islands, island)
+                    .when(!theme.islands, |d| d.border_r(1.).border_color(border.clone()))
                     .p(5.)
                     .gap(4.)
                     .child(line(12., muted.clone()))
@@ -292,6 +319,7 @@ impl Themes {
                     .grow(1.)
                     .p(6.)
                     .gap(4.)
+                    .when(theme.islands, island)
                     .child(line(40., fg))
                     .child(line(28., muted))
                     .child(
@@ -336,9 +364,9 @@ impl Themes {
 impl Plugin for Themes {
     fn manifest(&self) -> Manifest {
         let mut m = manifest("hal.themes", "Themes")
-            .description("Color themes: Dark, Light, OLED Black and Glass. Settings → Appearance")
+            .description("Themes: Dark, Light, OLED Black, OLED Islands and Glass. Settings → Appearance")
             .settings("themes", "Appearance", "palette")
-            .setting("theme", "Theme", "dark light oled black glass colors")
+            .setting("theme", "Theme", "dark light oled black islands gaps rounded glass colors")
             .setting("see-through", "See-through", "transparent translucent opacity window desktop")
             .setting("blur", "Blur", "frosted glass backdrop")
             .command("settings", "Appearance…", None);
@@ -380,7 +408,7 @@ impl Plugin for Themes {
             ))
             .child(Self::levels("Blur", &BLUR.map(|(name, _)| name), self.blur, "blur"))
             .child(
-                text("For every theme: see-through panes show your desktop, blurred. Blur also frosts ⌘N's new pane.")
+                text("For every theme: see-through panes show your desktop, blurred. Blur also frosts ⌘P's new pane.")
                     .text_xs()
                     .text_color("text-faint"),
             )

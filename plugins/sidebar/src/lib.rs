@@ -329,7 +329,7 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open(&Ref::thread(arg).as_string(), Placement::Replace);
             }
-            // ⌘-click, or the menu: a new pane you place (⌘N's ghost);
+            // ⌘-click, or the menu: a new pane you place (⌘P's ghost);
             // ⌘⇧-click: a new tab in the pane last used.
             "open-choosing" => {
                 self.menu = None;
