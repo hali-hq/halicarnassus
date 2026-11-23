@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795444875,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch worktree-browser-improvements (23c98a2): alert/confirm/prompt show as a bar in the browser pane (Enter OK, Esc Cancel, a prompt's field takes the keyboard). Additive contract: record webview-dialog-info, webview-dialog(handle), webview-answer-dialog(handle, ok, text). A DialogReply guard answers exactly once, as Cancel on navigation, reload or close. hal browser eval/screenshot refuse a page waiting on a dialog. src/ui/webview.rs, host_api.rs, the WIT, plugins/browser.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795393767,
   "description": "Without the WKUIDelegate panel methods, `alert()`/`confirm()`/`prompt()` are ignored (some sites rely on confirm before deleting). Show them in the browser pane (an in-pane bar, since nothing GPUI draws can go over a page), answering the completion handler. Needs the host to tell the plugin (a new action via `on-change` + a state/answer function: additive contract).",
   "id": "T-jrt0",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Browser: JavaScript alert, confirm and prompt dialogs",
-  "updated": 1795393767
+  "updated": 1795444875
 }
