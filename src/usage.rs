@@ -161,21 +161,37 @@ mod sys {
         let regions = regions();
         let vm = task_vm_info();
         // GPU memory the process owns: what's mapped (IOAccelerator regions) and
-        // what isn't (textures, buffers), as the kernel tags it. The window's
-        // buffers (IOSurface) are counted apart.
+        // what isn't (textures, buffers), as the kernel tags it.
         let gpu = vm.map_or(0, |vm| {
-            let footprint = { vm.ledger_tag_graphics_footprint };
-            let compressed = { vm.ledger_tag_graphics_footprint_compressed };
-            u64::try_from(footprint.saturating_add(compressed)).unwrap_or(0)
+            ledger(
+                vm.ledger_tag_graphics_footprint,
+                vm.ledger_tag_graphics_footprint_compressed,
+            )
+        });
+        // The window's frame buffers: IOSurfaces the process owns, which the
+        // kernel counts as purgeable memory that's in use (as it does the odd
+        // purgeable cache, which this takes in too). Not from the regions,
+        // which also hold surfaces other processes own (WebKit's layers, which
+        // its GPU process pays for) and surfaces the system may empty at will.
+        let surfaces = vm.map_or(0, |vm| {
+            ledger(
+                vm.ledger_purgeable_nonvolatile,
+                vm.ledger_purgeable_novolatile_compressed,
+            )
         });
         AppSample {
             footprint: rusage.map_or(0, |r| r.footprint),
             footprint_peak: rusage.map_or(0, |r| r.footprint_peak),
             cpu_ns: rusage.map_or(0, |r| r.cpu_ns),
-            graphics: regions.surfaces + gpu.max(regions.accelerator),
+            graphics: surfaces + gpu.max(regions.accelerator),
             heap: regions.heap,
             heap_in_use: heap_in_use(),
         }
+    }
+
+    /// A ledger's resident and compressed bytes.
+    fn ledger(resident: i64, compressed: i64) -> u64 {
+        u64::try_from(resident.saturating_add(compressed)).unwrap_or(0)
     }
 
     /// The app's descendants, breadth first, so each parent comes before its children.
@@ -362,15 +378,13 @@ mod sys {
 
     #[derive(Default)]
     struct Regions {
-        /// IOSurface: the window's frame buffers, shared with the window server.
-        surfaces: u64,
         /// IOAccelerator: GPU memory mapped into the process.
         accelerator: u64,
         heap: u64,
     }
 
-    /// Dirty (and compressed) bytes in this process's IOSurface/IOAccelerator
-    /// and malloc regions, less what's reusable. Submaps (the shared dyld cache) are skipped.
+    /// Dirty (and compressed) bytes in this process's IOAccelerator and malloc
+    /// regions, less what's reusable. Submaps (the shared dyld cache) are skipped.
     fn regions() -> Regions {
         use mach2::{vm_region::vm_region_submap_info_64, vm_statistics as tag};
         let page = u64::try_from(page_size()).unwrap_or(16384);
@@ -407,7 +421,6 @@ mod sys {
                     u64::from(info.pages_dirtied).saturating_sub(u64::from(info.pages_reusable));
                 let bytes = (dirty + u64::from(info.pages_swapped_out)) * page;
                 match info.user_tag {
-                    tag::VM_MEMORY_IOSURFACE => out.surfaces += bytes,
                     tag::VM_MEMORY_IOACCELERATOR => out.accelerator += bytes,
                     tag::VM_MEMORY_MALLOC..=tag::VM_MEMORY_MALLOC_LARGE_REUSED
                     | tag::VM_MEMORY_MALLOC_NANO
