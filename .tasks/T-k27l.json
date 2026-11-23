@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795477853,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on branch bundled-builtins (e74eddb), merged into main. When the app isn't running from its source tree, PluginEntry::bundled() keeps its built-ins out of rebuild_stale, the source probe, unpublished and plugin-sources. They're never built into the bundle, and never flagged unpublished or given a Live reload toggle. `hal build` on one says to customize it instead. Customized copies build as before. scripts/install.sh copies with ditto, which keeps timestamps. Checked with a bundle copied by cp -R (sources newer than the .wasm), run as installed with Rust available: 0 builds, 24 loaded, 0 unpublished, 0 errors. Customize then edit then hal build still works on the copy. Release packaging (zip/DMG) doesn't exist yet. Whatever makes it doesn't need to keep timestamps any more, since bundled built-ins are never compared to their source.",
+      "thread": "T-kf6o: Publish plugin changes explicitly instead of reloading on every save"
+    }
+  ],
   "created": 1795475277,
   "description": "**Found** simulating a release install (a copy of the bundle, `HAL_AS_INSTALLED=1 HAL_NO_SYSTEM_RUST=1`, fresh data dir): every built-in was marked \"unpublished changes\". `scripts/install.sh` copies the bundle with `cp -R`, which doesn't keep timestamps, so some source files (the SDK's included, which counts for every plugin) end up a fraction of a second newer than the prebuilt `.wasm`. `rebuild_stale` then calls the built-ins stale:\n- **without Rust:** each gets a \"no toolchain\" error that loading the prebuilt `.wasm` then clears, so it runs fine, but the Plugins panel shows every built-in as unpublished, with a Load changes button that can't work;\n- **with Rust** (any developer, or a user who installed the toolchain to customize): first launch rebuilds every built-in into `Contents/Resources/plugins/target`, inside the app bundle. That breaks a signed app's signature, fails when macOS runs the app read-only (App Translocation), and costs a full build at launch.\n\n**Fix:** when not running from source, bundled built-ins are prebuilt and read-only. `rebuild_stale` never builds them, `PluginEntry::unpublished` is false for them, and Load changes and Reload just reload. Customizing still copies the source into the user's plugin folder, and that copy builds as usual. Also make `install.sh` keep timestamps (`cp -Rp` or `ditto`), and check the same for whatever packages releases (zip/DMG).",
   "id": "T-k27l",
@@ -10,7 +17,7 @@
   ],
   "priority": 2,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Treat bundled built-ins as prebuilt: never rebuild them at launch",
-  "updated": 1795475277
+  "updated": 1795477853
 }
