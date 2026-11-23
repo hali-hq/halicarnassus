@@ -1661,6 +1661,17 @@ impl Thread {
         if !self.has_started() {
             // Made with a model already picked (new-thread defaults, a plugin).
             self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
+            // Named for Claude Code, which makes it, before a model change.
+            if self.provider.is_some()
+                && let Some(name) = self.worktree.take()
+            {
+                self.persist_dirty = true;
+                self.update_checkout(false, cx);
+                self.notice(
+                    format!("This agent doesn't make worktrees, so it works in {} rather than the worktree {name}.", self.cwd.display()),
+                    true,
+                );
+            }
         }
         let claude_dir = config_dir::current();
         let claude = self.provider.is_none();
