@@ -26,6 +26,8 @@ pub(super) struct Ctx {
     pub(super) widths: Vec<(u32, f32)>,
     /// Panes float apart as rounded islands (see [`Chrome`]).
     pub(super) islands: bool,
+    /// Focus mode: the tab strip has no fill or line under it.
+    pub(super) bare: bool,
 }
 
 impl Ctx {
@@ -95,7 +97,13 @@ impl Tiling {
             ghost: None,
             widths: Vec::new(),
             islands: chrome == Chrome::Islands,
+            bare: false,
         };
+        if self.ghost.is_none()
+            && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
+        {
+            return self.focus_mode_view(pane, width, &mut cx);
+        }
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
         let chosen = self.chosen();
@@ -193,7 +201,7 @@ impl Tiling {
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(6.)
             // Islands: no line under it, and no fill over the frame's corners.
-            .when(!cx.islands, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
+            .when(!cx.islands && !cx.bare, |d| d.bg("sidebar-bg").border_b(1.).border_color("border"))
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
@@ -272,6 +280,10 @@ impl Tiling {
                 .on_click(action("tab-new", id))
                 .child(icon("plus").size(12.)),
         )
+        // Focus mode has no header, whose ✕ holds "Close this pane?".
+        .when(cx.bare && self.confirm_close == Some(id), |d| {
+            d.child(div().flex_1()).child(div().relative().flex_none().child(Self::confirm_card(pane, cx)))
+        })
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the

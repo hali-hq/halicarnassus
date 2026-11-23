@@ -118,6 +118,8 @@ struct Look {
     keys: Option<String>,
     icon: Cow<'static, str>,
     status: Option<EntryStatus>,
+    /// A command that's on now (`host::set_command_state`): ticked.
+    on: bool,
 }
 
 struct Entry {
@@ -129,7 +131,7 @@ struct Entry {
 impl Entry {
     fn new(target: Target, title: String, detail: String, icon: impl Into<Cow<'static, str>>) -> Self {
         Entry {
-            look: Look { title, detail, keys: None, icon: icon.into(), status: None },
+            look: Look { title, detail, keys: None, icon: icon.into(), status: None, on: false },
             target,
             recent: false,
         }
@@ -175,6 +177,7 @@ impl Palette {
             }
             let mut entry = Entry::new(Target::Command(command.id), command.title, command.plugin_name, "command");
             entry.look.keys = command.keys;
+            entry.look.on = command.on == Some(true);
             all.push(entry);
         }
         let current = host::current_layout();
@@ -504,6 +507,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
         .when(opens, |d| d.on_cmd_click(action("run-choosing", ix)))
         .child(icon(&entry.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
         .child(div().flex_none().text_color("text").child(entry.title))
+        .when(entry.on, |d| d.child(icon("check").size(12.).flex_none().text_color("accent")))
         .child(
             div()
                 .flex_1()

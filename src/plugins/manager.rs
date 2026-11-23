@@ -845,6 +845,7 @@ fn swap_in(
             entry.runtime_theme.clear();
             entry.view_keys.clear();
             entry.scoped_commands.clear();
+            entry.command_states.clear();
             entry.list_drops.clear();
             entry.sliders.clear();
             entry.mentions.clear();

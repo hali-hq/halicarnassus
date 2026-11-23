@@ -361,6 +361,7 @@ mod tests {
             title: String::new(),
             keys: None,
             plugin_name: String::new(),
+            on: None,
         }
     }
 
