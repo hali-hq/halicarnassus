@@ -1413,7 +1413,7 @@ fn auto_compact(thread: &str, item: u64) -> El {
     let by = host::item_sender(thread, item).map_or_else(|| "A plugin".to_owned(), |s| format!("“{}”", s.name));
     let tip = format!(
         "{by} sent /compact while the thread was idle, so coming back to it only pays to cache the summary. \
-         Settings › Claude."
+         Settings › Providers › Claude."
     );
     let color = if failed { "danger" } else { "text-faint" };
     div()
