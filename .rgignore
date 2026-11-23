@@ -1,0 +1,6 @@
+# Read by ripgrep only (and so by agents' Grep/Glob), not by git or the app's
+# file walkers. Keeps generated code out of searches; naming the file still
+# searches it (`rg foo plugins/sdk/src/bindings.rs`).
+
+# 23k lines of wit-bindgen glue. Look in plugins/sdk/wit/halicarnassus.wit instead.
+/plugins/sdk/src/bindings.rs

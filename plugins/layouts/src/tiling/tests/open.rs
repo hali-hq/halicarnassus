@@ -1,0 +1,235 @@
+use super::*;
+
+#[test]
+fn archived_threads_close_their_panes_but_not_the_last() {
+    // Sidebar (2) · 3 · 10.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    assert!(t.close_thread("t10"));
+    assert_eq!(ids(&t), vec![2, 3]);
+    // 3 is the only pane besides the sidebar: it stays.
+    t.root.pane_mut(3).unwrap().show = "thread:t3".into();
+    assert!(!t.close_thread("t3"));
+    assert_eq!(ids(&t), vec![2, 3]);
+}
+
+#[test]
+fn drop_moves_and_swaps() {
+    let mut t = Tiling::default();
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut t.next_id.clone());
+    // Move the sidebar (2) below pane 10.
+    t.drop_pane(2, 10, DropEdge::Bottom);
+    assert_eq!(ids(&t), vec![3, 10, 2]);
+    // Swap 3 and 2's contents.
+    t.drop_pane(3, 2, DropEdge::Center);
+    assert_eq!(t.root.pane(3).unwrap().show, SIDEBAR);
+}
+
+#[test]
+fn close_reference_keeps_the_last_pane() {
+    let mut t = Tiling::default();
+    assert!(t.close_reference(SIDEBAR));
+    assert_eq!(ids(&t), vec![3]);
+    let only = t.root.pane(3).unwrap().show.clone();
+    assert!(!t.close_reference(&only));
+    assert_eq!(ids(&t), vec![3]);
+}
+
+#[test]
+fn panes_go_back_and_forward_through_what_they_showed() {
+    let mut p = Pane::new(3, "");
+    p.navigate("thread:a");
+    p.navigate("file:/x");
+    p.navigate("thread:b");
+    assert!(p.step(false, |_| true));
+    assert_eq!(p.show, "file:/x");
+    // Gone places are skipped, and forgotten.
+    assert!(!p.step(false, |r| r != "thread:a"));
+    assert_eq!(p.show, "file:/x");
+    assert!(p.step(true, |_| true));
+    assert_eq!(p.show, "thread:b");
+    assert!(!p.step(true, |_| true));
+    // Going somewhere new drops what's ahead.
+    p.step(false, |_| true);
+    p.navigate("terminal:t1");
+    assert!(!p.can_step(true));
+    assert_eq!(p.back, vec!["file:/x".to_owned()]);
+    // Showing the same thing again isn't a step.
+    p.navigate("terminal:t1");
+    assert_eq!(p.back.len(), 1);
+}
+
+#[test]
+fn open_reveals_replaces_or_splits() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.focus(10);
+    t.focus(3);
+    // Already shown: focus it, nothing moves.
+    assert!(t.place("thread:t10", Placement::Auto));
+    assert_eq!((t.focused, ids(&t).len()), (10, 3));
+    // Not shown: replaces the pane used last.
+    t.place("file:/a.rs", Placement::Auto);
+    assert_eq!(t.root.pane(10).unwrap().show, "file:/a.rs");
+    // Never the sidebar, even when it was used last.
+    t.focus(2);
+    t.place("thread:x", Placement::Replace);
+    assert_eq!(t.root.pane(2).unwrap().show, SIDEBAR);
+    assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
+    // Beside: a new pane next to the one used last.
+    t.place("thread:y", Placement::Beside);
+    assert_eq!(ids(&t).len(), 4);
+    assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:y");
+}
+
+#[test]
+fn put_lands_where_told_and_leaves_the_focus() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.focus(10);
+    let (focused, recent) = (t.focused, t.recent.clone());
+    // Into a named pane: shown there instead.
+    assert_eq!(t.put("thread:a", How::Auto, Some(3)), Ok(3));
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:a");
+    // A new tab there.
+    assert_eq!(t.put("file:/x.rs", How::Tab, Some(3)), Ok(3));
+    assert_eq!(t.root.pane(3).unwrap().tab_shows(), ["thread:a", "file:/x.rs"]);
+    // A tab that shows it comes to the front rather than another.
+    assert_eq!(t.put("thread:a", How::Auto, Some(3)), Ok(3));
+    let p = t.root.pane(3).unwrap();
+    assert_eq!((p.show.as_str(), p.tab_count()), ("thread:a", 2));
+    // Beside: a pane of its own, next to it.
+    let id = t.put("thread:b", How::Beside, Some(3)).unwrap();
+    assert!(id != 3 && t.root.pane(id).unwrap().show == "thread:b");
+    // No pane named: the one `open` would use.
+    assert_eq!(t.put("thread:c", How::Replace, None), Ok(10));
+    assert_eq!(t.put("thread:c", How::Auto, None), Ok(10));
+    // The sidebar shows nothing else; a pane that isn't here.
+    assert!(t.put("thread:d", How::Tab, Some(2)).is_err());
+    assert!(t.put("thread:d", How::Auto, Some(99)).is_err());
+    // None of it moved the focus, or what `open` uses next.
+    assert_eq!((t.focused, t.recent.clone()), (focused, recent));
+}
+
+#[test]
+fn show_instead_follows_one_pane() {
+    let mut t = Tiling::default();
+    t.focus(3);
+    // Nothing shows the old file: beside.
+    assert!(t.show_instead("file:/old.rs", "file:/a.rs"));
+    let preview = t.focused;
+    assert_eq!(ids(&t).len(), 3);
+    // The pane showing the old one takes the new one, even after
+    // another pane was used.
+    t.focus(3);
+    assert!(t.show_instead("file:/a.rs", "file:/b.rs"));
+    assert_eq!((t.focused, ids(&t).len()), (preview, 3));
+    assert_eq!(t.root.pane(preview).unwrap().show, "file:/b.rs");
+    assert_eq!(t.root.pane(preview).unwrap().back, vec!["file:/a.rs".to_owned()]);
+    // One shown already is just revealed.
+    t.focus(3);
+    assert!(t.show_instead("file:/zzz.rs", "file:/b.rs"));
+    assert_eq!((t.focused, ids(&t).len()), (preview, 3));
+}
+
+#[test]
+fn beside_splits_across_the_longer_side() {
+    let mut t = Tiling::default();
+    // Pane 3 is 80% wide: split right.
+    t.focus(3);
+    t.place("thread:a", Placement::Beside);
+    let a = t.focused;
+    assert!(matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3));
+    // Now 40% wide and full height (0.64 vs 1 at 16:10): split down.
+    t.place("thread:b", Placement::Beside);
+    let (w, h) = t.root.extent(t.focused).unwrap();
+    assert!((w - 0.4).abs() < 1e-5 && (h - 0.5).abs() < 1e-5, "{w} {h}");
+    assert_eq!(t.root.extent(a).unwrap().1, 0.5);
+}
+
+#[test]
+fn a_new_thread_fills_the_pane_waiting_for_it() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.awaiting_thread = Some(10);
+    // Even a thread another pane shows goes in the waiting pane.
+    t.root.pane_mut(3).unwrap().show = "thread:x".into();
+    assert!(t.thread_activated("x"));
+    assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
+    assert_eq!((t.focused, t.awaiting_thread), (10, None));
+}
+
+#[test]
+fn a_new_thread_replaces_the_focused_panel() {
+    let mut t = Tiling::default();
+    let tasks = "panel:me.tasks/tasks";
+    t.place(tasks, Placement::Auto);
+    let panel = t.focused;
+    assert_eq!(t.root.pane(panel).unwrap().show, tasks);
+    // ⌘N with the Tasks pane focused: the thread replaces it there.
+    assert!(t.fill_focused_panel("thread:x"));
+    assert_eq!((t.focused, t.root.pane(panel).unwrap().show.as_str()), (panel, "thread:x"));
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:");
+    assert!(t.root.pane_mut(panel).unwrap().step(false, |_| true));
+    assert_eq!(t.root.pane(panel).unwrap().show, tasks);
+    // A thread shown already: left to `open`, which focuses it.
+    t.root.pane_mut(3).unwrap().show = "thread:y".into();
+    assert!(!t.fill_focused_panel("thread:y"));
+    // A conversation pane or the sidebar focused: left to `open`, which
+    // never replaces the panel.
+    t.focus(3);
+    assert!(!t.fill_focused_panel("thread:z"));
+    t.focus(panel);
+    t.focus(2);
+    assert!(!t.fill_focused_panel("thread:z"));
+    assert_eq!(t.root.pane(panel).unwrap().show, tasks);
+}
+
+#[test]
+fn panels_never_replace_content() {
+    let mut t = Tiling::default();
+    t.focus(3);
+    // A panel gets a pane of its own; the conversation stays.
+    t.place("panel:hal.files/files", Placement::Auto);
+    assert_eq!(ids(&t).len(), 3);
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:");
+    // Asked for again: it's focused, nothing moves.
+    let files = t.focused;
+    t.focus(3);
+    assert!(t.place("panel:hal.files/files", Placement::Replace));
+    assert_eq!((t.focused, ids(&t).len()), (files, 3));
+    // The sidebar, once hidden, docks back on the left.
+    t.toggle_sidebar();
+    assert!(t.showing(SIDEBAR).is_none());
+    t.place(SIDEBAR, Placement::Auto);
+    assert_eq!(t.root.pane(ids(&t)[0]).unwrap().show, SIDEBAR);
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:");
+}
+
+#[test]
+fn dropped_references_replace_or_split() {
+    let mut t = Tiling::default();
+    assert!(t.drop_reference("thread:x", 3, DropEdge::Center));
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:x");
+    assert!(t.drop_reference("terminal:term-1", 3, DropEdge::Bottom));
+    assert_eq!(ids(&t), vec![2, 3, t.focused]);
+    assert_eq!(t.root.pane(t.focused).unwrap().show, "terminal:term-1");
+    assert!(!t.drop_reference("not a reference", 3, DropEdge::Center));
+    assert!(!t.drop_reference("thread:y", 99, DropEdge::Center));
+}
+
+#[test]
+fn open_with_only_fixed_panels_splits() {
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+    t.place("thread:x", Placement::Auto);
+    assert_eq!(ids(&t).len(), 3);
+    assert_eq!(t.root.pane(t.focused).unwrap().show, "thread:x");
+}
