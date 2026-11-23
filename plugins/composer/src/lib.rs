@@ -12,7 +12,7 @@
 //! written to session state as it changes, so it survives a crash and Reload,
 //! not just a clean hot reload.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
@@ -25,9 +25,14 @@ const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
 /// `host::kv_*`: the models left out of the picker, a JSON array of their
-/// values (`haiku`, `hal.codex:gpt-6.2-sol`). By value, so a hidden Claude
-/// family stays hidden at its next version, and models that are new show.
+/// exact ids (`claude-haiku-5-5`, `hal.codex:gpt-6.2-sol`). A model that's
+/// new isn't in it, so it shows (and [`KNOWN_MODELS_KEY`] announces it).
 const HIDDEN_MODELS_KEY: &str = "hidden-models";
+/// `host::kv_*`: every model seen so far, by provider: a JSON object of
+/// arrays of exact ids. A model that isn't in it is new.
+const KNOWN_MODELS_KEY: &str = "known-models";
+/// The key of a "new model" notification, before the model's exact id.
+const NEW_MODEL: &str = "new-model:";
 /// The panel listing a provider's models to tick or untick (prop
 /// `provider`), which the providers' Settings tabs mount.
 const MODELS_PANEL: &str = "models";
@@ -494,6 +499,12 @@ impl Composer {
         match event {
             UiEvent::InputChanged(state) if state.id.starts_with("composer-project:") => {
                 self.project_filter(state.text);
+            }
+            // A "new model" notification was clicked: show its provider's models.
+            UiEvent::NotificationActivated(n) if n.key.starts_with(NEW_MODEL) => {
+                let id = n.key.strip_prefix(NEW_MODEL).unwrap_or_default();
+                let props = props(&[("section", &settings_section_of(&provider_of(id))), ("setting", "models")]);
+                host::open_modal(SETTINGS, &props);
             }
             UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
                 if let Some(thread) = state.id.strip_prefix("composer-project:") {
@@ -2626,13 +2637,32 @@ mod tests {
         };
         let (opus, haiku) = (m("Opus"), m("Haiku"));
         let names = |list: Vec<&ModelInfo>| list.iter().map(|m| m.value.clone()).collect::<Vec<_>>();
-        let hidden = vec!["haiku".to_owned()];
+        let hidden = vec!["claude-haiku-5-5".to_owned()];
         assert_eq!(names(filter_hidden(vec![&opus, &haiku], &hidden, None)), ["opus"]);
         // A thread on a hidden model still sees it.
         assert_eq!(names(filter_hidden(vec![&opus, &haiku], &hidden, Some("claude-haiku-5-5"))), ["opus", "haiku"]);
         // All hidden: all shown, rather than an empty picker.
-        let all = vec!["opus".to_owned(), "haiku".to_owned()];
+        let all = vec!["claude-opus-5-5".to_owned(), "claude-haiku-5-5".to_owned()];
         assert_eq!(names(filter_hidden(vec![&opus, &haiku], &all, None)), ["opus", "haiku"]);
+    }
+
+    #[test]
+    fn only_a_known_providers_new_models_are_news() {
+        let found = |pairs: &[(&str, &[&str])]| -> Known {
+            pairs.iter().map(|(p, ids)| ((*p).to_owned(), ids.iter().map(|i| (*i).to_owned()).collect())).collect()
+        };
+        let mut known = Known::new();
+        let none: Vec<(String, String)> = Vec::new();
+        // First sight of each provider: noted (so saved), no news.
+        assert_eq!(new_models(&mut known, found(&[("hal.claude", &["claude-opus-5-5"])])), (true, none.clone()));
+        assert_eq!(new_models(&mut known, found(&[("hal.codex", &["hal.codex:a", "hal.codex:b"])])), (true, none.clone()));
+        // Then a new version is news, once.
+        let next = found(&[("hal.claude", &["claude-opus-5-5", "claude-opus-5-6"]), ("hal.codex", &["hal.codex:a"])]);
+        let news = vec![("hal.claude".to_owned(), "claude-opus-5-6".to_owned())];
+        assert_eq!(new_models(&mut known, next.clone()), (true, news));
+        assert_eq!(new_models(&mut known, next), (false, none.clone()));
+        // One that went away and came back isn't.
+        assert_eq!(new_models(&mut known, found(&[("hal.codex", &["hal.codex:b"])])), (false, none));
     }
 
     #[test]
@@ -2657,13 +2687,119 @@ thread_local! {
     /// The provider plugins' ids (not Claude Code's), as of the last
     /// [`all_models`]: their models' values are `<id>:<model>`.
     static PROVIDERS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`KNOWN_MODELS_KEY`], read on first use.
+    static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Every provider's models (see `host::models`), noting who provides what.
+/// Models seen for the first time are announced.
 fn all_models() -> Vec<ModelInfo> {
     let providers = host::providers().into_iter().filter(|p| p.id != CLAUDE).map(|p| (p.id, p.name)).collect();
     PROVIDERS.with(|p| *p.borrow_mut() = providers);
-    host::models()
+    let models = host::models();
+    announce_new_models(&models);
+    models
+}
+
+/// The models seen so far: provider → exact ids.
+type Known = BTreeMap<String, BTreeSet<String>>;
+
+/// Tell the user about models they haven't seen, with a notification that
+/// stays until dismissed. A provider seen for the first time (a fresh
+/// install, Codex just turned on) brings no news: its models are noted.
+fn announce_new_models(models: &[ModelInfo]) {
+    let mut found: Known = BTreeMap::new();
+    for m in latest_models(models, None) {
+        found.entry(provider_of(&m.value)).or_default().insert(model_id(m));
+    }
+    let new = KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        let known = known.get_or_insert_with(load_known);
+        let (added, news) = new_models(known, found);
+        if added {
+            save_known(known);
+        }
+        news
+    });
+    for (provider, id) in new {
+        if let Some(m) = models.iter().find(|m| model_id(m) == id) {
+            notify_new_model(&provider, m, &id);
+        }
+    }
+}
+
+/// Add `found` to `known`. Returns whether that added anything, and the
+/// (provider, id) of the models that are news: new ones of a provider
+/// already known.
+fn new_models(known: &mut Known, found: Known) -> (bool, Vec<(String, String)>) {
+    let mut added = false;
+    let mut news = Vec::new();
+    for (provider, ids) in found {
+        let first = !known.contains_key(&provider);
+        let seen = known.entry(provider.clone()).or_default();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                added = true;
+                if !first {
+                    news.push((provider.clone(), id));
+                }
+            }
+        }
+    }
+    (added, news)
+}
+
+fn load_known() -> Known {
+    let saved = host::kv_get(KNOWN_MODELS_KEY).and_then(|s| json::Value::parse(&s));
+    let Some(providers) = saved.as_ref().and_then(json::Value::as_object) else { return BTreeMap::new() };
+    providers
+        .iter()
+        .map(|(provider, ids)| {
+            let ids = ids.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            (provider.clone(), ids)
+        })
+        .collect()
+}
+
+fn save_known(known: &Known) {
+    let ids = |ids: &BTreeSet<String>| json::Value::Array(ids.iter().cloned().map(json::Value::String).collect());
+    let saved = json::Value::Object(known.iter().map(|(p, i)| (p.clone(), ids(i))).collect());
+    host::kv_set(KNOWN_MODELS_KEY, Some(&saved.to_string()));
+}
+
+fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
+    let tab = if provider == CLAUDE {
+        "Claude".to_owned()
+    } else {
+        PROVIDERS.with(|p| p.borrow().iter().find(|(p, _)| p == provider).map(|(_, name)| name.clone()))
+            .unwrap_or_else(|| provider.to_owned())
+    };
+    let about = m.description.trim();
+    let about = if about.is_empty() { String::new() } else { format!("{about}\n") };
+    let spec = NotificationSpec {
+        key: format!("{NEW_MODEL}{id}"),
+        kind: "models.new".into(),
+        level: NotificationLevel::Info,
+        title: format!("New model: {}", m.display_name),
+        body: Some(format!("{about}It's in the model picker. Click to see the models in Settings › Providers › {tab}.")),
+        open: None,
+        actions: Vec::new(),
+        sticky: true,
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't announce {id}: {err}"));
+    }
+}
+
+/// Whose a model is: a provider plugin's id, else Claude Code's.
+fn provider_of(value: &str) -> String {
+    plugin_provider(value).map_or_else(|| CLAUDE.to_owned(), |(id, _)| id)
+}
+
+/// The Settings section with a provider's models: Claude's in
+/// `hal.settings`, a provider plugin's its own `settings` panel.
+fn settings_section_of(provider: &str) -> String {
+    if provider == CLAUDE { "hal.settings/claude".to_owned() } else { format!("{provider}/settings") }
 }
 
 const CLAUDE: &str = "hal.claude";
@@ -2701,7 +2837,10 @@ fn filter_hidden<'a>(models: Vec<&'a ModelInfo>, hidden: &[String], current: Opt
     let shown: Vec<&ModelInfo> = models
         .iter()
         .copied()
-        .filter(|m| !hidden.contains(&m.value) || current == Some(model_id(m).as_str()))
+        .filter(|m| {
+            let id = model_id(m);
+            !hidden.contains(&id) || current == Some(id.as_str())
+        })
         .collect();
     if shown.is_empty() { models } else { shown }
 }
@@ -2710,15 +2849,16 @@ fn filter_hidden<'a>(models: Vec<&'a ModelInfo>, hidden: &[String], current: Opt
 /// lists it. The last one ticked can't be unticked.
 fn models_section(provider: &str, highlighted: bool) -> El {
     let models = all_models();
-    let theirs = |m: &&ModelInfo| plugin_provider(&m.value).map(|(id, _)| id).as_deref().unwrap_or(CLAUDE) == provider;
+    let theirs = |m: &&ModelInfo| provider_of(&m.value) == provider;
     let mine: Vec<&ModelInfo> = latest_models(&models, None).into_iter().filter(theirs).collect();
     if mine.is_empty() {
         return div();
     }
     let hidden = hidden_models();
-    let shown = mine.iter().filter(|m| !hidden.contains(&m.value)).count();
+    let shown = mine.iter().filter(|m| !hidden.contains(&model_id(m))).count();
     let rows = mine.iter().map(|m| {
-        let on = !hidden.contains(&m.value);
+        let id = model_id(m);
+        let on = !hidden.contains(&id);
         let locked = on && shown == 1;
         div()
             .flex_row()
@@ -2728,7 +2868,7 @@ fn models_section(provider: &str, highlighted: bool) -> El {
             .py(6.)
             .rounded(8.)
             .when(!locked, |d| {
-                d.hover(|s| s.bg("surface-hover")).on_click(action(if on { "hide-model" } else { "show-model" }, &m.value))
+                d.hover(|s| s.bg("surface-hover")).on_click(action(if on { "hide-model" } else { "show-model" }, &id))
             })
             .when(locked, |d| d.opacity(0.6))
             .child(
@@ -2752,8 +2892,8 @@ fn models_section(provider: &str, highlighted: bool) -> El {
         .child(settings_heading("Models in the picker", highlighted))
         .child(
             text(
-                "Untick a model to leave it out of the model picker and Alt-P. Models that are new show up \
-                 by themselves. A thread already on a model you untick keeps it.",
+                "Untick a model to leave it out of the model picker and Alt-P. A new model shows up by \
+                 itself, with a notification. A thread already on a model you untick keeps it.",
             )
             .text_xs()
             .text_color("text-muted"),
