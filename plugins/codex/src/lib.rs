@@ -15,7 +15,8 @@
 //!   app resumes by. A message starts a turn (`turn/start`), or joins the
 //!   running one (`turn/steer`). Approvals are permission cards. Permission
 //!   modes map onto Codex's approval policy and sandbox (`rpc::policy`).
-//! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`).
+//! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`),
+//!   whose calls Codex makes without asking (`default_tools_approval_mode`).
 //!
 //! What we know about each session (the Codex thread, the turn, requests in
 //! flight, approvals waiting) is in session storage, with the offset of the
@@ -165,6 +166,10 @@ fn command(config: &StartRequest) -> Vec<String> {
         ("command", string(&mcp.command).to_string()),
         ("args", Value::Array(args).to_string()),
         ("env", toml_table(&mcp.env)),
+        // Its calls go through without asking, as in Claude threads: a
+        // worker reporting back with `hal thread send` shouldn't wait for
+        // the user. (Codex asks for every MCP tool call otherwise.)
+        ("default_tools_approval_mode", string("approve").to_string()),
     ] {
         cmd.extend(["-c".to_owned(), format!("{key}.{field}={value}")]);
     }
