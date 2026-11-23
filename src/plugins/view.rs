@@ -46,6 +46,61 @@ pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// `scroll-to-node` requests waiting for their node to draw.
+#[derive(Default)]
+struct NodeReveals(ByNode<()>);
+
+impl Global for NodeReveals {}
+
+/// `scroll-to-node`: scroll whatever holds the plugin's node `id` (a list
+/// row, a scrolling box) to show it, when it next draws.
+pub fn scroll_to_node(plugin: &str, id: String, cx: &mut App) {
+    cx.default_global::<NodeReveals>().0.set(plugin, id, Some(()));
+    cx.refresh_windows();
+}
+
+/// What scrolls the nodes being built: the list whose row they're in, or
+/// the scrolling box around them.
+#[derive(Clone)]
+enum Scroller {
+    List(ListState),
+    Box(ScrollHandle),
+}
+
+impl Scroller {
+    /// Scroll the least it takes to show `node` (window coordinates, as
+    /// laid out in the last frame): its top, if it's taller than the box.
+    fn reveal(&self, node: Bounds<Pixels>) {
+        let viewport = match self {
+            Scroller::List(state) => state.viewport_bounds(),
+            Scroller::Box(handle) => handle.bounds(),
+        };
+        let Some(delta) = reveal_delta(node, viewport) else { return };
+        match self {
+            Scroller::List(state) => state.scroll_by(delta),
+            Scroller::Box(handle) => {
+                // Offsets are negative: further down is more negative.
+                let offset = handle.offset();
+                let y = (offset.y - delta).clamp(-handle.max_offset().y, px(0.));
+                handle.set_offset(point(offset.x, y));
+            }
+        }
+    }
+}
+
+/// How far to scroll down (up, if negative) so `node` shows in `viewport`,
+/// moving the least: none if it shows already. A node taller than the
+/// viewport shows from its top.
+fn reveal_delta(node: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Option<Pixels> {
+    if node.top() < viewport.top() || node.size.height > viewport.size.height {
+        Some(node.top() - viewport.top())
+    } else if node.bottom() > viewport.bottom() {
+        Some(node.bottom() - viewport.bottom())
+    } else {
+        None
+    }
+}
+
 /// `webview-show` requests: the page shown over a node.
 #[derive(Default)]
 struct Webviews(ByNode<u32>);
@@ -303,6 +358,8 @@ pub struct PluginView {
     backdrops: std::collections::HashSet<String>,
     selection: SharedSelection,
     focus_handle: FocusHandle,
+    /// While building: what scrolls the node being built (`scroll-to-node`).
+    scroller: Option<Scroller>,
     _observe: Subscription,
 }
 
@@ -380,6 +437,7 @@ impl PluginView {
             focused_slider: None,
             hover_groups: HashMap::new(),
             backdrops: Default::default(),
+            scroller: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
             _observe: cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
@@ -540,6 +598,14 @@ impl PluginView {
         }
 
         let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
+        // A scrolling box scrolls what's built inside it.
+        let own = node.id.as_ref().and_then(|id| self.scrolls.get(id)).map(|s| Scroller::Box(s.handle.clone()));
+        let outer = match own {
+            Some(own) if node.style.iter().any(|s| matches!(s, t::Style::ScrollY)) => {
+                Some(self.scroller.replace(own))
+            }
+            _ => None,
+        };
         match &node.kind {
             // A slider draws its own insides (`handlers`).
             t::NodeKind::Container if self.slider_of(node, cx).is_some() => {}
@@ -659,6 +725,9 @@ impl PluginView {
             }
             t::NodeKind::Icon(_) | t::NodeKind::Overlay(_) => unreachable!(),
         }
+        if let Some(outer) = outer {
+            self.scroller = outer;
+        }
         if let Some(highlight) = self.drop_highlight(node, cx) {
             el = el.child(highlight);
         }
@@ -728,6 +797,7 @@ impl PluginView {
         if let Some(id) = &node.id {
             el = self.backdrop(el, id, cx);
             el = self.webview(el, id, cx);
+            el = self.reveal(el, node, id, cx);
         }
         for style in styles {
             match style {
@@ -1085,6 +1155,28 @@ impl PluginView {
     #[cfg(not(target_os = "macos"))]
     fn backdrop(&mut self, el: Stateful<Div>, _id: &str, _cx: &mut Context<Self>) -> Stateful<Div> {
         el
+    }
+
+    /// A node `scroll-to-node` asked to show: once it's laid out, whatever
+    /// scrolls it moves to show it (after the frame, as the list's own
+    /// layout is going on now).
+    fn reveal(&self, el: Stateful<Div>, node: &t::Node, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(scroller) = self.scroller.clone() else { return el };
+        if cx.default_global::<NodeReveals>().0.take(&self.plugin, id).is_none() {
+            return el;
+        }
+        let measure = canvas(
+            move |bounds, _, cx| {
+                cx.defer(move |cx| {
+                    scroller.reveal(bounds);
+                    cx.refresh_windows();
+                });
+            },
+            |_, (), _, _| {},
+        );
+        // The measure fills the node; an absolute node is its own anchor already.
+        let el = if node.style.iter().any(|s| matches!(s, t::Style::Absolute)) { el } else { el.relative() };
+        el.child(measure.absolute().top_0().left_0().size_full())
     }
 
     /// The page the plugin showed over node `id` (`webview-show`), put there
@@ -1642,7 +1734,11 @@ impl PluginView {
             }
         };
         let mut sel = SelCtx::new(self.selection.clone(), base + row + 1);
-        self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
+        let list = self.lists.get(list_id).map(|entry| Scroller::List(entry.state.clone()));
+        let outer = std::mem::replace(&mut self.scroller, list);
+        let row = self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx);
+        self.scroller = outer;
+        row
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -2409,6 +2505,20 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), gpui::size(px(w), px(h)))
+    }
+
+    #[test]
+    fn revealing_a_node_scrolls_the_least_it_takes() {
+        let viewport = rect(0., 100., 400., 500.);
+        // Already in view: no scrolling.
+        assert_eq!(reveal_delta(rect(0., 200., 400., 50.), viewport), None);
+        // Above: up until its top is at the top.
+        assert_eq!(reveal_delta(rect(0., 40., 400., 50.), viewport), Some(px(-60.)));
+        // Below: down until its bottom is at the bottom.
+        assert_eq!(reveal_delta(rect(0., 580., 400., 50.), viewport), Some(px(30.)));
+        // Taller than the viewport: its top, from either side.
+        assert_eq!(reveal_delta(rect(0., 300., 400., 900.), viewport), Some(px(200.)));
+        assert_eq!(reveal_delta(rect(0., -50., 400., 900.), viewport), Some(px(-150.)));
     }
 
     #[test]

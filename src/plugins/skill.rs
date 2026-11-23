@@ -384,7 +384,9 @@ Read these before writing code:
   Tailwind-like styles. Theme tokens and icon names are listed at the top.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
-  palette and the tiling picker do this).
+  palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an
+  option in a long card) needs `host::scroll_to_node(node_id)` instead: give the highlighted
+  element an `id` (the conversation's question cards do this).
 - Make panels keyboard-first: everything the mouse does should have a key. A view that
   has the keyboard itself (clicked outside an input, or `host::focus_view_itself(view.id)`,
   e.g. after opening something to read) scrolls its biggest `scroll_y()` box with the

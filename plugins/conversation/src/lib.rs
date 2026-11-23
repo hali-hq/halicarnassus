@@ -343,7 +343,7 @@ impl Plugin for Conversation {
             HostEvent::FocusChanged(_) | HostEvent::ThreadStatusChanged(_) => self.sync_keyboard(),
             HostEvent::ThreadInput(input) if input.question => {
                 if input.pending {
-                    self.take_keyboard(&input.thread);
+                    self.take_keyboard(&input.thread, input.item);
                 }
                 self.sync_keyboard();
             }
@@ -676,12 +676,15 @@ impl Conversation {
         None
     }
 
-    /// Claude asked a question in `thread`: if the user is in its
+    /// Claude asked question `item` in `thread`: if the user is in its
     /// conversation (typing in the composer, say), the card takes the
-    /// keyboard so it can be answered without the mouse.
-    fn take_keyboard(&self, thread: &str) {
+    /// keyboard so it can be answered without the mouse, and shows where
+    /// its highlight is (a tall card's first question may be out of view).
+    fn take_keyboard(&self, thread: &str, item: u64) {
         if let Some(view) = self.view_with_keyboard(thread) {
             host::focus_view_itself(view);
+            let slot = format!("{thread}|{item}");
+            reveal_option(&slot, self.drafts.get(&slot).map_or((0, 0), |d| (d.at_q, d.at_o)));
         }
     }
 
@@ -730,6 +733,12 @@ impl Conversation {
         let draft = self.draft_mut(&slot, questions.len());
         (draft.at_q, draft.at_o) = to;
         self.bump(&slot);
+        // The last option brings Submit into view too.
+        if to == (questions.len() - 1, count(questions.len() - 1) - 1) {
+            host::scroll_to_node(&buttons_node_id(&slot));
+        } else {
+            reveal_option(&slot, to);
+        }
     }
 
     /// Choose option `oi` of question `qi` (toggle it, if it takes several).
@@ -743,6 +752,7 @@ impl Conversation {
                 (draft.at_q, draft.at_o) = (qi + 1, 0);
             }
             self.bump(&slot);
+            reveal_option(&slot, (qi + 1, 0));
         }
     }
 
@@ -821,6 +831,7 @@ impl Conversation {
             // The question gets the card's full width so long ones wrap
             // (in a wrapping row, text keeps its one-line width and overflows).
             let mut block = div()
+                .id(question_node_id(&slot, qi))
                 .flex_col()
                 .gap(6.)
                 .when(!q.header.is_empty() || q.multi, |d| {
@@ -856,7 +867,7 @@ impl Conversation {
                 let digit = keyboard.then(|| self.key_hint(&format!("q-{}", oi + 1))).flatten();
                 block = block.child(
                     div()
-                        .id(format!("q-{slot}-{qi}-{oi}"))
+                        .id(option_node_id(&slot, qi, oi))
                         .flex_row()
                         .items_start()
                         .gap(8.)
@@ -910,6 +921,7 @@ impl Conversation {
         let ready = self.answers(&slot, &questions).is_some();
         card.child(
             div()
+                .id(buttons_node_id(&slot))
                 .flex_row()
                 .justify_end()
                 .gap(8.)
@@ -2144,6 +2156,27 @@ fn pending_question(thread: &str) -> Option<u64> {
             Some(Item::Tool(tool)) if tool.name == "AskUserQuestion" && tool.permission == PermissionState::Pending
         )
     })
+}
+
+/// Node ids of a question card's questions and options (`scroll-to-node`).
+fn question_node_id(slot: &str, qi: usize) -> String {
+    format!("q-{slot}-{qi}")
+}
+
+fn option_node_id(slot: &str, qi: usize, oi: usize) -> String {
+    format!("q-{slot}-{qi}-{oi}")
+}
+
+/// The card's Skip and Submit row.
+fn buttons_node_id(slot: &str) -> String {
+    format!("q-{slot}-buttons")
+}
+
+/// Scroll the transcript to show the highlighted option: the whole question
+/// from its top when it's the first option, so the question shows too.
+fn reveal_option(slot: &str, (qi, oi): (usize, usize)) {
+    let node = if oi == 0 { question_node_id(slot, qi) } else { option_node_id(slot, qi, oi) };
+    host::scroll_to_node(&node);
 }
 
 fn other_input_id(slot: &str, qi: usize) -> String {

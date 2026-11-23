@@ -149,6 +149,8 @@ pub enum Effect {
     FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
+    /// `scroll-to-node`: the node id.
+    ScrollToNode(String),
     /// `backdrop-blur`: (node id, the glass, or none to stop).
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.

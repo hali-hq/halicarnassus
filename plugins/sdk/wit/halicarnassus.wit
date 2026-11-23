@@ -2144,6 +2144,11 @@ interface host {
     /// lists navigated with the keyboard: call it when the highlight moves.
     /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
     scroll-to-child: func(id: string, child: u32);
+    /// Scroll the `list` row or `scroll-y` box your node `id` is in the
+    /// least it takes to show that node, when it next draws (its top, if
+    /// it's taller than the box). For a highlight moving inside one tall row
+    /// of a list, which `scroll-to-child` can only show as a whole.
+    scroll-to-node: func(id: string);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything
     /// drawn inside the node is blurred too, except the `cutout`. The glass
