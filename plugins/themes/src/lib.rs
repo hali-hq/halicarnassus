@@ -46,9 +46,9 @@ const THEMES: &[Theme] = &[
     Theme {
         id: "light",
         name: "Light",
-        description: "White and light zinc, with darker accents for contrast",
+        description: "Warm parchment and cream, easy on the eyes, with darker accents",
         tokens: LIGHT,
-        preview: [0xffffffff, 0xf6f6f7ff, 0xf4f4f5ff, 0xe4e4e7ff, 0x18181bff, 0x52525bff, 0x8b6b3dff],
+        preview: [0xf6f1e4ff, 0xede6d6ff, 0xebe4d3ff, 0xdbd2bdff, 0x2e2a22ff, 0x5f584bff, 0x8b6b3dff],
     },
     Theme {
         id: "oled",
@@ -92,18 +92,18 @@ const GLASS: &[(&str, u32)] = &[
 ];
 
 const LIGHT: &[(&str, u32)] = &[
-    ("app-bg", 0xffffffff),
-    ("sidebar-bg", 0xf6f6f7ff),
-    ("surface", 0xf4f4f5ff),
-    ("surface-raised", 0xefeff1ff),
-    ("surface-hover", 0xe7e7eaff),
-    ("code-bg", 0xf8f8f9ff),
-    ("user-bubble", 0xf0f0f2ff),
-    ("border", 0xe4e4e7ff),
-    ("border-strong", 0xd4d4d8ff),
-    ("text", 0x18181bff),
-    ("text-muted", 0x52525bff),
-    ("text-faint", 0x8b8b94ff),
+    ("app-bg", 0xf6f1e4ff),
+    ("sidebar-bg", 0xede6d6ff),
+    ("surface", 0xebe4d3ff),
+    ("surface-raised", 0xe6deccff),
+    ("surface-hover", 0xdfd6c2ff),
+    ("code-bg", 0xf1ebddff),
+    ("user-bubble", 0xeae2d0ff),
+    ("border", 0xdbd2bdff),
+    ("border-strong", 0xcbc0a8ff),
+    ("text", 0x2e2a22ff),
+    ("text-muted", 0x5f584bff),
+    ("text-faint", 0x8f8676ff),
     ("accent", 0x8b6b3dff),
     ("accent-hover", 0x765a32ff),
     ("accent-soft", 0x8b6b3d24),
@@ -124,8 +124,8 @@ const LIGHT: &[(&str, u32)] = &[
     ("series-8", 0x64748bff),
     ("diff-add-bg", 0x16a34a1c),
     ("diff-del-bg", 0xdc26261c),
-    // Code: dark enough to read on white.
-    ("syntax-comment", 0x8b8b94ff),
+    // Code: dark enough to read on cream.
+    ("syntax-comment", 0x8f8676ff),
     ("syntax-keyword", 0x7c3aedff),
     ("syntax-operator", 0x0369a1ff),
     ("syntax-string", 0x2e7d32ff),
@@ -136,23 +136,23 @@ const LIGHT: &[(&str, u32)] = &[
     ("syntax-tag", 0xbe123cff),
     ("syntax-attribute", 0xa16207ff),
     ("syntax-variable", 0x9a3412ff),
-    // Terminal: dark enough to read on white; "white" is a mid grey.
-    ("ansi-0", 0x27272aff),
+    // Terminal: dark enough to read on cream; "white" is a mid warm grey.
+    ("ansi-0", 0x2e2a22ff),
     ("ansi-1", 0xc62828ff),
     ("ansi-2", 0x2e7d32ff),
     ("ansi-3", 0x9a6700ff),
     ("ansi-4", 0x1d5fd0ff),
     ("ansi-5", 0x8e3fc4ff),
     ("ansi-6", 0x0f7b8aff),
-    ("ansi-7", 0x71717aff),
-    ("ansi-8", 0x52525bff),
+    ("ansi-7", 0x7d7566ff),
+    ("ansi-8", 0x5f584bff),
     ("ansi-9", 0xe0453aff),
     ("ansi-10", 0x3d9a46ff),
     ("ansi-11", 0xb7791fff),
     ("ansi-12", 0x3b82f6ff),
     ("ansi-13", 0xa855f7ff),
     ("ansi-14", 0x0891b2ff),
-    ("ansi-15", 0x3f3f46ff),
+    ("ansi-15", 0x48423aff),
 ];
 
 const OLED: &[(&str, u32)] = &[
