@@ -67,7 +67,7 @@ and watch the window update while you keep working.
   closes it again); in a text field, ⌘Z undoes typing first.
   A pane can hold **tabs** (⌘T, ⌃Tab to cycle, ⌘W closes one), each with its own history;
   drop something on the tab strip to open it in a new tab.
-  **Workspaces** (⌘⇧T) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
+  **Workspaces** (⌘⇧T, ⌘⇧W closes one) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
   one can be tagged with a project. Each shows the sidebar or not (⌘B hides it in that one
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
@@ -260,7 +260,7 @@ included) in `target/release/`:
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
-`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T` new workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
+`⌘⇧E` files · `⌘Z` reopen a closed pane · `⌘⇧T`/`⌘⇧W` new/close workspace · `⌘N` new thread · `⌘O` open folder · `⌘L` composer · `Esc` interrupt · `⌘⌥R` reload all plugins.
 Change any of them, the composer's send/queue/newline keys included, in **Settings →
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.
