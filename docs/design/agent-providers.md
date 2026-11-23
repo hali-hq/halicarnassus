@@ -18,6 +18,9 @@ Threads run more than Claude Code: OpenAI's Codex, Google's Antigravity and Gemi
 - **Other providers get the `hal` MCP tool.** For now the halicarnassus skills stay Claude-only.
 - **Provider plugins are built in.** If a CLI is missing or logged out, its models don't show,
   and Settings says why.
+- **Other providers are off until the user turns them on** (decided 2026-11-23). Each has a tab
+  in Settings › Providers with an Off/On choice. While off it runs nothing and offers no models.
+  Threads already on it keep working, since a thread can't change provider.
 
 ## What moves and what stays
 
