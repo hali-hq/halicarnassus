@@ -1,7 +1,9 @@
 //! Workspaces: the window's tabs. Each holds its own tiling tree; switching
-//! tabs swaps the whole layout, like tmux windows. The sidebar is shared:
-//! every tree has it (or not) at the same width, and it's mounted in one slot
-//! whichever tree is drawn (see `tiling::slot_of`).
+//! tabs swaps the whole layout, like tmux windows. Each tree shows the
+//! sidebar or not (⌘B hides it in that workspace only); where it's shown it
+//! keeps the width it had last, and it's mounted in one slot whichever tree
+//! is drawn (see `tiling::slot_of`). A new workspace starts like the one it
+//! was made from.
 //!
 //! Workspaces are free-form: you make and name them. One can be tagged with a
 //! project, which names its tab and is where new threads its panes start go.
@@ -108,8 +110,7 @@ impl Workspaces {
         (0..self.list.len()).find(|&ix| ix != self.active && self.list[ix].tiling.shows(reference))
     }
 
-    /// Go to workspace `ix`: the sidebar comes along as it is, and the
-    /// keyboard goes to its focused pane. Returns whether it changed.
+    /// Go to workspace `ix`: the keyboard goes to its focused pane. Returns whether it changed.
     pub fn switch(&mut self, ix: usize) -> bool {
         if !self.go(ix) {
             return false;
@@ -147,7 +148,8 @@ impl Workspaces {
         true
     }
 
-    /// Make workspace `ix` the one on screen, bringing the sidebar along.
+    /// Make workspace `ix` the one on screen. Its sidebar stays shown or
+    /// hidden as it was there; shown in both, it takes the width it had here.
     fn go(&mut self, ix: usize) -> bool {
         if ix == self.active || ix >= self.list.len() {
             return false;
@@ -156,7 +158,9 @@ impl Workspaces {
         self.tiling_mut().settle();
         self.menu = None;
         self.active = ix;
-        self.tiling_mut().match_sidebar(sidebar);
+        if sidebar.is_some() && self.tiling().sidebar_width().is_some() {
+            self.tiling_mut().match_sidebar(sidebar);
+        }
         true
     }
 
@@ -173,11 +177,17 @@ impl Workspaces {
     /// ⌘⇧T: a new workspace after this one, with one empty pane asking what
     /// to show.
     pub fn add(&mut self) {
+        self.insert_new();
+        self.switch(self.active + 1);
+    }
+
+    /// A new workspace right after the active one, like it: the sidebar
+    /// shown or not, at its width.
+    fn insert_new(&mut self) {
         let id = self.free_id();
-        let tiling = Tiling::for_workspace(id * SPAN, None);
+        let tiling = Tiling::for_workspace(id * SPAN, self.tiling().sidebar_width());
         self.list
             .insert(self.active + 1, Workspace::new(id, tiling));
-        self.switch(self.active + 1);
     }
 
     /// Close workspace `ix` (never the last one). What its panes showed goes
@@ -939,19 +949,47 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_comes_along() {
+    fn each_workspace_shows_the_sidebar_or_not() {
         let mut w = three();
         let width = w.list[0].tiling.sidebar_width();
         assert!(width.is_some());
         assert_eq!(w.list[1].tiling.sidebar_width(), None);
+        // Hidden there, it stays hidden.
         w.go(1);
-        assert_eq!(w.tiling().sidebar_width(), width);
-        // Hidden here, hidden there.
-        w.tiling_mut().match_sidebar(None);
-        w.go(2);
         assert_eq!(w.tiling().sidebar_width(), None);
+        // Hidden here (⌘B), it stays shown in the others.
+        w.go(0);
+        w.tiling_mut().toggle_sidebar();
+        assert_eq!(w.tiling().sidebar_width(), None);
+        w.go(2);
+        w.tiling_mut().toggle_sidebar();
+        assert!(w.tiling().sidebar_width().is_some());
         w.go(0);
         assert_eq!(w.tiling().sidebar_width(), None);
+        w.go(2);
+        assert!(w.tiling().sidebar_width().is_some());
+    }
+
+    #[test]
+    fn a_shown_sidebar_keeps_its_width_across_workspaces() {
+        let mut w = three();
+        w.go(1);
+        w.tiling_mut().toggle_sidebar();
+        w.go(0);
+        w.tiling_mut().match_sidebar(Some(0.3));
+        w.go(1);
+        assert!((w.tiling().sidebar_width().unwrap() - 0.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_new_workspace_starts_like_the_one_it_came_from() {
+        let mut w = three();
+        w.insert_new();
+        assert_eq!(w.list[1].tiling.sidebar_width(), w.tiling().sidebar_width());
+        w.go(1);
+        w.tiling_mut().toggle_sidebar();
+        w.insert_new();
+        assert_eq!(w.list[2].tiling.sidebar_width(), None);
     }
 
     #[test]

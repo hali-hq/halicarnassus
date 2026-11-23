@@ -68,8 +68,8 @@ and watch the window update while you keep working.
   A pane can hold **tabs** (⌘T, ⌃Tab to cycle, ⌘W closes one), each with its own history;
   drop something on the tab strip to open it in a new tab.
   **Workspaces** (⌘⇧T) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
-  one can be tagged with a project. The sidebar is shared; clicking a thread another
-  workspace shows goes there, ⌥-click opens it here.
+  one can be tagged with a project. Each shows the sidebar or not (⌘B hides it in that one
+  only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
   A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
