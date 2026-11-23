@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795397238,
+  "description": "Fails now and then in a full `cargo test --bin halicarnassus` and passes alone: `assert!(app.footprint_peak >= app.footprint)` at `src/usage.rs:467`. The peak and the footprint are read at different moments, so memory that other tests allocate in between can make the footprint larger than the peak read before it. Read them in an order (or with a margin) that can't race. Seen while merging T-cfa9.",
+  "id": "T-ho1w",
+  "labels": [
+    "tests"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Flaky host test: usage::tests::the_app_measures_itself",
+  "updated": 1795397238
+}
