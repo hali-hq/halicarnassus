@@ -1211,9 +1211,9 @@ impl Thread {
     /// there, and Claude Code finds its transcript by id wherever it was
     /// written, carries on writing to it and tells Claude where it is now.
     /// A worktree it was to start in goes with it, if `to` is in a git
-    /// repository too.
-    pub fn move_to_folder(&mut self, to: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
-        self.can_move_to(&to)?;
+    /// repository too. Only after [`Thread::can_move_to`] says it can (see
+    /// `AppState::move_thread_to_folder`, which moves its subthreads too).
+    pub fn move_to_folder(&mut self, to: PathBuf, cx: &mut Context<Self>) {
         if self.session.is_some() {
             self.end_process();
         }
@@ -1221,7 +1221,7 @@ impl Thread {
         if self.session_id.is_some() {
             // Where its transcript ends, from an earlier move if the session
             // hasn't run since.
-            let last = self.work_dir.take().unwrap_or(from.clone());
+            let last = self.work_dir.take().unwrap_or_else(|| from.clone());
             self.moved_from = Some(self.moved_from.take().unwrap_or(last));
         }
         self.work_dir = None;
@@ -1245,7 +1245,6 @@ impl Thread {
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
-        Ok(())
     }
 
     /// Before its first message, have the thread work in a new git worktree
@@ -2663,8 +2662,6 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
     Ok(content)
 }
 
-/// The checkout a Claude Code worktree `name` of `main` will be, before
-/// it's there (see [`Thread::claude_worktree`]).
 /// Where a thread that moved (`moved_from`: see [`Thread::move_to_folder`])
 /// works, given `dir`, the folder its transcript ends in: still the old
 /// folder means `cwd`, since the session hasn't run since. Anything else is
@@ -2680,6 +2677,8 @@ fn settle_moved(moved_from: &mut Option<PathBuf>, cwd: &Path, dir: PathBuf) -> P
     }
 }
 
+/// The checkout a Claude Code worktree `name` of `main` will be, before
+/// it's there (see [`Thread::claude_worktree`]).
 fn claude_worktree_checkout(main: PathBuf, name: &str) -> git::Checkout {
     git::Checkout {
         root: git::worktree_path(&main, name),

@@ -179,7 +179,10 @@ impl Tiling {
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
+                // Island panes tell what they show, so it can frame its
+                // insides to match (the conversation's drawer, a card).
+                let props = if cx.islands { ISLAND_PROPS } else { "{}" };
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())));
@@ -396,7 +399,7 @@ impl Tiling {
             .when(top, |d| d.window_drag())
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
-            // everything in it (the session details button…) jumped about.
+            // everything in it (the drawer's button…) jumped about.
             .child(first_line(self.tools(pane, cx)));
         // A click anywhere else on the header focuses the pane (a
         // conversation's header is a view in the pane, so the host already
