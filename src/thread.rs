@@ -19,12 +19,11 @@ use crate::{
     attachments::{self, Attachment},
     background::Tasks,
     git,
-    claude::{
-        CONTEXT_USAGE_REQUEST, config_dir, ClaudeEvent, ClaudeSession, ContextUsage, ModelInfo, PermissionMode,
-        PermissionRequest, SessionConfig, SessionHandoff,
-        protocol::{self, BlockKind, ContentBlock, Delta, TurnResult},
-        session,
+    agent::{
+        AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
+        ModelInfo, PermissionMode, PermissionRequest, StartConfig, TurnResult, protocol,
     },
+    claude::{SessionHandoff, config_dir, session},
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
 };
@@ -414,6 +413,9 @@ pub struct Thread {
     /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
     /// `cwd` is still the folder it was in.
     worktree_naming: Option<PathBuf>,
+    /// The agent provider running it; `None`: Claude Code (`agent::CLAUDE`).
+    /// Fixed once it has a session.
+    pub provider: Option<String>,
     /// Selected model alias; `None` means the CLI default.
     pub model: Option<String>,
     /// Selected effort level; `None` means the CLI default.
@@ -472,7 +474,7 @@ pub struct Thread {
     /// Changed since last saved to disk.
     persist_dirty: bool,
 
-    session: Option<ClaudeSession>,
+    session: Option<AgentSession>,
     /// Bumped on every spawn so events from a dead process are ignored.
     generation: u64,
     /// Cumulative cost reported by the current process (resets on respawn).
@@ -539,7 +541,7 @@ pub enum StreamedKind {
 impl Thread {
     /// The process id of its live Claude session, if it has one.
     pub fn session_pid(&self) -> Option<i32> {
-        self.session.as_ref().map(ClaudeSession::pid)
+        self.session.as_ref().map(AgentSession::pid)
     }
 
     pub fn new(
@@ -558,6 +560,7 @@ impl Thread {
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
+            provider: None,
             model,
             effort,
             mode,
@@ -621,6 +624,7 @@ impl Thread {
             .map(|before| std::mem::replace(&mut snapshot.cwd, before));
         let mut thread = Thread::new(snapshot.cwd, snapshot.model, snapshot.effort, snapshot.mode);
         thread.id = snapshot.id;
+        thread.provider = snapshot.provider;
         thread.title = snapshot.title.map(Into::into);
         thread.session_id = snapshot.session_id;
         thread.total_cost = snapshot.total_cost;
@@ -692,6 +696,7 @@ impl Thread {
             id: &self.id,
             title: self.title.as_deref(),
             cwd: &self.cwd,
+            provider: self.provider.as_deref(),
             model: self.model.as_deref(),
             effort: self.effort.as_deref(),
             mode: self.mode,
@@ -971,7 +976,7 @@ impl Thread {
         let result = self
             .session
             .as_ref()
-            .map(|s| s.send_user_content(content))
+            .map(|s| s.send(AgentCommand::Send { content }))
             .unwrap_or(Ok(()));
         match result {
             Ok(()) => {
@@ -1000,7 +1005,7 @@ impl Thread {
             return self.queue_with(text, attachments, envelope, cx);
         };
         let written = message_content(&wire_text(&text, &envelope), &attachments)
-            .and_then(|content| session.send_user_content(content).map_err(|err| format!("{err:#}")));
+            .and_then(|content| session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}")));
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
             cx.notify();
@@ -1277,7 +1282,7 @@ impl Thread {
 
     /// The process echoes user messages as it reads them.
     fn echoes(&self) -> bool {
-        self.session.as_ref().is_some_and(ClaudeSession::replays_user_messages)
+        self.session.as_ref().is_some_and(AgentSession::replays_user_messages)
     }
 
     /// Move a steered message from the outbox into the transcript.
@@ -1309,7 +1314,7 @@ impl Thread {
         // Withdraw any prompt the user hasn't answered; the CLI cancels it too.
         self.resolve_pending_permissions(false);
         if let Some(session) = &self.session
-            && let Err(err) = session.interrupt()
+            && let Err(err) = session.send(AgentCommand::Interrupt)
         {
             self.notice(format!("Interrupt failed: {err:#}"), true);
         }
@@ -1323,7 +1328,7 @@ impl Thread {
             return;
         }
         let Some(session) = &self.session else { return };
-        if let Err(err) = session.stop_task(task_id) {
+        if let Err(err) = session.send(AgentCommand::StopTask { task_id: task_id.to_owned() }) {
             self.notice(format!("Couldn't stop the task: {err:#}"), true);
             cx.notify();
         }
@@ -1337,7 +1342,7 @@ impl Thread {
         self.persist_dirty = true;
         if let Some(session) = &self.session {
             let value = self.model.as_deref().unwrap_or("default");
-            if let Err(err) = session.set_model(value) {
+            if let Err(err) = session.send(AgentCommand::SetModel { model: value.to_owned() }) {
                 self.notice(format!("Couldn't switch model: {err:#}"), true);
             }
         }
@@ -1374,7 +1379,7 @@ impl Thread {
         self.effort = effort;
         self.persist_dirty = true;
         if let Some(session) = &self.session
-            && let Err(err) = session.set_effort(self.effort.as_deref())
+            && let Err(err) = session.send(AgentCommand::SetEffort { effort: self.effort.clone() })
         {
             self.notice(format!("Couldn't change effort: {err:#}"), true);
         }
@@ -1392,7 +1397,7 @@ impl Thread {
         self.mode = mode;
         self.persist_dirty = true;
         if let Some(session) = &self.session
-            && let Err(err) = session.set_permission_mode(mode)
+            && let Err(err) = session.send(AgentCommand::SetMode { mode })
         {
             self.notice(format!("Couldn't switch permission mode: {err:#}"), true);
         }
@@ -1420,8 +1425,10 @@ impl Thread {
             return;
         };
         let result = match &self.session {
-            Some(session) if allow => session.allow(&request, remember),
-            Some(session) => session.deny(&request),
+            Some(session) if allow => {
+                session.send(AgentCommand::Allow { request: request.clone(), input: None, remember })
+            }
+            Some(session) => session.send(AgentCommand::Deny { request: request.clone() }),
             None => Ok(()),
         };
         tool.permission = Some(if allow {
@@ -1435,7 +1442,7 @@ impl Thread {
             self.mode = next;
             self.persist_dirty = true;
             if let Some(session) = &self.session {
-                let _ = session.set_permission_mode(next);
+                let _ = session.send(AgentCommand::SetMode { mode: next });
             }
             cx.emit(ThreadEvent::MetadataChanged);
         }
@@ -1476,7 +1483,7 @@ impl Thread {
             );
         }
         let result = match &self.session {
-            Some(session) => session.allow_with_input(&request, &input),
+            Some(session) => session.send(AgentCommand::Allow { request, input: Some(input), remember: false }),
             None => Ok(()),
         };
         tool.permission = Some(PermissionState::Allowed);
@@ -1548,7 +1555,8 @@ impl Thread {
                 ),
             }
         }
-        let config = SessionConfig {
+        let config = StartConfig {
+            provider: self.provider.clone(),
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -1568,23 +1576,15 @@ impl Thread {
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
-            plugin_dirs: crate::plugins::skill::plugin_dir()
-                .exists()
-                .then(crate::plugins::skill::plugin_dir)
-                .into_iter()
-                .collect(),
-            // The app's own `hal` commands that are safe to run unasked.
-            settings: Some(crate::plugins::skill::session_settings(&self.rules)),
-            // The `hal` tool, for this thread.
-            mcp_config: Some(crate::plugins::skill::mcp_config(&self.id)),
             env: {
                 let mut env = crate::instance::env();
                 // So `hal call` can tell plugins which thread is calling.
                 env.push(("HAL_THREAD".into(), self.id.clone()));
                 env
             },
+            hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
         };
-        let (session, events) = ClaudeSession::spawn(&config)?;
+        let (session, events) = AgentSession::start(&config)?;
         self.process_cost = 0.;
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
@@ -1600,8 +1600,8 @@ impl Thread {
     /// Take on a running process and handle its events.
     fn listen(
         &mut self,
-        session: ClaudeSession,
-        mut events: futures::channel::mpsc::UnboundedReceiver<ClaudeEvent>,
+        session: AgentSession,
+        mut events: futures::channel::mpsc::UnboundedReceiver<AgentEvent>,
         cx: &mut Context<Self>,
     ) {
         self.generation += 1;
@@ -1644,7 +1644,7 @@ impl Thread {
 
     /// Paused, with every event read so far handled (or no process).
     pub fn is_quiet(&self) -> bool {
-        self.session.as_ref().is_none_or(ClaudeSession::is_quiet)
+        self.session.as_ref().is_none_or(AgentSession::is_quiet)
     }
 
     /// The handoff didn't happen: carry on.
@@ -1692,7 +1692,7 @@ impl Thread {
     /// Take over the process and mid-turn state an earlier build handed over.
     /// `self` must come from [`Thread::from_snapshot_as_is`].
     pub fn adopt(&mut self, handoff: ThreadHandoff, cx: &mut Context<Self>) {
-        let (session, events) = ClaudeSession::adopt(&handoff.session);
+        let (session, events) = AgentSession::adopt(&handoff.session);
         self.process_cost = handoff.process_cost;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
@@ -1772,7 +1772,7 @@ impl Thread {
             self.context_poll.stale = true;
             return;
         }
-        if session.request_context_usage().is_ok() {
+        if session.send(AgentCommand::ContextUsage).is_ok() {
             self.context_poll.in_flight = Some(Instant::now());
         }
     }
@@ -1798,12 +1798,12 @@ impl Thread {
         cx.emit(ThreadEvent::MetadataChanged);
     }
 
-    fn handle_event(&mut self, generation: u64, event: ClaudeEvent, cx: &mut Context<Self>) {
+    fn handle_event(&mut self, generation: u64, event: AgentEvent, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
         }
         match event {
-            ClaudeEvent::Initialized {
+            AgentEvent::Initialized {
                 models,
                 commands,
                 version,
@@ -1814,12 +1814,12 @@ impl Thread {
             }
             // One the CLI did on its own, near the context limit, has no
             // message of ours to go with.
-            ClaudeEvent::Compacted { trigger, .. } if trigger.as_deref() == Some("auto") => {}
-            ClaudeEvent::Compacted { pre_tokens, post_tokens, .. } => {
+            AgentEvent::Compacted { trigger, .. } if trigger.as_deref() == Some("auto") => {}
+            AgentEvent::Compacted { pre_tokens, post_tokens, .. } => {
                 self.compacted(pre_tokens, post_tokens);
                 cx.notify();
             }
-            ClaudeEvent::SystemInit {
+            AgentEvent::SessionInfo {
                 session_id,
                 cwd,
                 model,
@@ -1838,15 +1838,15 @@ impl Thread {
                 }
                 self.session_id = Some(session_id);
                 self.resolved_model = model;
-                // The CLI is the source of truth (e.g. it leaves plan mode itself).
-                if let Some(mode) = permission_mode.as_deref().and_then(PermissionMode::from_cli)
+                // The agent is the source of truth (e.g. it leaves plan mode itself).
+                if let Some(mode) = permission_mode
                     && mode != self.mode
                 {
                     self.mode = mode;
                     cx.emit(ThreadEvent::MetadataChanged);
                 }
             }
-            ClaudeEvent::MessageStart { message_id } => {
+            AgentEvent::MessageStart { message_id } => {
                 self.current_message = message_id;
                 self.block_items.clear();
                 self.request_started = Some(store::now_unix());
@@ -1857,12 +1857,12 @@ impl Thread {
                     self.set_running(true, cx);
                 }
             }
-            ClaudeEvent::UserEcho { text } => self.user_echo(&text, cx),
-            ClaudeEvent::PeerMessage(peer) => self.peer_message(&peer, cx),
-            ClaudeEvent::BlockStart { index, kind } => self.block_start(index, kind),
-            ClaudeEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
-            ClaudeEvent::BlockStop { index } => self.block_stop(index),
-            ClaudeEvent::Assistant {
+            AgentEvent::UserEcho { text } => self.user_echo(&text, cx),
+            AgentEvent::PeerMessage(peer) => self.peer_message(&peer, cx),
+            AgentEvent::BlockStart { index, kind } => self.block_start(index, kind),
+            AgentEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
+            AgentEvent::BlockStop { index } => self.block_stop(index),
+            AgentEvent::Assistant {
                 message_id,
                 parent_tool_use_id,
                 blocks,
@@ -1885,7 +1885,7 @@ impl Thread {
                     }
                 }
             },
-            ClaudeEvent::ToolResults {
+            AgentEvent::ToolResults {
                 parent_tool_use_id: None,
                 results,
             } => {
@@ -1914,15 +1914,15 @@ impl Thread {
                     self.persist_dirty = true;
                 }
             }
-            ClaudeEvent::ToolResults {
+            AgentEvent::ToolResults {
                 parent_tool_use_id: Some(parent),
                 results,
             } => self.subagent_results(&parent, results),
-            ClaudeEvent::PermissionRequest(request) => {
+            AgentEvent::PermissionRequest(request) => {
                 self.permission_request(request);
                 cx.emit(ThreadEvent::MetadataChanged);
             }
-            ClaudeEvent::ControlCancelled { request_id } => {
+            AgentEvent::PermissionWithdrawn { request_id } => {
                 for ix in 0..self.items.len() {
                     if let ItemKind::Tool(tool) = &mut self.items[ix].kind
                         && matches!(&tool.permission, Some(PermissionState::Pending(r)) if r.request_id == request_id)
@@ -1932,16 +1932,15 @@ impl Thread {
                     }
                 }
             }
-            ClaudeEvent::ControlError { request_id, error } => {
-                if request_id.starts_with(CONTEXT_USAGE_REQUEST) {
-                    // Older CLIs don't support it: just go without the meter.
-                    self.context_poll.in_flight = None;
-                    self.context_poll.unsupported = true;
-                } else {
-                    self.notice(format!("Claude Code rejected `{request_id}`: {error}"), true);
-                }
+            AgentEvent::ContextUsageUnsupported => {
+                // Go without the meter.
+                self.context_poll.in_flight = None;
+                self.context_poll.unsupported = true;
             }
-            ClaudeEvent::ContextUsage(usage) => {
+            AgentEvent::CommandFailed { command, error } => {
+                self.notice(format!("Claude Code rejected `{command}`: {error}"), true);
+            }
+            AgentEvent::ContextUsage(usage) => {
                 self.context_poll.in_flight = None;
                 self.context_poll.last_update = Some(Instant::now());
                 if self.context.as_ref() != Some(&usage) {
@@ -1952,7 +1951,7 @@ impl Thread {
                     self.refresh_context();
                 }
             }
-            ClaudeEvent::Result(result) => {
+            AgentEvent::Result(result) => {
                 self.finish_streaming();
                 let result_failed = result.is_error;
                 let turn_cost = result.cost_usd.map(|total| {
@@ -1997,7 +1996,7 @@ impl Thread {
                     self.send_with(next.text, next.attachments, next.envelope, cx);
                 }
             }
-            ClaudeEvent::Task(event) => {
+            AgentEvent::Task(event) => {
                 let running = self.tasks.running_in_background();
                 if self.tasks.apply(event) {
                     self.resolve_task_calls();
@@ -2008,15 +2007,15 @@ impl Thread {
                     }
                 }
             }
-            ClaudeEvent::Stderr(line) => {
+            AgentEvent::Stderr { line } => {
                 if self.stderr_tail.len() >= 20 {
                     self.stderr_tail.pop_front();
                 }
                 self.stderr_tail.push_back(line);
             }
             // Only the probe asks for these (`project::ensure`).
-            ClaudeEvent::Skills(_) => {}
-            ClaudeEvent::Exited { code } => {
+            AgentEvent::Skills { .. } => {}
+            AgentEvent::Exited { code } => {
                 self.session = None;
                 self._events = None;
                 if self.tasks.session_ended() {
@@ -2131,10 +2130,10 @@ impl Thread {
                         self.push(ItemKind::Tool(Box::new(ToolCall::new(id, name, input))));
                     }
                 },
-                ContentBlock::Text(text) => {
+                ContentBlock::Text { text } => {
                     self.reconcile_streamed(message_id, StreamedKind::Text, text)
                 }
-                ContentBlock::Thinking(text) => {
+                ContentBlock::Thinking { text } => {
                     self.reconcile_streamed(message_id, StreamedKind::Thinking, text)
                 }
             }
@@ -2210,7 +2209,7 @@ impl Thread {
         };
         for block in blocks {
             match block {
-                ContentBlock::Text(text) if !text.trim().is_empty() => {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
                     tool.subagent.push(SubStep::Text(text.clone()))
                 }
                 ContentBlock::ToolUse { id, name, input } => {

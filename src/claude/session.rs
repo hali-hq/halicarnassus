@@ -31,70 +31,11 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::{Value, json};
 
-use super::protocol::{self, ClaudeEvent, PermissionRequest};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum PermissionMode {
-    /// A classifier approves routine actions and blocks risky ones (Claude
-    /// Code's "auto" mode). The default for new threads.
-    Auto,
-    /// Ask before anything that isn't read-only (Claude Code's "manual" mode).
-    Ask,
-    AcceptEdits,
-    Plan,
-    /// Bypass all permission prompts.
-    FullAccess,
-}
-
-impl PermissionMode {
-    pub fn cli_value(self) -> &'static str {
-        match self {
-            PermissionMode::Auto => "auto",
-            PermissionMode::Ask => "manual",
-            PermissionMode::AcceptEdits => "acceptEdits",
-            PermissionMode::Plan => "plan",
-            PermissionMode::FullAccess => "bypassPermissions",
-        }
-    }
-
-    pub fn from_cli(value: &str) -> Option<Self> {
-        Some(match value {
-            "auto" => PermissionMode::Auto,
-            "manual" | "default" => PermissionMode::Ask,
-            "acceptEdits" => PermissionMode::AcceptEdits,
-            "plan" => PermissionMode::Plan,
-            "bypassPermissions" => PermissionMode::FullAccess,
-            _ => return None,
-        })
-    }
-
-}
+use super::protocol;
+use crate::agent::{AgentCommand, AgentEvent, PermissionRequest, StartConfig};
 
 /// Request-id prefix of context-usage requests (to recognize their errors).
 pub const CONTEXT_USAGE_REQUEST: &str = "get_context_usage";
-
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub cwd: PathBuf,
-    pub model: Option<String>,
-    /// Effort level (`low`, `medium`, …); `None` means the CLI default.
-    pub effort: Option<String>,
-    pub permission_mode: PermissionMode,
-    /// Resume an existing Claude Code session id (e.g. after the process died).
-    pub resume: Option<String>,
-    /// With `resume`: start a new session from that one's transcript (a fork).
-    pub fork_session: bool,
-    /// Appended to Claude Code's system prompt (`--append-system-prompt`).
-    pub append_system_prompt: Option<String>,
-    /// Session-only Claude Code plugins (`--plugin-dir`).
-    pub plugin_dirs: Vec<PathBuf>,
-    /// Extra settings as JSON (`--settings`), e.g. permission rules.
-    pub settings: Option<String>,
-    /// MCP servers as JSON (`--mcp-config`), on top of the user's own.
-    pub mcp_config: Option<String>,
-    /// Extra environment for the CLI (and so for its tools).
-    pub env: Vec<(String, String)>,
-}
 
 pub struct ClaudeSession {
     stdin: Arc<Mutex<File>>,
@@ -185,7 +126,7 @@ const PROMPT_CACHE_1H_ENV: &str = "ENABLE_PROMPT_CACHING_1H";
 
 impl ClaudeSession {
     /// Spawn the CLI and return the session plus the stream of parsed events.
-    pub fn spawn(config: &SessionConfig) -> Result<(Self, UnboundedReceiver<ClaudeEvent>)> {
+    pub fn spawn(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
         let bin = find_claude_binary().ok_or_else(|| {
             anyhow!("Couldn't find the `claude` CLI. Install Claude Code or set CLAUDE_BIN.")
         })?;
@@ -208,7 +149,7 @@ impl ClaudeSession {
             // by itself bypass anything.
             "--allow-dangerously-skip-permissions",
             "--permission-mode",
-            config.permission_mode.cli_value(),
+            protocol::mode_value(config.permission_mode),
         ]);
         // Echo each user message when the CLI reads it: a message sent mid-turn
         // is read at the next step, or starts the next turn. `HAL_NO_REPLAY`
@@ -232,16 +173,16 @@ impl ClaudeSession {
         if let Some(prompt) = &config.append_system_prompt {
             cmd.args(["--append-system-prompt", prompt]);
         }
-        for dir in &config.plugin_dirs {
-            cmd.arg("--plugin-dir").arg(dir);
+        // The app's skills, as a session-only Claude Code plugin.
+        let skills = crate::plugins::skill::plugin_dir();
+        if skills.exists() {
+            cmd.arg("--plugin-dir").arg(skills);
         }
-        if let Some(settings) = &config.settings {
-            cmd.args(["--settings", settings]);
-        }
-        if let Some(mcp) = &config.mcp_config {
-            // It takes several values: `=` keeps it to this one.
-            cmd.arg(format!("--mcp-config={mcp}"));
-        }
+        // The app's own `hal` commands that are safe to run unasked.
+        cmd.args(["--settings", &crate::plugins::skill::session_settings(&config.hal.rules)]);
+        // The `hal` tool, for this thread. It takes several values: `=` keeps
+        // it to this one.
+        cmd.arg(format!("--mcp-config={}", crate::plugins::skill::mcp_config(&config.hal.thread)));
         super::config_dir::apply_env(&mut cmd);
         // The setting decides either way, over whatever the app inherited.
         if crate::settings::get(|s| s.prompt_cache_1h) {
@@ -273,7 +214,7 @@ impl ClaudeSession {
 
     /// Take over a session an earlier build of the app was running (after an
     /// `exec`; see `crate::handoff`).
-    pub fn adopt(handoff: &SessionHandoff) -> (Self, UnboundedReceiver<ClaudeEvent>) {
+    pub fn adopt(handoff: &SessionHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
         use base64::Engine as _;
         let own = |fd: RawFd| {
             // SAFETY: the handoff passed these descriptors to us, open, and
@@ -309,7 +250,7 @@ impl ClaudeSession {
         stderr: File,
         partial: Vec<u8>,
         next_request: u64,
-    ) -> (Self, UnboundedReceiver<ClaudeEvent>) {
+    ) -> (Self, UnboundedReceiver<AgentEvent>) {
         let fds = SessionFds {
             stdin: stdin.as_raw_fd(),
             stdout: stdout.as_raw_fd(),
@@ -379,68 +320,45 @@ impl ClaudeSession {
         }
     }
 
-    /// Send a user turn made of content blocks (text and/or images).
-    pub fn send_user_content(&self, content: Vec<Value>) -> Result<()> {
-        self.write(&protocol::user_message(content))
+    /// Carry out a thread's command: a user message, or a control request.
+    pub fn send(&self, command: AgentCommand) -> Result<()> {
+        match command {
+            AgentCommand::Send { content } => self.write(&protocol::user_message(content)),
+            AgentCommand::Interrupt => self.control("interrupt", json!({ "subtype": "interrupt" })),
+            // The CLI's own `stop_task`, as its task list does.
+            AgentCommand::StopTask { task_id } => {
+                self.control("stop_task", json!({ "subtype": "stop_task", "task_id": task_id }))
+            }
+            AgentCommand::SetModel { model } => {
+                self.control("set_model", json!({ "subtype": "set_model", "model": model }))
+            }
+            AgentCommand::SetEffort { effort } => self.control(
+                "apply_flag_settings",
+                json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } }),
+            ),
+            AgentCommand::SetMode { mode } => self.control(
+                "set_permission_mode",
+                json!({ "subtype": "set_permission_mode", "mode": protocol::mode_value(mode) }),
+            ),
+            // Local only: no API request.
+            AgentCommand::ContextUsage => self.control(
+                CONTEXT_USAGE_REQUEST,
+                json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            ),
+            AgentCommand::Allow { request, input, remember } => self.allow(&request, input.as_ref(), remember),
+            AgentCommand::Deny { request } => self.write(&protocol::permission_deny(
+                &request.request_id,
+                "The user denied this action.",
+            )),
+        }
     }
 
-    pub fn interrupt(&self) -> Result<()> {
-        self.control("interrupt", json!({ "subtype": "interrupt" }))
-    }
-
-    /// Stop one of the session's tasks (a background command, a monitor, a
-    /// subagent): the CLI's own `stop_task`, as its task list does.
-    pub fn stop_task(&self, task_id: &str) -> Result<()> {
-        self.control("stop_task", json!({ "subtype": "stop_task", "task_id": task_id }))
-    }
-
-    pub fn set_model(&self, model: &str) -> Result<()> {
-        self.control("set_model", json!({ "subtype": "set_model", "model": model }))
-    }
-
-    /// Change the effort level mid-session; `None` reverts to the CLI default.
-    pub fn set_effort(&self, effort: Option<&str>) -> Result<()> {
-        self.control(
-            "apply_flag_settings",
-            json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } }),
-        )
-    }
-
-    pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
-        self.control(
-            "set_permission_mode",
-            json!({ "subtype": "set_permission_mode", "mode": mode.cli_value() }),
-        )
-    }
-
-    /// Ask for a `/context`-style breakdown; answered with
-    /// [`ClaudeEvent::ContextUsage`]. Local only — no API request.
-    pub fn request_context_usage(&self) -> Result<()> {
-        self.control(
-            CONTEXT_USAGE_REQUEST,
-            json!({ "subtype": "get_context_usage", "detail": "summary" }),
-        )
-    }
-
-    pub fn allow(&self, request: &PermissionRequest, remember: bool) -> Result<()> {
+    /// Let a tool run, with `input` in place of what it asked (e.g. a
+    /// question's answers), keeping the CLI's suggested rules if `remember`.
+    fn allow(&self, request: &PermissionRequest, input: Option<&serde_json::Value>, remember: bool) -> Result<()> {
         let perms = remember.then_some(request.suggestions.as_slice());
-        self.write(&protocol::permission_allow(
-            &request.request_id,
-            &request.input,
-            perms,
-        ))
-    }
-
-    /// Allow with a modified input (e.g. AskUserQuestion with `answers` filled in).
-    pub fn allow_with_input(&self, request: &PermissionRequest, input: &Value) -> Result<()> {
-        self.write(&protocol::permission_allow(&request.request_id, input, None))
-    }
-
-    pub fn deny(&self, request: &PermissionRequest) -> Result<()> {
-        self.write(&protocol::permission_deny(
-            &request.request_id,
-            "The user denied this action.",
-        ))
+        let input = input.unwrap_or(&request.input);
+        self.write(&protocol::permission_allow(&request.request_id, input, perms))
     }
 
     fn control(&self, label: &str, request: Value) -> Result<()> {
@@ -489,7 +407,7 @@ pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
 
 fn spawn_stdout_reader(
     stdout: File,
-    tx: UnboundedSender<ClaudeEvent>,
+    tx: UnboundedSender<AgentEvent>,
     child: Arc<ChildHandle>,
     ctl: Arc<ReaderCtl>,
 ) {
@@ -511,7 +429,7 @@ fn spawn_stdout_reader(
             }
             let code = child.wait();
             ctl.sent.fetch_add(1, Ordering::AcqRel);
-            let _ = tx.unbounded_send(ClaudeEvent::Exited { code });
+            let _ = tx.unbounded_send(AgentEvent::Exited { code });
             ctl.parked.store(true, Ordering::Release);
         })
         .expect("spawn stdout reader");
@@ -519,7 +437,7 @@ fn spawn_stdout_reader(
 
 /// Read stdout until EOF, sending each complete line's event. Between reads
 /// it honours `ctl.pause`. `Err` if the UI side went away.
-fn read_lines(mut stdout: File, tx: &UnboundedSender<ClaudeEvent>, ctl: &ReaderCtl) -> Result<(), ()> {
+fn read_lines(mut stdout: File, tx: &UnboundedSender<AgentEvent>, ctl: &ReaderCtl) -> Result<(), ()> {
     let fd = stdout.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -566,12 +484,12 @@ fn read_lines(mut stdout: File, tx: &UnboundedSender<ClaudeEvent>, ctl: &ReaderC
     }
 }
 
-fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<ClaudeEvent>) {
+fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>) {
     std::thread::Builder::new()
         .name("claude-stderr".into())
         .spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() && tx.unbounded_send(ClaudeEvent::Stderr(line)).is_err() {
+                if !line.trim().is_empty() && tx.unbounded_send(AgentEvent::Stderr { line }).is_err() {
                     return;
                 }
             }
@@ -581,8 +499,8 @@ fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<ClaudeEvent>) {
 
 /// What the CLI reports during the `initialize` handshake.
 pub struct InitInfo {
-    pub models: Vec<protocol::ModelInfo>,
-    pub commands: Vec<protocol::CommandInfo>,
+    pub models: Vec<crate::agent::ModelInfo>,
+    pub commands: Vec<crate::agent::CommandInfo>,
     pub version: Option<String>,
     /// The commands that are skills. Read with `reload_skills`, since only a
     /// turn's `system/init` lists them otherwise; empty if the CLI didn't say.
@@ -623,10 +541,10 @@ pub fn probe(cwd: &Path) -> Result<InitInfo> {
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let event = match protocol::parse_line(&line) {
-                Some(event @ (ClaudeEvent::Initialized { .. } | ClaudeEvent::Skills(_))) => event,
+                Some(event @ (AgentEvent::Initialized { .. } | AgentEvent::Skills { .. })) => event,
                 // A CLI without `reload_skills`: no skills, the rest is fine.
-                Some(ClaudeEvent::ControlError { request_id, .. }) if request_id == "probe-skills" => {
-                    ClaudeEvent::Skills(Vec::new())
+                Some(AgentEvent::CommandFailed { command, .. }) if command == "probe-skills" => {
+                    AgentEvent::Skills { names: Vec::new() }
                 }
                 _ => continue,
             };
@@ -641,12 +559,12 @@ pub fn probe(cwd: &Path) -> Result<InitInfo> {
     while init.is_none() || skills.is_none() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(left) {
-            Ok(ClaudeEvent::Initialized { models, commands, version }) => {
+            Ok(AgentEvent::Initialized { models, commands, version }) => {
                 init = Some(InitInfo { models, commands, version, skills: Vec::new() });
                 // Skills are a bonus: once the rest is in, wait a moment more, not the lot.
                 deadline = deadline.min(std::time::Instant::now() + PROBE_SKILLS_WAIT);
             }
-            Ok(ClaudeEvent::Skills(names)) => skills = Some(names),
+            Ok(AgentEvent::Skills { names }) => skills = Some(names),
             Ok(_) => {}
             Err(_) => break,
         }

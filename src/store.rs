@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     background::Tasks,
-    claude::{ContextUsage, PermissionMode},
+    agent::{ContextUsage, PermissionMode},
     thread::{CacheState, Item, Outgoing, PermissionRules, ThreadParent},
 };
 
@@ -78,6 +78,10 @@ pub struct ThreadSnapshot {
     pub id: String,
     pub title: Option<String>,
     pub cwd: PathBuf,
+    /// The agent provider running it (`hal.codex`, …); `None`: Claude Code
+    /// (`agent::CLAUDE`), as for every thread saved before providers.
+    #[serde(default)]
+    pub provider: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -133,6 +137,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub id: &'a str,
     pub title: Option<&'a str>,
     pub cwd: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub mode: PermissionMode,

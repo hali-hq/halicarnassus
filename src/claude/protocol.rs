@@ -1,375 +1,131 @@
-//! Typed view of the Claude Code `--output-format stream-json` protocol.
+//! Claude Code's `--output-format stream-json` protocol, read into
+//! [`AgentEvent`]s.
 //!
-//! The CLI emits one JSON object per line. We parse into a small set of
-//! events the UI cares about and deliberately ignore everything else, so new
-//! fields or message types added by future CLI versions don't break us.
+//! The CLI emits one JSON object per line. We parse into the events a thread
+//! cares about and deliberately ignore everything else, so new fields or
+//! message types added by future CLI versions don't break us.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// A model the CLI reports as available (from the `initialize` handshake).
-/// Saved between launches (see `thread::ModelCatalog`).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct ModelInfo {
-    /// Value to pass to `--model` / `set_model`, e.g. `"opus"` or `"default"`.
-    pub value: String,
-    pub display_name: String,
-    pub description: String,
-    /// Effort levels the model accepts (`--effort` / `effortLevel`), e.g.
-    /// `["low", "medium", "high"]`. Empty when the model doesn't support effort.
-    pub effort_levels: Vec<String>,
+use super::session::CONTEXT_USAGE_REQUEST;
+use crate::agent::protocol::{
+    AgentEvent, BlockKind, CacheUsage, CommandInfo, ContentBlock, ContextCategory, ContextKind, ContextUsage, Delta,
+    ModelInfo, PeerMessage, PermissionMode, PermissionRequest, TaskBrief, TaskEvent, ToolResult, TurnResult,
+};
+
+/// The CLI's name for a permission mode (`--permission-mode`, `set_permission_mode`).
+pub fn mode_value(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Auto => "auto",
+        PermissionMode::Ask => "manual",
+        PermissionMode::AcceptEdits => "acceptEdits",
+        PermissionMode::Plan => "plan",
+        PermissionMode::FullAccess => "bypassPermissions",
+    }
 }
 
-/// A slash command or skill the CLI accepts (from the `initialize` handshake).
-#[derive(Clone, Debug)]
-pub struct CommandInfo {
-    pub name: String,
-    pub description: String,
-    pub argument_hint: String,
+/// A permission mode from the CLI's name for it.
+pub fn parse_mode(value: &str) -> Option<PermissionMode> {
+    Some(match value {
+        "auto" => PermissionMode::Auto,
+        "manual" | "default" => PermissionMode::Ask,
+        "acceptEdits" => PermissionMode::AcceptEdits,
+        "plan" => PermissionMode::Plan,
+        "bypassPermissions" => PermissionMode::FullAccess,
+        _ => return None,
+    })
 }
 
-#[derive(Clone, Debug)]
-pub enum BlockKind {
-    Text,
-    Thinking,
-    ToolUse { id: String, name: String },
-    Other,
-}
-
-#[derive(Clone, Debug)]
-pub enum Delta {
-    Text(String),
-    Thinking(String),
-    InputJson(String),
-}
-
-/// A content block from a complete `assistant` message.
-#[derive(Clone, Debug)]
-pub enum ContentBlock {
-    Text(String),
-    Thinking(String),
-    ToolUse { id: String, name: String, input: Value },
-}
-
-#[derive(Clone, Debug)]
-pub struct ToolResult {
-    pub tool_use_id: String,
-    pub content: String,
-    pub is_error: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PermissionRequest {
-    pub request_id: String,
-    pub tool_name: String,
-    pub input: Value,
-    pub description: Option<String>,
-    pub tool_use_id: Option<String>,
-    /// Rules the CLI suggests persisting if the user picks "always allow".
-    pub suggestions: Vec<Value>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TurnResult {
-    pub is_error: bool,
-    pub subtype: String,
-    pub result: Option<String>,
-    pub cost_usd: Option<f64>,
-    pub duration_ms: Option<u64>,
-    pub output_tokens: Option<u64>,
-}
-
-/// One slice of the context window (from `get_context_usage`, i.e. `/context`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextCategory {
-    /// Stable id, e.g. `system_prompt`, `messages`, `free_space`.
-    pub id: String,
-    pub name: String,
-    pub tokens: u64,
-    pub kind: ContextKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ContextKind {
-    /// Occupies the window (system prompt, tools, messages, …).
-    Used,
-    /// Reserved headroom for auto-compaction.
-    Buffer,
-    Free,
-}
-
-/// How full the context window is, and with what.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextUsage {
-    /// Used, buffer and free slices, in the CLI's order. (Deferred tools,
-    /// which don't occupy the window, are dropped.)
-    pub categories: Vec<ContextCategory>,
-    /// What's inside "Messages": tool calls, tool results, … (non-zero only).
-    #[serde(default)]
-    pub message_parts: Vec<(String, u64)>,
-    pub total_tokens: u64,
-    pub max_tokens: u64,
-    /// Auto-compaction kicks in at this many tokens (`None` when disabled).
-    pub auto_compact_at: Option<u64>,
-}
-
-impl ContextUsage {
-}
-
-/// Everything the session reader can report to the UI.
-#[derive(Clone, Debug)]
-pub enum ClaudeEvent {
-    /// Response to our `initialize` control request.
-    Initialized {
-        models: Vec<ModelInfo>,
-        commands: Vec<CommandInfo>,
-        version: Option<String>,
-    },
-    /// The CLI compacted the conversation (`system/compact_boundary`): by
-    /// `/compact` (`manual`) or on its own near the context limit (`auto`).
-    Compacted {
-        trigger: Option<String>,
-        /// The context's size before and after, in tokens.
-        pre_tokens: Option<u64>,
-        post_tokens: Option<u64>,
-    },
-    /// The `system/init` message at the start of each turn.
-    SystemInit {
-        session_id: String,
-        /// The folder the session starts in.
-        cwd: Option<String>,
-        model: Option<String>,
-        permission_mode: Option<String>,
-        /// The skills the user can run as `/name` (the message's `skills`).
-        skills: Vec<String>,
-    },
-    /// Response to a `reload_skills` control request: the skills' names.
-    Skills(Vec<String>),
-    MessageStart {
-        message_id: String,
-    },
-    BlockStart {
-        index: usize,
-        kind: BlockKind,
-    },
-    BlockDelta {
-        index: usize,
-        delta: Delta,
-    },
-    BlockStop {
-        index: usize,
-    },
-    /// A complete assistant message (authoritative content for streamed blocks).
-    Assistant {
-        message_id: String,
-        parent_tool_use_id: Option<String>,
-        blocks: Vec<ContentBlock>,
-        /// How the request used the prompt cache.
-        cache: Option<CacheUsage>,
-    },
-    /// The CLI read one of our user messages (`--replay-user-messages`): its text.
-    UserEcho {
-        text: String,
-    },
-    /// Another Claude session's message (`SendMessage`), which the CLI took
-    /// in on its own: who sent it and what it said, without Claude Code's
-    /// envelope.
-    PeerMessage(PeerMessage),
-    ToolResults {
-        parent_tool_use_id: Option<String>,
-        results: Vec<ToolResult>,
-    },
-    PermissionRequest(PermissionRequest),
-    /// The CLI withdrew a pending control request (e.g. after an interrupt).
-    ControlCancelled {
-        request_id: String,
-    },
-    ControlError {
-        request_id: String,
-        error: String,
-    },
-    /// Response to `get_context_usage`.
-    ContextUsage(ContextUsage),
-    /// Work the session runs on its own: background commands, monitors,
-    /// subagents (the `task_*` and `background_tasks_changed` messages).
-    Task(TaskEvent),
-    Result(TurnResult),
-    Stderr(String),
-    Exited {
-        code: Option<i32>,
-    },
-}
-
-/// A task the CLI runs beside the conversation: a background shell command
-/// or monitor (`local_bash`), a subagent (`local_agent`), a workflow, ….
-#[derive(Clone, Debug, PartialEq)]
-pub enum TaskEvent {
-    /// `task_started`.
-    Started {
-        id: String,
-        /// The tool call that started it.
-        tool_use_id: Option<String>,
-        description: String,
-        /// The CLI's `task_type`, e.g. `local_bash`.
-        kind: String,
-        /// Started in the background (`false`: the turn waits for it).
-        background: bool,
-    },
-    /// `background_tasks_changed`: every task running in the background now.
-    Background(Vec<TaskBrief>),
-    /// `task_updated` with a new status (the CLI's word, e.g. `killed`).
-    Status { id: String, status: String },
-    /// `task_notification`: it ended.
-    Ended {
-        id: String,
-        tool_use_id: Option<String>,
-        /// `completed`, `failed`, `stopped`, ….
-        status: String,
-        output_file: Option<String>,
-        summary: Option<String>,
-    },
-    /// `task_progress` (subagents): how far along it is.
-    Progress {
-        id: String,
-        tool_use_id: Option<String>,
-        tokens: Option<u64>,
-        tool_uses: Option<u64>,
-        last_tool: Option<String>,
-    },
-}
-
-/// One entry of `background_tasks_changed`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TaskBrief {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-}
-
-impl TaskEvent {
-    fn parse(subtype: &str, msg: &Value) -> Option<Self> {
-        let id = || str_field(msg, "task_id");
-        let tool_use_id = str_field(msg, "tool_use_id");
-        Some(match subtype {
-            "task_started" => TaskEvent::Started {
-                id: id()?,
-                tool_use_id,
-                description: str_field(msg, "description").unwrap_or_default(),
-                kind: str_field(msg, "task_type").unwrap_or_default(),
-                background: msg.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false),
-            },
-            "background_tasks_changed" => TaskEvent::Background(
-                msg.get("tasks")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|task| {
-                        Some(TaskBrief {
-                            id: str_field(task, "task_id")?,
-                            kind: str_field(task, "task_type").unwrap_or_default(),
-                            description: str_field(task, "description").unwrap_or_default(),
-                        })
+/// The `task_*` and `background_tasks_changed` messages.
+fn parse_task(subtype: &str, msg: &Value) -> Option<TaskEvent> {
+    let id = || str_field(msg, "task_id");
+    let tool_use_id = str_field(msg, "tool_use_id");
+    Some(match subtype {
+        "task_started" => TaskEvent::Started {
+            id: id()?,
+            tool_use_id,
+            description: str_field(msg, "description").unwrap_or_default(),
+            kind: str_field(msg, "task_type").unwrap_or_default(),
+            background: msg.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "background_tasks_changed" => TaskEvent::Background {
+            tasks: msg
+                .get("tasks")?
+                .as_array()?
+                .iter()
+                .filter_map(|task| {
+                    Some(TaskBrief {
+                        id: str_field(task, "task_id")?,
+                        kind: str_field(task, "task_type").unwrap_or_default(),
+                        description: str_field(task, "description").unwrap_or_default(),
                     })
-                    .collect(),
-            ),
-            "task_updated" => TaskEvent::Status {
-                id: id()?,
-                status: str_field(msg.get("patch")?, "status")?,
-            },
-            "task_notification" => TaskEvent::Ended {
+                })
+                .collect(),
+        },
+        "task_updated" => TaskEvent::Status {
+            id: id()?,
+            status: str_field(msg.get("patch")?, "status")?,
+        },
+        "task_notification" => TaskEvent::Ended {
+            id: id()?,
+            tool_use_id,
+            status: str_field(msg, "status").unwrap_or_default(),
+            output_file: str_field(msg, "output_file").filter(|f| !f.is_empty()),
+            summary: str_field(msg, "summary").filter(|s| !s.is_empty()),
+        },
+        "task_progress" => {
+            let usage = msg.get("usage");
+            let count = |key| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+            TaskEvent::Progress {
                 id: id()?,
                 tool_use_id,
-                status: str_field(msg, "status").unwrap_or_default(),
-                output_file: str_field(msg, "output_file").filter(|f| !f.is_empty()),
-                summary: str_field(msg, "summary").filter(|s| !s.is_empty()),
-            },
-            "task_progress" => {
-                let usage = msg.get("usage");
-                let count = |key| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
-                TaskEvent::Progress {
-                    id: id()?,
-                    tool_use_id,
-                    tokens: count("total_tokens"),
-                    tool_uses: count("tool_uses"),
-                    last_tool: str_field(msg, "last_tool_name"),
-                }
+                tokens: count("total_tokens"),
+                tool_uses: count("tool_uses"),
+                last_tool: str_field(msg, "last_tool_name"),
             }
-            _ => return None,
-        })
-    }
-}
-
-/// How one API request used the prompt cache (from its `usage`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CacheUsage {
-    pub read: u64,
-    /// Written with the 5-minute and the 1-hour lifetime.
-    pub written_5m: u64,
-    pub written_1h: u64,
-}
-
-impl CacheUsage {
-    fn parse(usage: &Value) -> Option<Self> {
-        let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
-        let creation = usage.get("cache_creation");
-        let mut cache = CacheUsage {
-            read: n(usage.get("cache_read_input_tokens")),
-            written_5m: n(creation.and_then(|c| c.get("ephemeral_5m_input_tokens"))),
-            written_1h: n(creation.and_then(|c| c.get("ephemeral_1h_input_tokens"))),
-        };
-        // Older CLIs report only the total written (5-minute lifetime).
-        if creation.is_none() {
-            cache.written_5m = n(usage.get("cache_creation_input_tokens"));
         }
-        Some(cache)
-    }
-
-    /// The request touched the cache (which refreshes its lifetime).
-    pub fn used(&self) -> bool {
-        self.read + self.written_5m + self.written_1h > 0
-    }
+        _ => return None,
+    })
 }
 
-/// A message from another Claude session (see [`ClaudeEvent::PeerMessage`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerMessage {
-    /// Its process id, when Claude Code checked it's a local session.
-    pub pid: Option<i32>,
-    /// Its address (`uds:/tmp/cc-socks/<pid>.sock`).
-    pub from: String,
-    /// The name Claude Code gave that session, if it said.
-    pub name: Option<String>,
-    pub body: String,
-    /// A subagent handing its report back: its task id (`senderTaskId`) and
-    /// the report alone (`handbackReportText`, without the frame around it).
-    pub handback: Option<(String, String)>,
+/// How a request used the prompt cache, from its `usage`.
+fn parse_cache(usage: &Value) -> CacheUsage {
+    let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+    let creation = usage.get("cache_creation");
+    let mut cache = CacheUsage {
+        read: n(usage.get("cache_read_input_tokens")),
+        written_5m: n(creation.and_then(|c| c.get("ephemeral_5m_input_tokens"))),
+        written_1h: n(creation.and_then(|c| c.get("ephemeral_1h_input_tokens"))),
+    };
+    // Older CLIs report only the total written (5-minute lifetime).
+    if creation.is_none() {
+        cache.written_5m = n(usage.get("cache_creation_input_tokens"));
+    }
+    cache
 }
 
-impl PeerMessage {
-    /// From a `user` line Claude Code wrote for a peer's message: its
-    /// `origin` says so (`{"kind":"peer","from":…,"verifiedPeerPid":…,
-    /// "name":…,"body":…}`). The body is cut out of the envelope when the
-    /// origin doesn't carry it.
-    fn parse(msg: &Value) -> Option<Self> {
-        let origin = msg.get("origin")?;
-        if origin.get("kind").and_then(Value::as_str) != Some("peer") {
-            return None;
-        }
-        let body = match str_field(origin, "body") {
-            Some(body) => body,
-            None => envelope_body(&user_text(msg.get("message")?.get("content")?)?)?,
-        };
-        Some(Self {
-            pid: origin
-                .get("verifiedPeerPid")
-                .and_then(Value::as_i64)
-                .and_then(|pid| i32::try_from(pid).ok()),
-            from: str_field(origin, "from").unwrap_or_default(),
-            name: str_field(origin, "name"),
-            body,
-            handback: str_field(origin, "senderTaskId").zip(str_field(origin, "handbackReportText")),
-        })
+/// From a `user` line Claude Code wrote for a peer's message: its `origin`
+/// says so (`{"kind":"peer","from":…,"verifiedPeerPid":…,"name":…,"body":…}`).
+/// The body is cut out of the envelope when the origin doesn't carry it.
+fn parse_peer(msg: &Value) -> Option<PeerMessage> {
+    let origin = msg.get("origin")?;
+    if origin.get("kind").and_then(Value::as_str) != Some("peer") {
+        return None;
     }
+    let body = match str_field(origin, "body") {
+        Some(body) => body,
+        None => envelope_body(&user_text(msg.get("message")?.get("content")?)?)?,
+    };
+    Some(PeerMessage {
+        pid: origin
+            .get("verifiedPeerPid")
+            .and_then(Value::as_i64)
+            .and_then(|pid| i32::try_from(pid).ok()),
+        from: str_field(origin, "from").unwrap_or_default(),
+        name: str_field(origin, "name"),
+        body,
+        handback: str_field(origin, "senderTaskId").zip(str_field(origin, "handbackReportText")),
+    })
 }
 
 /// What's inside the first `<cross-session-message …>…</cross-session-message>`.
@@ -399,7 +155,7 @@ fn user_text(content: &Value) -> Option<String> {
 }
 
 /// Parse one stdout line. Returns `None` for messages the UI doesn't need.
-pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
+pub fn parse_line(line: &str) -> Option<AgentEvent> {
     let msg: Value = serde_json::from_str(line).ok()?;
     let ty = msg.get("type")?.as_str()?;
     let parent = msg
@@ -409,23 +165,23 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
 
     match ty {
         "system" => match msg.get("subtype").and_then(Value::as_str) {
-            Some("init") => Some(ClaudeEvent::SystemInit {
+            Some("init") => Some(AgentEvent::SessionInfo {
                 session_id: str_field(&msg, "session_id")?,
                 cwd: str_field(&msg, "cwd"),
                 model: str_field(&msg, "model"),
-                permission_mode: str_field(&msg, "permissionMode"),
+                permission_mode: str_field(&msg, "permissionMode").as_deref().and_then(parse_mode),
                 skills: names(msg.get("skills")),
             }),
             Some("compact_boundary") => {
                 let meta = msg.get("compact_metadata");
                 let n = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_u64);
-                Some(ClaudeEvent::Compacted {
+                Some(AgentEvent::Compacted {
                     trigger: meta.and_then(|m| str_field(m, "trigger")),
                     pre_tokens: n("pre_tokens"),
                     post_tokens: n("post_tokens"),
                 })
             }
-            Some(subtype) => TaskEvent::parse(subtype, &msg).map(ClaudeEvent::Task),
+            Some(subtype) => parse_task(subtype, &msg).map(AgentEvent::Task),
             None => None,
         },
 
@@ -442,11 +198,11 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                 .iter()
                 .filter_map(parse_content_block)
                 .collect();
-            Some(ClaudeEvent::Assistant {
+            Some(AgentEvent::Assistant {
                 message_id: str_field(message, "id").unwrap_or_default(),
                 parent_tool_use_id: parent,
                 blocks,
-                cache: message.get("usage").and_then(CacheUsage::parse),
+                cache: message.get("usage").map(parse_cache),
             })
         }
 
@@ -456,7 +212,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             if parent.is_none()
                 && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("peer") =>
         {
-            PeerMessage::parse(&msg).map(ClaudeEvent::PeerMessage)
+            parse_peer(&msg).map(AgentEvent::PeerMessage)
         }
 
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
@@ -468,7 +224,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
         }) =>
         {
             let text = user_text(msg.get("message")?.get("content")?)?;
-            Some(ClaudeEvent::UserEcho { text })
+            Some(AgentEvent::UserEcho { text })
         }
 
         "user" => {
@@ -487,7 +243,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                     })
                 })
                 .collect();
-            (!results.is_empty()).then_some(ClaudeEvent::ToolResults {
+            (!results.is_empty()).then_some(AgentEvent::ToolResults {
                 parent_tool_use_id: parent,
                 results,
             })
@@ -498,7 +254,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
                 return None;
             }
-            Some(ClaudeEvent::PermissionRequest(PermissionRequest {
+            Some(AgentEvent::PermissionRequest(PermissionRequest {
                 request_id: str_field(&msg, "request_id")?,
                 tool_name: str_field(request, "tool_name").unwrap_or_else(|| "tool".into()),
                 input: request.get("input").cloned().unwrap_or(Value::Null),
@@ -512,7 +268,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             }))
         }
 
-        "control_cancel_request" => Some(ClaudeEvent::ControlCancelled {
+        "control_cancel_request" => Some(AgentEvent::PermissionWithdrawn {
             request_id: str_field(&msg, "request_id")?,
         }),
 
@@ -520,20 +276,23 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
             let response = msg.get("response")?;
             let request_id = str_field(response, "request_id").unwrap_or_default();
             if response.get("subtype").and_then(Value::as_str) == Some("error") {
-                return Some(ClaudeEvent::ControlError {
-                    request_id,
-                    error: str_field(response, "error").unwrap_or_else(|| "unknown error".into()),
+                let error = str_field(response, "error").unwrap_or_else(|| "unknown error".into());
+                // Older CLIs can't do `get_context_usage`.
+                return Some(if request_id.starts_with(CONTEXT_USAGE_REQUEST) {
+                    AgentEvent::ContextUsageUnsupported
+                } else {
+                    AgentEvent::CommandFailed { command: request_id, error }
                 });
             }
             let payload = response.get("response")?;
             if payload.get("categories").is_some() {
-                return parse_context_usage(payload).map(ClaudeEvent::ContextUsage);
+                return parse_context_usage(payload).map(AgentEvent::ContextUsage);
             }
             // `reload_skills` answers with the skills as `{name, …}` records.
             if let Some(skills) = payload.get("skills").and_then(Value::as_array) {
-                return Some(ClaudeEvent::Skills(
-                    skills.iter().filter_map(|s| str_field(s, "name")).collect(),
-                ));
+                return Some(AgentEvent::Skills {
+                    names: skills.iter().filter_map(|s| str_field(s, "name")).collect(),
+                });
             }
             let models = payload.get("models")?.as_array()?;
             let commands = payload
@@ -553,7 +312,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some(ClaudeEvent::Initialized {
+            Some(AgentEvent::Initialized {
                 commands,
                 models: models
                     .iter()
@@ -585,7 +344,7 @@ pub fn parse_line(line: &str) -> Option<ClaudeEvent> {
 
         "result" => {
             let usage = msg.get("usage");
-            Some(ClaudeEvent::Result(TurnResult {
+            Some(AgentEvent::Result(TurnResult {
                 is_error: msg.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                 subtype: str_field(&msg, "subtype").unwrap_or_default(),
                 result: str_field(&msg, "result"),
@@ -654,10 +413,10 @@ fn parse_context_usage(payload: &Value) -> Option<ContextUsage> {
     })
 }
 
-fn parse_stream_event(event: &Value) -> Option<ClaudeEvent> {
+fn parse_stream_event(event: &Value) -> Option<AgentEvent> {
     let index = || event.get("index").and_then(Value::as_u64).map(|i| i as usize);
     match event.get("type")?.as_str()? {
-        "message_start" => Some(ClaudeEvent::MessageStart {
+        "message_start" => Some(AgentEvent::MessageStart {
             message_id: str_field(event.get("message")?, "id").unwrap_or_default(),
         }),
         "content_block_start" => {
@@ -671,7 +430,7 @@ fn parse_stream_event(event: &Value) -> Option<ClaudeEvent> {
                 },
                 _ => BlockKind::Other,
             };
-            Some(ClaudeEvent::BlockStart {
+            Some(AgentEvent::BlockStart {
                 index: index()?,
                 kind,
             })
@@ -684,22 +443,22 @@ fn parse_stream_event(event: &Value) -> Option<ClaudeEvent> {
                 "input_json_delta" => Delta::InputJson(str_field(delta, "partial_json")?),
                 _ => return None,
             };
-            Some(ClaudeEvent::BlockDelta {
+            Some(AgentEvent::BlockDelta {
                 index: index()?,
                 delta,
             })
         }
-        "content_block_stop" => Some(ClaudeEvent::BlockStop { index: index()? }),
+        "content_block_stop" => Some(AgentEvent::BlockStop { index: index()? }),
         _ => None,
     }
 }
 
 fn parse_content_block(block: &Value) -> Option<ContentBlock> {
     match block.get("type")?.as_str()? {
-        "text" => Some(ContentBlock::Text(str_field(block, "text")?)),
-        "thinking" => Some(ContentBlock::Thinking(
-            str_field(block, "thinking").unwrap_or_default(),
-        )),
+        "text" => Some(ContentBlock::Text { text: str_field(block, "text")? }),
+        "thinking" => Some(ContentBlock::Thinking {
+            text: str_field(block, "thinking").unwrap_or_default(),
+        }),
         "tool_use" | "server_tool_use" => Some(ContentBlock::ToolUse {
             id: str_field(block, "id")?,
             name: str_field(block, "name")?,
@@ -750,17 +509,6 @@ pub fn user_message(content: Vec<Value>) -> Value {
     })
 }
 
-pub fn text_block(text: &str) -> Value {
-    json!({ "type": "text", "text": text })
-}
-
-pub fn image_block(media_type: &str, base64_data: String) -> Value {
-    json!({
-        "type": "image",
-        "source": { "type": "base64", "media_type": media_type, "data": base64_data },
-    })
-}
-
 pub fn control_request(request_id: &str, request: Value) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": request })
 }
@@ -795,12 +543,12 @@ mod tests {
     fn parses_skills() {
         let init = r#"{"type":"system","subtype":"init","session_id":"s","skills":["dataviz","halicarnassus:tasks"]}"#;
         match parse_line(init) {
-            Some(ClaudeEvent::SystemInit { skills, .. }) => assert_eq!(skills, ["dataviz", "halicarnassus:tasks"]),
+            Some(AgentEvent::SessionInfo { skills, .. }) => assert_eq!(skills, ["dataviz", "halicarnassus:tasks"]),
             other => panic!("{other:?}"),
         }
         let reload = r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"skills":[{"name":"run","description":"d"},{"description":"no name"}]}}}"#;
         match parse_line(reload) {
-            Some(ClaudeEvent::Skills(skills)) => assert_eq!(skills, ["run"]),
+            Some(AgentEvent::Skills { names }) => assert_eq!(names, ["run"]),
             other => panic!("{other:?}"),
         }
     }
@@ -808,7 +556,7 @@ mod tests {
     #[test]
     fn parses_permission_request() {
         let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"description":"List","permission_suggestions":[{"type":"addRules"}],"tool_use_id":"t1"}}"#;
-        let Some(ClaudeEvent::PermissionRequest(req)) = parse_line(line) else {
+        let Some(AgentEvent::PermissionRequest(req)) = parse_line(line) else {
             panic!("expected permission request");
         };
         assert_eq!(req.request_id, "r1");
@@ -821,7 +569,7 @@ mod tests {
     fn parses_text_delta() {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hi"}},"parent_tool_use_id":null}"#;
         match parse_line(line) {
-            Some(ClaudeEvent::BlockDelta {
+            Some(AgentEvent::BlockDelta {
                 index: 2,
                 delta: Delta::Text(t),
             }) => assert_eq!(t, "hi"),
@@ -839,7 +587,7 @@ mod tests {
     #[test]
     fn subagent_handbacks_name_their_task() {
         let line = r#"{"type":"user","message":{"role":"user","content":"x"},"parent_tool_use_id":null,"origin":{"kind":"peer","from":"a06aba","senderTaskId":"a06aba","name":"Explore","body":"[Subagent hand-back] … The report follows:\n  There are 2 files.","handback":true,"handbackReportText":"There are 2 files.","handbackToolUseId":"toolu_1"}}"#;
-        let Some(ClaudeEvent::PeerMessage(peer)) = parse_line(line) else { panic!("not a peer message") };
+        let Some(AgentEvent::PeerMessage(peer)) = parse_line(line) else { panic!("not a peer message") };
         assert_eq!(peer.handback, Some(("a06aba".into(), "There are 2 files.".into())));
     }
 
@@ -855,7 +603,7 @@ mod tests {
             handback: None,
         };
         let peer = |line: &str| match parse_line(line) {
-            Some(ClaudeEvent::PeerMessage(peer)) => peer,
+            Some(AgentEvent::PeerMessage(peer)) => peer,
             other => panic!("expected a peer message, got {other:?}"),
         };
         assert_eq!(peer(line), expected);
@@ -874,9 +622,9 @@ mod tests {
     fn flattens_array_tool_results() {
         // A message of ours echoed back (`--replay-user-messages`) isn't a tool result.
         let echo = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#;
-        assert!(matches!(parse_line(echo), Some(ClaudeEvent::UserEcho { text }) if text == "hi"));
+        assert!(matches!(parse_line(echo), Some(AgentEvent::UserEcho { text }) if text == "hi"));
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
-        let Some(ClaudeEvent::ToolResults { results, .. }) = parse_line(line) else {
+        let Some(AgentEvent::ToolResults { results, .. }) = parse_line(line) else {
             panic!("expected tool results");
         };
         assert_eq!(results[0].content, "a\nb");
@@ -886,7 +634,7 @@ mod tests {
     #[test]
     fn parses_context_usage() {
         let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"get_context_usage_3","response":{"categories":[{"id":"system_prompt","name":"System prompt","tokens":2522,"kind":"used"},{"id":"system_tools_deferred","name":"System tools (deferred)","tokens":19750,"isDeferred":true,"kind":"deferred"},{"id":"messages","name":"Messages","tokens":10,"kind":"used"},{"id":"autocompact_buffer","name":"Autocompact buffer","tokens":33000,"kind":"buffer"},{"id":"free_space","name":"Free space","tokens":945329,"kind":"free"}],"totalTokens":2532,"maxTokens":1000000,"autoCompactThreshold":967000,"isAutoCompactEnabled":true,"messageBreakdown":{"toolCallTokens":4,"toolResultTokens":0,"userMessageTokens":6}}}}"#;
-        let Some(ClaudeEvent::ContextUsage(usage)) = parse_line(line) else {
+        let Some(AgentEvent::ContextUsage(usage)) = parse_line(line) else {
             panic!("expected context usage");
         };
         assert_eq!(usage.total_tokens, 2532);
@@ -900,10 +648,25 @@ mod tests {
         );
     }
 
+    /// Control errors: an old CLI without `get_context_usage`, or any other refusal.
+    #[test]
+    fn reads_control_errors() {
+        let error = |id: &str| {
+            parse_line(&format!(
+                r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"nope"}}}}"#
+            ))
+        };
+        assert_eq!(error("get_context_usage_4"), Some(AgentEvent::ContextUsageUnsupported));
+        assert_eq!(
+            error("set_model_2"),
+            Some(AgentEvent::CommandFailed { command: "set_model_2".into(), error: "nope".into() })
+        );
+    }
+
     #[test]
     fn parses_result() {
         let line = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":9}}"#;
-        let Some(ClaudeEvent::Result(r)) = parse_line(line) else {
+        let Some(AgentEvent::Result(r)) = parse_line(line) else {
             panic!("expected result");
         };
         assert_eq!(r.duration_ms, Some(1200));
@@ -913,7 +676,7 @@ mod tests {
     #[test]
     fn reads_a_compact_boundary() {
         let line = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u","compact_metadata":{"trigger":"manual","pre_tokens":22819,"post_tokens":6164,"duration_ms":3795}}"#;
-        let Some(ClaudeEvent::Compacted { trigger, pre_tokens, post_tokens }) = parse_line(line) else {
+        let Some(AgentEvent::Compacted { trigger, pre_tokens, post_tokens }) = parse_line(line) else {
             panic!("expected a compact boundary");
         };
         assert_eq!(trigger.as_deref(), Some("manual"));
@@ -923,14 +686,14 @@ mod tests {
     #[test]
     fn assistant_usage_says_how_the_cache_was_used() {
         let line = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"cache_creation_input_tokens":204,"cache_read_input_tokens":22961,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":204}}}}"#;
-        let Some(ClaudeEvent::Assistant { cache: Some(cache), .. }) = parse_line(line) else {
+        let Some(AgentEvent::Assistant { cache: Some(cache), .. }) = parse_line(line) else {
             panic!("expected cache usage");
         };
         assert_eq!(cache, CacheUsage { read: 22961, written_5m: 0, written_1h: 204 });
         assert!(cache.used());
         // Older CLIs: only the total written, at the 5-minute lifetime.
         let old = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"cache_creation_input_tokens":10,"cache_read_input_tokens":0}}}"#;
-        let Some(ClaudeEvent::Assistant { cache: Some(cache), .. }) = parse_line(old) else { panic!() };
+        let Some(AgentEvent::Assistant { cache: Some(cache), .. }) = parse_line(old) else { panic!() };
         assert_eq!(cache.written_5m, 10);
     }
 
@@ -938,7 +701,7 @@ mod tests {
     #[test]
     fn parses_task_messages() {
         let task = |line| match parse_line(line) {
-            Some(ClaudeEvent::Task(task)) => Some(task),
+            Some(AgentEvent::Task(task)) => Some(task),
             _ => None,
         };
         let started = r#"{"type":"system","subtype":"task_started","task_id":"b1","run_id":"r","tool_use_id":"toolu_1","description":"Sleep then echo","is_backgrounded":true,"task_type":"local_bash","session_id":"s"}"#;
@@ -953,7 +716,7 @@ mod tests {
             })
         );
         let running = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Sleep then echo"}]}"#;
-        let Some(TaskEvent::Background(tasks)) = task(running) else { panic!() };
+        let Some(TaskEvent::Background { tasks }) = task(running) else { panic!() };
         assert_eq!(tasks, [TaskBrief { id: "b1".into(), kind: "local_bash".into(), description: "Sleep then echo".into() }]);
         let updated = r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"killed","end_time":1795387245059}}"#;
         assert_eq!(
