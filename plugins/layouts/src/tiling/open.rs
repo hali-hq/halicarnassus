@@ -246,16 +246,26 @@ impl Tiling {
         self.request_close(self.command_pane())
     }
 
+    /// ⌘W would do nothing: the pane it acts on is the last, with one tab.
+    pub fn closing_last(&self) -> bool {
+        self.is_last(self.command_pane())
+    }
+
+    /// `pane` has one tab and is the only pane, so it stays.
+    fn is_last(&self, pane: u32) -> bool {
+        !self.root.pane(pane).is_some_and(|p| p.tab_count() > 1) && self.pane_count() <= 1
+    }
+
     /// Close a pane, unless something runs in what it shows (a turn, a
     /// process): then ask first, and close when asked again. The last pane
     /// stays. ⌘Z reopens it. Returns whether the tree changed.
     pub(super) fn request_close(&mut self, pane: u32) -> bool {
         self.menu = None;
         // A pane with tabs loses its shown tab; the last one closes the pane.
-        let tabs = self.root.pane(pane).is_some_and(|p| p.tab_count() > 1);
-        if !tabs && self.pane_count() <= 1 {
+        if self.is_last(pane) {
             return false;
         }
+        let tabs = self.root.pane(pane).is_some_and(|p| p.tab_count() > 1);
         let busy = self.root.pane(pane).is_some_and(|p| {
             host::catalog().iter().any(|i| i.entry.reference == p.show && i.entry.busy)
         });
