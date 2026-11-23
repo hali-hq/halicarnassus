@@ -21,10 +21,30 @@
 //! Expanded folders, the selection, a pinned project and the file last
 //! opened are written to session state as they change, so they survive
 //! reloads and crashes.
+//!
+//! The header's menu also lists the repository's worktrees (`git worktree
+//! list`), to look into one without switching threads: picking it pins its
+//! folder, live on disk, until you pick another or follow the thread again
+//! (also from the keyboard: Files: Next / Previous worktree). A pinned folder
+//! that's removed (a worktree merged and cleaned up) says so rather than
+//! quietly following the thread.
+//!
+//! On a branch other than the main checkout's, files the branch added are
+//! green and ones it changed amber, and folders holding them get a dot: the
+//! same changes the Changes panel lists (see [`git`]). git runs as the user,
+//! so this needs the "process" capability; without it there are no marks
+//! and no worktrees in the menu.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hal_sdk::*;
+use hal_sdk::{
+    process::{self, Output, Spawn},
+    *,
+};
+
+mod git;
+
+use git::{Mark, Worktree};
 
 const ID: &str = "hal.files";
 /// The panel, as a reference.
@@ -42,6 +62,8 @@ const REFRESH_SECS: u64 = 3;
 const TICK_MS: u32 = 2_000;
 /// While the project is still being indexed.
 const FAST_TICK_MS: u32 = 250;
+/// Ask git what the branch changed again once the marks are this old (seconds).
+const MARKS_SECS: u64 = 5;
 /// Setting (`host::kv_*`): show entries git ignores.
 const SHOW_IGNORED_KEY: &str = "show-ignored";
 const ROW_H: f32 = 24.;
@@ -113,6 +135,28 @@ struct Files {
     focus_filter: bool,
     /// The keys bound to `mention` (read on first render: not in `init`).
     mention_keys: Option<Vec<String>>,
+    /// The shown folder's repository's worktrees, for the menu.
+    worktrees: Vec<Worktree>,
+    /// What the shown folder's branch changed: relative path → mark, folders
+    /// holding changes included. Empty on the main checkout's branch.
+    marks: BTreeMap<String, Mark>,
+    /// git running: process id → what it's asking and the root it's for.
+    jobs: BTreeMap<String, (Job, String)>,
+    job_seq: u64,
+    /// When the marks were last asked for (0: ask now).
+    marked_at: u64,
+    /// The worktree list is out of date: ask for it at the next render.
+    worktrees_stale: bool,
+    /// Running git waits for the user to allow it, or they declined.
+    git_blocked: bool,
+    /// The folder shown doesn't exist anymore.
+    gone: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Worktrees,
+    Marks,
 }
 
 impl Plugin for Files {
@@ -126,7 +170,11 @@ impl Plugin for Files {
             .command("collapse-all", "Files: Collapse all folders", None)
             .command("mention", "Files: Mention the selected file in the composer", None)
             .key("mention", "Mention the selected file in the composer", &["alt-enter"])
+            .command("next-worktree", "Files: Show the next worktree", None)
+            .command("previous-worktree", "Files: Show the previous worktree", None)
+            .command("follow", "Files: Follow the active thread", None)
             .capability("read-files")
+            .capability("process")
             .build()
     }
 
@@ -137,6 +185,12 @@ impl Plugin for Files {
         self.show_ignored = host::kv_get(SHOW_IGNORED_KEY).is_some();
         // Tell this instance's timers apart from any a previous build left armed.
         self.timer_seq = host::now() * 1000;
+        // git a previous build started: its answer would come to nobody.
+        for info in process::list() {
+            process::kill(&info.id);
+            process::forget(&info.id);
+        }
+        self.worktrees_stale = true;
     }
 
     fn save_state(&self) -> Option<String> {
@@ -192,7 +246,7 @@ impl Plugin for Files {
             let folder = row.path.rsplit_once('/').map_or("", |(dir, _)| dir);
             el = el
                 .child(icon("file").size(13.).text_color("text-faint"))
-                .child(div().flex_none().max_w(220.).truncate().child(name.to_owned()))
+                .child(mark_color(div().flex_none().max_w(220.).truncate(), row.mark).child(name.to_owned()))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(folder.to_owned()));
         } else {
             el = el
@@ -212,7 +266,14 @@ impl Plugin for Files {
                     .size(13.)
                     .text_color(if row.dir { "accent" } else { "text-faint" }),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()));
+                .child(if row.dir {
+                    div().flex_1().min_w_0().truncate().child(name.to_owned())
+                } else {
+                    mark_color(div().flex_1().min_w_0().truncate(), row.mark).child(name.to_owned())
+                })
+                .when_some(mark_token(row.mark).filter(|_| row.dir), |d, color| {
+                    d.child(div().flex_none().size(6.).rounded(3.).bg(color))
+                });
         }
         el.when(row.menu, |d| d.child(self.context_menu(row.path, row.dir)))
     }
@@ -227,13 +288,19 @@ impl Plugin for Files {
             HostEvent::TurnFinished(_) => {
                 self.fetched_at = 0;
                 self.relist = true;
+                self.marked_at = 0;
             }
-            // Maybe the user answered the "read files" question: try again.
+            // Maybe the user answered the "read files" or "run programs"
+            // question: try again.
             HostEvent::PluginsChanged => {
                 self.waiting = false;
                 self.fetched_at = 0;
                 self.relist = true;
+                self.git_blocked = false;
+                self.marked_at = 0;
+                self.worktrees_stale = true;
             }
+            HostEvent::ProcessExited((id, _)) => self.git_finished(&id),
             HostEvent::KeybindingsChanged => self.mention_keys = None,
             _ => {}
         }
@@ -380,10 +447,19 @@ impl Files {
                 self.save_view();
             }
             "refresh" => {
+                self.gone = false;
                 self.relist = true;
+                self.marked_at = 0;
+                self.worktrees_stale = true;
                 self.fetch();
             }
-            "projects-menu" => self.projects_menu = !self.projects_menu,
+            "projects-menu" => {
+                self.projects_menu = !self.projects_menu;
+                // Worktrees come and go: list them afresh each time it opens.
+                self.worktrees_stale |= self.projects_menu;
+            }
+            "next-worktree" => self.step_worktree(true),
+            "previous-worktree" => self.step_worktree(false),
             "close-projects-menu" => self.projects_menu = false,
             "follow" => {
                 self.projects_menu = false;
@@ -416,6 +492,10 @@ impl Files {
             self.matches.clear();
             self.fetches = 0;
             self.menu = None;
+            self.marks.clear();
+            self.marked_at = 0;
+            self.worktrees_stale = true;
+            self.gone = false;
             // A selection restored after a reload belongs to this root.
             if !first {
                 self.view.selected = None;
@@ -423,12 +503,95 @@ impl Files {
             }
             self.rows_dirty = true;
         }
+        if self.root.is_none() || self.gone {
+            return;
+        }
         // An empty list usually means the host is still indexing: ask every tick.
-        if self.root.is_some()
-            && (self.files.is_empty() || host::now().saturating_sub(self.fetched_at) >= REFRESH_SECS)
-        {
+        if self.files.is_empty() || host::now().saturating_sub(self.fetched_at) >= REFRESH_SECS {
             self.fetch();
         }
+        if self.gone {
+            return;
+        }
+        if std::mem::take(&mut self.worktrees_stale) {
+            self.run_git(Job::Worktrees);
+        }
+        if host::now().saturating_sub(self.marked_at) >= MARKS_SECS {
+            self.run_git(Job::Marks);
+        }
+    }
+
+    /// Ask git something about the folder shown; [`Self::git_finished`]
+    /// reads the answer. One question of each kind at a time.
+    fn run_git(&mut self, job: Job) {
+        let Some(root) = self.root.clone() else { return };
+        if self.git_blocked || self.jobs.values().any(|(j, _)| *j == job) {
+            return;
+        }
+        if job == Job::Marks {
+            self.marked_at = host::now();
+        }
+        self.job_seq += 1;
+        let id = format!("git-{}", self.job_seq);
+        let spawn = match job {
+            Job::Worktrees => Spawn::new(git::WORKTREES),
+            Job::Marks => Spawn::sh(git::CHANGES),
+        };
+        match spawn.cwd(&root).start(&id) {
+            Ok(()) => {
+                self.jobs.insert(id, (job, root));
+            }
+            // Waiting for the user (asked again on `plugins-changed`), or
+            // declined; anything else is tried again later.
+            Err(_) => {
+                self.git_blocked = !matches!(host::capability("process"), CapabilityState::Allowed);
+            }
+        }
+    }
+
+    /// One of our git processes exited: read what it said.
+    fn git_finished(&mut self, id: &str) {
+        let Some((job, root)) = self.jobs.remove(id) else { return };
+        let out = Output::new(id).read_string();
+        process::forget(id);
+        // An answer about a folder no longer shown.
+        if self.root.as_ref() != Some(&root) {
+            if job == Job::Marks {
+                self.marked_at = 0;
+            }
+            return;
+        }
+        match job {
+            Job::Worktrees => self.worktrees = git::parse_worktrees(&out),
+            Job::Marks => {
+                let marks = git::parse_changes(&out);
+                if marks != self.marks {
+                    self.marks = marks;
+                    self.rows_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Show the next (or previous) worktree of the folder's repository,
+    /// pinned, from the one shown (or from the start).
+    fn step_worktree(&mut self, forward: bool) {
+        if !shown(PANEL) {
+            host::open(PANEL, Placement::Beside);
+        }
+        let count = self.worktrees.len();
+        if count == 0 {
+            return;
+        }
+        let current = self.root.as_deref().and_then(|r| self.worktrees.iter().position(|w| w.path == r));
+        let next = match (current, forward) {
+            (Some(ix), true) => (ix + 1) % count,
+            (Some(ix), false) => (ix + count - 1) % count,
+            (None, true) => 0,
+            (None, false) => count - 1,
+        };
+        self.view.pinned = Some(self.worktrees[next].path.clone());
+        self.save_view();
     }
 
     fn active_cwd(&mut self) -> Option<String> {
@@ -444,6 +607,16 @@ impl Files {
         let Some(root) = self.root.clone() else { return };
         self.fetched_at = host::now();
         self.fetches = self.fetches.saturating_add(1);
+        // The index keeps listing a pinned folder for a while after it's
+        // removed (a worktree cleaned up after merging), so look for it.
+        if self.view.pinned.is_some()
+            && self.listed
+            && host::read_folder(&root).is_err()
+            && folder_gone(&root)
+        {
+            self.gone = true;
+            return;
+        }
         let files = host::search_files(&root, "", MAX_FILES);
         let fingerprint = fingerprint(&files);
         // Listing reads the disk on the main thread, so the timer re-lists
@@ -488,7 +661,8 @@ impl Files {
                 match host::capability("read-files") {
                     CapabilityState::Waiting | CapabilityState::Unasked => self.waiting = true,
                     CapabilityState::Declined => self.declined = true,
-                    CapabilityState::Allowed | CapabilityState::Unavailable => {}
+                    CapabilityState::Allowed => self.gone = folder_gone(&root),
+                    CapabilityState::Unavailable => {}
                 }
                 if self.listed {
                     self.listed = false;
@@ -706,6 +880,7 @@ impl Files {
                     expanded: false,
                     selected: selected == Some(path.as_str()),
                     menu: menu == Some(path.as_str()),
+                    mark: self.marks.get(path).copied().unwrap_or_default(),
                     depth: 0,
                     path,
                 };
@@ -720,7 +895,7 @@ impl Files {
             .and_then(|r| self.view.expanded.get(r))
             .unwrap_or(&empty);
         let mut rows = Vec::new();
-        flatten(&self.tree, "", 0, expanded, selected, menu, &mut rows);
+        flatten(&self.tree, "", 0, expanded, &self.marks, selected, menu, &mut rows);
         self.rows = rows;
     }
 
@@ -732,6 +907,7 @@ impl Files {
         filter_keys.extend(self.mention_keys.iter().flatten().map(String::as_str));
         let body = match &self.root {
             None => empty_state("Open a thread to see its project's files.", true),
+            Some(_) if self.gone => gone_state(self.view.pinned.is_some()),
             Some(_) if self.files.is_empty() && !self.listed => {
                 let indexing = self.fetches < 40;
                 empty_state(if indexing { "Indexing…" } else { "No files here." }, false)
@@ -841,6 +1017,17 @@ impl Files {
             menu = menu.child(
                 menu_item(&project.name, current, action("pin", &project.path)).tooltip(project.path.clone()),
             );
+        }
+        if !self.worktrees.is_empty() {
+            menu = menu.child(menu_heading("Worktrees"));
+        }
+        for worktree in &self.worktrees {
+            let current = self.root.as_deref() == Some(worktree.path.as_str());
+            let tip = match &worktree.branch {
+                Some(branch) => format!("{branch}\n{}", worktree.path),
+                None => format!("detached\n{}", worktree.path),
+            };
+            menu = menu.child(menu_item(worktree.name(), current, action("pin", &worktree.path)).tooltip(tip));
         }
         menu.child(menu_separator())
             .child(menu_item("Open folder…", false, "open-project".into()))
@@ -974,12 +1161,22 @@ fn list_dir(root: &str, rel: &str, expanded: &BTreeSet<String>, show_ignored: bo
     Ok(dir)
 }
 
+/// Whether `path` is missing from its parent folder (rather than unreadable).
+fn folder_gone(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let Some((parent, name)) = path.rsplit_once('/') else { return false };
+    let parent = if parent.is_empty() { "/" } else { parent };
+    host::read_folder(parent).is_ok_and(|entries| !entries.iter().any(|e| e.name == name))
+}
+
 /// Append the keys of `dir`'s visible rows: folders first, then files.
+#[allow(clippy::too_many_arguments, reason = "recursive; the row state is passed down as is")]
 fn flatten(
     dir: &Dir,
     prefix: &str,
     depth: u32,
     expanded: &BTreeSet<String>,
+    marks: &BTreeMap<String, Mark>,
     selected: Option<&str>,
     menu: Option<&str>,
     out: &mut Vec<String>,
@@ -996,13 +1193,14 @@ fn flatten(
                 expanded: open,
                 selected: selected == Some(path.as_str()),
                 menu: menu == Some(path.as_str()),
+                mark: marks.get(&path).copied().unwrap_or_default(),
                 depth,
                 path: &path,
             }
             .key(),
         );
         if open {
-            flatten(sub, &path, depth + 1, expanded, selected, menu, out);
+            flatten(sub, &path, depth + 1, expanded, marks, selected, menu, out);
         }
     }
     for name in &dir.files {
@@ -1015,6 +1213,7 @@ fn flatten(
                 expanded: false,
                 selected: selected == Some(path.as_str()),
                 menu: menu == Some(path.as_str()),
+                mark: marks.get(&path).copied().unwrap_or_default(),
                 depth,
                 path: &path,
             }
@@ -1034,6 +1233,8 @@ struct Row<'a> {
     expanded: bool,
     selected: bool,
     menu: bool,
+    /// What the branch did to it (to something inside, for a folder).
+    mark: Mark,
     depth: u32,
     path: &'a str,
 }
@@ -1043,13 +1244,18 @@ impl<'a> Row<'a> {
     fn key(&self) -> String {
         let flag = |on: bool, c: char| if on { c } else { '.' };
         format!(
-            "{}{}{}{}{}{}|{}|{}",
+            "{}{}{}{}{}{}{}|{}|{}",
             flag(self.flat, 'm'),
             flag(self.dir, 'd'),
             flag(self.ignored, 'i'),
             flag(self.expanded, '+'),
             flag(self.selected, '*'),
             flag(self.menu, '!'),
+            match self.mark {
+                Mark::None => '.',
+                Mark::Added => 'A',
+                Mark::Modified => 'M',
+            },
             self.depth,
             self.path
         )
@@ -1060,7 +1266,7 @@ impl<'a> Row<'a> {
         let flags = parts.next()?.as_bytes();
         let depth = parts.next()?.parse().ok()?;
         let path = parts.next()?;
-        if flags.len() != 6 {
+        if flags.len() != 7 {
             return None;
         }
         Some(Row {
@@ -1070,6 +1276,11 @@ impl<'a> Row<'a> {
             expanded: flags[3] == b'+',
             selected: flags[4] == b'*',
             menu: flags[5] == b'!',
+            mark: match flags[6] {
+                b'A' => Mark::Added,
+                b'M' => Mark::Modified,
+                _ => Mark::None,
+            },
             depth,
             path,
         })
@@ -1102,6 +1313,23 @@ fn file_url(path: &str) -> String {
 
 // ---- Small pieces ---------------------------------------------------------------
 
+/// The theme color for a mark: green for new, amber for changed.
+fn mark_token(mark: Mark) -> Option<&'static str> {
+    match mark {
+        Mark::None => None,
+        Mark::Added => Some("success"),
+        Mark::Modified => Some("warning"),
+    }
+}
+
+/// Tint a file's name by what the branch did to it.
+fn mark_color(el: El, mark: Mark) -> El {
+    match mark_token(mark) {
+        Some(color) => el.text_color(color),
+        None => el,
+    }
+}
+
 fn empty_state(message: &str, offer_folder: bool) -> El {
     div()
         .flex_1()
@@ -1113,6 +1341,20 @@ fn empty_state(message: &str, offer_folder: bool) -> El {
         .text_color("text-faint")
         .child(text(message.to_owned()).text_center())
         .when(offer_folder, |d| d.child(button("Open folder…").on_click("open-project")))
+}
+
+/// The folder shown was removed (a worktree cleaned up after merging, say).
+fn gone_state(pinned: bool) -> El {
+    div()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .gap(10.)
+        .pt(32.)
+        .px(16.)
+        .text_color("text-faint")
+        .child(text("This folder was removed.").text_center())
+        .when(pinned, |d| d.child(button("Follow the active thread").on_click("follow")))
 }
 
 fn menu_box(anchor: OverlayAnchor, close: &str, id: &str) -> El {
@@ -1178,7 +1420,8 @@ mod tests {
     fn visible(tree: &Dir, expanded: &[&str]) -> Vec<String> {
         let expanded = expanded.iter().map(|s| (*s).to_owned()).collect();
         let mut out = Vec::new();
-        flatten(tree, "", 0, &expanded, Some("src/lib.rs"), None, &mut out);
+        let marks = git::parse_changes("@@STATUS\nM\tsrc/a/x.rs\n");
+        flatten(tree, "", 0, &expanded, &marks, Some("src/lib.rs"), None, &mut out);
         out
     }
 
@@ -1187,30 +1430,40 @@ mod tests {
         let tree = Dir::build(&paths(&["b.txt", "src/lib.rs", "README.md", "src/a/x.rs", "Docs/y.md", "a.txt"]));
         assert_eq!(
             visible(&tree, &[]),
-            [".d....|0|Docs", ".d....|0|src", "......|0|a.txt", "......|0|b.txt", "......|0|README.md"]
+            [".d.....|0|Docs", ".d....M|0|src", ".......|0|a.txt", ".......|0|b.txt", ".......|0|README.md"]
         );
         assert_eq!(
             visible(&tree, &["src", "src/a"]),
             [
-                ".d....|0|Docs",
-                ".d.+..|0|src",
-                ".d.+..|1|src/a",
-                "......|2|src/a/x.rs",
-                "....*.|1|src/lib.rs",
-                "......|0|a.txt",
-                "......|0|b.txt",
-                "......|0|README.md",
+                ".d.....|0|Docs",
+                ".d.+..M|0|src",
+                ".d.+..M|1|src/a",
+                "......M|2|src/a/x.rs",
+                "....*..|1|src/lib.rs",
+                ".......|0|a.txt",
+                ".......|0|b.txt",
+                ".......|0|README.md",
             ]
         );
     }
 
     #[test]
     fn row_keys_round_trip() {
-        let row = Row { flat: true, dir: false, ignored: true, expanded: false, selected: true, menu: true, depth: 3, path: "a|b/c" };
+        let row = Row {
+            flat: true,
+            dir: false,
+            ignored: true,
+            expanded: false,
+            selected: true,
+            menu: true,
+            mark: Mark::Added,
+            depth: 3,
+            path: "a|b/c",
+        };
         let key = row.key();
         let back = Row::parse(&key).unwrap();
         assert!(back.flat && !back.dir && back.ignored && !back.expanded && back.selected && back.menu);
-        assert_eq!((back.depth, back.path), (3, "a|b/c"));
+        assert_eq!((back.mark, back.depth, back.path), (Mark::Added, 3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
     }
 
