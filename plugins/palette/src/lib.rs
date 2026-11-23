@@ -35,6 +35,14 @@ enum Recent {
 /// (`host::kv_*`): moved to the host's once, then cleared.
 const OLD_RECENT_KEY: &str = "recent";
 
+/// The sidebar's New thread, which ⌘Enter turns into a new thread in a
+/// pane you place.
+const NEW_THREAD_COMMAND: &str = "hal.sidebar/new-thread";
+
+/// The launcher for a new thread: the tiling layout's ghost carries it and
+/// starts the thread in the pane it places.
+const NEW_THREAD: &str = "thread:new";
+
 #[derive(Default)]
 struct Palette {
     query: String,
@@ -72,9 +80,24 @@ impl Target {
         }
     }
 
+    /// What ⌘Enter places in a new pane, if it opens in one: a thread or
+    /// catalog entry, or for New thread, a new thread (the `thread:new`
+    /// launcher, which the tiling layout's ghost starts once placed).
+    fn pane_reference(&self) -> Option<String> {
+        match self {
+            Target::Thread(_) | Target::Open(_) => Some(self.key()),
+            Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
+            Target::Command(_) | Target::Layout(_) => None,
+        }
+    }
+
     /// Whether it opens in a pane (so ⌘Enter can choose which).
     fn opens_in_pane(&self) -> bool {
-        matches!(self, Target::Thread(_) | Target::Open(_))
+        match self {
+            Target::Thread(_) | Target::Open(_) => true,
+            Target::Command(id) => id == NEW_THREAD_COMMAND,
+            Target::Layout(_) => false,
+        }
     }
 
     /// Whether `key` is this entry's [`Target::key`], without building it.
@@ -325,9 +348,9 @@ impl Palette {
     }
 
     /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
-    /// `choose` (⌘Enter, ⌘-click) opens a thread or catalog entry in a new
-    /// pane the user places with ⌘P's ghost; commands and layouts run as
-    /// usual.
+    /// `choose` (⌘Enter, ⌘-click) opens a thread or catalog entry, or New
+    /// thread's new thread, in a new pane the user places with ⌘P's ghost;
+    /// other commands and layouts run as usual.
     fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {
             self.fill();
@@ -336,9 +359,12 @@ impl Palette {
         let key = target.key();
         host::visit(&key);
         host::close_modal();
+        // The same rule as the ⌘↵ hint's.
+        if let Some(reference) = choose.then(|| target.pane_reference()).flatten() {
+            host::open_choosing(&reference);
+            return;
+        }
         match target {
-            // The same rule as the ⌘↵ hint's.
-            t if choose && t.opens_in_pane() => host::open_choosing(&key),
             Target::Command(id) => host::run_command(id),
             Target::Thread(_) | Target::Open(_) => host::open(&key, Placement::Auto),
             Target::Layout(id) => host::set_layout(id),
