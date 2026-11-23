@@ -72,6 +72,8 @@ and watch the window update while you keep working.
   workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
+  A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
+  sets how many); the thread you're in, and any working or waiting for you, always show.
   Plugins get the same pieces: `split()` nodes with draggable dividers, and
   `draggable()`/`drop_target()` for moving things around.
 - **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
