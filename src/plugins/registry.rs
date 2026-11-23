@@ -1441,6 +1441,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 let _ = handle;
             }
             Effect::ScrollToChild(id, child) => super::view::scroll_to_child(plugin_id, id, child, cx),
+            Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(reference, placement) => open(reference, placement, plugin_id, cx),
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
             Effect::OpenInTab(reference) => open_in_tab(reference, plugin_id, cx),

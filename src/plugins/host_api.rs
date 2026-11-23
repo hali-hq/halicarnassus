@@ -1110,6 +1110,10 @@ impl Host for HostState {
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
     }
+
+    fn scroll_to_node(&mut self, id: String) {
+        self.effects.push(Effect::ScrollToNode(id));
+    }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)
     }
