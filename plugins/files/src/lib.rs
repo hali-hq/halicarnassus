@@ -37,7 +37,9 @@
 //!
 //! On a branch other than the main checkout's, files the branch added are
 //! green and ones it changed amber, and folders holding them get a dot: the
-//! same changes the Changes panel lists (see [`git`]). git runs as the user,
+//! same changes the Changes panel lists (see [`git`]). Show diff (`d`, the
+//! pencil on the row, or its menu) opens that file's diff in the Changes
+//! panel's diff view. git runs as the user,
 //! so this needs the "process" capability; without it there are no marks
 //! and no worktrees in the menu.
 
@@ -91,14 +93,17 @@ const ROW_H: f32 = 24.;
 /// Keys the tree takes while it has the keyboard itself (a click in it, or
 /// Esc in an empty filter): (name, title, defaults). Rebindable in
 /// Settings › Keybindings; `mention` is declared on its own.
-const TREE_KEYS: [(&str, &str, &[&str]); 6] = [
+const TREE_KEYS: [(&str, &str, &[&str]); 7] = [
     ("next", "Files: Select the next row", &["down", "j"]),
     ("prev", "Files: Select the previous row", &["up", "k"]),
     ("open", "Files: Open the file, or fold the folder", &["enter", "o"]),
     ("unfold", "Files: Unfold the folder", &["right", "l"]),
     ("fold", "Files: Fold the folder (from inside it: go to it)", &["left", "h"]),
     ("filter", "Files: Filter the files", &["/"]),
+    ("diff", "Files: Show the changed file's diff", &["d"]),
 ];
+/// The plugin with the diff view (`show-diff <thread> <file>`).
+const CHANGES: &str = "hal.changes";
 const INDENT: f32 = 14.;
 
 /// What survives reloads and restarts.

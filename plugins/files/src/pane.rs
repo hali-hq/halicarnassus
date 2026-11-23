@@ -17,7 +17,7 @@ use hal_sdk::{
 
 use crate::git::{self, Mark, Worktree};
 use crate::{
-    Dir, FAST_TICK_MS, Job, LAYOUTS, MARKS_SECS, MAX_FILES, MAX_MATCHES, PANEL, REFRESH_SECS, ROW_H, Row, TICK_MS,
+    CHANGES, Dir, FAST_TICK_MS, Job, LAYOUTS, MARKS_SECS, MAX_FILES, MAX_MATCHES, PANEL, REFRESH_SECS, ROW_H, Row, TICK_MS,
     TREE_KEYS, empty_state, file_url, fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box,
     menu_heading, menu_item, menu_separator,
 };
@@ -566,6 +566,31 @@ impl Pane {
         }
     }
 
+    /// Show `rel`'s diff in the Changes panel's diff view, among the
+    /// changes of the thread whose folder this is.
+    pub fn show_diff(&self, sh: &Shared, rel: &str) {
+        if let (Some(thread), Some(path)) = (self.diff_thread(sh), self.absolute(rel)) {
+            host::call_plugin(CHANGES, "show-diff", &[thread, path]);
+        }
+    }
+
+    /// The thread whose changes the marks are: the pane's own, the one
+    /// you're in when it follows, or for a pinned folder, a thread working
+    /// in it (the one you're in first).
+    fn diff_thread(&self, sh: &Shared) -> Option<String> {
+        if self.saved.pinned.is_none() {
+            return if self.saved.follow { sh.thread_now() } else { self.saved.thread.clone() };
+        }
+        let root = self.root.as_deref()?;
+        let works_here = |id: &String| {
+            host::thread_location(id).is_some_and(|l| l.checkout.as_deref().unwrap_or(&l.dir) == root)
+        };
+        sh.thread_now()
+            .into_iter()
+            .chain(host::threads().into_iter().map(|t| t.id))
+            .find(works_here)
+    }
+
     /// Put an `@mention` of `rel` in the active thread's composer (it makes
     /// the path relative to that thread's folder).
     pub fn mention(&self, rel: &str) {
@@ -704,15 +729,16 @@ impl Pane {
             self.rebuild_rows();
         }
         let selected = self.saved.selected.clone();
-        // The selected row's (folder, unfolded), as drawn.
+        // The selected row's (folder, unfolded, mark), as drawn.
         let row = selected.as_deref().and_then(|s| {
-            self.rows.iter().filter_map(|k| Row::parse(k)).find(|r| r.path == s).map(|r| (r.dir, r.expanded))
+            self.rows.iter().filter_map(|k| Row::parse(k)).find(|r| r.path == s).map(|r| (r.dir, r.expanded, r.mark))
         });
-        let (dir, unfolded) = row.unwrap_or_default();
+        let (dir, unfolded, mark) = row.unwrap_or_default();
         match (name, selected) {
             ("next", _) => self.move_selection(1),
             ("prev", _) => self.move_selection(-1),
             ("filter", _) => host::focus_input(&self.filter_id()),
+            ("diff", Some(path)) if !dir && mark != Mark::None => self.show_diff(sh, &path),
             ("open", Some(path)) if dir => self.toggle_dir(sh, &path),
             ("open", Some(path)) if row.is_some() => self.open_file(&path),
             ("unfold", Some(path)) if dir && !unfolded => self.toggle_dir(sh, &path),
@@ -829,6 +855,10 @@ impl Pane {
             el = el.draggable_reference(Ref::file(path));
         }
 
+        // A changed file: its diff is a click away.
+        let diff = (!row.dir && row.mark != Mark::None).then(|| {
+            icon_button("pencil").size(20.).tooltip("Show diff").on_click(action("show-diff", row.path))
+        });
         if row.flat {
             // A filter match: the file name, then its folder.
             let folder = row.path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -863,7 +893,8 @@ impl Pane {
                     d.child(div().flex_none().size(6.).rounded(3.).bg(color))
                 });
         }
-        el.when(row.menu, |d| d.child(self.context_menu(row.path, row.dir)))
+        el.when_some(diff, |d, diff| d.child(diff))
+            .when(row.menu, |d| d.child(self.context_menu(row.path, row.dir, row.mark)))
     }
 
     /// The filter box, the tree (or filter matches) and the selection footer;
@@ -1015,7 +1046,7 @@ impl Pane {
             .child(menu_item("Open folder…", false, "open-project".into()))
     }
 
-    fn context_menu(&self, path: &str, dir: bool) -> El {
+    fn context_menu(&self, path: &str, dir: bool, mark: Mark) -> El {
         let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-menu", "row-menu")
             .child(menu_item("Copy relative path", false, action("copy-rel", path)))
             .child(menu_item("Copy full path", false, action("copy-abs", path)))
@@ -1025,6 +1056,9 @@ impl Pane {
             false,
             action("open", path),
         ));
+        if !dir && mark != Mark::None {
+            menu = menu.child(menu_item("Show diff", false, action("show-diff", path)));
+        }
         if !dir {
             menu = menu.child(menu_item("Open containing folder", false, action("open-folder-of", path)));
             menu = menu.child(menu_item("Open in a new pane", false, action("open-in-pane", path)));
@@ -1070,6 +1104,10 @@ impl Pane {
                 if let Some(path) = self.absolute(arg) {
                     host::open_in_tab(&Ref::file(path).as_string());
                 }
+            }
+            "show-diff" => {
+                self.close_menu();
+                self.show_diff(sh, arg);
             }
             "menu" => self.open_menu(arg),
             "close-menu" => self.close_menu(),
@@ -1134,6 +1172,7 @@ fn key_hints(sh: &Shared) -> El {
         format!("{} open", key("open")),
         format!("{}{} fold", key("fold"), key("unfold")),
         format!("{mention} mention"),
+        format!("{} diff", key("diff")),
         format!("{} filter", key("filter")),
     ];
     div()
