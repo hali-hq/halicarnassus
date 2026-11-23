@@ -38,7 +38,8 @@ fn source_repo() -> Option<PathBuf> {
         .and_then(|plugins| plugins.parent().map(Path::to_path_buf))
 }
 
-/// What kind of copy this is, in a few words.
+/// What kind of copy this is, in a few words. `scripts/install.sh` matches
+/// "built from the source tree at <path>".
 fn kind(app: &Path) -> String {
     let mut kind = match &source_repo() {
         Some(repo) => format!("built from the source tree at {}", repo.display()),
@@ -104,8 +105,8 @@ fn host_status(repo: &Path) -> String {
         .output();
     match out {
         Ok(out) if out.status.success() => {
-            let changed: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap_or_default().lines().collect();
-            host_summary(commit, dirty, &changed)
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            host_summary(commit, dirty, &stdout.lines().collect::<Vec<_>>())
         }
         Ok(out) => format!("can't tell: git: {}", String::from_utf8_lossy(&out.stderr).trim()),
         Err(err) => format!("can't tell: couldn't run git: {err}"),
@@ -113,15 +114,17 @@ fn host_status(repo: &Path) -> String {
 }
 
 /// The `host:` line of `hal whoami`, from the host files changed since `commit`.
+/// `scripts/install.sh` stops when it starts with "up to date".
 fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
     const SHOWN: usize = 3;
     if changed.is_empty() {
         return "up to date with its source tree: plugin changes hot-reload, no restart needed".to_owned();
     }
-    let mut files = changed.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
-    if changed.len() > SHOWN {
-        files.push_str(&format!(" and {} more", changed.len() - SHOWN));
-    }
+    let files = changed[..changed.len().min(SHOWN)].join(", ");
+    let files = match changed.len().saturating_sub(SHOWN) {
+        0 => files,
+        more => format!("{files} and {more} more"),
+    };
     let count = match changed.len() {
         1 => "1 host file".to_owned(),
         n => format!("{n} host files"),
