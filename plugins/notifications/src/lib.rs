@@ -401,7 +401,11 @@ impl Plugin for Notifications {
         match view.surface.as_str() {
             TOASTS => self.render_toasts(),
             history::PANEL => {
-                let toasts: Vec<u64> = self.toasts(&host::notifications()).iter().map(|n| n.id).collect();
+                let toasts: Vec<u64> = self
+                    .toasts(&host::notifications())
+                    .iter()
+                    .map(|n| n.id)
+                    .collect();
                 self.history.render(view, &toasts)
             }
             _ => div(),

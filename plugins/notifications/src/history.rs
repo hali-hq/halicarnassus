@@ -24,9 +24,17 @@ pub const KEYS: [(&str, &str, &[&str]); 6] = [
     ("history-next", "Notifications: Next", &["down", "j"]),
     ("history-prev", "Notifications: Previous", &["up", "k"]),
     ("history-open", "Notifications: Open", &["enter"]),
-    ("history-remove", "Notifications: Remove from history", &["d", "backspace"]),
+    (
+        "history-remove",
+        "Notifications: Remove from history",
+        &["d", "backspace"],
+    ),
     ("history-read", "Notifications: Mark all read", &["m"]),
-    ("history-clear", "Notifications: Clear history", &["shift-backspace"]),
+    (
+        "history-clear",
+        "Notifications: Clear history",
+        &["shift-backspace"],
+    ),
 ];
 
 #[derive(Clone, Default)]
@@ -48,7 +56,19 @@ pub struct Entry {
     read: bool,
 }
 
-persist!(Entry { id, source, source_name, kind, level, title, body, open, at, closed, read });
+persist!(Entry {
+    id,
+    source,
+    source_name,
+    kind,
+    level,
+    title,
+    body,
+    open,
+    at,
+    closed,
+    read
+});
 
 #[derive(Default)]
 pub struct History {
@@ -65,7 +85,10 @@ impl History {
         let entries = host::kv_get(KV)
             .and_then(|saved| util::restore::<Vec<Entry>>(Some(saved)))
             .unwrap_or_default();
-        History { entries, ..History::default() }
+        History {
+            entries,
+            ..History::default()
+        }
     }
 
     fn save(&self) {
@@ -141,7 +164,10 @@ impl History {
             host::dismiss_notification(id);
         }
         // Select the next row down (an older entry), else the one above.
-        let below = at.checked_sub(1).and_then(|i| self.entries.get(i)).map(|e| e.id);
+        let below = at
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.id);
         let above = self.entries.get(at + 1).map(|e| e.id);
         self.entries.remove(at);
         self.selected = below.or(above);
@@ -171,7 +197,9 @@ impl History {
         if ids.is_empty() {
             return;
         }
-        let here = self.selected.and_then(|id| ids.iter().position(|&i| i == id));
+        let here = self
+            .selected
+            .and_then(|id| ids.iter().position(|&i| i == id));
         let next = match here {
             None => 0,
             Some(ix) => ix.saturating_add_signed(step).min(ids.len() - 1),
@@ -238,8 +266,16 @@ impl History {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> = KEYS
+                .iter()
+                .map(|(name, ..)| (*name, host::keys_for(name)))
+                .collect();
+            host::set_view_keys(
+                &keys
+                    .iter()
+                    .flat_map(|(_, k)| k.iter().cloned())
+                    .collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
@@ -283,17 +319,29 @@ impl History {
                 d.child(ghost_button("Clear").on_click("history-clear"))
             });
         let body = if rows.is_empty() {
-            div().p(24.).flex_col().items_center().gap(6.).child(
-                text("No notifications yet.").text_sm().text_color("text-muted"),
-            ).child(
-                text("Toasts land here too, so one that faded isn't lost.")
-                    .text_xs()
-                    .text_color("text-faint"),
-            )
+            div()
+                .p(24.)
+                .flex_col()
+                .items_center()
+                .gap(6.)
+                .child(
+                    text("No notifications yet.")
+                        .text_sm()
+                        .text_color("text-muted"),
+                )
+                .child(
+                    text("Toasts land here too, so one that faded isn't lost.")
+                        .text_xs()
+                        .text_color("text-faint"),
+                )
         } else {
             div().flex_col().py(4.).children(rows)
         };
-        let label = |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| util::pretty_keys(k));
+        let label = |name: &str| {
+            self.keys_of(name)
+                .first()
+                .map_or_else(String::new, |k| util::pretty_keys(k))
+        };
         let hints = [
             format!("{}{} select", label("history-prev"), label("history-next")),
             format!("{} open", label("history-open")),
@@ -306,7 +354,15 @@ impl History {
             .flex_col()
             .on_click(action("history-focus", view.id))
             .child(header)
-            .child(div().id(ROWS).flex_1().min_h(0.).scroll_y().flex_col().child(body))
+            .child(
+                div()
+                    .id(ROWS)
+                    .flex_1()
+                    .min_h(0.)
+                    .scroll_y()
+                    .flex_col()
+                    .child(body),
+            )
             .child(
                 div()
                     .flex_none()
@@ -396,7 +452,11 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
                         .text_color(if e.read { "text-muted" } else { "text" }),
                 )
                 .when(!e.body.is_empty(), |d| {
-                    d.child(text(super::clip(&e.body, MAX_BODY)).text_xs().text_color("text-muted"))
+                    d.child(
+                        text(super::clip(&e.body, MAX_BODY))
+                            .text_xs()
+                            .text_color("text-muted"),
+                    )
                 })
                 .child(text(meta.join(" · ")).text_xs().text_color("text-faint")),
         )
