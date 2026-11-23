@@ -1,7 +1,7 @@
 //! The Plugins and Layout sections of Settings: see what's running,
-//! customize any plugin with Claude (edits hot-reload), create new ones from
-//! an idea, and arrange the window: pick a layout and open any panel in a
-//! pane.
+//! customize any plugin with Claude, load (publish) changes to their source,
+//! create new ones from an idea, and arrange the window: pick a layout and
+//! open any panel in a pane.
 
 use hal_sdk::*;
 
@@ -31,7 +31,7 @@ impl Plugin for Manager {
         manifest("hal.plugins", "Plugins")
             .description("Manage, customize and create plugins; arrange the window")
             .settings("plugins", "Plugins", "puzzle")
-            .setting("installed", "Installed plugins", "customize reload turn off disable reset update merge")
+            .setting("installed", "Installed plugins", "customize reload load changes publish live reload turn off disable reset update merge")
             .setting("new", "New plugin", "create build idea scaffold")
             .setting("toolchain", "Plugin toolchain", "rust wasm install remove compiler")
             .settings("layout", "Layout", "layout")
@@ -125,6 +125,8 @@ impl Plugin for Manager {
                 host::customize_plugin(arg);
             }
             "reload" => host::reload_plugin(arg),
+            "live-on" => host::set_plugin_live_reload(arg, true),
+            "live-off" => host::set_plugin_live_reload(arg, false),
             "merge-update" => {
                 host::close_modal();
                 host::merge_plugin_update(arg);
@@ -177,8 +179,13 @@ impl Manager {
 
     fn plugins_tab(&self) -> El {
         let mut statuses = host::plugins();
-        // Anything that needs attention first.
-        statuses.sort_by_key(|p| (p.update.is_none() && !p.paused, !p.builtin, p.name.to_lowercase()));
+        let sources = host::plugin_sources();
+        let has_unpublished = |id: &str| sources.iter().any(|s| s.id == id && s.unpublished);
+        // Anything that needs attention first, changes waiting to load included.
+        statuses.sort_by_key(|p| {
+            let fine = p.update.is_none() && !p.paused && !has_unpublished(&p.id);
+            (fine, !p.builtin, p.name.to_lowercase())
+        });
         let mut col = div()
             .flex_col()
             .gap(8.)
@@ -191,7 +198,8 @@ impl Manager {
                     .child(
                         text(
                             "Everything in this window is a plugin. Customize one and Claude edits its \
-                             source; the window updates as soon as it rebuilds.",
+                             source; the window updates when Claude publishes the changes, or \
+                             when you load them here.",
                         )
                         .flex_1()
                         .min_w_0()
@@ -229,10 +237,15 @@ impl Manager {
                 PluginState::Loaded if p.error.is_some() => ("build failed", "warning"),
                 PluginState::Loaded => ("running", "success"),
                 PluginState::Building => ("building…", "info"),
+                // New, waiting to be published (Load changes).
+                PluginState::Failed if p.error.is_none() && p.build.is_none() => ("not loaded", "text-faint"),
                 PluginState::Failed => ("failed", "danger"),
                 PluginState::Disabled => ("off", "text-faint"),
             };
             let error_open = self.expanded_error.as_deref() == Some(p.id.as_str());
+            let source = sources.iter().find(|s| s.id == p.id);
+            let unpublished = source.is_some_and(|s| s.unpublished);
+            let live = source.is_some_and(|s| s.live_reload);
             col = col.child(
                 div()
                     .p(12.)
@@ -305,7 +318,20 @@ impl Manager {
                     .when(!p.description.is_empty(), |d| {
                         d.child(text(p.description.clone()).text_xs().text_color("text-muted"))
                     })
-                    .when_some(p.build.as_ref(), |d, build| d.child(build_row(&p, build)))
+                    .when(p.build.is_some() || source.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_row()
+                                .items_center()
+                                .gap(8.)
+                                .child(match &p.build {
+                                    Some(build) => build_row(&p, build, unpublished).flex_1().min_w_0(),
+                                    None => div().flex_1(),
+                                })
+                                .when(source.is_some(), |d| d.child(live_reload_toggle(&p.id, live))),
+                        )
+                    })
+                    .when(unpublished, |d| d.child(unpublished_row(&p, live)))
                     .when(p.paused, |d| {
                         d.child(
                             text(
@@ -436,7 +462,8 @@ impl Manager {
             .child(
                 text(
                     "Describe what you want. Halicarnassus scaffolds a plugin, opens it in a pane, \
-                     and opens a Claude thread that builds it. Every save updates the window.",
+                     and opens a Claude thread that builds it. The pane updates each time Claude \
+                     publishes a round of changes.",
                 )
                 .text_sm()
                 .text_color("text-muted"),
@@ -459,6 +486,74 @@ impl Manager {
                 ),
             )
     }
+}
+
+/// Its source changed since the running build (or it hasn't loaded yet):
+/// saving doesn't load anything, so offer to.
+fn unpublished_row(p: &PluginStatus, live: bool) -> El {
+    let (title, detail) = if p.build.is_none() {
+        ("Not loaded yet", "Its source hasn't been built and loaded.")
+    } else if live {
+        ("Unpublished changes", "Live reload loads them once they build.")
+    } else {
+        ("Unpublished changes", "Saved edits to its source aren't running yet.")
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .p(8.)
+        .rounded(8.)
+        .bg("surface-raised")
+        .child(icon("alert").size(12.).text_color("warning").flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .child(text(title).text_xs().medium().text_color("warning"))
+                .child(text(detail).text_xs().text_color("text-muted")),
+        )
+        .child(
+            primary_button("Load changes")
+                .flex_none()
+                .tooltip("Build its source now and swap the build in (the old one keeps running if it fails)")
+                .on_click(action("reload", &p.id)),
+        )
+}
+
+/// "Live reload" with a check: when on, saving the plugin's source rebuilds
+/// and reloads it right away.
+fn live_reload_toggle(id: &str, on: bool) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .hover(|s| s.bg("surface-hover"))
+        .tooltip(if on {
+            "Saving its source rebuilds and reloads it right away. Click to wait for Load changes instead."
+        } else {
+            "Rebuild and reload it every time its source is saved, instead of waiting for Load changes \
+             (handy for tweaking a theme or layout by hand)"
+        })
+        .on_click(action(if on { "live-off" } else { "live-on" }, id))
+        .child(
+            div()
+                .size(12.)
+                .rounded(3.)
+                .border_1()
+                .border_color(if on { "accent" } else { "border-strong" })
+                .when(on, |d| d.bg("accent"))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .when(on, |d| d.child(icon("check").size(10.).text_color("app-bg"))),
+        )
+        .child(text("Live reload").text_xs().text_color(if on { "text" } else { "text-faint" }))
 }
 
 /// A newer built-in that couldn't be merged into the user's copy by itself.
@@ -633,7 +728,7 @@ fn checkout_label(git: &SourceGit) -> String {
 
 /// "v0.1.0 · built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted
 /// changes", with where it came from in the tooltip.
-fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
+fn build_row(p: &PluginStatus, build: &PluginBuild, unpublished: bool) -> El {
     let mut parts = Vec::new();
     if !p.version.is_empty() {
         parts.push(format!("v{}", p.version));
@@ -650,10 +745,6 @@ fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
             Some(n) => parts.push(format!("{n} uncommitted changes")),
         }
     }
-    let newer = matches!((build.source_modified_at, build.built_at), (Some(src), Some(bin)) if src > bin);
-    if newer {
-        parts.push("source changed since".into());
-    }
     let mut tip = Vec::new();
     if let Some(dir) = &p.source_dir {
         tip.push(format!("Source: {dir}"));
@@ -663,7 +754,8 @@ fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
         if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }.to_owned(),
     );
     // Off main is flagged once, in a banner above the cards.
-    let color = if newer { "warning" } else { "text-faint" };
+    // Unpublished changes get a row of their own below.
+    let color = if unpublished { "warning" } else { "text-faint" };
     text(parts.join(" · ")).text_xs().text_color(color).truncate().tooltip(tip.join("\n"))
 }
 

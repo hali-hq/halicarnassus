@@ -1,5 +1,5 @@
 //! User choices about the plugin UI: the active layout, disabled plugins,
-//! capabilities the user allowed or declined, and projects whose plugins they
+//! plugins that reload live, capabilities the user allowed or declined, and projects whose plugins they
 //! trust. Saved to `ui.json` in the data dir.
 //! (Older files also have `regions`; they're ignored now.)
 
@@ -18,6 +18,10 @@ pub struct UiConfig {
     /// Plugin ids the user switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Plugin ids that reload as soon as their source is saved. Others
+    /// wait for their changes to be published (`hal build`, Load changes).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub live_reload: BTreeSet<String>,
     /// Project folder → "project-plugins" → whether the user trusts its
     /// plugins (`grants::project_trust`). Missing: not asked yet. Older files
     /// also keep plugin grants here under manifest ids; they move to

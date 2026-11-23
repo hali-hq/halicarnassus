@@ -240,7 +240,7 @@ hal: drive the running Halicarnassus app.
   hal panels                        layouts, panels, and the kinds of reference plugins show
   hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
-  hal build <id>                    build now and wait; prints compiler errors, fails if it fails
+  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
   hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>,
                                     a web page (https://…)… (the layout picks the pane: the one
@@ -409,8 +409,8 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
         }
         (Some("customize"), Some(id)) => cx.update(|cx| match manager::source_for_editing(id, cx) {
             Ok((plugin_id, _, dir)) => ok(format!(
-                "Edit {plugin_id} in {}\nSaved changes rebuild and hot-reload; run `hal build {plugin_id}` \
-                 to see errors.",
+                "Edit {plugin_id} in {}\nSaving doesn't change the running app: run `hal build {plugin_id}` \
+                 when a round of edits is done to load it (or see the compiler errors).",
                 dir.display()
             )),
             Err(err) => fail(err),
@@ -926,6 +926,8 @@ fn state_name(p: &t::PluginStatus) -> &'static str {
         t::PluginState::Loaded if p.error.is_some() => "running, last build failed",
         t::PluginState::Loaded => "running",
         t::PluginState::Building => "building",
+        // Never loaded, and nothing went wrong: new, waiting to be published.
+        t::PluginState::Failed if p.error.is_none() && p.build.is_none() => "not loaded yet",
         t::PluginState::Failed => "failed",
         t::PluginState::Disabled => "off",
     }
@@ -933,6 +935,14 @@ fn state_name(p: &t::PluginStatus) -> &'static str {
 
 fn status(id: Option<&str>, cx: &mut App) -> Reply {
     let statuses = cx.global::<PluginRegistry>().statuses(cx);
+    let sources = cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>());
+    let source = |p: &t::PluginStatus| sources.iter().find(|s| s.id == p.id);
+    let unpublished = |p: &t::PluginStatus| {
+        source(p)
+            .filter(|s| s.unpublished)
+            .map(|_| format!("unpublished changes: saving doesn't load them; `hal build {}` does", p.id))
+    };
+    let live = |p: &t::PluginStatus| source(p).is_some_and(|s| s.live_reload);
     let kind = |p: &t::PluginStatus| {
         if p.customized {
             "built-in, customized"
@@ -952,6 +962,12 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
             if let Some(dir) = &p.source_dir {
                 line.push_str(&format!("\n    source: {dir}"));
+                if live(p) {
+                    line.push_str(" (live reload: saving loads it)");
+                }
+            }
+            if let Some(note) = unpublished(p) {
+                line.push_str(&format!("\n    {note}"));
             }
             if let Some(build) = &p.build {
                 line.push_str(&format!("\n    build: {}", build_line(build, now)));
@@ -1001,6 +1017,12 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     }
     if let Some(dir) = &p.source_dir {
         out.push_str(&format!("  source: {dir}\n"));
+        if live(p) {
+            out.push_str("  live reload: on (saving its source rebuilds and loads it)\n");
+        }
+    }
+    if let Some(note) = unpublished(p) {
+        out.push_str(&format!("  {note}\n"));
     }
     if let Some(build) = &p.build {
         out.push_str(&build_details(build, now));
@@ -1389,7 +1411,7 @@ mod tests {
     fn usage_picks_a_commands_entries() {
         assert_eq!(
             usage(HELP, "hal build").as_deref(),
-            Some("  hal build <id>                    build now and wait; prints compiler errors, fails if it fails")
+            Some("  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails")
         );
         // Continuation lines come along; every `hal mouse …` entry does.
         let mouse = usage(HELP, "hal mouse").unwrap();

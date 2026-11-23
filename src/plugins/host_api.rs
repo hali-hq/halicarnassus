@@ -842,6 +842,13 @@ impl Host for HostState {
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
         self.effects.push(Effect::SetPluginEnabled(id, enabled));
     }
+    fn plugin_sources(&mut self) -> Vec<t::PluginSource> {
+        let cx = self.app();
+        cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>())
+    }
+    fn set_plugin_live_reload(&mut self, id: String, on: bool) {
+        self.effects.push(Effect::SetPluginLiveReload(id, on));
+    }
 
     // ---- Theme -------------------------------------------------------------------
 
