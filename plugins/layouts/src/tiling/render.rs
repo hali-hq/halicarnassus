@@ -1,0 +1,504 @@
+//! Drawing the panes: tiles, headers, tab strips, menus.
+
+use super::*;
+
+pub(super) struct Ctx {
+    /// Everything a pane can show (threads first, most recent first).
+    pub(super) catalog: Vec<CatalogItem>,
+    /// Where the user went lately (`host::recent`) and the active thread
+    /// (`thread:<id>`), which pickers list first. Fetched when a picker is
+    /// drawn, not on every render.
+    pub(super) recent: OnceCell<Vec<String>>,
+    pub(super) active: OnceCell<Option<String>>,
+    pub(super) panes: usize,
+    pub(super) focused: u32,
+    /// The pane under the ghost's glass while choosing where it goes: the
+    /// new one (drawn as the ghost alone) or the one being moved.
+    pub(super) ghost: Option<u32>,
+    /// Each pane's width in px, as the window is now (none before the
+    /// layout knows its own width).
+    pub(super) widths: Vec<(u32, f32)>,
+}
+
+impl Ctx {
+    /// Whether pane `id` is too narrow for its split buttons: then its header
+    /// keeps only the grip, the title (as much as fits) and ✕.
+    pub(super) fn cramped(&self, id: u32) -> bool {
+        self.widths.iter().any(|(p, w)| *p == id && *w < CRAMPED_BELOW)
+    }
+
+    /// Whether pane `id` is so narrow that only ✕ fits in its header (the
+    /// grip goes too; the pane still moves by keys and ⌘-drag from the
+    /// sidebar).
+    pub(super) fn sliver(&self, id: u32) -> bool {
+        self.widths.iter().any(|(p, w)| *p == id && *w < SLIVER_BELOW)
+    }
+
+    pub(super) fn recent(&self) -> &[String] {
+        self.recent.get_or_init(host::recent)
+    }
+
+    pub(super) fn active(&self) -> Option<&str> {
+        self.active.get_or_init(active_ref).as_deref()
+    }
+
+    pub(super) fn title(&self, reference: &str) -> String {
+        title_of(&self.catalog, reference)
+    }
+}
+
+/// What a pane showing `reference` is called: its catalog title, else
+/// something readable from the reference (never a bare id like "term-2").
+pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
+    if reference.is_empty() {
+        return "New pane".into();
+    }
+    if let Some(item) = catalog.iter().find(|i| i.entry.reference == reference) {
+        return item.entry.title.clone();
+    }
+    let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
+    let last = || r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned();
+    match r.kind.as_str() {
+        Ref::FILE | Ref::PANEL => last(),
+        Ref::TERMINAL => "Terminal".into(),
+        Ref::THREAD => "Conversation".into(),
+        // A plugin's own kind ("me.todo"): its last part.
+        kind => kind.rsplit('.').next().unwrap_or(kind).to_owned(),
+    }
+}
+
+impl Tiling {
+    /// The layout, `width` px wide (0 until it's known). `titlebar`: its
+    /// top row doubles as the window's title bar (nothing is drawn above it).
+    pub fn render(&self, width: f32, titlebar: bool) -> El {
+        // The accent marks where ⌘D and ⌘W go.
+        let mut cx = Ctx {
+            catalog: host::catalog(),
+            recent: OnceCell::new(),
+            active: OnceCell::new(),
+            panes: self.pane_count(),
+            focused: self.command_pane(),
+            ghost: None,
+            widths: Vec::new(),
+        };
+        // Choosing where a pane goes: the panes as Enter would leave them,
+        // with the ghost's glass on that pane.
+        let chosen = self.chosen();
+        let tree = match &chosen {
+            Some(chosen) => {
+                cx.ghost = Some(chosen.pane);
+                &chosen.tree
+            }
+            None => &self.root,
+        };
+        if width > 0. {
+            cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
+        }
+        div().size_full().relative().child(self.tile(tree, titlebar, true, &cx))
+    }
+
+    /// `top`/`left`: the tile touches the window's top edge / left edge.
+    pub(super) fn tile(&self, tile: &Tile, top: bool, left: bool, cx: &Ctx) -> El {
+        match tile {
+            Tile::Pane(pane) => self.pane(pane, top, left, cx),
+            Tile::Split { id, axis, sizes, children } => split(format!("tile-{id}"), *axis, sizes.clone())
+                .min_size(MIN_PANE)
+                .children(children.iter().enumerate().map(|(ix, child)| {
+                    let (top, left) = match axis {
+                        Axis::Horizontal => (top, left && ix == 0),
+                        Axis::Vertical => (top && ix == 0, left),
+                    };
+                    let el = self.tile(child, top, left, cx);
+                    // The boundary a resize key just moved: an accent line
+                    // along the start of the tile after it.
+                    match self.flash {
+                        Some(f) if f.split == *id && f.boundary + 1 == ix => {
+                            let line = match axis {
+                                Axis::Horizontal => div().w(2.).h_full(),
+                                Axis::Vertical => div().h(2.).w_full(),
+                            };
+                            div()
+                                .size_full()
+                                .relative()
+                                .child(el)
+                                .child(line.absolute().top(0.).left(0.).bg("accent"))
+                        }
+                        _ => el,
+                    }
+                })),
+        }
+    }
+
+    pub(super) fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+        let id = pane.id;
+        let ghost = cx.ghost == Some(id);
+        if ghost && self.moving.is_none() {
+            // The new pane: only the ghost until Enter.
+            return Self::ghost().size_full();
+        }
+        let sidebarish = pane.show == SIDEBAR;
+        div()
+            .size_full()
+            .flex_col()
+            .relative()
+            .when(sidebarish, |d| d.bg("sidebar-bg"))
+            .drop_target(action("tile-drop", id))
+            .reference_drop_target(action("tile-drop", id))
+            // With tabs, their strip is the top row (the title bar's, in the
+            // top row of panes) and the header sits under it.
+            .when(pane.tab_count() > 1, |d| d.child(Self::tab_strip(pane, top, left, cx)))
+            .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
+            .child(if pane.show.is_empty() {
+                self.empty_pane(pane, cx)
+            } else {
+                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
+            })
+            // The pane being moved, in its new place under the glass.
+            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+    }
+
+    /// A pane's tabs: click one to show it, drag to reorder, drop something
+    /// on the strip for a new tab. Tabs behind others say what's going on
+    /// in them.
+    pub(super) fn tab_strip(pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+        let id = pane.id;
+        let height = if top { TITLEBAR_H } else { TAB_STRIP_H };
+        let mut strip = div()
+            .h(height)
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(2.)
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
+            .pr(6.)
+            .bg("sidebar-bg")
+            .border_b(1.)
+            .border_color("border")
+            .overflow_hidden()
+            .when(top, |d| d.window_drag())
+            .reference_drop_target(action("tab-strip", id));
+        for (ix, show) in pane.tab_shows().into_iter().enumerate() {
+            let current = ix == pane.current_tab();
+            let title = cx.title(show);
+            let status = if current {
+                None
+            } else {
+                cx.catalog.iter().find(|i| i.entry.reference == show).and_then(|i| i.entry.status.clone())
+            };
+            strip = strip.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .h(24.)
+                    .pl(10.)
+                    .pr(3.)
+                    .min_w(48.)
+                    .max_w(MAX_TAB_W)
+                    .shrink(1.)
+                    .rounded(6.)
+                    .text_sm()
+                    // Every tab has the border, so the current one's doesn't
+                    // make it wider; only the current one shows it.
+                    .border_1()
+                    .when(current, |d| d.bg("surface-raised").border_color("border").text_color("text"))
+                    .when(!current, |d| {
+                        d.border_color(faded("border", 0.))
+                            .text_color("text-muted")
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                    })
+                    .tooltip(title.clone())
+                    .on_click(format!("tab-go:{id}:{ix}"))
+                    .draggable(format!("tab:{id}:{ix}"))
+                    .drop_target(format!("tab-drop:{id}:{ix}"))
+                    .reference_drop_target(format!("tab-drop:{id}:{ix}"))
+                    .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
+                        d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(16.)
+                            .rounded(4.)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .text_color("text-faint")
+                            .hover(|s| s.bg("surface-hover").text_color("text"))
+                            .tooltip("Close tab")
+                            .on_click(format!("tab-close:{id}:{ix}"))
+                            .child(icon("x").size(10.)),
+                    ),
+            );
+        }
+        strip.child(
+            div()
+                .flex_none()
+                .size(22.)
+                .rounded(5.)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .text_color("text-faint")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
+                .tooltip("New tab  ⌘T")
+                .on_click(action("tab-new", id))
+                .child(icon("plus").size(12.)),
+        )
+    }
+
+    /// A pane that shows nothing yet: the picker, in place, as tall as the
+    /// pane.
+    pub(super) fn empty_pane(&self, pane: &Pane, cx: &Ctx) -> El {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .pt(28.)
+            .pb(12.)
+            .px(16.)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(680.)
+                    .flex_1()
+                    .min_h_0()
+                    .flex_col()
+                    .gap(8.)
+                    .child(text("What should this pane show?").text_sm().medium().text_color("text-muted"))
+                    .child(self.picker(pane, cx, true)),
+            )
+    }
+
+    pub(super) fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+        let id = pane.id;
+        let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
+        let focused = cx.panes > 1 && cx.focused == id;
+        let thread = pane.show.strip_prefix("thread:");
+        let title = match thread {
+            // A conversation's header: title, status, model…
+            // In a narrow pane it may add a second line under this one (`line`
+            // is this one's height): the row grows to fit.
+            Some(thread) => div().flex_1().min_w_0().min_h(height).flex_row().items_center().overflow_hidden().child(mount(
+                Ref::panel(HEADER),
+                format!("pane-{id}/header"),
+                if thread.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    props(&[("thread", thread), ("line", &height.to_string())])
+                },
+            )),
+            // The sidebar says what it is; a title would only repeat "Threads".
+            None if pane.show == SIDEBAR => div().flex_1(),
+            // Click the title to change what the pane shows.
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .h(height)
+                .relative()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .medium()
+                        .text_color("text-muted")
+                        .truncate()
+                        .cursor(CursorStyle::Pointer)
+                        .hover(|s| s.text_color("text"))
+                        .tooltip("Change what this pane shows")
+                        .on_click(action("tile-menu", id))
+                        .child(cx.title(&pane.show)),
+                )
+                .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
+        };
+        // Everything sits on the first line, `height` tall (beside the
+        // traffic lights in the top row); a conversation's header may add a
+        // second line under it.
+        let first_line = |el: El| div().h(height).flex_none().flex_row().items_center().child(el);
+        let sliver = cx.sliver(id);
+        let row = div()
+            .min_h(height)
+            .flex_none()
+            .flex_row()
+            .items_start()
+            .gap(2.)
+            .pl(if top && left { TRAFFIC_LIGHTS_W } else if sliver { 2. } else { 6. })
+            .pr(if sliver { 2. } else { 8. })
+            .border_b(1.)
+            .border_color(if focused { "accent" } else { "border" })
+            .when(top, |d| d.window_drag())
+            .when(!sliver, |d| d.child(first_line(
+                div()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .w(16.)
+                    .h(24.)
+                    .rounded(4.)
+                    .cursor(CursorStyle::Pointer)
+                    .text_color(if focused { "accent" } else { "text-faint" })
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .tooltip("Drag to move this pane")
+                    .draggable(action("pane", id))
+                    .child(icon("grip").size(14.)),
+            )))
+            .child(title)
+            // Always shown: appearing on hover squeezed the header, so
+            // everything in it (the session details button…) jumped about.
+            .child(first_line(self.tools(pane, cx)));
+        // A click anywhere else on the header focuses the pane (a
+        // conversation's header is a view in the pane, so the host already
+        // says so: `focus_view`). The buttons, grip and title stop the press
+        // before it gets here. It's on a node around the row, not the row: the
+        // host stops a clicked node's press, which would keep the row's
+        // window drag from starting; this way the drag sees it first.
+        match thread {
+            Some(_) => row,
+            None => div().flex_none().on_click(action("tile-focus-pane", id)).child(row),
+        }
+    }
+
+    pub(super) fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
+        let id = pane.id;
+        // Fixed panels (the sidebar…) are often narrow and rarely split: their
+        // split buttons are in the menu their title opens, so the header fits.
+        let splits = !pane.is_fixed() && !cx.cramped(id);
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(2.)
+            .when(splits, |d| {
+                d.child(
+                    icon_button("columns")
+                        .flex_none()
+                        .tooltip("Split right (⌘D)")
+                        .on_click(action("tile-split-right", id)),
+                )
+                .child(
+                    icon_button("rows")
+                        .flex_none()
+                        .tooltip("Split down (⇧⌘D)")
+                        .on_click(action("tile-split-down", id)),
+                )
+            })
+            .when(cx.panes > 1, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(icon_button("x").tooltip("Close pane (⌘W)").on_click(action("tile-close", id)))
+                        .when(self.confirm_close == Some(id), |d| d.child(Self::confirm_card(pane, cx))),
+                )
+            })
+    }
+
+    /// "Close this pane?" when something runs in it.
+    pub(super) fn confirm_card(pane: &Pane, cx: &Ctx) -> El {
+        let id = pane.id;
+        // ⌘W closes a pane's shown tab while it has several.
+        let tab = pane.tab_count() > 1;
+        overlay(OverlayAnchor::BelowRight)
+            .on_click_outside("tile-close-cancel")
+            .id(format!("tile-confirm-{id}"))
+            .mt(4.)
+            .w(280.)
+            .p(12.)
+            .rounded(10.)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .flex_col()
+            .gap(10.)
+            .child(text(if tab { "Close this tab?" } else { "Close this pane?" }).text_sm().medium().text_color("text"))
+            .child(text(confirm_text(&pane.show, &cx.title(&pane.show), tab)).text_xs().text_color("text-muted"))
+            .child(
+                div()
+                    .flex_row()
+                    .justify_end()
+                    .gap(6.)
+                    .child(ghost_button("Cancel").on_click("tile-close-cancel"))
+                    .child(primary_button(if tab { "Close tab  ⌘W" } else { "Close pane  ⌘W" }).on_click(action("tile-close", id))),
+            )
+    }
+
+    pub(super) fn menu(&self, pane: &Pane, cx: &Ctx) -> El {
+        let id = pane.id;
+        let item = |label: String, selected: bool, act: String| {
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(5.)
+                .rounded(6.)
+                .text_sm()
+                .hover(|s| s.bg("surface-hover"))
+                .on_click(act)
+                .child(div().w(14.).flex_none().when(selected, |d| d.child(icon("check").size(12.).text_color("accent"))))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+        };
+        // Under the title that opens it.
+        let mut menu = overlay(OverlayAnchor::BelowLeft)
+            .on_click_outside("tile-close-menu")
+            .id(format!("tile-menu-{id}"))
+            .mt(4.)
+            .w(360.)
+            .p(4.)
+            .rounded(10.)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .flex_col();
+        // An empty pane already shows the picker (one field per pane).
+        if !pane.show.is_empty() {
+            menu = menu.child(self.picker(pane, cx, false)).child(div().h(1.).my(4.).bg("border"));
+        }
+        menu = menu
+            .child(item("Split right".into(), false, action("tile-split-right", id)))
+            .child(item("Split down".into(), false, action("tile-split-down", id)));
+        if cx.panes > 1 {
+            menu = menu
+                .child(div().h(1.).my(4.).bg("border"))
+                .child(item("Close pane".into(), false, action("tile-close", id)));
+        }
+        // The presets and Equalize, as in ⌘K.
+        menu = menu.child(div().h(1.).my(4.).bg("border")).child(
+            div().px(10.).pt(4.).pb(2.).text_xs().text_color("text-muted").child("Layout"),
+        );
+        for (_, name, title) in Preset::ALL {
+            menu = menu.child(item(title.into(), false, format!("tile-preset:{id}:{name}")));
+        }
+        if cx.panes > 1 {
+            menu = menu.child(item("Equalize pane sizes".into(), false, action("tile-equalize", id)));
+        }
+        menu
+    }
+}
+
+/// The slot a pane mounts what it shows in. The sidebar's is the same in
+/// every workspace, so switching keeps its one view (scroll position and
+/// all); only one workspace is drawn at a time.
+pub(super) fn slot_of(pane: &Pane) -> String {
+    if pane.show == SIDEBAR { SIDEBAR_SLOT.to_owned() } else { format!("pane-{}", pane.id) }
+}
+
+pub(super) const SIDEBAR_SLOT: &str = "sidebar";
+
+/// Why closing a pane needs a second look, by what it shows.
+pub(super) fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
+    let what = match Ref::parse(reference).map(|r| r.kind) {
+        Some(kind) if kind == Ref::THREAD => format!("Claude is still working in “{title}”."),
+        Some(kind) if kind == Ref::TERMINAL => format!("A program is still running in the terminal “{title}”."),
+        _ => format!("“{title}” is still running."),
+    };
+    let closing = if tab { "the tab" } else { "the pane" };
+    format!("{what} Closing {closing} doesn't stop it, and ⌘K opens it again.")
+}

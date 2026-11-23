@@ -1,0 +1,454 @@
+//! Showing references in panes: `open` and `put` requests, new threads, splitting,
+//! going back and forward, and closing panes.
+
+use super::*;
+
+impl Tiling {
+    /// Add `pane` to the tree with `put`, remembering the sizes from before
+    /// so closing it straight away puts them back. Returns whether it went in.
+    pub(super) fn add(&mut self, pane: Pane, put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool) -> bool {
+        let id = pane.id;
+        let before = self.shape();
+        if !put(&mut self.root, pane, &mut self.next_id) {
+            return false;
+        }
+        self.added = Some(Added { pane: id, before, after: self.shape() });
+        true
+    }
+
+    /// Put `pane` beside pane `beside` along `axis` (before or after it),
+    /// remembering the sizes for an undo: see [`Tiling::add`].
+    pub(super) fn add_beside(&mut self, beside: u32, pane: Pane, axis: Axis, before: bool) -> bool {
+        self.add(pane, |root, pane, next_id| root.insert(beside, pane, axis, before, next_id))
+    }
+
+    /// The pane showing `reference`, the one used most recently if several do.
+    pub(super) fn showing(&self, reference: &str) -> Option<u32> {
+        let ids = self.pane_ids();
+        let shows = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show == reference);
+        self.recent.iter().copied().find(|id| ids.contains(id) && shows(id)).or_else(|| ids.into_iter().find(shows))
+    }
+
+    /// Show `reference` (an `open` request). Returns whether the tree changed.
+    /// An opened thread becomes the active one.
+    pub fn open(&mut self, reference: &str, placement: Placement) -> bool {
+        let changed = self.place(reference, placement);
+        if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        changed
+    }
+
+    pub(super) fn place(&mut self, reference: &str, placement: Placement) -> bool {
+        // The terminal a preset asked for: into the pane it made for it.
+        if reference.starts_with("terminal:")
+            && let Some(id) = self.awaiting_terminal.take()
+            && let Some(pane) = self.root.pane_mut(id).filter(|p| p.show == TERMINAL)
+        {
+            pane.show = reference.to_owned();
+            return true;
+        }
+        // Fixed panels (the sidebar, Files…) never take a content pane's place:
+        // shown already, they're focused; the sidebar docks back on the left;
+        // anything else gets a pane of its own beside. Picking one from a
+        // pane's menu or dropping it on a pane still puts it right there.
+        if reference.starts_with("panel:") && placement != Placement::Beside {
+            if let Some(id) = self.showing(reference) {
+                let changed = self.focused != id;
+                self.focus(id);
+                return changed;
+            }
+            if self.reveal_hidden_tab(reference).is_some() {
+                return true;
+            }
+            if reference == SIDEBAR {
+                self.dock_sidebar();
+                return true;
+            }
+            return self.place(reference, Placement::Beside);
+        }
+        if placement == Placement::Auto
+            && let Some(id) = self.showing(reference)
+        {
+            let changed = self.focused != id;
+            self.focus(id);
+            return changed;
+        }
+        // A tab behind another in its pane: brought to the front.
+        if placement == Placement::Auto && self.reveal_hidden_tab(reference).is_some() {
+            return true;
+        }
+        match (placement, self.target_pane()) {
+            (Placement::Auto | Placement::Replace, Some(id)) => {
+                if let Some(pane) = self.root.pane_mut(id) {
+                    pane.navigate(reference);
+                }
+                self.focus(id);
+            }
+            // Beside the pane used last, or beside the focused one (the
+            // sidebar, say) when every pane is a fixed panel.
+            (_, target) => {
+                let beside = target.unwrap_or_else(|| self.focused());
+                let pane = Pane::new(self.next_id, reference);
+                self.next_id += 1;
+                let id = pane.id;
+                if self.add_beside(beside, pane, self.longer_side(beside), false) {
+                    self.focus(id);
+                }
+            }
+        }
+        true
+    }
+
+    /// Which way to split a pane so both halves stay usable: across its
+    /// longer side, taking the window as a typical 16:10.
+    pub(super) fn longer_side(&self, pane: u32) -> Axis {
+        const WINDOW_ASPECT: f32 = 1.6;
+        match self.root.extent(pane) {
+            Some((w, h)) if w * WINDOW_ASPECT < h => Axis::Vertical,
+            _ => Axis::Horizontal,
+        }
+    }
+
+    /// Point conversation panes that have no thread at one: those that stood
+    /// for the active thread (`thread:` without an id, from before panes held
+    /// references) and those whose thread is gone (deleted, or empty and never
+    /// saved). They get the active thread unless another pane shows it, else
+    /// the most recent thread no pane shows. Returns whether any changed.
+    pub fn fix_threads(&mut self) -> bool {
+        let mut threads = host::threads();
+        if threads.is_empty() {
+            return false;
+        }
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let exists = |id: &str| threads.iter().any(|t| t.id == id);
+        let active = host::active_thread().filter(|id| exists(id));
+        let mut changed = false;
+        // Tabs behind others whose thread is gone just close.
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id) {
+                changed |= p.retain_hidden_tabs(|show| show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t)));
+            }
+        }
+        for id in self.pane_ids() {
+            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:")) else { continue };
+            if exists(thread) {
+                continue;
+            }
+            let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
+            let free = |t: &String| !shown.contains(&format!("thread:{t}"));
+            let pick = active
+                .clone()
+                .filter(free)
+                .or_else(|| threads.iter().map(|t| t.id.clone()).find(free))
+                .or_else(|| active.clone());
+            if let (Some(pick), Some(pane)) = (pick, self.root.pane_mut(id)) {
+                pane.show = format!("thread:{pick}");
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// ⌘⇧N: a new thread in a new pane beside the one used last (in that
+    /// pane's project), focused, with the composer ready. The thread arrives
+    /// as the active one (see `thread_activated`).
+    pub fn new_thread_pane(&mut self) {
+        let beside = self.command_pane();
+        let cwd = self
+            .root
+            .pane(beside)
+            .and_then(|p| p.show.strip_prefix("thread:"))
+            .filter(|t| !t.is_empty())
+            .and_then(host::thread)
+            .map(|t| t.cwd)
+            .or_else(|| self.project.clone());
+        let pane = Pane::new(self.next_id, "");
+        self.next_id += 1;
+        let id = pane.id;
+        if self.add_beside(beside, pane, self.longer_side(beside), false) {
+            self.focus(id);
+            self.awaiting_thread = Some(id);
+            host::new_pane_thread(cwd.as_deref());
+        }
+    }
+
+    /// A thread became active: it fills the pane ⌘⇧N made for it, else the
+    /// focused panel (see `fill_focused_panel`), else it's revealed or opened
+    /// like any `open`. Returns whether the tree changed.
+    pub fn thread_activated(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        if let Some(pane) = self.awaiting_thread.take()
+            && let Some(p) = self.root.pane_mut(pane)
+        {
+            p.navigate(&reference);
+            self.focus(pane);
+            return true;
+        }
+        if self.fill_focused_panel(&reference) {
+            return true;
+        }
+        self.open(&reference, Placement::Auto)
+    }
+
+    /// ⌘N and the like go where you are: a new thread (`reference`, shown
+    /// nowhere yet) replaces a focused panel such as Tasks, which ⌘[ brings
+    /// back. `open` never replaces a panel, which suits things opened from
+    /// elsewhere, not this. Returns whether it did; a focused conversation
+    /// pane or sidebar leaves it to `open`, as before.
+    pub(super) fn fill_focused_panel(&mut self, reference: &str) -> bool {
+        let here = self.focused();
+        if self.root.pane(here).is_none_or(|p| !p.is_fixed() || p.show == SIDEBAR)
+            || self.showing(reference).is_some()
+            || self.hidden_tab_showing(reference).is_some()
+        {
+            return false;
+        }
+        let Some(p) = self.root.pane_mut(here) else { return false };
+        p.navigate(reference);
+        self.focus(here);
+        true
+    }
+
+    pub fn split_focused(&mut self, axis: Axis) {
+        self.split(self.command_pane(), axis);
+    }
+
+    /// ⌘[ / ⌘]: show what the pane showed before (or what it went back
+    /// from). Acts on the focused pane if it has somewhere to go, else on the
+    /// pane commands act on. Places that are gone (a deleted thread, a closed
+    /// terminal) are skipped. Returns whether anything changed.
+    pub fn go(&mut self, forward: bool) -> bool {
+        let focused = self.focused();
+        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) { focused } else { self.command_pane() };
+        let catalog = host::catalog();
+        let alive = |reference: &str| match Ref::parse(reference) {
+            Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
+            // Files and web pages can always be shown again.
+            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE || matches!(r.kind.as_str(), "http" | "https") => true,
+            Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
+            None => false,
+        };
+        let Some(p) = self.root.pane_mut(pane) else { return false };
+        if !p.step(forward, alive) {
+            return false;
+        }
+        let show = p.show.clone();
+        self.menu = None;
+        self.query = None;
+        self.focus(pane);
+        if let Some(thread) = show.strip_prefix("thread:").filter(|t| !t.is_empty())
+            && host::active_thread().as_deref() != Some(thread)
+        {
+            host::select_thread(thread);
+        }
+        // Give the keyboard to what it shows now, once it's mounted.
+        focus_view_soon(pane);
+        true
+    }
+
+    /// ⌘W. Returns whether the tree changed.
+    pub fn close_focused(&mut self) -> bool {
+        self.request_close(self.command_pane())
+    }
+
+    /// Close a pane, unless something runs in what it shows (a turn, a
+    /// process): then ask first, and close when asked again. The last pane
+    /// stays. Returns whether the tree changed.
+    pub(super) fn request_close(&mut self, pane: u32) -> bool {
+        self.menu = None;
+        // A pane with tabs loses its shown tab; the last one closes the pane.
+        let tabs = self.root.pane(pane).is_some_and(|p| p.tab_count() > 1);
+        if !tabs && self.pane_count() <= 1 {
+            return false;
+        }
+        let busy = self.root.pane(pane).is_some_and(|p| {
+            host::catalog().iter().any(|i| i.entry.reference == p.show && i.entry.busy)
+        });
+        if busy && self.confirm_close != Some(pane) {
+            self.confirm_close = Some(pane);
+            return false;
+        }
+        self.confirm_close = None;
+        if tabs {
+            let at = self.root.pane(pane).map_or(0, Pane::current_tab);
+            return self.close_tab(pane, at);
+        }
+        self.close(pane);
+        true
+    }
+
+    /// `hal open --workspace/--pane`: show `reference` in pane `pane`, else
+    /// where `open` (or, for [`How::Tab`], `open-in-tab`) would. Quietly:
+    /// the focus, the pane `open` uses next and the active thread stay as
+    /// they were, so it can land in a workspace that isn't on screen, or
+    /// beside the user's work in this one. Returns the pane it's in.
+    pub fn put(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+        let (focused, recent) = (self.focused, self.recent.clone());
+        let landed = self.put_focusing(reference, how, pane);
+        self.focused = focused;
+        self.recent = recent;
+        landed
+    }
+
+    /// [`Tiling::put`], leaving the pane it lands in focused.
+    pub(super) fn put_focusing(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+        let gone = || format!("“{reference}” didn't land in a pane.");
+        let Some(target) = pane else {
+            let placement = match how {
+                How::Tab => match self.target_pane() {
+                    Some(id) => return self.put_in_tab(id, reference),
+                    None => Placement::Beside,
+                },
+                How::Auto => Placement::Auto,
+                How::Replace => Placement::Replace,
+                How::Beside => Placement::Beside,
+            };
+            self.place(reference, placement);
+            // `place` focused the pane it used, so it's the most recent of
+            // those that show it.
+            return self.showing(reference).ok_or_else(gone);
+        };
+        let Some(p) = self.root.pane(target) else {
+            return Err(format!("There's no pane-{target} here."));
+        };
+        if p.show == SIDEBAR && how != How::Beside {
+            return Err(format!("pane-{target} is the sidebar, which shows nothing else: use --beside."));
+        }
+        match how {
+            How::Beside => {
+                let pane = Pane::new(self.next_id, reference);
+                self.next_id += 1;
+                let id = pane.id;
+                if !self.add_beside(target, pane, self.longer_side(target), false) {
+                    return Err(gone());
+                }
+                Ok(id)
+            }
+            How::Tab => self.put_in_tab(target, reference),
+            How::Auto | How::Replace => {
+                let Some(p) = self.root.pane_mut(target) else { return Err(gone()) };
+                match p.tab_showing(reference) {
+                    Some(ix) if how == How::Auto => {
+                        p.switch_tab(ix);
+                    }
+                    _ => p.navigate(reference),
+                }
+                Ok(target)
+            }
+        }
+    }
+
+    /// `show-instead` (the Files panel's click): show `new` in the pane
+    /// that shows `old`, so one pane follows what's picked, like a preview;
+    /// ⌘[ goes back to `old`. If `new` is shown already it's revealed, and
+    /// if nothing shows `old` it opens beside. Returns whether the tree
+    /// changed.
+    pub fn show_instead(&mut self, old: &str, new: &str) -> bool {
+        if self.showing(new).is_some() || self.hidden_tab_showing(new).is_some() {
+            return self.open(new, Placement::Auto);
+        }
+        let Some(id) = self.showing(old) else { return self.open(new, Placement::Beside) };
+        let Some(pane) = self.root.pane_mut(id) else { return false };
+        pane.navigate(new);
+        self.focus(id);
+        true
+    }
+
+    /// A new, empty pane beside `target`: it shows the picker until you choose
+    /// (or `open` something, which lands there since it was used last).
+    pub(super) fn split(&mut self, target: u32, axis: Axis) {
+        let pane = Pane::new(self.next_id, "");
+        self.next_id += 1;
+        let new_id = pane.id;
+        if self.add_beside(target, pane, axis, false) {
+            self.focus(new_id);
+            self.start_picking(new_id);
+        }
+    }
+
+    pub(super) fn close(&mut self, pane: u32) {
+        let order = self.pane_ids();
+        let undo = self.added.take().filter(|a| a.pane == pane && a.after == self.shape());
+        if self.root.take(pane).is_some() {
+            // A ghost moving this pane, or placed beside it, has nothing left
+            // to stand on: give it up rather than leave it unseen but set.
+            if self.moving == Some(pane) || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane) {
+                self.drop_ghost();
+            }
+            if let Some(undo) = undo {
+                self.restore_sizes(&undo.before);
+            }
+            self.recent.retain(|&id| id != pane);
+            if self.focused == pane {
+                // Focus the pane used before it, else the one before it in reading order.
+                let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
+                let before = if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
+                self.focused = self.recent.first().copied().unwrap_or(before);
+            }
+        }
+    }
+
+    /// Stop showing `reference` (a `close` request): close the panes that
+    /// show it, but never the last one. Returns whether any closed.
+    pub fn close_reference(&mut self, reference: &str) -> bool {
+        let mut closed = false;
+        for id in self.pane_ids() {
+            closed |= self.close_tabs_showing(id, reference);
+            if self.root.pane(id).is_some_and(|p| p.show == reference) && self.pane_count() > 1 {
+                self.close(id);
+                closed = true;
+            }
+        }
+        closed
+    }
+
+    /// Thread `thread` was archived or deleted: close the panes showing it,
+    /// as long as a pane other than the sidebar is left (the last one stays,
+    /// and `fix_threads` points it at another thread). Returns whether any
+    /// closed.
+    pub fn close_thread(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        let mut closed = false;
+        for id in self.pane_ids() {
+            closed |= self.close_tabs_showing(id, &reference);
+            let others = self
+                .pane_ids()
+                .into_iter()
+                .filter(|&o| o != id && self.root.pane(o).is_some_and(|p| p.show != SIDEBAR))
+                .count();
+            if others > 0 && self.root.pane(id).is_some_and(|p| p.show == reference) {
+                self.close(id);
+                closed = true;
+            }
+        }
+        closed
+    }
+
+    /// Focus the pane showing `reference` (bringing its tab to the front)
+    /// and give it the keyboard, once it's drawn (its workspace was just
+    /// switched to). Returns whether a pane shows it.
+    pub fn reveal(&mut self, reference: &str) -> bool {
+        let Some(id) = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference)) else { return false };
+        self.focus(id);
+        focus_view_soon(id);
+        true
+    }
+
+    /// The workspace was tagged with a project: if the pane commands act on
+    /// shows nothing yet, start a thread there.
+    pub fn new_thread_if_empty(&mut self) {
+        let pane = self.command_pane();
+        if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) {
+            self.new_thread_in(pane);
+        }
+    }
+
+    /// A pane is waiting for the next thread to become active (⌘⇧N, a
+    /// picker's New thread).
+    pub fn awaits_thread(&self) -> bool {
+        self.awaiting_thread.is_some()
+    }
+}

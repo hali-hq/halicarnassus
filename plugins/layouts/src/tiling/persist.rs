@@ -1,0 +1,143 @@
+//! Saving and loading the tree.
+
+use super::*;
+
+impl Persist for Tile {
+    fn to_json(&self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        match self {
+            Tile::Pane(p) => {
+                map.insert("pane".into(), p.id.to_json());
+                map.insert("show".into(), p.show.to_json());
+                if !p.back.is_empty() {
+                    map.insert("back".into(), p.back.to_json());
+                }
+                if !p.forward.is_empty() {
+                    map.insert("forward".into(), p.forward.to_json());
+                }
+                if !p.tabs.is_empty() {
+                    let tabs = p.tabs.iter().map(|t| {
+                        let mut tab = std::collections::BTreeMap::new();
+                        tab.insert("show".into(), t.show.to_json());
+                        if !t.back.is_empty() {
+                            tab.insert("back".into(), t.back.to_json());
+                        }
+                        if !t.forward.is_empty() {
+                            tab.insert("forward".into(), t.forward.to_json());
+                        }
+                        Value::Object(tab)
+                    });
+                    map.insert("tabs".into(), Value::Array(tabs.collect()));
+                    map.insert("tab".into(), p.at.to_json());
+                }
+            }
+            Tile::Split { id, axis, sizes, children } => {
+                map.insert("split".into(), id.to_json());
+                let axis = if *axis == Axis::Horizontal { "horizontal" } else { "vertical" };
+                map.insert("axis".into(), Value::String(axis.into()));
+                map.insert("sizes".into(), sizes.to_json());
+                map.insert("children".into(), children.to_json());
+            }
+        }
+        Value::Object(map)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        if let Some(id) = value.get("pane").and_then(u32::from_json) {
+            let show = match (
+                value.get("show").and_then(String::from_json),
+                value.get("panel").and_then(String::from_json),
+                value.get("conversation"),
+            ) {
+                (Some(show), _, _) => show,
+                // Saved before panes held references.
+                (None, Some(panel), _) => format!("panel:{panel}"),
+                (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
+                (None, None, None) => return None,
+            };
+            let history = |v: &Value, key: &str| v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            // Its other tabs (saved since panes have tabs).
+            let tabs: Vec<Tab> = value
+                .get("tabs")
+                .and_then(Value::as_array)
+                .map(|tabs| {
+                    tabs.iter()
+                        .filter_map(|t| {
+                            let show = t.get("show").and_then(String::from_json)?;
+                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward") })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let at = value.get("tab").and_then(usize::from_json).unwrap_or(0).min(tabs.len());
+            return Some(Tile::Pane(Pane { id, show, back: history(value, "back"), forward: history(value, "forward"), tabs, at }));
+        }
+        let id = value.get("split").and_then(u32::from_json)?;
+        let axis = match value.get("axis")?.as_str()? {
+            "horizontal" => Axis::Horizontal,
+            "vertical" => Axis::Vertical,
+            _ => return None,
+        };
+        let children = value
+            .get("children")?
+            .as_array()?
+            .iter()
+            .map(Tile::from_json)
+            .collect::<Option<Vec<_>>>()?;
+        if children.is_empty() {
+            return None;
+        }
+        let sizes = value.get("sizes").and_then(Vec::<f32>::from_json).unwrap_or_default();
+        let sizes = if sizes.len() == children.len() { normalized(&sizes) } else { vec![1. / children.len() as f32; children.len()] };
+        let mut tile = Tile::Split { id, axis, sizes, children };
+        tile.simplify();
+        Some(tile)
+    }
+}
+
+impl Persist for Tiling {
+    fn to_json(&self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("root".into(), self.root.to_json());
+        map.insert("focused".into(), self.focused.to_json());
+        map.insert("recent".into(), self.recent.to_json());
+        map.insert("sidebar_share".into(), self.sidebar_share.to_json());
+        Value::Object(map)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let root = Tile::from_json(value.get("root")?)?;
+        // Ids must be unique; a hand-edited or corrupt tree falls back to the default.
+        let mut ids = Vec::new();
+        root.pane_ids(&mut ids);
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != count {
+            return None;
+        }
+        let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
+        Some(Tiling {
+            next_id: root.max_id() + 1,
+            // The workspace sets it (`rebase`); trees from before workspaces start at 0.
+            base: 0,
+            project: None,
+            focused,
+            recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
+            root,
+            menu: None,
+            confirm_close: None,
+            query: None,
+            picked: 0,
+            awaiting_thread: None,
+            awaiting_terminal: None,
+            ghost: None,
+            ghost_shows: String::new(),
+            moving: None,
+            stepped: None,
+            sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
+            added: None,
+            flash: None,
+        })
+    }
+}

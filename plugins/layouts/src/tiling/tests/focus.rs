@@ -1,0 +1,123 @@
+use super::*;
+
+#[test]
+fn neighbors_by_direction() {
+    // Sidebar (2) · 3 · [10 over 11].
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
+    let rects = t.root.rects();
+    assert_eq!(neighbor(&rects, 3, Dir::Right, &[]), Some(10));
+    // Both 10 and 11 touch 3: the top one, unless we just came from 11.
+    assert_eq!(neighbor(&rects, 3, Dir::Right, &[3, 11, 10]), Some(11));
+    assert_eq!(neighbor(&rects, 3, Dir::Right, &[3, 2, 11, 10]), Some(10));
+    assert_eq!(neighbor(&rects, 3, Dir::Right, &[11, 10]), Some(11));
+    assert_eq!(neighbor(&rects, 11, Dir::Left, &[]), Some(3));
+    assert_eq!(neighbor(&rects, 11, Dir::Up, &[]), Some(10));
+    assert_eq!(neighbor(&rects, 10, Dir::Down, &[]), Some(11));
+    assert_eq!(neighbor(&rects, 10, Dir::Up, &[]), None);
+    assert_eq!(neighbor(&rects, 3, Dir::Left, &[]), Some(2));
+    assert_eq!(neighbor(&rects, 10, Dir::Right, &[]), None);
+}
+
+#[test]
+fn ties_go_back_or_to_the_top() {
+    // A C D
+    // B C D   (A=1, B=2, C=3, D=4)
+    let rects = [
+        (1, [0.0, 0.0, 0.3, 0.5]),
+        (2, [0.0, 0.5, 0.3, 1.0]),
+        (3, [0.3, 0.0, 0.6, 1.0]),
+        (4, [0.6, 0.0, 1.0, 1.0]),
+    ];
+    // D, ← C, ←: A, though B was used before.
+    assert_eq!(neighbor(&rects, 4, Dir::Left, &[4, 2]), Some(3));
+    assert_eq!(neighbor(&rects, 3, Dir::Left, &[3, 4, 2]), Some(1));
+    // B, → C, ←: back to B.
+    assert_eq!(neighbor(&rects, 3, Dir::Left, &[3, 2, 1]), Some(2));
+}
+
+#[test]
+fn pane_commands_skip_the_sidebar() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.focus(10);
+    // A click in the sidebar focuses it, but ⌘D/⌘W keep acting on 10.
+    t.focus(2);
+    assert_eq!(t.command_pane(), 10);
+    t.focus(3);
+    assert_eq!(t.command_pane(), 3);
+    // Other panels (a terminal, Files) are targets like any pane.
+    t.root.pane_mut(10).unwrap().show = "panel:hal.terminal/terminal".into();
+    t.focus(10);
+    assert_eq!(t.command_pane(), 10);
+    t.focus(2);
+    assert_eq!(t.command_pane(), 10);
+    // Only the sidebar left: the sidebar.
+    let mut only = Tiling::default();
+    only.root.take(3);
+    only.focus(2);
+    assert_eq!(only.command_pane(), 2);
+}
+
+#[test]
+fn clicking_a_header_focuses_its_pane() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+    t.next_id = next;
+    t.focus(3);
+    t.ghost = Some(Spot::Beside { target: 3, axis: Axis::Horizontal, before: false });
+    assert!(t.focus_pane(10));
+    assert_eq!((t.focused, t.recent.first(), t.ghost.is_none()), (10, Some(&10), true));
+    // Again: nothing changes. A pane that's gone isn't focused.
+    assert!(!t.focus_pane(10));
+    assert!(!t.focus_pane(99));
+    assert_eq!(t.focused, 10);
+}
+
+#[test]
+fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    // Split, then focus went back to the old pane (⌘K closing).
+    t.focus(10);
+    t.focus(3);
+    t.ghost = Some(Spot::Beside { target: 3, axis: Axis::Horizontal, before: false });
+    assert!(t.handle(&UiEvent::InputFocus((filter_id(10), true))));
+    assert_eq!((t.focused, t.recent.first(), t.ghost.is_some()), (10, Some(&10), true));
+    // Again, losing it, or another plugin's field: nothing changes.
+    assert!(!t.handle(&UiEvent::InputFocus((filter_id(10), true))));
+    assert!(!t.handle(&UiEvent::InputFocus((filter_id(3), false))));
+    assert!(!t.handle(&UiEvent::InputFocus(("composer:t3".into(), true))));
+    assert!(!t.handle(&UiEvent::InputFocus((filter_id(99), true))));
+    // A sidebar click opens the thread in the new pane.
+    t.place("thread:x", Placement::Auto);
+    assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
+}
+
+/// The header's own click (its root node, last in the wire format).
+fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
+    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new() };
+    let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
+    nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
+}
+
+#[test]
+fn headers_of_panes_that_arent_conversations_take_clicks() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+    t.root.insert(3, Pane::new(11, ""), Axis::Vertical, false, &mut next);
+    assert_eq!(header_click(&t, 10, false).as_deref(), Some("tile-focus-pane:10"));
+    assert_eq!(header_click(&t, 11, false).as_deref(), Some("tile-focus-pane:11"));
+    // Along the window's top too, where the row inside drags the window.
+    assert_eq!(header_click(&t, 10, true).as_deref(), Some("tile-focus-pane:10"));
+    // A conversation's header view tells the host itself.
+    assert_eq!(header_click(&t, 3, false), None);
+}
