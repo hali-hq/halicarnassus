@@ -9,7 +9,7 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
-        wit::hal::plugin::host::{Host, WebviewInfo},
+        wit::hal::plugin::host::{Host, WebviewDialogInfo, WebviewDownload, WebviewInfo},
     },
 };
 use crate::{
@@ -1055,6 +1055,45 @@ impl Host for HostState {
         crate::ui::webview::close(&self.plugin_id, handle);
         #[cfg(not(target_os = "macos"))]
         let _ = handle;
+    }
+    fn webview_dialog(&mut self, handle: u32) -> Option<WebviewDialogInfo> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::dialog(&self.plugin_id, handle);
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let _ = handle;
+            None
+        };
+    }
+    fn webview_answer_dialog(&mut self, handle: u32, ok: bool, text: String) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::answer_dialog(&self.plugin_id, handle, ok, &text);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, ok, text);
+    }
+    fn webview_downloads(&mut self) -> Vec<WebviewDownload> {
+        #[cfg(target_os = "macos")]
+        return crate::ui::webview::downloads::list(&self.plugin_id);
+        #[cfg(not(target_os = "macos"))]
+        return Vec::new();
+    }
+    fn webview_download_cancel(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::cancel(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_reveal(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::reveal(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
+    }
+    fn webview_download_forget(&mut self, id: u32) {
+        #[cfg(target_os = "macos")]
+        crate::ui::webview::downloads::forget(&self.plugin_id, id);
+        #[cfg(not(target_os = "macos"))]
+        let _ = id;
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {
         self.effects.push(Effect::ScrollToChild(id, child));
