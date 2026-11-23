@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Working on it in worktree .claude/worktrees/browser-pane (branch browser-pane). Plan: host primitive (WKWebView over a plugin's node, additive WIT functions like backdrop-blur) + a hal.browser plugin that views http:/https: references.",
       "thread": "T-ktrl: Built-in browser pane"
+    },
+    {
+      "at": 1795392606,
+      "by": "Paulius Imbrasas",
+      "text": "Done on main (merge of browser-pane): WKWebView pages over plugin nodes (src/ui/webview.rs, additive webview-* WIT functions, \"web\" capability), the hal.browser plugin (http/https references, toolbar, find, zoom, rebindable keys), conversation links and hal open <url> reusing a browser pane, hal browser list/read/eval/screenshot, a halicarnassus:browser skill, and pages painted into hal screenshot. Not yet: file uploads, downloads, JS dialogs.",
+      "thread": "T-ktrl: Built-in browser pane"
     }
   ],
   "created": 1795314155,
@@ -16,7 +22,7 @@
   ],
   "priority": 0,
   "size": "xl",
-  "status": "todo",
+  "status": "done",
   "title": "Built-in browser pane",
-  "updated": 1795390757
+  "updated": 1795392606
 }
