@@ -746,7 +746,7 @@ impl Sidebar {
     /// `depth`: how many parents up (nested rows indent). `worktree`: its
     /// folder, when that isn't the project's (a git worktree of it).
     /// `cursor`: the keyboard is on it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "a row's own facts, each worked out once per render by the caller")]
     fn thread_row(
         &self,
         thread: &ThreadSummary,

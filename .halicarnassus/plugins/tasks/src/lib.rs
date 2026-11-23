@@ -538,7 +538,7 @@ impl Tasks {
 
     /// The list's keys, as bound now, in a faint line.
     fn list_hints(&self) -> El {
-        let first = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
+        let first = |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| key_label(k));
         let mut hints = vec![format!("{}{} select", first("select-prev"), first("select-next"))];
         hints.extend(
             LIST_KEYS
@@ -1203,7 +1203,13 @@ impl Plugin for Tasks {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         // The list's rows: the view less its toolbar and footer.
-        self.page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a row count, floored at 0 and far below usize::MAX"
+        )]
+        let page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
+        self.page_rows = page_rows;
         if self.place.is_none() {
             self.sync_place();
         }
