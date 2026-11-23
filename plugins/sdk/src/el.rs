@@ -166,7 +166,10 @@ impl El {
     }
     /// Accept your [`El::draggable`]s: you get `UiEvent::Dropped(DropInfo)`
     /// with this `action`, the payload, and the edge it landed on. The host
-    /// highlights that edge (or the center) while hovering.
+    /// highlights that edge (or the center) while hovering, as for a pane.
+    /// For items of a list you reorder (rows, tabs), `host::list_drops` makes
+    /// it a line before or after the item instead. Nested targets: the
+    /// smallest under the pointer that takes the drag gets it.
     pub fn drop_target(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Drop, action)
     }

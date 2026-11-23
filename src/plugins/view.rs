@@ -15,7 +15,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, anchored, deferred, div, img, list,
     point, prelude::FluentBuilder, px, relative, Bounds, DispatchPhase, DragMoveEvent, Pixels, Point,
-    canvas, Global, ScrollHandle,
+    canvas, BorrowAppContext as _, Global, ScrollHandle, WeakEntity,
 };
 
 use super::{
@@ -179,8 +179,6 @@ pub struct PluginView {
     /// Keys of the `backdrop-blur` glass this view drew in its last render
     /// (glass it no longer draws is taken away).
     backdrops: std::collections::HashSet<String>,
-    /// The `drop` target (its action) and edge under the pointer during a drag.
-    drop_hover: Option<(String, t::DropEdge)>,
     selection: SharedSelection,
     focus_handle: FocusHandle,
     _observe: Subscription,
@@ -244,7 +242,6 @@ impl PluginView {
             scrolls: HashMap::new(),
             drawn_scrolls: Vec::new(),
             backdrops: Default::default(),
-            drop_hover: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
             _observe: cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
@@ -656,6 +653,7 @@ impl PluginView {
                         plugin: self.plugin.clone(),
                         payload: action,
                         reference: handler.event == t::EventKind::DragReference,
+                        alive: Rc::new(()),
                         label: node
                             .tooltip
                             .clone()
@@ -665,7 +663,18 @@ impl PluginView {
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragGhost(Some(drag.label.clone()))))
+                        .when(is_dragged(&self.plugin, &drag.payload, cx), |el| el.opacity(0.4))
+                        .on_drag(drag, |drag, grab, _, cx| {
+                            cx.set_global(DraggedNode(Some((
+                                drag.plugin.clone(),
+                                drag.payload.clone(),
+                                Rc::downgrade(&drag.alive),
+                            ))));
+                            cx.set_global(DropState::default());
+                            // Dim it where it was (`is_dragged`).
+                            cx.refresh_windows();
+                            cx.new(|_| DragGhost(Some((drag.label.clone(), grab))))
+                        })
                 }
                 // Drops: handled together below, as one node can take both kinds.
                 // A ⌘-click next to a click: part of the click's handler above.
@@ -673,10 +682,18 @@ impl PluginView {
                 t::EventKind::Drop | t::EventKind::DropReference | t::EventKind::CmdClick | t::EventKind::Link => el,
             };
         }
+        let own = node.on.iter().find(|h| h.event == t::EventKind::Drop).map(|h| h.action.clone());
+        let reference = node.on.iter().find(|h| h.event == t::EventKind::DropReference).map(|h| h.action.clone());
+        let axis = |action: &Option<String>| {
+            let registry = cx.try_global::<registry::PluginRegistry>()?;
+            registry.list_axis(&self.plugin, action.as_deref()?)
+        };
         let targets = DropTargets {
             plugin: self.plugin.clone(),
-            own: node.on.iter().find(|h| h.event == t::EventKind::Drop).map(|h| h.action.clone()),
-            reference: node.on.iter().find(|h| h.event == t::EventKind::DropReference).map(|h| h.action.clone()),
+            own_axis: axis(&own),
+            reference_axis: axis(&reference),
+            own,
+            reference,
         };
         if targets.own.is_some() || targets.reference.is_some() {
             el = Self::drop_target(el, Rc::new(targets), cx);
@@ -687,35 +704,33 @@ impl PluginView {
     /// Accept drags: the plugin's own on its `drop` action, references from
     /// any plugin on its `drop-reference` action.
     fn drop_target(el: Stateful<Div>, targets: Rc<DropTargets>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (can, moving) = (targets.clone(), targets.clone());
-        el.can_drop(move |value, _, _| value.downcast_ref::<NodeDrag>().is_some_and(|d| can.action_for(d).is_some()))
+        // Every target under the pointer hears the drag, nested ones too (a
+        // sidebar row inside the layout's pane): `DropState` picks the one
+        // that shows the drop and gets it. GPUI hands the drop to the
+        // innermost target, which passes it on.
+        el.can_drop(|value, _, _| value.downcast_ref::<NodeDrag>().is_some())
             .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
-                let Some(action) = moving.action_for(event.drag(cx)) else {
-                    return;
-                };
-                let next = if event.bounds.contains(&event.event.position) {
-                    Some((action.to_owned(), drop_edge(event.bounds, event.event.position)))
-                } else if this.drop_hover.as_ref().is_some_and(|(a, _)| a == action) {
-                    None
-                } else {
-                    return;
-                };
-                if this.drop_hover != next {
-                    this.drop_hover = next;
-                    cx.notify();
+                let accepts = targets.action_for(event.drag(cx));
+                let view = cx.weak_entity();
+                let check = cx.update_default_global::<DropState, _>(|state, _| {
+                    state.track(this.view_id, view, accepts, event.bounds, event.event.position)
+                });
+                if check {
+                    cx.defer(DropState::settle);
                 }
             }))
             .on_drop(cx.listener(move |this, drag: &NodeDrag, _, cx| {
-                let Some(action) = targets.action_for(drag) else {
+                cx.set_global(DraggedNode(None));
+                let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take()) else {
                     return;
                 };
-                let edge = match this.drop_hover.take() {
-                    Some((a, edge)) if a == action => edge,
-                    _ => t::DropEdge::Center,
-                };
-                let info = t::DropInfo { action: action.to_owned(), payload: drag.payload.clone(), edge };
+                let info = t::DropInfo { action: owner.action, payload: drag.payload.clone(), edge: owner.edge };
                 let event = if drag.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
-                this.fire(event, cx);
+                if owner.view_id == this.view_id {
+                    this.fire(event, cx);
+                } else if let Some(view) = owner.view.upgrade() {
+                    view.update(cx, |view, cx| view.fire(event, cx));
+                }
             }))
     }
 
@@ -1187,13 +1202,35 @@ impl PluginView {
 
     /// The highlight over the part of a `drop` target a drag would land in.
     fn drop_highlight(&self, node: &t::Node, cx: &App) -> Option<Div> {
-        let (action, edge) = self.drop_hover.as_ref()?;
-        if !cx.has_active_drag()
+        let DropOwner { view_id, action, edge, list, .. } = cx.try_global::<DropState>()?.owner.as_ref()?;
+        if dragged_node(cx).is_none()
+            || *view_id != self.view_id
             || !node.on.iter().any(|h| {
                 matches!(h.event, t::EventKind::Drop | t::EventKind::DropReference) && h.action == *action
             })
         {
             return None;
+        }
+        if list.is_some() {
+            // Over the dragged item itself: it would stay where it is.
+            let dragged = node.on.iter().any(|h| {
+                matches!(h.event, t::EventKind::Drag | t::EventKind::DragReference)
+                    && is_dragged(&self.plugin, &h.action, cx)
+            });
+            if dragged {
+                return None;
+            }
+            // A line along the item's edge, where it would go. Inside the
+            // item: the first one's top (or left) is often a scroll box's edge,
+            // which would clip a line outside it.
+            let line = div().absolute().rounded_full().bg(theme::accent());
+            let thick = px(2.);
+            return Some(match edge {
+                t::DropEdge::Top => line.left_0().right_0().top_0().h(thick),
+                t::DropEdge::Bottom | t::DropEdge::Center => line.left_0().right_0().bottom_0().h(thick),
+                t::DropEdge::Left => line.top_0().bottom_0().left_0().w(thick),
+                t::DropEdge::Right => line.top_0().bottom_0().right_0().w(thick),
+            });
         }
         let area = div()
             .absolute()
@@ -1450,9 +1487,6 @@ impl Render for PluginView {
         self.drawn_scrolls.clear();
         self.drawn_lists.clear();
         self.drawn_splits.clear();
-        if !cx.has_active_drag() {
-            self.drop_hover = None;
-        }
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
         let content = match (&self.error, self.nodes.clone()) {
@@ -1717,47 +1751,170 @@ struct NodeDrag {
     plugin: String,
     payload: String,
     reference: bool,
+    /// Lives as long as the drag (see `DraggedNode`).
+    alive: Rc<()>,
     label: SharedString,
 }
 
-/// A node's drop actions: for its plugin's own drags, and for references.
+/// A node's drop actions: for its plugin's own drags, and for references,
+/// each with the axis of the list it's an item of, if it is one
+/// (`list-drops`).
 struct DropTargets {
     plugin: String,
     own: Option<String>,
+    own_axis: Option<t::Axis>,
     reference: Option<String>,
+    reference_axis: Option<t::Axis>,
 }
 
 impl DropTargets {
-    fn action_for(&self, drag: &NodeDrag) -> Option<&str> {
+    fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
         if drag.reference {
-            self.reference.as_deref()
+            Some((self.reference.as_deref()?, self.reference_axis))
         } else if drag.plugin == self.plugin {
-            self.own.as_deref()
+            Some((self.own.as_deref()?, self.own_axis))
         } else {
             None
         }
     }
 }
 
-/// What follows the pointer during a drag (nothing for dividers).
-struct DragGhost(Option<SharedString>);
+/// Which `drop` target a drag would land on. Every target under the
+/// pointer hears each move, outer ones (a pane) as well as the ones inside
+/// them (a row in the sidebar the pane shows), each in its own view: the
+/// smallest that takes the drag wins, shows where it would go, and gets the
+/// drop.
+#[derive(Default)]
+struct DropState {
+    /// The pointer position `owner` was picked for.
+    at: Option<Point<Pixels>>,
+    owner: Option<DropOwner>,
+    /// The owner the window shows: (view, action, edge).
+    shown: Option<(u64, String, t::DropEdge)>,
+    /// `settle` is on its way, for the move being handled.
+    settling: bool,
+}
+
+impl Global for DropState {}
+
+struct DropOwner {
+    view_id: u64,
+    view: WeakEntity<PluginView>,
+    action: String,
+    edge: t::DropEdge,
+    /// The axis of the list it's an item of (`list-drops`).
+    list: Option<t::Axis>,
+    area: f32,
+}
+
+impl DropState {
+    /// A drag moved over (or near) a target of `view`: `accepts` is its
+    /// action, and its list's axis, if it takes this drag. Whether to
+    /// `settle` once every target has heard the move.
+    fn track(
+        &mut self,
+        view_id: u64,
+        view: WeakEntity<PluginView>,
+        accepts: Option<(&str, Option<t::Axis>)>,
+        bounds: Bounds<Pixels>,
+        at: Point<Pixels>,
+    ) -> bool {
+        if self.at != Some(at) {
+            self.at = Some(at);
+            self.owner = None;
+        }
+        if let Some((action, list)) = accepts
+            && bounds.contains(&at)
+        {
+            let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+            if self.owner.as_ref().is_none_or(|o| area < o.area) {
+                let edge = match list {
+                    Some(axis) => list_edge(bounds, at, axis),
+                    None => drop_edge(bounds, at),
+                };
+                self.owner = Some(DropOwner { view_id, view, action: action.to_owned(), edge, list, area });
+            }
+        }
+        !std::mem::replace(&mut self.settling, true)
+    }
+
+    /// After a move: redraw if the owner changed.
+    fn settle(cx: &mut App) {
+        let changed = cx.update_default_global::<DropState, _>(|state, _| {
+            state.settling = false;
+            let now = state.owner.as_ref().map(|o| (o.view_id, o.action.clone(), o.edge));
+            let changed = state.shown != now;
+            state.shown = now;
+            changed
+        });
+        if changed {
+            cx.refresh_windows();
+        }
+    }
+
+    /// The drop is happening: who gets it.
+    fn take(&mut self) -> Option<DropOwner> {
+        let owner = self.owner.take();
+        *self = DropState::default();
+        owner
+    }
+}
+
+/// The node being dragged: (plugin, `drag` action, its drag's
+/// `NodeDrag::alive`). GPUI keeps the drag's value to itself, so its start
+/// records it here; once the drag ends, GPUI drops the value and `alive`
+/// with it, so a drag of something else (a divider, files from Finder)
+/// isn't taken for this one.
+#[derive(Default)]
+struct DraggedNode(Option<(String, String, std::rc::Weak<()>)>);
+
+impl Global for DraggedNode {}
+
+/// The node being dragged, while it is: (plugin, `drag` action).
+fn dragged_node(cx: &App) -> Option<(&str, &str)> {
+    let (plugin, payload, alive) = cx.try_global::<DraggedNode>()?.0.as_ref()?;
+    (cx.has_active_drag() && alive.strong_count() > 0).then_some((plugin.as_str(), payload.as_str()))
+}
+
+/// Whether `plugin`'s node with the drag action `payload` is being dragged.
+fn is_dragged(plugin: &str, payload: &str, cx: &App) -> bool {
+    dragged_node(cx) == Some((plugin, payload))
+}
+
+/// What follows the pointer during a drag (nothing for dividers): a label
+/// and where in the dragged node it was grabbed. GPUI draws it where the
+/// node would be, so it's moved to just below and right of the pointer,
+/// leaving where it would drop in sight.
+struct DragGhost(Option<(SharedString, Point<Pixels>)>);
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match &self.0 {
             None => div(),
-            Some(label) => div()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(theme::surface_raised())
-                .border_1()
-                .border_color(theme::accent())
-                .shadow_lg()
-                .text_xs()
-                .text_color(theme::text())
-                .child(label.clone()),
+            Some((label, grab)) => div().pl(grab.x + px(14.)).pt(grab.y + px(18.)).child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::surface_raised())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .shadow_lg()
+                    .text_xs()
+                    .text_color(theme::text())
+                    .child(label.clone()),
+            ),
         }
+    }
+}
+
+/// Which half of a list item the pointer is over, along the list's axis.
+fn list_edge(bounds: Bounds<Pixels>, at: Point<Pixels>, axis: t::Axis) -> t::DropEdge {
+    match axis {
+        t::Axis::Vertical if at.y < bounds.center().y => t::DropEdge::Top,
+        t::Axis::Vertical => t::DropEdge::Bottom,
+        t::Axis::Horizontal if at.x < bounds.center().x => t::DropEdge::Left,
+        t::Axis::Horizontal => t::DropEdge::Right,
     }
 }
 
@@ -1903,6 +2060,44 @@ mod tests {
 
     fn keys(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), gpui::size(px(w), px(h)))
+    }
+
+    #[test]
+    fn the_smallest_target_under_the_pointer_takes_the_drop() {
+        let pane = rect(0., 0., 400., 800.);
+        let row = rect(0., 100., 400., 30.);
+        let at = point(px(50.), px(105.));
+        let row_first = [(2, "row", row), (1, "pane", pane)];
+        for order in [row_first, [row_first[1], row_first[0]]] {
+            let mut state = DropState::default();
+            for (view, action, bounds) in order {
+                state.track(view, WeakEntity::new_invalid(), Some((action, Some(t::Axis::Vertical))), bounds, at);
+            }
+            let owner = state.owner.as_ref().expect("an owner");
+            assert_eq!((owner.view_id, owner.action.as_str(), owner.edge), (2, "row", t::DropEdge::Top));
+        }
+        // A target that doesn't take the drag (a row that takes only
+        // references, under a project drag) leaves it to the one around it.
+        let mut state = DropState::default();
+        state.track(1, WeakEntity::new_invalid(), Some(("group", None)), pane, at);
+        state.track(2, WeakEntity::new_invalid(), None, row, at);
+        assert_eq!(state.owner.as_ref().map(|o| o.view_id), Some(1));
+        // The pointer moved off every target: no owner.
+        state.track(1, WeakEntity::new_invalid(), Some(("group", None)), pane, point(px(900.), px(5.)));
+        assert!(state.owner.is_none());
+    }
+
+    #[test]
+    fn list_items_split_in_halves_along_their_axis() {
+        let row = rect(0., 100., 400., 30.);
+        assert_eq!(list_edge(row, point(px(390.), px(114.)), t::Axis::Vertical), t::DropEdge::Top);
+        assert_eq!(list_edge(row, point(px(5.), px(116.)), t::Axis::Vertical), t::DropEdge::Bottom);
+        assert_eq!(list_edge(row, point(px(150.), px(101.)), t::Axis::Horizontal), t::DropEdge::Left);
+        assert_eq!(list_edge(row, point(px(250.), px(129.)), t::Axis::Horizontal), t::DropEdge::Right);
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {

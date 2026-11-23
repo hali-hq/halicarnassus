@@ -55,6 +55,9 @@ pub struct PluginEntry {
     /// Its commands bound only while one of its views has the keyboard
     /// (`scope-commands`). Cleared when it reloads.
     pub scoped_commands: Vec<String>,
+    /// Its drop targets that are list items: action prefixes and their
+    /// list's axis (`list-drops`). Cleared when it reloads.
+    pub list_drops: Vec<(String, t::Axis)>,
     /// What the running instance offers to `@`-mention (`set-mentionables`),
     /// one source per kind. Cleared when it reloads.
     pub mentions: Vec<t::MentionSource>,
@@ -97,6 +100,7 @@ impl PluginEntry {
             runtime_theme: Vec::new(),
             view_keys: Vec::new(),
             scoped_commands: Vec::new(),
+            list_drops: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
             fresh_mtime: None,
@@ -418,6 +422,17 @@ impl PluginRegistry {
             .filter_map(|e| Some((e.id()?, &e.scoped_commands)))
             .flat_map(|(id, names)| names.iter().map(move |n| format!("{id}/{n}")))
             .collect()
+    }
+
+    /// The axis of the list a drop target of `plugin` with `action` is an
+    /// item of (`list-drops`), if it's one.
+    pub fn list_axis(&self, plugin: &str, action: &str) -> Option<t::Axis> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        entry
+            .list_drops
+            .iter()
+            .find(|(prefix, _)| action.strip_prefix(prefix.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
+            .map(|(_, axis)| *axis)
     }
 
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
@@ -1264,6 +1279,11 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     rebind_keys(cx);
                 }
             }
+            Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.list_drops.clone_from(&targets);
+                }
+            }),
             Effect::SetViewKeys(keys) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.view_keys.clone_from(&keys);
