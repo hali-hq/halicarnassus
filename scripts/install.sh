@@ -12,9 +12,22 @@
 # installed from, so a worktree's copy would follow that branch (and break
 # when the worktree goes). Test branches on a separate instance (AGENTS.md).
 # `--force` installs from anywhere.
+#
+# A plugin-only change needs no install: the app rebuilds and hot-swaps its
+# built-in plugins from this tree by itself. So when the installed app is
+# running from this tree and `hal whoami` says its host is up to date, this
+# says so and stops. `--rebuild` installs anyway.
 set -eu
 cd "$(dirname "$0")/.."
-if [ "${1:-}" != "--force" ]; then
+force="" rebuild=""
+for arg in "$@"; do
+    case "$arg" in
+        --force) force=1 ;;
+        --rebuild) rebuild=1 ;;
+        *) echo "usage: scripts/install.sh [--force] [--rebuild]" >&2; exit 2 ;;
+    esac
+done
+if [ -z "$force" ]; then
     branch=$(git symbolic-ref --short -q HEAD || echo "a detached HEAD")
     if [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
         echo "This is a worktree ($PWD). Install from the main checkout, or pass --force." >&2
@@ -27,6 +40,19 @@ if [ "${1:-}" != "--force" ]; then
 fi
 dest=/Applications/Halicarnassus.app
 dev="$PWD/target/release/Halicarnassus.app"
+if [ -z "$rebuild" ] && [ -x "$dest/Contents/MacOS/hal" ]; then
+    info=$(env -u HAL_SOCKET -u HAL_DATA_DIR "$dest/Contents/MacOS/hal" whoami 2>/dev/null || true)
+    app=$(printf '%s\n' "$info" | sed -n 's/^app: *//p')
+    kind=$(printf '%s\n' "$info" | sed -n 's/^kind: *//p')
+    host=$(printf '%s\n' "$info" | sed -n 's/^host: *//p')
+    case "$app|$kind|$host" in
+        "$dest|built from the source tree at $PWD|up to date"*)
+            echo "The installed app's host is up to date with this tree, and plugin changes are already live"
+            echo "(they hot-reload). Nothing to install. scripts/install.sh --rebuild installs anyway."
+            exit 0
+            ;;
+    esac
+fi
 ./scripts/bundle.sh
 # Swap in the new copy whole, so a half-copied app is never left in place.
 # A running copy keeps running from the old files until it restarts.

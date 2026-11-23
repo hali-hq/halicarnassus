@@ -365,7 +365,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
-        (Some("whoami"), _) => ok(crate::instance::describe()),
+        (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
