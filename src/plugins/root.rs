@@ -278,10 +278,15 @@ impl Root {
             .when(!building.is_empty(), |d| {
                 d.child(
                     div()
+                        .max_w(px(520.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_x_3()
                         .text_xs()
                         .font_family(theme::MONO_FONT)
                         .text_color(theme::text_faint())
-                        .child(building.join("  ")),
+                        .children(building.into_iter().map(|key| div().child(key))),
                 )
             })
             .into_any_element()
