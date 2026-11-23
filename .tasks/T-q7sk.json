@@ -1,0 +1,13 @@
+{
+  "created": 1795440536,
+  "description": "The conversation's auto-compact divider tooltip (`plugins/conversation/src/lib.rs`, the `tip` built for the `auto-compact` divider) ends with \"Settings › Claude.\" Since Settings sections can be grouped, Claude is a tab in Providers, so it should read \"Settings › Providers › Claude.\" Held back from the settings-grouping merge because another thread had uncommitted edits to that file in the main checkout.",
+  "id": "T-q7sk",
+  "labels": [
+    "settings"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Compact divider tooltip: say Settings › Providers › Claude",
+  "updated": 1795440536
+}
