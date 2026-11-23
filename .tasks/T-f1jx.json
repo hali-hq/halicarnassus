@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Design agreed with the user and written into the description: metadata on the message, chips from the plugin's live mentionables, link clicks routed back to the markdown's plugin. Hover card split out as T-hb5c.",
       "thread": "Is Task T-c2ti Still Relevant"
+    },
+    {
+      "at": 1795397016,
+      "by": "Paulius Imbrasas",
+      "text": "Merged as 9e01b90 (branch implement-task-t-f1jx-mentions-chips). Composer writes a <mention-context> block for every plugin mention, with label, icon and open method (SDK mention::SentMention). The conversation draws them as chips from the plugin's live mentionables (label, icon, title + detail on hover), falling back to the block, redraws on the new host-event mentionables-changed, and routes clicks through a new event-kind link on markdown nodes to the open method of the plugin offering the kind. Host markdown gained inline icons (![](icon:name)) and link-title tooltips. Instead of a separate status field, mentionable got only icon: detail already carries the status text (shown on hover), and Tasks shows status as the chip's icon.",
+      "thread": "Implement task T-f1jx mentions chips"
     }
   ],
   "created": 1795375115,
@@ -15,7 +21,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Plugin mentions (@task:…) show as chips in sent messages",
-  "updated": 1795395268
+  "updated": 1795397016
 }
