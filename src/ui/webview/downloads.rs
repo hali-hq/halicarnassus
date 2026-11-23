@@ -130,8 +130,11 @@ impl DownloadDelegate {
 /// Whether a response the page got should be shown or saved: saved if WebKit
 /// can't show its type, or the server sent it as an attachment.
 pub(super) fn response_policy(response: &WKNavigationResponse) -> WKNavigationResponsePolicy {
-    // SAFETY: plain getters on a live response, on the main thread.
-    let (can_show, response) = unsafe { (response.canShowMIMEType(), response.response()) };
+    // SAFETY: a getter with no arguments on the live response WebKit passed,
+    // on the main thread (where WebKit calls its delegates).
+    let can_show = unsafe { response.canShowMIMEType() };
+    // SAFETY: as above.
+    let response = unsafe { response.response() };
     let attachment = response
         .downcast_ref::<NSHTTPURLResponse>()
         .and_then(|r| r.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
@@ -170,16 +173,17 @@ pub(super) fn start(mtm: MainThreadMarker, page: u32, download: &WKDownload) {
     let id = NEXT.get().wrapping_add(1).max(1);
     NEXT.set(id);
     let delegate = DownloadDelegate::new(mtm, id);
-    // SAFETY: a live download, on the main thread; `delegate` lives as long
-    // as the download's entry, and WebKit only keeps a weak reference to it.
-    let url = unsafe {
-        download.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        download.originalRequest()
-    }
-    .and_then(|r| r.URL())
-    .and_then(|u| u.absoluteString())
-    .map(|s| s.to_string())
-    .unwrap_or_default();
+    // SAFETY: the live download WebKit passed, on the main thread. The
+    // property is weak: `delegate` is kept in the download's entry, and once
+    // that's dropped the runtime clears WebKit's reference, so it never
+    // points at a freed object.
+    unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    // SAFETY: a getter with no arguments on the live download, on the main thread.
+    let url = unsafe { download.originalRequest() }
+        .and_then(|r| r.URL())
+        .and_then(|u| u.absoluteString())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     DOWNLOADS.with_borrow_mut(|downloads| {
         downloads.insert(
             id,
@@ -350,56 +354,50 @@ pub(super) fn tick(cx: &mut App) {
 
 /// `webview-downloads`.
 pub fn list(plugin: &str) -> Vec<WebviewDownload> {
-    let ours: Vec<(
-        u32,
-        u32,
-        String,
-        Option<PathBuf>,
-        State,
-        Retained<WKDownload>,
-    )> = DOWNLOADS.with_borrow(|downloads| {
+    // Without the progress, which is read outside the borrow (NSProgress
+    // may notify observers).
+    let ours: Vec<(WebviewDownload, Retained<WKDownload>)> = DOWNLOADS.with_borrow(|downloads| {
         downloads
             .iter()
             .filter(|(_, d)| d.plugin == plugin)
-            .map(|(id, d)| {
-                (
-                    *id,
-                    d.page,
-                    d.url.clone(),
-                    d.path.clone(),
-                    d.state.clone(),
-                    d.download.clone(),
-                )
-            })
+            .map(|(id, d)| (d.info(*id), d.download.clone()))
             .collect()
     });
     ours.into_iter()
-        .map(|(id, page, url, path, state, download)| {
-            // Read outside the borrow: NSProgress may notify observers.
+        .map(|(mut info, download)| {
             let progress = download.progress();
-            let (received, total) = (progress.completedUnitCount(), progress.totalUnitCount());
-            let (state, error) = match state {
-                State::Downloading => ("downloading", None),
-                State::Done => ("done", None),
-                State::Failed(err) => ("failed", Some(err)),
-                State::Cancelled => ("cancelled", None),
-            };
-            WebviewDownload {
-                id,
-                page,
-                url,
-                name: path
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                received: u64::try_from(received).unwrap_or(0),
-                total: u64::try_from(total).unwrap_or(0),
-                state: state.to_owned(),
-                error,
-            }
+            info.received = u64::try_from(progress.completedUnitCount()).unwrap_or(0);
+            info.total = u64::try_from(progress.totalUnitCount()).unwrap_or(0);
+            info
         })
         .collect()
+}
+
+impl Download {
+    /// As `webview-downloads` lists it, but for its progress.
+    fn info(&self, id: u32) -> WebviewDownload {
+        let (state, error) = match &self.state {
+            State::Downloading => ("downloading", None),
+            State::Done => ("done", None),
+            State::Failed(err) => ("failed", Some(err.clone())),
+            State::Cancelled => ("cancelled", None),
+        };
+        WebviewDownload {
+            id,
+            page: self.page,
+            url: self.url.clone(),
+            name: self
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            received: 0,
+            total: 0,
+            state: state.to_owned(),
+            error,
+        }
+    }
 }
 
 /// `plugin`'s download `id`, if it's running: marked cancelled, for `stop`.
@@ -416,12 +414,15 @@ fn take_running(plugin: &str, id: u32) -> Option<(Retained<WKDownload>, Option<P
 
 /// Cancel a download, and delete what it saved once WebKit has stopped.
 fn stop(download: &WKDownload, path: Option<PathBuf>) {
+    // Only touches the file system, so it's fine on whichever thread
+    // WebKit calls it.
     let done = RcBlock::new(move |_resume_data: *mut NSData| {
         if let Some(path) = &path {
             remove_partial(path);
         }
     });
-    // SAFETY: a live download, on the main thread; the block is 'static.
+    // SAFETY: a live download, on the main thread; the block's type matches
+    // `void (^)(NSData *)`, and WebKit copies it (it's 'static).
     unsafe { download.cancel(Some(&done)) };
 }
 

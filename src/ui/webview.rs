@@ -103,7 +103,10 @@ enum Event {
 
 /// WebKit's completion handler for an open panel. It's called exactly once:
 /// with the files picked by [`FilesReply::answer`], or with none (cancelled)
-/// when it's dropped unanswered, so a page is never left waiting.
+/// when it's dropped unanswered, so a page is never left waiting. (WebKit
+/// raises an Objective-C exception for a handler called twice, or released
+/// uncalled, which would abort the app: `Option::take` and `Drop` rule both
+/// out.) It's `!Send`, so it's only ever called on the main thread.
 struct FilesReply(Option<RcBlock<dyn Fn(*mut NSArray<NSURL>)>>);
 
 impl FilesReply {
@@ -141,7 +144,9 @@ struct Dialog {
 /// WebKit's completion handler for a JavaScript dialog. It's called exactly
 /// once: with the answer given to [`DialogReply::answer`], or as Cancel when
 /// it's dropped unanswered (the page navigated or closed), so a page's
-/// scripts are never left waiting.
+/// scripts are never left waiting. (As with [`FilesReply`], twice or never
+/// would be an Objective-C exception.) It's called outside the borrow of
+/// `PAGES`, in case WebKit calls back.
 struct DialogReply(Option<DialogBlock>);
 
 enum DialogBlock {
@@ -287,9 +292,11 @@ define_class!(
             _frame: &WKFrameInfo,
             done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
         ) {
-            // SAFETY: plain getters on live parameters, on the main thread.
-            let (multiple, directories) =
-                unsafe { (parameters.allowsMultipleSelection(), parameters.allowsDirectories()) };
+            // SAFETY: a getter with no arguments on the live parameters WebKit
+            // passed, on the main thread (where WebKit calls its delegates).
+            let multiple = unsafe { parameters.allowsMultipleSelection() };
+            // SAFETY: as above.
+            let directories = unsafe { parameters.allowsDirectories() };
             // Answered once the user has picked; if the event goes nowhere
             // (the app is shutting down), dropping it answers "none".
             send(Event::PickFiles { multiple, directories, reply: FilesReply(Some(done.copy())) });
@@ -368,10 +375,13 @@ impl Delegate {
             send(Event::External(url));
             return WKNavigationActionPolicy::Cancel;
         }
-        // SAFETY: plain getters on a live action, on the main thread.
-        let (kind, flags, download) = unsafe {
-            (action.navigationType(), action.modifierFlags(), action.shouldPerformDownload())
-        };
+        // SAFETY: getters with no arguments on the live action WebKit passed,
+        // on the main thread (where WebKit calls its delegates).
+        let kind = unsafe { action.navigationType() };
+        // SAFETY: as above.
+        let flags = unsafe { action.modifierFlags() };
+        // SAFETY: as above.
+        let download = unsafe { action.shouldPerformDownload() };
         if download {
             return WKNavigationActionPolicy::Download;
         }
@@ -393,14 +403,15 @@ impl Delegate {
         block: DialogBlock,
     ) {
         let handle = self.ivars().handle;
-        // SAFETY: plain getters on a live frame and its origin, on the main thread.
-        let origin = unsafe {
-            let origin = frame.securityOrigin();
-            let host = origin.host().to_string();
-            match origin.port() {
-                port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
-                _ => host,
-            }
+        // SAFETY: a getter with no arguments on the live frame WebKit passed,
+        // on the main thread (where WebKit calls its delegates).
+        let origin = unsafe { frame.securityOrigin() };
+        // SAFETY: as above, on the origin it returned (retained).
+        let host = unsafe { origin.host() }.to_string();
+        // SAFETY: as above.
+        let origin = match unsafe { origin.port() } {
+            port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
+            _ => host,
         };
         let dialog = Dialog {
             info: WebviewDialogInfo {
