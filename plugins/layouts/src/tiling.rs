@@ -452,12 +452,9 @@ pub struct Tiling {
     /// The boundary a resize key just moved, lit for a moment.
     flash: Option<Flash>,
     /// What the other workspaces' panes show: open already, so a picker
-    /// leaves it out of Active and Recent, and picking it goes there. Set by
-    /// the workspaces before each render and event; not saved.
+    /// leaves it out of Active and Recent. Set by the workspaces before each
+    /// render and event; not saved.
     pub elsewhere: Vec<String>,
-    /// Picked in a picker, but another workspace shows it: the workspaces
-    /// go there ([`Tiling::take_jump`]).
-    jump: Option<String>,
     /// What the user closed, for ⌘Z, and what ⌘Z reopened, for ⌘⇧Z
     /// (see `undo`). Not saved.
     history: History,
@@ -520,7 +517,6 @@ impl Tiling {
             added: None,
             flash: None,
             elsewhere: Vec::new(),
-            jump: None,
             history: History::default(),
         }
     }

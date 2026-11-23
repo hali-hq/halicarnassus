@@ -659,8 +659,7 @@ impl Plugin for Layouts {
                 Some(changed) => changed,
                 None => {
                     self.ws.note_elsewhere();
-                    let changed = self.tiling().handle(&event);
-                    self.ws.follow_jump() || changed
+                    self.tiling().handle(&event)
                 }
             },
         };
