@@ -36,6 +36,9 @@ const ADDR: &str = "addr:";
 const FIND: &str = "find:";
 /// Blank pages' references: `about:blank#<n>`.
 const BLANK: &str = "about:blank";
+/// The launcher in a new pane's picker and ⌘K ("Browser"): a pane asked to
+/// show it shows a new blank page instead (the layout keeps no history of it).
+const NEW: &str = "about:new";
 /// Where typed text that isn't an address goes.
 const SEARCH: &str = "https://duckduckgo.com/?q=";
 const ZOOMS: [f32; 11] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
@@ -93,6 +96,8 @@ struct Browser {
     last_view: Option<u64>,
     /// Which page each page node shows, as last told to the host.
     shown: BTreeMap<String, u32>,
+    /// Views showing the launcher (`about:new`): the blank page each became.
+    launched: BTreeMap<u64, String>,
     /// Views whose address input has the keyboard (the user is typing).
     editing: BTreeSet<u64>,
     /// What we last put in each view's address input.
@@ -150,7 +155,20 @@ impl Plugin for Browser {
     fn render(&mut self, view: &ViewInfo) -> El {
         self.sync_keys();
         self.rendered = true;
-        let reference = view.reference.clone();
+        let mut reference = view.reference.clone();
+        if reference == NEW {
+            // The pane gets a page of its own instead (asked once per view;
+            // a layout that can't swap it leaves that page showing here).
+            reference = match self.launched.get(&view.id) {
+                Some(blank) => blank.clone(),
+                None => {
+                    let blank = self.take_blank();
+                    host::call_plugin("hal.layouts", "show-instead", &[NEW.to_owned(), blank.clone()]);
+                    self.launched.insert(view.id, blank.clone());
+                    blank
+                }
+            };
+        }
         self.views.insert(view.id, reference.clone());
         self.last_view = Some(view.id);
         let handle = self.page(&reference);
@@ -441,9 +459,18 @@ impl Browser {
     }
 
     fn new_page(&mut self) {
-        let n: u64 = session::load(NEXT_KEY).unwrap_or(1);
+        let blank = self.take_blank();
+        host::open(&blank, Placement::Beside);
+    }
+
+    /// A blank page's reference no page has had yet (`about:blank#<n>`).
+    fn take_blank(&mut self) -> String {
+        let mut n: u64 = session::load(NEXT_KEY).unwrap_or(1);
+        while self.pages.contains_key(&format!("{BLANK}#{n}")) {
+            n += 1;
+        }
         session::save(NEXT_KEY, &(n + 1));
-        host::open(&format!("{BLANK}#{n}"), Placement::Beside);
+        format!("{BLANK}#{n}")
     }
 
     /// Keep the address input showing where the page is, unless the user is
@@ -545,6 +572,7 @@ impl Browser {
             .map(|v| v.id)
             .collect();
         self.views.retain(|id, _| ours.contains(id));
+        self.launched.retain(|id, _| ours.contains(id));
         self.editing.retain(|id| ours.contains(id));
         self.addr_text.retain(|id, _| ours.contains(id));
         self.addr_focus.retain(|id| ours.contains(id));
@@ -607,9 +635,16 @@ impl Browser {
         if now == self.published {
             return;
         }
-        let entries: Vec<CatalogEntry> = now
-            .iter()
-            .map(|(reference, title, loading)| CatalogEntry {
+        let launcher = CatalogEntry {
+            reference: NEW.into(),
+            title: "Browser".into(),
+            icon: Some("globe".into()),
+            detail: Some("A new web page".into()),
+            busy: false,
+            status: None,
+        };
+        let entries: Vec<CatalogEntry> = std::iter::once(launcher)
+            .chain(now.iter().map(|(reference, title, loading)| CatalogEntry {
                 reference: reference.clone(),
                 title: title.clone(),
                 icon: Some("globe".into()),
@@ -623,7 +658,7 @@ impl Browser {
                     kind: StatusKind::Working,
                     label: "Loading".into(),
                 }),
-            })
+            }))
             .collect();
         host::publish_catalog(&entries);
         self.published = now;

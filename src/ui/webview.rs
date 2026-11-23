@@ -44,7 +44,7 @@ use objc2_app_kit::{
     NSImage, NSResponder, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
-    NSArray, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
+    NSArray, NSBundle, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
     NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration as _, NSPoint, NSRect,
     NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
@@ -456,6 +456,18 @@ fn data_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
     })
 }
 
+/// What Safari adds to WebKit's user agent (`Version/26.1 Safari/605.1.15`).
+/// Without it sites see an unknown browser, and some (Google's) serve a basic
+/// page. The version is the installed Safari's, so the agent matches it.
+fn safari_token() -> String {
+    let version = NSBundle::bundleWithPath(&NSString::from_str("/Applications/Safari.app"))
+        .and_then(|b| b.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString")))
+        .and_then(|v| v.downcast::<NSString>().ok())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "26.0".to_owned());
+    format!("Version/{version} Safari/605.1.15")
+}
+
 /// A stable UUID for a data folder (two 64-bit FNV-1a hashes), shaped as a
 /// version 8 ("custom") UUID so it's never all zeros.
 fn profile_uuid(data_dir: &str) -> String {
@@ -505,6 +517,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
     let (web, holder, delegate) = unsafe {
         let config = WKWebViewConfiguration::new(mtm);
         config.setWebsiteDataStore(&data_store(mtm));
+        config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_token())));
         let zero = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
         let web = HalWebView::alloc(mtm).set_ivars(WebViewIvars { handle });
         let web: Retained<HalWebView> =

@@ -213,8 +213,10 @@ impl Pane {
             return;
         }
         let old = std::mem::replace(&mut self.show, reference.to_owned());
-        // An empty pane, or one standing for the active thread, isn't a place.
-        if !old.is_empty() && old != "thread:" {
+        // An empty pane, one standing for the active thread, or a launcher
+        // (the browser's `about:new`, which swaps itself for a new page)
+        // isn't a place.
+        if !old.is_empty() && old != "thread:" && old != "about:new" {
             self.back.retain(|r| *r != old);
             self.back.push(old);
             if self.back.len() > MAX_HISTORY {
@@ -3563,6 +3565,8 @@ fn section_of(item: &CatalogItem) -> Section {
     match Ref::parse(&item.entry.reference).map(|r| r.kind).as_deref() {
         Some(Ref::THREAD) => Section::Conversations,
         Some(Ref::PANEL) => Section::Panels,
+        // A launcher (the browser's `about:new`) opens something new, like a panel.
+        Some("about") if item.entry.reference == "about:new" => Section::Panels,
         _ => Section::Open,
     }
 }
