@@ -20,6 +20,10 @@
 //! event already read is handled, so nothing is lost or seen twice.
 //! Transcripts go through the normal save. The new build reads the file at
 //! startup ([`take_from_env`]) and each part adopts its share.
+//!
+//! While the build changes, a picture of the window covers it (see [`curtain`]).
+
+mod curtain;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -86,6 +90,10 @@ pub struct Handoff {
     /// The app's and plugins' logs. Older builds didn't hand them over.
     #[serde(default)]
     log: crate::log::LogHandoff,
+    /// The picture covering the window, to take away once the new one draws.
+    /// Older builds didn't put one up.
+    #[serde(default)]
+    curtain: Option<curtain::CurtainHandoff>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -115,9 +123,23 @@ fn yes() -> bool {
 static LEAVING: AtomicBool = AtomicBool::new(false);
 static ARRIVING: AtomicBool = AtomicBool::new(false);
 
+/// The new window has opened. Without focus (the app wasn't in front), it
+/// goes under the picture covering the restart, where the old window was.
+pub fn window_opened(window: &gpui::Window, focused: bool) {
+    if !focused {
+        curtain::opened_behind(window);
+    }
+}
+
+/// The window has drawn a real frame (not the restart screen): take away the
+/// picture covering it, if the previous build put one up.
+pub fn drew_window(cx: &mut App) {
+    curtain::lift(cx);
+}
+
 /// Whether to show the restart screen. `ready`: plugins have loaded. Once the
 /// new build is ready the screen goes (and the gap is logged).
-pub fn curtain(ready: bool) -> bool {
+pub fn restart_screen(ready: bool) -> bool {
     if LEAVING.load(Ordering::Relaxed) {
         return true;
     }
@@ -137,9 +159,7 @@ pub fn curtain(ready: bool) -> bool {
 
 /// Log a step of coming back from a restart (ms since the old build's `exec`).
 pub fn mark(step: &str) {
-    if !ARRIVING.load(Ordering::Relaxed) {
-        return;
-    }
+    // Only after a restart: otherwise nothing was received.
     let exec_at = RECEIVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -184,6 +204,7 @@ pub fn take_from_env() {
             // First, so what this build logs goes after what the last one did.
             crate::log::import(std::mem::take(&mut handoff.log));
             ARRIVING.store(true, Ordering::Relaxed);
+            curtain::adopt(handoff.curtain.take());
             log!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
@@ -338,15 +359,24 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
                 .and_then(|w| w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok())
                 .flatten()
         });
-        // Put up the restart screen and let it paint before the code is replaced.
+        // Cover the window with a picture of itself, so nothing on screen
+        // changes while the code is replaced. Failing that, put up the restart
+        // screen and let it paint first.
+        let raised = curtain::raise(cx).await;
+        if raised.is_none() {
+            cx.update(|cx| {
+                LEAVING.store(true, Ordering::Relaxed);
+                cx.refresh_windows();
+            });
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+        }
         cx.update(|cx| {
-            LEAVING.store(true, Ordering::Relaxed);
-            cx.refresh_windows();
-        });
-        cx.background_executor().timer(Duration::from_millis(60)).await;
-        cx.update(|cx| {
-            if let Err(err) = hand_over_and_exec(&exe, focus, cx) {
+            let handed = raised.as_ref().and_then(curtain::Raised::hand_over);
+            if let Err(err) = hand_over_and_exec(&exe, focus, handed, cx) {
                 log!("[handoff] restart failed: {err}");
+                if let Some(raised) = raised {
+                    raised.lower();
+                }
                 LEAVING.store(false, Ordering::Relaxed);
                 cx.refresh_windows();
                 resume_all(cx);
@@ -384,6 +414,7 @@ fn all_quiet(cx: &mut App) -> bool {
 fn hand_over_and_exec(
     exe: &std::path::Path,
     focus: Option<plugins::screen::FocusHandoff>,
+    curtain: Option<curtain::CurtainHandoff>,
     cx: &mut App,
 ) -> Result<(), String> {
     let dir = dir();
@@ -434,6 +465,7 @@ fn hand_over_and_exec(
         window,
         exec_at_ms: now_ms(),
         log: crate::log::export(),
+        curtain,
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;

@@ -113,6 +113,7 @@ fn main() {
         )
         .expect("failed to open window");
         handoff::mark("window open");
+        let _ = window.update(cx, |_, window, _| handoff::window_opened(window, focus));
         if focus {
             cx.activate(true);
         }

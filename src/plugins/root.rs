@@ -826,9 +826,12 @@ impl Render for Root {
         hint::check(window, cx);
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
-        let curtain = crate::handoff::curtain(ready);
-        let native = curtain || !ready || self.layout.is_none();
-        let body = if curtain {
+        let restarting = crate::handoff::restart_screen(ready);
+        if !restarting {
+            crate::handoff::drew_window(cx);
+        }
+        let native = restarting || !ready || self.layout.is_none();
+        let body = if restarting {
             restart_screen()
         } else if !ready {
             self.render_splash(cx)

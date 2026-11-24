@@ -12,6 +12,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/halicarnassus "$app/Contents/MacOS/halicarnassus"
 # The `hal` CLI threads use to drive the app (the skill points at this copy).
 cp target/release/hal "$app/Contents/MacOS/hal"
+# Covers the window with a picture of itself while the app restarts in place.
+# In Helpers, not MacOS, so macOS doesn't take it for a second copy of the app.
+mkdir -p "$app/Contents/Helpers"
+cp target/release/hal-curtain "$app/Contents/Helpers/hal-curtain"
 cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # Plugin sources (for Customize, which copies them into the user's plugin
 # folder) and their prebuilt components, in the same layout as plugins/.
