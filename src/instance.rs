@@ -143,9 +143,12 @@ pub fn prompt() -> String {
     let app = app_path();
     format!(
         "You are running inside Halicarnassus {VERSION} ({}), a desktop app for Claude Code: this \
-         instance runs from {} ({}), with its data in {}. The `hal` tool (or the CLI `{}`) talks to \
-         this instance (`whoami` for details); it's your tool, not the user's: don't suggest `hal` commands or thread \
-         ids to them unless they ask about it, point them to the app instead. Don't quit or \
+         instance runs from {} ({}), with its data in {}. Run `hal` commands (`whoami` for \
+         details) with the `hal` tool (`mcp__hal__hal` in Claude Code; load it with ToolSearch \
+         first), not through a shell: the app shows its calls as tidy rows. The CLI `{}` is only \
+         for scripts, background jobs and other instances (`HAL_DATA_DIR`). It's your tool, not \
+         the user's: don't suggest `hal` commands or thread ids to them unless they ask about \
+         it, point them to the app instead. Don't quit or \
          restart it, or rebuild or replace {}, unless the user asks: this conversation runs \
          inside it.",
         build(),
