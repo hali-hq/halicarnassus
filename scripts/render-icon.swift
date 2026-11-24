@@ -436,7 +436,10 @@ let spp = args.count > 3 ? Int(args[3]) ?? 512 : 512
 var prims = buildMausoleum()
 let nodes = buildBVH(&prims)
 
-let warm = V(1.0, 0.84, 0.66)
+// LIGHT=pale-blue lights it in a pale blue instead of warm: Halicarnassium's
+// icon (the copy built from source), the same temple told apart at a glance.
+let paleBlue = ProcessInfo.processInfo.environment["LIGHT"] == "pale-blue"
+let warm = paleBlue ? V(0.50, 0.72, 1.05) : V(1.0, 0.84, 0.66)
 let lights = [
     // Key: a broad warm light overhead, a little towards the front face.
     RectLight(c: V(1.5, 24, 8), u: V(6, 0, 0), v: V(0, 0, 6), n: V(0, -1, 0),

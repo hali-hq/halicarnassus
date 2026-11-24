@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build a release-mode app bundle in target/release/:
-# - Halicarnassium.app by default: a copy built from source, with the blueprint
+# - Halicarnassium.app by default: a copy built from source, with the pale blue
 #   icon, its own bundle id and its own data folder (~/Library/Application
 #   Support/Halicarnassium), so it runs beside an installed release.
 # - Halicarnassus.app with HAL_RELEASE_VERSION=X.Y.Z: a release build of that
@@ -13,7 +13,7 @@ if [ -n "${HAL_RELEASE_VERSION:-}" ]; then
   name=Halicarnassus id=dev.halicarnassus.app icon=AppIcon png=icon.png
   version=$HAL_RELEASE_VERSION
 else
-  name=Halicarnassium id=dev.halicarnassus.source icon=AppIcon-source png=icon-source.png
+  name=Halicarnassium id=dev.halicarnassus.source icon=AppIcon-pale-blue png=icon-pale-blue.png
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 fi
 cargo build --release

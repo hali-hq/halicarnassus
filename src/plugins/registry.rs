@@ -1787,6 +1787,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
             Effect::Update(request) => crate::updater::handle(request, cx),
+            Effect::SetAppIcon(icon) => {
+                match crate::settings::update(|s| s.app_icon = Some(icon)) {
+                    Ok(()) => crate::set_dock_icon(),
+                    Err(err) => plugin_log!(
+                        plugin_id,
+                        "[plugin {plugin_id}] couldn't save the app icon: {err}"
+                    ),
+                }
+            }
             Effect::ListDrops(targets) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {

@@ -1546,9 +1546,21 @@ impl PluginView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let node = &tree.nodes[ix];
-        let icon = if name == icons::APP_ICON {
-            apply_styles(img(icons::app_icon()).flex_none().size_4(), &node.style)
-                .into_any_element()
+        let icon = if let Some(app_icon) = icons::AppIcon::from_icon_name(name) {
+            // Resized for the size it's drawn at (16 by default, as `size_4`).
+            let points = node
+                .style
+                .iter()
+                .filter_map(|s| match s {
+                    t::Style::W(t::Length::Px(px)) | t::Style::H(t::Length::Px(px)) => Some(*px),
+                    _ => None,
+                })
+                .fold(16_f32, f32::max);
+            apply_styles(
+                img(icons::app_icon_at(app_icon, points)).flex_none().size_4(),
+                &node.style,
+            )
+            .into_any_element()
         } else {
             let mut svg = Icon::from_name(name).unwrap_or(Icon::Tool).svg().size_4();
             if let Some(color) = inherited.color {

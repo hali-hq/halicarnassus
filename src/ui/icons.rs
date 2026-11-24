@@ -1,29 +1,118 @@
 //! A tiny embedded icon set (24×24 stroke SVGs, tinted at render time), plus
 //! the app icon itself.
 
-use std::{
-    borrow::Cow,
-    sync::{Arc, LazyLock},
-};
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::Result;
 use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
 
-/// The app icon (`assets/icon.png`, or `icon-source.png` for Halicarnassium,
-/// see `build.rs`): the Dock's for a bare binary, and what
-/// plugins get for `icon("halicarnassus")`.
-pub static APP_ICON_PNG: &[u8] = include_bytes!(env!("HAL_APP_ICON_PNG"));
-
-/// The icon name plugins use for the app icon. It's drawn in its own colors,
-/// not tinted like the rest.
+/// The icon name plugins use for the app icon the user picked. It's drawn in
+/// its own colors, not tinted like the rest. `halicarnassus-<name>` (see
+/// [`AppIcon::name`]) is one icon in particular, for a picker's previews.
 pub const APP_ICON: &str = "halicarnassus";
 
-/// The app icon as a GPUI image, built once (GPUI caches the decoded pixels
-/// by the image's id).
-pub fn app_icon() -> Arc<Image> {
-    static IMAGE: LazyLock<Arc<Image>> =
-        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())));
-    Arc::clone(&IMAGE)
+impl AppIcon {
+    pub const ALL: [AppIcon; 3] = [AppIcon::Original, AppIcon::PaleBlue, AppIcon::Blueprint];
+
+    /// Its name in the contract (`app-icon`) and in icon names.
+    pub fn name(self) -> &'static str {
+        match self {
+            AppIcon::Original => "original",
+            AppIcon::PaleBlue => "pale-blue",
+            AppIcon::Blueprint => "blueprint",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|icon| icon.name() == name)
+    }
+
+    /// The 512 px PNG (`assets/`, made by `scripts/make-icons.sh`).
+    pub fn png(self) -> &'static [u8] {
+        match self {
+            AppIcon::Original => include_bytes!("../../assets/icon.png"),
+            AppIcon::PaleBlue => include_bytes!("../../assets/icon-pale-blue.png"),
+            AppIcon::Blueprint => include_bytes!("../../assets/icon-blueprint.png"),
+        }
+    }
+
+    /// This copy's own, as its bundle has it (`scripts/bundle.sh`): the
+    /// original for a release, pale blue for Halicarnassium.
+    pub fn for_this_build() -> Self {
+        if env!("HAL_RELEASE_VERSION").is_empty() { AppIcon::PaleBlue } else { AppIcon::Original }
+    }
+
+    /// The one the user picked (Settings → Appearance), else this copy's own.
+    pub fn current() -> Self {
+        crate::settings::get(|s| s.app_icon).unwrap_or_else(Self::for_this_build)
+    }
+
+    /// `halicarnassus` (the current one) or `halicarnassus-<name>`.
+    pub fn from_icon_name(name: &str) -> Option<Self> {
+        match name.strip_prefix(APP_ICON)? {
+            "" => Some(Self::current()),
+            rest => Self::parse(rest.strip_prefix('-')?),
+        }
+    }
+}
+
+pub use crate::settings::AppIcon;
+
+/// `icon` at 512 px, built once (GPUI caches the decoded pixels by the
+/// image's id).
+fn full_size(icon: AppIcon) -> Arc<Image> {
+    thread_local! {
+        static FULL: std::cell::RefCell<std::collections::HashMap<AppIcon, Arc<Image>>> =
+            Default::default();
+    }
+    FULL.with_borrow_mut(|full| {
+        Arc::clone(
+            full.entry(icon).or_insert_with(|| {
+                Arc::new(Image::from_bytes(ImageFormat::Png, icon.png().to_vec()))
+            }),
+        )
+    })
+}
+
+/// `icon` for drawing `points` square: resized to that many pixels on a 2×
+/// screen with a Lanczos filter, once per size. GPUI shrinks images on the
+/// GPU with bilinear sampling and no mipmaps, so the 512 px icon drawn at 56
+/// or 88 points came out jagged: fine lines (the blueprint's grid and edges)
+/// fell between the samples. At 2× or less, bilinear is fine.
+pub fn app_icon_at(icon: AppIcon, points: f32) -> Arc<Image> {
+    thread_local! {
+        static SIZED: std::cell::RefCell<std::collections::HashMap<(AppIcon, u32), Arc<Image>>> =
+            Default::default();
+    }
+    // Whole pixels, and not past the source: there's nothing to gain upward.
+    // The size comes from a plugin's style, so it may be anything, NaN too.
+    let points = if points.is_finite() { points } else { 16. };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite and clamped to 1..=1024 just before"
+    )]
+    let pixels = (points * 2.).ceil().clamp(1., 1024.) as u32;
+    SIZED.with_borrow_mut(|sized| {
+        Arc::clone(
+            sized
+                .entry((icon, pixels))
+                .or_insert_with(|| resized(icon, pixels).unwrap_or_else(|| full_size(icon))),
+        )
+    })
+}
+
+/// `icon` at `pixels` square, as a PNG; none when that isn't smaller than it
+/// is, or it doesn't decode.
+fn resized(icon: AppIcon, pixels: u32) -> Option<Arc<Image>> {
+    let source = image::load_from_memory_with_format(icon.png(), image::ImageFormat::Png).ok()?;
+    if pixels >= source.width() {
+        return None;
+    }
+    let small = source.resize_exact(pixels, pixels, image::imageops::FilterType::Lanczos3);
+    let mut png = Vec::new();
+    small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
