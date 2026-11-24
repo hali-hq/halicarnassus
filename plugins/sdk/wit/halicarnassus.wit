@@ -788,7 +788,8 @@ interface types {
         /// Powers beyond the sandbox, which the user approves once per plugin.
         /// Known: "process" (spawn processes and terminals, as the user),
         /// "read-files", "write-files", "web" (open web pages: `webview-open`),
-        /// and "threads" (drive Claude threads:
+        /// "local-network" (HTTP to servers on this Mac and the local
+        /// network: `http-request`), and "threads" (drive Claude threads:
         /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
         /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
         /// Two more say what the plugin is, and need no approval:
@@ -796,7 +797,7 @@ interface types {
         /// `agent-emit`) and "importer" (it brings threads in from another
         /// app: `import-offer`, `import-deliver`).
         /// Built-ins (and your copies of them) don't need to be approved
-        /// for "threads" or "web".
+        /// for "threads", "web" or "local-network".
         capabilities: list<string>,
         /// The kinds of reference your panels show (`thread`, `file`, …).
         viewers: list<viewer-info>,
@@ -2216,7 +2217,7 @@ interface host {
     use types.{capability-state};
 
     /// Where `name` ("process", "read-files", "write-files", "threads",
-    /// "web") stands for your plugin. Calls that need a capability fail with
+    /// "web", "local-network") stands for your plugin. Calls that need a capability fail with
     /// text written for people; ask this after one fails to tell waiting
     /// for the user from declined without reading the text. Never asks the
     /// user itself.
@@ -2561,6 +2562,90 @@ interface host {
     webview-download-reveal: func(id: u32);
     /// Take download `id` off the list (cancelling it if it's running).
     webview-download-forget: func(id: u32);
+
+    // ---- HTTP to local servers (needs "local-network") --------------------------
+    // Requests to servers on this Mac or the local network: loopback,
+    // private (10/8, 172.16/12, 192.168/16, fc00::/7) and link-local
+    // (169.254/16, fe80::/10) addresses. A host is one of those addresses,
+    // `localhost` (or `*.localhost`), or a name whose lookup stays on the
+    // local network: a single label (`nas`), `*.local`, `*.lan`,
+    // `*.home.arpa` or `*.internal`, resolving to such an address (only
+    // those are connected to). Any other name is refused without being
+    // looked up, as a lookup could reach the internet; redirects are checked
+    // the same way. Refusals are an error saying so. The servers themselves
+    // may reach further (a proxy, a relay). HTTPS trusts what macOS trusts
+    // (its keychain, company CAs). Requests belong to your plugin id: they
+    // carry on across hot reloads and crashes, but not across the app
+    // restarting (their handles then read `none`).
+
+    /// A request for `http-request`.
+    record http-spec {
+        /// "GET", "POST", … (upper case; empty means "GET").
+        method: string,
+        /// An `http://` or `https://` URL.
+        url: string,
+        /// Request headers, e.g. ("content-type", "application/json").
+        headers: list<tuple<string, string>>,
+        /// The request body; empty for none.
+        body: list<u8>,
+        /// Give up after this many milliseconds in all, connecting and
+        /// reading included. None: no limit (a stream can run as long as it
+        /// likes; it still fails if nothing answers the connect within 10 s).
+        /// Looking a name up isn't cut short: a `*.local` name nobody has
+        /// can take about 5 s to fail.
+        timeout-ms: option<u32>,
+    }
+
+    /// Where a request stands (`http-state`).
+    record http-info {
+        /// The response's status code, once its head has arrived.
+        status: option<u16>,
+        /// The response's headers, once its head has arrived (names in
+        /// lower case).
+        headers: list<tuple<string, string>>,
+        /// Body bytes received so far: the end offset for `http-read`.
+        received: u64,
+        /// It's over: the body ended, it failed or it was cancelled.
+        done: bool,
+        /// Why it failed, for people: not a local server, no such host,
+        /// connection refused (nothing listening), TLS, timed out,
+        /// cancelled… An error status (404, 500) is not an error here:
+        /// read `status`, and the body for the server's explanation.
+        error: option<string>,
+    }
+
+    /// Body bytes from `http-read`.
+    record http-chunk {
+        data: list<u8>,
+        /// Offset of `data[0]`: larger than asked for if older bytes were
+        /// dropped from the host's buffer (it keeps the last 4 MB of each
+        /// body).
+        start: u64,
+        /// Pass this as `offset` next time.
+        end: u64,
+    }
+
+    /// Start a request and get its handle. It runs off the main thread;
+    /// whenever something arrives (the response's head, more of its body,
+    /// its end, an error) you get `ui-event::action(on-change)` with no
+    /// view, at most about once a frame per request: read `http-state` and
+    /// `http-read`. Fails without starting if the URL is malformed or not
+    /// http(s), the capability isn't granted, or you have 8 requests
+    /// running already. Whether the server is local is found out once it's
+    /// running, and reported as its `error`.
+    http-request: func(request: http-spec, on-change: string) -> result<u32, string>;
+    /// Request `handle` now; `none` if there's no such request (forgotten,
+    /// or the app restarted since). A finished request stays until you
+    /// `http-forget` it; past 32 finished ones, the oldest go first.
+    http-state: func(handle: u32) -> option<http-info>;
+    /// Up to `max-bytes` of the body from absolute offset `offset` (0 =
+    /// everything still buffered); `none` if there's no such request.
+    http-read: func(handle: u32, offset: u64, max-bytes: u32) -> option<http-chunk>;
+    /// Stop a running request: it ends with the error "cancelled", and you
+    /// get its `on-change`. Does nothing to a finished one.
+    http-cancel: func(handle: u32);
+    /// Drop a request and its body (cancelling it if it's running).
+    http-forget: func(handle: u32);
 
     /// A line of a log (see `log-lines`).
     record log-line {

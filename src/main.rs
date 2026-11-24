@@ -15,6 +15,7 @@ mod dev;
 mod git;
 mod handoff;
 mod highlight;
+mod http;
 mod import;
 mod instance;
 mod live;

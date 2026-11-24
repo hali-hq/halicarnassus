@@ -178,7 +178,7 @@ hal log [id] [-n …] [--follow]     the app's log, or a plugin's: what it print
 hal log --disk [minutes|off]       also write every log to a file for a while (the user approves it in the window)
 hal notify <title> [--body …] [--level …] [--open <ref>]  a toast in the window's corner
 hal notifications [click|dismiss <id>]  the notifications not yet dismissed
-hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files)
+hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files, local-network, …)
 ```
 
 ### When the app updates a plugin you customized
@@ -347,6 +347,7 @@ src/
   store.rs, project.rs, attachments.rs
   log.rs               the app's and plugins' logs (`hal log`), in memory; to disk only when allowed
   textfiles.rs         files plugins open: background line index, reads by line range, search, follows growth
+  http.rs              plugins' HTTP(S) to local servers ("local-network"): a thread per request, streamed
   highlight.rs         syntax highlighting (syntect grammars) for file views and code blocks
   plugins/
     runtime.rs         wasmtime, WIT bindings, time-limited calls
