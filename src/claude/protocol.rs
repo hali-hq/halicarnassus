@@ -216,6 +216,9 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
         // A message the CLI made itself (a task notification, a hook's
         // context: it replays those with `isSynthetic`): not one we wrote,
         // so not an echo. Echoes are matched to what we wrote by position.
+        // (What we write is echoed as written, a slash command too, not as
+        // its expansion; `isSynthetic` only when the input itself is meta,
+        // which ours never is: CLI 2.1.330, `replayMerged` and queued input.)
         "user"
             if parent.is_none()
                 && msg.get("isSynthetic").and_then(Value::as_bool) == Some(true)

@@ -845,7 +845,7 @@ mod writer_tests {
         time::{Duration, Instant},
     };
 
-    use super::StdinWriter;
+    use super::{ClaudeSession, StdinWriter};
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -853,6 +853,39 @@ mod writer_tests {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// A restart in place checks `is_quiet` right before `exec`: a line still
+    /// being written would be lost, or cut off mid-JSON.
+    #[test]
+    fn a_session_with_a_line_still_being_written_isnt_quiet() {
+        use std::process::{Command, Stdio};
+        // A "CLI" that never reads its input.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sleep runs");
+        let pid = i32::try_from(child.id()).expect("a pid");
+        let file = |fd: OwnedFd| File::from(fd);
+        let (session, _events) = ClaudeSession::start(
+            pid,
+            file(child.stdin.take().expect("stdin").into()),
+            file(child.stdout.take().expect("stdout").into()),
+            file(child.stderr.take().expect("stderr").into()),
+            Vec::new(),
+            1,
+        );
+        session.pause();
+        wait_until("the reader parks", || session.is_quiet());
+        // More than the pipe holds: it can't all be written.
+        session.write(&serde_json::json!({ "text": "x".repeat(1 << 20) })).expect("queued");
+        assert!(!session.is_quiet());
+        // Kills the "CLI": the write fails and the threads end.
+        drop(session);
+        let _ = child.wait();
     }
 
     #[test]
