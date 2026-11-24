@@ -41,6 +41,12 @@
       "by": "Paulius Imbrasas",
       "text": "Phases 1-4 are in main and installed: agent sessions, provider plugins in the contract, hal.claude, hal.codex. Only T-r8qn (ACP: Antigravity, Gemini CLI) is left, filed for later.",
       "thread": "Implement task T-38xc"
+    },
+    {
+      "at": 1795526212,
+      "by": "Paulius Imbrasas",
+      "text": "Closed in a task-list cleanup: phases 1-4 are on main (agent sessions, provider plugins in the WIT contract, hal.claude, hal.codex; phase 4 merged in f8b55fd). The one phase left, the ACP plugin for Antigravity and Gemini CLI, is its own issue, T-r8qn.",
+      "thread": "Task List Cleanup Review"
     }
   ],
   "created": 1795401004,
@@ -51,7 +57,7 @@
   ],
   "priority": 0,
   "size": "xl",
-  "status": "todo",
+  "status": "done",
   "title": "Add support for more providers",
-  "updated": 1795405855
+  "updated": 1795526212
 }
