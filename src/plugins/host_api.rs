@@ -190,6 +190,11 @@ impl Host for HostState {
         }
     }
 
+    // Token usage (T-t8yv): a placeholder until the host records it.
+    fn token_usage(&mut self, _thread: String) -> t::ThreadTokenUsage {
+        t::ThreadTokenUsage { requests: Vec::new(), turns: Vec::new() }
+    }
+
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
         self.reads("item-time", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
@@ -632,6 +637,9 @@ impl Host for HostState {
     fn request_render(&mut self) {
         self.effects.push(Effect::RequestRender);
     }
+    // Vector scenes (T-9mhv): placeholders until the vector node lands.
+    fn set_vector_scene(&mut self, _name: String, _scene: t::VectorScene) {}
+    fn clear_vector_scene(&mut self, _name: String) {}
     fn subscribe(&mut self, interests: Vec<h::Interest>) {
         // Check renders against this from now on, this one's rest included:
         // the registry has it once the call returns.
