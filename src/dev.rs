@@ -24,6 +24,8 @@
 //!   `HAL_APPROVE_AT`, `HAL_INTERRUPT_AT` and `HAL_EXPAND_TOOLS_AT` start over,
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
+//! - `HAL_STALL_AT="25"`               block the main thread for 10 seconds then, as a
+//!   frozen app would: the stall watchdog (`stall`) saves a sample of it
 //! - `HAL_FLOAT=1`                     open the window in the screen's bottom right corner,
 //!   floating above other apps' windows without taking the keyboard: a test
 //!   instance keeps drawing (a covered window draws nothing) while the user
@@ -185,6 +187,9 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
     if let Some(secs) = env_secs("HAL_EXIT_AFTER") {
         timeline.push((secs, Step::Exit));
     }
+    if let Some(secs) = env_secs("HAL_STALL_AT") {
+        timeline.push((secs, Step::Stall));
+    }
     if timeline.is_empty() {
         return;
     }
@@ -218,6 +223,7 @@ enum Step {
     Interrupt,
     Restart,
     Exit,
+    Stall,
 }
 
 fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
@@ -260,6 +266,8 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
             }
         }),
         Step::Exit => cx.update(|cx| cx.quit()),
+        // On the main thread, on purpose: what the watchdog is for.
+        Step::Stall => std::thread::sleep(Duration::from_secs(10)),
     }
 }
 
