@@ -3,6 +3,13 @@
 Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
+**`hal …` below means the `hal` tool** (`mcp__hal__hal`; load it with ToolSearch
+`select:mcp__hal__hal` the first time), with the command's words as its `args` list:
+`hal build <id>` is `{"args": ["build", "<id>"]}`. Don't run the CLI through Bash for these:
+the app draws tool calls as tidy rows and Bash calls as raw shell. The CLI is only for test
+instances (`HAL_DATA_DIR=/tmp/<name> hal …`, which the tool can't reach), scripts and
+background commands.
+
 ## Vague feature requests: ask first
 
 When the user asks for a feature in a sentence or two and it could be built more than one way,
@@ -93,14 +100,14 @@ The user usually has several threads working on this repo at once.
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
 - **Host changes:** test them on a separate instance first. Build the worktree and launch it
   with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own `hal` socket. Reach it
-  with `HAL_DATA_DIR=/tmp/<name> hal …`, which wins over the `HAL_SOCKET` your thread inherits
-  from the app you run in. The other `HAL_*` test hooks are documented at the top of
+  with the CLI, `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" …` in Bash (the tool only reaches the app
+  you run in), which wins over the `HAL_SOCKET` your thread inherits from that app. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
 - **Shut test instances down when you're done** with them, before you report back. The user
   shouldn't find leftover windows. Also stop the old one before relaunching after a
   rebuild: a leftover instance on the same data dir keeps the socket, so `hal` keeps talking
   to the old build.
-  - Get its pid from `HAL_DATA_DIR=/tmp/<name> hal whoami` (check that the app path and data
+  - Get its pid from `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" whoami` (check that the app path and data
     dir are yours), then `kill <pid>`. Or note `$!` when you launch it.
   - Don't `pkill -f` on the worktree path. The command line is only
     `./target/debug/halicarnassus`, so the pattern matches nothing and the instance lives on.
