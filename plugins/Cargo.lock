@@ -119,6 +119,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mini-agent"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "notifications"
 version = "0.1.0"
 dependencies = [

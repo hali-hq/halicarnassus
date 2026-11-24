@@ -16,6 +16,11 @@ const LIMITS: [usize; 4] = [5, 10, 20, 50];
 const EXPANDED_KEY: &str = "expanded";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
+/// Where plugins add sections of their own above the projects (`extend`),
+/// each its panel, mounted as tall as its content. A plugin with a section
+/// lists the threads it started there, so they leave the project lists
+/// (the mini-agent's days, say).
+const SECTIONS: &str = "hal.sidebar/sections";
 
 /// Keys the thread list takes while it has the keyboard itself (Sidebar:
 /// Focus the thread list, or a click in it): (name, title, defaults).
@@ -152,7 +157,10 @@ impl Plugin for Sidebar {
             return self.render_archive(archive);
         }
         let projects = host::projects();
-        let threads = host::threads();
+        let sections = host::extensions(SECTIONS);
+        let mut threads = host::threads();
+        // A section's plugin lists its own threads.
+        threads.retain(|t| !owned_by_section(t, &sections));
         let active = host::active_thread();
         // Threads showing in a pane (the active one is highlighted more strongly).
         let open: Vec<String> = host::views()
@@ -180,13 +188,29 @@ impl Plugin for Sidebar {
 
         let mut list =
             div().id(LIST).flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
-        for (group_ix, project) in projects.iter().enumerate() {
+        for section in &sections {
+            list = list.child(
+                mount(
+                    Ref::panel(section.panel.clone()).as_string(),
+                    format!("section:{}", section.panel),
+                    "{}",
+                )
+                .h_auto()
+                .flex_none(),
+            );
+        }
+        // The list's child each project's group is (sections come first).
+        let mut group_ix = sections.len();
+        for project in &projects {
+            // In the user's order (drag them, or ⌃⌥↑/↓).
+            let rows = project_rows(project, &threads);
+            if !project_shown(project, &threads, &sections) {
+                continue;
+            }
             let collapsed = self.collapsed.contains(&project.path);
             let header = Entry::Project(project.path.clone());
             let header_on = on(&header);
             entries.push((header, group_ix));
-            // In the user's order (drag them, or ⌃⌥↑/↓).
-            let rows = project_rows(project, &threads);
             // A project dropped on the group goes before or after it.
             let mut group = div()
                 .flex_col()
@@ -256,6 +280,7 @@ impl Plugin for Sidebar {
                 }
             }
             list = list.child(group);
+            group_ix += 1;
         }
         self.entries = entries;
 
@@ -1135,6 +1160,23 @@ fn more_row(project: &str, hidden: usize, cursor: bool) -> El {
         .child(label)
 }
 
+/// Whether a thread shows in a plugin's section ([`SECTIONS`]) rather than
+/// under its project: one the section's plugin started on its own behalf.
+fn owned_by_section(thread: &ThreadSummary, sections: &[ExtensionRef]) -> bool {
+    matches!(&thread.parent, Some(ThreadParent::Plugin(plugin))
+        if sections.iter().any(|s| &s.plugin == plugin))
+}
+
+/// Whether the list shows a project: not when every thread it has shows in
+/// a section instead.
+fn project_shown(project: &Project, threads: &[ThreadSummary], sections: &[ExtensionRef]) -> bool {
+    project.threads.is_empty()
+        || project
+            .threads
+            .iter()
+            .any(|id| threads.iter().any(|t| &t.id == id && !owned_by_section(t, sections)))
+}
+
 /// A project's threads, in its order.
 fn project_rows<'a>(project: &Project, threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
     project.threads.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
@@ -1176,8 +1218,14 @@ fn step_project(thread: &str, down: bool) {
     let Some(from) = projects.iter().position(|p| p.threads.iter().any(|t| t == thread)) else {
         return;
     };
-    let to = if down { from + 1 } else { from.wrapping_sub(1) };
-    if to < projects.len() {
+    // To the next project the list shows: one hidden (its threads all in a
+    // section) is stepped over.
+    let threads = host::threads();
+    let sections = host::extensions(SECTIONS);
+    let shown = |ix: &usize| project_shown(&projects[*ix], &threads, &sections);
+    let to =
+        if down { (from + 1..projects.len()).find(shown) } else { (0..from).rev().find(shown) };
+    if let Some(to) = to {
         host::move_project(&projects[from].path, position(to));
     }
 }
@@ -1689,6 +1737,38 @@ mod tests {
         assert_eq!(plugin_name(&names, "halicarnassus.tasks"), "Tasks");
         assert_eq!(plugin_name(&names, "someone.gone"), "gone");
         assert_eq!(plugin_name(&names, "bare"), "bare");
+    }
+
+    #[test]
+    fn a_sections_plugin_owns_the_threads_it_started() {
+        let section = ExtensionRef {
+            plugin: "hal.mini-agent".into(),
+            plugin_name: "Mini-agent".into(),
+            panel: "hal.mini-agent/days".into(),
+            title: "Mini-agent".into(),
+            icon: "sparkle".into(),
+            summary: String::new(),
+            order: 0,
+        };
+        let sections = [section];
+        let plugin = |id: &str| Some(ThreadParent::Plugin(id.into()));
+        assert!(owned_by_section(&thread("a", plugin("hal.mini-agent")), &sections));
+        // Another plugin's, a thread's child, the user's own: under their project.
+        assert!(!owned_by_section(&thread("b", plugin("halicarnassus.tasks")), &sections));
+        assert!(!owned_by_section(&thread("c", Some(ThreadParent::Thread("a".into()))), &sections));
+        assert!(!owned_by_section(&thread("d", None), &sections));
+        assert!(!owned_by_section(&thread("a", plugin("hal.mini-agent")), &[]));
+
+        // A project goes when all its threads are a section's; an empty one stays.
+        let project = |ids: &[&str]| Project {
+            path: "/p".into(),
+            name: "p".into(),
+            threads: ids.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        let threads = [thread("a", plugin("hal.mini-agent")), thread("d", None)];
+        assert!(!project_shown(&project(&["a"]), &threads, &sections));
+        assert!(project_shown(&project(&["a", "d"]), &threads, &sections));
+        assert!(project_shown(&project(&[]), &threads, &sections));
     }
 
     #[test]

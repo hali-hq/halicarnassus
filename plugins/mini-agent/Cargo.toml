@@ -1,0 +1,12 @@
+[package]
+name = "mini-agent"
+description = "A small, cheap agent above every project: quick questions about Hal and its threads, small chores"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
