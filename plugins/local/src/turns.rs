@@ -130,6 +130,11 @@ pub struct Turn {
     pub escalated: Option<String>,
     /// Handed to the plugin that started the thread, not to a new thread.
     pub to_parent: bool,
+    /// Every call made this turn: (tool, its arguments as JSON), to catch a
+    /// small model going round in circles.
+    pub tried: Vec<(String, String)>,
+    /// Calls it repeated, which weren't run again.
+    pub repeats: u32,
     /// Streaming state, not kept across reloads: a request in flight then
     /// is asked again.
     stream: Option<(Stream, Sse)>,
@@ -144,8 +149,15 @@ persist!(Turn {
     calls,
     output_tokens,
     escalated,
-    to_parent
+    to_parent,
+    tried,
+    repeats
 });
+
+/// Repeated calls a turn may make before it ends: a small model that calls
+/// the same thing again is stuck (it reads the same file eight times, or
+/// files the task its rules refused seven times).
+pub const MAX_REPEATS: u32 = 2;
 
 /// One agent the host asked for.
 #[derive(Clone, Debug, Default)]
@@ -412,6 +424,15 @@ impl Sess {
         let ready: Vec<Pending> =
             turn.calls.iter().filter(|c| c.state == CallState::Ready).cloned().collect();
         for call in ready {
+            if self.repeated(&call) {
+                let content = format!(
+                    "You already called {} with these arguments in this turn; its result is above. \
+                     Don't call it again: answer from what you have, ask the user, or escalate.",
+                    call.name
+                );
+                self.settle(&call.id, Started::Done { content, is_error: true });
+                continue;
+            }
             let job = self.job(env, &call);
             let outcome = match job {
                 Err(err) => Some(Started::Done { content: err, is_error: true }),
@@ -447,6 +468,12 @@ impl Sess {
             turn.messages.push(fields);
         }
         turn.calls.clear();
+        if turn.repeats >= MAX_REPEATS && turn.escalated.is_none() {
+            let text = "I kept going round in circles, so I stopped. Try asking more narrowly, or \
+                        hand it to Claude."
+                .to_owned();
+            return self.end(env, id, Some(text), false);
+        }
         match turn.escalated.clone() {
             Some(reason) => {
                 let text = if turn.to_parent {
@@ -511,6 +538,21 @@ impl Sess {
                 Started::Done { content: format!("Couldn't hand it over: {err}"), is_error: true }
             }
         }
+    }
+
+    /// Whether `call` repeats one made earlier this turn (same tool, same
+    /// arguments, whatever their spacing); counts it, and notes new ones.
+    fn repeated(&mut self, call: &Pending) -> bool {
+        let Some(turn) = &mut self.turn else { return false };
+        let args =
+            Value::parse(&call.arguments).map_or_else(|| call.arguments.clone(), |v| v.to_string());
+        let key = (call.name.clone(), args);
+        if turn.tried.contains(&key) {
+            turn.repeats += 1;
+            return true;
+        }
+        turn.tried.push(key);
+        false
     }
 
     /// What the thread's rules say about `job`.
@@ -1330,6 +1372,27 @@ data: [DONE]
         assert_eq!(env.transport.sent.len(), 2);
         pump(&mut s, &mut env);
         assert!(!result(&env).unwrap().is_error);
+    }
+
+    #[test]
+    fn a_model_going_round_in_circles_is_stopped() {
+        let read = || calling("read_file", r#"{\"path\":\"/p/README.md\"}"#);
+        let spaced = || calling("read_file", r#"{ \"path\": \"/p/README.md\" }"#);
+        let mut env =
+            Fake { transport: Replay::new([read(), spaced(), read(), read()]), ..Fake::default() };
+        let mut s = sess();
+        s.send(&mut env, "a", "README?".into());
+        pump(&mut s, &mut env);
+        assert_eq!(env.ran.len(), 1, "read once");
+        assert_eq!(env.transport.sent.len(), 3, "stopped at the second repeat");
+        let result = result(&env).unwrap();
+        assert!(result.result.as_deref().unwrap().contains("round in circles"));
+        // The repeat was told why.
+        let told = env.events.iter().any(|e| {
+            matches!(e, Event::ToolResults { results, .. }
+            if results.iter().any(|r| r.content.starts_with("You already called")))
+        });
+        assert!(told);
     }
 
     #[test]

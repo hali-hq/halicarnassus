@@ -265,12 +265,14 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
         }
         Job::Search { query, dir } => {
             // -s: files it can't read aren't worth a word (they make grep
-            // exit 2 even when it found matches).
+            // exit 2 even when it found matches). -H: name the file even when
+            // `dir` is one. Given as a path, not a folder to run in: the model
+            // may name a file.
             let mut command: Vec<String> =
-                ["/usr/bin/grep", "-rnIis", "-F", "-m", "5"].map(str::to_owned).to_vec();
+                ["/usr/bin/grep", "-rnIisH", "-F", "-m", "5"].map(str::to_owned).to_vec();
             command.extend(SKIP_DIRS.iter().map(|d| format!("--exclude-dir={d}")));
-            command.extend(["-e".to_owned(), query.clone(), ".".to_owned()]);
-            let started = spawn(key, &Spawn::new(command).cwd(dir), done);
+            command.extend(["-e".to_owned(), query.clone(), "--".to_owned(), dir.clone()]);
+            let started = spawn(key, &Spawn::new(command).cwd("/"), done);
             if let Started::Process(id) = &started {
                 host::set_timer(SEARCH_MS, &format!("{DEADLINE}{id}"));
             }
@@ -343,7 +345,14 @@ fn search_result(
     files: &[String],
     hidden: &dyn Fn(&str) -> bool,
 ) -> (String, bool) {
-    let in_dir = |rel: &str| format!("{dir}/{}", rel.strip_prefix("./").unwrap_or(rel));
+    // grep names files by full path; search_files from `dir`.
+    let in_dir = |rel: &str| {
+        if rel.starts_with('/') { rel.to_owned() } else { format!("{dir}/{rel}") }
+    };
+    let shown = |line: &str| {
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        line.strip_prefix(&prefix).unwrap_or(line).to_owned()
+    };
     let mut left_out = 0;
     let mut lines: Vec<String> = Vec::new();
     for line in output.lines() {
@@ -351,7 +360,7 @@ fn search_result(
         if hidden(&in_dir(file)) {
             left_out += 1;
         } else if lines.len() < SEARCH_LINES {
-            lines.push(cut(line.strip_prefix("./").unwrap_or(line), 240));
+            lines.push(cut(&shown(line), 240));
         }
     }
     let files: Vec<&str> =
@@ -526,12 +535,15 @@ mod tests {
     fn searches_read_greps_exit_codes() {
         let none = |_: &str| false;
         let search = |out: &str, code| search_result("/p", out, code, &[], &none);
-        assert_eq!(search("./src/a.rs:3:x\n", Some(0)), ("src/a.rs:3:x".into(), false));
+        assert_eq!(search("/p/src/a.rs:3:x\n", Some(0)), ("src/a.rs:3:x".into(), false));
         assert_eq!(search("", Some(1)), ("No matches.".into(), false));
-        assert_eq!(search("./a:1:x\n", Some(2)), ("a:1:x".into(), false));
+        assert_eq!(search("/p/a:1:x\n", Some(2)), ("a:1:x".into(), false));
         assert_eq!(search("", Some(2)).0, "No matches (some files couldn't be read).");
         assert!(search("", None).1);
-        assert!(search("./a:1:x\n", None).0.ends_with("Search a narrower folder.)"));
+        assert!(search("/p/a:1:x\n", None).0.ends_with("Search a narrower folder.)"));
+        // A file searched on its own keeps its full name.
+        let one = search_result("/p/a.rs", "/p/a.rs:2:x\n", Some(0), &[], &none);
+        assert_eq!(one.0, "/p/a.rs:2:x");
         assert!(search("grep: bad\n", Some(3)).1);
         let files = ["src/x.rs".to_owned()];
         assert_eq!(
@@ -543,7 +555,7 @@ mod tests {
     #[test]
     fn searches_leave_out_what_the_rules_hide() {
         let hidden = |path: &str| path.starts_with("/p/secret");
-        let out = "./secret/k:1:x\n./src/a:2:x\n";
+        let out = "/p/secret/k:1:x\n/p/src/a:2:x\n";
         let files = ["secret/k".to_owned(), "src/a".to_owned()];
         let (text, _) = search_result("/p", out, Some(0), &files, &hidden);
         assert_eq!(
