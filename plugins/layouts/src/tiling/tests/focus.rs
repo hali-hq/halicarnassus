@@ -139,6 +139,7 @@ fn header_nodes(t: &Tiling, pane: u32, top: bool) -> Vec<hal_sdk::Node> {
         widths: Vec::new(),
         bare: false,
         numbered: Vec::new(),
+        dragging: None,
     };
     t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes()
 }

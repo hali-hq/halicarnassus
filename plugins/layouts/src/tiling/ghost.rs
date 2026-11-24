@@ -498,10 +498,13 @@ impl Tiling {
         self.after_tab_change(pane, &show);
     }
 
-    /// Its workspace is being left: give up on a ghost being placed and on
-    /// resize mode (keeping the sizes), and close menus and pickers.
+    /// Its workspace is being left: give up on a ghost being placed, on
+    /// resize mode (keeping the sizes) and on a drag (a pane dropped on
+    /// another workspace's tab: the drag's end goes to the workspace on
+    /// screen then), and close menus and pickers.
     pub fn settle(&mut self) {
         self.drop_ghost();
+        self.drag = None;
         self.resize = None;
         self.menu = None;
         self.query = None;

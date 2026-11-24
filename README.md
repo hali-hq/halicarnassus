@@ -69,7 +69,7 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
-  Drag a pane by its name onto another pane's edge to move it, or its center to swap; drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
+  Drag a pane by its header, like a window, onto another pane's edge to move it, or its center to swap: a small window follows the pointer, and the panes make room as you go, with the pane under glass where it would land (back where it started, nothing moves). Drag a tab out the same way to give it a pane of its own, onto a pane's center or another strip to move it there. Drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
@@ -94,7 +94,8 @@ and watch the window update while you keep working.
   sets how many); the thread you're in, and any working or waiting for you, always show.
   Plugins get the same pieces: `split()` nodes with draggable dividers (and, with
   `host::divider_clicks`, an action when one is clicked), and
-  `draggable()`/`drop_target()` for moving things around.
+  `draggable()`/`drop_target()` for moving things around (`host::watch_drags` follows a drag
+  as it moves, to preview where it lands; `host::drag_cards` draws one as a small window).
 - **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
   half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude
   runs after a round of edits; compiler errors go back to it), or **Load changes** on the

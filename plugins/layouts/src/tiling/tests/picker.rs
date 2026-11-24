@@ -194,6 +194,7 @@ fn titles_never_show_bare_ids() {
         widths: Vec::new(),
         bare: false,
         numbered: Vec::new(),
+        dragging: None,
     };
     assert_eq!(cx.title("terminal:term-2"), "Terminal");
     assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");

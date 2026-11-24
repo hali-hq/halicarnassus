@@ -1159,20 +1159,47 @@ impl PluginView {
                         handler: h,
                         alive: Rc::new(()),
                     };
+                    let view = cx.weak_entity();
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when(is_dragged(&self.plugin, &handler.action, cx), |el| el.opacity(0.4))
-                        .on_drag(drag, |drag, grab, _, cx| {
+                        .on_drag(drag, move |drag, grab, _, cx| {
+                            let alive = Rc::downgrade(&drag.alive);
                             cx.set_global(DraggedNode(Some((
                                 drag.plugin.to_string(),
                                 drag.payload().to_owned(),
-                                Rc::downgrade(&drag.alive),
+                                alive.clone(),
                             ))));
                             cx.set_global(DropState::default());
                             // Dim it where it was (`is_dragged`).
                             cx.refresh_windows();
-                            cx.new(|_| DragGhost(Some((drag.label(), grab))))
+                            let registry = cx.try_global::<registry::PluginRegistry>();
+                            let card =
+                                registry.and_then(|r| r.drag_card(&drag.plugin, drag.payload()));
+                            let watch = registry
+                                .and_then(|r| r.drag_watch(&drag.plugin, drag.payload()))
+                                .cloned();
+                            let look = match card {
+                                Some(card) => Ghost::Card(card),
+                                None => Ghost::Label(drag.label()),
+                            };
+                            let ghost = cx.new(|_| DragGhost(Some((look, grab))));
+                            if let Some(watch) = watch {
+                                FollowedDrag::start(
+                                    FollowedDrag {
+                                        plugin: drag.plugin.clone(),
+                                        view: view.clone(),
+                                        watch,
+                                        payload: drag.payload().to_owned(),
+                                        over: None,
+                                        alive,
+                                    },
+                                    &ghost,
+                                    cx,
+                                );
+                            }
+                            ghost
                         })
                 }
                 // Drops: handled together below, as one node can take both kinds.
@@ -2035,6 +2062,11 @@ impl PluginView {
                 t::DropEdge::Right => line.top_0().bottom_0().right_0().w(thick),
             });
         }
+        // A drag the plugin follows, over a target where it shows where the
+        // drag lands itself (`watch-drags`).
+        if following(&self.plugin, cx).is_some_and(|d| d.watch.draws(action)) {
+            return None;
+        }
         let area = div()
             .absolute()
             .rounded(px(6.))
@@ -2881,17 +2913,20 @@ impl DropState {
         !std::mem::replace(&mut self.settling, true)
     }
 
-    /// After a move: redraw if the owner changed.
+    /// After a move: redraw if the owner changed, and tell the plugin
+    /// following the drag (`watch-drags`) where it would land now.
     fn settle(cx: &mut App) {
-        let changed = cx.update_default_global::<DropState, _>(|state, _| {
+        let (changed, over) = cx.update_default_global::<DropState, _>(|state, _| {
             state.settling = false;
             let now = state.owner.as_ref().map(|o| (o.view_id, o.action.clone(), o.edge));
             let changed = state.shown != now;
+            let over = now.as_ref().map(|(_, action, edge)| (action.clone(), *edge));
             state.shown = now;
-            changed
+            (changed, over)
         });
         if changed {
             cx.refresh_windows();
+            FollowedDrag::moved(over, cx);
         }
     }
 
@@ -2925,31 +2960,182 @@ fn is_dragged(plugin: &str, payload: &str, cx: &App) -> bool {
     dragged_node(cx) == Some((plugin, payload))
 }
 
-/// What follows the pointer during a drag (nothing for dividers): a label
-/// and where in the dragged node it was grabbed. GPUI draws it where the
-/// node would be, so it's moved to just below and right of the pointer,
-/// leaving where it would drop in sight.
-struct DragGhost(Option<(SharedString, Point<Pixels>)>);
+/// A drag its plugin follows (`watch-drags`), while it's under way.
+struct FollowedDrag {
+    plugin: SharedString,
+    /// The view it started in, which hears about it.
+    view: WeakEntity<PluginView>,
+    /// What the view hears (`ui-event::action`), and the targets where it
+    /// shows where the drag lands itself.
+    watch: registry::DragWatch,
+    payload: String,
+    /// Where it would land now: a target's action, and the edge.
+    over: Option<(String, t::DropEdge)>,
+    /// The drag's `NodeDrag::alive`, which tells this drag from the next.
+    alive: std::rc::Weak<()>,
+}
+
+#[derive(Default)]
+struct FollowedDrags(Option<FollowedDrag>);
+
+impl Global for FollowedDrags {}
+
+impl FollowedDrag {
+    /// A followed drag began, drawn by `ghost`: tell its view, and again
+    /// once it ends. GPUI lets go of the ghost when the drag ends, dropped
+    /// or not, so its release is the end.
+    fn start(drag: FollowedDrag, ghost: &Entity<DragGhost>, cx: &mut App) {
+        let (view, action, alive) =
+            (drag.view.clone(), drag.watch.action.clone(), drag.alive.clone());
+        cx.set_global(FollowedDrags(Some(drag)));
+        cx.defer({
+            let (view, action) = (view.clone(), action.clone());
+            move |cx| Self::tell(&view, action, cx)
+        });
+        cx.observe_release(ghost, move |_, cx| {
+            let this_one = cx
+                .try_global::<FollowedDrags>()
+                .and_then(|f| f.0.as_ref())
+                .is_some_and(|d| d.alive.ptr_eq(&alive));
+            if this_one {
+                cx.set_global(FollowedDrags(None));
+                Self::tell(&view, action, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// The target the followed drag would land on changed (`over`: its
+    /// action and edge, none for none): tell its view.
+    fn moved(over: Option<(String, t::DropEdge)>, cx: &mut App) {
+        let tell = cx.update_default_global::<FollowedDrags, _>(|f, _| {
+            let drag = f.0.as_mut().filter(|d| d.over != over)?;
+            drag.over = over;
+            Some((drag.view.clone(), drag.watch.action.clone()))
+        });
+        if let Some((view, action)) = tell {
+            Self::tell(&view, action, cx);
+        }
+    }
+
+    fn tell(view: &WeakEntity<PluginView>, action: String, cx: &mut App) {
+        if let Some(view) = view.upgrade() {
+            view.update(cx, |view, cx| view.fire(t::UiEvent::Action(action), cx));
+        }
+    }
+}
+
+/// The drag `plugin` follows (`watch-drags`), while it's under way.
+pub(super) fn followed_drag(plugin: &str, cx: &App) -> Option<t::DragState> {
+    let drag = following(plugin, cx)?;
+    Some(t::DragState { payload: drag.payload.clone(), over: drag.over.clone() })
+}
+
+/// The drag `plugin` follows, while it's under way.
+fn following<'a>(plugin: &str, cx: &'a App) -> Option<&'a FollowedDrag> {
+    let drag = cx.try_global::<FollowedDrags>()?.0.as_ref()?;
+    (drag.plugin == plugin && drag.alive.strong_count() > 0).then_some(drag)
+}
+
+/// How a drag looks under the pointer.
+enum Ghost {
+    /// A label: the node's tooltip, or what dropping it does.
+    Label(SharedString),
+    /// A small window (`drag-cards`).
+    Card(t::DragCard),
+}
+
+/// What follows the pointer during a drag (nothing for dividers), and where
+/// in the dragged node it was grabbed. GPUI draws it where the node would
+/// be: a label is moved to just below and right of the pointer, leaving
+/// where it would drop in sight; a card hangs from the pointer by its title
+/// bar, as a window does.
+struct DragGhost(Option<(Ghost, Point<Pixels>)>);
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match &self.0 {
             None => div(),
-            Some((label, grab)) => div().pl(grab.x + px(14.)).pt(grab.y + px(18.)).child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme::surface_raised())
-                    .border_1()
-                    .border_color(theme::accent())
-                    .shadow_lg()
-                    .text_xs()
-                    .text_color(theme::text())
-                    .child(label.clone()),
-            ),
+            Some((Ghost::Label(label), grab)) => {
+                div().pl(grab.x + px(14.)).pt(grab.y + px(18.)).child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme::surface_raised())
+                        .border_1()
+                        .border_color(theme::accent())
+                        .shadow_lg()
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(label.clone()),
+                )
+            }
+            Some((Ghost::Card(card), grab)) => {
+                let (w, h) = card_size(card.width, card.height);
+                let icon = card.icon.as_deref().and_then(Icon::from_name);
+                div().relative().child(
+                    div()
+                        .absolute()
+                        .left(grab.x - px(CARD_GRAB.0))
+                        .top(grab.y - px(CARD_GRAB.1))
+                        .w(px(w))
+                        .h(px(h))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .bg(theme::app_bg())
+                        .shadow_lg()
+                        .opacity(0.94)
+                        .child(
+                            div()
+                                .h(px(CARD_TITLE_H))
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .bg(theme::surface_raised())
+                                .border_b_1()
+                                .border_color(theme::border())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .when_some(icon, |d, icon| {
+                                    d.child(
+                                        icon.svg()
+                                            .size_3()
+                                            .flex_none()
+                                            .text_color(theme::text_muted()),
+                                    )
+                                })
+                                .child(div().min_w_0().truncate().child(card.title.clone())),
+                        )
+                        .child(div().flex_1().bg(theme::accent().opacity(0.06))),
+                )
+            }
         }
     }
+}
+
+/// Where the pointer holds a drag card, from its top left: on its title bar.
+const CARD_GRAB: (f32, f32) = (28., CARD_TITLE_H / 2.);
+const CARD_TITLE_H: f32 = 26.;
+
+/// A drag card's size for something `width` × `height` px: its shape, scaled
+/// to fit a small box, never narrower than its title needs.
+fn card_size(width: f32, height: f32) -> (f32, f32) {
+    const MAX: (f32, f32) = (240., 160.);
+    const MIN_W: f32 = 120.;
+    if !(width > 0. && height > 0.) {
+        return (MAX.0, MAX.1 * 0.75);
+    }
+    let fit = (MAX.0 / width).min(MAX.1 / height).min(1.);
+    ((width * fit).max(MIN_W), (height * fit).max(CARD_TITLE_H * 2.))
 }
 
 /// Which half of a list item the pointer is over, along the list's axis.
@@ -3271,6 +3457,18 @@ mod tests {
             .map(|ix| if ix == 0 { leaf() } else { parent(vec![ix - 1]) })
             .collect();
         assert!(refused(chain).contains("deep"));
+    }
+
+    #[test]
+    fn a_drag_card_is_its_panes_shape_scaled_down() {
+        // A wide pane: as wide as the card gets, its shape kept.
+        assert_eq!(card_size(1200., 600.), (240., 120.));
+        // A tall one: as tall as it gets, but never too narrow for a title.
+        assert_eq!(card_size(400., 1000.), (120., 160.));
+        // Small already: as it is. Unknown: a default shape.
+        assert_eq!(card_size(200., 100.), (200., 100.));
+        assert_eq!(card_size(0., 0.), (240., 120.));
+        assert_eq!(card_size(f32::NAN, 10.), (240., 120.));
     }
 
     #[test]

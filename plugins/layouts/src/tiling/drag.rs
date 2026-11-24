@@ -1,0 +1,386 @@
+//! Dragging a pane by its header, or a tab out of its strip, as you'd drag a
+//! window: a small window card follows the pointer (`drag-cards`), and as it
+//! goes over the panes they make room, showing the layout a drop would leave
+//! with what's dragged in its new place under glass.
+//!
+//! The host follows the drag (`watch-drags`) and says which pane, and which
+//! edge of it, the pointer is over. Those are invisible drop zones laid out
+//! like the panes as they'd be without what's dragged: they don't move while
+//! the panes under them make room, so the preview can't flicker between two
+//! layouts as the pane it shows slides under the pointer.
+//!
+//! - **A pane** lifts out of the layout (its neighbours take its space).
+//!   Over all the zones, where it was, is its home zone: there nothing has
+//!   moved yet, and a drop leaves it where it is. A drag starts there, so
+//!   grabbing a header moves nothing until the pointer goes somewhere else.
+//! - **A tab** splits out into a pane of its own beside the pane it's over
+//!   (its own pane too), or joins the pane whose centre it's over as a tab.
+//!   Over its own pane's centre, or a tab strip, nothing moves: a strip
+//!   shows where in it the tab would go, its own or another pane's. Its own
+//!   strip is its home zone, so it doesn't count as the top of its pane.
+
+use super::*;
+
+/// What the host sends when a followed drag starts, changes target or ends.
+pub const DRAG_WATCH: &str = "tile-drag";
+
+/// The `drag` actions it follows: a pane's header, a tab.
+pub const DRAG_PREFIXES: [&str; 2] = ["pane:", "tab:"];
+
+/// The glass over a dragged pane's new place.
+pub(super) const DRAG_GLASS: &str = "tile-drag-glass";
+
+/// The zone over where a dragged pane was, or a dragged tab's strip (see
+/// the module docs).
+const HOME_DROP: &str = "tile-drop-home";
+
+/// The drop targets that show where a drag lands themselves, by drawing
+/// the panes as it would leave them: the host draws no highlight over them.
+/// Others (a workspace's "+") keep theirs.
+pub const DRAG_DRAWN: [&str; 2] = ["tile-drop", HOME_DROP];
+
+/// What's dragged, and where it would land if dropped now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MouseDrag {
+    pub(super) source: Source,
+    pub(super) over: Over,
+}
+
+/// What's dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Source {
+    /// A pane, by its header.
+    Pane(u32),
+    /// Tab `ix` of a pane, by itself.
+    Tab(u32, usize),
+}
+
+/// Where what's dragged would land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Over {
+    /// Where it is: nothing moves.
+    Home,
+    /// Beside a pane (or on its centre: a pane swaps with it, a tab joins it).
+    Pane(u32, DropEdge),
+    /// Nowhere: over none of the zones (a workspace's tab, say). A pane is
+    /// lifted out until it's over one again.
+    Nothing,
+}
+
+/// The tree a drag shows: the panes as a drop would leave them, and the pane
+/// under glass (none while a pane is over nothing: then it's only lifted out).
+pub(super) struct Dragged {
+    pub(super) tree: Tile,
+    pub(super) glass: Option<u32>,
+}
+
+/// The split a drop on `edge` makes: its axis, and whether the dropped pane
+/// goes first. None for the centre.
+pub(super) fn split_of(edge: DropEdge) -> Option<(Axis, bool)> {
+    match edge {
+        DropEdge::Center => None,
+        DropEdge::Left => Some((Axis::Horizontal, true)),
+        DropEdge::Right => Some((Axis::Horizontal, false)),
+        DropEdge::Top => Some((Axis::Vertical, true)),
+        DropEdge::Bottom => Some((Axis::Vertical, false)),
+    }
+}
+
+/// Tab `ix` of pane `from` dropped on pane `target`'s `edge`, in `tree`: a
+/// pane of its own beside it, or (the centre) the target's shown tab.
+/// Returns the pane it's in now, or none if nothing moved (its own pane's
+/// centre, its pane's last tab, a pane that's gone).
+pub(super) fn move_tab_out(
+    tree: &mut Tile,
+    next_id: &mut u32,
+    (from, ix): (u32, usize),
+    target: u32,
+    edge: DropEdge,
+) -> Option<u32> {
+    let split = split_of(edge);
+    // The sidebar shows nothing else, so it takes no tab.
+    if tree.pane(target).is_none_or(|p| split.is_none() && (target == from || p.show == SIDEBAR)) {
+        return None;
+    }
+    let pane = tree.pane_mut(from).filter(|p| p.tab_count() > 1)?;
+    let tab = pane.tab_at(ix)?;
+    pane.close_tab(ix);
+    match split {
+        Some((axis, before)) => {
+            let mut new = Pane::new(*next_id, "");
+            *next_id += 1;
+            new.put_shown(tab);
+            let id = new.id;
+            tree.insert(target, new, axis, before, next_id).then_some(id)
+        }
+        None => {
+            let to = tree.pane_mut(target)?;
+            to.insert_tab(to.tab_count(), tab, true);
+            Some(target)
+        }
+    }
+}
+
+impl Tiling {
+    /// The host says where the drag it follows is now (`host::current_drag`),
+    /// or that it ended. Returns whether what's drawn changes.
+    pub(super) fn follow_drag(&mut self, state: Option<DragState>) -> bool {
+        // A drag with ⌘P's ghost up: the mouse wins, as it does over a divider.
+        if state.is_some() && self.drag.is_none() {
+            self.drop_ghost();
+        }
+        let next = state.and_then(|state| self.mouse_drag(&state));
+        if next.is_some() && self.drag.is_none() {
+            // Glass over its new place, rimmed like ⌘P's ghost.
+            host::backdrop_blur(
+                DRAG_GLASS,
+                Some(&BackdropSpec {
+                    radius: GHOST_RADIUS,
+                    rim: Some(faded("accent", 0.7)),
+                    ..Default::default()
+                }),
+            );
+        }
+        std::mem::replace(&mut self.drag, next) != next
+    }
+
+    /// `state` as a drag in this tree, if it's one that can move anything:
+    /// a pane that isn't the sidebar (it moves by keys) or the only one; a
+    /// tab of a pane that has several.
+    pub(super) fn mouse_drag(&self, state: &DragState) -> Option<MouseDrag> {
+        let source = if let Some(pane) = state.payload.strip_prefix("pane:") {
+            let pane = pane.parse().ok()?;
+            if self.root.pane(pane).is_none_or(|p| p.show == SIDEBAR) {
+                return None;
+            }
+            self.lifted(pane)?;
+            Source::Pane(pane)
+        } else {
+            let (pane, ix) = pane_and_tab(&state.payload, "tab:")?;
+            self.root.pane(pane).filter(|p| ix < p.tab_count() && p.tab_count() > 1)?;
+            Source::Tab(pane, ix)
+        };
+        let target = state.over.as_ref().and_then(|(action, edge)| {
+            let target: u32 = action.strip_prefix("tile-drop:")?.parse().ok()?;
+            Some((target, *edge))
+        });
+        let home = state.over.as_ref().is_some_and(|(action, _)| action == HOME_DROP);
+        let over = match (source, target) {
+            _ if home => Over::Home,
+            (Source::Pane(pane), Some((target, _))) if target == pane => Over::Nothing,
+            (Source::Tab(pane, _), Some((target, DropEdge::Center))) if target == pane => {
+                Over::Home
+            }
+            (_, Some((target, edge))) => Over::Pane(target, edge),
+            // A tab over a strip, or nothing: where it is.
+            (Source::Tab(..), None) => Over::Home,
+            // A pane over another target of ours (a workspace's tab): out
+            // of this layout.
+            (Source::Pane(_), None) if state.over.is_some() => Over::Nothing,
+            // Over no target at all (just picked up, or a gap between
+            // zones): a drop there leaves it where it is.
+            (Source::Pane(_), None) => Over::Home,
+        };
+        Some(MouseDrag { source, over })
+    }
+
+    /// The tree without `pane`, as its neighbours fill its space. None if
+    /// it's the only pane.
+    pub(super) fn lifted(&self, pane: u32) -> Option<Tile> {
+        let mut tree = self.root.clone();
+        tree.take(pane)?;
+        Some(tree)
+    }
+
+    /// What the drag shows now, if there's one: see [`Dragged`]. Worked
+    /// out from `root` each time, the way the drop would do it
+    /// ([`Tiling::drop_pane`], [`move_tab_out`]).
+    pub(super) fn dragged(&self) -> Option<Dragged> {
+        let MouseDrag { source, over } = self.drag?;
+        let home = Dragged { tree: self.root.clone(), glass: None };
+        let (target, edge) = match over {
+            Over::Home => {
+                // A pane under glass where it is; a tab shows nothing more
+                // (a strip shows where in it it would go).
+                let glass = match source {
+                    Source::Pane(pane) => Some(pane),
+                    Source::Tab(..) => None,
+                };
+                return Some(Dragged { glass, ..home });
+            }
+            Over::Nothing => {
+                return match source {
+                    Source::Pane(pane) => Some(Dragged { tree: self.lifted(pane)?, glass: None }),
+                    Source::Tab(..) => Some(home),
+                };
+            }
+            Over::Pane(target, edge) => (target, edge),
+        };
+        let mut tree = self.root.clone();
+        let mut next_id = self.next_id;
+        let pane = match source {
+            Source::Tab(from, ix) => {
+                let landed = move_tab_out(&mut tree, &mut next_id, (from, ix), target, edge);
+                return Some(match landed {
+                    Some(pane) => Dragged { tree, glass: Some(pane) },
+                    None => home,
+                });
+            }
+            Source::Pane(pane) => pane,
+        };
+        match split_of(edge) {
+            // The two swap what they show: the glass marks where it goes.
+            None => {
+                let shown = |t: &Tile, id| t.pane(id).map(|p| (p.show.clone(), p.name.clone()));
+                let (Some(a), Some(b)) = (shown(&tree, pane), shown(&tree, target)) else {
+                    return Some(home);
+                };
+                for (id, (show, name)) in [(pane, b), (target, a)] {
+                    if let Some(p) = tree.pane_mut(id) {
+                        (p.show, p.name) = (show, name);
+                    }
+                }
+                Some(Dragged { tree, glass: Some(target) })
+            }
+            Some((axis, before)) => {
+                let moved = tree.take(pane)?;
+                if !tree.insert(target, moved, axis, before, &mut next_id) {
+                    return Some(home);
+                }
+                Some(Dragged { tree, glass: Some(pane) })
+            }
+        }
+    }
+
+    /// Tab `ix` of pane `from` dropped on pane `target`'s `edge`: see
+    /// [`move_tab_out`]. The pane it lands in takes the focus, as a dropped
+    /// pane does. Returns whether anything moved.
+    pub(super) fn drop_tab_out(
+        &mut self,
+        (from, ix): (u32, usize),
+        target: u32,
+        edge: DropEdge,
+    ) -> bool {
+        let Some(pane) = move_tab_out(&mut self.root, &mut self.next_id, (from, ix), target, edge)
+        else {
+            return false;
+        };
+        self.focus(pane);
+        true
+    }
+
+    /// Tab `ix` of pane `from` dropped on another pane's tab strip, before
+    /// or after (`after`) its tab `onto`: it moves there and shows. Returns
+    /// whether anything moved.
+    pub(super) fn drop_tab_into(
+        &mut self,
+        (from, ix): (u32, usize),
+        to: u32,
+        onto: usize,
+        after: bool,
+    ) -> bool {
+        if from == to || self.root.pane(to).is_none() {
+            return false;
+        }
+        let Some(tab) = self.root.pane_mut(from).filter(|p| p.tab_count() > 1).and_then(|p| {
+            let tab = p.tab_at(ix)?;
+            p.close_tab(ix);
+            Some(tab)
+        }) else {
+            return false;
+        };
+        if let Some(p) = self.root.pane_mut(to) {
+            p.insert_tab(onto + usize::from(after), tab, true);
+        }
+        self.focus(to);
+        true
+    }
+
+    /// The drop zones over the layout while something's dragged: one per
+    /// pane of the tree as it is without it, laid out like those panes, and
+    /// a dragged pane's home zone over them where it was.
+    /// `titlebar`: the layout's top row is the window's title bar, so a
+    /// strip there is as tall as it.
+    pub(super) fn drag_zones(&self, source: Source, titlebar: bool) -> Option<El> {
+        let (pane, lifted) = match source {
+            Source::Pane(pane) => (pane, self.lifted(pane)?),
+            Source::Tab(pane, _) => (pane, self.root.clone()),
+        };
+        let (_, [x0, y0, x1, y1]) = self.root.rects().into_iter().find(|(id, _)| *id == pane)?;
+        // A pane's home is where it was; a tab's, its strip (the pane's
+        // island gap and frame, then the strip).
+        let home = |row: El| match source {
+            Source::Pane(_) => row.h_frac(y1 - y0),
+            Source::Tab(..) => {
+                let strip = if titlebar && y0 <= 0. { TITLEBAR_H } else { TAB_STRIP_H };
+                row.h(ISLAND_GAP / 2. + 1. + strip)
+            }
+        };
+        // Placed by fractions of the layout, as the panes are.
+        let home = div().absolute().inset(0.).flex_col().child(div().flex_none().h_frac(y0)).child(
+            home(div().flex_none().flex_row())
+                .child(div().flex_none().w_frac(x0))
+                .child(div().flex_none().w_frac(x1 - x0).h_full().drop_target(HOME_DROP)),
+        );
+        Some(div().size_full().relative().child(Self::drop_zones(&lifted)).child(home))
+    }
+
+    /// One zone per pane of `tile`, laid out like the panes.
+    pub(super) fn drop_zones(tile: &Tile) -> El {
+        match tile {
+            Tile::Pane(pane) => div().size_full().drop_target(action("tile-drop", pane.id)),
+            Tile::Split { id, axis, sizes, children } => {
+                split(format!("tile-zones-{id}"), *axis, sizes.clone())
+                    .min_size(MIN_PANE)
+                    .children(children.iter().map(Self::drop_zones))
+            }
+        }
+    }
+
+    /// The glass over a dragged pane's new place.
+    pub(super) fn drag_glass() -> El {
+        // Inset a little, so it floats over the pane, like ⌘P's ghost.
+        div()
+            .p(6.)
+            .child(div().id(DRAG_GLASS).size_full().rounded(GHOST_RADIUS).bg(faded("accent", 0.12)))
+    }
+
+    /// How dragging each pane, and each tab, looks under the pointer: a
+    /// small window with its icon and name, the pane's shape. `catalog`:
+    /// what the panes show (`host::catalog`); `width` × `height`: the
+    /// layout's size in px.
+    pub(super) fn drag_cards(
+        &self,
+        catalog: &[CatalogItem],
+        width: f32,
+        height: f32,
+    ) -> Vec<DragCard> {
+        if width <= 0. || height <= 0. {
+            return Vec::new();
+        }
+        let card = |payload, show: &str, name: Option<&str>, w, h| {
+            let item = catalog.iter().find(|i| i.entry.reference == show);
+            let title = match (name, item) {
+                (Some(name), _) => name.to_owned(),
+                (None, Some(item)) => item.entry.title.clone(),
+                (None, None) => title_of(&[], show),
+            };
+            let icon = item.and_then(|i| i.entry.icon.clone());
+            DragCard { payload, icon, title, width: w, height: h }
+        };
+        let mut cards = Vec::new();
+        for (id, [x0, y0, x1, y1]) in self.root.rects() {
+            let Some(pane) = self.root.pane(id).filter(|p| p.show != SIDEBAR) else { continue };
+            let (w, h) = ((x1 - x0) * width, (y1 - y0) * height);
+            cards.push(card(action("pane", id), &pane.show, pane.shown_name(), w, h));
+            if pane.tab_count() > 1 {
+                for (ix, (show, name)) in
+                    pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate()
+                {
+                    cards.push(card(format!("tab:{id}:{ix}"), show, name, w, h));
+                }
+            }
+        }
+        cards
+    }
+}

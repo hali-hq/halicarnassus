@@ -61,6 +61,11 @@ pub struct PluginEntry {
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
+    /// The drags it follows (`watch-drags`). Cleared when it reloads.
+    pub watch_drags: Option<DragWatch>,
+    /// Its drags drawn as small windows (`drag-cards`). Cleared when it
+    /// reloads.
+    pub drag_cards: Vec<t::DragCard>,
     /// What a click on one of its splits' dividers sends, before the
     /// dividers it names (`divider-clicks`); empty: nothing. Cleared when
     /// it reloads.
@@ -158,6 +163,8 @@ impl PluginEntry {
             scoped_commands: Vec::new(),
             command_states: Vec::new(),
             list_drops: Vec::new(),
+            watch_drags: None,
+            drag_cards: Vec::new(),
             divider_clicks: String::new(),
             sliders: Vec::new(),
             mentions: Vec::new(),
@@ -301,6 +308,31 @@ impl Global for PluginRegistry {}
 pub struct RenderEpoch(pub u64);
 
 impl Global for RenderEpoch {}
+
+/// The drags a plugin follows (`watch-drags`).
+#[derive(Clone, Debug)]
+pub struct DragWatch {
+    /// The `drag` actions it follows start with one of these.
+    pub prefixes: Vec<String>,
+    /// Its `drop` targets that show where a drag lands themselves, by
+    /// action prefix (as `list-drops`): the host draws no highlight there.
+    pub drawn: Vec<String>,
+    /// What it hears when one starts, moves to another target or ends.
+    pub action: String,
+}
+
+impl DragWatch {
+    /// Whether the plugin shows where a drag lands on its target `action`.
+    pub fn draws(&self, action: &str) -> bool {
+        self.drawn.iter().any(|prefix| action_has_prefix(action, prefix))
+    }
+}
+
+/// Whether `action` is `prefix`, or `prefix` and then `:` and more: how
+/// `list-drops` and `watch-drags` name a plugin's targets.
+fn action_has_prefix(action: &str, prefix: &str) -> bool {
+    action.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
 
 pub fn bump_epoch(cx: &mut App) {
     let next = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0) + 1;
@@ -575,6 +607,21 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// The action `plugin` hears about its drag with the `drag` action
+    /// `payload`, if it follows it (`watch-drags`).
+    pub fn drag_watch(&self, plugin: &str, payload: &str) -> Option<&DragWatch> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        let watch = entry.watch_drags.as_ref()?;
+        watch.prefixes.iter().any(|p| payload.starts_with(p.as_str())).then_some(watch)
+    }
+
+    /// How `plugin`'s drag with the `drag` action `payload` looks as a
+    /// small window (`drag-cards`), if it has a card.
+    pub fn drag_card(&self, plugin: &str, payload: &str) -> Option<t::DragCard> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        entry.drag_cards.iter().find(|c| c.payload == payload).cloned()
+    }
+
     /// The axis of the list a drop target of `plugin` with `action` is an
     /// item of (`list-drops`), if it's one.
     pub fn list_axis(&self, plugin: &str, action: &str) -> Option<t::Axis> {
@@ -582,11 +629,7 @@ impl PluginRegistry {
         entry
             .list_drops
             .iter()
-            .find(|(prefix, _)| {
-                action
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-            })
+            .find(|(prefix, _)| action_has_prefix(action, prefix))
             .map(|(_, axis)| *axis)
     }
 
@@ -1438,6 +1481,10 @@ fn rerenders(effect: &Effect) -> bool {
             // again itself when the answer is new.
             | Effect::SetMenus(_)
             | Effect::RefreshHostChanges
+            // Read when a drag starts, never drawn: a layout sets its cards
+            // as panes resize, every frame of a window resize.
+            | Effect::DragCards(_)
+            | Effect::WatchDrags(_)
             // The approval card is the root's (it observes the requests); a
             // plugin without the capability asks again each time it renders.
             | Effect::RequestCapability(..)
@@ -1632,6 +1679,20 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 // Drop targets take their list's axis as they're drawn.
                 cx.refresh_windows();
             }
+            Effect::WatchDrags(watch) => {
+                // No prefixes: it follows none.
+                let watch = Some(watch).filter(|w| !w.prefixes.is_empty());
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.watch_drags.clone_from(&watch);
+                    }
+                })
+            }
+            Effect::DragCards(cards) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.drag_cards.clone_from(&cards);
+                }
+            }),
             Effect::DividerClicks(action) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
@@ -2039,6 +2100,12 @@ pub(crate) mod tests {
             Effect::SetOffscreen(Vec::new()),
             Effect::WebviewShow("page".into(), Some(1)),
             Effect::ScrollToChild("rows".into(), 3),
+            Effect::DragCards(Vec::new()),
+            Effect::WatchDrags(DragWatch {
+                prefixes: vec!["pane:".into()],
+                drawn: vec!["tile-drop".into()],
+                action: "tile-drag".into(),
+            }),
         ] {
             assert!(!rerenders(&quiet), "{quiet:?}");
         }
