@@ -69,9 +69,9 @@ on every display refresh (see `docs/history/2026-11-24.md`).
     before the next frame (`Root::epoch_moved`, `view::redraw_changed`), each view drawn in
     the last frame calls its plugin's `render` in WebAssembly again. Only views whose nodes
     changed are notified. When none did, no frame is drawn.
-  - **Cached slots:** slots in a box the layout sizes (`view::fill`) are GPUI cached views,
-    and so is the root's layout. A pane that didn't change costs nothing in a frame where
-    another pane did.
+  - **Cached slots:** slots in a box the layout sizes (`view::fill`) are GPUI cached views.
+    A pane that didn't change costs nothing in a frame where another pane did. The layout
+    itself isn't cached, because of the nesting rule below.
 - **What a view draws from outside its nodes must invalidate it itself.** The theme, glass
   (`backdrop-blur`), web pages (`webview-show`), drag and drop, scroll requests and plugin
   loads all refresh the window when they change. Anything new of this kind (a global read in
@@ -92,12 +92,22 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 - **`entity.cached(style)` or `AnyView::from(entity).cached(style)` reuses the view's last
   layout and paint** until the entity is notified (or the window refreshes). GPUI then skips
   that subtree's render, layout, prepaint and paint.
+- **Don't cache a view whose children are cached.** Notifying a view marks every view
+  above it dirty. When GPUI renders a dirty cached view again, it does so as a refresh, so
+  every cached view inside it renders again too. Cache the leaves that change on their own
+  (panes), not the containers around them (the layout).
 - **A cached view needs a definite size from `style`.** It isn't measured from its content,
-  so a view sized by its content can't be cached: it would collapse. `view::sized_by_layout`
-  decides this for slots. A slot is cached when its box (or the box around it) grows with
-  its minimum zeroed (`flex-1` with `min-h-0` or `min-w-0`, as layouts put panes), is a
-  split's cell, or has a set width and height. The composer under a transcript is sized by
-  its content and stays uncached.
+  so a view sized by its content can't be cached: it would collapse. `view::sized_in`
+  decides this for slots, working down from the views mounted in a sized box (the
+  window, a pane). A box is sized when:
+  - it has a set width and height in px;
+  - it fills a sized box;
+  - it's a split's cell;
+  - it grows along a sized flex box that stretches it across, with its minimum on that
+    axis zeroed (`flex-1 min-h-0` in a column, as layouts put panes).
+
+  A slot in a sized box is cached. The composer under a transcript and a pane's header are
+  sized by their content and stay uncached.
 - **Everything a cached view draws must notify it when it changes.** Reading a global,
   another entity, or app state in `render` without observing it gives stale output once the
   view is cached. When you cache a view, list what its render reads, and make sure each of
