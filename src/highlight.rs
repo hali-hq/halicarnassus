@@ -319,23 +319,43 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
     }
     let language = Language::named(language)?;
     let mut texts = TEXTS.lock().unwrap();
+    let same_language = |t: &Text| t.language == language.name();
+    if let Some(ix) = texts.iter().position(|t| same_language(t) && t.text == text)
+        && let Some(entry) = texts.remove(ix)
+    {
+        let spans = entry.spans.clone();
+        texts.push_back(entry);
+        return Some(spans);
+    }
+    // One that starts like this text, to carry on from (every one-line block
+    // does: its last line starts at 0).
     let found = texts.iter().position(|t| {
-        t.language == language.name()
-            && text.get(..t.resume.0).is_some_and(|start| t.text.starts_with(start))
+        same_language(t) && text.get(..t.resume.0).is_some_and(|start| t.text.starts_with(start))
     });
-    let mut entry = match found.and_then(|ix| texts.remove(ix)) {
-        Some(entry) if entry.text == text => {
-            let spans = entry.spans.clone();
-            texts.push_back(entry);
-            return Some(spans);
+    let fresh = || Text {
+        language: language.name(),
+        text: String::new(),
+        spans: Arc::default(),
+        resume: (0, Lines::new(language), 0),
+    };
+    let mut entry = match found {
+        // A reply still streaming: this text replaces the shorter one.
+        Some(ix) if text.starts_with(texts[ix].text.as_str()) => {
+            texts.remove(ix).unwrap_or_else(fresh)
         }
-        Some(entry) => entry,
-        None => Text {
-            language: language.name(),
-            text: String::new(),
-            spans: Arc::default(),
-            resume: (0, Lines::new(language), 0),
-        },
+        // Another block that starts the same way, both still shown: carry
+        // on from its state but keep it, or the two would push each other
+        // out every frame.
+        Some(ix) if texts[ix].resume.0 > 0 => {
+            let other = &texts[ix];
+            Text {
+                language: other.language,
+                text: String::new(),
+                spans: other.spans.clone(),
+                resume: other.resume.clone(),
+            }
+        }
+        _ => fresh(),
     };
     let (mut at, mut lines, before) = entry.resume.clone();
     let mut spans = Arc::unwrap_or_clone(std::mem::take(&mut entry.spans));
@@ -589,6 +609,28 @@ mod tests {
         let found = kinds(more, &b);
         assert!(found.contains(&("# note that".into(), Kind::Comment)), "{found:?}");
         assert!(found.iter().any(|(t, k)| t == "\"z\"" && *k == Kind::String), "{found:?}");
+    }
+
+    #[test]
+    fn blocks_shown_together_stay_cached() {
+        // Two one-line blocks, and two that start alike, drawn in turn as a
+        // transcript is: each is done once, then comes from the cache.
+        let blocks = [
+            "let one_line_a = 1;",
+            "let one_line_b = 2;",
+            "fn alike() {}\nlet c = 3;",
+            "fn alike() {}\nlet d = 4;",
+        ];
+        let first: Vec<Arc<Spans>> = blocks.iter().map(|b| code("rust", b).unwrap()).collect();
+        for _ in 0..2 {
+            for (block, spans) in blocks.iter().zip(&first) {
+                assert!(Arc::ptr_eq(spans, &code("rust", block).unwrap()), "{block}");
+            }
+        }
+        // Carried on from the other's state, and right.
+        let found = kinds(blocks[3], &first[3]);
+        assert!(found.contains(&("fn".into(), Kind::Keyword)), "{found:?}");
+        assert!(found.contains(&("4".into(), Kind::Number)), "{found:?}");
     }
 
     #[test]

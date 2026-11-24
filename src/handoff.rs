@@ -566,8 +566,11 @@ fn resume_all(cx: &mut App) {
 
 /// Pause what isn't paused yet (a conversation or process started since the
 /// last call) and say whether everything is ready to hand over: every reader
-/// parked, every event read handled, and no command still on its way to a
-/// provider plugin (only this build would deliver it).
+/// parked, every event read handled, every line for a Claude CLI written out
+/// whole by its stdin thread (`ClaudeSession::is_quiet`), and no command still
+/// on its way to a provider plugin (only this build would deliver it). Lines
+/// are only queued on the main thread, so a check in the same update as the
+/// `exec` leaves none behind.
 fn settled(cx: &mut App) -> bool {
     pause_all(cx);
     threads(cx).iter().all(|t| t.read(cx).is_quiet())

@@ -97,6 +97,8 @@ pub struct Card {
 struct Shown {
     glass: Glass,
     blur: f32,
+    /// The container's height it was placed for.
+    height: f64,
     /// Everything put in the window for it, to take away together.
     views: Vec<Retained<NSView>>,
 }
@@ -132,14 +134,16 @@ fn liquid_glass() -> bool {
 pub fn show(window: &Window, key: &str, glass: Glass) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let blur = blur();
-    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(|s| s.glass == glass && s.blur == blur))
-    {
-        return;
-    }
-    hide(key);
     let Some((container, gpui_view)) = container(window) else { return };
     let height = container.bounds().size.height;
     let flipped = container.isFlipped();
+    // AppKit's y counts from the bottom: the same glass moves when only the
+    // window's height changes.
+    let same = |s: &Shown| s.glass == glass && s.blur == blur && (flipped || s.height == height);
+    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(same)) {
+        return;
+    }
+    hide(key);
     // GPUI's top-left points → the container's coordinates.
     let frame = |x: f32, y: f32, w: f32, h: f32| {
         let y = if flipped { y as f64 } else { height - (y + h) as f64 };
@@ -230,7 +234,7 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
         views.push(Retained::into_super(top));
     }
     SHOWN.with_borrow_mut(|shown| {
-        shown.insert(key.to_owned(), Shown { glass, blur, views });
+        shown.insert(key.to_owned(), Shown { glass, blur, height, views });
     });
 }
 

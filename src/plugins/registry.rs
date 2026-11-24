@@ -440,15 +440,17 @@ impl PluginRegistry {
     /// The active surface `qualified` ("<plugin-id>/<name>") names: whether
     /// it's a layout, and how a panel opens if it's a window. The same as
     /// finding it in `surfaces_with`, without building that list: views look
-    /// surfaces up for every pane on every frame.
+    /// surfaces up for every pane on every frame, so this allocates nothing:
+    /// it looks up the plugin each '/' could end the id of.
     fn find_surface(
         &self,
         config: &UiConfig,
         qualified: &str,
     ) -> Option<(bool, Option<t::WindowSize>)> {
-        self.active_entries(config)
-            .filter(|e| self.in_scope(e))
-            .find_map(|e| surface_in(e.manifest.as_ref()?, qualified))
+        qualified.match_indices('/').find_map(|(at, _)| {
+            let entry = self.active(&qualified[..at], config).filter(|e| self.in_scope(e))?;
+            surface_in(entry.manifest.as_ref()?, qualified)
+        })
     }
 
     pub fn surfaces_with(&self, config: &UiConfig) -> Vec<t::SurfaceRef> {
@@ -1386,7 +1388,36 @@ fn claude_config_changed(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Whether plugin views must render again after `effect`. Not for the ones
+/// that change nothing a plugin's render reads, or whose handlers re-render
+/// for a change themselves (publishing the same catalog changes nothing).
+/// Plugins request some of these from `render`: a new epoch for them would
+/// render every plugin view again, for nothing.
+fn rerenders(effect: &Effect) -> bool {
+    !matches!(
+        effect,
+        Effect::PublishCatalog(_)
+            | Effect::SetOffscreen(_)
+            | Effect::WebviewShow(..)
+            | Effect::WebviewFocus(_)
+            | Effect::ScrollToChild(..)
+            | Effect::ScrollToNode(_)
+            | Effect::FileViewScroll(..)
+            | Effect::FileViewReveal(..)
+            | Effect::FileViewKeys(_)
+            | Effect::SetViewKeys(_)
+            | Effect::Copy(_)
+            | Effect::OpenUrl(_)
+            | Effect::SetTimer(..)
+            | Effect::Screenshot(..)
+            // The approval card is the root's (it observes the requests); a
+            // plugin without the capability asks again each time it renders.
+            | Effect::RequestCapability(..)
+    )
+}
+
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
+    let rerender = effects.iter().any(rerenders);
     let state = app_state::get(cx);
     for effect in effects {
         match effect {
@@ -1797,7 +1828,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
         }
     }
-    bump_epoch(cx);
+    if rerender {
+        bump_epoch(cx);
+    }
 }
 
 #[cfg(test)]
@@ -1949,6 +1982,27 @@ pub(crate) mod tests {
         assert_eq!(surface_in(&m, "hal.a/palette"), Some((false, Some(t::WindowSize::Compact))));
         for missing in ["hal.a/other", "hal.ab/list", "hal/list", "hal.a/", "hal.a", "list"] {
             assert_eq!(surface_in(&m, missing), None, "{missing}");
+        }
+    }
+
+    #[test]
+    fn only_effects_that_change_what_plugins_render_rerender_them() {
+        // Requested from `render`: these must not render every view again.
+        for quiet in [
+            Effect::PublishCatalog(Vec::new()),
+            Effect::SetOffscreen(Vec::new()),
+            Effect::WebviewShow("page".into(), Some(1)),
+            Effect::ScrollToChild("rows".into(), 3),
+        ] {
+            assert!(!rerenders(&quiet), "{quiet:?}");
+        }
+        for loud in [
+            Effect::RequestRender,
+            Effect::SelectThread("t".into()),
+            Effect::SetLayout("hal.layouts/tiling".into()),
+            Effect::Visit("thread:t".into()),
+        ] {
+            assert!(rerenders(&loud), "{loud:?}");
         }
     }
 

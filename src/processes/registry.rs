@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::{
@@ -85,6 +85,9 @@ struct Shared {
     reaped: AtomicBool,
     /// Its exit code once reaped (`None` inside if killed by a signal).
     reaped_code: Mutex<Option<Option<i32>>>,
+    /// Its group was signalled: what's left of it should go soon, so the
+    /// waiter checks often (quitting waits for it).
+    signalled: AtomicBool,
     /// A handoff asked the reader to stop between reads; it's stopped.
     pause: AtomicBool,
     parked: AtomicBool,
@@ -439,10 +442,14 @@ impl Proc {
     }
 
     /// Signal the process group (and a PTY's foreground job, which job
-    /// control puts in a group of its own). Never after the process was
-    /// reaped, since its pid may belong to someone else by then.
+    /// control puts in a group of its own), including background jobs left
+    /// after the process itself exited: it isn't reaped while they're
+    /// around. Never after it was reaped, since its pid may belong to
+    /// someone else by then.
     fn signal(&self, signal: i32) {
-        if self.shared.reaped.load(Ordering::Acquire) {
+        // Held while signalling: the waiter reaps under it.
+        let reaped = self.shared.reaped_code.lock().unwrap();
+        if reaped.is_some() {
             return;
         }
         if let Some(master) = &self.master {
@@ -453,6 +460,9 @@ impl Proc {
             }
         }
         unsafe { libc::killpg(self.pid, signal) };
+        if matches!(signal, libc::SIGHUP | libc::SIGINT | libc::SIGTERM | libc::SIGKILL) {
+            self.shared.signalled.store(true, Ordering::Release);
+        }
     }
 
     fn signal_terminate(&self) {
@@ -530,6 +540,7 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
         reaped_code: Mutex::new(None),
+        signalled: AtomicBool::new(false),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
@@ -642,6 +653,7 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(h.reaped.is_some()),
         reaped_code: Mutex::new(h.reaped),
+        signalled: AtomicBool::new(false),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
@@ -707,15 +719,21 @@ fn run(
         crate::live::register_group(pid);
     }
     std::thread::Builder::new().name("process-wait".into()).spawn(move || {
-        let code = match reaped {
-            Some(code) => code,
-            None => {
-                let code = wait_pid(pid);
-                crate::live::unregister(pid);
-                *waiter_shared.reaped_code.lock().unwrap() = Some(code);
-                waiter_shared.reaped.store(true, Ordering::Release);
-                code
-            }
+        let (code, zombie) = match reaped {
+            Some(code) => (code, false),
+            // Not reaped yet: the leader stays a zombie, so its pid (the
+            // group's id) can't be reused while the group is signalled.
+            None => match wait_exit(pid) {
+                Ended::Zombie(code) => (code, true),
+                // Reaped already, by someone else: its pid may be anyone's
+                // now, so it's never signalled again.
+                Ended::Gone => {
+                    *waiter_shared.reaped_code.lock().unwrap() = Some(None);
+                    waiter_shared.reaped.store(true, Ordering::Release);
+                    crate::live::unregister(pid);
+                    (None, false)
+                }
+            },
         };
         // Let the reader catch the last output first, unless something
         // (a background job) keeps the stream open.
@@ -726,24 +744,112 @@ fn run(
             drop(out);
             waiter_shared.poke();
         }
+        if zombie {
+            // Background jobs it left keep the group: forgetting, killing
+            // or quitting still ends them. Reap once they're gone: soon
+            // after a signal to end them (quitting waits for it).
+            let mut fast_until = None;
+            let mut next_check = Instant::now();
+            loop {
+                let now = Instant::now();
+                if waiter_shared.signalled.swap(false, Ordering::AcqRel) {
+                    fast_until = Some(now + GROUP_FAST_FOR);
+                }
+                if fast_until.is_some_and(|until| now < until) || now >= next_check {
+                    if !group_has_others(pid) {
+                        break;
+                    }
+                    next_check = now + GROUP_POLL;
+                }
+                std::thread::sleep(GROUP_TICK);
+            }
+            // Under the lock `signal` holds: nothing signals the group's id
+            // once it's free.
+            let mut reaped = waiter_shared.reaped_code.lock().unwrap();
+            reap(pid);
+            *reaped = Some(code);
+            waiter_shared.reaped.store(true, Ordering::Release);
+            drop(reaped);
+            crate::live::unregister(pid);
+        }
     })?;
     Ok(proc)
 }
 
-/// Wait for a child by pid: its exit code, `None` if killed by a signal.
-fn wait_pid(pid: i32) -> Option<i32> {
-    let mut status = 0;
+/// How often the group of a process that exited is checked for what's left.
+const GROUP_POLL: Duration = Duration::from_millis(250);
+/// How often it's checked for a while after it was signalled to end.
+const GROUP_TICK: Duration = Duration::from_millis(10);
+const GROUP_FAST_FOR: Duration = Duration::from_secs(3);
+
+/// How a child ended, as `wait_exit` saw it.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// It exited (its code; `None` if killed by a signal) and is a zombie
+    /// until reaped, holding its pid.
+    Zombie(Option<i32>),
+    /// It can't be waited for: not our child, or reaped already.
+    Gone,
+}
+
+/// Wait for a child by pid to exit, without reaping it.
+fn wait_exit(pid: i32) -> Ended {
+    let Ok(id) = libc::id_t::try_from(pid) else { return Ended::Gone };
     loop {
-        // SAFETY: plain syscall; `status` is a valid out-pointer.
-        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        // SAFETY: `siginfo_t` is a plain C struct, valid zeroed.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall; `info` is a valid out-pointer.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
         if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         if rc == -1 {
-            return None;
+            return Ended::Gone;
         }
-        return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        return Ended::Zombie((info.si_code == libc::CLD_EXITED).then(|| exit_status(&info)));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn exit_status(info: &libc::siginfo_t) -> i32 {
+    info.si_status
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exit_status(info: &libc::siginfo_t) -> i32 {
+    // SAFETY: `waitid` filled it in for a child's exit (`CLD_EXITED`).
+    unsafe { info.si_status() }
+}
+
+/// Reap a child that has exited (see `wait_exit`).
+fn reap(pid: i32) {
+    let mut status = 0;
+    // SAFETY: plain syscall; `status` is a valid out-pointer.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    {}
+}
+
+/// Whether process group `pgid` has members other than its leader (pid
+/// `pgid`, a zombie by now): background jobs it left.
+#[cfg(target_os = "macos")]
+fn group_has_others(pgid: i32) -> bool {
+    // `<sys/proc_info.h>`: list a process group's members.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0 as libc::pid_t; 32];
+    let Ok(group) = u32::try_from(pgid) else { return false };
+    let size = i32::try_from(std::mem::size_of_val(&pids)).unwrap_or(0);
+    // SAFETY: the buffer is valid for writes of `size` bytes.
+    let bytes =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), size) };
+    let count = usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::pid_t>();
+    pids[..count.min(pids.len())].iter().any(|&p| p != 0 && p != pgid)
+}
+
+/// Elsewhere a group's members can't be listed this way: reap right away.
+#[cfg(not(target_os = "macos"))]
+fn group_has_others(_pgid: i32) -> bool {
+    false
 }
 
 fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
@@ -965,6 +1071,67 @@ mod tests {
             "ring_file":"/tmp/r","title":"","exit":null,"reaped":null}"#;
         let h: ProcHandoff = serde_json::from_str(json).unwrap();
         assert_eq!((h.out_fd, h.in_fd), (7, Some(8)));
+    }
+
+    #[test]
+    fn waiting_tells_an_exit_a_signal_and_a_stranger_apart() {
+        let wait = |mut command: Command, signal: Option<i32>| {
+            // Reaped below by pid (`reap`), the way the waiter does it.
+            #[expect(clippy::zombie_processes, reason = "reaped with `reap(pid)`")]
+            let child = command.spawn().expect("it runs");
+            let pid = i32::try_from(child.id()).expect("a pid");
+            if let Some(signal) = signal {
+                // SAFETY: our own child, not reaped yet.
+                unsafe { libc::kill(pid, signal) };
+            }
+            let ended = super::wait_exit(pid);
+            reap(pid);
+            ended
+        };
+        let mut exits = Command::new("sh");
+        exits.args(["-c", "exit 4"]);
+        assert_eq!(wait(exits, None), Ended::Zombie(Some(4)));
+        let mut sleeps = Command::new("sleep");
+        sleeps.arg("30");
+        assert_eq!(wait(sleeps, Some(libc::SIGKILL)), Ended::Zombie(None));
+        // Not our child: never to be signalled as if it were.
+        assert_eq!(super::wait_exit(1), Ended::Gone);
+    }
+
+    #[test]
+    fn quitting_ends_background_jobs_without_waiting_long() {
+        let (r, _) = registry();
+        r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
+        wait_exit(&r, "p", "bg");
+        let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
+        let started = Instant::now();
+        r.kill_all_blocking(Duration::from_secs(2));
+        // Reaped soon after the job went, not a slow poll later.
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that it exists.
+        while unsafe { libc::kill(job, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the job survived quitting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn forgetting_ends_background_jobs_it_left() {
+        let (r, _) = registry();
+        r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
+        let info = wait_exit(&r, "p", "bg");
+        assert_eq!(info.exit_code, Some(0));
+        let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
+        // SAFETY: signal 0 only checks that it exists.
+        let alive = || unsafe { libc::kill(job, 0) } == 0;
+        assert!(alive(), "the job outlives the shell");
+        r.forget("p", "bg");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive() {
+            assert!(Instant::now() < deadline, "the job survived being forgotten");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

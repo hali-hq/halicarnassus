@@ -540,6 +540,11 @@ struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        // A dialog it waits on goes unanswered (Cancel) while the web view
+        // is still alive: fields drop after this, `web` before `dialog`.
+        if let Some(mut dialog) = self.dialog.take() {
+            dialog.reply.answer(false, "");
+        }
         // SAFETY: we added these observers in `open`, with this observer.
         unsafe {
             for key in OBSERVED {
@@ -553,10 +558,15 @@ impl Drop for Page {
     }
 }
 
+/// Where a converted snapshot goes: (page handle, image).
+type SnapshotSender = mpsc::UnboundedSender<(u32, Arc<RenderImage>)>;
+
 thread_local! {
     static PAGES: RefCell<BTreeMap<u32, Page>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: Cell<u32> = const { Cell::new(0) };
     static EVENTS: RefCell<Option<mpsc::UnboundedSender<Event>>> = const { RefCell::new(None) };
+    /// Snapshots converted on another thread (`Event` isn't `Send`).
+    static SNAPSHOTS: RefCell<Option<SnapshotSender>> = const { RefCell::new(None) };
     /// A page took the keyboard, and GPUI hasn't been told yet: don't hand
     /// the keyboard back to GPUI in the meantime.
     static PENDING_FOCUS: Cell<Option<u32>> = const { Cell::new(None) };
@@ -605,6 +615,14 @@ pub fn init(cx: &mut App) {
                 batch.push(more);
             }
             cx.update(|cx| handle_events(batch, cx));
+        }
+    })
+    .detach();
+    let (tx, mut rx) = mpsc::unbounded();
+    SNAPSHOTS.set(Some(tx));
+    cx.spawn(async move |cx| {
+        while let Some((handle, image)) = rx.next().await {
+            cx.update(|cx| handle_events(vec![Event::Snapshot(handle, image)], cx));
         }
     })
     .detach();
@@ -834,8 +852,11 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         regain_keyboard: false,
         dialog: None,
     };
-    load(&page.web, url);
+    // Listed first, so an address it can't load is reported for it; loaded
+    // outside the borrow, since WebKit may call back.
+    let web = page.web.clone();
     PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
+    load(&web, url);
     Ok(handle)
 }
 
@@ -920,6 +941,10 @@ pub fn stop(plugin: &str, handle: u32) {
 }
 
 pub fn set_zoom(plugin: &str, handle: u32, zoom: f32) {
+    // NaN survives `clamp`; WebKit would get it.
+    if !zoom.is_finite() {
+        return;
+    }
     if let Some(web) = web_of(plugin, handle) {
         // SAFETY: as above.
         unsafe { web.setPageZoom(zoom.clamp(0.25, 5.) as f64) };
@@ -1281,27 +1306,73 @@ fn snapshot(handle: u32, web: &HalWebView) {
         let Some(image) = (unsafe { image.as_ref() }) else {
             return;
         };
-        if let Some(image) = render_image(image) {
-            send(Event::Snapshot(handle, image));
+        // Copy the bitmap here (AppKit's objects stay on the main thread);
+        // turn it into pixels on another.
+        let Some(captured) = capture(image) else { return };
+        let Some(snapshots) = SNAPSHOTS.with_borrow(Clone::clone) else { return };
+        let spawned =
+            std::thread::Builder::new().name("webview-snapshot".into()).spawn(move || {
+                if let Some(image) = captured.into_image() {
+                    let _ = snapshots.unbounded_send((handle, image));
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("[webview] couldn't convert a snapshot: {err}");
         }
     });
     // SAFETY: a live web view, on the main thread; the block is 'static.
     unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
 }
 
-/// An `NSImage` as GPUI's image (BGRA).
-fn render_image(image: &NSImage) -> Option<Arc<RenderImage>> {
-    let mut bgra = rgba(image)?;
-    for pixel in bgra.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+/// A snapshot's bitmap, copied out of AppKit on the main thread.
+enum Captured {
+    /// Plain 8-bit RGB(A), as WebKit's snapshots are: `samples` bytes a
+    /// pixel, rows `row` bytes apart.
+    Plain { bytes: Vec<u8>, width: u32, height: u32, samples: usize, row: usize },
+    /// Anything else, through PNG.
+    Png(Vec<u8>),
 }
 
-/// An `NSImage`'s pixels. Read straight from its bitmap when it's plain 8-bit
-/// RGB(A), as WebKit's snapshots are (no PNG round trip on the main thread);
-/// through PNG otherwise.
+impl Captured {
+    fn into_rgba(self) -> Option<image::RgbaImage> {
+        match self {
+            Captured::Plain { bytes, width, height, samples, row } => {
+                let w = usize::try_from(width).ok()?;
+                let mut out = Vec::with_capacity(w * usize::try_from(height).ok()? * 4);
+                for line in bytes.chunks_exact(row) {
+                    for px in line[..w * samples].chunks_exact(samples) {
+                        let alpha = if samples == 4 { px[3] } else { 255 };
+                        out.extend_from_slice(&[px[0], px[1], px[2], alpha]);
+                    }
+                }
+                image::RgbaImage::from_raw(width, height, out)
+            }
+            Captured::Png(png) => {
+                image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                    .ok()
+                    .map(|i| i.into_rgba8())
+            }
+        }
+    }
+
+    /// As GPUI's image (BGRA).
+    fn into_image(self) -> Option<Arc<RenderImage>> {
+        let mut bgra = self.into_rgba()?;
+        for pixel in bgra.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+    }
+}
+
+/// An `NSImage`'s pixels.
 fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
+    capture(image)?.into_rgba()
+}
+
+/// An `NSImage`'s bitmap: read straight from it when it's plain 8-bit RGB(A),
+/// as WebKit's snapshots are; as PNG otherwise.
+fn capture(image: &NSImage) -> Option<Captured> {
     let tiff = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
     let (w, h) = (usize::try_from(rep.pixelsWide()).ok()?, usize::try_from(rep.pixelsHigh()).ok()?);
@@ -1313,26 +1384,23 @@ fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
         && matches!(samples, 3 | 4)
         && !format.contains(NSBitmapFormat::AlphaFirst)
         && !format.contains(NSBitmapFormat::FloatingPointSamples)
+        && w > 0
+        && h > 0
         && row >= w * samples;
     let data = rep.bitmapData();
     if !plain || data.is_null() {
-        let png = png_bytes(image)?;
-        return image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .ok()
-            .map(|i| i.into_rgba8());
+        return png_bytes(image).map(Captured::Png);
     }
     // SAFETY: a meshed 8-bit bitmap is `bytesPerRow * pixelsHigh` bytes at
-    // `bitmapData`, owned by `rep`, which outlives this slice.
-    let bytes = unsafe { std::slice::from_raw_parts(data, row * h) };
-    let mut out = image::RgbaImage::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
-    for (y, line) in bytes.chunks_exact(row).enumerate() {
-        for (x, px) in line[..w * samples].chunks_exact(samples).enumerate() {
-            let alpha = if samples == 4 { px[3] } else { 255 };
-            // Coordinates are within `w` x `h`, which fit in u32 (checked above).
-            out.put_pixel(x as u32, y as u32, image::Rgba([px[0], px[1], px[2], alpha]));
-        }
-    }
-    Some(out)
+    // `bitmapData`, owned by `rep`, which outlives this slice (copied here).
+    let bytes = unsafe { std::slice::from_raw_parts(data, row * h) }.to_vec();
+    Some(Captured::Plain {
+        bytes,
+        width: u32::try_from(w).ok()?,
+        height: u32::try_from(h).ok()?,
+        samples,
+        row,
+    })
 }
 
 /// An `NSImage` as PNG.
@@ -1582,6 +1650,21 @@ pub fn paste_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_captured_snapshot_becomes_bgra() {
+        // Two RGB pixels a row, rows padded to 8 bytes.
+        let bytes = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
+        let captured = Captured::Plain { bytes, width: 2, height: 2, samples: 3, row: 8 };
+        let image = captured.into_image().expect("an image");
+        assert_eq!(
+            image.as_bytes(0),
+            Some(&[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255][..])
+        );
+        let rgba = vec![1, 2, 3, 4];
+        let captured = Captured::Plain { bytes: rgba, width: 1, height: 1, samples: 4, row: 4 };
+        assert_eq!(captured.into_image().expect("an image").as_bytes(0), Some(&[3, 2, 1, 4][..]));
+    }
 
     #[test]
     fn profile_uuids_are_stable_and_well_formed() {

@@ -542,6 +542,8 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     }
     screen.layout_said_changed = true;
     cx.refresh_windows();
+    // Plugins read it (`offscreen`); `apply_effects` leaves this to us.
+    registry::bump_epoch(cx);
 }
 
 /// What the current layout keeps shown off screen (sorted). A layout that

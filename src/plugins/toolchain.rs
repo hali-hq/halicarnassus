@@ -212,14 +212,15 @@ pub fn install(cx: &mut App) {
                     Err(err) => finished = Some(Err(err)),
                 }
             }
-            let done = cx.update(|cx| {
-                if let Some(line) = last {
-                    set(State::Installing(line), cx);
-                }
-                match finished {
-                    None => false,
-                    Some(Ok(())) => {
-                        let state = detect();
+            if let Some(line) = last {
+                cx.update(|cx| set(State::Installing(line), cx));
+            }
+            match finished {
+                None => {}
+                Some(Ok(())) => {
+                    // It runs the new rustc: not on the main thread.
+                    let state = cx.background_spawn(async { detect() }).await;
+                    cx.update(|cx| {
                         let ready = matches!(state, State::Ready(_));
                         set(state, cx);
                         if ready {
@@ -228,16 +229,13 @@ pub fn install(cx: &mut App) {
                             super::manager::reload_all(cx);
                             super::manager::recheck_updates(cx);
                         }
-                        true
-                    }
-                    Some(Err(err)) => {
-                        set(State::Failed(err), cx);
-                        true
-                    }
+                    });
+                    break;
                 }
-            });
-            if done {
-                break;
+                Some(Err(err)) => {
+                    cx.update(|cx| set(State::Failed(err), cx));
+                    break;
+                }
             }
         }
     })
@@ -320,11 +318,16 @@ pub fn uninstall(cx: &mut App) {
     let dir = managed_dir();
     set(State::Installing("Removing the private toolchain…".into()), cx);
     cx.spawn(async move |cx| {
-        let removed = cx.background_spawn(async move { std::fs::remove_dir_all(dir) }).await;
-        cx.update(|cx| match removed {
-            Ok(()) => set(detect(), cx),
-            Err(err) => set(State::Failed(format!("Couldn't remove it: {err}")), cx),
-        });
+        // Finding the Rust that's left runs it: also off the main thread.
+        let state = cx
+            .background_spawn(async move {
+                match std::fs::remove_dir_all(dir) {
+                    Ok(()) => detect(),
+                    Err(err) => State::Failed(format!("Couldn't remove it: {err}")),
+                }
+            })
+            .await;
+        cx.update(|cx| set(state, cx));
     })
     .detach();
 }
