@@ -37,6 +37,8 @@ const BARS_H: f32 = 130.;
 const BAND_H: f32 = 8.;
 const LANE_H: f32 = 18.;
 const LINES_H: f32 = 56.;
+/// The lines' legend, above them.
+const LEGEND_H: f32 = 14.;
 const AXIS_H: f32 = 16.;
 /// The narrowest and widest bar (px): a long turn's bar ends where it did.
 const MIN_BAR: f64 = 3.;
@@ -943,13 +945,10 @@ impl Window<'_> {
     /// Context and cumulative cost, drawn as the vector scene `scene`, at `y`.
     fn lines(&self, scene: &str, y: f32) -> [El; 2] {
         let (shapes, legend) = lines(self.usage, self.axis, self.pps, self.lo, self.pane.width);
-        host::set_vector_scene(
-            scene,
-            &VectorScene { width: self.pane.width as f32, height: LINES_H, shapes },
-        );
+        let drawn = VectorScene::new(self.pane.width as f32, LINES_H).shapes(shapes);
         [
-            place(0., y, self.pane.width, LINES_H)
-                .child(image(format!("vector:{scene}")).size_full()),
+            place(0., y + LEGEND_H, self.pane.width, LINES_H)
+                .child(vector(scene, &drawn).size_full()),
             div()
                 .absolute()
                 .left(4.)
@@ -1020,7 +1019,7 @@ fn chart(usage: &Usage, axis: &Axis, pane: &PaneView, tokens: bool, scene: &str)
     let band_y = MARK_H + BARS_H + 2.;
     let lane_y = band_y + if usage.has_cache { BAND_H + 2. } else { 0. };
     let lines_y = lane_y + if has_sub { LANE_H + 2. } else { 0. };
-    let axis_y = lines_y + LINES_H + 2.;
+    let axis_y = lines_y + LEGEND_H + LINES_H + 2.;
     let height = axis_y + AXIS_H + 18.;
     div()
         .relative()
@@ -1070,19 +1069,8 @@ fn lines(
     for (points, color) in
         [(clip(&ctx, width as f32), "info"), (clip(&cum, width as f32), "accent")]
     {
-        if let Some((&start, rest)) = points.split_first() {
-            shapes.push(VectorShape::Path(VectorPath {
-                start,
-                segments: rest.iter().map(|&p| VectorSegment::LineTo(p)).collect(),
-                closed: false,
-                arrow: false,
-                paint: VectorPaint {
-                    fill: None,
-                    stroke: Some(color.into()),
-                    stroke_width: 1.5,
-                    dash: None,
-                },
-            }));
+        if points.len() > 1 {
+            shapes.push(VectorPath::polyline(points).stroke(color, 1.5).into());
         }
     }
     let legend = (
