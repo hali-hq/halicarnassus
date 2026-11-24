@@ -23,6 +23,7 @@ use hal_sdk::{
 use crate::{
     chat::{self, Stream},
     json::{object, string},
+    rules::{self, Verdict},
     tools::{self, Call, Job},
     transport::Transport,
 };
@@ -71,6 +72,11 @@ pub trait Env {
     /// The plugin that asked to handle this thread's escalations itself
     /// (`hal call local escalate-to-parent`), if it's the one that started it.
     fn escalation_owner(&self, sess: &Sess) -> Option<String>;
+    /// The user's home folder, for `~` in path rules.
+    fn home_dir(&self) -> String;
+    /// A plugin's full id from what `hal call` was given (`tasks`), as rules
+    /// name plugins by it.
+    fn plugin_id(&self, name: &str) -> Option<String>;
 }
 
 /// Where a tool call is.
@@ -156,6 +162,9 @@ pub struct Sess {
     pub instructions: Option<String>,
     /// The plugin that started the thread, if one did.
     pub parent_plugin: Option<String>,
+    /// The thread's permission rules (its own and those it inherits): see
+    /// [`rules`].
+    pub rules: agent::Rules,
     /// Tools (model names) the user allowed for the rest of the session.
     pub allowed: Vec<String>,
     pub turn: Option<Turn>,
@@ -173,6 +182,7 @@ persist!(Sess {
     env,
     instructions,
     parent_plugin,
+    rules,
     allowed,
     turn,
     queued,
@@ -383,8 +393,19 @@ impl Sess {
             let outcome = match job {
                 Err(err) => Some(Started::Done { content: err, is_error: true }),
                 Ok(Job::Escalate { reason }) => self.escalate(env, id, &call, &reason),
-                Ok(job) if job.acts() => self.act(env, id, &call, &job),
-                Ok(job) => Some(env.run(self, &call.id, &job)),
+                Ok(job) => match self.verdict(env, &job) {
+                    Some(Verdict::Deny(why)) => {
+                        Some(Started::Done { content: why, is_error: true })
+                    }
+                    // Asks whatever the mode, as Claude Code's ask rules do.
+                    Some(Verdict::Ask(why)) => {
+                        self.ask(env, id, &call, Some(why));
+                        None
+                    }
+                    Some(Verdict::Allow(_)) if job.acts() => self.act(env, id, &call, &job, true),
+                    _ if job.acts() => self.act(env, id, &call, &job, false),
+                    _ => Some(env.run(self, &call.id, &job)),
+                },
             };
             if let Some(outcome) = outcome {
                 self.settle(&call.id, outcome);
@@ -466,15 +487,47 @@ impl Sess {
         }
     }
 
-    /// An action: run it if the mode or an earlier "always" allows, else ask.
-    fn act(&mut self, env: &mut dyn Env, id: &str, call: &Pending, job: &Job) -> Option<Started> {
+    /// What the thread's rules say about `job`.
+    fn verdict(&self, env: &dyn Env, job: &Job) -> Option<Verdict> {
+        let resolve = |name: &str| env.plugin_id(name);
+        let hal = |words: &[&str], cli| {
+            let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            rules::hal(&self.rules, &words, cli, &resolve)
+        };
+        match job {
+            Job::Read { path, .. } => {
+                rules::path(&self.rules, &["Read"], path, &self.cwd, &env.home_dir())
+            }
+            Job::Search { dir, .. } => {
+                rules::path(&self.rules, &["Grep", "Read"], dir, &self.cwd, &env.home_dir())
+            }
+            Job::ReadThread { id, .. } => hal(&["thread", "show", id], false),
+            Job::Send { thread, text } => hal(&["thread", "send", thread, text], false),
+            Job::Tasks { .. } | Job::CreateTask { .. } => {
+                let words = job.tasks_args().unwrap_or_default();
+                rules::hal(&self.rules, &words, true, &resolve)
+            }
+            Job::Escalate { .. } => None,
+        }
+    }
+
+    /// An action: run it if the mode, an allow rule (`allowed`) or an earlier
+    /// "always" allows, else ask.
+    fn act(
+        &mut self,
+        env: &mut dyn Env,
+        id: &str,
+        call: &Pending,
+        job: &Job,
+        allowed: bool,
+    ) -> Option<Started> {
         match self.mode() {
-            PermissionMode::FullAccess => Some(env.run(self, &call.id, job)),
             PermissionMode::Plan => Some(Started::Done {
                 content: "Plan mode is on: nothing may change. Say what you'd do instead.".into(),
                 is_error: true,
             }),
-            _ if self.allowed.contains(&call.name) => Some(env.run(self, &call.id, job)),
+            PermissionMode::FullAccess => Some(env.run(self, &call.id, job)),
+            _ if allowed || self.allowed.contains(&call.name) => Some(env.run(self, &call.id, job)),
             _ => {
                 self.ask(env, id, call, None);
                 None
@@ -714,6 +767,7 @@ pub fn new_session(
         env: config.env.clone(),
         instructions: config.append_system_prompt.as_deref().map(own_instructions),
         parent_plugin,
+        rules: config.hal.rules.clone(),
         ..Sess::default()
     }
 }
@@ -773,6 +827,7 @@ mod tests {
                 Call::CreateTask { title, description, .. } => {
                     Job::CreateTask { dir: "/p".into(), title, description }
                 }
+                Call::SendToThread { id, text } => Job::Send { thread: id, text },
                 Call::Escalate { reason } => Job::Escalate { reason },
                 other => return Err(format!("not in tests: {other:?}")),
             })
@@ -801,6 +856,12 @@ mod tests {
         }
         fn escalation_owner(&self, sess: &Sess) -> Option<String> {
             sess.parent_plugin.clone().filter(|_| self.parent_handles)
+        }
+        fn home_dir(&self) -> String {
+            "/h".into()
+        }
+        fn plugin_id(&self, name: &str) -> Option<String> {
+            (name == "tasks").then(|| "halicarnassus.tasks".into())
         }
     }
 
@@ -1017,6 +1078,97 @@ data: [DONE]
         pump(&mut s, &mut env);
         assert!(s.turn.is_none());
         assert!(!result(&env).unwrap().is_error);
+    }
+
+    /// A reply that calls `name` with `args` (JSON text, escaped for SSE).
+    fn calling(name: &str, args: &str) -> Recording {
+        Recording::ok(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"id\":\"c1\",\"index\":0,\"function\":{{\"name\":\"{name}\",\"arguments\":\"{args}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n"
+        ))
+    }
+
+    fn rules_session(allow: &[&str], deny: &[&str], ask: &[&str]) -> Sess {
+        let own = |list: &[&str]| list.iter().map(|r| (*r).to_owned()).collect();
+        Sess { rules: agent::Rules { allow: own(allow), deny: own(deny), ask: own(ask) }, ..sess() }
+    }
+
+    fn card(env: &Fake) -> Option<PermissionRequest> {
+        env.events.iter().find_map(|e| match e {
+            Event::PermissionRequest(r) => Some(r.clone()),
+            _ => None,
+        })
+    }
+
+    fn tool_result(env: &Fake) -> Option<ToolResult> {
+        env.events.iter().find_map(|e| match e {
+            Event::ToolResults { results, .. } => results.first().cloned(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_deny_rule_refuses_the_tool() {
+        let mut env = Fake {
+            transport: Replay::new([
+                calling("send_to_thread", r#"{\"id\":\"t2\",\"text\":\"hi\"}"#),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = rules_session(&[], &["Bash(hal thread send:*)"], &[]);
+        s.send(&mut env, "a", "Tell t2 hi".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_none());
+        assert!(env.ran.is_empty());
+        let result = tool_result(&env).unwrap();
+        assert!(result.is_error && result.content.contains("don't allow"), "{}", result.content);
+    }
+
+    #[test]
+    fn a_deny_rule_on_tasks_names_the_plugin_any_way() {
+        let mut env = Fake {
+            transport: Replay::new([
+                calling("create_task", r#"{\"project\":\"p\",\"title\":\"T\"}"#),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = rules_session(&[], &["hal(call halicarnassus.tasks create)"], &[]);
+        s.send(&mut env, "a", "File it".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_none());
+        assert!(tool_result(&env).unwrap().is_error);
+    }
+
+    #[test]
+    fn an_ask_rule_asks_even_for_a_read() {
+        let mut env = Fake {
+            transport: Replay::new([Recording::ok(include_str!("../tests/recorded/tool.sse"))]),
+            ..Fake::default()
+        };
+        let mut s = rules_session(&[], &[], &["Read(//Users/pi/**)"]);
+        s.mode = Some(PermissionMode::FullAccess);
+        s.send(&mut env, "a", "What does README.md say?".into());
+        pump(&mut s, &mut env);
+        let request = card(&env).expect("a card");
+        assert!(request.description.unwrap_or_default().contains("ask before"));
+        assert!(env.ran.is_empty());
+    }
+
+    #[test]
+    fn an_allow_rule_runs_an_action_unasked() {
+        let mut env = Fake {
+            transport: Replay::new([
+                calling("send_to_thread", r#"{\"id\":\"t2\",\"text\":\"hi\"}"#),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = rules_session(&["hal(thread send)"], &[], &[]);
+        s.send(&mut env, "a", "Tell t2 hi".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_none());
+        assert_eq!(env.ran.len(), 1);
     }
 
     #[test]

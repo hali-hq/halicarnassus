@@ -31,6 +31,7 @@ mod chat;
 mod jobs;
 mod json;
 mod prompt;
+mod rules;
 mod tools;
 mod transcript;
 mod transport;
@@ -304,7 +305,14 @@ impl Local {
                 .and_then(|t| t.calls.iter().find(|c| c.process.as_deref() == Some(process)))
                 .and_then(|c| Call::parse(&c.name, &c.arguments).ok())
                 .and_then(|call| env.resolve(sess, &call).ok());
-            let (content, is_error) = jobs::finish(process, code, job.as_ref());
+            let home = host::home_dir();
+            let hidden = |path: &str| {
+                matches!(
+                    rules::path(&sess.rules, &["Grep", "Read"], path, &sess.cwd, &home),
+                    Some(rules::Verdict::Deny(_) | rules::Verdict::Ask(_))
+                )
+            };
+            let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden);
             sess.process_done(env, &id, process, content, is_error);
             true
         });
@@ -449,6 +457,14 @@ impl Env for HostEnv<'_> {
 
     fn default_model(&self) -> String {
         self.default_model.clone()
+    }
+
+    fn home_dir(&self) -> String {
+        host::home_dir()
+    }
+
+    fn plugin_id(&self, name: &str) -> Option<String> {
+        jobs::plugin_id(name)
     }
 
     fn escalation_owner(&self, sess: &Sess) -> Option<String> {

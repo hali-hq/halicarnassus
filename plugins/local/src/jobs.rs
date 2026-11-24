@@ -32,6 +32,18 @@ pub const DEADLINE: &str = "deadline:";
 /// Folders a search skips.
 const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".build", "dist", "build", ".venv"];
 
+/// A plugin's full id from a `hal call` name: the id itself, or its last
+/// dot-separated part (`tasks` for `halicarnassus.tasks`), as the host
+/// resolves it.
+pub fn plugin_id(name: &str) -> Option<String> {
+    let plugins = host::plugins();
+    plugins
+        .iter()
+        .find(|p| p.id == name)
+        .or_else(|| plugins.iter().find(|p| p.id.rsplit('.').next() == Some(name)))
+        .map(|p| p.id.clone())
+}
+
 /// The app's projects, without the app's own data folder (the mini-agent's
 /// home): (name, folder).
 pub fn projects() -> Vec<(String, String)> {
@@ -261,19 +273,41 @@ pub fn process_id(key: &str) -> String {
 /// than fail when grep finds nothing (exit code 1), counts what it found
 /// when some files couldn't be read (2), and says so when it was stopped
 /// at [`SEARCH_MS`] (no code).
-pub fn finish(process: &str, code: Option<i32>, job: Option<&Job>) -> (String, bool) {
+///
+/// `hidden` says which files (absolute paths) the thread's rules keep a
+/// search from showing: they're left out, and the result says how many.
+pub fn finish(
+    process: &str,
+    code: Option<i32>,
+    job: Option<&Job>,
+    hidden: &dyn Fn(&str) -> bool,
+) -> (String, bool) {
     let output = Output::new(process).read_string();
     process::forget(process);
     let (content, is_error) = match job {
         Some(Job::Search { query, dir }) => {
-            let mut lines: Vec<String> = output
-                .lines()
-                .take(SEARCH_LINES)
-                .map(|l| cut(l.strip_prefix("./").unwrap_or(l), 240))
+            let in_dir = |rel: &str| format!("{dir}/{}", rel.strip_prefix("./").unwrap_or(rel));
+            let mut left_out = 0;
+            let mut lines: Vec<String> = Vec::new();
+            for line in output.lines() {
+                let file = line.split(':').next().unwrap_or_default();
+                if hidden(&in_dir(file)) {
+                    left_out += 1;
+                } else if lines.len() < SEARCH_LINES {
+                    lines.push(cut(line.strip_prefix("./").unwrap_or(line), 240));
+                }
+            }
+            let files: Vec<String> = host::search_files(dir, query, 8)
+                .into_iter()
+                .filter(|f| !hidden(&in_dir(f)))
                 .collect();
-            let files = host::search_files(dir, query, 8);
             if !files.is_empty() {
                 lines.insert(0, format!("Files named like it: {}", files.join(", ")));
+            }
+            if left_out > 0 {
+                lines.push(format!(
+                    "({left_out} matches left out: this thread's rules keep them from you.)"
+                ));
             }
             match code {
                 Some(0..=2) if lines.is_empty() && code != Some(2) => {
