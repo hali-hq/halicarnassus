@@ -176,7 +176,8 @@ impl Registry {
                 if owner != plugin {
                     continue;
                 }
-                match lock(&req.state).finished {
+                let ended = lock(&req.state).finished;
+                match ended {
                     Some(at) => finished.push((at, *handle)),
                     None => running += 1,
                 }
@@ -219,6 +220,8 @@ impl Registry {
             .spawn(move || {
                 let result = run(&worker, request, timeout);
                 worker.finish(result.err());
+                // Its connection is closed; the plugin may keep the request a while.
+                drop(lock(&worker.agent).take());
             });
         if let Err(err) = spawned {
             lock(&self.requests).remove(&req.key);
@@ -310,13 +313,13 @@ fn build(
     }
     let method = if method.is_empty() { "GET".to_owned() } else { method };
     let method = http::Method::from_bytes(method.as_bytes())
-        .map_err(|_| format!("“{method}” isn't an HTTP method."))?;
+        .map_err(|err| format!("“{method}” isn't an HTTP method: {err}"))?;
     let mut request = http::Request::builder().method(method).uri(uri);
     for (name, value) in headers {
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| format!("“{name}” isn't a header name."))?;
+            .map_err(|err| format!("“{name}” isn't a header name: {err}"))?;
         let value = http::HeaderValue::from_str(&value)
-            .map_err(|_| format!("The {name} header's value has characters headers can't."))?;
+            .map_err(|err| format!("The {name} header's value can't be sent: {err}"))?;
         request = request.header(name, value);
     }
     request.body(body).map_err(|err| format!("Couldn't make the request: {err}"))
@@ -512,7 +515,7 @@ pub fn init(cx: &mut App) {
 /// Tell each plugin whose requests changed, once per `on-change`.
 fn deliver(dirty: HashSet<Key>, cx: &mut App) {
     let mut targets: Vec<(String, String)> =
-        dirty.iter().filter_map(|key| global().take_poke(key)).collect();
+        dirty.into_iter().filter_map(|key| global().take_poke(&key)).collect();
     targets.sort_unstable();
     targets.dedup();
     if targets.is_empty() {
@@ -520,10 +523,10 @@ fn deliver(dirty: HashSet<Key>, cx: &mut App) {
     }
     for (plugin, action) in targets {
         let event = t::UiEvent::Action(action);
-        // A crashed or unloaded plugin misses it; its requests carry on.
-        if let Err(err) = plugins::call(&plugin, cx, |p, s| p.call_handle(s, None, &event)) {
-            plugin_log!(plugin, "[http] {plugin} failed handling a request's change: {err}");
-        }
+        // A crashed or unloaded plugin misses it (its requests carry on, and
+        // it reads them again once it's back). A trap is reported where the
+        // plugin's panel is; logging here would add a line a frame.
+        let _ = plugins::call(&plugin, cx, |p, s| p.call_handle(s, None, &event));
     }
     plugins::bump_epoch(cx);
 }
