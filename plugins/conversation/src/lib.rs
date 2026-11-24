@@ -2764,17 +2764,28 @@ impl Conversation {
 }
 
 /// How tall the fade at the transcript's top is (px).
-const TOP_FADE_H: f32 = 20.;
+const TOP_FADE_H: f32 = 40.;
+
+/// The fade's opacity at the edges of its strips, top to bottom: smoothstep
+/// at quarters. One linear gradient read as an edge where it began (20 px
+/// of it still looked abrupt); easing in and out leaves no edge at either end.
+const TOP_FADE_CURVE: [f32; 5] = [1., 0.84, 0.5, 0.16, 0.];
 
 /// The transcript's top edge fades into the pane, so text scrolls away
-/// under the header instead of being cut off by a hard line: one quad with
-/// a gradient from the pane's color to clear. It takes no events, so
-/// clicks, selection and the wheel reach the transcript under it.
+/// under the header instead of being cut off by a hard line: a few gradient
+/// strips of the pane's color, together a smooth curve from solid to
+/// clear. It takes no events, so clicks, selection and the wheel reach the
+/// transcript under it.
 fn top_fade() -> El {
-    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).bg_gradient(
-        180.,
-        "app-bg",
-        faded("app-bg", 0.),
+    let strip = TOP_FADE_H / (TOP_FADE_CURVE.len() - 1) as f32;
+    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).flex_col().children(
+        TOP_FADE_CURVE.windows(2).map(|pair| {
+            div().h(strip).flex_none().bg_gradient(
+                180.,
+                faded("app-bg", pair[0]),
+                faded("app-bg", pair[1]),
+            )
+        }),
     )
 }
 
