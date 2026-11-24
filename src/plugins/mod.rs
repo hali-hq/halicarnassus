@@ -5,6 +5,7 @@
 //! - `compile_cache`: plugins' native builds, kept between runs and pruned
 //! - `host_api`: the functions plugins import (app state in, effects out)
 //! - `registry`: loaded plugins, dispatching events, applying effects
+//! - `interests`: what each plugin cares about, so a change renders only those
 //! - `manager`: finding, building, watching and hot-swapping plugins
 //! - `build_info`: where each plugin's source is (git checkout, changes)
 //! - `view`: turning a plugin's nodes into GPUI elements
@@ -37,6 +38,7 @@ pub mod hal_rules;
 pub mod hint;
 mod host_api;
 pub mod inputs;
+pub mod interests;
 pub mod keys;
 pub mod manager;
 pub mod menus;
@@ -205,7 +207,11 @@ pub fn init(cx: &mut App) {
     .detach();
 
     let state = app_state::get(cx);
-    cx.observe(&state, |_, cx| registry::bump_epoch(cx)).detach();
+    cx.observe(&state, |state, cx| {
+        let changes = state.update(cx, |s, _| s.take_changes());
+        state_changed(changes, cx);
+    })
+    .detach();
     cx.subscribe(&state, |_, event: &AppEvent, cx| {
         use runtime::t::HostEvent as H;
         let event = match event.clone() {
@@ -278,6 +284,45 @@ pub fn init(cx: &mut App) {
     skill::write(cx);
     cli::start(cx);
     manager::start(cx);
+}
+
+/// What each thread looked like to plugins when it last changed
+/// ([`host_api::thread_signature`]), by thread id.
+#[derive(Default)]
+struct ThreadSignatures(std::collections::HashMap<String, u64>);
+
+impl gpui::Global for ThreadSignatures {}
+
+/// The app state changed: tell the plugins it concerns (see `interests`).
+/// A thread streaming a reply changes its items many times a second, and
+/// what else it shows (its status, its cost) only now and then.
+fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
+    use interests::{Change, Topics};
+    use runtime::wit::hal::plugin::host::Topic;
+
+    let state = app_state::get(cx);
+    for (id, items) in changes.threads {
+        let Some(thread) = state.read(cx).thread(&id, cx) else {
+            // Gone: the list changed.
+            cx.default_global::<ThreadSignatures>().0.remove(&id);
+            continue;
+        };
+        let signature = host_api::thread_signature(thread.read(cx), cx);
+        let before = cx.default_global::<ThreadSignatures>().0.insert(id.clone(), signature);
+        let mut topics = Topics::default();
+        if before != Some(signature) {
+            topics = topics.with(Topic::Threads);
+        }
+        if items {
+            topics = topics.with(Topic::ThreadItems);
+        }
+        // Even with no topic: plugins that never declared render on every
+        // change, as they always did.
+        interests::bump(Change { topics, thread: Some(id), plugin: None }, cx);
+    }
+    if changes.list {
+        interests::bump(Change::topic(Topic::Threads), cx);
+    }
 }
 
 /// Threads whose items changed since plugins last heard: thread → item

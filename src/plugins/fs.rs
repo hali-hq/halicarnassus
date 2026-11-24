@@ -24,7 +24,7 @@ use gpui::{App, AppContext as _};
 
 use super::{
     config::UiConfig,
-    registry,
+    interests, registry,
     runtime::{Effect, HostState, t},
 };
 use crate::processes::grants;
@@ -230,11 +230,16 @@ pub fn init(cx: &mut App) {
                 continue;
             }
             cx.update(|cx| {
+                let mut told = std::collections::BTreeSet::new();
                 for (plugin, path) in changed {
                     let event = t::HostEvent::PathChanged(path.to_string_lossy().into_owned());
-                    let _ = registry::call(&plugin, cx, |p, s| p.call_on_host_event(s, &event));
+                    let _ = registry::deliver(&plugin, &event, cx);
+                    told.insert(plugin);
                 }
-                registry::bump_epoch(cx);
+                // Only those told may draw something else.
+                for plugin in told {
+                    interests::bump(interests::Change::plugin(plugin), cx);
+                }
             });
         }
     })

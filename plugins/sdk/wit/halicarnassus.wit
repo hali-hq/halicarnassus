@@ -2654,6 +2654,80 @@ interface host {
     /// Which build of the app this is, for an About card.
     app-info: func() -> app-details;
 
+    // ---- Interests: what you care about ----------------------------------------
+
+    /// A kind of change to the app's state. Each function that reads app
+    /// state belongs to one (`commands` to two), listed below; the rest
+    /// (your own storage, processes, files, web pages, the time) change only
+    /// when you act or hear about them yourself.
+    enum topic {
+        /// Projects and threads, all but what's said in them: the thread
+        /// list, each thread's title, status, model, cost, context, outbox,
+        /// background tasks and where it works, which thread is active.
+        /// Reads: `projects`, `threads`, `active-thread`, `thread`,
+        /// `thread-location`, `thread-tasks`, `thread-finished-unseen`,
+        /// `task-report`, `archived-threads`, `thread-provider`,
+        /// `outgoing-sender`. Events: `active-thread-changed`,
+        /// `turn-started`, `turn-finished`, `thread-created`,
+        /// `thread-deleted`, `thread-input`, `thread-status-changed`.
+        threads,
+        /// What's said in threads. Reads: `thread-items`, `thread-item`,
+        /// `item-sender`, `item-meta`, `item-time`. Event:
+        /// `thread-items-changed`.
+        thread-items,
+        /// What's on screen and where the focus is. Reads: `views`,
+        /// `focused-view`, `offscreen`, `current-workspace`,
+        /// `current-drag`. Events: `views-changed`, `focus-changed`.
+        views,
+        /// Reads: `catalog`, `recent`. Event: `catalog-changed`.
+        catalog,
+        /// Reads: `notifications`. Event: `notifications-changed`.
+        notifications,
+        /// Reads: `keybindings`, `keys-for`, `commands`. Event:
+        /// `keybindings-changed`.
+        keybindings,
+        /// Plugins and what they add. Reads: `plugins`, `plugin-sources`,
+        /// `capability`, `surfaces`, `current-layout`, `settings-sections`,
+        /// `extensions`, `commands`, `scoped-commands`, `importable`. Event:
+        /// `plugins-changed`.
+        plugins,
+        /// Reads: `mentionables`. Event: `mentionables-changed`.
+        mentionables,
+        /// Reads: `models`, `providers`, `cli-version`. A thread's
+        /// `model-label` and `effort-levels` come from these too, so a
+        /// change here counts as a `threads` change as well.
+        models,
+        /// App-wide settings and status. Reads: `claude-config`,
+        /// `idle-session-minutes`, `new-thread-defaults`, `toolchain`,
+        /// `log-to-disk`, `app-info`, `update-status`.
+        settings,
+    }
+
+    /// A topic you care about (`subscribe`).
+    record interest {
+        topic: topic,
+        /// For `threads` and `thread-items`: only changes to these threads
+        /// (ids). None: every thread's, and the thread list itself.
+        threads: option<list<string>>,
+    }
+
+    /// Say what you care about, replacing what you said before.
+    ///
+    /// Until you first call it, you count as caring about everything: your
+    /// views render again on every change to the app's state, and you hear
+    /// every host event. From then on your views render again only when
+    /// something you listed changed, or after you handled something
+    /// yourself (an event, a timer, a `call`, a host event); and you hear
+    /// only the host events of the topics you listed (and, always, about
+    /// your own processes and the paths you `watch`). Call it in `init`,
+    /// and again whenever what you show changes (a view now shows another
+    /// thread). The more you leave out, the less work each change costs.
+    ///
+    /// Leave out a topic your `render` reads and your views go stale. In a
+    /// debug build of the app, your log says when a render reads a topic
+    /// (or a thread) you didn't list.
+    subscribe: func(interests: list<interest>);
+
     // ---- Updates ---------------------------------------------------------------
 
     /// A release of the app on GitHub (see `app-updates`).

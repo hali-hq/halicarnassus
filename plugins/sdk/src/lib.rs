@@ -43,7 +43,9 @@
 //! ```
 //!
 //! After `handle` returns the host re-renders your views, so just mutate state.
-//! Views also re-render whenever app state changes (a thread streams, etc.).
+//! Views also re-render whenever app state changes (a thread streams, etc.):
+//! say which changes you care about with [`interests::subscribe`], and they
+//! render again only for those.
 
 //! ## Building anywhere
 //!
@@ -105,6 +107,7 @@ pub mod rt;
 pub mod agent;
 mod el;
 pub mod import;
+pub mod interests;
 pub mod json;
 pub mod mention;
 pub mod models;

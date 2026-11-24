@@ -39,6 +39,7 @@ pub use grants::{CAPABILITY, grant, is_allowed, request_approval};
 pub use registry::{Key, ProcHandoff, Registry};
 
 use crate::plugins::{
+    interests::{self, Change},
     registry as plugins,
     runtime::{HostState, t},
 };
@@ -101,7 +102,8 @@ struct Delivered {
 fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mut App) {
     let listeners: Vec<Rc<Listener>> =
         cx.try_global::<Listeners>().map(|l| l.0.clone()).unwrap_or_default();
-    let mut any = false;
+    // The plugins told something: only their views may draw something else.
+    let mut told = HashSet::new();
     for key in dirty {
         // Read the state with no locks held while plugins run.
         let Some(now) = global().take_status(&key) else {
@@ -136,14 +138,14 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
             }
         }
         for event in events {
-            any = true;
             // Only the owner hears about its processes. A crashed or unloaded
             // plugin misses them; it re-reads with `processes()` after `init`.
-            let _ = plugins::call(plugin, cx, |p, s| p.call_on_host_event(s, &event));
+            let _ = plugins::deliver(plugin, &event, cx);
+            told.insert(plugin.clone());
         }
     }
-    if any {
-        plugins::bump_epoch(cx);
+    for plugin in told {
+        interests::bump(Change::plugin(plugin), cx);
     }
 }
 

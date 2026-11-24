@@ -250,6 +250,10 @@ pub enum Effect {
     },
     /// The user went somewhere (`host::visit`).
     Visit(String),
+    /// `subscribe`: what the plugin cares about from now on.
+    Subscribe(Vec<wit::hal::plugin::host::Interest>),
+    /// A host call changed these (a setting, say) for every plugin.
+    Changed(super::interests::Topics),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.
@@ -288,6 +292,11 @@ pub struct HostState {
     pub usage: Usage,
     /// When it last sent notifications (`notify`).
     pub notify_limit: super::notifications::RateLimit,
+    /// While it renders, in debug builds: what it declared (`subscribe`),
+    /// to check what the render reads against.
+    pub render_check: Option<std::sync::Arc<super::interests::Declared>>,
+    /// The reads it was told about already (see `HostState::reads`).
+    pub warned_reads: std::collections::HashSet<&'static str>,
 }
 
 /// What one plugin instance has cost: its WebAssembly memory and the time
@@ -491,6 +500,8 @@ impl Runtime {
                 source: None,
                 usage: Usage::default(),
                 notify_limit: Default::default(),
+                render_check: None,
+                warned_reads: Default::default(),
             },
         );
         store.limiter(|state| &mut state.usage);
