@@ -57,6 +57,7 @@ pub struct Offer {
     pub id: String,
     /// The app it's from ("Claude Code", "T3 Code"), for grouping.
     pub source: String,
+    /// What to call it in the list.
     pub title: String,
     /// The start of its first message.
     pub preview: String,
@@ -64,6 +65,7 @@ pub struct Offer {
     pub cwd: String,
     /// Unix seconds; 0 if unknown.
     pub created: u64,
+    /// When it last changed, in Unix seconds; 0 if unknown.
     pub updated: u64,
     /// The agent session it continues, if any: once a thread has that
     /// session (the app's own sessions, say), it isn't listed.
@@ -84,6 +86,7 @@ pub fn offer(offers: &[Offer], complete: bool) -> Result<(), String> {
 /// An offer, read: what the thread is made from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conversation {
+    /// The thread's title; `None` or blank: none.
     pub title: Option<String>,
     /// The folder it ran in (absolute). The thread runs there too, so its
     /// session resumes where it was written.
@@ -93,8 +96,12 @@ pub struct Conversation {
     pub project: Option<String>,
     /// Unix seconds.
     pub created: Option<u64>,
+    /// When it last changed, in Unix seconds.
     pub updated: Option<u64>,
+    /// The model the thread runs on (the provider's model value); `None`: the
+    /// default.
     pub model: Option<String>,
+    /// The model's effort level; `None`: the default.
     pub effort: Option<String>,
     /// The agent provider plugin that carries it on (`hal.codex`); `None`
     /// for Claude Code.
@@ -105,6 +112,7 @@ pub struct Conversation {
     /// For a Claude Code session: the config folder its transcript is in
     /// (`~/.claude`, or whatever `CLAUDE_CONFIG_DIR` was).
     pub claude_config_dir: Option<String>,
+    /// The transcript, oldest first.
     pub items: Vec<Item>,
 }
 persist!(Conversation {
@@ -128,11 +136,15 @@ pub enum Item {
     User(String),
     /// What the agent said (markdown).
     Assistant(String),
+    /// The agent's thinking.
     Thinking(String),
+    /// A tool call and how it went.
     Tool(Tool),
     /// Something that happened, not said by anyone ("Compacted").
     Notice {
+        /// What happened.
         text: String,
+        /// It reports an error.
         error: bool,
     },
     /// The end of a turn.
@@ -147,6 +159,7 @@ pub struct Tool {
     /// The agent's tool name (`Bash`, `Edit`, `mcp__server__tool`, …):
     /// Claude Code's names get their usual look.
     pub name: String,
+    /// The tool's input (a JSON object).
     pub input: Value,
     /// Its result; `None` if it never finished.
     pub output: Option<String>,
@@ -161,19 +174,34 @@ pub struct Tool {
 /// One step of a subagent's work.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
+    /// What the subagent said.
     Text(String),
-    Tool { id: String, name: String, input: Value, failed: bool },
+    /// A tool call it made.
+    Tool {
+        /// Unique in the conversation (the agent's tool-use id).
+        id: String,
+        /// The tool's name.
+        name: String,
+        /// The tool's input (a JSON object).
+        input: Value,
+        /// The call failed.
+        failed: bool,
+    },
 }
 
 /// How a turn ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnEnd {
+    /// The turn failed.
     pub error: bool,
     /// The agent's word for how it ended (`success`, `error_during_execution`
     /// for an interrupted one, …).
     pub subtype: Option<String>,
+    /// How long the turn took, in milliseconds.
     pub duration_ms: Option<u64>,
+    /// What the turn cost, in US dollars.
     pub cost_usd: Option<f64>,
+    /// Tokens the turn generated.
     pub output_tokens: Option<u64>,
 }
 
@@ -300,7 +328,10 @@ pub enum Request {
     /// `import.list`: say what you can import ([`offer`]).
     List,
     /// `import.load`: hand this offer over ([`deliver`]).
-    Load { id: String },
+    Load {
+        /// The offer's [`Offer::id`].
+        id: String,
+    },
 }
 
 impl Request {
@@ -323,6 +354,7 @@ impl Request {
 /// Everything the importers offer ([`importable`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Importable {
+    /// The importers, with what each offers.
     pub importers: Vec<Importer>,
 }
 persist!(Importable { importers });
@@ -332,11 +364,13 @@ persist!(Importable { importers });
 pub struct Importer {
     /// Its plugin id (for [`import`]).
     pub plugin: String,
+    /// What to call it (its plugin's name).
     pub name: String,
     /// Asked, and still looking.
     pub looking: bool,
     /// Why asking failed.
     pub error: Option<String>,
+    /// What it offers.
     pub offers: Vec<Listed>,
 }
 persist!(Importer { plugin, name, looking, error, offers });
@@ -344,6 +378,7 @@ persist!(Importer { plugin, name, looking, error, offers });
 /// An offer, and where its import stands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listed {
+    /// The offer.
     pub offer: Offer,
     /// The thread it was imported as, if it was.
     pub thread: Option<String>,

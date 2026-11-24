@@ -3,7 +3,7 @@
 //! Needs the `"process"` capability: add `.capability("process")` to your
 //! manifest. The user is asked once whether your plugin may run programs;
 //! until they answer, spawning fails with a message saying so, and every
-//! plugin gets [`HostEvent::PluginsChanged`] once they do (try again then).
+//! plugin gets [`HostEvent::PluginsChanged`](crate::HostEvent::PluginsChanged) once they do (try again then).
 //!
 //! Processes belong to your plugin id, not to the running build: they keep
 //! running across hot reloads and crashes. After `init`, call [`list`] to

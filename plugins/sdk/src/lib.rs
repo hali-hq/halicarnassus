@@ -87,7 +87,14 @@
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
-#[allow(clippy::all, dead_code, unused_imports, missing_docs, reason = "generated code")]
+#[allow(
+    clippy::all,
+    dead_code,
+    unused_imports,
+    missing_docs,
+    rustdoc::invalid_html_tags,
+    reason = "generated code"
+)]
 #[rustfmt::skip]
 #[path = "bindings.rs"]
 pub mod bindings;
@@ -95,11 +102,8 @@ pub mod bindings;
 #[doc(hidden)]
 pub mod rt;
 
-#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod agent;
-#[allow(missing_docs, reason = "not yet documented throughout")]
 mod el;
-#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod import;
 pub mod json;
 pub mod mention;
@@ -263,7 +267,7 @@ impl ManifestBuilder {
         self.0.description = description.into();
         self
     }
-    /// A panel other layouts can mount in a slot as "<plugin-id>/<name>".
+    /// A panel other layouts can mount in a slot as `"<plugin-id>/<name>"`.
     pub fn panel(mut self, name: &str, title: &str) -> Self {
         self.0.panels.push(SurfaceInfo {
             name: name.into(),
