@@ -59,6 +59,7 @@ pub struct ProviderInfo {
     pub available: bool,
     /// Why it isn't available, or anything else the user should know.
     pub note: String,
+    /// The models it offers, with your own (unqualified) values.
     pub models: Vec<Model>,
     /// Your agents echo each user message as they read it
     /// ([`Event::UserEcho`]): a message sent mid-turn then joins the
@@ -72,7 +73,9 @@ persist!(ProviderInfo { name, available, note, models, echoes });
 pub struct Model {
     /// Your own value for it (the app adds `<your id>:` in front).
     pub value: String,
+    /// Its name in the model picker.
     pub display_name: String,
+    /// A line about it under the name in the picker.
     pub description: String,
     /// Effort levels it accepts, e.g. `["low", "medium", "high"]`; empty if none.
     pub effort_levels: Vec<String>,
@@ -90,11 +93,25 @@ pub fn provide(info: &ProviderInfo) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// `agent.start`: start (or resume) an agent for a thread.
-    Start { session: String, config: StartRequest },
+    Start {
+        /// The id the host gives this agent; later requests and your
+        /// [`emit`]s name it.
+        session: String,
+        /// How to start it.
+        config: StartRequest,
+    },
     /// `agent.command`: something for the agent to do.
-    Command { session: String, command: Command },
+    Command {
+        /// The agent it's for.
+        session: String,
+        /// What to do.
+        command: Command,
+    },
     /// `agent.stop`: the thread is done with this agent; end it.
-    Stop { session: String },
+    Stop {
+        /// The agent to end.
+        session: String,
+    },
 }
 
 impl Request {
@@ -129,7 +146,9 @@ pub struct StartRequest {
     pub cwd: String,
     /// One of your model values; `None`: your default.
     pub model: Option<String>,
+    /// One of the model's effort levels; `None`: your default.
     pub effort: Option<String>,
+    /// How much the agent may do without asking.
     pub permission_mode: PermissionMode,
     /// Resume this session (the `session_id` you reported in [`Event::SessionInfo`]).
     pub resume: Option<String>,
@@ -196,9 +215,13 @@ persist!(HalTools { thread, mcp, rules, skills_dir, claude_settings });
 /// An MCP server run over stdio.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct McpServer {
+    /// The server's name, as the agent's tools see it (`mcp__<name>__…`).
     pub name: String,
+    /// The program to run.
     pub command: String,
+    /// Its arguments.
     pub args: Vec<String>,
+    /// Extra environment for it.
     pub env: BTreeMap<String, String>,
 }
 persist!(McpServer { name, command, args, env });
@@ -207,8 +230,11 @@ persist!(McpServer { name, command, args, env });
 /// [`PermissionRules`](crate::PermissionRules)).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rules {
+    /// Run without asking.
     pub allow: Vec<String>,
+    /// Never run.
     pub deny: Vec<String>,
+    /// Always ask first.
     pub ask: Vec<String>,
 }
 persist!(Rules { allow, deny, ask });
@@ -220,23 +246,29 @@ pub enum Command {
     /// `{"type":"text","text":…}` and
     /// `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`.
     Send {
+        /// The content blocks.
         content: Vec<Value>,
     },
     /// Stop the running turn.
     Interrupt,
     /// Stop one of the tasks you reported ([`Event::Task`]).
     StopTask {
+        /// The task's id, as you reported it.
         task_id: String,
     },
     /// One of your model values, or `default`.
     SetModel {
+        /// The model value.
         model: String,
     },
     /// `None`: your default.
     SetEffort {
+        /// One of the model's effort levels.
         effort: Option<String>,
     },
+    /// Change how much the agent may do without asking.
     SetMode {
+        /// The new mode.
         mode: PermissionMode,
     },
     /// Report [`Event::ContextUsage`] (or [`Event::ContextUsageUnsupported`]).
@@ -244,11 +276,16 @@ pub enum Command {
     /// Let the tool run: with `input` in place of what it asked for (say, a
     /// question's answers), and your suggested rules kept if `remember`.
     Allow {
+        /// The request, as you reported it.
         request: PermissionRequest,
+        /// The tool's input to use instead; `None`: as it asked.
         input: Option<Value>,
+        /// Keep the request's `suggestions` as rules.
         remember: bool,
     },
+    /// Don't let the tool run.
     Deny {
+        /// The request, as you reported it.
         request: PermissionRequest,
     },
 }
@@ -290,61 +327,89 @@ pub fn emit(session: &str, events: &[Event]) -> Result<(), String> {
 pub enum Event {
     /// Ready: what it offers here (models also go to [`provide`]).
     Initialized {
+        /// The models it offers.
         models: Vec<Model>,
+        /// Its slash commands and skills.
         commands: Vec<CommandInfo>,
+        /// The agent CLI's version, if it says.
         version: Option<String>,
     },
     /// The conversation was compacted: on request (`manual`) or by itself (`auto`).
     Compacted {
+        /// `manual` or `auto`, if known.
         trigger: Option<String>,
+        /// The context's size before compacting, in tokens.
         pre_tokens: Option<u64>,
+        /// The context's size after compacting, in tokens.
         post_tokens: Option<u64>,
     },
     /// Where the session stands, at the start of each turn. `session_id` is
     /// what [`StartRequest::resume`] gets back.
     SessionInfo {
+        /// What to resume it by later.
         session_id: String,
+        /// The folder the session runs in.
         cwd: Option<String>,
+        /// The model it runs on (one of your values).
         model: Option<String>,
+        /// Its permission mode, if the agent has one.
         permission_mode: Option<PermissionMode>,
+        /// The skills the user can run as `/name`.
         skills: Vec<String>,
     },
+    /// The skills' names, when asked for again.
     Skills {
+        /// The names, without the `/`.
         names: Vec<String>,
     },
     /// An assistant message starts streaming.
     MessageStart {
+        /// Your id for the message; [`Event::Assistant`] repeats it.
         message_id: String,
     },
     /// A content block of it starts (`index` counts within the message).
     BlockStart {
+        /// Its position in the message, from 0.
         index: u64,
+        /// What it holds.
         kind: BlockKind,
     },
+    /// More of a streamed content block.
     BlockDelta {
+        /// The block's index, as in [`Event::BlockStart`].
         index: u64,
+        /// The new text.
         delta: Delta,
     },
+    /// A streamed content block is complete.
     BlockStop {
+        /// The block's index, as in [`Event::BlockStart`].
         index: u64,
     },
     /// The whole message, which replaces what streamed. Without streaming,
     /// send just this.
     Assistant {
+        /// Your id for the message (as in [`Event::MessageStart`]).
         message_id: String,
         /// Set when a subagent (that tool call) wrote it.
         parent_tool_use_id: Option<String>,
+        /// Its content.
         blocks: Vec<ContentBlock>,
+        /// How the request used the prompt cache, if known.
         cache: Option<CacheUsage>,
     },
     /// The agent read one of the user's messages: its text.
     UserEcho {
+        /// The message's text.
         text: String,
     },
+    /// Another session's message, which the agent took in on its own.
     PeerMessage(PeerMessage),
     /// Tool calls finished.
     ToolResults {
+        /// Set when a subagent (that tool call) made the calls.
         parent_tool_use_id: Option<String>,
+        /// One per finished call.
         results: Vec<ToolResult>,
     },
     /// Ask the user before a tool runs; answered with [`Command::Allow`] or
@@ -352,29 +417,39 @@ pub enum Event {
     PermissionRequest(PermissionRequest),
     /// Never mind that request (the turn was interrupted, say).
     PermissionWithdrawn {
+        /// The `request_id` of the [`Event::PermissionRequest`].
         request_id: String,
     },
+    /// The agent can't report context usage: the app goes without the meter.
     ContextUsageUnsupported,
     /// A command didn't work: which (its `type`), and why.
     CommandFailed {
+        /// The command's `type`, e.g. `set_model`.
         command: String,
+        /// Why, for the user.
         error: String,
     },
+    /// How full the context window is (answers [`Command::ContextUsage`]).
     ContextUsage(ContextUsage),
+    /// Work the agent runs beside the conversation (background commands,
+    /// subagents, …).
     Task(TaskEvent),
     /// The turn is over.
     Result(TurnResult),
     /// A line the agent wrote to stderr (shown if it exits unexpectedly).
     Stderr {
+        /// The line, without its newline.
         line: String,
     },
     /// The agent's process started: its id (for the task manager, and to
     /// tell which thread a peer message came from).
     ProcessStarted {
+        /// The process id.
         pid: i32,
     },
     /// The agent's process ended.
     Exited {
+        /// Its exit code; `None` if a signal ended it or it isn't known.
         code: Option<i32>,
     },
 }
@@ -475,8 +550,11 @@ impl Event {
 /// A slash command or skill the agent accepts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandInfo {
+    /// Its name, without the `/`.
     pub name: String,
+    /// What it does.
     pub description: String,
+    /// What arguments it takes, e.g. `<file>`; empty if none.
     pub argument_hint: String,
 }
 persist!(CommandInfo { name, description, argument_hint });
@@ -484,13 +562,18 @@ persist!(CommandInfo { name, description, argument_hint });
 /// What a streamed content block holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockKind {
+    /// Text.
     Text,
+    /// The agent's thinking.
     Thinking,
     /// A tool call, whose input streams as [`Delta::InputJson`].
     ToolUse {
+        /// Your id for the call; [`ToolResult::tool_use_id`] refers to it.
         id: String,
+        /// The tool's name.
         name: String,
     },
+    /// Anything else.
     Other,
 }
 
@@ -510,7 +593,9 @@ impl BlockKind {
 /// More of a streamed content block.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delta {
+    /// More text.
     Text(String),
+    /// More thinking.
     Thinking(String),
     /// More of a tool call's input, as JSON text.
     InputJson(String),
@@ -530,18 +615,25 @@ impl Delta {
 /// A content block of a whole assistant message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentBlock {
+    /// Text.
     Text {
+        /// The text, as Markdown.
         text: String,
     },
+    /// The agent's thinking.
     Thinking {
+        /// The thinking text.
         text: String,
     },
     /// A tool call. Show what it does with names the app knows where they
     /// fit (`Bash {command}`, `Read {file_path}`, `Edit`, `Write`,
     /// `WebSearch`, `mcp__<server>__<tool>`).
     ToolUse {
+        /// Your id for the call; [`ToolResult::tool_use_id`] refers to it.
         id: String,
+        /// The tool's name.
         name: String,
+        /// The tool's input (a JSON object).
         input: Value,
     },
 }
@@ -567,8 +659,11 @@ impl ContentBlock {
 /// How a tool call came out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolResult {
+    /// The call it's for ([`ContentBlock::ToolUse`]'s `id`).
     pub tool_use_id: String,
+    /// What the tool returned, as text.
     pub content: String,
+    /// The call failed.
     pub is_error: bool,
 }
 persist!(ToolResult { tool_use_id, content, is_error });
@@ -578,8 +673,11 @@ persist!(ToolResult { tool_use_id, content, is_error });
 pub struct PermissionRequest {
     /// Your id for the request; it comes back with the answer.
     pub request_id: String,
+    /// The tool's name.
     pub tool_name: String,
+    /// The tool's input (a JSON object).
     pub input: Value,
+    /// What the call does, in a line, if the agent says.
     pub description: Option<String>,
     /// The tool call it's about, if you reported one.
     pub tool_use_id: Option<String>,
@@ -591,14 +689,18 @@ persist!(PermissionRequest { request_id, tool_name, input, description, tool_use
 /// How a turn ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnResult {
+    /// The turn failed.
     pub is_error: bool,
     /// How it ended, e.g. `success`, `error_during_execution` (interrupted).
     pub subtype: String,
+    /// The agent's final text, or the error.
     pub result: Option<String>,
     /// What the agent has cost so far, in US dollars: a running total since
     /// its process started, not this turn's share.
     pub cost_usd: Option<f64>,
+    /// How long the turn took, in milliseconds.
     pub duration_ms: Option<u64>,
+    /// Tokens the turn generated.
     pub output_tokens: Option<u64>,
 }
 persist!(TurnResult { is_error, subtype, result, cost_usd, duration_ms, output_tokens });
@@ -606,10 +708,13 @@ persist!(TurnResult { is_error, subtype, result, cost_usd, duration_ms, output_t
 /// How full the context window is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextUsage {
+    /// Used, buffer and free slices, in the agent's order.
     pub categories: Vec<ContextCategory>,
     /// What's inside the messages: (label, tokens).
     pub message_parts: Vec<(String, u64)>,
+    /// Tokens in use.
     pub total_tokens: u64,
+    /// The window's size, in tokens.
     pub max_tokens: u64,
     /// Compaction starts at this many tokens (`None`: never on its own).
     pub auto_compact_at: Option<u64>,
@@ -619,19 +724,26 @@ persist!(ContextUsage { categories, message_parts, total_tokens, max_tokens, aut
 /// One slice of the context window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextCategory {
+    /// Stable id, e.g. `system_prompt`, `messages`, `free_space`.
     pub id: String,
+    /// What to call it, e.g. `Messages`.
     pub name: String,
+    /// Its size, in tokens.
     pub tokens: u64,
+    /// Used, buffer or free.
     pub kind: ContextKind,
 }
 persist!(ContextCategory { id, name, tokens, kind });
 
+/// What a [`ContextCategory`] is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContextKind {
+    /// Occupies the window (system prompt, tools, messages, …).
     #[default]
     Used,
     /// Kept free for compaction.
     Buffer,
+    /// Still free.
     Free,
 }
 persist_enum!(ContextKind { Used, Buffer, Free });
@@ -640,33 +752,55 @@ persist_enum!(ContextKind { Used, Buffer, Free });
 /// subagent, ….
 #[derive(Clone, Debug, PartialEq)]
 pub enum TaskEvent {
+    /// A task started.
     Started {
+        /// Your id for it; the other task events and [`Command::StopTask`] use it.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// What it does, in a line.
         description: String,
+        /// The agent's word for it, e.g. `local_bash`, `local_agent`.
         kind: String,
+        /// Started in the background (`false`: the turn waits for it).
         background: bool,
     },
     /// Every task running in the background now.
     Background {
+        /// The tasks.
         tasks: Vec<TaskBrief>,
     },
+    /// A task's status changed.
     Status {
+        /// The task's id.
         id: String,
+        /// The agent's word for its status, e.g. `killed`.
         status: String,
     },
+    /// A task ended.
     Ended {
+        /// The task's id.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// `completed`, `failed`, `stopped`, ….
         status: String,
+        /// A file holding its output, if there is one.
         output_file: Option<String>,
+        /// What it came to, in a line or two.
         summary: Option<String>,
     },
+    /// How far along a task is (subagents).
     Progress {
+        /// The task's id.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// Tokens it has used so far.
         tokens: Option<u64>,
+        /// Tool calls it has made so far.
         tool_uses: Option<u64>,
+        /// The tool it used last.
         last_tool: Option<String>,
     },
 }
@@ -716,8 +850,11 @@ impl TaskEvent {
 /// A task in the background ([`TaskEvent::Background`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskBrief {
+    /// Its id, as in [`TaskEvent::Started`].
     pub id: String,
+    /// The agent's word for it, e.g. `local_bash`.
     pub kind: String,
+    /// What it does, in a line.
     pub description: String,
 }
 persist!(TaskBrief { id, kind, description });
@@ -725,8 +862,11 @@ persist!(TaskBrief { id, kind, description });
 /// How a request used the prompt cache, in tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CacheUsage {
+    /// Read from the cache.
     pub read: u64,
+    /// Written with the 5-minute lifetime.
     pub written_5m: u64,
+    /// Written with the 1-hour lifetime.
     pub written_1h: u64,
 }
 persist!(CacheUsage { read, written_5m, written_1h });
@@ -734,9 +874,13 @@ persist!(CacheUsage { read, written_5m, written_1h });
 /// A message from another session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerMessage {
+    /// The sender's process id, when the agent checked it's a local session.
     pub pid: Option<i32>,
+    /// The sender's address, e.g. `uds:/tmp/cc-socks/<pid>.sock`.
     pub from: String,
+    /// The name the sender goes by, if it said.
     pub name: Option<String>,
+    /// The message.
     pub body: String,
     /// A subagent handing its report back: (task id, report).
     pub handback: Option<(String, String)>,

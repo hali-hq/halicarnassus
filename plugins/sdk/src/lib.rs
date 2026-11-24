@@ -87,7 +87,14 @@
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
-#[allow(clippy::all, dead_code, unused_imports, missing_docs, reason = "generated code")]
+#[allow(
+    clippy::all,
+    dead_code,
+    unused_imports,
+    missing_docs,
+    rustdoc::invalid_html_tags,
+    reason = "generated code"
+)]
 #[rustfmt::skip]
 #[path = "bindings.rs"]
 pub mod bindings;
@@ -95,11 +102,8 @@ pub mod bindings;
 #[doc(hidden)]
 pub mod rt;
 
-#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod agent;
-#[allow(missing_docs, reason = "not yet documented throughout")]
 mod el;
-#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod import;
 pub mod json;
 pub mod mention;
@@ -263,7 +267,7 @@ impl ManifestBuilder {
         self.0.description = description.into();
         self
     }
-    /// A panel other layouts can mount in a slot as "<plugin-id>/<name>".
+    /// A panel other layouts can mount in a slot as `"<plugin-id>/<name>"`.
     pub fn panel(mut self, name: &str, title: &str) -> Self {
         self.0.panels.push(SurfaceInfo {
             name: name.into(),
@@ -618,6 +622,22 @@ pub fn settings_heading(label: &str, highlighted: bool) -> El {
     text(label).text_xs().semibold().text_color(if highlighted { "accent" } else { "text-faint" })
 }
 
+/// A timer token no other plugin instance has used: `"<name>:<random hex>"`.
+///
+/// Timers outlive a reload, so a chain an earlier instance armed with a fixed
+/// token would fire into the new one and the chains would double up. Arm with
+/// a fresh token, keep it, and in `on_timer` act only on the one you kept:
+///
+/// ```ignore
+/// let token = timer_token("tick");
+/// host::set_timer(1000, &token);
+/// self.ticking = Some(token);
+/// ```
+pub fn timer_token(name: &str) -> String {
+    use std::hash::BuildHasher;
+    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
+}
+
 /// Whether any view on screen shows this reference (see [`host::views`]),
 /// e.g. to make a "toggle" command `open` or `close` it.
 pub fn shown(reference: &str) -> bool {
@@ -632,4 +652,16 @@ pub fn view_thread(view: &ViewInfo) -> Option<String> {
         .or_else(|| prop(view, "thread"))
         .filter(|t| !t.is_empty())
         .or_else(host::active_thread)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_tokens_differ_per_arm() {
+        let (a, b) = (timer_token("tick"), timer_token("tick"));
+        assert!(a.starts_with("tick:") && b.starts_with("tick:"));
+        assert_ne!(a, b);
+    }
 }
