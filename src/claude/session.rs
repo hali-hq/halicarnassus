@@ -908,9 +908,10 @@ mod writer_tests {
 
     #[test]
     fn a_failed_write_fails_the_next() {
-        let (reader, writer) = std::io::pipe().expect("a pipe");
-        drop(reader);
-        let stdin = StdinWriter::spawn(File::from(OwnedFd::from(writer)));
+        // Opened for reading, so every write fails (EBADF). Not a pipe whose
+        // reader we dropped: a test forking at the same moment holds a copy
+        // of that reader until its child execs, and the write would succeed.
+        let stdin = StdinWriter::spawn(File::open("/dev/null").expect("/dev/null"));
         stdin.write(b"lost\n".to_vec()).expect("queued before it's known");
         wait_until("it's idle", || stdin.idle());
         assert!(stdin.write(b"next\n".to_vec()).is_err());
