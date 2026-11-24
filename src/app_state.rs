@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -17,7 +17,8 @@ use crate::{
     agent::PermissionMode,
     git,
     import::{self, ImportOrigin},
-    store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch, SaveError},
+    plugins::{notifications, runtime::t},
+    store::{self, ArchivedEntry, Index, ProjectEntry, Retry, SaveBatch, SaveError},
     thread::{
         ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus,
     },
@@ -27,17 +28,51 @@ use crate::{
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// How long after a change it's saved (more changes in the meantime join it).
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
-/// How long after a failed save it's tried again.
+/// How long after a failed save it's first tried again; it doubles after
+/// each failure in a row, up to `SAVE_RETRY_MAX`.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+/// The notification saying saves fail, withdrawn once they work again.
+const SAVE_FAILED_KEY: &str = "store.save-failed";
 
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
     /// In the user's order: new threads go first (see [`AppState::move_thread`]).
     pub threads: Vec<Entity<Thread>>,
-    /// Ids of its threads whose files this build couldn't read (a newer
-    /// build's, say). Not shown, but kept in the index, after the others.
-    pub unreadable: Vec<String>,
+    /// Its threads whose files this build couldn't read (a newer build's,
+    /// say). Not shown, but kept in the index, in their places.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// A thread whose file couldn't be read, kept in its project's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub id: String,
+    /// The id after it in the list, to keep its place. `None`: it was last.
+    pub before: Option<String>,
+}
+
+/// Put the `unreadable` threads back among a project's `ids`, each before
+/// the thread it was before (if that's still there; otherwise last).
+fn place_unreadable(ids: &mut Vec<String>, unreadable: &[Unreadable]) {
+    // Where the ones placed last go: after the others, before the ones
+    // placed last already (placing goes last first).
+    let mut tail = ids.len();
+    // Last first, so one before another unreadable one finds it in place.
+    for thread in unreadable.iter().rev() {
+        let found =
+            thread.before.as_ref().and_then(|before| ids.iter().position(|id| id == before));
+        match found {
+            Some(at) => {
+                ids.insert(at, thread.id.clone());
+                if at < tail {
+                    tail += 1;
+                }
+            }
+            None => ids.insert(tail, thread.id.clone()),
+        }
+    }
 }
 
 /// Coarse notifications for plugins (`on-host-event`).
@@ -110,6 +145,12 @@ pub struct AppState {
     /// longer in a project, so the save wouldn't see them otherwise.
     archived_writes: Vec<(String, Vec<u8>)>,
     save_task: Option<Task<()>>,
+    /// Threads a save couldn't write (id, what it was to write), until
+    /// `retry_task` puts them back in line (see [`AppState::save_failed`]).
+    unsaved: Vec<(String, Vec<u8>)>,
+    retry_task: Option<Task<()>>,
+    /// Paces those retries while saves keep failing.
+    save_retry: Retry,
     /// Permission mode new threads start in: the last one the user picked
     /// (never Plan), defaulting to Auto.
     last_mode: PermissionMode,
@@ -145,6 +186,9 @@ impl AppState {
             deleted: Vec::new(),
             archived_writes: Vec::new(),
             save_task: None,
+            unsaved: Vec::new(),
+            retry_task: None,
+            save_retry: Retry::new(SAVE_RETRY, SAVE_RETRY_MAX),
             last_mode: PermissionMode::Auto,
             revs: HashMap::new(),
             next_rev: 1,
@@ -205,13 +249,14 @@ impl AppState {
             };
             let mut threads = Vec::new();
             let mut unreadable = Vec::new();
-            for id in &entry.threads {
+            for (ix, id) in entry.threads.iter().enumerate() {
                 let snapshot = match store::load_thread(id) {
                     Ok(Some(snapshot)) => snapshot,
                     Ok(None) => continue,
                     // Keep it listed, or the next save would drop it for good.
                     Err(_) => {
-                        unreadable.push(id.clone());
+                        let before = entry.threads.get(ix + 1).cloned();
+                        unreadable.push(Unreadable { id: id.clone(), before });
                         continue;
                     }
                 };
@@ -781,6 +826,8 @@ impl AppState {
         };
         self.detach_thread(id, cx);
         if let Some((bytes, entry)) = entry {
+            // Newer than any copy a failed save left to try again.
+            self.unsaved.retain(|(w, _)| w != id);
             self.archived_writes.push((id.to_owned(), bytes));
             self.archived.insert(0, entry);
         }
@@ -1058,15 +1105,11 @@ impl AppState {
     // ---- Persistence ---------------------------------------------------------
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.schedule_save_in(SAVE_DEBOUNCE, cx);
-    }
-
-    fn schedule_save_in(&mut self, delay: Duration, cx: &mut Context<Self>) {
         if self.save_task.is_some() {
             return;
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
                 // This drops (cancels) the task we're in once this returns,
                 // so the write gets a task of its own.
@@ -1077,10 +1120,11 @@ impl AppState {
                 }
                 cx.spawn(async move |this, cx| {
                     let written = cx.background_spawn(async move { batch.write() }).await;
-                    if let Err(err) = written {
-                        log!("[store] save failed, trying again soon: {err}");
-                        this.update(cx, |this, cx| this.save_again(err, cx)).ok();
-                    }
+                    this.update(cx, |this, cx| match written {
+                        Ok(()) => this.saved(cx),
+                        Err(err) => this.save_failed(err, cx),
+                    })
+                    .ok();
                 })
                 .detach();
             })
@@ -1088,11 +1132,81 @@ impl AppState {
         }));
     }
 
-    /// Queue what a save couldn't write for the next one, and schedule it.
-    /// A thread's dirty flag was cleared when its bytes were collected, so
-    /// without this its changes would wait for the next one.
-    fn save_again(&mut self, failed: SaveError, cx: &mut Context<Self>) {
+    /// A save went through. If saves had been failing: with nothing waiting
+    /// to be tried again, they work again; otherwise try those now.
+    fn saved(&mut self, cx: &mut Context<Self>) {
+        if !self.unsaved.is_empty() || self.retry_task.is_some() {
+            // Others went through, so whatever stopped those may be gone
+            // (space freed): try them now rather than at the end of a long
+            // wait, but no more often than a short one.
+            if self.save_retry.settled(Instant::now()) {
+                self.retry_task = None;
+                self.retry_unsaved(cx);
+            }
+            return;
+        }
+        if self.save_retry.succeeded() {
+            log!("[store] saving works again");
+            notifications::withdraw(notifications::HAL, SAVE_FAILED_KEY, cx);
+        }
+    }
+
+    /// Keep what a save couldn't write and try it again later, waiting
+    /// longer after each failure in a row (`save_retry`). A thread's dirty
+    /// flag was cleared when its bytes were collected, so without this its
+    /// changes would wait for its next change. The first failure is shown
+    /// to the user; after that only a new error is logged.
+    fn save_failed(&mut self, failed: SaveError, cx: &mut Context<Self>) {
+        let first = self.save_retry.failures() == 0;
+        let cause = failed.error.root_cause().to_string();
+        if self.save_retry.failed(&cause, Instant::now()) {
+            let wait = self.save_retry.delay().as_secs();
+            log!("[store] save failed, trying again in {wait} s: {failed}");
+        }
+        if first {
+            let spec = t::NotificationSpec {
+                key: SAVE_FAILED_KEY.to_owned(),
+                kind: "store.save-failed".to_owned(),
+                level: t::NotificationLevel::Error,
+                title: "Couldn't save threads".to_owned(),
+                body: Some(format!("{cause}. Trying again; changes are kept until then.")),
+                open: None,
+                actions: Vec::new(),
+                sticky: true,
+            };
+            notifications::notify(
+                notifications::next_id(),
+                notifications::HAL,
+                "Halicarnassus",
+                spec,
+                cx,
+            );
+        }
         for (id, bytes) in failed.threads {
+            match self.unsaved.iter_mut().find(|(w, _)| *w == id) {
+                Some(unsaved) => unsaved.1 = bytes,
+                None => self.unsaved.push((id, bytes)),
+            }
+        }
+        // The index needs no keeping: it's in every batch.
+        if self.retry_task.is_none() {
+            let wait = self.save_retry.delay();
+            self.retry_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| {
+                    this.retry_task = None;
+                    this.retry_unsaved(cx);
+                })
+                .ok();
+            }));
+        }
+    }
+
+    /// Put what failed to save back in line for the next save, and schedule
+    /// it: a live thread is encoded again (it may have changed since), an
+    /// archived one is written as it was.
+    fn retry_unsaved(&mut self, cx: &mut Context<Self>) {
+        for (id, bytes) in std::mem::take(&mut self.unsaved) {
             if let Some(thread) = self.thread(&id, cx) {
                 thread.update(cx, |t, _| t.mark_persist_dirty());
             } else if self.archived.iter().any(|a| a.id == id)
@@ -1102,8 +1216,7 @@ impl AppState {
             }
             // Otherwise it's been deleted since.
         }
-        // The index is in every batch.
-        self.schedule_save_in(SAVE_RETRY, cx);
+        self.schedule_save(cx);
     }
 
     /// Save everything now, synchronously, before a restart in place. Empty
@@ -1112,7 +1225,7 @@ impl AppState {
     pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.collect_save(true, keep, cx).write().map_err(|err| {
             let error = anyhow::anyhow!("{err}");
-            self.save_again(err, cx);
+            self.save_failed(err, cx);
             error
         })
     }
@@ -1155,7 +1268,7 @@ impl AppState {
                 orphans.extend(orphan);
             }
             batch.deleted.extend(orphans);
-            ids.extend(project.unreadable.iter().cloned());
+            place_unreadable(&mut ids, &project.unreadable);
             index.projects.push(ProjectEntry { path: project.path.clone(), threads: ids });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
@@ -1315,6 +1428,27 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_threads_keep_their_places() {
+        let placed = |ids: &[&str], unreadable: &[(&str, Option<&str>)]| {
+            let mut ids: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+            let unreadable: Vec<Unreadable> = unreadable
+                .iter()
+                .map(|&(id, before)| Unreadable { id: id.into(), before: before.map(Into::into) })
+                .collect();
+            place_unreadable(&mut ids, &unreadable);
+            ids
+        };
+        // Index: u1 a u2 u3 b u4.
+        let unreadable = [("u1", Some("a")), ("u2", Some("u3")), ("u3", Some("b")), ("u4", None)];
+        assert_eq!(placed(&["a", "b"], &unreadable), ["u1", "a", "u2", "u3", "b", "u4"]);
+        // A new thread first, the others moved around.
+        assert_eq!(placed(&["n", "b", "a"], &unreadable), ["n", "u2", "u3", "b", "u1", "a", "u4"]);
+        // The ones they were before are gone: last, in their order.
+        assert_eq!(placed(&["c"], &unreadable), ["c", "u1", "u2", "u3", "u4"]);
+        assert_eq!(placed(&[], &[("u1", Some("x")), ("u2", Some("y"))]), ["u1", "u2"]);
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")

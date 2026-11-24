@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
-use crate::store;
+use crate::store::{self, SetAside};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct UiConfig {
@@ -45,10 +45,10 @@ fn path() -> std::path::PathBuf {
     store::data_dir().join("ui.json")
 }
 
-/// The saved config. One that won't parse is moved aside (`store::load_json`),
-/// so saving the defaults doesn't overwrite the user's grants and keys.
+/// The saved config. One that won't parse is copied aside (`store::load_json`),
+/// so saving a change over it doesn't lose the user's grants and keys.
 pub fn load() -> UiConfig {
-    store::load_json(&path()).unwrap_or_default()
+    store::load_json(&path(), SetAside::Copy).unwrap_or_default()
 }
 
 /// Change the config and save it. A failed save is logged; the change
@@ -63,17 +63,14 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
 }
 
 /// Per-plugin key-value storage (`kv-get`/`kv-set`). A file that won't parse
-/// is moved aside, as for `load`.
+/// is copied aside, as for `load`.
 pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
-    store::load_json(&kv_path(plugin_key)).unwrap_or_default()
+    store::load_json(&kv_path(plugin_key), SetAside::Copy).unwrap_or_default()
 }
 
-/// Save a plugin's storage. Failures are logged, and returned so the caller
-/// can try again later.
+/// Save a plugin's storage (see `HostState::save_kv`, which retries).
 pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    save_json(&kv_path(plugin_id), kv).inspect_err(|err| {
-        log!("[config] couldn't save {plugin_id}'s storage: {err:#}");
-    })
+    save_json(&kv_path(plugin_id), kv)
 }
 
 fn save_json(path: &std::path::Path, value: &impl Serialize) -> anyhow::Result<()> {

@@ -9,6 +9,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::SetAside;
+
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
     /// The Claude config folder (see `claude::config_dir`). `None`: the default.
@@ -65,8 +67,11 @@ fn path() -> PathBuf {
 
 fn settings() -> &'static Mutex<Settings> {
     static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
-    // A file that won't parse is moved aside, not saved over (`load_json`).
-    SETTINGS.get_or_init(|| Mutex::new(crate::store::load_json(&path()).unwrap_or_default()))
+    // A file that won't parse is copied aside before a change is saved over
+    // it (`load_json`).
+    SETTINGS.get_or_init(|| {
+        Mutex::new(crate::store::load_json(&path(), SetAside::Copy).unwrap_or_default())
+    })
 }
 
 /// Read a setting.

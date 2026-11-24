@@ -921,6 +921,10 @@ fn swap_in(
         }
         old.call(cx, |p, s| p.call_save_state(s)).ok().flatten()
     });
+    // The new build reads the running one's storage from disk below.
+    if let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {
+        old.state().save_kv(true);
+    }
     let rt = match runtime::runtime() {
         Ok(rt) => rt,
         Err(err) => return set_error(key, origin, Some(format!("{err:#}")), cx),

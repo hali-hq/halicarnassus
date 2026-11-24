@@ -12,6 +12,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -193,9 +194,9 @@ pub struct ThreadSnapshotRef<'a> {
 }
 
 /// The index. A missing one is empty; one that won't parse is moved aside
-/// (see [`load_json`]) so the next save doesn't overwrite it.
+/// (see [`load_json`]): every save rewrites it, so it wouldn't last long.
 pub fn load_index() -> Index {
-    load_json(&data_dir().join("index.json")).unwrap_or_default()
+    load_json(&data_dir().join("index.json"), SetAside::Move).unwrap_or_default()
 }
 
 /// A thread's saved state. `Ok(None)`: it has no file. `Err`: the file is
@@ -216,30 +217,58 @@ pub fn load_thread(id: &str) -> Result<Option<ThreadSnapshot>, String> {
     })
 }
 
+/// How [`load_json`] keeps a file that won't load from the save that would
+/// replace it with the defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetAside {
+    /// Rename it: for a file that's saved over soon anyway.
+    Move,
+    /// Copy it, leaving it where a build that can read it (a newer one)
+    /// still finds it, until a change is saved over it. No new copy if one
+    /// with the same bytes is kept already, so each launch doesn't add one.
+    Copy,
+}
+
 /// Read a JSON file. `None` if it's missing, can't be read or won't parse
-/// (the last two logged). One that can't be read or won't parse is moved
+/// (the last two logged). One that can't be read or won't parse is set
 /// aside first (see [`set_aside`]), so saving the defaults the caller falls
-/// back to doesn't overwrite what was in it.
-pub fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let err = match std::fs::read(path) {
+/// back to doesn't lose what was in it.
+pub fn load_json<T: DeserializeOwned>(path: &Path, how: SetAside) -> Option<T> {
+    let (err, bytes) = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(value) => return Some(value),
-            Err(err) => format!("couldn't parse {}: {err}", path.display()),
+            Err(err) => (format!("couldn't parse {}: {err}", path.display()), Some(bytes)),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => format!("couldn't read {}: {err}", path.display()),
+        Err(err) => (format!("couldn't read {}: {err}", path.display()), None),
     };
-    match set_aside(path) {
-        Ok(kept) => log!("[store] {err}; moved it to {} and started afresh", kept.display()),
-        Err(move_err) => log!("[store] {err}; couldn't move it aside either: {move_err}"),
+    let verb = match how {
+        SetAside::Move => "moved",
+        SetAside::Copy => "copied",
+    };
+    match set_aside(path, how, bytes.as_deref()) {
+        Ok(Some(kept)) => log!("[store] {err}; {verb} it to {} and started afresh", kept.display()),
+        Ok(None) => log!("[store] {err}; started afresh (a copy of it is kept already)"),
+        Err(aside_err) => log!("[store] {err}; couldn't set it aside either: {aside_err}"),
     }
     None
 }
 
-/// Rename `path` to `<name>.corrupt-<unix time>` beside it (with `-2`, `-3`, …
-/// if that's taken), to keep a file that won't load. Returns where it went.
-pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+/// Keep `path` as `<name>.corrupt-<unix time>` beside it (with `-2`, `-3`, …
+/// if that's taken). Returns where, or `None` if it's [`SetAside::Copy`] and
+/// a copy of `bytes` (what's in it, if it could be read) is kept already.
+pub fn set_aside(
+    path: &Path,
+    how: SetAside,
+    bytes: Option<&[u8]>,
+) -> std::io::Result<Option<PathBuf>> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if how == SetAside::Copy
+        && let Some(bytes) = bytes
+        && kept_already(path, &name, bytes)
+    {
+        return Ok(None);
+    }
     let stem = format!("{name}.corrupt-{}", now_unix());
     let mut kept = path.with_file_name(&stem);
     let mut n = 1;
@@ -247,8 +276,23 @@ pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
         n += 1;
         kept = path.with_file_name(format!("{stem}-{n}"));
     }
-    std::fs::rename(path, &kept)?;
-    Ok(kept)
+    match how {
+        SetAside::Move => std::fs::rename(path, &kept)?,
+        SetAside::Copy => _ = std::fs::copy(path, &kept)?,
+    }
+    Ok(Some(kept))
+}
+
+/// Whether a `<name>.corrupt-…` beside `path` holds `bytes`.
+fn kept_already(path: &Path, name: &str, bytes: &[u8]) -> bool {
+    let prefix = format!("{name}.corrupt-");
+    let Some(Ok(entries)) = path.parent().map(std::fs::read_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with(&prefix)
+            && std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes)
+    })
 }
 
 /// For `#[serde(default, deserialize_with = "…")]` on an `Option` field: a
@@ -397,6 +441,74 @@ impl SaveBatch {
     }
 }
 
+/// Pacing for a save that keeps failing (a full disk, a folder made
+/// read-only): when to try again, waiting twice as long after each failure
+/// in a row up to a cap, and which failures are worth a log line.
+#[derive(Debug)]
+pub struct Retry {
+    first: Duration,
+    max: Duration,
+    /// Failures in a row.
+    failures: u32,
+    /// When the last one was.
+    last: Option<Instant>,
+    /// Not before then.
+    next: Option<Instant>,
+    /// The last failure's error, to log only a new one.
+    error: Option<String>,
+}
+
+impl Retry {
+    /// Wait `first` after the first failure, doubling up to `max`.
+    pub const fn new(first: Duration, max: Duration) -> Self {
+        Retry { first, max, failures: 0, last: None, next: None, error: None }
+    }
+
+    /// Whether the last failure was at least `first` ago (or there's none):
+    /// a hint that went right elsewhere may be worth trying sooner.
+    pub fn settled(&self, now: Instant) -> bool {
+        self.last.is_none_or(|last| now.saturating_duration_since(last) >= self.first)
+    }
+
+    /// Whether it's time to try (always, unless the last try failed).
+    pub fn due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+
+    /// How long to wait after the failures so far.
+    pub fn delay(&self) -> Duration {
+        let doublings = self.failures.saturating_sub(1).min(20);
+        self.first.saturating_mul(1 << doublings).min(self.max)
+    }
+
+    /// Failures in a row so far.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Note a failure (`error`: what went wrong, without what differs from
+    /// file to file). Whether it's news worth logging: the first failure,
+    /// or a different error from the last one.
+    pub fn failed(&mut self, error: &str, now: Instant) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.last = Some(now);
+        self.next = Some(now + self.delay());
+        let news = self.error.as_deref() != Some(error);
+        if news {
+            self.error = Some(error.to_owned());
+        }
+        news
+    }
+
+    /// Note a success. Whether it had been failing.
+    pub fn succeeded(&mut self) -> bool {
+        self.last = None;
+        self.next = None;
+        self.error = None;
+        std::mem::take(&mut self.failures) > 0
+    }
+}
+
 /// Write a file whole or not at all: it's written beside `path` under a name
 /// of its own, then renamed over it, so a crash mid-write leaves the old one
 /// and two writers can't mix their bytes.
@@ -438,23 +550,72 @@ mod tests {
         names
     }
 
+    type Map = BTreeMap<String, u32>;
+
     #[test]
     fn a_file_that_wont_parse_is_moved_aside() {
         let dir = temp_dir();
-        let path = dir.join("settings.json");
-        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        let path = dir.join("index.json");
+        assert_eq!(load_json::<Map>(&path, SetAside::Move), None);
         std::fs::write(&path, r#"{"a": 1}"#).unwrap();
-        assert_eq!(load_json(&path), Some(BTreeMap::from([("a".to_owned(), 1)])));
+        assert_eq!(load_json(&path, SetAside::Move), Some(Map::from([("a".to_owned(), 1)])));
         std::fs::write(&path, "{\"a\": ").unwrap();
-        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        assert_eq!(load_json::<Map>(&path, SetAside::Move), None);
         let names = files(&dir);
         assert_eq!(names.len(), 1);
-        assert!(names[0].starts_with("settings.json.corrupt-"), "{names:?}");
+        assert!(names[0].starts_with("index.json.corrupt-"), "{names:?}");
         // Twice in a second doesn't overwrite the first one kept.
         std::fs::write(&path, "nope").unwrap();
-        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        assert_eq!(load_json::<Map>(&path, SetAside::Move), None);
         assert_eq!(files(&dir).len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_wont_parse_is_copied_aside_once() {
+        let dir = temp_dir();
+        let path = dir.join("ui.json");
+        std::fs::write(&path, "{\"a\": ").unwrap();
+        assert_eq!(load_json::<Map>(&path, SetAside::Copy), None);
+        // Left in place, for a build that can read it.
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\": ");
+        let names = files(&dir);
+        assert_eq!(names.len(), 2);
+        assert!(names[1].starts_with("ui.json.corrupt-"), "{names:?}");
+        // The next launch doesn't copy it again; something else would be.
+        assert_eq!(load_json::<Map>(&path, SetAside::Copy), None);
+        assert_eq!(files(&dir).len(), 2);
+        std::fs::write(&path, "nope").unwrap();
+        assert_eq!(load_json::<Map>(&path, SetAside::Copy), None);
+        assert_eq!(files(&dir).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retries_back_off_and_log_only_news() {
+        let first = Duration::from_secs(5);
+        let mut retry = Retry::new(first, Duration::from_secs(60));
+        let now = Instant::now();
+        assert!(retry.due(now) && retry.settled(now));
+        assert!(retry.failed("disk full", now));
+        assert!(!retry.due(now + Duration::from_secs(4)));
+        assert!(!retry.settled(now + Duration::from_secs(4)));
+        assert!(retry.due(now + first) && retry.settled(now + first));
+        assert!(!retry.failed("disk full", now));
+        assert_eq!(retry.delay(), Duration::from_secs(10));
+        assert!(retry.failed("permission denied", now));
+        assert_eq!(retry.delay(), Duration::from_secs(20));
+        for _ in 0..100 {
+            retry.failed("permission denied", now);
+        }
+        assert_eq!(retry.delay(), Duration::from_secs(60));
+        assert_eq!(retry.failures(), 103);
+        assert!(retry.succeeded());
+        assert!(!retry.succeeded());
+        assert!(retry.due(now));
+        assert_eq!(retry.delay(), first);
+        // After a success the same error is news again.
+        assert!(retry.failed("permission denied", now));
     }
 
     #[test]
