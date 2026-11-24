@@ -540,7 +540,11 @@ impl Conversation {
             .collect();
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
-        div().size_full().child(list(transcript_list(thread), keys, true))
+        div()
+            .size_full()
+            .relative()
+            .child(list(transcript_list(thread), keys, true))
+            .child(top_fade())
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
@@ -2680,6 +2684,29 @@ impl Conversation {
         host::scroll_to_child(&transcript_list(thread), row);
         Ok(format!("Scrolled to item {item}."))
     }
+}
+
+/// How tall the fade at the transcript's top is (px), and in how many bands.
+const TOP_FADE_H: f32 = 18.;
+const TOP_FADE_STEPS: u16 = 9;
+
+/// The transcript's top edge fades into the pane, so text scrolls away
+/// under the header instead of being cut off by a hard line. The contract
+/// has no gradients, so it's thin bands of the pane's color, each fainter
+/// than the one above. Nothing animates: it's a few quads, drawn only when
+/// the transcript is. It takes no events, so clicks, selection and the
+/// wheel reach the transcript under it.
+fn top_fade() -> El {
+    let band = TOP_FADE_H / f32::from(TOP_FADE_STEPS);
+    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).flex_col().children(
+        (0..TOP_FADE_STEPS).map(|step| {
+            // Opaque at the header and easing out, so the last bands are
+            // barely there.
+            let t = (f32::from(step) + 0.5) / f32::from(TOP_FADE_STEPS);
+            let opacity = (1. - t) * (1. - t);
+            div().h(band).flex_none().bg(faded("app-bg", opacity))
+        }),
+    )
 }
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the
