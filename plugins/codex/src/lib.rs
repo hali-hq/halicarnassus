@@ -82,6 +82,9 @@ struct Sess {
     pending: BTreeMap<String, String>,
     /// Input for a turn that couldn't start yet (no thread, or one starting).
     queued: Vec<Value>,
+    /// Stop was asked for while `turn/start` hadn't answered: interrupt the
+    /// turn as soon as it has an id.
+    interrupt: bool,
     /// Input of `turn/steer` requests in flight, by id: if the turn ended
     /// meanwhile, it starts a new one instead.
     steering: BTreeMap<String, Value>,
@@ -106,12 +109,52 @@ persist!(Sess {
     effort,
     pending,
     queued,
+    interrupt,
     steering,
     approvals,
     last_tool,
     tools,
     usage
 });
+
+/// What Stop does, given where the session's turn is.
+#[derive(Debug, PartialEq)]
+enum StopPlan {
+    /// A turn with an id is running: `turn/interrupt` it.
+    Interrupt,
+    /// `turn/start` hasn't answered: interrupt the turn once it has an id.
+    WhenStarted,
+    /// No turn yet, but input waits for the thread: drop it and end the turn.
+    DropQueued,
+    /// Nothing is running.
+    Nothing,
+}
+
+impl Sess {
+    /// A `thread/start`, `resume` or `fork` is waiting for its answer.
+    fn starting_thread(&self) -> bool {
+        self.pending.values().any(|p| p == "thread")
+    }
+
+    fn stop_plan(&self) -> StopPlan {
+        match self.turn.as_deref() {
+            Some("") => StopPlan::WhenStarted,
+            Some(_) if self.thread.is_some() => StopPlan::Interrupt,
+            _ if !self.queued.is_empty() => StopPlan::DropQueued,
+            _ => StopPlan::Nothing,
+        }
+    }
+}
+
+/// The end of a turn Stop dropped before it started, as Codex reports one it
+/// interrupted.
+fn interrupted() -> Event {
+    Event::Result(agent::TurnResult {
+        is_error: true,
+        subtype: "error_during_execution".into(),
+        ..Default::default()
+    })
+}
 
 #[derive(Default)]
 struct Codex {
@@ -251,6 +294,10 @@ impl Codex {
     fn send(&mut self, id: &str, input: Value) -> Result<(), String> {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         let Some(thread) = sess.thread.clone() else {
+            // Starting or resuming the thread failed: nothing would run it.
+            if !sess.starting_thread() {
+                return Err("Codex has no thread to run this in: starting it failed.".into());
+            }
             sess.queued.push(input);
             return Ok(());
         };
@@ -314,14 +361,18 @@ impl Codex {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         match command {
             Command::Send { content } => return self.send(id, rpc::input(&content)),
-            Command::Interrupt => {
-                if let (Some(thread), Some(turn)) =
-                    (sess.thread.clone(), sess.turn.clone().filter(|t| !t.is_empty()))
-                {
-                    let params = object([("threadId", string(&thread)), ("turnId", string(&turn))]);
-                    self.request(id, "interrupt", "turn/interrupt", params)?;
+            Command::Interrupt => match sess.stop_plan() {
+                StopPlan::Interrupt => self.interrupt(id)?,
+                StopPlan::WhenStarted => {
+                    sess.interrupt = true;
+                    sess.queued.clear();
                 }
-            }
+                StopPlan::DropQueued => {
+                    sess.queued.clear();
+                    emit(id, &[interrupted()]);
+                }
+                StopPlan::Nothing => {}
+            },
             // Applied to the next turn.
             Command::SetModel { model } => sess.model = Some(model),
             Command::SetEffort { effort } => sess.effort = effort,
@@ -364,6 +415,29 @@ impl Codex {
         }
         self.save();
         Ok(())
+    }
+
+    /// Interrupt the running turn (it has an id).
+    fn interrupt(&mut self, id: &str) -> Result<(), String> {
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
+        sess.interrupt = false;
+        let (Some(thread), Some(turn)) = (sess.thread.clone(), sess.turn.clone()) else {
+            return Ok(());
+        };
+        let params = object([("threadId", string(&thread)), ("turnId", string(&turn))]);
+        self.request(id, "interrupt", "turn/interrupt", params)?;
+        Ok(())
+    }
+
+    /// The turn has its id now: interrupt it if Stop came while it started.
+    fn interrupt_if_asked(&mut self, id: &str) {
+        let asked = self
+            .sessions
+            .get(id)
+            .is_some_and(|s| s.interrupt && s.turn.as_deref().is_some_and(|t| !t.is_empty()));
+        if asked && let Err(err) = self.interrupt(id) {
+            emit(id, &[Event::CommandFailed { command: "interrupt".into(), error: err }]);
+        }
     }
 
     fn stop(&mut self, id: &str) {
@@ -427,18 +501,28 @@ impl Codex {
         if let Some(error) = message.get("error") {
             let error = str_field(error, "message").unwrap_or_else(|| error.to_string());
             return match purpose.as_str() {
-                // The turn ended before the message joined it: start one.
+                // The message didn't join the turn: it starts the next one,
+                // now if the turn has ended, or when it does
+                // (`turn/completed` flushes the queue).
                 "steer" => {
                     if let Some(input) = steered {
-                        sess.turn = None;
                         sess.queued.push(input);
-                        self.flush(id);
+                        if sess.turn.is_none() {
+                            self.flush(id);
+                        } else {
+                            host::log(&format!("[codex] steer: {error}; waiting for the turn"));
+                        }
                     }
                     Vec::new()
                 }
                 // Nothing will run: end the turn the thread is waiting on.
                 "thread" | "turn" => {
                     sess.turn = None;
+                    sess.interrupt = false;
+                    // Without a thread nothing would ever run them.
+                    if purpose == "thread" {
+                        sess.queued.clear();
+                    }
                     vec![
                         Event::CommandFailed { command: purpose, error: error.clone() },
                         Event::Result(agent::TurnResult {
@@ -475,6 +559,7 @@ impl Codex {
                         sess.turn = Some(turn);
                     }
                 }
+                self.interrupt_if_asked(id);
                 self.flush(id);
                 Vec::new()
             }
@@ -527,10 +612,12 @@ impl Codex {
         match method {
             "turn/started" => {
                 sess.turn = params.get("turn").and_then(|t| str_field(t, "id"));
+                self.interrupt_if_asked(id);
                 self.flush(id);
             }
             "turn/completed" => {
                 sess.turn = None;
+                sess.interrupt = false;
                 sess.tools.clear();
                 let events = rpc::events(method, params);
                 // Messages that waited for the turn to end (a steer too late).
@@ -863,3 +950,51 @@ fn note(body: &str) -> El {
 }
 
 export_plugin!(Codex);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sess(thread: Option<&str>, turn: Option<&str>, queued: usize) -> Sess {
+        Sess {
+            thread: thread.map(str::to_owned),
+            turn: turn.map(str::to_owned),
+            queued: vec![Value::Array(Vec::new()); queued],
+            ..Sess::default()
+        }
+    }
+
+    #[test]
+    fn stop_interrupts_a_running_turn() {
+        assert_eq!(sess(Some("t"), Some("u"), 0).stop_plan(), StopPlan::Interrupt);
+    }
+
+    #[test]
+    fn stop_waits_for_a_starting_turn() {
+        assert_eq!(sess(Some("t"), Some(""), 0).stop_plan(), StopPlan::WhenStarted);
+        assert_eq!(sess(Some("t"), Some(""), 2).stop_plan(), StopPlan::WhenStarted);
+    }
+
+    #[test]
+    fn stop_drops_input_waiting_for_the_thread() {
+        assert_eq!(sess(None, None, 1).stop_plan(), StopPlan::DropQueued);
+        assert_eq!(sess(None, None, 0).stop_plan(), StopPlan::Nothing);
+        assert_eq!(sess(Some("t"), None, 0).stop_plan(), StopPlan::Nothing);
+    }
+
+    #[test]
+    fn a_thread_request_in_flight_counts_as_starting() {
+        let mut s = sess(None, None, 0);
+        assert!(!s.starting_thread());
+        s.pending.insert("2".into(), "thread".into());
+        assert!(s.starting_thread());
+    }
+
+    #[test]
+    fn sessions_saved_before_the_interrupt_flag_load() {
+        let old = Value::parse(r#"{"offset":3,"thread":"t","queued":[]}"#).unwrap();
+        let sess = <Sess as json::Persist>::from_json(&old).unwrap();
+        assert!(!sess.interrupt);
+        assert_eq!(sess.thread.as_deref(), Some("t"));
+    }
+}
