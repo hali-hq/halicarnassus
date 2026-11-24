@@ -153,6 +153,8 @@ impl Plugin for UsagePlugin {
                 Ok(format!("Fixture {}.", if on { "on" } else { "off" }))
             }
             ("fixture", _) => Err("Usage: fixture on|off".into()),
+            ("turns", [thread]) => Ok(self.turns_report(thread)),
+            ("turns", _) => Err("Usage: turns <thread>".into()),
             _ => Err(format!("This plugin has no method \"{method}\".")),
         }
     }
@@ -289,8 +291,13 @@ impl UsagePlugin {
             match data.seen.get(&key.id) {
                 Some(Seen::User(user)) => {
                     let mut user = user.clone();
+                    // A `/compact` the app ran says how the context changed;
+                    // a message that merely says "/compact" doesn't.
                     if user.text.trim_start().starts_with("/compact") {
-                        user.compact = Some(compact_meta(thread, key.id));
+                        let (before, after) = compact_meta(thread, key.id);
+                        if before.is_some() || after.is_some() {
+                            user.compact = Some((before, after));
+                        }
                     }
                     users.push(user);
                 }
@@ -315,6 +322,37 @@ impl UsagePlugin {
         data.usage = model::build(&input);
         data.axis = (!data.usage.is_empty()).then(|| Axis::new(&data.usage, GAP_PX));
         data
+    }
+
+    /// `turns <thread>`: each turn's figures, against what its `turn-end`
+    /// says it cost.
+    fn turns_report(&mut self, thread: &str) -> String {
+        let usage = &self.data(thread).usage;
+        let cost = |c: Option<f64>| c.map_or_else(|| "—".to_owned(), format_cost);
+        let mut out = vec![format!(
+            "{} turns · cost {} (main {}, subagents {}) · saved {}",
+            usage.turns.len(),
+            cost(usage.cost()),
+            cost(usage.main.cost),
+            cost(usage.sub.cost),
+            cost(usage.saved()),
+        )];
+        for (i, t) in usage.turns.iter().enumerate() {
+            let main = t.main_requests().count();
+            out.push(format!(
+                "{:>3}  item {:<6} turn-end {:<9} counted {:<9} main {:<9} subagents {:<9} \
+                 requests {main}+{} models {}",
+                i + 1,
+                t.item.map_or_else(|| "running".to_owned(), |i| i.to_string()),
+                cost(t.reported),
+                cost(t.cost()),
+                cost(t.main.cost),
+                cost(t.sub.cost),
+                t.requests.len() - main,
+                t.models.join(","),
+            ));
+        }
+        out.join("\n")
     }
 
     /// The summary in the drawer's Session section.

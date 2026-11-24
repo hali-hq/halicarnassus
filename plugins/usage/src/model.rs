@@ -228,6 +228,8 @@ pub struct Turn {
     pub models: Vec<String>,
     /// Recorded usage (requests or per-model figures), not just a cost.
     pub recorded: bool,
+    /// What its `turn-end` item says it cost.
+    pub reported: Option<f64>,
 }
 
 impl Turn {
@@ -490,14 +492,9 @@ fn make_turn(
         split.saved = add_opt(split.saved, r.saved());
     }
     let recorded = !requests.is_empty() || !models.is_empty();
-    let sub = if models.is_empty() {
-        if requests.is_empty() {
-            // Only a `turn-end` cost: all of it is the turn's, no split known.
-            main.cost = cost;
-        }
-        sub_reqs
-    } else {
-        // The models' figures include subagents: they get the rest.
+    let has_sub = requests.iter().any(|r| !r.is_main());
+    let mut sub = if has_sub { sub_reqs } else { Split::default() };
+    if !models.is_empty() {
         let saved_total: Option<f64> = models
             .iter()
             .map(|m| price(&m.model).map(|p| p * m.tokens.saved_weight()))
@@ -506,29 +503,36 @@ fn make_turn(
                 _ => None,
             })
             .flatten();
-        Split {
+        // The models' figures include subagents and work no request was
+        // recorded for (a compaction): what the main requests don't account for.
+        let rest = Split {
             tokens: model_tokens.minus(&main.tokens),
             cost: cost.map(|c| (c - main.cost.unwrap_or(0.)).max(0.)),
             saved: saved_total.map(|s| s - main.saved.unwrap_or(0.)),
+        };
+        if has_sub {
+            sub = rest;
+        } else {
+            main.add(&rest);
         }
-    };
+    } else if requests.is_empty() {
+        // Only a `turn-end` cost: all of it is the turn's, no split known.
+        main.cost = cost;
+    }
+    // The `turn-end` cost is what was billed: what it says beyond the
+    // models' figures is the main agent's too.
+    if let (Some(billed), Some(counted)) = (end.and_then(|e| e.cost), add_opt(main.cost, sub.cost))
+        && billed > counted + 1e-9
+    {
+        main.cost = Some(main.cost.unwrap_or(0.) + billed - counted);
+    }
     let sub = Split {
         cost: sub.cost.filter(|c| *c > 1e-9 || !sub.tokens.is_empty()),
         saved: sub.saved.filter(|_| !sub.tokens.is_empty()),
         ..sub
     };
 
-    let after = prev_end.unwrap_or(0);
-    let first = requests.first().map(|r| r.at_ms);
-    let until = first.unwrap_or(end_ms);
-    let user = users.iter().rev().find(|u| u.at_ms > after && u.at_ms <= until);
-    // Where it starts: its message, else its first request, else just
-    // before it ended.
-    let start_ms = user
-        .map(|u| u.at_ms)
-        .or(first)
-        .unwrap_or_else(|| prev_end.map_or(end_ms.saturating_sub(1000), |p| p.max(end_ms - 1000)))
-        .min(end_ms);
+    let (user, start_ms) = turn_start(&requests, end_ms, prev_end, users);
     let mut names: Vec<String> = models.iter().map(|m| m.model.clone()).collect();
     if names.is_empty() {
         for r in &requests {
@@ -547,7 +551,28 @@ fn make_turn(
         sub,
         models: names,
         recorded,
+        reported: end.and_then(|e| e.cost),
     }
+}
+
+/// The user message that started a turn, and where the turn starts: that
+/// message, else its first request, else just before it ended.
+fn turn_start<'a>(
+    requests: &[Request],
+    end_ms: u64,
+    prev_end: Option<u64>,
+    users: &'a [UserIn],
+) -> (Option<&'a UserIn>, u64) {
+    let after = prev_end.unwrap_or(0);
+    let first = requests.first().map(|r| r.at_ms);
+    let until = first.unwrap_or(end_ms);
+    let user = users.iter().rev().find(|u| u.at_ms > after && u.at_ms <= until);
+    let start_ms = user
+        .map(|u| u.at_ms)
+        .or(first)
+        .unwrap_or_else(|| prev_end.map_or(end_ms.saturating_sub(1000), |p| p.max(end_ms - 1000)))
+        .min(end_ms);
+    (user, start_ms)
 }
 
 /// Long stretches with nothing happening.
@@ -826,6 +851,46 @@ mod tests {
         assert!(close(turn.sub.cost.unwrap(), 0.2));
         assert_eq!(turn.sub.tokens.input, 200);
         assert!(close(usage.cost().unwrap(), 0.8));
+    }
+
+    #[test]
+    fn what_no_request_accounts_for_is_the_main_agents() {
+        let main = tokens(100, 0, 0, 0, 100); // weight 600
+        let compact = tokens(1000, 0, 0, 0, 0);
+        let mut both = main;
+        both.add(&compact);
+        let input = Input {
+            requests: vec![req(1000, main)],
+            turns: vec![
+                // A request plus a compaction no request was recorded for,
+                // and a turn-end that billed more than the models say.
+                TurnIn {
+                    item: 3,
+                    at_ms: Some(2000),
+                    cost: Some(2.0),
+                    models: vec![ModelIn { model: "opus".into(), tokens: both, cost: Some(1.6) }],
+                },
+                // A `/compact`: no requests at all.
+                TurnIn {
+                    item: 5,
+                    at_ms: Some(3000),
+                    cost: Some(0.5),
+                    models: vec![ModelIn {
+                        model: "opus".into(),
+                        tokens: compact,
+                        cost: Some(0.5),
+                    }],
+                },
+            ],
+            users: vec![],
+        };
+        let usage = build(&input);
+        assert!(close(usage.turns[0].main.cost.unwrap(), 2.0));
+        assert_eq!(usage.turns[0].sub.cost, None);
+        assert_eq!(usage.turns[0].main.tokens, both);
+        assert!(close(usage.turns[1].main.cost.unwrap(), 0.5));
+        assert_eq!(usage.sub.cost, None);
+        assert!(close(usage.cost().unwrap(), 2.5));
     }
 
     #[test]
