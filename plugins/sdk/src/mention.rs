@@ -6,6 +6,8 @@
 
 use std::{fmt::Write as _, ops::Range};
 
+use crate::ThreadSummary;
+
 /// Prefix of a thread mention: `@thread:<slug>`.
 pub const THREAD_PREFIX: &str = "@thread:";
 
@@ -23,6 +25,7 @@ pub enum MentionKind<'a> {
 pub struct Mention<'a> {
     /// Byte range of the whole mention, `@` and any quotes included.
     pub range: Range<usize>,
+    /// What it mentions.
     pub kind: MentionKind<'a>,
 }
 
@@ -87,16 +90,20 @@ pub fn tagged(path: &str) -> Option<(&str, &str)> {
 /// isn't loaded yet or no longer offers them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SentMention {
-    /// The mention's kind and token: `@<kind>:<token>`.
+    /// The mention's kind: `@<kind>:<token>`.
     pub kind: String,
+    /// The mention's token: `@<kind>:<token>`.
     pub token: String,
     /// The plugin offering it, by id.
     pub plugin: String,
     /// The plugin's `open-method` when it was sent. Empty: none (or a block
     /// written before they carried it).
     pub open_method: String,
+    /// The item's title then (`mentionable.title`).
     pub title: String,
+    /// Its chip's text then (`mentionable.label`). Empty: the mention's text.
     pub label: String,
+    /// Its chip's icon then (`mentionable.icon`, else the source's).
     pub icon: String,
 }
 
@@ -213,6 +220,16 @@ pub fn slug(title: &str) -> String {
         out.pop();
     }
     if out.is_empty() { "untitled".into() } else { out }
+}
+
+/// The thread a `@thread:<token>` names when nobody picked one: the most
+/// recently updated of `threads` (as `host::threads` lists them) whose title
+/// [`slug`]s to `token`. Untitled threads never match.
+pub fn thread_by_slug<'a>(threads: &'a [ThreadSummary], token: &str) -> Option<&'a ThreadSummary> {
+    threads
+        .iter()
+        .filter(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
+        .min_by_key(|t| std::cmp::Reverse(t.updated_at))
 }
 
 #[cfg(test)]
@@ -346,5 +363,29 @@ mod tests {
     fn slugs() {
         assert_eq!(slug("Fix the build!"), "fix-the-build");
         assert_eq!(slug("  ...  "), "untitled");
+    }
+
+    #[test]
+    fn threads_by_slug_pick_the_newest_titled_one() {
+        let t = |id: &str, title: Option<&str>, updated_at| ThreadSummary {
+            id: id.into(),
+            title: title.map(Into::into),
+            cwd: String::new(),
+            status: crate::ThreadStatus::Idle,
+            updated_at,
+            needs_input: false,
+            plugin_source: None,
+            parent: None,
+        };
+        let threads = [
+            t("old", Some("Fix the build"), 1),
+            t("new", Some("Fix the build!"), 3),
+            t("other", Some("Something else"), 5),
+            t("untitled", None, 9),
+        ];
+        let found = |token| thread_by_slug(&threads, token).map(|t| t.id.as_str());
+        assert_eq!(found("fix-the-build"), Some("new"));
+        assert_eq!(found("untitled"), None);
+        assert_eq!(found("fix-the-build."), None);
     }
 }

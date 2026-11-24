@@ -1393,9 +1393,7 @@ fn move_thread(id: &str, folder: &str) {
             level: NotificationLevel::Warning,
             title: "Couldn't move the thread".into(),
             body: Some(err),
-            open: None,
-            actions: Vec::new(),
-            sticky: false,
+            ..Default::default()
         });
     }
 }

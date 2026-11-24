@@ -370,8 +370,7 @@ impl Logs {
             title: "App log".into(),
             icon: Some("list".into()),
             detail: Some("What the app said: builds, loads, crashes, errors".into()),
-            busy: false,
-            status: None,
+            ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(app)
             .chain(open.iter().map(|id| CatalogEntry {
@@ -379,8 +378,7 @@ impl Logs {
                 title: format!("Log · {}", plugin_name(id)),
                 icon: Some("list".into()),
                 detail: Some(id.clone()),
-                busy: false,
-                status: None,
+                ..Default::default()
             }))
             .collect();
         host::publish_catalog(&entries);

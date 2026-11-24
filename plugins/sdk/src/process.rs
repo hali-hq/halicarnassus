@@ -46,9 +46,7 @@ impl Spawn {
     {
         Spawn(SpawnOptions {
             command: command.into_iter().map(Into::into).collect(),
-            cwd: String::new(),
-            env: Vec::new(),
-            pty: None,
+            ..Default::default()
         })
     }
 
@@ -82,6 +80,7 @@ impl Spawn {
         self
     }
 
+    /// What it will run, as the host gets it.
     pub fn options(&self) -> &SpawnOptions {
         &self.0
     }
@@ -98,6 +97,7 @@ pub fn list() -> Vec<ProcessInfo> {
     host::processes()
 }
 
+/// One of your processes, running or exited, if you haven't forgotten it.
 pub fn info(id: &str) -> Option<ProcessInfo> {
     host::process(id)
 }
@@ -112,6 +112,7 @@ pub fn write(id: &str, text: &str) -> Result<(), String> {
     host::process_write(id, text.as_bytes())
 }
 
+/// Send raw bytes to the process's input.
 pub fn write_bytes(id: &str, data: &[u8]) -> Result<(), String> {
     host::process_write(id, data)
 }
@@ -141,6 +142,7 @@ pub fn forget(id: &str) {
 /// across reloads) and call [`Output::read`] on `ProcessOutput`.
 #[derive(Clone, Debug, Default)]
 pub struct Output {
+    /// The process it reads, by your id for it.
     pub id: String,
     /// The next byte to read (absolute; see `process-info.output-len`).
     pub offset: u64,

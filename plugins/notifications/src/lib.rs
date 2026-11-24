@@ -236,8 +236,8 @@ fn needs_input(thread: &str, item: u64, question: bool) {
         title: format!("{} needs you", thread_title(thread)),
         body: Some(body),
         open: Some(format!("thread:{thread}")),
-        actions: Vec::new(),
         sticky: true,
+        ..Default::default()
     });
 }
 
@@ -293,8 +293,7 @@ fn finished(thread: &str) {
         title,
         body: body.map(|b| first_paragraph(&b)),
         open: Some(format!("thread:{thread}")),
-        actions: Vec::new(),
-        sticky: false,
+        ..Default::default()
     });
 }
 

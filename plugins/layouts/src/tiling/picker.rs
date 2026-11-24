@@ -428,8 +428,7 @@ pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<Cata
                 title: name.to_owned(),
                 icon: Some("file".into()),
                 detail: Some(dir.to_owned()),
-                busy: false,
-                status: None,
+                ..Default::default()
             },
         });
     }

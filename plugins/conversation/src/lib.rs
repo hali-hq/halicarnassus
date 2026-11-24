@@ -158,6 +158,8 @@ impl Plugin for Conversation {
         if let Some(saved) = util::restore::<Conversation>(previous) {
             *self = saved;
         }
+        // Answered, skipped or deleted while this wasn't running.
+        self.drafts.retain(|slot, _| question_pending(slot));
         drawer::extend();
     }
 
@@ -389,8 +391,19 @@ impl Plugin for Conversation {
             HostEvent::ThreadInput(input) if input.question => {
                 if input.pending {
                     self.take_keyboard(&input.thread, input.item);
+                } else {
+                    // Settled, here or elsewhere (`hal`, another window). The host
+                    // also reports a question as not pending once it's more than 50
+                    // items back, so check the item itself before dropping the draft.
+                    let slot = format!("{}|{}", input.thread, input.item);
+                    if !question_pending(&slot) {
+                        self.drafts.remove(&slot);
+                    }
                 }
                 self.sync_keyboard();
+            }
+            HostEvent::ThreadDeleted(thread) => {
+                self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread.as_str()));
             }
             HostEvent::KeybindingsChanged => {
                 self.keys = None;
@@ -415,6 +428,22 @@ impl Plugin for Conversation {
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
+}
+
+/// The thread of a "<thread>|<item>" slot.
+fn slot_thread(slot: &str) -> Option<&str> {
+    slot.rsplit_once('|').map(|(thread, _)| thread)
+}
+
+/// Whether the question card at "<thread>|<item>" still waits for an answer:
+/// its draft is worth keeping.
+fn question_pending(slot: &str) -> bool {
+    let Some((thread, item)) = slot.rsplit_once('|') else { return false };
+    let Ok(item) = item.parse() else { return false };
+    matches!(
+        host::thread_item(thread, item),
+        Some(Item::Tool(tool)) if tool.permission == PermissionState::Pending
+    )
 }
 
 // ---- Transcript ------------------------------------------------------------------
@@ -1499,12 +1528,9 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
                 .find(|t| t.id.is_some() && slug(&t.title) == token)
                 .and_then(|t| Some((t.id.clone()?, t.title.clone())))
                 .or_else(|| {
-                    let mut threads = host::threads();
-                    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-                    threads.into_iter().find_map(|t| {
-                        let title = t.title.filter(|title| slug(title) == token)?;
-                        Some((t.id, title))
-                    })
+                    let threads = host::threads();
+                    let t = mention::thread_by_slug(&threads, token)?;
+                    Some((t.id.clone(), t.title.clone()?))
                 })?;
             let title = title.trim();
             let label = (!title.is_empty()).then(|| format!("@{title}"));
@@ -2595,85 +2621,6 @@ fn permission_verb(name: &str) -> String {
 
 export_plugin!(Conversation);
 
-// ---- Model name (kept in step with the composer's) ----------------------------------
-
-/// The model a thread runs, always by its exact id and versioned name. A
-/// thread with no model selected runs the CLI default, shown as the model it
-/// resolved to. Returns the exact id (if known) and the display name.
-fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
-    let selected =
-        info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
-    let Some(selected) = selected else {
-        // Before the session reports its model: the catalog's description of
-        // the default starts with the model it stands for ("Opus 5.5 · …").
-        let name = models
-            .iter()
-            .find(|m| m.value == "default")
-            .and_then(|m| {
-                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
-                let d = &m.description;
-                match d.split_once("currently ") {
-                    Some((_, rest)) => rest.split([')', '·']).next(),
-                    None => d.split(" · ").next(),
-                }
-            })
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or("Claude");
-        return (None, name.to_owned());
-    };
-    let bare = selected.split('[').next().unwrap_or(selected);
-    match models
-        .iter()
-        .find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare))
-    {
-        Some(m) => (Some(model_id(m)), m.display_name.clone()),
-        None => (Some(bare.to_owned()), pretty_model_id(bare)),
-    }
-}
-
-/// A catalog entry's exact model id: its value when that's already an id,
-/// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
-fn model_id(m: &ModelInfo) -> String {
-    if m.value.starts_with("claude-") {
-        return m.value.clone();
-    }
-    match family_version(m) {
-        Some((family, version)) => {
-            let version: Vec<String> = version.iter().map(u32::to_string).collect();
-            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
-        }
-        None => m.value.clone(),
-    }
-}
-
-/// "Opus 5.5" → ("Opus", [5, 5]).
-fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
-    let (family, version) = m.display_name.split_once(' ')?;
-    let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
-    Some((family, version?))
-}
-
-/// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
-fn pretty_model_id(id: &str) -> String {
-    let id = id.split('[').next().unwrap_or(id);
-    let parts: Vec<&str> =
-        id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
-    let (words, nums): (Vec<&str>, Vec<&str>) =
-        parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
-    let mut name: Vec<String> = words
-        .iter()
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        })
-        .collect();
-    if !nums.is_empty() {
-        name.push(nums.join("."));
-    }
-    if name.is_empty() { id.to_owned() } else { name.join(" ") }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2736,16 +2683,16 @@ mod tests {
             detail: "Done".into(),
             label: "T-1 Fix".into(),
             icon: "circle-check".into(),
-            context: String::new(),
+            ..Default::default()
         };
         let source = |plugin: &str, items: Vec<Mentionable>| MentionSource {
             plugin: plugin.into(),
             kind: "task".into(),
             name: "Tasks".into(),
             icon: "check".into(),
-            folders: Vec::new(),
             open_method: "show".into(),
             items,
+            ..Default::default()
         };
         let md = |live: &[MentionSource]| {
             mentions_markdown("Do @task:T-1.", |m| match m {
@@ -2783,11 +2730,8 @@ mod tests {
         let live = |plugin: &str, open: &str| MentionSource {
             plugin: plugin.into(),
             kind: "task".into(),
-            name: String::new(),
-            icon: String::new(),
-            folders: Vec::new(),
             open_method: open.into(),
-            items: Vec::new(),
+            ..Default::default()
         };
         let opener = |live: &[MentionSource], trusted| mention_opener("task", &sent, live, trusted);
         // The plugin's own method wins over what the message names.

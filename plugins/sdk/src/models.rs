@@ -1,0 +1,210 @@
+//! Model names and ids, as the composer and the conversation show them: a
+//! thread's model by its exact id and versioned name ("claude-opus-5-5",
+//! "Opus 5.5"), whether it came from Claude Code's catalog or a provider
+//! plugin's.
+//!
+//! ```ignore
+//! let providers = models::Providers::load();
+//! let (id, name) = models::model_name(&info, &host::models(), &providers);
+//! ```
+
+use crate::{ModelInfo, ThreadInfo, host};
+
+/// Claude Code's provider id. Its models' values aren't qualified.
+pub const CLAUDE: &str = "hal.claude";
+
+/// The provider plugins (everyone but Claude Code), whose models' values in
+/// `host::models` are `<plugin-id>:<model>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Providers(Vec<(String, String)>);
+
+impl Providers {
+    /// The provider plugins loaded now (`host::providers`).
+    pub fn load() -> Self {
+        Self::new(host::providers().into_iter().map(|p| (p.id, p.name)))
+    }
+
+    /// From (plugin id, name) pairs. Claude Code's is dropped.
+    pub fn new(plugins: impl IntoIterator<Item = (String, String)>) -> Self {
+        Providers(plugins.into_iter().filter(|(id, _)| id != CLAUDE).collect())
+    }
+
+    /// The provider plugin a model value is qualified with, if any: (its
+    /// id, its name).
+    pub fn plugin_of(&self, value: &str) -> Option<(&str, &str)> {
+        let (id, _) = value.split_once(':')?;
+        self.0.iter().find(|(p, _)| p == id).map(|(id, name)| (id.as_str(), name.as_str()))
+    }
+
+    /// A provider plugin's name, by id.
+    pub fn name(&self, id: &str) -> Option<&str> {
+        self.0.iter().find(|(p, _)| p == id).map(|(_, name)| name.as_str())
+    }
+}
+
+/// The model a thread runs, always by its exact id and versioned name. A
+/// thread with no model selected runs the CLI default, shown as the model it
+/// resolved to. Returns the exact id (if known) and the display name.
+pub fn model_name(
+    info: &ThreadInfo,
+    models: &[ModelInfo],
+    providers: &Providers,
+) -> (Option<String>, String) {
+    let selected = info.model.as_deref().or(info.resolved_model.as_deref());
+    selected_model_name(selected, models, providers)
+}
+
+/// [`model_name`] for a model value (`None` or empty: the default).
+pub fn selected_model_name(
+    selected: Option<&str>,
+    models: &[ModelInfo],
+    providers: &Providers,
+) -> (Option<String>, String) {
+    let Some(selected) = selected.filter(|m| !m.is_empty()) else {
+        // Before the session reports its model: the catalog's description of
+        // the default starts with the model it stands for ("Opus 5.5 · …").
+        let name = models
+            .iter()
+            .find(|m| m.value == "default")
+            .and_then(|m| {
+                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
+                let d = &m.description;
+                match d.split_once("currently ") {
+                    Some((_, rest)) => rest.split([')', '·']).next(),
+                    None => d.split(" · ").next(),
+                }
+            })
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Claude");
+        return (None, name.to_owned());
+    };
+    let bare = selected.split('[').next().unwrap_or(selected);
+    match models
+        .iter()
+        .find(|m| m.value != "default" && (m.value == selected || model_id(m, providers) == bare))
+    {
+        Some(m) => (Some(model_id(m, providers)), m.display_name.clone()),
+        // A provider plugin's model it no longer lists: its own name for it,
+        // not a Claude-style one made up from the value.
+        None if providers.plugin_of(bare).is_some() => {
+            let name = bare.split_once(':').map_or(bare, |(_, model)| model);
+            (Some(bare.to_owned()), name.to_owned())
+        }
+        None => (Some(bare.to_owned()), pretty_model_id(bare)),
+    }
+}
+
+/// A catalog entry's exact model id: its value when that's already an id
+/// (or a provider plugin's), else derived from its versioned name ("Opus
+/// 5.5" → "claude-opus-5-5").
+pub fn model_id(m: &ModelInfo, providers: &Providers) -> String {
+    if m.value.starts_with("claude-") || providers.plugin_of(&m.value).is_some() {
+        return m.value.clone();
+    }
+    match family_version(m, providers) {
+        Some((family, version)) => {
+            let version: Vec<String> = version.iter().map(u32::to_string).collect();
+            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
+        }
+        None => m.value.clone(),
+    }
+}
+
+/// "Opus 5.5" → ("Opus", [5, 5]). The CLI's catalog may name a model by its
+/// family alone ("Opus"), with the version only at the start of the
+/// description ("Opus 5.5 · Best for…"): then that's used. None for a
+/// provider plugin's model: families and versions are how Claude's are named.
+pub fn family_version<'m>(m: &'m ModelInfo, providers: &Providers) -> Option<(&'m str, Vec<u32>)> {
+    if providers.plugin_of(&m.value).is_some() {
+        return None;
+    }
+    fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
+        let (family, version) = name.trim().split_once(' ')?;
+        let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
+        Some((family, version?))
+    }
+    parse(&m.display_name).or_else(|| {
+        let (family, version) = parse(m.description.split(" · ").next()?)?;
+        // Only the same family: a description could start with anything.
+        family.eq_ignore_ascii_case(m.display_name.trim()).then_some((family, version))
+    })
+}
+
+/// "claude-opus-5-5" → "Opus 5.5" (date suffixes and `[1m]` dropped).
+pub fn pretty_model_id(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let parts: Vec<&str> =
+        id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
+    let (words, nums): (Vec<&str>, Vec<&str>) =
+        parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let mut name: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .collect();
+    if !nums.is_empty() {
+        name.push(nums.join("."));
+    }
+    if name.is_empty() { id.to_owned() } else { name.join(" ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(value: &str, name: &str, desc: &str) -> ModelInfo {
+        ModelInfo {
+            value: value.into(),
+            display_name: name.into(),
+            description: desc.into(),
+            effort_levels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn versions_come_from_the_description_when_the_name_has_none() {
+        let none = Providers::default();
+        let id = |name: &str, desc: &str| model_id(&m(&name.to_lowercase(), name, desc), &none);
+        assert_eq!(id("Opus", "Opus 5.5 · Best for everyday work"), "claude-opus-5-5");
+        assert_eq!(id("Opus 5.5", "anything"), "claude-opus-5-5");
+        // A description about something else doesn't count.
+        assert_eq!(id("Opus", "Sonnet 5.5 · …"), "opus");
+    }
+
+    #[test]
+    fn plugin_models_keep_their_values() {
+        let providers = Providers::new([
+            ("hal.claude".into(), "Claude Code".into()),
+            ("hal.codex".into(), "Codex".into()),
+        ]);
+        assert_eq!(providers.plugin_of("hal.codex:gpt-9"), Some(("hal.codex", "Codex")));
+        assert_eq!(providers.plugin_of("hal.claude:opus"), None);
+        let gpt = m("hal.codex:gpt-9", "GPT 9.1", "");
+        assert_eq!(model_id(&gpt, &providers), "hal.codex:gpt-9");
+        assert_eq!(family_version(&gpt, &providers), None);
+        // One it no longer lists isn't given a made-up Claude name.
+        let gone = selected_model_name(Some("hal.codex:gpt-8"), &[], &providers);
+        assert_eq!(gone, (Some("hal.codex:gpt-8".into()), "gpt-8".into()));
+    }
+
+    #[test]
+    fn names_the_selected_or_default_model() {
+        let none = Providers::default();
+        let models = [
+            m("default", "Default", "Use the default model (currently Opus 5.5) · Best"),
+            m("opus", "Opus 5.5", ""),
+        ];
+        assert_eq!(selected_model_name(None, &models, &none), (None, "Opus 5.5".into()));
+        assert_eq!(
+            selected_model_name(Some("claude-opus-5-5[1m]"), &models, &none),
+            (Some("claude-opus-5-5".into()), "Opus 5.5".into())
+        );
+        assert_eq!(
+            selected_model_name(Some("claude-haiku-5-5-20261001"), &models, &none),
+            (Some("claude-haiku-5-5-20261001".into()), "Haiku 5.5".into())
+        );
+    }
+}

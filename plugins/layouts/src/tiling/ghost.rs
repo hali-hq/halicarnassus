@@ -102,12 +102,12 @@ impl Tiling {
             Some(&BackdropSpec {
                 radius: GHOST_RADIUS,
                 rim: Some(faded("accent", 0.7)),
-                cutout: None,
                 // Drawn by the host above the blur, so it stays sharp.
                 title: Some(title.into()),
                 hints: [("← ↑ → ↓", "move it"), ("Enter", "put it here"), ("Esc", "cancel")]
                     .map(|(keys, what)| (keys.to_owned(), what.to_owned()))
                     .to_vec(),
+                ..Default::default()
             }),
         );
         host::set_input_text(GHOST_INPUT, "");

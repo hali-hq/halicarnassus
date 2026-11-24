@@ -349,6 +349,7 @@ pub fn mount(
 /// The old way to mount a panel, kept so older plugins build: `panel`
 /// ("<plugin-id>/<panel>") in a slot named `slot_id`. Regions are gone, so
 /// it's [`mount`] with `panel:<panel>`; use that.
+#[deprecated(note = "use `mount(\"panel:<plugin-id>/<panel>\", slot_id, props)` instead")]
 pub fn slot(slot_id: &str, panel: Option<&str>, props: impl Into<String>) -> El {
     mount(panel.map(|p| format!("panel:{p}")).unwrap_or_default(), slot_id, props)
 }

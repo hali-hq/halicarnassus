@@ -6,10 +6,7 @@ fn item(reference: &str, title: &str) -> CatalogItem {
         entry: CatalogEntry {
             reference: reference.into(),
             title: title.into(),
-            icon: None,
-            detail: None,
-            busy: false,
-            status: None,
+            ..Default::default()
         },
     }
 }

@@ -197,7 +197,7 @@ pub fn floating(thread: &str, picked: &str) -> El {
 
 /// The Session section: model, session, cost, folder.
 pub fn session(info: &ThreadInfo) -> El {
-    let (id, model) = crate::model_name(info, &host::models());
+    let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
     let row = |label: &str, value: El| {
         div()

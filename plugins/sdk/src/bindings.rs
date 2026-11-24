@@ -8046,7 +8046,9 @@ pub mod hal {
             }
             #[derive(Clone)]
             pub enum UiEvent {
-                /// A handler fired (click, click-outside, right-click, hover).
+                /// A handler fired (click, click-outside, right-click, hover,
+                /// cmd-click, or a `link` on a markdown node, with the link's URL
+                /// after the action).
                 Action(_rt::String),
                 /// `drop-files` handler: (action, paths).
                 FilesDropped((_rt::String, _rt::Vec<_rt::String>)),
@@ -8400,8 +8402,10 @@ pub mod hal {
                 /// and "threads" (drive Claude threads:
                 /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
                 /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
-                /// "agent-provider" says the plugin runs threads on an agent CLI
-                /// (`agent-provide`, `agent-emit`); it needs no approval.
+                /// Two more say what the plugin is, and need no approval:
+                /// "agent-provider" (it runs threads on an agent CLI: `agent-provide`,
+                /// `agent-emit`) and "importer" (it brings threads in from another
+                /// app: `import-offer`, `import-deliver`).
                 /// Built-ins (and your copies of them) don't need to be approved
                 /// for "threads" or "web".
                 pub capabilities: _rt::Vec<_rt::String>,
@@ -9969,6 +9973,7 @@ pub mod hal {
             pub struct SpawnOptions {
                 /// Program and arguments, e.g. ["git", "status"]. Empty = the user's login shell.
                 pub command: _rt::Vec<_rt::String>,
+                /// The folder to run it in. Empty: the user's home folder.
                 pub cwd: _rt::String,
                 /// Added to (and overriding) the app's environment.
                 pub env: _rt::Vec<(_rt::String, _rt::String)>,
