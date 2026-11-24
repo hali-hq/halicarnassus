@@ -19,6 +19,12 @@
       "by": "Paulius Imbrasas",
       "text": "Started in parallel with T-sxyl at the user's request (2026-11-24). Transport goes behind a small interface with a fake transport replaying recorded Ollama responses, until T-sxyl's contract is committed on worktree-host-http; then the real one is wired in. Merge order: T-sxyl into main first, then this.",
       "thread": "Review task T-7vrc thoughts"
+    },
+    {
+      "at": 1795539582,
+      "by": "Paulius Imbrasas",
+      "text": "Built on branch worktree-local-provider (a595050, review fixes 3b28dde; main merged in 18f9957): plugins/local (hal.local) and the mini-agent changes; benchmark scripts in scripts/local-models. Tested end to end on a test instance with Ollama. Qwen3.5 4B 20/21 through the provider's prompt. Not merged: waiting on the coordinator.",
+      "thread": "T-odye: local models as an agent provider"
     }
   ],
   "created": 1795535547,
@@ -31,5 +37,5 @@
   "size": "l",
   "status": "todo",
   "title": "Local models as an agent provider, with escalation to Claude",
-  "updated": 1795536509
+  "updated": 1795539582
 }

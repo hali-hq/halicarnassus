@@ -112,6 +112,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "local"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "menu-bar"
 version = "0.1.0"
 dependencies = [

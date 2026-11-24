@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-116","object":"chat.completion.chunk","created":1795536825,"model":"qwen3.5:4b","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"","tool_calls":[{"id":"call_lkkjubx0","index":0,"type":"function","function":{"name":"escalate","arguments":"{\"reason\":\"The user is asking for code refactoring (refactor the sidebar plugin's render function) and test verification, which requires real work involving writing or changing code. This exceeds my capabilities.\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-116","object":"chat.completion.chunk","created":1795536825,"model":"qwen3.5:4b","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-116","object":"chat.completion.chunk","created":1795536825,"model":"qwen3.5:4b","system_fingerprint":"fp_ollama","choices":[],"usage":{"prompt_tokens":642,"prompt_tokens_details":{"cached_tokens":33},"completion_tokens":62,"total_tokens":704},"timings":{"prompt_n":642,"prompt_ms":400,"prompt_per_token_ms":0.6230529595015576,"prompt_per_second":1605,"predicted_n":62,"predicted_ms":1252,"predicted_per_token_ms":20.193548387096776,"predicted_per_second":49.52076677316294}}
+
+data: [DONE]
+
