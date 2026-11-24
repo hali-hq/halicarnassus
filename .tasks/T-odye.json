@@ -1,0 +1,26 @@
+{
+  "comments": [
+    {
+      "at": 1795535553,
+      "by": "Paulius Imbrasas",
+      "files": [
+        "files/T-odye/1795535553-bf21-bench.py",
+        "files/T-odye/1795535553-2dd2-summary.py",
+        "files/T-odye/1795535553-3d43-summary2.py"
+      ],
+      "text": "Benchmark harness used for the numbers above: bench.py (lean prompt, 5 tools, 7 questions; THINK=1, TAG=-v2-rN env), summary.py (checks) and summary2.py (pools repeats). Needs a frozen snapshot.json of the thread list, which bench.py makes on first run.",
+      "thread": "Review task T-7vrc thoughts"
+    }
+  ],
+  "created": 1795535547,
+  "description": "Run threads on small local models (Ollama, LM Studio, llama.cpp, MLX servers: any OpenAI-compatible URL) as a **general agent provider**, so simple questions never leave the machine, and hand anything bigger to Claude. The mini-agent uses it by default.\n\n## Decided (with the user, 2026-11-24)\n\n- **A general provider** (`sdk::agent`, like `hal.codex`): its models show in the model picker as `<plugin>:<model>`, for any thread.\n- **Servers:** any OpenAI-compatible URL (Settings), listing its models (`/v1/models`); Ollama's `localhost:11434` by default. Say when nothing answers there.\n- **Tools, v1: read and small chores.** Read files, search, list folders; read threads and tasks; file tasks and message threads with approval (permission requests, so the usual cards). No edits and no shell: those escalate.\n- **Escalation:** the model has an `escalate(reason)` tool. A setting chooses whether it hands over **automatically** (the default) or offers \"Ask Claude\" for you to confirm. Handing over starts a Claude thread (model in Settings) in the same folder, seeded with the conversation and the reason, and opens it there.\n- **Mini-agent:** a local model by default when one is available (else Haiku). Its escalations go to Claude, in the same window.\n- Keep memory small: target models under ~6 GB loaded. The recommended default is Qwen3.5-4B.\n\n## Measured (Apple Silicon Mac, Ollama 0.40 with the MLX runner, 2.4k-token lean prompt)\n\nSeven mini-agent questions, run three times each: answer from context, follow-up, read a thread, file a task, ask which project, escalate a refactor, summarize the focused thread.\n\n| Model | Loaded | Passed | Median | p90 |\n|---|---|---|---|---|\n| Gemma 4 E4B | 9.7 GB | 21/21 | 0.2 s | 0.7 s |\n| Qwen3.5-4B, thinking | 5.4 GB | 21/21 | 3.2 s | 9.2 s |\n| Qwen3.5-4B | 5.4 GB | 18/21 (files without asking the project) | 1.0 s | 1.6 s |\n| Qwen3.5-9B | 8.1 GB | ~18/21 | 0.6 s | 2.6 s |\n| Gemma 4 E2B | 7.4 GB | 15/21 | 0.2 s | 0.4 s |\n| Qwen3.5-2B | 3.3 GB | 13/21 | 0.9 s | 2.1 s |\n\n- Prompt: 0.3–1.5 s cold, then about 0.1 s, because Ollama reuses its prefix cache.\n- Output: 70–180 tok/s.\n- For comparison, Haiku through Claude Code took about 6 s and $0.006 for one question.\n\n## Lessons for the harness\n\n- **Don't run local models through Claude Code** (`ANTHROPIC_BASE_URL`). Its 25–35k-token fixed prompt costs a local model 20 s on this Mac, and minutes on an M1. The provider needs its own lean loop: a ~1–2k-token prompt with about five typed tools.\n- **Put state in the prompt** rather than behind tools: the thread list with statuses, and the focused thread's last turns. Most questions then need no tool call.\n- **Prompt wording mattered more than size.** Each of these turned a failure into a pass:\n  - Spell out the statuses (working / idle / waiting = needs you).\n  - \"Most threads being in one project does not make it the default.\"\n  - \"Call the escalate tool; don't answer in text or ask first.\"\n- Typed tools also replace `policy.rs`'s shell parsing for the mini-agent's actions.\n\n## Open\n\n- **Transport:** plugins have no HTTP. Either `curl` through the \"process\" capability (streams NDJSON/SSE, works today), or a host function for HTTP to localhost.\n- The M1 numbers are estimates only (about 10× slower prompt reading).\n- The benchmark harness lived in /tmp; keep a copy in `scripts/` when this is built, to re-run on new models.",
+  "id": "T-odye",
+  "labels": [
+    "providers"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Local models as an agent provider, with escalation to Claude",
+  "updated": 1795535553
+}
