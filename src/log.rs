@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::Write as _,
+    os::unix::fs::OpenOptionsExt as _,
     path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
@@ -28,8 +29,11 @@ use serde::{Deserialize, Serialize};
 const APP_LINES: usize = 2000;
 /// How many lines each plugin's log keeps.
 const PLUGIN_LINES: usize = 1000;
-/// Longer lines are cut to this many bytes.
+/// Longer lines a plugin prints are cut to this many bytes.
 const MAX_LINE: usize = 4096;
+/// The same for the host's own lines, which can be a build's compiler
+/// errors (`manager::summarize_errors` keeps up to 80 lines of them).
+const MAX_HOST_LINE: usize = 16 * 1024;
 /// The longest disk logging may be turned on for at once.
 pub const MAX_DISK_MINUTES: u32 = 8 * 60;
 /// How long disk logging runs when nobody says.
@@ -82,6 +86,8 @@ struct Log {
 
 struct Disk {
     until_ms: u64,
+    /// [`disk_path`] when it was turned on.
+    path: PathBuf,
     /// Opened by the first line written after disk logging is turned on.
     file: Option<File>,
     /// The file's size.
@@ -123,6 +129,15 @@ pub fn lines(plugin: Option<&str>, after: u64, limit: usize) -> Vec<Line> {
     lock().lines(plugin, after, limit)
 }
 
+/// [`lines`] for a reader that follows the log, and where to ask from next:
+/// the last line returned, or the newest line of all if none was (taken
+/// together, so no line slips between). A cursor past the newest line was
+/// handed out before the app relaunched (`seq` started over): it reads from
+/// the start.
+pub fn follow(plugin: Option<&str>, after: u64, limit: usize) -> (Vec<Line>, u64) {
+    lock().follow(plugin, after, limit)
+}
+
 /// Until when the log is being written to disk (Unix ms), if it is.
 pub fn disk_until() -> Option<u64> {
     let mut log = lock();
@@ -149,6 +164,7 @@ pub fn set_disk(minutes: u32) -> Option<u64> {
         None => {
             log.disk = Some(Disk {
                 until_ms,
+                path: disk_path(),
                 file: None,
                 written: 0,
             });
@@ -208,9 +224,18 @@ impl Log {
         ring.iter().skip(ring.len() - newer.min(limit)).cloned().collect()
     }
 
+    /// See [`follow`].
+    fn follow(&self, plugin: Option<&str>, after: u64, limit: usize) -> (Vec<Line>, u64) {
+        let after = if after > self.last_seq { 0 } else { after };
+        let lines = self.lines(plugin, after, limit);
+        let cursor = lines.last().map_or(self.last_seq, |l| l.seq);
+        (lines, cursor)
+    }
+
     fn push(&mut self, plugin: Option<&str>, host: bool, mut text: String, at_ms: u64) {
-        if text.len() > MAX_LINE {
-            let mut end = MAX_LINE;
+        let max = if host { MAX_HOST_LINE } else { MAX_LINE };
+        if text.len() > max {
+            let mut end = max;
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
@@ -227,7 +252,7 @@ impl Log {
             host,
             text,
         };
-        self.write_to_disk(&line);
+        let for_disk = self.disk.is_some().then(|| disk_text(&line));
         if let Some(id) = &line.plugin {
             let ring = self.plugins.entry(id.clone()).or_default();
             if ring.len() == PLUGIN_LINES {
@@ -241,6 +266,11 @@ impl Log {
             }
             self.app.push_back(line);
         }
+        // Once the line is in place: a failure is said in a line of its own,
+        // which must come after this one.
+        if let Some(text) = for_disk {
+            self.write_to_disk(&text, at_ms);
+        }
     }
 
     /// Turn disk logging off if its time is up, saying so.
@@ -251,34 +281,62 @@ impl Log {
         }
     }
 
-    fn write_to_disk(&mut self, line: &Line) {
+    /// Write `text` to the log file, or stop writing to disk (saying why,
+    /// in the logs and in the line `hal log --disk` looks for) if that fails.
+    fn write_to_disk(&mut self, text: &str, now: u64) {
         let Some(disk) = &mut self.disk else { return };
-        let text = match (&line.plugin, line.host) {
-            (Some(id), false) => format!("{} [{id}] {}\n", clock(line.at_ms, true), line.text),
-            _ => format!("{} {}\n", clock(line.at_ms, true), line.text),
-        };
-        if let Err(err) = disk.write(&text) {
-            // Not through `say`: that would try the disk again.
-            eprintln!("[log] {err}; not writing the log to disk");
+        if let Err(err) = disk.write(text) {
+            // Off first, so saying so doesn't try the disk again.
             self.disk = None;
+            self.say(format!("{DISK_FAILED} {err}"), now);
         }
+    }
+}
+
+/// How the line saying writing to disk failed starts ([`disk_failure`]).
+const DISK_FAILED: &str = "[log] stopped writing the log to disk:";
+
+/// Why writing the log to disk stopped, if it failed after line `after`
+/// (e.g. the folder couldn't be made, or the disk is full).
+pub fn disk_failure(after: u64) -> Option<String> {
+    lock()
+        .lines(None, after, APP_LINES)
+        .into_iter()
+        .rev()
+        .find_map(|l| l.text.strip_prefix(DISK_FAILED).map(|why| why.trim().to_owned()))
+}
+
+/// The newest line's `seq` (0 before the first): where a reader that has
+/// seen everything is.
+pub fn last_seq() -> u64 {
+    lock().last_seq
+}
+
+/// A line as it's written to the log file.
+fn disk_text(line: &Line) -> String {
+    match (&line.plugin, line.host) {
+        (Some(id), false) => format!("{} [{id}] {}\n", clock(line.at_ms, true), line.text),
+        _ => format!("{} {}\n", clock(line.at_ms, true), line.text),
     }
 }
 
 impl Disk {
     fn write(&mut self, text: &str) -> Result<(), String> {
-        let path = disk_path();
+        let path = &self.path;
         if self.file.is_some() && self.written + text.len() as u64 > DISK_FILE_MAX {
             self.file = None;
             // Losing the older file is the point. If it can't be moved, the
             // new lines go on the end of it, past the limit.
-            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+            let _ = std::fs::rename(path, path.with_extension("log.1"));
         }
         let file = match &mut self.file {
             Some(file) => file,
             None => {
-                let file = std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                    .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+                // Only the user can read it: it holds whatever plugins print.
+                let file = std::fs::create_dir_all(path.parent().unwrap_or(path))
+                    .and_then(|()| {
+                        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+                    })
                     .map_err(|err| format!("couldn't open {}: {err}", path.display()))?;
                 self.written = file.metadata().map_or(0, |m| m.len());
                 self.file.insert(file)
@@ -329,6 +387,7 @@ pub fn import(handoff: LogHandoff) {
         aliases: handoff.aliases,
         disk: handoff.disk_until_ms.map(|until_ms| Disk {
             until_ms,
+            path: disk_path(),
             file: None,
             written: 0,
         }),
@@ -416,6 +475,27 @@ mod tests {
     }
 
     #[test]
+    fn following_never_rereads_or_skips() {
+        let mut log = Log::default();
+        for n in 1..=3 {
+            log.push(None, true, n.to_string(), 0);
+        }
+        // `-n 0`: nothing shown, but the cursor is at the newest line, so
+        // the next ask doesn't dump the whole log.
+        let (lines, cursor) = log.follow(None, 0, 0);
+        assert!(lines.is_empty());
+        assert_eq!(cursor, 3);
+        log.push(None, true, "4".into(), 0);
+        let (lines, cursor) = log.follow(None, cursor, usize::MAX);
+        assert_eq!((texts(lines), cursor), (vec!["4".to_owned()], 4));
+        // Lines about other plugins move the cursor on too.
+        log.push(Some("q"), false, "q's".into(), 0);
+        assert_eq!(log.follow(Some("p"), 4, usize::MAX), (Vec::new(), 5));
+        // A cursor from before a relaunch (seq started over) reads from the start.
+        assert_eq!(texts(log.follow(None, 900, usize::MAX).0), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
     fn a_crates_lines_move_to_its_plugin_once_it_loads() {
         let mut log = Log::default();
         log.push(Some("p"), false, "earlier".into(), 0);
@@ -430,20 +510,41 @@ mod tests {
     #[test]
     fn long_lines_are_cut_on_a_char_boundary() {
         let mut log = Log::default();
-        log.push(None, true, "é".repeat(MAX_LINE), 0);
-        let text = &log.app[0].text;
+        log.push(Some("p"), false, "é".repeat(MAX_LINE), 0);
+        let text = &log.plugins["p"][0].text;
         assert!(text.len() <= MAX_LINE + '…'.len_utf8());
         assert!(text.ends_with('…'));
+
+        // The host's lines (a build's compiler errors) get more room.
+        log.push(None, true, "x".repeat(MAX_LINE * 2), 0);
+        assert_eq!(log.app[0].text.len(), MAX_LINE * 2);
+        log.push(None, true, "x".repeat(MAX_HOST_LINE + 1), 0);
+        assert!(log.app[1].text.ends_with('…'));
+    }
+
+    fn disk(until_ms: u64, path: PathBuf) -> Disk {
+        Disk { until_ms, path, file: None, written: 0 }
+    }
+
+    #[test]
+    fn a_failed_disk_write_turns_it_off_and_says_why() {
+        let blocker = std::env::temp_dir().join(format!("hal-log-test-{}", std::process::id()));
+        std::fs::write(&blocker, "").unwrap();
+        let mut log = Log::default();
+        // A folder can't be made inside a file.
+        log.disk = Some(disk(u64::MAX, blocker.join("logs/app.log")));
+        log.push(None, true, "first".into(), 1);
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(log.disk.is_none());
+        assert_eq!(texts(log.lines(None, 0, 10))[0], "first", "the line itself is kept, before the failure");
+        let why = log.app.back().map(|l| l.text.clone()).unwrap_or_default();
+        assert!(why.starts_with(DISK_FAILED) && why.contains("couldn't open"), "{why}");
     }
 
     #[test]
     fn expired_disk_logging_turns_itself_off() {
         let mut log = Log::default();
-        log.disk = Some(Disk {
-            until_ms: 10,
-            file: None,
-            written: 0,
-        });
+        log.disk = Some(disk(10, PathBuf::from("/nowhere/app.log")));
         log.expire(5);
         assert!(log.disk.is_some());
         log.expire(10);

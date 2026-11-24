@@ -105,11 +105,12 @@ fn show(args: &Args, cx: &App) -> Reply {
             Err(why) => return fail(why),
         },
     };
-    let lines = applog::lines(plugin.as_deref(), args.after, args.lines.unwrap_or(DEFAULT_LINES));
+    let limit = args.lines.unwrap_or(DEFAULT_LINES);
+    let (lines, cursor) = applog::follow(plugin.as_deref(), args.after, limit);
     let mut out: Vec<String> = lines.iter().map(|l| format_line(l, plugin.is_some())).collect();
     if args.cursor {
         // What `--follow` asks after next time.
-        out.push(format!("#cursor {}", lines.last().map_or(args.after, |l| l.seq)));
+        out.push(format!("#cursor {cursor}"));
         return ok(out.join("\n"));
     }
     if out.is_empty() {
@@ -160,6 +161,7 @@ async fn disk(minutes: u32, cx: &mut AsyncApp) -> Reply {
             None => ok("The log isn't being written to disk."),
         };
     }
+    let before = applog::last_seq();
     cx.update(|cx| crate::processes::grants::request_disk_log(minutes, cx));
     let asked = Instant::now();
     while cx.update(|cx| crate::processes::grants::is_disk_log_pending(cx)) {
@@ -177,7 +179,11 @@ async fn disk(minutes: u32, cx: &mut AsyncApp) -> Reply {
             path.display(),
             applog::hh_mm(until)
         )),
-        None => fail("The user didn't allow writing the log to disk."),
+        // Allowed, but the file couldn't be opened or written.
+        None => match applog::disk_failure(before) {
+            Some(why) => fail(format!("The log can't be written to disk: {why}")),
+            None => fail("The user didn't allow writing the log to disk."),
+        },
     }
 }
 
