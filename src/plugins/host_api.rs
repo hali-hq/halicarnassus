@@ -384,6 +384,9 @@ impl Host for HostState {
         self.effects.push(Effect::NewPaneThread(cwd));
     }
     fn delete_thread(&mut self, id: String) {
+        if self.drive_threads("delete Claude threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::DeleteThread(id));
     }
     fn archive_thread(&mut self, id: String) {
@@ -816,6 +819,7 @@ impl Host for HostState {
         super::keys::all(self.app())
     }
     fn set_keybinding(&mut self, id: String, keys: Option<Vec<String>>) -> Result<(), String> {
+        self.builtin_only("change keyboard shortcuts")?;
         let binding = super::keys::all(self.app())
             .into_iter()
             .find(|b| b.id == id)
@@ -859,6 +863,9 @@ impl Host for HostState {
         self.effects.push(Effect::ReloadPlugin(id));
     }
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
+        if self.builtin_only("turn plugins on or off").is_err() {
+            return;
+        }
         self.effects.push(Effect::SetPluginEnabled(id, enabled));
     }
     fn plugin_sources(&mut self) -> Vec<t::PluginSource> {
@@ -878,12 +885,23 @@ impl Host for HostState {
         self.effects.push(Effect::CustomizePlugin(id));
     }
     fn create_plugin(&mut self, name: String, idea: String) {
+        // Starts a Claude thread on `idea`, as `start_thread` would.
+        if self.drive_threads("start Claude threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::CreatePlugin(name, idea));
     }
     fn merge_plugin_update(&mut self, id: String) {
+        // Rewrites the user's copy, then starts a Claude thread on it.
+        if self.builtin_only("merge plugin updates").is_err() {
+            return;
+        }
         self.effects.push(Effect::MergePluginUpdate(id));
     }
     fn reset_plugin(&mut self, id: String) {
+        if self.builtin_only("reset plugins").is_err() {
+            return;
+        }
         self.effects.push(Effect::ResetPlugin(id));
     }
 
@@ -928,6 +946,9 @@ impl Host for HostState {
         self.effects.push(Effect::InstallToolchain);
     }
     fn remove_toolchain(&mut self) {
+        if self.builtin_only("remove the plugin toolchain").is_err() {
+            return;
+        }
         self.effects.push(Effect::RemoveToolchain);
     }
 
@@ -944,6 +965,16 @@ impl Host for HostState {
         }
     }
     fn set_claude_config_dir(&mut self, dir: Option<String>) -> Result<(), String> {
+        // Claude runs the hooks in that folder's settings.json: as much as
+        // running programs.
+        if !self.is_trusted_builtin() {
+            crate::processes::grants::gate(
+                self,
+                crate::processes::CAPABILITY,
+                "choose the Claude config folder, whose hooks run programs",
+                true,
+            )?;
+        }
         if crate::claude::config_dir::set(dir.as_deref())? {
             self.effects.push(Effect::ClaudeConfigChanged);
         }
@@ -970,6 +1001,11 @@ impl Host for HostState {
         })
     }
     fn set_new_thread_defaults(&mut self, defaults: t::ThreadDefaults) -> Result<(), String> {
+        // As with `set_mode`: asking more often never needs permission.
+        let old = crate::settings::get(|s| s.new_thread_mode);
+        if loosens(old, defaults.mode.map(from_wit_mode)) {
+            self.drive_threads("change what new Claude threads may do unasked")?;
+        }
         let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
         crate::settings::update(|s| {
             s.new_thread_model = blank(defaults.model);
@@ -1360,6 +1396,26 @@ impl HostState {
                 plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
             })
     }
+
+    /// For calls that change how the app itself is set up (its plugins, its
+    /// keys, its toolchain), which no capability covers: only a built-in (or
+    /// the user's copy of one) may make them. The reason goes to the log too,
+    /// for calls that can't return an error.
+    fn builtin_only(&self, doing: &str) -> Result<(), String> {
+        if self.is_trusted_builtin() {
+            return Ok(());
+        }
+        let err = format!("Only the app's built-in plugins may {doing}.");
+        plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
+        Err(err)
+    }
+}
+
+/// Whether changing the new-thread mode from `old` to `new` lets threads do
+/// more unasked: any change but one to `Ask` or `Plan`. (None is the
+/// default, auto mode.)
+fn loosens(old: Option<PermissionMode>, new: Option<PermissionMode>) -> bool {
+    old != new && !matches!(new, Some(PermissionMode::Ask | PermissionMode::Plan))
 }
 
 // ---- Conversions ---------------------------------------------------------------------
@@ -1677,5 +1733,35 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
             output_tokens: result.output_tokens,
         }),
         ItemKind::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PermissionMode::*;
+
+    #[test]
+    fn asking_more_never_loosens() {
+        for old in [None, Some(Auto), Some(AcceptEdits), Some(FullAccess)] {
+            assert!(!loosens(old, Some(Ask)));
+            assert!(!loosens(old, Some(Plan)));
+        }
+    }
+
+    #[test]
+    fn keeping_the_mode_never_loosens() {
+        for mode in [None, Some(Auto), Some(Ask), Some(AcceptEdits), Some(Plan), Some(FullAccess)] {
+            assert!(!loosens(mode, mode));
+        }
+    }
+
+    #[test]
+    fn any_other_change_loosens() {
+        assert!(loosens(None, Some(FullAccess)));
+        assert!(loosens(Some(Ask), Some(AcceptEdits)));
+        assert!(loosens(Some(Ask), Some(Auto)));
+        // Back to the default (auto) from asking.
+        assert!(loosens(Some(Plan), None));
     }
 }

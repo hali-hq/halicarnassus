@@ -34,7 +34,9 @@ pub const TOOL: &str = "mcp__hal__hal";
 /// `hal` commands every session may run without asking: reading state (web pages'
 /// text and pictures too, but not running JavaScript in them), building
 /// plugins, driving the window (to test changes), `restart` (which keeps every
-/// conversation running) and reading threads. Left out on purpose, so they still
+/// conversation running) and reading threads. Driving the window can't answer
+/// the app's approval cards: `drive` refuses while one is up, and the card
+/// ignores input it sends. Left out on purpose, so they still
 /// need the user or auto mode's check: `grant`/`revoke` (process access is the
 /// user's call), `reset`/`merge` (move or overwrite plugin copies),
 /// `place`/`layout`/`new`/`customize` (change the user's window or plugins) and

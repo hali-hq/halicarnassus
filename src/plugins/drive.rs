@@ -2,8 +2,13 @@
 //! (`hal ui`), click elements (`hal click`), type (`hal keys`), and set or focus
 //! inputs (`hal input`, `hal focus`). Everything goes through the same paths
 //! as real input, so plugins can't tell the difference.
+//!
+//! Except for the app's approval cards ("May this plugin run programs?"):
+//! those wait for the user. While one is up, these commands refuse, and the
+//! card ignores whatever input they send ([`synthetic`]), so a thread can't
+//! answer one with `hal keys {cmd-enter}` or a click.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{AnyWindowHandle, App, Entity, Focusable as _, WindowHandle};
 
@@ -16,6 +21,43 @@ use super::{
 
 /// Labels and texts in `hal ui` are cut to this many characters.
 const LABEL_MAX: usize = 70;
+
+thread_local! {
+    /// Set while this module dispatches input to the window.
+    static SYNTHETIC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the input being handled now comes from `hal` rather than the
+/// user. The approval card answers only the user.
+pub fn synthetic() -> bool {
+    SYNTHETIC.get()
+}
+
+/// Run `f` with [`synthetic`] set, as it was again afterwards.
+fn as_synthetic<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the flag back even if `f` unwinds.
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNTHETIC.set(self.0);
+        }
+    }
+    let _reset = Reset(SYNTHETIC.replace(true));
+    f()
+}
+
+/// Refuse input while an approval card is up: it covers the window, and
+/// only the user may answer it.
+fn no_approval_waiting(cx: &App) -> Result<(), String> {
+    let waiting = cx
+        .try_global::<crate::processes::grants::PendingApprovals>()
+        .is_some_and(|p| !p.0.is_empty());
+    if waiting {
+        Err("An approval card is waiting for the user to answer it. Input from `hal` waits until they have.".into())
+    } else {
+        Ok(())
+    }
+}
 
 fn root_window(cx: &App) -> Option<WindowHandle<Root>> {
     cx.windows().into_iter().find_map(|w| w.downcast::<Root>())
@@ -249,6 +291,7 @@ fn file_view_lines(
 /// `hal click <action> [plugin]`: an exact action, or else the one action
 /// containing it.
 pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     // Best match wins: the exact action, else actions it starts (up to a `:`),
     // else actions containing it.
     let mut exact: Vec<(Entity<PluginView>, String, String)> = Vec::new();
@@ -297,7 +340,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
             // A real click presses first, which focuses the view (`screen`).
             let id = view.read(cx).id();
             super::screen::focus(Some(id), cx);
-            view.update(cx, |v, cx| v.fire_action(a.clone(), cx));
+            as_synthetic(|| view.update(cx, |v, cx| v.fire_action(a.clone(), cx)));
             Ok(format!("Clicked {a} ({label}) in {name}."))
         }
         many => {
@@ -317,13 +360,16 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
     if keystrokes.is_empty() {
         return Err("No keys given.".into());
     }
+    no_approval_waiting(cx)?;
     let window = any_window(cx).ok_or("There's no window to type into.")?;
     let count = keystrokes.len();
     window
         .update(cx, |_, window, cx| {
-            for keystroke in keystrokes {
-                window.dispatch_keystroke(keystroke, cx);
-            }
+            as_synthetic(|| {
+                for keystroke in keystrokes {
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+            });
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(format!("Sent {count} keystroke{}.", if count == 1 { "" } else { "s" }))
@@ -351,7 +397,7 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
         PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
     window
         .update(cx, |_, window, cx| {
-            window.dispatch_event(event, cx);
+            as_synthetic(|| window.dispatch_event(event, cx));
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(if modifiers.modified() {
@@ -364,6 +410,7 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
 /// `hal input <plugin> <input-id> <text>`: replace an input's text (the plugin
 /// gets `input-changed`, as if it had been typed).
 pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
     inputs::set_text(plugin, id, text, cx);
     Ok(format!("Set {plugin} input {id}."))
@@ -371,6 +418,7 @@ pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<Str
 
 /// `hal focus <plugin> <input-id>`.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
     inputs::focus(plugin, id, cx);
     Ok(format!("Focused {plugin} input {id}."))
@@ -402,6 +450,7 @@ pub fn mouse(
         Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
         px,
     };
+    no_approval_waiting(cx)?;
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
     // What `hal modifiers` holds comes along, as with a real mouse.
@@ -428,7 +477,7 @@ pub fn mouse(
     };
     window
         .update(cx, |_, window, cx| {
-            window.dispatch_event(event, cx);
+            as_synthetic(|| window.dispatch_event(event, cx));
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(format!("{kind} at {x},{y}"))
@@ -464,5 +513,29 @@ pub fn settle(cx: &mut App) {
                 window.draw(cx).clear(cx);
             })
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_only_while_dispatching() {
+        assert!(!synthetic());
+        let inside = as_synthetic(|| {
+            // A nested dispatch ending doesn't clear the outer one's flag.
+            as_synthetic(|| assert!(synthetic()));
+            synthetic()
+        });
+        assert!(inside);
+        assert!(!synthetic());
+    }
+
+    #[test]
+    fn synthetic_resets_after_a_panic() {
+        let caught = std::panic::catch_unwind(|| as_synthetic(|| panic!("dispatch failed")));
+        assert!(caught.is_err());
+        assert!(!synthetic());
     }
 }

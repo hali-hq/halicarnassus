@@ -371,9 +371,11 @@ impl ManifestBuilder {
     /// `copy_file`, `remove_file`, `screenshot`), `"web"` (open web pages:
     /// `host::webview_open`) and `"threads"` (drive Claude threads:
     /// `host::send(_with)`, `queue_message`, `start_thread(_with)`,
-    /// `answer_permission`, `answer_question`, and `set_mode` to anything
-    /// but `Ask`/`Plan`). Built-ins and your copies of them have "threads"
-    /// and "web" without asking.
+    /// `answer_permission`, `answer_question`, `delete_thread`,
+    /// `create_plugin`, and `set_mode` or `set_new_thread_defaults` to a mode
+    /// other than `Ask`/`Plan`). Built-ins and your copies of them have
+    /// "threads" and "web" without asking. `set_claude_config_dir` needs
+    /// `"process"`, except for built-ins.
     ///
     /// Two more say what your plugin is and need no approval:
     /// `"agent-provider"` (it runs threads on an agent CLI; see [`agent`])

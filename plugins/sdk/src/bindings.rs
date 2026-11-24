@@ -13799,6 +13799,7 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Delete a thread for good, live or archived (its transcript goes too).
+            /// Needs the "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn delete_thread(id: &str) -> () {
                 unsafe {
@@ -19260,7 +19261,7 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
             /// (empty: nothing); none puts its defaults back. Saved, and applied at
-            /// once. Fails on keys the host can't read.
+            /// once. Fails on keys the host can't read. Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn set_keybinding(
                 id: &str,
@@ -20166,6 +20167,7 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn set_plugin_enabled(id: &str, enabled: bool) -> () {
                 unsafe {
@@ -20321,6 +20323,7 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Scaffold a new plugin from the template and open a Claude thread on it.
+            /// Needs the "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn create_plugin(name: &str, idea: &str) -> () {
                 unsafe {
@@ -20351,7 +20354,8 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Merge the pending update of a customized built-in into your copy with
             /// Claude: writes the merge (conflict markers included) into the copy,
-            /// keeps a backup, and opens a Claude thread to finish it.
+            /// keeps a backup, and opens a Claude thread to finish it. Built-in
+            /// plugins only.
             #[allow(async_fn_in_trait)]
             pub fn merge_plugin_update(id: &str) -> () {
                 unsafe {
@@ -20373,7 +20377,7 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Stop using your copy of a built-in (it's moved to a backup folder) and
-            /// go back to the built-in.
+            /// go back to the built-in. Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn reset_plugin(id: &str) -> () {
                 unsafe {
@@ -20470,7 +20474,7 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Remove the private toolchain.
+            /// Remove the private toolchain. Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn remove_toolchain() -> () {
                 unsafe {
@@ -20645,7 +20649,8 @@ pub mod hal {
             /// Choose the Claude config folder (none or "": the default; `~` is
             /// expanded). It must exist. Threads keep working: a thread's session is
             /// copied into the new folder when it next resumes. Running turns finish
-            /// in the old one.
+            /// in the old one. Needs the "process" capability (Claude runs that
+            /// folder's hooks), except for built-ins.
             #[allow(async_fn_in_trait)]
             pub fn set_claude_config_dir(
                 dir: ::core::option::Option<&str>,
@@ -20989,6 +20994,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Change what new threads start with. Threads already open keep theirs.
+            /// Changing the mode to anything but `ask` or `plan` needs the "threads"
+            /// capability.
             #[allow(async_fn_in_trait)]
             pub fn set_new_thread_defaults(
                 defaults: &ThreadDefaults,
