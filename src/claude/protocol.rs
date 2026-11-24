@@ -90,7 +90,7 @@ fn parse_task(subtype: &str, msg: &Value) -> Option<TaskEvent> {
 
 /// How a request used the prompt cache, from its `usage`.
 fn parse_cache(usage: &Value) -> CacheUsage {
-    let tokens = parse_tokens(usage);
+    let (tokens, _) = parse_tokens(usage);
     CacheUsage {
         read: tokens.cache_read,
         written_5m: tokens.written_5m,
@@ -98,48 +98,56 @@ fn parse_cache(usage: &Value) -> CacheUsage {
     }
 }
 
-/// A request's tokens, from a message's `usage`.
-fn parse_tokens(usage: &Value) -> TokenCounts {
-    let n = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let lifetimes = |c: &Value| {
-        let n = |key| c.get(key).and_then(Value::as_u64).unwrap_or(0);
-        (n("ephemeral_5m_input_tokens"), n("ephemeral_1h_input_tokens"))
-    };
+/// A request's tokens, from a message's `usage`, and whether the cache
+/// writes' split by lifetime is a guess (only their total was there).
+fn parse_tokens(usage: &Value) -> (TokenCounts, bool) {
+    let lifetimes =
+        |c: &Value| (count(c, "ephemeral_5m_input_tokens"), count(c, "ephemeral_1h_input_tokens"));
     // By lifetime: on the usage itself, or (at the end of a stream) per
     // server-side iteration.
-    let (written_5m, written_1h) =
+    let split =
         match (usage.get("cache_creation"), usage.get("iterations").and_then(Value::as_array)) {
-            (Some(c), _) => lifetimes(c),
-            (None, Some(iterations)) => iterations
-                .iter()
-                .filter_map(|i| i.get("cache_creation"))
-                .map(lifetimes)
-                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
-            (None, None) => (0, 0),
+            (Some(c), _) => Some(lifetimes(c)),
+            (None, Some(iterations)) => Some(
+                iterations
+                    .iter()
+                    .filter_map(|i| i.get("cache_creation"))
+                    .map(lifetimes)
+                    .fold((0u64, 0u64), |(a, b), (c, d)| {
+                        (a.saturating_add(c), b.saturating_add(d))
+                    }),
+            ),
+            (None, None) => None,
         };
-    let (written_5m, written_1h) =
-        with_unsplit(written_5m, written_1h, n("cache_creation_input_tokens"));
-    TokenCounts {
-        input: n("input_tokens"),
-        output: n("output_tokens"),
-        cache_read: n("cache_read_input_tokens"),
+    let total = count(usage, "cache_creation_input_tokens");
+    let (written_5m, written_1h) = split.unwrap_or((0, 0));
+    let (written_5m, written_1h) = with_unsplit(written_5m, written_1h, total);
+    let tokens = TokenCounts {
+        input: count(usage, "input_tokens"),
+        output: count(usage, "output_tokens"),
+        cache_read: count(usage, "cache_read_input_tokens"),
         written_5m,
         written_1h,
-    }
+    };
+    (tokens, split.is_none() && total > 0)
+}
+
+/// A token count (0 when missing).
+fn count(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
 /// One model's tokens, from a `result`'s `model_usage_since_last_result`.
 fn parse_model_tokens(usage: &Value) -> TokenCounts {
-    let n = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (written_5m, written_1h) = with_unsplit(
-        n("cacheCreationEphemeral5mInputTokens"),
-        n("cacheCreationEphemeral1hInputTokens"),
-        n("cacheCreationInputTokens"),
+        count(usage, "cacheCreationEphemeral5mInputTokens"),
+        count(usage, "cacheCreationEphemeral1hInputTokens"),
+        count(usage, "cacheCreationInputTokens"),
     );
     TokenCounts {
-        input: n("inputTokens"),
-        output: n("outputTokens"),
-        cache_read: n("cacheReadInputTokens"),
+        input: count(usage, "inputTokens"),
+        output: count(usage, "outputTokens"),
+        cache_read: count(usage, "cacheReadInputTokens"),
         written_5m,
         written_1h,
     }
@@ -148,36 +156,65 @@ fn parse_model_tokens(usage: &Value) -> TokenCounts {
 /// Cache writes by lifetime, with whatever of the `total` the split leaves
 /// out (older CLIs report only the total) counted as 5-minute ones.
 fn with_unsplit(written_5m: u64, written_1h: u64, total: u64) -> (u64, u64) {
-    (written_5m + total.saturating_sub(written_5m + written_1h), written_1h)
+    let missing = total.saturating_sub(written_5m.saturating_add(written_1h));
+    (written_5m.saturating_add(missing), written_1h)
 }
 
-/// What a line says about token usage: a request's (an `assistant` line,
-/// or the end of the main agent's stream) or a turn's (`result`).
+/// What a line says about token usage: a request's (its stream's start
+/// and end, an `assistant` line) or a turn's (`result`).
 fn parse_usage(msg: &Value) -> Option<AgentEvent> {
     let parent = str_field(msg, "parent_tool_use_id");
     match msg.get("type")?.as_str()? {
-        // The figures as the request started (output tokens so far).
+        // The figures as the reply started (output tokens so far). The
+        // stream's start has them too, but subagents' replies don't stream.
         "assistant" => {
             let message = msg.get("message")?;
-            Some(AgentEvent::Usage(RequestUsage {
-                message_id: str_field(message, "id").unwrap_or_default(),
-                parent_tool_use_id: parent,
-                model: str_field(message, "model"),
-                tokens: parse_tokens(message.get("usage")?),
-            }))
-        }
-        // The final figures, for the message streaming now. Subagents'
-        // requests don't stream, so theirs keep the output counted at
-        // the start.
-        "stream_event" if parent.is_none() => {
-            let event = msg.get("event")?;
-            if event.get("type")?.as_str()? != "message_delta" {
+            let model = str_field(message, "model");
+            // Made by Claude Code itself (an API error, "Login expired"):
+            // no request.
+            if model.as_deref() == Some("<synthetic>") {
+                return None;
+            }
+            let (tokens, writes_unsplit) = parse_tokens(message.get("usage")?);
+            if tokens == TokenCounts::default() {
                 return None;
             }
             Some(AgentEvent::Usage(RequestUsage {
-                tokens: parse_tokens(event.get("usage")?),
-                ..RequestUsage::default()
+                message_id: str_field(message, "id").unwrap_or_default(),
+                parent_tool_use_id: parent,
+                model,
+                tokens,
+                writes_unsplit,
             }))
+        }
+        // The main agent's stream: its start (so a reply interrupted before
+        // its first block is counted too), and its end, with the final
+        // output for the message streaming now. Subagents' replies don't
+        // stream: theirs keep the output counted at the start.
+        "stream_event" if parent.is_none() => {
+            let event = msg.get("event")?;
+            match event.get("type")?.as_str()? {
+                "message_start" => {
+                    let message = event.get("message")?;
+                    let (tokens, writes_unsplit) = parse_tokens(message.get("usage")?);
+                    Some(AgentEvent::Usage(RequestUsage {
+                        message_id: str_field(message, "id")?,
+                        parent_tool_use_id: None,
+                        model: str_field(message, "model"),
+                        tokens,
+                        writes_unsplit,
+                    }))
+                }
+                "message_delta" => {
+                    let (tokens, writes_unsplit) = parse_tokens(event.get("usage")?);
+                    Some(AgentEvent::Usage(RequestUsage {
+                        tokens,
+                        writes_unsplit,
+                        ..RequestUsage::default()
+                    }))
+                }
+                _ => None,
+            }
         }
         // This turn's share (`modelUsage` has the session's totals). Older
         // CLIs leave it out: the turn goes without.
@@ -839,7 +876,6 @@ mod tests {
         assert_eq!(cache.written_5m, 10);
     }
 
-    /// Lines as CLI 2.1.330 writes them for a background command that was stopped.
     /// Lines as Claude Code 2.x writes them (`--include-partial-messages`).
     #[test]
     fn parses_token_usage() {
@@ -850,6 +886,26 @@ mod tests {
             written_5m,
             written_1h,
         };
+        let usage = |id: &str, model: Option<&str>, tokens, writes_unsplit| {
+            AgentEvent::Usage(RequestUsage {
+                message_id: id.into(),
+                parent_tool_use_id: None,
+                model: model.map(Into::into),
+                tokens,
+                writes_unsplit,
+            })
+        };
+        // The stream's start: its event, then the request's usage so far
+        // (a reply interrupted before its first block still counts).
+        let start = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m1","model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":2,"cache_creation_input_tokens":494,"cache_read_input_tokens":23053,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":494},"output_tokens":7}}}}"#;
+        let events = parse_events(start);
+        assert!(
+            matches!(&events[0], AgentEvent::MessageStart { message_id } if message_id == "m1")
+        );
+        assert_eq!(
+            events[1],
+            usage("m1", Some("claude-haiku-5-5"), tokens(2, 7, 23053, 0, 494), false)
+        );
         // An assistant line: its event, then the request's usage.
         let assistant = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"claude-haiku-5-5","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":494,"cache_read_input_tokens":23053,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":494},"output_tokens":7}}}"#;
         let events = parse_events(assistant);
@@ -858,30 +914,27 @@ mod tests {
         );
         assert_eq!(
             events[1],
-            AgentEvent::Usage(RequestUsage {
-                message_id: "m1".into(),
-                parent_tool_use_id: None,
-                model: Some("claude-haiku-5-5".into()),
-                tokens: tokens(2, 7, 23053, 0, 494),
-            })
+            usage("m1", Some("claude-haiku-5-5"), tokens(2, 7, 23053, 0, 494), false)
         );
-        // A subagent's, with its tool call.
+        // A subagent's, with its tool call; no split by lifetime (an older
+        // CLI): all 5-minute, a guess.
         let sub = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"s1","model":"claude-haiku-5-5","content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":11917,"cache_read_input_tokens":0,"output_tokens":1}}}"#;
         let events = parse_events(sub);
-        let AgentEvent::Usage(usage) = &events[1] else { panic!("{events:?}") };
-        assert_eq!(usage.parent_tool_use_id.as_deref(), Some("toolu_1"));
-        // No split by lifetime (an older CLI): 5-minute.
-        assert_eq!(usage.tokens, tokens(2, 1, 0, 11917, 0));
+        let AgentEvent::Usage(sub) = &events[1] else { panic!("{events:?}") };
+        assert_eq!(sub.parent_tool_use_id.as_deref(), Some("toolu_1"));
+        assert_eq!((sub.tokens, sub.writes_unsplit), (tokens(2, 1, 0, 11917, 0), true));
+        // Claude Code's own messages (an API error) aren't requests.
+        let synthetic = r#"{"type":"assistant","message":{"id":"x","model":"<synthetic>","content":[{"type":"text","text":"API Error"}],"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        assert!(matches!(&parse_events(synthetic)[..], [AgentEvent::Assistant { .. }]));
+        let bare = r#"{"type":"assistant","message":{"id":"m","content":[]}}"#;
+        assert_eq!(parse_events(bare).len(), 1, "no usage, no usage event");
         // The end of the main agent's stream: the final output, for the
         // message streaming now; the split is per iteration.
         let delta = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":494,"cache_read_input_tokens":23053,"output_tokens":146,"iterations":[{"input_tokens":2,"output_tokens":146,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":494},"type":"message"}]}}}"#;
-        assert_eq!(
-            parse_events(delta),
-            [AgentEvent::Usage(RequestUsage {
-                tokens: tokens(2, 146, 23053, 0, 494),
-                ..Default::default()
-            })]
-        );
+        assert_eq!(parse_events(delta), [usage("", None, tokens(2, 146, 23053, 0, 494), false)]);
+        // A thin one: only the output, or a total written without a split.
+        let thin = r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":146,"cache_creation_input_tokens":494}}}"#;
+        assert_eq!(parse_events(thin), [usage("", None, tokens(0, 146, 0, 494, 0), true)]);
         // Without usage, nothing; a subagent's stream isn't read.
         assert!(
             parse_events(r#"{"type":"stream_event","event":{"type":"message_delta"}}"#).is_empty()
@@ -892,8 +945,6 @@ mod tests {
             )
             .is_empty()
         );
-        let bare = r#"{"type":"assistant","message":{"id":"m","content":[]}}"#;
-        assert_eq!(parse_events(bare).len(), 1, "no usage, no usage event");
         // The result: the turn's usage per model first, then the result.
         let result = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.005,"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"costUSD":0.005}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":25,"cacheReadInputTokens":23606,"cacheCreationInputTokens":515,"costUSD":0.00035196,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":515}}}"#;
         let events = parse_events(result);
@@ -912,8 +963,15 @@ mod tests {
         let old = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01}"#;
         assert!(matches!(&parse_events(old)[..], [AgentEvent::Result(_)]));
         assert!(parse_events("not json").is_empty());
+        // Huge counts don't overflow.
+        let huge = format!(
+            r#"{{"cache_creation_input_tokens":1,"iterations":[{{"cache_creation":{{"ephemeral_5m_input_tokens":{m}}}}},{{"cache_creation":{{"ephemeral_5m_input_tokens":{m}}}}}]}}"#,
+            m = u64::MAX
+        );
+        let _ = parse_tokens(&serde_json::from_str::<Value>(&huge).unwrap());
     }
 
+    /// Lines as CLI 2.1.330 writes them for a background command that was stopped.
     #[test]
     fn parses_task_messages() {
         let task = |line| match parse_line(line) {

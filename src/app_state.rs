@@ -818,16 +818,7 @@ impl AppState {
         };
         let mut snapshot: store::ThreadSnapshot =
             serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        let now = store::now_unix();
-        snapshot.id = uuid::Uuid::new_v4().to_string();
-        snapshot.title = Some(format!("{title} (fork)"));
-        snapshot.created_at = now;
-        snapshot.updated_at = now;
-        snapshot.total_cost = 0.;
-        snapshot.outbox.clear();
-        snapshot.fork_pending = true;
-        // The original stands for the import; a fork is a thread of its own.
-        snapshot.imported = None;
+        as_fork(&mut snapshot, &title, store::now_unix());
         let fork = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&fork, cx);
         let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
@@ -1598,6 +1589,21 @@ fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Make a thread's saved state a fork of it: a thread of its own, from now
+/// on, whose cost and token use start at nothing (they're the original's).
+fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
+    snapshot.id = uuid::Uuid::new_v4().to_string();
+    snapshot.title = Some(format!("{title} (fork)"));
+    snapshot.created_at = now;
+    snapshot.updated_at = now;
+    snapshot.total_cost = 0.;
+    snapshot.tokens = crate::tokens::TokenLog::default();
+    snapshot.outbox.clear();
+    snapshot.fork_pending = true;
+    // The original stands for the import; a fork is a thread of its own.
+    snapshot.imported = None;
+}
+
 /// Whether two folders are the same, through symlinks (`/tmp` and
 /// `/private/tmp`) when they exist.
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -1611,6 +1617,20 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_starts_without_the_originals_cost_and_tokens() {
+        let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        original.total_cost = 1.5;
+        original.tokens.turn(Vec::new(), 3, 10);
+        let bytes = store::encode_thread(&original.snapshot()).unwrap();
+        let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        as_fork(&mut fork, "T", 20);
+        assert_ne!(fork.id, original.id);
+        assert_eq!((fork.title.as_deref(), fork.total_cost), (Some("T (fork)"), 0.));
+        assert!(fork.tokens.is_empty());
+        assert!(fork.fork_pending);
+    }
 
     #[test]
     fn unreadable_threads_go_before_the_next_thread_kept() {

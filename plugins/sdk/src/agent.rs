@@ -914,8 +914,12 @@ pub struct RequestUsage {
     /// generated when it started (Claude Code), its output is a lower
     /// bound; [`Event::TurnUsage`] has the real total.
     pub tokens: TokenCounts,
+    /// You know only the total written to the cache: `written_5m` holds it
+    /// all, a guess. It doesn't replace a split you reported before for the
+    /// message, unless it's more.
+    pub writes_unsplit: bool,
 }
-persist!(RequestUsage { message_id, parent_tool_use_id, model, tokens });
+persist!(RequestUsage { message_id, parent_tool_use_id, model, tokens, writes_unsplit });
 
 /// One model's share of a turn (see [`Event::TurnUsage`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1083,6 +1087,7 @@ mod tests {
                     written_5m: 4,
                     written_1h: 5,
                 },
+                writes_unsplit: true,
             }),
             Event::TurnUsage {
                 models: vec![ModelUsage {
