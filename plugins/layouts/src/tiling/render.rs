@@ -95,10 +95,17 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
 }
 
 impl Tiling {
-    /// The layout, `width` px wide (0 until it's known). `titlebar`: its
-    /// top row doubles as the window's title bar (nothing is drawn above it).
-    /// `numbered`: ⌃ is held, so each pane shows the digit that goes to it.
-    pub fn render(&self, width: f32, titlebar: bool, numbered: bool) -> El {
+    /// The layout, `width` × `height` px (0 until it's known), and how
+    /// dragging each pane and tab looks (see [`Tiling::drag_cards`]).
+    /// `titlebar`: its top row doubles as the window's title bar (nothing
+    /// is drawn above it). `numbered`: ⌃ is held, so each pane shows the
+    /// digit that goes to it.
+    pub fn render(
+        &self,
+        (width, height): (f32, f32),
+        titlebar: bool,
+        numbered: bool,
+    ) -> (El, Vec<DragCard>) {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -115,10 +122,11 @@ impl Tiling {
             numbered: Vec::new(),
             dragging: None,
         };
+        let cards = self.drag_cards(&cx.catalog, width, height);
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
         {
-            return self.focus_mode_view(pane, width, &mut cx);
+            return (self.focus_mode_view(pane, width, &mut cx), cards);
         }
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
@@ -126,7 +134,8 @@ impl Tiling {
         // Dragging a pane by its header, or a tab: the panes as the drop
         // would leave them, under drop zones laid out as they are without it.
         let dragged = if chosen.is_none() { self.dragged() } else { None };
-        let zones = dragged.as_ref().zip(self.drag).and_then(|(_, d)| self.drag_zones(d.source));
+        let zones =
+            dragged.as_ref().zip(self.drag).and_then(|(_, d)| self.drag_zones(d.source, titlebar));
         let tree = match (&chosen, &dragged) {
             (Some(chosen), _) => {
                 cx.ghost = Some(chosen.pane);
@@ -160,7 +169,7 @@ impl Tiling {
             None
         };
         // Half the gap around the layout, and half around each pane.
-        div()
+        let el = div()
             .size_full()
             .relative()
             .p(ISLAND_GAP / 2.)
@@ -168,7 +177,8 @@ impl Tiling {
             .when_some(resizing, |d, overlay| d.child(overlay))
             .when_some(zones, |d, zones| {
                 d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
-            })
+            });
+        (el, cards)
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.

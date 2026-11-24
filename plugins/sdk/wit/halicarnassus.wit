@@ -2006,12 +2006,13 @@ interface host {
     /// (`"pane:"`), to show where one would land as it moves: you get
     /// `ui-event::action(action)` when one starts, when the target it
     /// would land on (or the edge of it) changes, and when it ends, dropped
-    /// or not; `current-drag` says where it is. While one is under way the
-    /// host draws no highlight over your `drop` targets (a `list-drops`
-    /// line still shows): drawing where it lands is up to you. Replaces
+    /// or not; `current-drag` says where it is. Over your `drop` targets
+    /// whose action starts with one of `drawn` (`"tile-drop"` covers
+    /// `tile-drop:<id>`), the host draws no highlight while one is under
+    /// way: you show where it lands there. Others keep theirs. Replaces
     /// what you set before; set it in `init` (it's forgotten when your
     /// plugin reloads).
-    watch-drags: func(prefixes: list<string>, action: string);
+    watch-drags: func(prefixes: list<string>, drawn: list<string>, action: string);
     /// The drag `watch-drags` follows, while one is under way.
     current-drag: func() -> option<drag-state>;
     /// Draw these drags of yours as small windows under the pointer (a

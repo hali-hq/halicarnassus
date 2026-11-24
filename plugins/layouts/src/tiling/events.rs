@@ -8,25 +8,22 @@ impl Tiling {
         {
             return;
         }
-        let (axis, before) = match split_of(edge) {
-            Some(split) => split,
-            None => {
-                // Swap what the two panes show (and the names the user gave it).
-                let shown = |p: &Pane| (p.show.clone(), p.name.clone());
-                let (Some(a), Some(b)) =
-                    (self.root.pane(source).map(shown), self.root.pane(target).map(shown))
-                else {
-                    return;
-                };
-                for (id, (show, name)) in [(source, b), (target, a)] {
-                    if let Some(pane) = self.root.pane_mut(id) {
-                        pane.show = show;
-                        pane.name = name;
-                    }
-                }
-                self.focus(target);
+        let Some((axis, before)) = split_of(edge) else {
+            // Swap what the two panes show (and the names the user gave it).
+            let shown = |p: &Pane| (p.show.clone(), p.name.clone());
+            let (Some(a), Some(b)) =
+                (self.root.pane(source).map(shown), self.root.pane(target).map(shown))
+            else {
                 return;
+            };
+            for (id, (show, name)) in [(source, b), (target, a)] {
+                if let Some(pane) = self.root.pane_mut(id) {
+                    pane.show = show;
+                    pane.name = name;
+                }
             }
+            self.focus(target);
+            return;
         };
         if let Some(pane) = self.root.take(source) {
             self.root.insert(target, pane, axis, before, &mut self.next_id);

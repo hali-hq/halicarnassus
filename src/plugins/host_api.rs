@@ -781,8 +781,12 @@ impl Host for HostState {
         self.effects.push(Effect::ListDrops(targets));
     }
 
-    fn watch_drags(&mut self, prefixes: Vec<String>, action: String) {
-        self.effects.push(Effect::WatchDrags(prefixes, action));
+    fn watch_drags(&mut self, prefixes: Vec<String>, drawn: Vec<String>, action: String) {
+        self.effects.push(Effect::WatchDrags(super::registry::DragWatch {
+            prefixes,
+            drawn,
+            action,
+        }));
     }
 
     fn current_drag(&mut self) -> Option<t::DragState> {

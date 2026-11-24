@@ -108,8 +108,8 @@ pub enum Effect {
     SetViewKeys(Vec<String>),
     /// `list-drops`: action prefixes and their list's axis.
     ListDrops(Vec<(String, t::Axis)>),
-    /// `watch-drags`: `drag`-action prefixes, and the action they send.
-    WatchDrags(Vec<String>, String),
+    /// `watch-drags`: the drags a plugin follows.
+    WatchDrags(super::registry::DragWatch),
     /// `drag-cards`: drags drawn as small windows.
     DragCards(Vec<t::DragCard>),
     /// `divider-clicks`: the action a click on a divider sends ("" for none).

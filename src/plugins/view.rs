@@ -1077,19 +1077,20 @@ impl PluginView {
                             let registry = cx.try_global::<registry::PluginRegistry>();
                             let card =
                                 registry.and_then(|r| r.drag_card(&drag.plugin, drag.payload()));
-                            let watch =
-                                registry.and_then(|r| r.drag_watch(&drag.plugin, drag.payload()));
+                            let watch = registry
+                                .and_then(|r| r.drag_watch(&drag.plugin, drag.payload()))
+                                .cloned();
                             let look = match card {
                                 Some(card) => Ghost::Card(card),
                                 None => Ghost::Label(drag.label()),
                             };
                             let ghost = cx.new(|_| DragGhost(Some((look, grab))));
-                            if let Some(action) = watch {
+                            if let Some(watch) = watch {
                                 FollowedDrag::start(
                                     FollowedDrag {
                                         plugin: drag.plugin.clone(),
                                         view: view.clone(),
-                                        action,
+                                        watch,
                                         payload: drag.payload().to_owned(),
                                         over: None,
                                         alive,
@@ -1939,8 +1940,9 @@ impl PluginView {
                 t::DropEdge::Right => line.top_0().bottom_0().right_0().w(thick),
             });
         }
-        // A drag the plugin follows: it draws where it lands (`watch-drags`).
-        if followed_drag(&self.plugin, cx).is_some() {
+        // A drag the plugin follows, over a target where it shows where the
+        // drag lands itself (`watch-drags`).
+        if following(&self.plugin, cx).is_some_and(|d| d.watch.draws(action)) {
             return None;
         }
         let area = div()
@@ -2737,8 +2739,9 @@ struct FollowedDrag {
     plugin: SharedString,
     /// The view it started in, which hears about it.
     view: WeakEntity<PluginView>,
-    /// What the view hears: `ui-event::action(action)`.
-    action: String,
+    /// What the view hears (`ui-event::action`), and the targets where it
+    /// shows where the drag lands itself.
+    watch: registry::DragWatch,
     payload: String,
     /// Where it would land now: a target's action, and the edge.
     over: Option<(String, t::DropEdge)>,
@@ -2756,7 +2759,8 @@ impl FollowedDrag {
     /// once it ends. GPUI lets go of the ghost when the drag ends, dropped
     /// or not, so its release is the end.
     fn start(drag: FollowedDrag, ghost: &Entity<DragGhost>, cx: &mut App) {
-        let (view, action, alive) = (drag.view.clone(), drag.action.clone(), drag.alive.clone());
+        let (view, action, alive) =
+            (drag.view.clone(), drag.watch.action.clone(), drag.alive.clone());
         cx.set_global(FollowedDrags(Some(drag)));
         cx.defer({
             let (view, action) = (view.clone(), action.clone());
@@ -2778,16 +2782,12 @@ impl FollowedDrag {
     /// The target the followed drag would land on changed (`over`: its
     /// action and edge, none for none): tell its view.
     fn moved(over: Option<(String, t::DropEdge)>, cx: &mut App) {
-        let tell = cx.try_global::<FollowedDrags>().is_some_and(|f| f.0.is_some()).then(|| {
-            cx.update_global::<FollowedDrags, _>(|f, _| {
-                let drag = f.0.as_mut()?;
-                (drag.over != over).then(|| {
-                    drag.over = over;
-                    (drag.view.clone(), drag.action.clone())
-                })
-            })
+        let tell = cx.update_default_global::<FollowedDrags, _>(|f, _| {
+            let drag = f.0.as_mut().filter(|d| d.over != over)?;
+            drag.over = over;
+            Some((drag.view.clone(), drag.watch.action.clone()))
         });
-        if let Some(Some((view, action))) = tell {
+        if let Some((view, action)) = tell {
             Self::tell(&view, action, cx);
         }
     }
@@ -2801,9 +2801,14 @@ impl FollowedDrag {
 
 /// The drag `plugin` follows (`watch-drags`), while it's under way.
 pub(super) fn followed_drag(plugin: &str, cx: &App) -> Option<t::DragState> {
+    let drag = following(plugin, cx)?;
+    Some(t::DragState { payload: drag.payload.clone(), over: drag.over.clone() })
+}
+
+/// The drag `plugin` follows, while it's under way.
+fn following<'a>(plugin: &str, cx: &'a App) -> Option<&'a FollowedDrag> {
     let drag = cx.try_global::<FollowedDrags>()?.0.as_ref()?;
-    (drag.plugin == plugin && drag.alive.strong_count() > 0)
-        .then(|| t::DragState { payload: drag.payload.clone(), over: drag.over.clone() })
+    (drag.plugin == plugin && drag.alive.strong_count() > 0).then_some(drag)
 }
 
 /// How a drag looks under the pointer.

@@ -59,7 +59,7 @@ use self::{
     drag::*, focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History,
 };
 pub use self::{
-    drag::{DRAG_PREFIXES, DRAG_WATCH},
+    drag::{DRAG_DRAWN, DRAG_PREFIXES, DRAG_WATCH},
     focus::Dir,
     presets::Preset,
     render::title_of,

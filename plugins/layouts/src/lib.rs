@@ -160,12 +160,9 @@ impl Layouts {
         }
     }
 
-    /// Tell the host how dragging each pane looks (a small window with its
-    /// name, the pane's shape), when that changes. `width` × `height`: the
-    /// layout's size; the workspaces' bar, when shown, takes a little of it,
-    /// which a card scaled down doesn't show.
-    fn publish_drag_cards(&mut self, width: f32, height: f32) {
-        let cards = self.ws.tiling().drag_cards(width, height);
+    /// Tell the host how dragging each pane and tab looks (a small window
+    /// with its name, the pane's shape), when that changes.
+    fn publish_drag_cards(&mut self, cards: &[DragCard]) {
         let now: Vec<_> = cards
             .iter()
             .map(|c| {
@@ -175,7 +172,7 @@ impl Layouts {
             .collect();
         if self.published_cards != now {
             self.published_cards = now;
-            host::drag_cards(&cards);
+            host::drag_cards(cards);
         }
     }
 
@@ -442,7 +439,11 @@ impl Plugin for Layouts {
         // A click on a divider selects it for the resize keys.
         host::divider_clicks(tiling::DIVIDER_CLICK);
         // A pane dragged by its header: the panes make room where it would land.
-        host::watch_drags(&tiling::DRAG_PREFIXES.map(str::to_owned), tiling::DRAG_WATCH);
+        host::watch_drags(
+            &tiling::DRAG_PREFIXES.map(str::to_owned),
+            &tiling::DRAG_DRAWN.map(str::to_owned),
+            tiling::DRAG_WATCH,
+        );
         // State from a build before workspaces has none: load what's saved instead.
         let has_workspaces =
             previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
@@ -613,20 +614,22 @@ impl Plugin for Layouts {
         self.ws.publish_context();
         self.publish_accent();
         self.publish_command_states();
-        self.publish_drag_cards(view.width, view.height);
         // With several workspaces, their tabs take the title bar (not in
-        // focus mode: the pane's own tabs do).
-        let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
-            div().size_full().flex_col().child(self.ws.render_bar()).child(
-                div().flex_1().min_h_0().child(self.ws.tiling().render(
-                    view.width,
-                    false,
-                    self.numbered,
-                )),
-            )
+        // focus mode: the pane's own tabs do). That takes a little of the
+        // height, which a drag card, scaled down, doesn't show.
+        let size = (view.width, view.height);
+        let (layout, cards) = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
+            let (panes, cards) = self.ws.tiling().render(size, false, self.numbered);
+            let layout = div()
+                .size_full()
+                .flex_col()
+                .child(self.ws.render_bar())
+                .child(div().flex_1().min_h_0().child(panes));
+            (layout, cards)
         } else {
-            self.ws.tiling().render(view.width, true, self.numbered)
+            self.ws.tiling().render(size, true, self.numbered)
         };
+        self.publish_drag_cards(&cards);
         if !self.picker_ticking && self.ws.tiling().shows_picker() {
             self.picker_ticking = true;
             host::set_timer(PICKER_TICK_MS, PICKER_TICK);

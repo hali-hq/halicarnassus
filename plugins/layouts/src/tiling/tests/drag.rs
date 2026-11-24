@@ -49,9 +49,10 @@ fn a_drag_is_a_pane_and_where_it_would_land() {
     let over = |action, edge| t.mouse_drag(&state("pane:10", Some((action, edge))));
     assert_eq!(over("tile-drop:11", DropEdge::Right), drag(Over::Pane(11, DropEdge::Right)));
     assert_eq!(over("tile-drop-home", DropEdge::Center), drag(Over::Home));
-    // Over something else of ours (a workspace tab), or nothing: lifted out.
+    // Over something else of ours (a workspace tab): lifted out of here.
     assert_eq!(over("ws-drop:1", DropEdge::Left), drag(Over::Nothing));
-    assert_eq!(t.mouse_drag(&state("pane:10", None)), drag(Over::Nothing));
+    // Over no target at all (a gap): a drop leaves it, so nothing moves.
+    assert_eq!(t.mouse_drag(&state("pane:10", None)), drag(Over::Home));
     // Over itself can't happen (its zone is gone), but means nothing.
     assert_eq!(over("tile-drop:10", DropEdge::Left), drag(Over::Nothing));
     // Not a pane of this tree, the sidebar, or a tab of a pane with one.
@@ -65,8 +66,10 @@ fn a_tab_is_where_it_is_until_it_is_over_a_pane() {
     let t = with_tabs();
     let drag = |over| Some(MouseDrag { source: Source::Tab(11, 2), over });
     let over = |action, edge| t.mouse_drag(&state("tab:11:2", Some((action, edge))));
-    // Over a strip (its own, to reorder), its own pane's centre, nothing.
+    // Over a strip (its own, to reorder), its own strip's empty end (its
+    // home zone), its own pane's centre, nothing.
     assert_eq!(over("tab-drop:11:0", DropEdge::Left), drag(Over::Home));
+    assert_eq!(over("tile-drop-home", DropEdge::Top), drag(Over::Home));
     assert_eq!(over("tile-drop:11", DropEdge::Center), drag(Over::Home));
     assert_eq!(t.mouse_drag(&state("tab:11:2", None)), drag(Over::Home));
     // Beside its own pane, or any other pane's edges and centre.
@@ -175,14 +178,32 @@ fn the_zones_are_the_panes_without_the_dragged_one_and_its_home() {
         out
     };
     assert_eq!(
-        targets(t.drag_zones(Source::Pane(10)).unwrap()),
+        targets(t.drag_zones(Source::Pane(10), true).unwrap()),
         ["tile-drop-home", "tile-drop:11", "tile-drop:2", "tile-drop:3"]
     );
-    // A tab: every pane, its own too.
+    // A tab: every pane, its own too, and its strip as its home.
     assert_eq!(
-        targets(t.drag_zones(Source::Tab(11, 0)).unwrap()),
-        ["tile-drop:10", "tile-drop:11", "tile-drop:2", "tile-drop:3"]
+        targets(t.drag_zones(Source::Tab(11, 0), true).unwrap()),
+        ["tile-drop-home", "tile-drop:10", "tile-drop:11", "tile-drop:2", "tile-drop:3"]
     );
+}
+
+#[test]
+fn the_sidebar_takes_no_tab() {
+    let mut t = with_tabs();
+    assert!(!t.drop_tab_out((11, 0), 2, DropEdge::Center));
+    // Beside it is fine: a pane of its own.
+    assert!(t.drop_tab_out((11, 0), 2, DropEdge::Right));
+}
+
+#[test]
+fn leaving_the_workspace_forgets_the_drag() {
+    // A pane dropped on another workspace's tab: the drag's end goes to
+    // the workspace on screen by then.
+    let mut t = three_panes();
+    t.drag = Some(MouseDrag { source: Source::Pane(10), over: Over::Nothing });
+    t.settle();
+    assert_eq!(t.drag, None);
 }
 
 #[test]
