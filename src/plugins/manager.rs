@@ -1289,6 +1289,7 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
             crate::ui::webview::close_plugin(id);
         }
         crate::processes::kill_plugin(id);
+        crate::http::close_plugin(id);
         super::session_store::clear(id);
     }
     registry::plugins_changed(cx);
@@ -1752,6 +1753,7 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     // built-in may have set the same ones).
     for (plugin_id, shared) in plugin_ids {
         crate::processes::kill_plugin(&plugin_id);
+        crate::http::close_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);
         if !shared {
             super::fs::unwatch_plugin(&plugin_id);

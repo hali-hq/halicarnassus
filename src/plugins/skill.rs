@@ -531,6 +531,27 @@ can show web pages, drawn by the system's WebKit:
 - `hal.browser` (`http:`/`https:` references) is the example. `host::select_input(id)` focuses
   an input with its text selected (its address bar uses it).
 
+## HTTP to local servers
+
+With the "local-network" capability (built-ins and your copies of them have it without asking),
+a plugin can make HTTP(S) requests, streamed, to servers on this Mac and the local network
+(Ollama, LM Studio, a dev server): `localhost`, loopback, private and link-local addresses, and
+names that resolve to them. Anything else fails with an error saying so. Use `hal_sdk::http`:
+
+- `http::post(url).json(&value).send("chat")?` (or `get`, `request(method, url)`, with
+  `.header`, `.bearer`, `.body`, `.timeout_ms`) starts it off the main thread and returns a
+  `Response`. At most 8 run at once per plugin.
+- Whenever something arrives you get `UiEvent::Action("chat")` with no view, about once a
+  frame at most: `response.state()` (status, headers, bytes received, done, error) and
+  `response.read()` / `read_string()` for the body bytes since the last read.
+- Streams: feed `read()` to `http::Sse` (server-sent events, OpenAI-compatible
+  `/v1/chat/completions` with `"stream": true`; `event.is_done()` is `data: [DONE]`) or
+  `http::Lines` (NDJSON). A 4xx/5xx status isn't an `error`: read the body, and
+  `http::status_error(status, &body)` words it.
+- `cancel()` stops one; `forget()` drops it (finished ones stay until then, the oldest going
+  past 32). Requests outlive hot reloads (keep `handle` and `offset`, then
+  `Response::from_handle`), but not the app restarting: `state()` is then `None`.
+
 ## Writing files, screenshots
 
 With the "write-files" capability: `host::write_file(path, bytes)` (atomic, makes folders),

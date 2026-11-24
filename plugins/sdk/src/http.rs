@@ -281,7 +281,6 @@ impl Sse {
                 None => (line.as_str(), ""),
             };
             match field {
-                "" => {} // a comment
                 "data" => {
                     if self.has_data {
                         self.data.push('\n');
@@ -290,6 +289,7 @@ impl Sse {
                     self.has_data = true;
                 }
                 "event" => self.event = value.to_owned(),
+                // Comments (an empty field), `id`, `retry`.
                 _ => {}
             }
         }
