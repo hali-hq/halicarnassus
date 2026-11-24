@@ -466,9 +466,8 @@ pub struct Thread {
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
     next_outgoing_id: u64,
-    /// Messages written to the CLI and not yet echoed back, oldest first: the
-    /// outbox id of a steered one, `None` for one already in the transcript.
-    written: VecDeque<Option<u64>>,
+    /// Messages written to the CLI and not yet echoed back, oldest first.
+    written: VecDeque<Written>,
     pub cache: Option<CacheState>,
     /// Unix seconds when the current API response started (the request time,
     /// near enough, for the cache).
@@ -554,9 +553,14 @@ pub struct ThreadHandoff {
     resolved_model: Option<String>,
     restart_after_turn: bool,
     mode_before_plan: Option<PermissionMode>,
-    /// Messages written and not yet echoed (see `Thread::written`).
+    /// Messages written and not yet echoed (see `Thread::written`): their
+    /// outbox ids.
     #[serde(default)]
     written: Vec<Option<u64>>,
+    /// Their texts as written, in the same order. Builds before echoes were
+    /// matched by text left it out; their messages match by position.
+    #[serde(default)]
+    written_text: Vec<String>,
     #[serde(default)]
     request_started: Option<u64>,
     /// Crons and wakeups the process holds (see `Thread::scheduled`).
@@ -1071,7 +1075,8 @@ impl Thread {
             self.updated_at = store::now_unix();
         }
 
-        let content = match message_content(&wire_text(&text, &envelope), &attachments) {
+        let wire = wire_text(&text, &envelope);
+        let content = match message_content(&wire, &attachments) {
             Ok(content) => content,
             Err(err) => {
                 self.notice(err, true);
@@ -1099,7 +1104,7 @@ impl Thread {
             self.session.as_ref().map(|s| s.send(AgentCommand::Send { content })).unwrap_or(Ok(()));
         match result {
             Ok(()) => {
-                self.written.push_back(None);
+                self.written.push_back(Written { id: None, text: Some(wire) });
                 self.set_running(true, cx);
             }
             Err(err) => {
@@ -1123,10 +1128,10 @@ impl Thread {
         let Some(session) = &self.session else {
             return self.queue_with(text, attachments, envelope, cx);
         };
-        let written =
-            message_content(&wire_text(&text, &envelope), &attachments).and_then(|content| {
-                session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}"))
-            });
+        let wire = wire_text(&text, &envelope);
+        let written = message_content(&wire, &attachments).and_then(|content| {
+            session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}"))
+        });
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
             cx.notify();
@@ -1142,7 +1147,7 @@ impl Thread {
             state: OutgoingState::Steering,
             envelope,
         });
-        self.written.push_back(Some(id));
+        self.written.push_back(Written { id: Some(id), text: Some(wire) });
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -1477,17 +1482,15 @@ impl Thread {
         Some((outgoing.text, outgoing.attachments))
     }
 
-    /// The CLI read the oldest message we wrote. A steered one joins the
-    /// transcript here; if no turn was running, the CLI just started one for it.
+    /// The CLI read one of the messages we wrote: the oldest with this text.
+    /// A steered one joins the transcript here; if no turn was running, the
+    /// CLI just started one for it. An echo that matches nothing we wrote
+    /// delivers nothing.
     fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(written) = self.written.pop_front() else { return };
-        if let Some(id) = written {
-            if let Some(o) = self.outbox.iter().find(|o| o.id == id)
-                && wire_text(&o.text, &o.envelope).trim() != text.trim()
-            {
-                log!("[thread {}] echo doesn't match the oldest steered message", self.id);
-            }
-            self.deliver(id);
+        match take_echoed(&mut self.written, text) {
+            Some(Written { id: Some(id), .. }) => self.deliver(id),
+            Some(Written { id: None, .. }) => {}
+            None => log!("[thread {}] echo matches no message we wrote", self.id),
         }
         if !self.is_running() {
             self.set_running(true, cx);
@@ -1997,7 +2000,8 @@ impl Thread {
             resolved_model: self.resolved_model.clone(),
             restart_after_turn: self.restart_after_turn,
             mode_before_plan: self.mode_before_plan,
-            written: self.written.iter().copied().collect(),
+            written: self.written.iter().map(|w| w.id).collect(),
+            written_text: self.written.iter().map(|w| w.text.clone().unwrap_or_default()).collect(),
             request_started: self.request_started,
             scheduled: self.scheduled.clone(),
         };
@@ -2030,7 +2034,7 @@ impl Thread {
         self.resolved_model = handoff.resolved_model;
         self.restart_after_turn = handoff.restart_after_turn;
         self.mode_before_plan = handoff.mode_before_plan;
-        self.written = handoff.written.into();
+        self.written = adopt_written(handoff.written, handoff.written_text);
         self.request_started = handoff.request_started;
         self.listen(session, events, cx);
         self.scheduled = handoff.scheduled;
@@ -2226,7 +2230,7 @@ impl Thread {
                 // `--replay-user-messages`): it folds steered messages in with
                 // the next tool results, so they're read now.
                 if !self.echoes() {
-                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                    for id in std::mem::take(&mut self.written).into_iter().filter_map(|w| w.id) {
                         self.deliver(id);
                     }
                     self.persist_dirty = true;
@@ -2293,7 +2297,7 @@ impl Thread {
                 self.set_running(false, cx);
                 // Without echoes, take steered messages as read during the turn.
                 if !self.echoes() {
-                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                    for id in std::mem::take(&mut self.written).into_iter().filter_map(|w| w.id) {
                         self.deliver(id);
                     }
                 }
@@ -2647,6 +2651,37 @@ impl ToolCall {
 
 /// A user message's content blocks: images first, then the text (the order
 /// the API docs recommend).
+/// A message written to the agent and not yet echoed back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Written {
+    /// The outbox id of a steered message; `None` for one already in the
+    /// transcript.
+    id: Option<u64>,
+    /// Its text as written; `None` when a build that didn't keep it handed
+    /// it over.
+    text: Option<String>,
+}
+
+/// Take the message `echo` echoes from `written`: the oldest whose text
+/// matches. One whose text isn't known (handed over by an older build)
+/// matches when it's the oldest left, as all did before.
+fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Option<Written> {
+    let echo = echo.trim();
+    let ix = written
+        .iter()
+        .position(|w| w.text.as_deref().is_some_and(|text| text.trim() == echo))
+        .or_else(|| written.front().is_some_and(|w| w.text.is_none()).then_some(0))?;
+    written.remove(ix)
+}
+
+/// [`Thread::written`] from a handoff's ids and texts. Texts that don't pair
+/// up with the ids (an older build's handoff has none) are unknown.
+fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<String>) -> VecDeque<Written> {
+    let known = texts.len() == ids.len();
+    let mut texts = texts.into_iter();
+    ids.into_iter().map(|id| Written { id, text: texts.next().filter(|_| known) }).collect()
+}
+
 fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>, String> {
     let mut content = Vec::new();
     for attachment in attachments {
@@ -2702,6 +2737,40 @@ fn make_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn written(entries: &[(Option<u64>, Option<&str>)]) -> VecDeque<Written> {
+        entries.iter().map(|&(id, text)| Written { id, text: text.map(str::to_owned) }).collect()
+    }
+
+    #[test]
+    fn echoes_match_by_text_not_position() {
+        let mut queue = written(&[(None, Some("first")), (Some(1), Some("steered"))]);
+        // An echo of something we didn't write takes nothing.
+        assert_eq!(take_echoed(&mut queue, "a hook's context"), None);
+        assert_eq!(queue.len(), 2);
+        // The steered message's echo takes it, even with an unechoed one ahead.
+        let taken = take_echoed(&mut queue, " steered\n").map(|w| w.id);
+        assert_eq!(taken, Some(Some(1)));
+        assert_eq!(take_echoed(&mut queue, "first").map(|w| w.id), Some(None));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn echoes_take_the_oldest_of_equal_texts() {
+        let mut queue = written(&[(Some(1), Some("again")), (Some(2), Some("again"))]);
+        assert_eq!(take_echoed(&mut queue, "again").map(|w| w.id), Some(Some(1)));
+        assert_eq!(take_echoed(&mut queue, "again").map(|w| w.id), Some(Some(2)));
+    }
+
+    #[test]
+    fn unknown_texts_match_by_position() {
+        let mut queue = adopt_written(vec![None, Some(3)], Vec::new());
+        assert_eq!(queue, written(&[(None, None), (Some(3), None)]));
+        assert_eq!(take_echoed(&mut queue, "anything").map(|w| w.id), Some(None));
+        assert_eq!(take_echoed(&mut queue, "else").map(|w| w.id), Some(Some(3)));
+        let known = adopt_written(vec![Some(4)], vec!["hi".into()]);
+        assert_eq!(known, written(&[(Some(4), Some("hi"))]));
+    }
 
     #[test]
     fn handed_over_places_past_the_transcript_are_dropped() {
