@@ -62,8 +62,12 @@ struct Proc {
     pid: i32,
     /// The PTY master (for resizing and finding the foreground job), if any.
     master: Option<OwnedFd>,
-    /// The descriptors the reader and writer threads use (for a handoff).
-    out_fd: RawFd,
+    /// Our own copy of the reader thread's descriptor, handed to the next build. A copy, so
+    /// it stays open (and its number ours) after the reader ends and closes its own.
+    out_fd: OwnedFd,
+    /// The writer thread's descriptor, for a handoff. Open while `input` is `Some`: the
+    /// writer keeps it until its channel closes. Not a copy: that would keep the child's
+    /// stdin open after we close it.
     in_fd: RawFd,
     /// Feeds the writer thread; `None` once stdin is closed.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
@@ -84,6 +88,10 @@ struct Shared {
     /// A handoff asked the reader to stop between reads; it's stopped.
     pause: AtomicBool,
     parked: AtomicBool,
+    /// The reader has ended (end of output): as good as parked, for good.
+    reader_done: AtomicBool,
+    /// A write to stdin failed (the child closed it, or exited): later ones would too.
+    stdin_broken: AtomicBool,
     notify: Notifier,
 }
 
@@ -100,7 +108,8 @@ pub struct ProcHandoff {
     pub started_at: u64,
     pub master_fd: Option<RawFd>,
     pub out_fd: RawFd,
-    pub in_fd: RawFd,
+    /// `None`: stdin was closed. Earlier builds always wrote one.
+    pub in_fd: Option<RawFd>,
     pub ring_start: u64,
     pub ring_file: PathBuf,
     pub title: String,
@@ -229,9 +238,13 @@ impl Registry {
         if proc.shared.out.lock().unwrap().exit.is_some() {
             return Err(format!("The process “{id}” has exited."));
         }
+        let closed = || format!("The input of “{id}” is closed.");
+        if proc.shared.stdin_broken.load(Ordering::Acquire) {
+            return Err(closed());
+        }
         let input = proc.input.lock().unwrap();
-        let sender = input.as_ref().ok_or_else(|| format!("The input of “{id}” is closed."))?;
-        sender.send(data.to_vec()).map_err(|_| format!("The input of “{id}” is closed."))
+        let sender = input.as_ref().ok_or_else(closed)?;
+        sender.send(data.to_vec()).map_err(|_| closed())
     }
 
     /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
@@ -323,7 +336,9 @@ impl Registry {
     }
 
     pub fn readers_parked(&self) -> bool {
-        self.procs.lock().unwrap().values().all(|p| p.shared.parked.load(Ordering::Acquire))
+        self.procs.lock().unwrap().values().all(|p| {
+            p.shared.parked.load(Ordering::Acquire) || p.shared.reader_done.load(Ordering::Acquire)
+        })
     }
 
     /// Describe every process for the next build, saving output buffers in
@@ -337,7 +352,11 @@ impl Registry {
             let o = proc.shared.out.lock().unwrap();
             let (data, start, _) = o.ring.read(0, BUFFER_BYTES);
             std::fs::write(&ring_file, &data)?;
-            let mut fds = vec![proc.out_fd, proc.in_fd];
+            // Stdin goes along only while it's open: once `input` is `None` the writer may
+            // have closed it, and its number may be someone else's.
+            let in_fd = proc.input.lock().unwrap().is_some().then_some(proc.in_fd);
+            let mut fds = vec![proc.out_fd.as_raw_fd()];
+            fds.extend(in_fd);
             fds.extend(proc.master.as_ref().map(|m| m.as_raw_fd()));
             for fd in fds {
                 crate::claude::session::set_cloexec(fd, false);
@@ -351,8 +370,8 @@ impl Registry {
                 cwd: proc.cwd.clone(),
                 started_at: proc.started_at,
                 master_fd: proc.master.as_ref().map(|m| m.as_raw_fd()),
-                out_fd: proc.out_fd,
-                in_fd: proc.in_fd,
+                out_fd: proc.out_fd.as_raw_fd(),
+                in_fd,
                 ring_start: start,
                 ring_file,
                 title: o.title.clone(),
@@ -506,6 +525,8 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         reaped_code: Mutex::new(None),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+        stdin_broken: AtomicBool::new(false),
         notify,
     });
 
@@ -565,37 +586,40 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
     drop(child);
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let program = command[0].clone();
+    let describe = |err: std::io::Error| format!("Couldn't start {program}: {err}");
     run(
         Proc {
             command,
             cwd: cwd.display().to_string(),
             started_at,
             pid,
-            out_fd: output.as_raw_fd(),
+            out_fd: output.try_clone().map_err(describe)?.into(),
             in_fd: input.as_raw_fd(),
             master,
             input: Mutex::new(None),
             shared,
         },
         output,
-        input,
+        Some(input),
         None,
     )
-    .map_err(|err| format!("Couldn't start {program}: {err}"))
+    .map_err(describe)
 }
 
 /// Take over a process an earlier build of the app handed over.
 fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::io::Result<Proc> {
     // SAFETY: the handoff passed these descriptors to us, open, and nothing
-    // else in this process uses them.
+    // else in this process uses them: the last build kept each one open while
+    // it was listed (see `Proc::out_fd`, `Proc::in_fd`), so no two share a number.
     let (output, input, master) = unsafe {
         (
             std::fs::File::from_raw_fd(h.out_fd),
-            std::fs::File::from_raw_fd(h.in_fd),
+            h.in_fd.map(|fd| std::fs::File::from_raw_fd(fd)),
             h.master_fd.map(|fd| OwnedFd::from_raw_fd(fd)),
         )
     };
-    let mut fds = vec![h.out_fd, h.in_fd];
+    let mut fds = vec![h.out_fd];
+    fds.extend(h.in_fd);
     fds.extend(h.master_fd);
     for fd in fds {
         crate::claude::session::set_cloexec(fd, true);
@@ -616,6 +640,8 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
         reaped_code: Mutex::new(h.reaped),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+        stdin_broken: AtomicBool::new(false),
         notify,
     });
     run(
@@ -624,8 +650,8 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
             cwd: h.cwd,
             started_at: h.started_at,
             pid: h.pid,
-            out_fd: h.out_fd,
-            in_fd: h.in_fd,
+            out_fd: output.try_clone()?.into(),
+            in_fd: h.in_fd.unwrap_or(-1),
             master,
             input: Mutex::new(None),
             shared,
@@ -638,10 +664,11 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
 
 /// Start the reader, writer and waiter threads for a process. `reaped`: it
 /// was already waited for (by an earlier build), with this code.
+/// `input`: stdin, `None` if it was closed already.
 fn run(
     mut proc: Proc,
     output: std::fs::File,
-    input: std::fs::File,
+    input: Option<std::fs::File>,
     reaped: Option<Option<i32>>,
 ) -> std::io::Result<Proc> {
     let is_pty = proc.master.is_some();
@@ -651,16 +678,23 @@ fn run(
         .name("process-out".into())
         .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))?;
 
-    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
-    std::thread::Builder::new().name("process-in".into()).spawn(move || {
-        let mut input = input;
-        for data in input_rx {
-            if input.write_all(&data).and_then(|()| input.flush()).is_err() {
-                break;
+    if let Some(mut input) = input {
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_shared = proc.shared.clone();
+        std::thread::Builder::new().name("process-in".into()).spawn(move || {
+            // Keeps `input` open until the channel closes, even after a failed write: a
+            // handoff passes its number on while `Proc::input` is `Some` (see `Proc::in_fd`).
+            for data in input_rx {
+                if writer_shared.stdin_broken.load(Ordering::Acquire) {
+                    continue;
+                }
+                if input.write_all(&data).and_then(|()| input.flush()).is_err() {
+                    writer_shared.stdin_broken.store(true, Ordering::Release);
+                }
             }
-        }
-    })?;
-    proc.input = Mutex::new(Some(input_tx));
+        })?;
+        proc.input = Mutex::new(Some(input_tx));
+    }
 
     let waiter_shared = proc.shared.clone();
     let pid = proc.pid;
@@ -746,7 +780,7 @@ fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: m
             Err(_) => break,
         }
     }
-    shared.parked.store(true, Ordering::Release);
+    shared.reader_done.store(true, Ordering::Release);
     let _ = done.send(());
 }
 
@@ -885,6 +919,48 @@ mod tests {
         wait_exit(&new, "p", "cat");
         assert_eq!(all_output(&new, "p", "cat"), "before\nafter\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that has exited (a terminal tab after `exit`) doesn't hold a
+    /// restart up, and what's handed over is still open.
+    #[test]
+    fn exited_processes_count_as_parked_and_hand_over_open_descriptors() {
+        let (old, _) = registry();
+        old.spawn("p", "done", opts(&["true"], None)).unwrap();
+        old.spawn("p", "closed", opts(&["cat"], None)).unwrap();
+        old.close_stdin("p", "closed");
+        wait_exit(&old, "p", "done");
+        wait_exit(&old, "p", "closed");
+
+        old.pause_readers(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old.readers_parked() {
+            assert!(Instant::now() < deadline, "an ended reader holds the handoff up");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dir = std::env::temp_dir().join(format!("hal-handoff-exited-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handed = old.handoff(&dir).unwrap();
+        // SAFETY: F_GETFD only reads a descriptor's flags.
+        let is_open = |fd: RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+        for h in &handed {
+            assert!(is_open(h.out_fd), "{}: output descriptor closed", h.id);
+            assert!(h.in_fd.is_none_or(is_open), "{}: input descriptor closed", h.id);
+        }
+        let closed = handed.iter().find(|h| h.id == "closed").unwrap();
+        assert_eq!(closed.in_fd, None, "closed stdin isn't handed over");
+        let done = handed.iter().find(|h| h.id == "done").unwrap();
+        assert!(done.in_fd.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoffs_from_earlier_builds_still_read() {
+        let json = r#"{"plugin":"p","id":"x","serial":1,"pid":5,"command":["sh"],"cwd":"/",
+            "started_at":0,"master_fd":null,"out_fd":7,"in_fd":8,"ring_start":0,
+            "ring_file":"/tmp/r","title":"","exit":null,"reaped":null}"#;
+        let h: ProcHandoff = serde_json::from_str(json).unwrap();
+        assert_eq!((h.out_fd, h.in_fd), (7, Some(8)));
     }
 
     #[test]

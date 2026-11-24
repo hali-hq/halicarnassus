@@ -62,16 +62,22 @@ pub const HELP: &str = "\
   other words starting with `--` are refused as unknown options. `--help` (or `-h`) shows a
   subcommand's usage.";
 
+/// A `hal thread` subcommand by its full name: aliases (`ls`, `rm`, `mv`)
+/// spelled out. Permission rules match on these (`hal_rules::canonical`), so
+/// every alias the dispatcher below accepts must be here.
+pub(super) fn subcommand(sub: &str) -> &str {
+    match sub {
+        "ls" => "list",
+        "rm" => "delete",
+        "mv" => "move",
+        sub => sub,
+    }
+}
+
 /// `hal thread <sub> --help`: that subcommand's lines of [`HELP`] (and what
 /// `<id>` can be, when its usage line takes one). All of it for an unknown one.
 fn usage(sub: Option<&str>) -> String {
-    let sub = match sub {
-        Some("ls") => "list",
-        Some("rm") => "delete",
-        Some("mv") => "move",
-        Some(sub) => sub,
-        None => return HELP.to_owned(),
-    };
+    let Some(sub) = sub.map(subcommand) else { return HELP.to_owned() };
     let Some(lines) = super::cli::usage(HELP, &format!("hal thread {sub}")) else {
         return HELP.to_owned();
     };

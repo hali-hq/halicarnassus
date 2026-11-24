@@ -1537,6 +1537,10 @@ fn mentions_markdown(
     let mut at = 0;
     let mut linked = false;
     for m in mention::parse(text) {
+        // `parse` never overlaps them; slicing `text[at..start]` would panic if it did.
+        if m.range.start < at {
+            continue;
+        }
         let Some(Resolved { url, label, icon, tooltip }) = resolve(m.kind) else { continue };
         // `<…>` destinations can't hold these.
         if url.contains(['<', '>', '\n']) {

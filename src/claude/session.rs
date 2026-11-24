@@ -90,8 +90,10 @@ impl ChildHandle {
 #[derive(Default)]
 struct ReaderCtl {
     pause: AtomicBool,
-    /// The reader is idle at the top of its loop (or gone).
+    /// The reader is idle at the top of its loop.
     parked: AtomicBool,
+    /// The reader has ended: as good as parked, and `pause` can't undo it.
+    done: AtomicBool,
     /// Bytes read but not yet a complete line.
     partial: Mutex<Vec<u8>>,
     /// Events sent to the UI, and events the UI has handled: equal once the
@@ -266,7 +268,7 @@ impl ClaudeSession {
         crate::live::register(pid);
         let reader = Arc::new(ReaderCtl { partial: Mutex::new(partial), ..Default::default() });
         spawn_stdout_reader(stdout, tx.clone(), child.clone(), reader.clone());
-        spawn_stderr_reader(stderr, tx);
+        spawn_stderr_reader(stderr, tx, reader.clone());
         let session = ClaudeSession {
             stdin: Arc::new(Mutex::new(stdin)),
             child,
@@ -302,7 +304,7 @@ impl ClaudeSession {
 
     /// Paused and every event sent has been handled.
     pub fn is_quiet(&self) -> bool {
-        self.reader.parked.load(Ordering::Acquire)
+        (self.reader.parked.load(Ordering::Acquire) || self.reader.done.load(Ordering::Acquire))
             && self.reader.sent.load(Ordering::Acquire)
                 == self.reader.handled.load(Ordering::Acquire)
     }
@@ -430,7 +432,7 @@ fn spawn_stdout_reader(
                 // The UI side went away (the session was dropped, which kills
                 // the process): reap it.
                 child.wait();
-                ctl.parked.store(true, Ordering::Release);
+                ctl.done.store(true, Ordering::Release);
                 return;
             }
             // Anything after the last newline is still a line.
@@ -442,7 +444,7 @@ fn spawn_stdout_reader(
             let code = child.wait();
             ctl.sent.fetch_add(1, Ordering::AcqRel);
             let _ = tx.unbounded_send(AgentEvent::Exited { code });
-            ctl.parked.store(true, Ordering::Release);
+            ctl.done.store(true, Ordering::Release);
         })
         .expect("spawn stdout reader");
 }
@@ -500,14 +502,24 @@ fn read_lines(
     }
 }
 
-fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>) {
+/// Stderr lines go to the UI as events too, so they count as `sent`: the UI
+/// counts them as handled, and a session is only quiet when the two match.
+fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>, ctl: Arc<ReaderCtl>) {
     std::thread::Builder::new()
         .name("claude-stderr".into())
         .spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !line.trim().is_empty()
-                    && tx.unbounded_send(AgentEvent::Stderr { line }).is_err()
-                {
+            let mut stderr = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            // Bytes, not `lines()`: that stops at the first invalid UTF-8, and
+            // the CLI would then write into a closed pipe.
+            while stderr.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_owned();
+                buf.clear();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                ctl.sent.fetch_add(1, Ordering::AcqRel);
+                if tx.unbounded_send(AgentEvent::Stderr { line }).is_err() {
                     return;
                 }
             }
