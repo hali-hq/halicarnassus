@@ -16,9 +16,10 @@
 //! - Every host function checks the "process" capability: the plugin's
 //!   manifest must ask for it and the user must have allowed it (asked once
 //!   per plugin with an in-app card, saved in `ui.json`; see `grants.rs`).
-//! - Nothing `hal` input sets off writes to a process ([`refuse_driven`]):
-//!   typed into a terminal, it would run commands a thread's Bash rules may
-//!   not allow.
+//! - Nothing `hal` input sets off starts or writes to a process
+//!   ([`refuse_driven`]), but agent providers' CLIs: typed into a terminal,
+//!   or started from a setting it changed, it would run commands a thread's
+//!   Bash rules may not allow.
 
 pub mod grants;
 mod registry;
@@ -159,6 +160,11 @@ fn gate(host: &mut HostState, ask: bool) -> Result<(), String> {
 }
 
 pub fn spawn(host: &mut HostState, id: String, opts: t::SpawnOptions) -> Result<(), String> {
+    // Before the gate, so `hal` input doesn't put the approval card up for
+    // a program it may not start anyway.
+    if !is_agent_provider(host) {
+        refuse_driven(&host.plugin_id, SPAWN_REFUSAL)?;
+    }
     gate(host, true)?;
     global().spawn(&host.plugin_id, &id, opts)
 }
@@ -193,19 +199,28 @@ pub fn read(
 
 pub fn write(host: &mut HostState, id: &str, data: Vec<u8>) -> Result<(), String> {
     gate(host, false)?;
-    // An agent provider writes to its agent's CLI, which keeps the thread's
-    // rules (and what `hal` may send a thread is checked before it gets
-    // there): `{escape}` in the composer interrupts a turn that way.
-    if !host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY) {
-        refuse_driven(&host.plugin_id, PLUGIN_REFUSAL)?;
+    if !is_agent_provider(host) {
+        refuse_driven(&host.plugin_id, WRITE_REFUSAL)?;
     }
     global().write(&host.plugin_id, id, &data)
 }
 
+/// Whether the calling plugin is an agent provider, which `hal` input still
+/// lets start and write to its agent's CLI: that keeps the thread's rules,
+/// and what `hal` may send a thread is checked before it gets there
+/// (`{escape}` in the composer interrupts a turn by writing to it).
+fn is_agent_provider(host: &HostState) -> bool {
+    host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY)
+}
+
 /// Why a plugin's process write was [refused](refuse_driven).
-const PLUGIN_REFUSAL: &str = "Input from `hal` can't make plugins write to their processes: \
+const WRITE_REFUSAL: &str = "Input from `hal` can't make plugins write to their processes: \
      a shell would run it as a command, whatever the thread's Bash rules say. Only the user's \
      own input can, in the window.";
+
+/// Why a plugin's spawn was [refused](refuse_driven).
+const SPAWN_REFUSAL: &str = "Input from `hal` can't make plugins start programs: they would \
+     run whatever the thread's Bash rules say. Only the user's own input can, in the window.";
 
 /// Why a terminal didn't take what `hal` typed, pasted or clicked into it.
 const TERMINAL_REFUSAL: &str = "Input from `hal` doesn't reach terminals: the shell would run \

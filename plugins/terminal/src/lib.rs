@@ -153,7 +153,19 @@ impl Terminal {
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
-                self.shell = state.text.trim().to_owned();
+                let shell = state.text.trim();
+                // Putting the field back below changes it again.
+                if shell == self.shell {
+                    return;
+                }
+                // What new terminals start runs as the user, whatever a
+                // thread's Bash rules say: a thread can't pick it by
+                // driving this field.
+                if host::refuse_hal_input("change the shell new terminals start") {
+                    host::set_input_text(SHELL_INPUT, &self.shell);
+                    return;
+                }
+                self.shell = shell.to_owned();
                 host::kv_set(
                     SHELL_KEY,
                     Some(&self.shell).filter(|s| !s.is_empty()).map(String::as_str),

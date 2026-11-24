@@ -367,6 +367,7 @@ impl TerminalView {
         self.state.term.mode().intersects(TermMode::MOUSE_MODE) && !shift
     }
 
+    /// Report a mouse event to the program. Returns whether it got it.
     fn mouse_report(
         &mut self,
         button: u8,
@@ -374,12 +375,11 @@ impl TerminalView {
         cell: (usize, usize),
         mods: gpui::Modifiers,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mode = *self.state.term.mode();
-        if let Some(bytes) = mouse_report(button, pressed, cell, mods, mode) {
-            let _ = !self.detached
-                && processes::write_native(&self.plugin, &self.id, &bytes, cx).is_ok();
-        }
+        mouse_report(button, pressed, cell, mods, mode).is_some_and(|bytes| {
+            !self.detached && processes::write_native(&self.plugin, &self.id, &bytes, cx).is_ok()
+        })
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -393,8 +393,11 @@ impl TerminalView {
                 MouseButton::Right => 2,
                 _ => return,
             };
-            self.reporting = Some(event.button);
-            self.mouse_report(button, true, cell, event.modifiers, cx);
+            // Only a press the program got waits for its release: one
+            // refused (`hal` input) leaves the user's own drags selecting.
+            if self.mouse_report(button, true, cell, event.modifiers, cx) {
+                self.reporting = Some(event.button);
+            }
             return;
         }
         if event.button != MouseButton::Left {

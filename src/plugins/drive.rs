@@ -16,12 +16,16 @@
 //!   `hal click` can't put a thread in full access, nor `hal input` and
 //!   `{enter}` send a message as the user. Nor can `hal keys` record a
 //!   shortcut in Settings (`keys::captured`), which it saves from a timer.
-//! - Nothing it sets off writes to a process (`processes::write_native`,
-//!   `processes::write`): typed into a terminal, `touch x{enter}` would run
-//!   a command the thread's Bash rules may not allow. Keys, pastes, mouse
-//!   reports and scrolls a terminal would send its program are refused, and
-//!   the command fails with why ([`input`]). Agent providers still write to
+//! - Nothing it sets off starts or writes to a process
+//!   (`processes::spawn`, `processes::write`, `processes::write_native`):
+//!   typed into a terminal, `touch x{enter}` would run a command the
+//!   thread's Bash rules may not allow. Keys, pastes, mouse reports and
+//!   scrolls a terminal would send its program are refused, and the command
+//!   fails with why ([`input`]). Agent providers still start and write to
 //!   their CLIs (interrupting a turn with `{escape}`).
+//! - Plugins refuse changes that would let a thread get around its rules
+//!   later with `host.refuse-hal-input` ([`refused`]): the terminal's shell
+//!   setting, which names the program new terminals start.
 //!
 //! What it doesn't cover:
 //!

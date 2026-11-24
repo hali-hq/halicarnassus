@@ -553,16 +553,25 @@ async fn run(
             // --right: the right button (click only).
             let right = args.iter().any(|a| a == "--right");
             let mut done = Vec::new();
+            // Every step is sent even after one fails (a terminal refusing
+            // the press): a press without its release leaves the window,
+            // and what it pressed on, waiting for one.
+            let mut failed = None;
             for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
                 match super::drive::input(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
                     Ok(line) => done.push(line),
-                    Err(err) => return fail(err),
+                    Err(err) => {
+                        failed.get_or_insert(err);
+                    }
                 }
                 if !(fast && ix == 0) {
                     settled(Ok(String::new()), cx).await;
                 }
             }
-            ok(format!("Sent: {}", done.join(", ")))
+            match failed {
+                Some(err) => fail(err),
+                None => ok(format!("Sent: {}", done.join(", "))),
+            }
         }
         (Some("screenshot"), Some(path)) => {
             let path = cwd.join(path);
