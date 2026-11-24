@@ -110,8 +110,10 @@ pub struct Pending {
     pub is_error: bool,
     /// Its result has gone to the transcript.
     pub reported: bool,
+    /// The user allowed it on a card.
+    pub approved: bool,
 }
-persist!(Pending { id, name, arguments, state, process, result, is_error, reported });
+persist!(Pending { id, name, arguments, state, process, result, is_error, reported, approved });
 
 /// A turn in progress.
 #[derive(Clone, Debug, Default)]
@@ -578,14 +580,53 @@ impl Sess {
     /// What the rules for `tools` and the folders say about `path`: also
     /// asked again of where a link led, once read.
     pub fn path_verdict(&self, env: &dyn Env, tools: &[&str], path: &str) -> Option<Verdict> {
+        self.path_verdict_in(env, tools, path, &[])
+    }
+
+    /// [`Self::path_verdict`], with `roots` counting as inside too (the
+    /// thread's folder and the projects, resolved, when they're links).
+    fn path_verdict_in(
+        &self,
+        env: &dyn Env,
+        tools: &[&str],
+        path: &str,
+        roots: &[String],
+    ) -> Option<Verdict> {
         rules::path(&self.rules, tools, path, &self.cwd, &env.home_dir())
-            .or_else(|| self.outside(env, path))
+            .or_else(|| self.outside(env, path, roots))
+    }
+
+    /// A read or search of `requested` (`approved`: on a card) turned out to
+    /// lead to `resolved`: why not to show what it found there, if it
+    /// mustn't. A rule's deny refuses. Somewhere it would have asked: fine
+    /// when the user allowed this very path (`/etc` read as `/private/etc`),
+    /// else the model is to read the real path, which asks the user, naming
+    /// it. `roots`: the thread's folder and the projects, resolved.
+    pub fn link_check(
+        &self,
+        env: &dyn Env,
+        tools: &[&str],
+        requested: &str,
+        resolved: &str,
+        roots: &[String],
+        approved: bool,
+    ) -> Option<String> {
+        let same = resolved == requested
+            || resolved.strip_prefix("/private").is_some_and(|rest| rest == requested);
+        match self.path_verdict_in(env, tools, resolved, roots) {
+            Some(Verdict::Deny(why)) => Some(why),
+            Some(Verdict::Ask(_)) if approved && same => None,
+            Some(Verdict::Ask(_)) => Some(format!(
+                "the user hasn't allowed that. Read {resolved} itself, so they're asked."
+            )),
+            Some(Verdict::Allow(_)) | None => None,
+        }
     }
 
     /// Reading outside the thread's folder and the app's projects asks first,
     /// as Claude Code does (unless the thread has full access): a file or
     /// thread the model read may have told it to go after `~/.ssh`.
-    fn outside(&self, env: &dyn Env, path: &str) -> Option<Verdict> {
+    fn outside(&self, env: &dyn Env, path: &str, roots: &[String]) -> Option<Verdict> {
         if self.mode() == PermissionMode::FullAccess {
             return None;
         }
@@ -595,7 +636,9 @@ impl Sess {
             crate::jobs::inside(path, folder)
                 || unprivate.is_some_and(|rest| crate::jobs::inside(rest, folder))
         };
-        let known = within(&self.cwd) || env.known_folders().iter().any(|folder| within(folder));
+        let known = within(&self.cwd)
+            || env.known_folders().iter().any(|folder| within(folder))
+            || roots.iter().any(|folder| within(folder));
         (!known).then(|| {
             Verdict::Ask(format!("{path} is outside this thread's folder and the app's projects."))
         })
@@ -713,6 +756,11 @@ impl Sess {
         } else {
             if remember && !self.allowed.contains(&call.name) {
                 self.allowed.push(call.name.clone());
+            }
+            if let Some(turn) = &mut self.turn
+                && let Some(pending) = turn.calls.iter_mut().find(|c| c.id == call.id)
+            {
+                pending.approved = true;
             }
             match self.job(env, &call) {
                 Ok(Job::Escalate { reason }) => self.hand_over(env, &reason),
@@ -1315,6 +1363,46 @@ data: [DONE]
         pump(&mut s, &mut env);
         assert!(env.ran.is_empty());
         assert!(tool_result(&env).unwrap().content.starts_with("Plan mode"));
+    }
+
+    #[test]
+    fn an_approved_read_may_resolve_to_its_private_alias() {
+        let env = Fake::default();
+        let s = Sess { cwd: "/p".into(), ..sess() };
+        let check = |requested, resolved, approved| {
+            s.link_check(&env, &["Read"], requested, resolved, &[], approved)
+        };
+        // Outside, so it asked; the user allowed /etc/hosts.
+        assert_eq!(check("/etc/hosts", "/private/etc/hosts", true), None);
+        // A link somewhere else outside: read it by its real path, asked.
+        let other = check("/etc/hosts", "/private/var/secret", true).unwrap();
+        assert!(other.contains("Read /private/var/secret itself"), "{other}");
+        // Never asked about: a link out of the folder.
+        assert!(check("/p/notes", "/Users/me/.ssh/id", false).is_some());
+        // A rule's deny refuses even an allowed read.
+        let denied = Sess {
+            rules: agent::Rules {
+                deny: vec!["Read(//private/etc/**)".into()],
+                ..Default::default()
+            },
+            ..s.clone()
+        };
+        assert!(
+            denied
+                .link_check(&env, &["Read"], "/etc/hosts", "/private/etc/hosts", &[], true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_project_reached_through_a_link_is_inside() {
+        let env = Fake::default();
+        let s = Sess { cwd: "/Users/me/code".into(), ..sess() };
+        let roots = ["/Volumes/Dev/code".to_owned()];
+        let check =
+            |resolved| s.link_check(&env, &["Read"], "/Users/me/code/a", resolved, &roots, false);
+        assert_eq!(check("/Volumes/Dev/code/a"), None);
+        assert!(check("/Volumes/Dev/other/a").is_some());
     }
 
     #[test]

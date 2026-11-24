@@ -197,7 +197,10 @@ fn verdict(
 pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) -> Option<Verdict> {
     let first = |list: &[String], allow: bool| {
         let fold = |s: &str| if allow { s.to_owned() } else { s.to_lowercase() };
-        let target = segments(&fold(path));
+        // `/tmp`, `/var` and `/etc` are `/private/…` once resolved: a rule
+        // written either way matches a path written either way.
+        let targets: Vec<Vec<String>> =
+            spellings(&fold(path)).iter().map(|p| segments(p)).collect();
         list.iter()
             .find(|rule| {
                 tools.iter().any(|tool| match parse_path(rule, tool) {
@@ -207,8 +210,10 @@ pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) ->
                         let (cwd, home) = (fold(cwd), fold(home));
                         let rooted =
                             !allow && pattern.starts_with('/') && !pattern.starts_with("//");
-                        covers(&pattern_segments(&pattern, &cwd, &home), &target)
-                            || (rooted && covers(&segments(&pattern), &target))
+                        targets.iter().any(|target| {
+                            covers(&pattern_segments(&pattern, &cwd, &home), target)
+                                || (rooted && covers(&segments(&pattern), target))
+                        })
                     }
                     None => false,
                 })
@@ -216,6 +221,25 @@ pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) ->
             .cloned()
     };
     verdict(rules, path, first)
+}
+
+/// `path`, and its other spelling if it has one: `/private/tmp/x` and
+/// `/tmp/x` (likewise `/var` and `/etc`) are the same file on a Mac.
+fn spellings(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_owned()];
+    for root in ["/tmp", "/var", "/etc"] {
+        let private = format!("/private{root}");
+        if let Some(rest) =
+            path.strip_prefix(&private).filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            out.push(format!("{root}{rest}"));
+        } else if let Some(rest) =
+            path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            out.push(format!("{private}{rest}"));
+        }
+    }
+    out
 }
 
 /// What a path rule for one tool covers.
@@ -399,6 +423,16 @@ mod tests {
         // Allow rules stay as written.
         assert!(matches!(read("/p/app/Docs/a"), Some(Verdict::Allow(_))));
         assert_eq!(read("/p/app/docs/a"), None);
+    }
+
+    #[test]
+    fn rules_match_either_spelling_of_private_folders() {
+        let r = rules(&[], &["Read(//etc/**)", "Read(//private/var/log/**)"], &[]);
+        let read = |p| super::path(&r, &["Read"], p, "/p", "/h");
+        assert!(matches!(read("/private/etc/hosts"), Some(Verdict::Deny(_))));
+        assert!(matches!(read("/var/log/system.log"), Some(Verdict::Deny(_))));
+        assert_eq!(read("/private/tmp/x"), None);
+        assert_eq!(spellings("/etcetera"), ["/etcetera"]);
     }
 
     #[test]

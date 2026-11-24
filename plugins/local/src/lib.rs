@@ -300,10 +300,13 @@ impl Local {
             return;
         };
         self.with_session(&id, |sess, env| {
-            let job = sess
+            let call = sess
                 .turn
                 .as_ref()
                 .and_then(|t| t.calls.iter().find(|c| c.process.as_deref() == Some(process)))
+                .cloned();
+            let approved = call.as_ref().is_some_and(|c| c.approved);
+            let job = call
                 .and_then(|c| Call::parse(&c.name, &c.arguments).ok())
                 .and_then(|call| env.resolve(sess, &call).ok());
             let home = host::home_dir();
@@ -318,9 +321,13 @@ impl Local {
                 Some(Job::Search { .. }) => &["Grep", "Read"],
                 _ => &["Read"],
             };
-            let check = |resolved: &str| match sess.path_verdict(env, tools, resolved) {
-                Some(rules::Verdict::Deny(why) | rules::Verdict::Ask(why)) => Some(why),
-                _ => None,
+            let requested = match &job {
+                Some(Job::Read { path, .. }) => path.clone(),
+                Some(Job::Search { dir, .. }) => dir.clone(),
+                _ => String::new(),
+            };
+            let check = |resolved: &str, roots: &[String]| {
+                sess.link_check(env, tools, &requested, resolved, roots, approved)
             };
             let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden, &check);
             sess.process_done(env, &id, process, content, is_error);
@@ -477,12 +484,7 @@ impl Env for HostEnv<'_> {
     /// Not the home folder or `/`, even registered as projects: everything
     /// would count as inside.
     fn known_folders(&self) -> Vec<String> {
-        let home = host::home_dir();
-        jobs::projects()
-            .into_iter()
-            .map(|(_, path)| path)
-            .filter(|p| p.trim_end_matches('/') != home.trim_end_matches('/') && p != "/")
-            .collect()
+        jobs::known_folders()
     }
 
     fn plugin_id(&self, name: &str) -> Option<String> {
