@@ -1,5 +1,6 @@
 //! ⌘P's ghost: a pane of frosted glass the arrow keys move about, which Enter turns
-//! into a pane (or, for Pane: Move, puts the lifted pane back as).
+//! into a pane (or, for Pane: Move, puts the lifted pane back as; for Pane:
+//! Move to another workspace…, puts the pane carried in from there).
 
 use super::*;
 
@@ -9,6 +10,24 @@ use super::*;
 pub enum Spot {
     Beside { target: u32, axis: Axis, before: bool },
     Edge { axis: Axis, before: bool, share: f32 },
+}
+
+/// A pane carried in from another workspace: a copy, for the one there
+/// stays until this lands.
+pub(super) struct Incoming {
+    pub(super) pane: Pane,
+    /// The id of the workspace it comes from.
+    pub(super) from: u32,
+}
+
+/// A carried pane put down in this tree: see [`Tiling::place_incoming`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landed {
+    /// Its id here.
+    pub pane: u32,
+    /// The workspace it came from, and its id there.
+    pub from: u32,
+    pub from_pane: u32,
 }
 
 /// The tree as Enter would leave it, with the ghost where it is: see
@@ -95,7 +114,7 @@ impl Tiling {
     }
 
     /// Frost the ghost's glass, titled `title`, and give it the keyboard.
-    pub(super) fn show_ghost(title: &str) {
+    pub fn show_ghost(title: &str) {
         // Frosted: the app behind it blurs, with what the keys do on top.
         host::backdrop_blur(
             GHOST_GLASS,
@@ -142,6 +161,18 @@ impl Tiling {
             }
             return Some(Chosen { tree, next_id, pane, changed: moved });
         }
+        if let Some(incoming) = &self.incoming {
+            // A new id from this tree's range; its tabs and history come along.
+            let pane = Pane { id: next_id, ..incoming.pane.clone() };
+            next_id += 1;
+            let id = pane.id;
+            return spot.apply(&mut tree, pane, &mut next_id).then_some(Chosen {
+                tree,
+                next_id,
+                pane: id,
+                changed: true,
+            });
+        }
         let pane = next_id;
         next_id += 1;
         // A new thread's pane is empty until the thread arrives.
@@ -158,6 +189,7 @@ impl Tiling {
     /// moves, its last step, what it shows). Returns whether there was one.
     pub(super) fn drop_ghost(&mut self) -> bool {
         self.moving = None;
+        self.incoming = None;
         self.stepped = None;
         self.ghost_shows.clear();
         self.ghost.take().is_some()
@@ -387,6 +419,85 @@ impl Tiling {
         }
     }
 
+    // ---- Pane: Move to another workspace… --------------------------------------
+
+    /// A copy of pane `pane`, to carry to another workspace, which becomes
+    /// the pane commands act on here (so Escape comes back to it). `None` for
+    /// the sidebar, which stays docked, or a pane that isn't here.
+    pub fn lift_out(&mut self, pane: u32) -> Option<Pane> {
+        let p = self.root.pane(pane).filter(|p| p.show != SIDEBAR)?.clone();
+        self.settle();
+        self.focus(pane);
+        Some(p)
+    }
+
+    /// Whether pane `pane` is the only one here besides the sidebar: moving
+    /// it away leaves nothing.
+    pub fn is_last_pane(&self, pane: u32) -> bool {
+        self.panes().iter().all(|p| p.id == pane || p.show == SIDEBAR)
+    }
+
+    /// The one pane here besides the sidebar, if it shows nothing yet (a new
+    /// workspace's): a pane carried here takes its place rather than going
+    /// beside it, as there's nowhere else to choose.
+    pub fn lone_empty_pane(&self) -> Option<u32> {
+        let mut others = self.panes().into_iter().filter(|p| p.show != SIDEBAR);
+        let only = others.next()?;
+        (others.next().is_none() && only.show.is_empty() && only.tab_count() == 1)
+            .then_some(only.id)
+    }
+
+    /// Pane `pane` (carried from another workspace) instead of pane
+    /// `target`, under `target`'s id. Returns whether `target` was there.
+    pub fn take_in(&mut self, target: u32, pane: Pane) -> bool {
+        let Some(p) = self.root.pane_mut(target) else { return false };
+        *p = Pane { id: target, ..pane };
+        self.focus(target);
+        true
+    }
+
+    /// Pane `pane` (carried from workspace `from`) in the ghost, right of
+    /// the pane commands act on, for the arrow keys to place (focus mode is
+    /// left first, so you see where). Call [`Tiling::show_ghost`] to show
+    /// it.
+    pub fn carry_in(&mut self, pane: Pane, from: u32) {
+        self.leave_focus_mode();
+        self.settle();
+        let target = self.command_pane();
+        self.ghost = Some(Spot::Beside { target, axis: Axis::Horizontal, before: false });
+        self.ghost_shows.clear();
+        self.stepped = None;
+        self.incoming = Some(Incoming { pane, from });
+    }
+
+    /// The workspace the ghost carries a pane in from, while it does.
+    pub fn carried_from(&self) -> Option<u32> {
+        self.incoming.as_ref().map(|i| i.from)
+    }
+
+    /// Enter, for a carried pane: put it where the ghost is, with a new id
+    /// from this tree's range. Its old place is the caller's to close.
+    pub fn place_incoming(&mut self) -> Option<Landed> {
+        let incoming = self.incoming.as_ref()?;
+        let (from, from_pane) = (incoming.from, incoming.pane.id);
+        let pane = self.place_ghost()?;
+        Some(Landed { pane, from, from_pane })
+    }
+
+    /// Pane `pane` went to another workspace: it goes from here, as if
+    /// closed (nothing for ⌘Z to reopen: it's still open, there).
+    pub fn remove_moved(&mut self, pane: u32) {
+        self.close(pane);
+    }
+
+    /// Pane `pane` just arrived from another workspace: what it shows
+    /// becomes the active thread, and it gets the keyboard.
+    pub fn arrived(&mut self, pane: u32) {
+        let Some(show) = self.root.pane(pane).map(|p| p.show.clone()) else { return };
+        self.focus(pane);
+        self.after_tab_change(pane, &show);
+    }
+
     /// Its workspace is being left: give up on a ghost being placed and on
     /// resize mode (keeping the sizes), and close menus and pickers.
     pub fn settle(&mut self) {
@@ -426,7 +537,7 @@ impl Tiling {
 pub(super) const NEW_THREAD: &str = "thread:new";
 
 /// The field that takes the keys while ⌘P's ghost is about.
-pub(super) const GHOST_INPUT: &str = "tile-ghost";
+pub const GHOST_INPUT: &str = "tile-ghost";
 
 /// The ghost's glass: the host blurs what's behind it.
 pub(super) const GHOST_GLASS: &str = "tile-ghost-glass";

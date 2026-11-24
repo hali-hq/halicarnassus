@@ -9,6 +9,12 @@
 //! project, which names its tab and is where new threads its panes start go.
 //! The tab bar sits in the title bar and only shows with two or more.
 //!
+//! A pane moves to another workspace by Pane: Move to another workspace…
+//! (⌘K, or the pane's menu), which lists where to, or by dragging its name
+//! onto a workspace's tab (or the + for a new one). Either way you go there
+//! and ⌘P's ghost carries it, for the arrow keys to place; Escape comes back
+//! with nothing moved. A workspace left with no panes closes.
+//!
 //! The host only sees the workspace on screen. What the others show is sent
 //! with `host::set_offscreen`, so the host keeps it alive (empty threads over
 //! a restart, the views of their panes) and the sidebar can mark it.
@@ -20,7 +26,7 @@ use hal_sdk::{
 
 use crate::{
     TITLEBAR_H, TRAFFIC_LIGHTS_W,
-    tiling::{How, Tiling},
+    tiling::{GHOST_INPUT, How, Landed, Tiling},
 };
 
 /// Ids each workspace's tree has to itself: workspace `n`'s are
@@ -29,6 +35,9 @@ use crate::{
 pub const SPAN: u32 = 1 << 20;
 /// The input in the tab menu that names the workspace.
 const NAME_INPUT: &str = "ws-name";
+/// The field nobody sees that takes the keys while the list of where to
+/// move a pane is open.
+const MOVER_INPUT: &str = "ws-mover";
 const MAX_TAB_W: f32 = 200.;
 
 pub struct Workspace {
@@ -56,6 +65,9 @@ pub struct Workspaces {
     /// The workspace whose tab menu is open, and the highlighted row in it
     /// (none: the name field).
     menu: Option<(u32, Option<usize>)>,
+    /// Pane: Move to another workspace…'s list, open under the active tab:
+    /// the pane it moves and the highlighted row.
+    mover: Option<(u32, usize)>,
     /// What was last sent with `set_offscreen`.
     sent_offscreen: Option<Vec<String>>,
     /// What was last sent with `set_workspace_context`: (project, thread).
@@ -66,6 +78,15 @@ impl Default for Workspaces {
     fn default() -> Self {
         Workspaces::from_tiling(Tiling::default())
     }
+}
+
+/// How [`Workspaces::begin_carry`] left a pane it took to another workspace.
+#[derive(Debug, PartialEq, Eq)]
+enum Carried {
+    /// In the ghost there, for the arrow keys to place.
+    InGhost,
+    /// Put straight in, in place of an empty pane (this one, there).
+    Landed(u32),
 }
 
 /// A row of the tab menu, below its name field.
@@ -81,6 +102,7 @@ impl Workspaces {
             list: vec![Workspace::new(0, tiling)],
             active: 0,
             menu: None,
+            mover: None,
             sent_offscreen: None,
             sent_context: None,
         }
@@ -121,7 +143,7 @@ impl Workspaces {
     /// while a tab's menu is open (Workspace: Rename with only one, which
     /// otherwise has no tab to hang the menu on).
     pub fn shows_bar(&self) -> bool {
-        self.has_tabs() || self.menu.is_some()
+        self.has_tabs() || self.menu.is_some() || self.mover.is_some()
     }
 
     /// Another workspace whose panes show `reference`.
@@ -169,6 +191,7 @@ impl Workspaces {
         let sidebar = self.tiling().sidebar_width();
         self.tiling_mut().settle();
         self.menu = None;
+        self.mover = None;
         self.active = ix;
         if sidebar.is_some() && self.tiling().sidebar_width().is_some() {
             self.tiling_mut().match_sidebar(sidebar);
@@ -216,6 +239,7 @@ impl Workspaces {
             return false;
         }
         self.menu = None;
+        self.mover = None;
         if ix == self.active {
             // To the one on its left, as browsers do (the right one if it's first).
             self.go(if ix == 0 { 1 } else { ix - 1 });
@@ -426,6 +450,123 @@ impl Workspaces {
         out.join("\n")
     }
 
+    // ---- Moving a pane to another workspace -------------------------------------
+
+    /// Pane: Move to another workspace…: the list of where pane `pane` can
+    /// go (the other workspaces, then a new one), under the active tab.
+    /// Not for the sidebar, which stays docked.
+    pub fn open_mover(&mut self, pane: u32) {
+        let tiling = self.tiling_mut();
+        // The bar hangs the list; focus mode hides it.
+        tiling.leave_focus_mode();
+        if tiling.lift_out(pane).is_none() {
+            return;
+        }
+        self.menu = None;
+        self.mover = Some((pane, 0));
+        host::set_input_text(MOVER_INPUT, "");
+        host::focus_input(MOVER_INPUT);
+        // Again once it's drawn: closing ⌘K hands the keyboard back late.
+        host::set_timer(30, "ws-focus-mover");
+        host::set_timer(250, "ws-focus-mover:again");
+    }
+
+    /// [`Workspaces::open_mover`] for the pane commands act on.
+    pub fn open_mover_for_focused(&mut self) {
+        let pane = self.tiling().command_pane();
+        self.open_mover(pane);
+    }
+
+    /// The mover's rows: the other workspaces' places, then `None` for a
+    /// new one.
+    fn mover_rows(&self) -> Vec<Option<usize>> {
+        (0..self.list.len()).filter(|&ix| ix != self.active).map(Some).chain([None]).collect()
+    }
+
+    fn close_mover(&mut self) {
+        if self.mover.take().is_some() {
+            self.tiling_mut().refocus_soon();
+        }
+    }
+
+    /// Row `row` of the mover, clicked or picked with Enter.
+    fn pick_mover(&mut self, row: usize) -> bool {
+        let Some((pane, _)) = self.mover.take() else { return false };
+        match self.mover_rows().get(row) {
+            Some(&to) => self.carry(pane, to),
+            None => false,
+        }
+    }
+
+    /// Take pane `pane` of the workspace on screen to workspace `to` (a new
+    /// one after this if `None`), going there: the ghost carries it, for the
+    /// arrow keys to place, unless the workspace has only an empty pane,
+    /// which it replaces. Returns whether anything changed.
+    pub fn carry(&mut self, pane: u32, to: Option<usize>) -> bool {
+        match self.begin_carry(pane, to) {
+            Some(Carried::Landed(pane)) => {
+                self.tiling_mut().arrived(pane);
+                true
+            }
+            Some(Carried::InGhost) => {
+                Tiling::show_ghost("Move pane here");
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`Workspaces::carry`], without the keyboard and the glass.
+    fn begin_carry(&mut self, pane: u32, to: Option<usize>) -> Option<Carried> {
+        if to.is_some_and(|ix| ix == self.active || ix >= self.list.len()) {
+            return None;
+        }
+        // Before a new workspace exists, so the sidebar doesn't leave one.
+        let carried = self.tiling_mut().lift_out(pane)?;
+        let from = self.list[self.active].id;
+        let to = to.unwrap_or_else(|| {
+            self.insert_new();
+            self.active + 1
+        });
+        self.go(to);
+        let tiling = self.tiling_mut();
+        if let Some(empty) = tiling.lone_empty_pane() {
+            tiling.leave_focus_mode();
+            tiling.take_in(empty, carried);
+            self.remove_from(from, pane);
+            return Some(Carried::Landed(empty));
+        }
+        tiling.carry_in(carried, from);
+        Some(Carried::InGhost)
+    }
+
+    /// Enter on the ghost carrying a pane: put it there, and take it from
+    /// where it came from. Returns where it landed.
+    fn land(&mut self) -> Option<u32> {
+        let Landed { pane, from, from_pane } = self.tiling_mut().place_incoming()?;
+        self.remove_from(from, from_pane);
+        Some(pane)
+    }
+
+    /// Escape on the ghost carrying a pane: nothing moves, and the window
+    /// goes back to where it came from. Returns whether it went back.
+    fn cancel_carry(&mut self) -> bool {
+        let from = self.tiling().carried_from();
+        self.tiling_mut().settle();
+        from.and_then(|id| self.index_of(id)).is_some_and(|ix| self.go(ix))
+    }
+
+    /// Pane `pane` of workspace `from` (an id) has gone to another: it
+    /// closes there, and so does the workspace if that was its last pane.
+    fn remove_from(&mut self, from: u32, pane: u32) {
+        let Some(ix) = self.index_of(from) else { return };
+        if self.list[ix].tiling.is_last_pane(pane) {
+            self.remove(ix);
+        } else {
+            self.list[ix].tiling.remove_moved(pane);
+        }
+    }
+
     // ---- The tab menu -------------------------------------------------------------
 
     /// Open (or close) workspace `id`'s tab menu, with its name field focused.
@@ -518,15 +659,91 @@ impl Workspaces {
                         let row = arg.split(':').nth(1).and_then(|s| s.parse().ok());
                         row.is_some_and(|row| self.pick(id, row))
                     }
+                    // The pane menu's Move to another workspace….
+                    ("ws-move-pane", Some(pane)) => {
+                        self.open_mover(pane);
+                        false
+                    }
+                    ("ws-move-to", Some(row)) => self.pick_mover(row as usize),
+                    ("ws-close-mover", _) => {
+                        self.close_mover();
+                        false
+                    }
                     _ => return None,
                 })
             }
             UiEvent::Dropped(drop) => {
+                // A pane dragged by its name onto a workspace's tab, or the +.
+                if let Some(pane) = drop.payload.strip_prefix("pane:").and_then(|s| s.parse().ok())
+                {
+                    let to = match drop.action.strip_prefix("ws-drop:") {
+                        Some(id) => Some(id.parse().ok().and_then(|id| self.index_of(id))?),
+                        None if drop.action == "ws-new-drop" => None,
+                        None => return None,
+                    };
+                    return Some(self.carry(pane, to));
+                }
                 let from = drop.payload.strip_prefix("ws:").and_then(|s| s.parse().ok())?;
                 let to = drop.action.strip_prefix("ws-drop:").and_then(|s| s.parse().ok())?;
                 let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom)
                     || (drop.edge == DropEdge::Center && self.index_of(from) < self.index_of(to));
                 Some(self.reorder(from, to, after))
+            }
+            // The ghost carrying a pane in: Enter lands it (and closes its
+            // old place), Escape goes back. The arrows are the tiling's.
+            UiEvent::InputKey((state, key))
+                if state.id == GHOST_INPUT
+                    && self.tiling().carried_from().is_some()
+                    && (key == "enter" || key == "escape") =>
+            {
+                if key == "enter" {
+                    let landed = self.land();
+                    if let Some(pane) = landed {
+                        self.tiling_mut().arrived(pane);
+                    }
+                    Some(landed.is_some())
+                } else {
+                    let back = self.cancel_carry();
+                    // Back to the pane it would have moved (or still here,
+                    // if its workspace is gone).
+                    self.tiling_mut().refocus_soon();
+                    Some(back)
+                }
+            }
+            UiEvent::InputChanged(state) if state.id == MOVER_INPUT => {
+                // It only takes keys: what's typed goes nowhere.
+                if !state.text.is_empty() {
+                    host::set_input_text(MOVER_INPUT, "");
+                }
+                Some(false)
+            }
+            UiEvent::InputKey((state, key)) if state.id == MOVER_INPUT => {
+                let Some((pane, picked)) = self.mover else {
+                    return Some(false);
+                };
+                let last = self.mover_rows().len().saturating_sub(1);
+                Some(match key.as_str() {
+                    "down" => {
+                        self.mover = Some((pane, (picked + 1).min(last)));
+                        false
+                    }
+                    "up" => {
+                        self.mover = Some((pane, picked.saturating_sub(1)));
+                        false
+                    }
+                    "enter" => self.pick_mover(picked),
+                    "escape" => {
+                        self.close_mover();
+                        false
+                    }
+                    _ => false,
+                })
+            }
+            UiEvent::Timer(token) if token.starts_with("ws-focus-mover") => {
+                if self.mover.is_some() {
+                    host::focus_input(MOVER_INPUT);
+                }
+                Some(false)
             }
             UiEvent::InputChanged(state) if state.id == NAME_INPUT => {
                 if let Some((id, _)) = self.menu {
@@ -648,6 +865,8 @@ impl Workspaces {
                     .hover(|s| s.bg("surface-hover").text_color("text"))
                     .tooltip("New workspace  ⌘⇧T")
                     .on_click("ws-new")
+                    // A pane dropped here moves to a new workspace.
+                    .drop_target("ws-new-drop")
                     .child(icon("plus").size(14.)),
             )
     }
@@ -713,6 +932,68 @@ impl Workspaces {
                     .child(icon("x").size(11.)),
             )
             .when(self.menu.is_some_and(|(m, _)| m == ws.id), |d| d.child(self.menu(ws, &title)))
+            .when(active && self.mover.is_some(), |d| d.child(self.mover_menu(catalog, projects)))
+    }
+
+    /// Pane: Move to another workspace…'s list: the other workspaces, then
+    /// a new one. ↑ ↓ and Enter, or a click; Escape closes it.
+    fn mover_menu(&self, catalog: &[CatalogItem], projects: &[Project]) -> El {
+        let picked = self.mover.map_or(0, |(_, p)| p);
+        let mut menu = overlay(OverlayAnchor::BelowLeft)
+            .on_click_outside("ws-close-mover")
+            .id("ws-mover-menu")
+            .mt(4.)
+            .w(280.)
+            .p(4.)
+            .rounded(10.)
+            .bg("surface-raised")
+            .border_1()
+            .border_color("border-strong")
+            .shadow()
+            .flex_col()
+            .child(
+                div().size(0.).overflow_hidden().opacity(0.).child(
+                    text_input(MOVER_INPUT, "")
+                        .max_lines(1)
+                        .intercept(&["up", "down", "enter", "escape"]),
+                ),
+            )
+            .child(
+                div()
+                    .px(10.)
+                    .pt(6.)
+                    .pb(4.)
+                    .text_xs()
+                    .text_color("text-muted")
+                    .child("Move pane to workspace"),
+            );
+        for (row, to) in self.mover_rows().into_iter().enumerate() {
+            let label = match to {
+                Some(ix) => self.title(ix, catalog, projects),
+                None => "New workspace".to_owned(),
+            };
+            if to.is_none() {
+                menu = menu.child(div().h(1.).my(4.).bg("border"));
+            }
+            menu = menu.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .px(10.)
+                    .py(5.)
+                    .rounded(6.)
+                    .text_sm()
+                    .when(picked == row, |d| d.bg("surface-hover"))
+                    .hover(|s| s.bg("surface-hover"))
+                    .on_click(format!("ws-move-to:{row}"))
+                    .child(div().w(14.).flex_none().when(to.is_none(), |d| {
+                        d.child(icon("plus").size(12.).text_color("text-faint"))
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(label)),
+            );
+        }
+        menu
     }
 
     /// A tab's menu: its name, its project, closing it.
@@ -831,7 +1112,14 @@ impl Persist for Workspaces {
             return None;
         }
         let active = active.unwrap_or(0).min(list.len() - 1);
-        Some(Workspaces { list, active, menu: None, sent_offscreen: None, sent_context: None })
+        Some(Workspaces {
+            list,
+            active,
+            menu: None,
+            mover: None,
+            sent_offscreen: None,
+            sent_context: None,
+        })
     }
 }
 
@@ -1035,5 +1323,103 @@ mod tests {
         assert!(w.remove(0));
         assert_eq!(w.list[w.active].id, 2);
         assert!(!w.remove(0));
+    }
+
+    /// Three workspaces: the first shows thread a (pane 3) and thread b
+    /// beside it, the second thread c, the third nothing yet. Returns b's pane.
+    fn three_showing() -> (Workspaces, u32) {
+        let mut w = three();
+        let b = w.list[0].tiling.put("thread:b", How::Beside, Some(3)).unwrap();
+        assert!(w.list[0].tiling.put("thread:a", How::Replace, Some(3)).is_ok());
+        assert!(w.list[1].tiling.put("thread:c", How::Replace, None).is_ok());
+        (w, b)
+    }
+
+    fn panes_of(w: &Workspaces, ix: usize) -> Vec<String> {
+        w.list[ix].tiling.panes().iter().map(|p| p.show.clone()).collect()
+    }
+
+    #[test]
+    fn a_carried_pane_lands_where_the_ghost_is_and_leaves_home() {
+        let (mut w, b) = three_showing();
+        assert_eq!(w.begin_carry(b, Some(1)), Some(Carried::InGhost));
+        // There, with the ghost; nothing has moved yet.
+        assert_eq!(w.active, 1);
+        assert_eq!(w.tiling().carried_from(), Some(0));
+        assert!(w.list[0].tiling.shows("thread:b"));
+        assert!(!w.list[1].tiling.shows("thread:b"));
+        let landed = w.land().unwrap();
+        assert!(landed > SPAN && landed < 2 * SPAN, "{landed}");
+        assert_eq!(panes_of(&w, 1), ["thread:c", "thread:b"]);
+        assert_eq!(w.tiling().command_pane(), landed);
+        // The sidebar, and thread a.
+        assert_eq!(panes_of(&w, 0).len(), 2);
+        assert_eq!(panes_of(&w, 0)[1], "thread:a");
+        assert_eq!(w.tiling().carried_from(), None);
+        assert_eq!(w.list.len(), 3);
+    }
+
+    #[test]
+    fn escape_goes_back_with_nothing_moved() {
+        let (mut w, b) = three_showing();
+        assert!(w.begin_carry(b, Some(1)).is_some());
+        assert!(w.cancel_carry());
+        assert_eq!(w.active, 0);
+        assert_eq!(w.tiling().command_pane(), b);
+        assert_eq!(panes_of(&w, 1), ["thread:c"]);
+        assert!(w.list[0].tiling.shows("thread:b"));
+        assert_eq!(w.list[1].tiling.carried_from(), None);
+    }
+
+    #[test]
+    fn moving_a_workspaces_last_pane_closes_it() {
+        let mut w = three();
+        assert!(w.list[0].tiling.put("thread:a", How::Replace, Some(3)).is_ok());
+        assert!(w.list[1].tiling.put("thread:c", How::Replace, None).is_ok());
+        assert!(w.begin_carry(3, Some(1)).is_some());
+        assert!(w.land().is_some());
+        assert_eq!(ids(&w), [1, 2]);
+        assert_eq!(w.list[w.active].id, 1);
+        assert_eq!(panes_of(&w, w.active), ["thread:c", "thread:a"]);
+    }
+
+    #[test]
+    fn an_empty_workspace_takes_the_pane_in_place_of_its_own() {
+        let (mut w, b) = three_showing();
+        let empty = 2 * SPAN + 1;
+        assert_eq!(w.begin_carry(b, Some(2)), Some(Carried::Landed(empty)));
+        assert_eq!((w.active, panes_of(&w, 2)), (2, vec!["thread:b".to_owned()]));
+        assert!(!w.list[0].tiling.shows("thread:b"));
+        // A new one: after the one it came from, showing it alone.
+        assert!(w.begin_carry(empty, None).is_some());
+        assert_eq!(ids(&w), [0, 1, 3]);
+        assert_eq!((w.active, panes_of(&w, 2)), (2, vec!["thread:b".to_owned()]));
+    }
+
+    #[test]
+    fn a_carried_pane_keeps_its_tabs_and_history() {
+        let (mut w, b) = three_showing();
+        assert!(w.list[0].tiling.put("thread:d", How::Tab, Some(b)).is_ok());
+        assert!(w.list[0].tiling.put("thread:e", How::Replace, Some(b)).is_ok());
+        // Everything but its id: tabs, names, history (thread b, behind e).
+        let without_id = |t: &Tiling, id: u32| {
+            let pane = t.panes().into_iter().find(|p| p.id == id).unwrap();
+            format!("{pane:?}").replace(&format!("id: {id},"), "")
+        };
+        let before = without_id(&w.list[0].tiling, b);
+        assert!(before.contains("thread:b"), "{before}");
+        assert!(w.begin_carry(b, Some(1)).is_some());
+        let landed = w.land().unwrap();
+        assert_eq!(without_id(w.tiling(), landed), before);
+    }
+
+    #[test]
+    fn the_sidebar_stays_and_a_workspace_cant_take_its_own_pane() {
+        let (mut w, b) = three_showing();
+        assert_eq!(w.begin_carry(2, None), None);
+        assert_eq!(w.begin_carry(2, Some(1)), None);
+        assert_eq!(w.begin_carry(b, Some(0)), None);
+        assert_eq!(w.begin_carry(b, Some(7)), None);
+        assert_eq!((w.list.len(), w.active), (3, 0));
     }
 }

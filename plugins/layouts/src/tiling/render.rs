@@ -171,7 +171,7 @@ impl Tiling {
     pub(super) fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let ghost = cx.ghost == Some(id);
-        if ghost && self.moving.is_none() {
+        if ghost && self.moving.is_none() && self.incoming.is_none() {
             // The new pane: only the ghost until Enter.
             return Self::ghost().size_full();
         }
@@ -209,7 +209,7 @@ impl Tiling {
                     ISLAND_PROPS,
                 ))
             })
-            // The pane being moved, in its new place under the glass.
+            // The pane being moved (or carried in), in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
@@ -594,6 +594,14 @@ impl Tiling {
         menu = menu
             .child(item("Split right".into(), false, action("tile-split-right", id)))
             .child(item("Split down".into(), false, action("tile-split-down", id)));
+        if pane.show != SIDEBAR {
+            // The workspaces' (`crate::workspaces`): it lists where to.
+            menu = menu.child(item(
+                "Move to another workspace…".into(),
+                false,
+                action("ws-move-pane", id),
+            ));
+        }
         if cx.panes > 1 {
             menu = menu.child(div().h(1.).my(4.).bg("border")).child(item(
                 "Close pane".into(),

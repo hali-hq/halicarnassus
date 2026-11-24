@@ -200,6 +200,7 @@ impl Persist for Tiling {
             awaiting_thread: None,
             ghost: None,
             ghost_shows: String::new(),
+            incoming: None,
             moving: None,
             stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
