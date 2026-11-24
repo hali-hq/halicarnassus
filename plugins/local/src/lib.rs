@@ -312,7 +312,16 @@ impl Local {
                     Some(rules::Verdict::Deny(_) | rules::Verdict::Ask(_))
                 )
             };
-            let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden);
+            // Where a link led: the same rules and folders, by its real path.
+            let tools: &[&str] = match job {
+                Some(Job::Search { .. }) => &["Grep", "Read"],
+                _ => &["Read"],
+            };
+            let check = |resolved: &str| match sess.path_verdict(env, tools, resolved) {
+                Some(rules::Verdict::Deny(why) | rules::Verdict::Ask(why)) => Some(why),
+                _ => None,
+            };
+            let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden, &check);
             sess.process_done(env, &id, process, content, is_error);
             true
         });
@@ -464,8 +473,15 @@ impl Env for HostEnv<'_> {
         host::home_dir()
     }
 
+    /// Not the home folder or `/`, even registered as projects: everything
+    /// would count as inside.
     fn known_folders(&self) -> Vec<String> {
-        jobs::projects().into_iter().map(|(_, path)| path).collect()
+        let home = host::home_dir();
+        jobs::projects()
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|p| p.trim_end_matches('/') != home.trim_end_matches('/') && p != "/")
+            .collect()
     }
 
     fn plugin_id(&self, name: &str) -> Option<String> {

@@ -153,7 +153,7 @@ pub fn hal(
 ) -> Option<Verdict> {
     let command = canonical(command, resolve);
     let shown = format!("hal {}", command.iter().take(4).cloned().collect::<Vec<_>>().join(" "));
-    let first = |list: &[String]| {
+    let first = |list: &[String], _allow: bool| {
         list.iter()
             .find(|rule| {
                 parse_hal(rule, cli).is_some_and(|mut parsed| {
@@ -166,37 +166,49 @@ pub fn hal(
     verdict(rules, &shown, first)
 }
 
-/// Deny, then ask, then allow, each from the first rule `first` finds.
+/// Deny, then ask, then allow, each from the first rule `first` finds
+/// (given whether it's for an allow).
 fn verdict(
     rules: &Rules,
     shown: &str,
-    first: impl Fn(&[String]) -> Option<String>,
+    first: impl Fn(&[String], bool) -> Option<String>,
 ) -> Option<Verdict> {
-    if let Some(rule) = first(&rules.deny) {
+    if let Some(rule) = first(&rules.deny, false) {
         return Some(Verdict::Deny(format!(
             "This thread's rules don't allow `{shown}` ({rule}). Don't try it again another way; \
              tell the user."
         )));
     }
-    if let Some(rule) = first(&rules.ask) {
+    if let Some(rule) = first(&rules.ask, false) {
         return Some(Verdict::Ask(format!("This thread's rules ask before `{shown}` ({rule}).")));
     }
-    first(&rules.allow)
+    first(&rules.allow, true)
         .map(|rule| Verdict::Allow(format!("This thread's rules allow `{shown}` ({rule}).")))
 }
 
 // ---- Path rules --------------------------------------------------------------------
 
 /// What `rules` for `tools` (`Read`, `Grep`) say about `path` (absolute).
+///
+/// Deny and ask rules are read the stricter way: without regard to case
+/// (the Mac's disks ignore it, so `./.ENV` opens `.env`), and a `/x` pattern
+/// both from the thread's folder (as Claude Code reads it) and from the root
+/// (as people often mean it). Allow rules only as written.
 pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) -> Option<Verdict> {
-    let target = segments(path);
-    let first = |list: &[String]| {
+    let first = |list: &[String], allow: bool| {
+        let fold = |s: &str| if allow { s.to_owned() } else { s.to_lowercase() };
+        let target = segments(&fold(path));
         list.iter()
             .find(|rule| {
                 tools.iter().any(|tool| match parse_path(rule, tool) {
                     Some(PathRule::Every) => true,
                     Some(PathRule::Pattern(pattern)) => {
-                        covers(&pattern_segments(&pattern, cwd, home), &target)
+                        let pattern = fold(&pattern);
+                        let (cwd, home) = (fold(cwd), fold(home));
+                        let rooted =
+                            !allow && pattern.starts_with('/') && !pattern.starts_with("//");
+                        covers(&pattern_segments(&pattern, &cwd, &home), &target)
+                            || (rooted && covers(&segments(&pattern), &target))
                     }
                     None => false,
                 })
@@ -374,6 +386,19 @@ mod tests {
         assert!(deny("Read", "/anything"));
         assert!(!deny("Read(src/**)", "/p/app/docs/a.md"));
         assert!(!deny("Edit(./.env)", "/p/app/.env"), "other tools' rules don't count");
+    }
+
+    #[test]
+    fn deny_and_ask_rules_ignore_case_and_read_a_slash_both_ways() {
+        let r = rules(&["Read(./Docs/**)"], &["Read(./.env)", "Read(/etc/**)"], &[]);
+        let read = |p| super::path(&r, &["Read"], p, "/p/app", "/h");
+        assert!(matches!(read("/p/app/.ENV"), Some(Verdict::Deny(_))));
+        assert!(matches!(read("/P/App/.env"), Some(Verdict::Deny(_))));
+        assert!(matches!(read("/etc/hosts"), Some(Verdict::Deny(_))), "from the root");
+        assert!(matches!(read("/p/app/etc/x"), Some(Verdict::Deny(_))), "from the folder");
+        // Allow rules stay as written.
+        assert!(matches!(read("/p/app/Docs/a"), Some(Verdict::Allow(_))));
+        assert_eq!(read("/p/app/docs/a"), None);
     }
 
     #[test]

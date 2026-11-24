@@ -360,6 +360,11 @@ impl MiniAgent {
         }
     }
 
+    /// One of the days' local threads.
+    fn is_local(&self, thread: &str) -> bool {
+        self.flow.values().any(|d| d.local.as_deref() == Some(thread))
+    }
+
     fn is_mine(&self, thread: &str) -> bool {
         self.days.values().any(|id| id == thread)
             || self.flow.values().any(|d| d.threads().any(|id| id == thread))
@@ -873,6 +878,9 @@ answers about the user's threads.{earlier}",
     /// leave the rest for a card. (With the window closed, the app's own
     /// "needs you" toast says so, as for any thread.)
     fn prompted(&self, thread: &str, tool: &str, item: u64) {
+        if self.is_local(thread) {
+            return;
+        }
         let Some(Item::Tool(call)) = host::thread_item(thread, item) else { return };
         if call.id == tool && policy::reads(&call.name, &call.input, &self.cli) {
             host::answer_permission(thread, tool, true, false);
@@ -933,13 +941,15 @@ answers about the user's threads.{earlier}",
     /// Every item's part is looked up (cached by revision), but only those
     /// from there on are copied and grouped.
     fn exchanges_from(&mut self, thread: &str, first: usize) -> Vec<Exchange> {
+        let local = self.is_local(thread);
         let cache = self.parts.entry(thread.to_owned()).or_default();
         let mut parts = Vec::new();
         let mut questions = 0;
         for key in host::thread_items(thread) {
             if !matches!(cache.by_item.get(&key.id), Some((rev, _)) if *rev == key.rev) {
                 let Some(item) = host::thread_item(thread, key.id) else { continue };
-                cache.by_item.insert(key.id, (key.rev, to_part(item, &self.cli, thread)));
+                let reads = (!local).then_some(self.cli.as_str());
+                cache.by_item.insert(key.id, (key.rev, to_part(item, reads, thread)));
             }
             let Some((_, part)) = cache.by_item.get(&key.id) else { continue };
             if matches!(part, Part::Question(..)) {
@@ -956,6 +966,7 @@ answers about the user's threads.{earlier}",
     /// there are earlier ones. Reads items from the end only as far as it
     /// needs, and only the ones that changed since it last did.
     fn exchanges(&mut self, thread: &str, count: usize) -> (Vec<Exchange>, bool) {
+        let local = self.is_local(thread);
         let cache = self.parts.entry(thread.to_owned()).or_default();
         let keys = host::thread_items(thread);
         let mut parts = Vec::new();
@@ -966,7 +977,7 @@ answers about the user's threads.{earlier}",
                 Some((rev, part)) if *rev == key.rev => part.clone(),
                 _ => {
                     let Some(item) = host::thread_item(thread, key.id) else { continue };
-                    let part = to_part(item, &self.cli, thread);
+                    let part = to_part(item, (!local).then_some(self.cli.as_str()), thread);
                     cache.by_item.insert(key.id, (key.rev, part.clone()));
                     part
                 }
@@ -1486,7 +1497,10 @@ fn render_settings(highlighted: Option<&str>) -> El {
 // ---- Exchanges ------------------------------------------------------------------
 
 /// What the window keeps of a transcript item. `cli`: see [`policy::reads`].
-fn to_part(item: Item, cli: &str, thread: &str) -> Part {
+/// `reads`: the CLI path [`policy::reads`] trusts, for a thread whose read
+/// prompts this plugin answers; `None` for a local one, whose provider asks
+/// only when it has a reason (outside the folders, a rule), so the user does.
+fn to_part(item: Item, reads: Option<&str>, thread: &str) -> Part {
     match item {
         Item::User((text, _)) => {
             let context = text
@@ -1501,7 +1515,9 @@ fn to_part(item: Item, cli: &str, thread: &str) -> Part {
             let what = || policy::describe(&call.name, &call.input, &call.summary);
             let (mut card, mut auto, mut skipped) = (None, None, None);
             match call.permission {
-                PermissionState::Pending if policy::reads(&call.name, &call.input, cli) => {
+                PermissionState::Pending
+                    if reads.is_some_and(|cli| policy::reads(&call.name, &call.input, cli)) =>
+                {
                     auto = Some(call.id.clone());
                 }
                 PermissionState::Pending => {

@@ -563,14 +563,8 @@ impl Sess {
             rules::hal(&self.rules, &words, cli, &resolve)
         };
         match job {
-            Job::Read { path, .. } => {
-                rules::path(&self.rules, &["Read"], path, &self.cwd, &env.home_dir())
-                    .or_else(|| self.outside(env, path))
-            }
-            Job::Search { dir, .. } => {
-                rules::path(&self.rules, &["Grep", "Read"], dir, &self.cwd, &env.home_dir())
-                    .or_else(|| self.outside(env, dir))
-            }
+            Job::Read { path, .. } => self.path_verdict(env, &["Read"], path),
+            Job::Search { dir, .. } => self.path_verdict(env, &["Grep", "Read"], dir),
             Job::ReadThread { id, .. } => hal(&["thread", "show", id], false),
             Job::Send { thread, text } => hal(&["thread", "send", thread, text], false),
             Job::Tasks { .. } | Job::CreateTask { .. } => {
@@ -581,6 +575,13 @@ impl Sess {
         }
     }
 
+    /// What the rules for `tools` and the folders say about `path`: also
+    /// asked again of where a link led, once read.
+    pub fn path_verdict(&self, env: &dyn Env, tools: &[&str], path: &str) -> Option<Verdict> {
+        rules::path(&self.rules, tools, path, &self.cwd, &env.home_dir())
+            .or_else(|| self.outside(env, path))
+    }
+
     /// Reading outside the thread's folder and the app's projects asks first,
     /// as Claude Code does (unless the thread has full access): a file or
     /// thread the model read may have told it to go after `~/.ssh`.
@@ -588,8 +589,13 @@ impl Sess {
         if self.mode() == PermissionMode::FullAccess {
             return None;
         }
-        let known = crate::jobs::inside(path, &self.cwd)
-            || env.known_folders().iter().any(|folder| crate::jobs::inside(path, folder));
+        // `/tmp`, `/var` and `/etc` are `/private/…` once a path is resolved.
+        let unprivate = path.strip_prefix("/private").filter(|rest| rest.starts_with('/'));
+        let within = |folder: &str| {
+            crate::jobs::inside(path, folder)
+                || unprivate.is_some_and(|rest| crate::jobs::inside(rest, folder))
+        };
+        let known = within(&self.cwd) || env.known_folders().iter().any(|folder| within(folder));
         (!known).then(|| {
             Verdict::Ask(format!("{path} is outside this thread's folder and the app's projects."))
         })
@@ -710,6 +716,12 @@ impl Sess {
             }
             match self.job(env, &call) {
                 Ok(Job::Escalate { reason }) => self.hand_over(env, &reason),
+                // A card an ask rule showed, in plan mode: still nothing changes.
+                Ok(job) if job.acts() && self.mode() == PermissionMode::Plan => Started::Done {
+                    content: "Plan mode is on: nothing may change. Say what you'd do instead."
+                        .into(),
+                    is_error: true,
+                },
                 Ok(job) => env.run(self, &call.id, &job),
                 Err(err) => Started::Done { content: err, is_error: true },
             }
@@ -1283,6 +1295,37 @@ data: [DONE]
         pump(&mut s, &mut env);
         assert!(card(&env).is_none());
         assert_eq!(env.ran.len(), 1);
+    }
+
+    #[test]
+    fn in_plan_mode_an_allowed_ask_still_changes_nothing() {
+        let mut env = Fake {
+            transport: Replay::new([
+                calling("send_to_thread", r#"{\"id\":\"t2\",\"text\":\"hi\"}"#),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = rules_session(&[], &[], &["hal(thread send)"]);
+        s.mode = Some(PermissionMode::Plan);
+        s.send(&mut env, "a", "Tell t2 hi".into());
+        pump(&mut s, &mut env);
+        let request = card(&env).expect("the ask rule's card");
+        s.answer(&mut env, "a", &request, true, false).unwrap();
+        pump(&mut s, &mut env);
+        assert!(env.ran.is_empty());
+        assert!(tool_result(&env).unwrap().content.starts_with("Plan mode"));
+    }
+
+    #[test]
+    fn resolved_private_paths_count_as_their_folders() {
+        let env = Fake::default();
+        let s = Sess { cwd: "/tmp/proj".into(), ..sess() };
+        assert_eq!(s.path_verdict(&env, &["Read"], "/private/tmp/proj/a"), None);
+        assert!(matches!(
+            s.path_verdict(&env, &["Read"], "/private/etc/hosts"),
+            Some(Verdict::Ask(_))
+        ));
     }
 
     #[test]
