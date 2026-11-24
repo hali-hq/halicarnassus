@@ -419,6 +419,7 @@ impl Plugin for Layouts {
             .command("pick-here", "Pane: New, in place (choose what it shows)", Some("cmd-n"))
             .command("new-pane", "Pane: New (place it with the arrow keys)", Some("cmd-p"))
             .command("move-pane", "Pane: Move (place it with the arrow keys)", Some("cmd-shift-p"))
+            .command("move-pane-to-workspace", "Pane: Move to another workspace…", None)
             .command("new-thread-pane", "New thread in a new pane", Some("cmd-shift-n"))
             .command("close-pane", "Pane: Close (its tab, if it has several)", Some("cmd-w"))
             .command("undo-close", "Pane: Reopen the pane or tab just closed (undo)", Some("cmd-z"))
@@ -754,6 +755,9 @@ impl Plugin for Layouts {
                         t.flip_split();
                     }),
                     "new-workspace" => self.ws_command(workspaces::Workspaces::add),
+                    "move-pane-to-workspace" => {
+                        self.ws_command(workspaces::Workspaces::open_mover_for_focused);
+                    }
                     "close-workspace" => {
                         self.last_pane_notice = false;
                         self.ws_command(|w| {

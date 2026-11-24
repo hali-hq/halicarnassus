@@ -8,6 +8,8 @@
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
 //! manager (see `move_ghost`); Enter puts it there and opens its picker.
 //! ⇧⌘P (Pane: Move) lifts the focused pane into the same ghost to move it.
+//! Pane: Move to another workspace… carries it to another workspace's tree
+//! in the ghost (see `crate::workspaces`).
 //! While choosing, the panes are drawn as Enter would leave them (see
 //! `chosen`), but the real tree doesn't change until Enter.
 //!
@@ -51,6 +53,7 @@ mod tests;
 mod tree;
 mod undo;
 
+pub use self::ghost::{GHOST_INPUT, Landed};
 pub use self::{
     focus::Dir,
     presets::Preset,
@@ -468,6 +471,10 @@ pub struct Tiling {
     /// The pane Pane: Move lifted into the ghost: Enter moves it where the
     /// ghost is instead of adding a pane. Only means something with a ghost.
     moving: Option<u32>,
+    /// A pane from another workspace the ghost carries (Pane: Move to
+    /// another workspace…): Enter puts it in this tree. Only means something
+    /// with a ghost.
+    incoming: Option<Incoming>,
     /// The ghost's last step: the way it went, where from and where to.
     /// The opposite arrow, from there, goes straight back.
     stepped: Option<(Dir, Spot, Spot)>,
@@ -545,6 +552,7 @@ impl Tiling {
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
+            incoming: None,
             stepped: None,
             sidebar_share: None,
             focus_mode: false,
