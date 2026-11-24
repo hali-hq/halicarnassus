@@ -190,6 +190,13 @@ impl Host for HostState {
         }
     }
 
+    fn token_usage_revision(&mut self, thread: String) -> u64 {
+        self.reads("token-usage-revision", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let entity = app_state::get(cx).read(cx).thread(&thread, cx);
+        entity.map_or(0, |entity| entity.read(cx).tokens_revision)
+    }
+
     fn token_usage(&mut self, thread: String) -> t::ThreadTokenUsage {
         self.reads("token-usage", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();

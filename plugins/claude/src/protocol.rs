@@ -63,6 +63,7 @@ fn names(value: Option<&Value>) -> Vec<String> {
 
 /// Read one line the CLI wrote: its event (`None` for messages a thread
 /// doesn't need), without the token usage [`parse_events`] adds.
+#[cfg(test)]
 pub fn parse_line(line: &str) -> Option<Event> {
     parse_message(&Value::parse(line)?)
 }

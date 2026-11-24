@@ -434,7 +434,7 @@ pub enum Event {
     /// Work the agent runs beside the conversation (background commands,
     /// subagents, …).
     Task(TaskEvent),
-    /// What an API request used (the Usage pane, the session's cost). Send
+    /// What an API request used (for the Usage pane). Send
     /// it after the request's [`Event::Assistant`], and again whenever the
     /// figures grow: the last one for a message counts.
     Usage(RequestUsage),
@@ -910,7 +910,9 @@ pub struct RequestUsage {
     pub parent_tool_use_id: Option<String>,
     /// The model that answered; `None`: as reported before for the message.
     pub model: Option<String>,
-    /// What it used.
+    /// What it used. If you can only say what a subagent's reply had
+    /// generated when it started (Claude Code), its output is a lower
+    /// bound; [`Event::TurnUsage`] has the real total.
     pub tokens: TokenCounts,
 }
 persist!(RequestUsage { message_id, parent_tool_use_id, model, tokens });
