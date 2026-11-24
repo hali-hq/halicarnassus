@@ -96,8 +96,14 @@ impl DrawnView {
 
 #[derive(Default)]
 pub struct Screen {
-    /// Views that rendered in the frame being drawn.
-    drawing: Vec<ViewRecord>,
+    /// The top-level views (the layout, the modal, the hint, the toasts) the
+    /// root drew in the frame being drawn. The frame's views are these and
+    /// the views their slots mounted, as each last rendered: a view whose
+    /// content didn't change is reused from the frame before without
+    /// rendering, so it can't report itself.
+    drawing_top: Vec<WeakEntity<PluginView>>,
+    /// Counts the frames the root has begun (see [`frame`]).
+    frame: u64,
     /// As of the last finished frame: what `views` returns.
     pub views: Vec<ViewRecord>,
     pub focused: Option<u64>,
@@ -116,21 +122,15 @@ pub struct Screen {
     /// (`set-workspace-context`). Only the current layout's counts (see
     /// [`current_workspace`]).
     workspaces: BTreeMap<String, WorkspaceContext>,
-    /// Focusable widgets each view drew in the frame being drawn, in order.
-    drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
-    /// The same, as of the last finished frame.
+    /// Focusable widgets each view drew, in order, as of the last finished frame.
     focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The widget that last had keyboard focus in each view or below it.
     last_focused: HashMap<u64, FocusHandle>,
-    /// Each view's own focus handle and what it was drawn as, in the frame
-    /// being drawn.
-    drawing_own: HashMap<u64, (FocusHandle, DrawnView)>,
-    /// The same, as of the last finished frame.
+    /// Each view's own focus handle and what it was drawn as, as of the last
+    /// finished frame.
     own: HashMap<u64, (FocusHandle, DrawnView)>,
-    /// Popups drawn in the frame being drawn, in drawing order: a popup
+    /// Popups drawn in the last finished frame, in drawing order: a popup
     /// inside another, or in a view mounted inside it, comes after it.
-    drawing_popups: Vec<Popup>,
-    /// The same, as of the last finished frame.
     popups: Vec<Popup>,
     /// When the user last clicked or pressed a key that moves about.
     user_input: Option<Instant>,
@@ -148,20 +148,58 @@ pub struct Popup {
 
 impl Global for Screen {}
 
-/// The window's root is about to render: start collecting views, and compare
-/// them with the last frame's once this one is drawn.
+/// The window's root is about to render: start collecting the views it
+/// draws, and compare them with the last frame's once this one is drawn.
 pub fn begin_frame(window: &Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
-    screen.drawing.clear();
-    screen.drawing_focusables.clear();
-    screen.drawing_own.clear();
-    screen.drawing_popups.clear();
+    screen.drawing_top.clear();
+    screen.frame += 1;
     window.defer(cx, end_frame);
 }
 
-/// A view drew a popup this frame.
-pub fn popup(popup: Popup, cx: &mut App) {
-    cx.default_global::<Screen>().drawing_popups.push(popup);
+/// The root drew top-level view `view` (the layout, the modal…) this frame.
+pub fn drew_top(view: &gpui::Entity<PluginView>, cx: &mut App) {
+    cx.default_global::<Screen>().drawing_top.push(view.downgrade());
+}
+
+/// The frame being drawn, or the last one drawn between frames: a number
+/// that grows by one each frame.
+pub fn frame(cx: &App) -> u64 {
+    cx.try_global::<Screen>().map_or(0, |s| s.frame)
+}
+
+/// The plugin views of the frame being drawn (between frames: of the last
+/// one), depth first from the top-level views the root drew, through the
+/// views each one's slots mounted when it last rendered.
+pub fn drawn_views(cx: &App) -> Vec<gpui::Entity<PluginView>> {
+    let Some(screen) = cx.try_global::<Screen>() else {
+        return Vec::new();
+    };
+    let mut out: Vec<gpui::Entity<PluginView>> = Vec::new();
+    let mut stack: Vec<gpui::Entity<PluginView>> =
+        screen.drawing_top.iter().rev().filter_map(WeakEntity::upgrade).collect();
+    while let Some(view) = stack.pop() {
+        // A view is drawn once a frame; a second visit would mean a slot
+        // mounted its own ancestor (which GPUI wouldn't draw either).
+        if out.contains(&view) {
+            continue;
+        }
+        stack.extend(view.read(cx).child_views().into_iter().rev());
+        out.push(view);
+    }
+    out
+}
+
+/// The views drawn in the frame being painted without rendering in it:
+/// GPUI reused what they drew in the frame before.
+pub fn reused_views(cx: &App) -> Vec<u64> {
+    let frame = frame(cx);
+    drawn_views(cx)
+        .iter()
+        .map(|view| view.read(cx))
+        .filter(|view| view.rendered_in() != frame)
+        .map(PluginView::id)
+        .collect()
 }
 
 /// Esc: close the topmost popup, as a click outside it would. While a modal
@@ -186,11 +224,6 @@ pub fn close_top_popup(cx: &mut App) -> bool {
     };
     owner.update(cx, |view, cx| view.fire_actions(popup.actions, cx));
     true
-}
-
-/// View `view` drew itself this frame, with its own focus handle.
-pub fn own_handle(handle: &FocusHandle, drawn: DrawnView, cx: &mut App) {
-    cx.default_global::<Screen>().drawing_own.insert(drawn.record.id, (handle.clone(), drawn));
 }
 
 /// The view that has the keyboard itself, not a widget in it: its plugin
@@ -231,48 +264,60 @@ pub fn focus_view_itself(view: u64, window: &mut Window, cx: &mut App) {
     focus(Some(view), cx);
 }
 
-/// View `view` drew a focusable widget (in tree order).
-pub fn focusable(view: u64, handle: FocusHandle, cx: &mut App) {
-    cx.default_global::<Screen>().drawing_focusables.entry(view).or_default().push(handle);
-}
-
-/// A view rendered this frame.
-pub fn record(view: ViewRecord, cx: &mut App) {
-    let screen = cx.default_global::<Screen>();
-    // A view renders once per frame; a second time means a fresh frame began
-    // without `begin_frame` (it shouldn't, but don't list it twice).
-    screen.drawing.retain(|v| v.id != view.id);
-    screen.drawing_focusables.remove(&view.id);
-    screen.drawing.push(view);
-}
-
 fn end_frame(window: &mut Window, cx: &mut App) {
     commit_frame(window, cx);
     restore_focus(window, cx);
 }
 
+/// What the views drawn this frame registered, in drawing order.
+#[derive(Default)]
+struct Frame {
+    views: Vec<ViewRecord>,
+    focusables: HashMap<u64, Vec<FocusHandle>>,
+    own: HashMap<u64, (FocusHandle, DrawnView)>,
+    popups: Vec<Popup>,
+}
+
+/// What the views drawn this frame registered when each last rendered.
+fn collect_frame(cx: &App) -> Frame {
+    let mut frame = Frame::default();
+    for view in drawn_views(cx) {
+        let view = view.read(cx);
+        let drawn = view.drawn_as();
+        let id = drawn.record.id;
+        frame.views.push(drawn.record.clone());
+        frame.own.insert(id, (gpui::Focusable::focus_handle(view, cx), drawn));
+        let focusables = view.drawn_focusables();
+        if !focusables.is_empty() {
+            frame.focusables.insert(id, focusables.to_vec());
+        }
+        frame.popups.extend(view.drawn_popups().iter().cloned());
+    }
+    frame
+}
+
 fn commit_frame(window: &mut Window, cx: &mut App) {
     let focused = window.focused(cx);
+    let frame = collect_frame(cx);
     let screen = cx.default_global::<Screen>();
-    screen.focusables = std::mem::take(&mut screen.drawing_focusables);
-    screen.own = std::mem::take(&mut screen.drawing_own);
-    screen.popups = std::mem::take(&mut screen.drawing_popups);
+    screen.focusables = frame.focusables;
+    screen.own = frame.own;
+    screen.popups = frame.popups;
     // Remember the focused widget for its view and every view around it.
     let owner = focused
         .as_ref()
         .and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {
-        for id in lineage(&screen.drawing, owner) {
+        for id in lineage(&frame.views, owner) {
             screen.last_focused.insert(id, handle.clone());
         }
     }
-    let drawn: Vec<u64> = screen.drawing.iter().map(|v| v.id).collect();
-    screen.last_focused.retain(|id, _| drawn.contains(id));
+    screen.last_focused.retain(|id, _| frame.views.iter().any(|v| v.id == *id));
     let layout_said_changed = std::mem::take(&mut screen.layout_said_changed);
-    if screen.drawing == screen.views && !layout_said_changed {
+    if frame.views == screen.views && !layout_said_changed {
         return;
     }
-    screen.views = screen.drawing.clone();
+    screen.views = frame.views;
     registry::broadcast(t::HostEvent::ViewsChanged, cx);
 }
 

@@ -84,7 +84,46 @@ pub struct Root {
     /// The window's see-through state: whether it is (while the theme's
     /// `app-bg` is translucent) and the blur behind it, as last applied.
     glass: (bool, f32),
+    /// What the root itself drew from the plugin registry, as of its last
+    /// render (see [`RootKey`]).
+    drawn_key: Option<RootKey>,
+    /// A check for what changed is waiting for the next frame (see
+    /// [`Root::epoch_moved`]).
+    check_pending: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the root draws from the plugin registry, besides the views it
+/// mounts: whether plugins are ready, the layout, whether the modal's and
+/// the toasts' panels exist, and plugins' problems. When a render epoch
+/// changes none of it, the root needn't draw again.
+#[derive(Clone, PartialEq)]
+struct RootKey {
+    ready: bool,
+    layout: Option<String>,
+    modal: Option<bool>,
+    toasts: Option<bool>,
+    problems: Vec<(String, String)>,
+}
+
+impl RootKey {
+    fn now(cx: &App) -> Self {
+        let registry = cx.global::<PluginRegistry>();
+        RootKey {
+            ready: registry.ready,
+            layout: registry::current_layout(cx),
+            modal: cx.global::<Modal>().0.as_ref().map(|o| registry::has_surface(&o.panel, cx)),
+            toasts: cx
+                .global::<Notifications>()
+                .toast_panel()
+                .map(|panel| registry::has_surface(panel, cx)),
+            problems: registry
+                .entries
+                .iter()
+                .filter_map(|e| Some((e.key.clone(), e.problem()?)))
+                .collect(),
+        }
+    }
 }
 
 impl Root {
@@ -126,8 +165,10 @@ impl Root {
             return_focus: None,
             dismissed: HashSet::new(),
             glass: (false, 0.),
+            drawn_key: None,
+            check_pending: false,
             _subscriptions: vec![
-                cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
+                cx.observe_global_in::<RenderEpoch>(window, Self::epoch_moved),
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
@@ -142,6 +183,29 @@ impl Root {
                 focus_lost,
             ],
         }
+    }
+
+    /// Plugins may draw something else now. Just before the next frame (once
+    /// however many times it moves until then), redraw the views whose nodes
+    /// changed, and the root if what it draws from the registry did. When
+    /// nothing changed, no frame is drawn.
+    fn epoch_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.check_pending, true) {
+            return;
+        }
+        let root = cx.entity().downgrade();
+        window.on_next_frame(move |_, cx| {
+            let Some(root) = root.upgrade() else { return };
+            root.update(cx, |root, cx| {
+                root.check_pending = false;
+                // Before plugins are ready, the root draws their builds' progress.
+                let key = RootKey::now(cx);
+                if !key.ready || root.drawn_key.as_ref() != Some(&key) {
+                    cx.notify();
+                }
+            });
+            super::view::redraw_changed(cx);
+        });
     }
 
     fn sync_views(&mut self, cx: &mut Context<Self>) {
@@ -390,6 +454,7 @@ impl Root {
     /// is up), then plugin problems.
     fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toasts = self.toasts.as_ref().filter(|_| !modal_open(cx)).map(|(_, view)| {
+            super::screen::drew_top(view, cx);
             // Takes the clicks over what it covers (as tall as the toasts
             // drawn, so nothing when there are none).
             div()
@@ -832,6 +897,7 @@ impl Render for Root {
         self.keep_keyboard(window, cx);
         hint::check(window, cx);
         self.sync_views(cx);
+        self.drawn_key = Some(RootKey::now(cx));
         let ready = cx.global::<PluginRegistry>().ready;
         let restarting = crate::handoff::restart_screen(ready);
         if !restarting {
@@ -843,7 +909,8 @@ impl Render for Root {
         } else if !ready {
             self.render_splash(cx)
         } else if let Some((_, view)) = &self.layout {
-            view.clone().into_any_element()
+            super::screen::drew_top(view, cx);
+            super::view::fill(view)
         } else {
             self.render_rescue(cx)
         };
@@ -892,11 +959,15 @@ impl Render for Root {
             .child(div().absolute().size_0().track_focus(&self.focus))
             .child(body)
             .children(drag_strip)
-            .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))
+            .children(self.hint.as_ref().map(|(_, _, view)| {
+                super::screen::drew_top(view, cx);
+                hint_layer(view, viewport)
+            }))
             .children(quit::notice(cx).map(quit_notice))
-            .children(
-                self.modal.as_ref().map(|(opened, view)| modal_layer(opened, view, viewport, cx)),
-            )
+            .children(self.modal.as_ref().map(|(opened, view)| {
+                super::screen::drew_top(view, cx);
+                modal_layer(opened, view, viewport, cx)
+            }))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
             .children(
@@ -933,7 +1004,10 @@ fn webview_sweep(hint: bool, modal: Option<u64>, cx: &App) -> AnyElement {
         deferred(
             gpui::canvas(
                 |_, _, _| (),
-                move |_, (), window, cx| crate::ui::webview::end_frame(window, cover, cx),
+                move |_, (), window, cx| {
+                    let reused = super::screen::reused_views(cx);
+                    crate::ui::webview::end_frame(window, cover, &reused, cx)
+                },
             )
             .absolute()
             .size_0(),
