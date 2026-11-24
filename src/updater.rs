@@ -153,6 +153,10 @@ pub fn check(cx: &mut App) -> Task<()> {
             if let Err(err) = &latest {
                 log!("[updater] couldn't check for updates: {err}");
             }
+            // An install started while this asked: the state is its now.
+            if cx.default_global::<Updates>().phase != Phase::Checking {
+                return;
+            }
             change(cx, |u| {
                 u.phase = Phase::Idle;
                 u.checked = Some(crate::log::now_ms());
@@ -472,13 +476,18 @@ fn latest() -> Result<Option<Release>, String> {
     let url = format!("{}/releases/latest", feed());
     match curl(&url, "application/vnd.github+json", token.as_deref(), None) {
         Ok(json) => parse_release(&json).map(Some),
-        // What GitHub says for "no release yet", and for a private repo the
-        // token can't see.
-        Err(err) if err.contains("404") && token.is_some() => Ok(None),
-        Err(err) if err.contains("404") => Err(format!(
-            "{REPO} has no release this Mac can see: sign in with `gh auth login` \
-             (or set GH_TOKEN) as someone who can read it"
-        )),
+        // GitHub says 404 both for "no release yet" and for a private repo
+        // the token can't see: the repo itself tells them apart.
+        Err(err) if err.contains("404") => {
+            match curl(&feed(), "application/vnd.github+json", token.as_deref(), None) {
+                Ok(_) => Ok(None),
+                Err(err) if err.contains("404") => Err(format!(
+                    "this Mac can't see {REPO}: sign in with `gh auth login` (or set GH_TOKEN) \
+                     as someone who can read it"
+                )),
+                Err(err) => Err(err),
+            }
+        }
         Err(err) => Err(err),
     }
 }
