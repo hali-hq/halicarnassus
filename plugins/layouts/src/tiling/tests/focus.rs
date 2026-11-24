@@ -137,7 +137,6 @@ fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
         focused: 3,
         ghost: None,
         widths: Vec::new(),
-        islands: false,
         bare: false,
         numbered: Vec::new(),
     };
