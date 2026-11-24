@@ -1558,7 +1558,11 @@ fn cg_image(image: &NSImage) -> Option<Retained<CGImage>> {
         .max()?;
     let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w as f64, h as f64));
     // SAFETY: `rect` is a valid rect for the call; no context or hints.
-    unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }
+    let cg = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+    // Anything but the bitmap itself (AppKit drew a scaled copy): the
+    // bitmap's own pixels, through the other path.
+    let size = (CGImage::width(Some(&cg)), CGImage::height(Some(&cg)));
+    (size == (usize::try_from(w).ok()?, usize::try_from(h).ok()?)).then_some(cg)
 }
 
 /// An `NSImage` as PNG.
