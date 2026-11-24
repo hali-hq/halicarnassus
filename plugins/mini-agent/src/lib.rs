@@ -1,27 +1,38 @@
-//! The mini-agent: a small, cheap model (Haiku by default) for quick
-//! questions about Hal and the threads in it, and for small chores, from a
-//! compact window on ⌘⇧K over whatever you're doing.
+//! The mini-agent: a small, cheap model for quick questions about Hal and
+//! the threads in it, and for small chores, from a compact window on ⌘⇧K
+//! over whatever you're doing.
 //!
-//! - **One conversation a day**, split at local midnight: a Claude Code
-//!   thread this plugin starts in the app's data folder, so no project's
-//!   CLAUDE.md loads. It stands above every project and asks which one when
-//!   something needs one. Each new day's instructions list the earlier days'
-//!   threads, so it can look back.
+//! - **One conversation a day**, split at local midnight, in threads this
+//!   plugin starts in the app's data folder, so no project's CLAUDE.md
+//!   loads. It stands above every project and asks which one when something
+//!   needs one. Each new day's instructions list the earlier days' threads,
+//!   so it can look back.
+//! - **Local first.** By default it runs on a model served on this Mac
+//!   (`hal.local`), when one is ready, else on Haiku through Claude Code. A
+//!   day can have one thread on each ([`flow`]): questions go to the one
+//!   whose model is asked for, and the window shows them in the order asked.
+//! - **Escalation:** the local model's `escalate` call is left to this
+//!   plugin (`hal.local` does that for threads a plugin started). The
+//!   question goes to the day's Claude thread, with the reason, and its
+//!   answer shows in the same window, under the exchange that escalated.
 //! - **The window** opens on the input with the last exchange below it;
 //!   ↑ shows earlier ones. The question carries the thread you were in, as
 //!   context, not as a project to default to.
-//! - **It acts with confirmation.** The thread runs in ask mode with an ask
-//!   rule on every `hal` command; [`policy`] answers the calls that only
-//!   read, and the rest wait as an action card (↵ allows, esc skips). With
-//!   the window closed, the app's own "needs you" toast says one waits.
-//! - **Model:** Settings › Mini-agent (Haiku at low effort unless changed);
-//!   ⌥M picks another for the next question only.
+//! - **It acts with confirmation.** Claude threads run in ask mode with an
+//!   ask rule on every `hal` command; [`policy`] answers the calls that only
+//!   read, and the rest wait as an action card (↵ allows, esc skips). The
+//!   local provider asks only for actions, shown as the same tool calls, so
+//!   the same cards apply. With the window closed, the app's own "needs you"
+//!   toast says one waits.
+//! - **Model:** Settings › Mini-agent (automatic: local, else Haiku at low
+//!   effort); ⌥M picks another for the next question only.
 //! - **Hand-off:** ⌘↵ picks a project and starts a normal thread there with
 //!   the question and the answer so far.
 //! - **Sidebar:** a section of its own (`hal.sidebar/sections`) listing the
 //!   days; the sidebar leaves its threads out of the project lists.
 
 mod day;
+mod flow;
 mod policy;
 
 use std::collections::{BTreeMap, HashMap};
@@ -39,10 +50,15 @@ const SIDEBAR_SECTIONS: &str = "hal.sidebar/sections";
 const INPUT: &str = "mini-agent";
 /// The window's scrolling box of exchanges.
 const BODY: &str = "mini-agent-body";
-/// `host::kv`: the days' threads, `{"2026-11-24": "<thread id>"}`.
+/// `host::kv`: the days' threads, `{"2026-11-24": "<thread id>"}`: each
+/// day's first, which the sidebar lists.
 const DAYS_KEY: &str = "days";
+/// `host::kv`: each day's threads by kind and its questions in order
+/// ([`flow::Day`]).
+const FLOW_KEY: &str = "flow";
 /// `host::kv`: the model (a `model-info.value`; "" for Claude Code's
-/// default) and effort ("" for the model's default). Unset: Haiku, low.
+/// default) and effort ("" for the model's default; Claude models only).
+/// Unset: a local model when one is ready, else Haiku; low effort.
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "effort";
 const DEFAULT_EFFORT: &str = "low";
@@ -65,6 +81,9 @@ const KEYS: [(&str, &str, &[&str]); 4] = [
     ("earlier", "Mini-agent: Show an earlier exchange", &["up"]),
     ("later", "Mini-agent: Show fewer exchanges", &["down"]),
 ];
+
+/// The local provider's escalation tool, as its transcript shows it.
+const ESCALATE_TOOL: &str = "escalate";
 
 /// What the mini-agent may never do. AskUserQuestion: it asks in text,
 /// which the window shows; subagents: it's meant to be cheap.
@@ -98,15 +117,18 @@ struct MiniAgent {
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The `hal` CLI's path, which [`policy`] trusts in the shell.
     cli: String,
-    /// The current thread's items as the window uses them, by revision.
-    parts: Parts,
+    /// Each day's threads and the order its questions went in, by day key.
+    flow: BTreeMap<String, flow::Day>,
+    /// Threads' items as the window uses them, by revision, by thread.
+    parts: HashMap<String, Parts>,
 }
 
 /// One transcript item, as the window uses it: tool outputs left out, so
 /// a render copies little and parses nothing it parsed before.
 #[derive(Clone)]
 enum Part {
-    Question(String),
+    /// The question, and the `<focused-thread …/>` line sent with it.
+    Question(String, Option<String>),
     Answer(String),
     Step {
         line: String,
@@ -116,6 +138,8 @@ enum Part {
         auto: Option<String>,
         /// What the user skipped.
         skipped: Option<String>,
+        /// A local model's finished `escalate` call: (tool id, reason).
+        escalate: Option<(String, String)>,
     },
     /// A turn's end, with its error if it failed.
     End(Option<String>),
@@ -128,7 +152,6 @@ enum Part {
 /// was made from.
 #[derive(Default)]
 struct Parts {
-    thread: String,
     by_item: HashMap<u64, (u64, Part)>,
 }
 
@@ -139,9 +162,11 @@ struct Handoff {
     text: String,
 }
 
-/// A permission prompt the user decides: (tool id, what it would do).
+/// A permission prompt the user decides: its thread, its tool id, and what
+/// it would do.
 #[derive(Clone)]
 struct Card {
+    thread: String,
     tool: String,
     what: String,
 }
@@ -150,6 +175,13 @@ struct Card {
 #[derive(Default)]
 struct Exchange {
     question: String,
+    /// The `<focused-thread …/>` line sent with the question.
+    context: Option<String>,
+    /// A local model's escalation, answered by Claude: shown without the
+    /// question, under the exchange that escalated.
+    escalated: bool,
+    /// The local model's finished `escalate` calls: (tool id, reason).
+    escalations: Vec<(String, String)>,
     /// One line per tool call.
     steps: Vec<String>,
     /// Actions the user skipped, shown before the answer.
@@ -162,6 +194,8 @@ struct Exchange {
     auto: Vec<String>,
     /// Its turn has ended.
     ended: bool,
+    /// Its thread is working on it now.
+    busy: bool,
 }
 
 impl Plugin for MiniAgent {
@@ -182,6 +216,7 @@ impl Plugin for MiniAgent {
 
     fn init(&mut self, _previous: Option<String>) {
         self.days = util::restore(host::kv_get(DAYS_KEY)).unwrap_or_default();
+        self.flow = flow::restore(host::kv_get(FLOW_KEY));
         self.draft = session::get(DRAFT_KEY).unwrap_or_default();
         self.shown = 1;
         self.cli = hal_cli(&host::app_info().app_path);
@@ -193,8 +228,10 @@ impl Plugin for MiniAgent {
             summary: String::new(),
             order: 0,
         }]);
-        // Prompts that came while this plugin wasn't loaded to answer them.
+        // Prompts that came while this plugin wasn't loaded to answer them,
+        // and escalations it didn't see.
         self.allow_reads();
+        self.forward_escalations();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -239,13 +276,14 @@ impl Plugin for MiniAgent {
             {
                 self.allow_reads();
             }
-            // Follow the answer, unless ↑ asked for earlier exchanges.
-            HostEvent::ThreadItemsChanged((thread, _))
-                if self.shown == 1
-                    && self.current_thread().as_deref() == Some(thread.as_str())
-                    && shown(&window_ref()) =>
-            {
-                host::scroll_to_child(BODY, position(self.body_len.saturating_sub(1)));
+            HostEvent::ThreadItemsChanged((thread, _)) if self.is_mine(&thread) => {
+                if self.day(&self.window_day()).local.as_deref() == Some(thread.as_str()) {
+                    self.forward_escalations();
+                }
+                // Follow the answer, unless ↑ asked for earlier exchanges.
+                if self.shown == 1 && shown(&window_ref()) {
+                    host::scroll_to_child(BODY, position(self.body_len.saturating_sub(1)));
+                }
             }
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 // A hand-off's new thread: fresh, so not one you switched to.
@@ -267,28 +305,70 @@ impl MiniAgent {
         day::local_day(host::now(), host::utc_offset())
     }
 
-    /// Today's thread, if it has started and is still there.
-    fn today_thread(&self) -> Option<String> {
-        self.days.get(&day::key(Self::today())).filter(|id| host::thread(id).is_some()).cloned()
+    /// A day's threads (those still there) and questions. A day from before
+    /// there were two kinds of thread has just its one, on Claude.
+    fn day(&self, key: &str) -> flow::Day {
+        let mut day = self.flow.get(key).cloned().unwrap_or_else(|| flow::Day {
+            claude: self.days.get(key).cloned(),
+            ..flow::Day::default()
+        });
+        day.local = day.local.filter(|id| host::thread(id).is_some());
+        day.claude = day.claude.filter(|id| host::thread(id).is_some());
+        day
     }
 
-    /// The conversation the window shows and answers for: today's, else
-    /// one from an earlier day still working or waiting on a card (a turn
-    /// that runs past midnight).
-    fn current_thread(&self) -> Option<String> {
-        self.today_thread().or_else(|| {
-            let id = self.days.values().next_back()?;
-            let info = host::thread(id)?;
-            (info.status == ThreadStatus::Running || info.needs_input).then(|| id.clone())
-        })
+    /// The day the window shows and answers for: today, else an earlier
+    /// day whose thread is still working or waiting on a card (a turn that
+    /// runs past midnight).
+    fn window_day(&self) -> String {
+        let today = day::key(Self::today());
+        if self.day(&today).threads().next().is_some() {
+            return today;
+        }
+        let busy = |id: &String| {
+            host::thread(id).is_some_and(|i| i.status == ThreadStatus::Running || i.needs_input)
+        };
+        match self.days.keys().next_back() {
+            Some(last) if self.day(last).threads().any(busy) => last.clone(),
+            _ => today,
+        }
     }
 
     fn is_mine(&self, thread: &str) -> bool {
         self.days.values().any(|id| id == thread)
+            || self.flow.values().any(|d| d.threads().any(|id| id == thread))
     }
 
     fn save_days(&self) {
         host::kv_set(DAYS_KEY, util::save(&self.days).as_deref());
+    }
+
+    fn save_flow(&self) {
+        host::kv_set(FLOW_KEY, util::save(&self.flow).as_deref());
+    }
+
+    /// `key`'s day, made a flow if it's from before flows (its thread's
+    /// questions so far count as asked of Claude). Call it before sending
+    /// anything that day.
+    fn day_for_sending(&mut self, key: &str) -> flow::Day {
+        let mut day = self.day(key);
+        if !self.flow.contains_key(key)
+            && let Some(thread) = day.claude.clone()
+        {
+            day.asked = self
+                .exchanges(&thread, usize::MAX)
+                .0
+                .into_iter()
+                .filter(|e| !e.question.is_empty())
+                .map(|e| flow::Asked { claude: true, escalated: false, question: e.question })
+                .collect();
+        }
+        day
+    }
+
+    fn put_day(&mut self, key: &str, day: flow::Day) {
+        self.flow.insert(key.to_owned(), day);
+        self.save_flow();
     }
 
     // ---- The window ---------------------------------------------------------
@@ -354,7 +434,7 @@ impl MiniAgent {
         }
         if key == "escape" {
             match self.card() {
-                Some((thread, card)) => host::answer_permission(&thread, &card.tool, false, false),
+                Some(card) => host::answer_permission(&card.thread, &card.tool, false, false),
                 None => host::close_modal(),
             }
             return;
@@ -392,11 +472,12 @@ impl MiniAgent {
                 }
             }
             "allow" | "skip" => {
-                if let Some(thread) = self.current_thread() {
-                    host::answer_permission(&thread, arg, name == "allow", false);
+                if let Some(card) = self.card().filter(|c| c.tool == arg) {
+                    host::answer_permission(&card.thread, &card.tool, name == "allow", false);
                 }
             }
             "set-model" => host::kv_set(MODEL_KEY, Some(arg)),
+            "auto-model" => host::kv_set(MODEL_KEY, None),
             "set-effort" => host::kv_set(EFFORT_KEY, Some(arg)),
             _ => {}
         }
@@ -409,30 +490,14 @@ impl MiniAgent {
         }
         let text = self.draft.trim().to_owned();
         if text.is_empty() {
-            if let Some((thread, card)) = self.card() {
-                host::answer_permission(&thread, &card.tool, true, false);
+            if let Some(card) = self.card() {
+                host::answer_permission(&card.thread, &card.tool, true, false);
             }
             return;
         }
         let message = self.compose(&text);
         let (model, effort) = self.model_for_next();
-        let result = match self.today_thread() {
-            Some(thread) => {
-                // The setting may have changed since, or ⌥M picked another
-                // model for the last question only.
-                if let Some(info) = host::thread(&thread) {
-                    if info.model != model {
-                        host::set_model(&thread, model.as_deref());
-                    }
-                    if info.effort != effort {
-                        host::set_effort(&thread, effort.as_deref());
-                    }
-                }
-                host::send(&thread, &message, &[]);
-                Ok(())
-            }
-            None => self.start_day(&message, model, effort),
-        };
+        let result = self.ask(&message, &text, model, effort, false);
         match result {
             Ok(()) => {
                 self.error = None;
@@ -446,33 +511,116 @@ impl MiniAgent {
         }
     }
 
-    /// Start today's conversation with its first message.
-    fn start_day(
+    /// Send `message` (`question` is what the user typed) to today's thread
+    /// for `model`'s kind, starting it if need be, and note the order.
+    /// `escalated`: a local model's escalation, sent to Claude.
+    fn ask(
         &mut self,
+        message: &str,
+        question: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        escalated: bool,
+    ) -> Result<(), String> {
+        let today = Self::today();
+        let key = day::key(today);
+        let claude = !flow::is_local(model.as_deref());
+        let mut day = self.day_for_sending(&key);
+        match day.thread(claude).cloned() {
+            Some(thread) => {
+                // The setting may have changed since, or ⌥M picked another
+                // model for the last question only.
+                if let Some(info) = host::thread(&thread) {
+                    if info.model != model {
+                        host::set_model(&thread, model.as_deref());
+                    }
+                    if info.effort != effort {
+                        host::set_effort(&thread, effort.as_deref());
+                    }
+                }
+                host::send(&thread, message, &[]);
+            }
+            None => {
+                let id = self.start_thread(today, claude, message, model, effort)?;
+                if claude {
+                    day.claude = Some(id.clone());
+                } else {
+                    day.local = Some(id.clone());
+                }
+                // The sidebar lists each day's first thread.
+                if !self.days.contains_key(&key) {
+                    self.days.insert(key.clone(), id);
+                    self.save_days();
+                }
+            }
+        }
+        day.asked.push(flow::Asked { claude, escalated, question: question.to_owned() });
+        self.put_day(&key, day);
+        Ok(())
+    }
+
+    /// Start one of today's threads (`claude`, or local) with its first
+    /// message.
+    fn start_thread(
+        &self,
+        today: i64,
+        claude: bool,
         message: &str,
         model: Option<String>,
         effort: Option<String>,
-    ) -> Result<(), String> {
-        let today = Self::today();
+    ) -> Result<String, String> {
+        let instructions =
+            if claude { self.instructions(today) } else { self.local_instructions(today) };
         let options = ThreadOptions {
             model,
             effort,
             mode: Some(PermissionMode::Ask),
-            title: Some(format!("Mini-agent · {}", day::short(today))),
-            instructions: Some(self.instructions(today)),
+            title: Some(format!(
+                "Mini-agent · {}{}",
+                day::short(today),
+                if claude { "" } else { " · local" }
+            )),
+            instructions: Some(instructions),
             rules: PermissionRules {
                 deny: DENY.iter().map(|r| (*r).to_owned()).collect(),
                 // Every `hal` command stops at a prompt: `policy` lets reads
-                // through and shows the rest as cards.
+                // through and shows the rest as cards. (The local provider
+                // asks for its actions itself.)
                 ask: vec!["hal".into()],
                 allow: Vec::new(),
             },
             parent: None,
         };
-        let id = host::start_thread_with(&host::app_info().data_dir, message, &options)?;
-        self.days.insert(day::key(today), id);
-        self.save_days();
-        Ok(())
+        host::start_thread_with(&host::app_info().data_dir, message, &options)
+    }
+
+    /// Send the local model's escalations on to Claude, once each: the
+    /// question, with the thread it was about and the model's reason.
+    fn forward_escalations(&mut self) {
+        let key = self.window_day();
+        let day = self.day(&key);
+        let Some(local) = day.local.clone() else { return };
+        let (recent, _) = self.exchanges(&local, 2);
+        for exchange in recent {
+            for (tool, reason) in &exchange.escalations {
+                if self.day(&key).forwarded.contains(tool) {
+                    continue;
+                }
+                // Noted first, so nothing sends it twice.
+                let mut noted = self.day(&key);
+                noted.forwarded.push(tool.clone());
+                self.put_day(&key, noted);
+                let message = format!(
+                    "{}{}\n\n(A small local model handed this question to you: {reason})",
+                    exchange.context.as_ref().map(|c| format!("{c}\n")).unwrap_or_default(),
+                    exchange.question
+                );
+                let (model, effort) = claude_model();
+                if let Err(why) = self.ask(&message, &exchange.question, model, effort, true) {
+                    self.error = Some(format!("Couldn't ask Claude: {why}"));
+                }
+            }
+        }
     }
 
     /// The question as sent: the thread you were in first, as context.
@@ -563,12 +711,42 @@ investigation), say so in one line: the user can hand it to a full thread with �
         )
     }
 
+    /// What a local model's thread adds to the provider's own prompt (which
+    /// already says what the statuses mean, that it has no project, and to
+    /// escalate). Short: a small model reads all of it every question.
+    fn local_instructions(&self, today: i64) -> String {
+        let today_key = day::key(today);
+        let earlier: Vec<String> = self
+            .days
+            .iter()
+            .rev()
+            .filter(|(key, _)| **key != today_key)
+            .take(3)
+            .filter_map(|(key, id)| Some(format!("{}: {id}", day::short(day::parse(key)?))))
+            .collect();
+        let earlier = if earlier.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Earlier days' conversations (read_thread, if the user refers to them): {}.",
+                earlier.join("; ")
+            )
+        };
+        format!(
+            "You are Hal's mini-agent: the user opens you with ⌘⇧K over whatever they're doing. \
+This is today's conversation ({}); there's one a day. The thread the user was looking at is \
+context, not a project choice. Threads titled \"Mini-agent · …\" are you: leave them out of \
+answers about the user's threads.{earlier}",
+            day::short(today)
+        )
+    }
+
     // ---- Models ---------------------------------------------------------------
 
     /// The model and effort for the next question: ⌥M's pick, else the
     /// setting.
     fn model_for_next(&self) -> (Option<String>, Option<String>) {
-        let models = claude_models();
+        let models = choices();
         let model = self.next_model.clone().or_else(|| setting_model(&models));
         let effort = setting_effort(model.as_deref(), &models);
         (model, effort)
@@ -577,7 +755,7 @@ investigation), say so in one line: the user can hand it to a full thread with �
     /// ⌥M: the next model after the one the next question would use, then
     /// back to the setting's.
     fn cycle_model(&mut self) {
-        let models = claude_models();
+        let models = choices();
         let default = setting_model(&models);
         let choices: Vec<String> = models
             .into_iter()
@@ -598,8 +776,14 @@ investigation), say so in one line: the user can hand it to a full thread with �
     fn start_handoff(&mut self) {
         let typed = self.draft.trim();
         let text = if typed.is_empty() {
-            let Some(thread) = self.current_thread() else { return };
-            let Some(last) = self.exchanges(&thread, 1).0.pop() else { return };
+            let (mut shown, _) = self.window_exchanges(2);
+            let Some(mut last) = shown.pop() else { return };
+            // Claude's answer to an escalation: the question is the one before.
+            if last.escalated
+                && let Some(before) = shown.pop()
+            {
+                last.question = before.question;
+            }
             let answer = last.answers.join("\n\n");
             if answer.is_empty() {
                 last.question
@@ -642,46 +826,95 @@ investigation), say so in one line: the user can hand it to a full thread with �
         }
     }
 
-    /// Allow every read still waiting in the current conversation: ones
+    /// Allow every read still waiting in the window's conversation: ones
     /// whose `ThreadInput` came while this plugin was reloading, or whose
     /// answer didn't take.
     fn allow_reads(&mut self) {
-        let Some(thread) = self.current_thread() else { return };
-        let Some(last) = self.exchanges(&thread, 1).0.pop() else { return };
-        for tool in last.auto {
-            host::answer_permission(&thread, &tool, true, false);
+        let day = self.day(&self.window_day());
+        for thread in day.threads() {
+            let Some(last) = self.exchanges(thread, 1).0.pop() else { continue };
+            for tool in last.auto {
+                host::answer_permission(thread, &tool, true, false);
+            }
         }
     }
 
-    /// The card waiting in the current conversation, if any.
-    fn card(&mut self) -> Option<(String, Card)> {
-        let thread = self.current_thread()?;
-        let card = self.exchanges(&thread, 1).0.pop()?.card?;
-        Some((thread, card))
+    /// The card waiting in the window's conversation, if any (the latest).
+    fn card(&mut self) -> Option<Card> {
+        self.window_exchanges(3).0.into_iter().rev().find_map(|e| e.card)
+    }
+
+    /// The window's last `count` exchanges, oldest first, in the order they
+    /// were asked across the day's threads, and whether there are earlier
+    /// ones. A question its thread doesn't have yet shows as asked.
+    fn window_exchanges(&mut self, count: usize) -> (Vec<Exchange>, bool) {
+        let day = self.day(&self.window_day());
+        let busy =
+            |thread: &str| host::thread(thread).is_some_and(|i| i.status == ThreadStatus::Running);
+        if day.asked.is_empty() {
+            // A day from before flows: its one thread.
+            let Some(thread) = day.threads().next().cloned() else { return Default::default() };
+            let (mut exchanges, earlier) = self.exchanges(&thread, count);
+            if let Some(last) = exchanges.last_mut() {
+                last.busy = busy(&thread) && !last.ended;
+            }
+            return (exchanges, earlier);
+        }
+        // Each thread's exchanges, all of them (a day's are few), and which
+        // of them each question is.
+        let mut all: [Vec<Exchange>; 2] = Default::default();
+        for (claude, list) in [(false, 0), (true, 1)] {
+            if let Some(thread) = day.thread(claude).cloned() {
+                let mut exchanges = self.exchanges(&thread, usize::MAX).0;
+                exchanges.retain(|e| !e.question.is_empty());
+                if let Some(last) = exchanges.last_mut() {
+                    last.busy = busy(&thread) && !last.ended;
+                }
+                all[list] = exchanges;
+            }
+        }
+        let mut start = day.asked.len().saturating_sub(count);
+        // Claude's answer to an escalation shows with the exchange that
+        // escalated.
+        while start > 0 && day.asked[start].escalated {
+            start -= 1;
+        }
+        let mut out = Vec::new();
+        for (ix, asked) in day.asked.iter().enumerate().skip(start) {
+            let nth = day.nth(ix);
+            let list = &mut all[usize::from(asked.claude)];
+            let mut exchange = match list.get_mut(nth) {
+                Some(exchange) => std::mem::take(exchange),
+                None => {
+                    Exchange { question: asked.question.clone(), busy: true, ..Exchange::default() }
+                }
+            };
+            exchange.escalated = asked.escalated;
+            out.push(exchange);
+        }
+        (out, start > 0)
     }
 
     /// The last `count` exchanges of `thread`, oldest first, and whether
     /// there are earlier ones. Reads items from the end only as far as it
     /// needs, and only the ones that changed since it last did.
     fn exchanges(&mut self, thread: &str, count: usize) -> (Vec<Exchange>, bool) {
-        if self.parts.thread != thread {
-            self.parts = Parts { thread: thread.to_owned(), by_item: HashMap::new() };
-        }
+        let cache = self.parts.entry(thread.to_owned()).or_default();
         let keys = host::thread_items(thread);
         let mut parts = Vec::new();
         let mut questions = 0;
         let mut start = 0;
         for (ix, key) in keys.iter().enumerate().rev() {
-            let part = match self.parts.by_item.get(&key.id) {
+            let part = match cache.by_item.get(&key.id) {
                 Some((rev, part)) if *rev == key.rev => part.clone(),
                 _ => {
                     let Some(item) = host::thread_item(thread, key.id) else { continue };
-                    let part = to_part(item, &self.cli);
-                    self.parts.by_item.insert(key.id, (key.rev, part.clone()));
+                    let part = to_part(item, &self.cli, thread);
+                    cache.by_item.insert(key.id, (key.rev, part.clone()));
                     part
                 }
             };
-            let question = matches!(part, Part::Question(_));
+            let question = matches!(part, Part::Question(..));
             parts.push(part);
             if question {
                 questions += 1;
@@ -699,19 +932,14 @@ investigation), say so in one line: the user can hand it to a full thread with �
 
     fn render_window(&mut self) -> El {
         self.sync_keys();
-        let thread = self.current_thread();
-        let info = thread.as_deref().and_then(host::thread);
-        let shown = self.shown;
-        let (exchanges, earlier) =
-            thread.as_deref().map(|t| self.exchanges(t, shown)).unwrap_or_default();
+        let (exchanges, earlier) = self.window_exchanges(self.shown);
         self.earlier = earlier;
-        let running = info.as_ref().is_some_and(|i| i.status == ThreadStatus::Running);
-        let has_card = exchanges.last().is_some_and(|e| e.card.is_some());
+        let has_card = exchanges.iter().any(|e| e.card.is_some());
 
         let models = host::models();
         let providers = models::Providers::load();
         let model =
-            self.next_model.clone().or_else(|| setting_model(&claude_of(&models, &providers)));
+            self.next_model.clone().or_else(|| setting_model(&choices_of(&models, &providers)));
         let (_, model_name) = models::selected_model_name(model.as_deref(), &models, &providers);
         let placeholder = if has_card {
             "↵ allow · esc skip · or type a reply"
@@ -748,9 +976,8 @@ investigation), say so in one line: the user can hand it to a full thread with �
                             .child(format!("{} for earlier", pretty(self.keys_of("earlier")))),
                     );
                 }
-                let last = exchanges.len().saturating_sub(1);
-                for (ix, exchange) in exchanges.iter().enumerate() {
-                    children.push(render_exchange(exchange, ix == last && running));
+                for exchange in &exchanges {
+                    children.push(render_exchange(exchange));
                 }
                 if let Some(why) = &self.error {
                     children.push(div().text_sm().text_color("danger").child(why.clone()));
@@ -900,36 +1127,68 @@ investigation), say so in one line: the user can hand it to a full thread with �
 
 // ---- Settings -------------------------------------------------------------------
 
-/// Claude Code's models, without "default". Not other providers': the
+/// The models the mini-agent runs on: Claude Code's (without "default") and
+/// the local provider's, when it's ready. Not other providers': the
 /// mini-agent's rules and [`policy`] are written for Claude Code's tools,
-/// and a thread can't change provider once it has started.
-fn claude_models() -> Vec<ModelInfo> {
-    claude_of(&host::models(), &models::Providers::load())
+/// and `hal.local` shows its own calls in those same terms.
+fn choices() -> Vec<ModelInfo> {
+    choices_of(&host::models(), &models::Providers::load())
 }
 
-/// [`claude_models`], from lists already fetched.
-fn claude_of(all: &[ModelInfo], providers: &models::Providers) -> Vec<ModelInfo> {
+/// [`choices`], from lists already fetched.
+fn choices_of(all: &[ModelInfo], providers: &models::Providers) -> Vec<ModelInfo> {
     all.iter()
-        .filter(|m| m.value != "default" && providers.plugin_of(&m.value).is_none())
+        .filter(|m| m.value != "default")
+        .filter(|m| providers.plugin_of(&m.value).is_none_or(|(id, _)| id == flow::LOCAL))
         .cloned()
         .collect()
 }
 
+/// The newest Haiku the CLI offers.
+fn haiku(models: &[ModelInfo]) -> Option<String> {
+    models
+        .iter()
+        .find(|m| {
+            !flow::is_local(Some(&m.value)) && m.display_name.to_lowercase().contains("haiku")
+        })
+        .map(|m| m.value.clone())
+}
+
+/// The local model to use unasked: Qwen3.5 4B if it's served, else the
+/// first one.
+fn local_default(models: &[ModelInfo]) -> Option<String> {
+    let local: Vec<&ModelInfo> = models.iter().filter(|m| flow::is_local(Some(&m.value))).collect();
+    local
+        .iter()
+        .find(|m| m.value.ends_with(":qwen3.5:4b"))
+        .or_else(|| local.first())
+        .map(|m| m.value.clone())
+}
+
 /// The model the setting names (None: Claude Code's default), from
-/// [`claude_models`]. Unset: the newest Haiku the CLI offers.
+/// [`choices`]. Unset: a local model when one is ready, else Haiku. A local
+/// model that isn't served now gives way to Haiku.
 fn setting_model(models: &[ModelInfo]) -> Option<String> {
     match host::kv_get(MODEL_KEY) {
-        // One no longer offered (or the list isn't in yet) still counts.
+        Some(value) if flow::is_local(Some(&value)) => {
+            if models.iter().any(|m| m.value == value) {
+                Some(value)
+            } else {
+                haiku(models)
+            }
+        }
+        // A Claude model no longer offered (or the list isn't in yet) still counts.
         Some(value) => Some(value).filter(|v| !v.is_empty()),
-        None => models
-            .iter()
-            .find(|m| m.display_name.to_lowercase().contains("haiku"))
-            .map(|m| m.value.clone()),
+        None => local_default(models).or_else(|| haiku(models)),
     }
 }
 
 /// The effort the setting names, if `model` takes it (None: its default).
+/// Local models get none: thinking is most of their latency.
 fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
+    if flow::is_local(model) {
+        return None;
+    }
     let effort = host::kv_get(EFFORT_KEY).unwrap_or_else(|| DEFAULT_EFFORT.to_owned());
     let levels = model
         .and_then(|value| models.iter().find(|m| m.value == value))
@@ -938,12 +1197,33 @@ fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
     Some(effort).filter(|e| !e.is_empty() && levels.contains(e))
 }
 
+/// The Claude model (and effort) that answers escalations: the setting's
+/// when it's a Claude model, else Haiku.
+fn claude_model() -> (Option<String>, Option<String>) {
+    let models = choices();
+    let model =
+        setting_model(&models).filter(|m| !flow::is_local(Some(m))).or_else(|| haiku(&models));
+    let effort = setting_effort(model.as_deref(), &models);
+    (model, effort)
+}
+
+/// What the local provider says about itself, when it isn't ready.
+fn local_note() -> Option<String> {
+    host::providers()
+        .into_iter()
+        .find(|p| p.id == flow::LOCAL)
+        .filter(|p| !p.available)
+        .map(|p| if p.note.is_empty() { "No local model server answers.".into() } else { p.note })
+}
+
 fn render_settings(highlighted: Option<&str>) -> El {
-    let models = claude_models();
+    let models = choices();
+    let saved = host::kv_get(MODEL_KEY);
     let model = setting_model(&models);
     let effort = host::kv_get(EFFORT_KEY).unwrap_or_else(|| DEFAULT_EFFORT.to_owned());
     let levels = model
         .as_deref()
+        .filter(|m| !flow::is_local(Some(m)))
         .and_then(|value| models.iter().find(|m| m.value == value))
         .map(|m| m.effort_levels.clone())
         .unwrap_or_default();
@@ -975,17 +1255,34 @@ fn render_settings(highlighted: Option<&str>) -> El {
                     .child(detail),
             )
     };
-    let mut model_rows = vec![choice(
-        "Claude Code's default".into(),
-        String::new(),
-        model.is_none(),
-        action("set-model", ""),
-    )];
+    let automatic = match &model {
+        Some(m) if flow::is_local(Some(m)) => "Now: a model on this Mac",
+        _ => "Now: Haiku (no local model is ready)",
+    };
+    let mut model_rows = vec![
+        choice(
+            "Automatic".into(),
+            format!("A model on this Mac when one is ready, else Haiku. {automatic}"),
+            saved.is_none(),
+            "auto-model".into(),
+        ),
+        choice(
+            "Claude Code's default".into(),
+            String::new(),
+            saved.as_deref() == Some(""),
+            action("set-model", ""),
+        ),
+    ];
     model_rows.extend(models.iter().map(|m| {
+        let detail = if flow::is_local(Some(&m.value)) {
+            "On this Mac".to_owned()
+        } else {
+            m.description.clone()
+        };
         choice(
             m.display_name.clone(),
-            m.description.clone(),
-            model.as_ref() == Some(&m.value),
+            detail,
+            saved.as_ref() == Some(&m.value),
             action("set-model", &m.value),
         )
     }));
@@ -1010,6 +1307,7 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .gap(6.)
         .child(chip("Model's default", ""))
         .children(levels.iter().map(|level| chip(level, level)));
+    let local = flow::is_local(model.as_deref());
     div()
         .id("mini-agent-settings")
         .size_full()
@@ -1019,14 +1317,27 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .gap(10.)
         .child(div().text_sm().text_color("text-muted").child(
             "The mini-agent (⌘⇧K) answers quick questions about Hal and its threads, \
-                 and asks before it acts. A small model keeps it quick and cheap. ⌥M in its \
-                 window picks another model for the next question only.",
+                 and asks before it acts. A small model keeps it quick and cheap: one on this \
+                 Mac when there is one, which hands what it can't do to Claude, in the same \
+                 window. ⌥M in its window picks another model for the next question only.",
         ))
         .child(settings_heading("Model", highlighted == Some("model")))
         .child(div().flex_col().gap(2.).children(model_rows))
+        .when_some(local_note(), |d, note| {
+            d.child(
+                div().text_xs().text_color("text-faint").child(format!(
+                    "Models on this Mac: {note} (Settings › Providers › Local models)"
+                )),
+            )
+        })
         .child(div().h(6.))
         .child(settings_heading("Effort", highlighted == Some("effort")))
-        .child(if levels.is_empty() {
+        .child(if local {
+            div().text_xs().text_color("text-faint").child(
+                "Local models answer without thinking here, to stay quick. Effort applies to \
+                 Claude models.",
+            )
+        } else if levels.is_empty() {
             div().text_xs().text_color("text-faint").child("This model has no effort levels.")
         } else {
             efforts
@@ -1036,9 +1347,16 @@ fn render_settings(highlighted: Option<&str>) -> El {
 // ---- Exchanges ------------------------------------------------------------------
 
 /// What the window keeps of a transcript item. `cli`: see [`policy::reads`].
-fn to_part(item: Item, cli: &str) -> Part {
+fn to_part(item: Item, cli: &str, thread: &str) -> Part {
     match item {
-        Item::User((text, _)) => Part::Question(strip_context(&text)),
+        Item::User((text, _)) => {
+            let context = text
+                .split_once('\n')
+                .map(|(first, _)| first)
+                .filter(|first| first.starts_with(CONTEXT_TAG))
+                .map(str::to_owned);
+            Part::Question(strip_context(&text), context)
+        }
         Item::Assistant((text, _)) if !text.trim().is_empty() => Part::Answer(text),
         Item::Tool(call) => {
             let what = || policy::describe(&call.name, &call.input, &call.summary);
@@ -1048,12 +1366,24 @@ fn to_part(item: Item, cli: &str) -> Part {
                     auto = Some(call.id.clone());
                 }
                 PermissionState::Pending => {
-                    card = Some(Card { what: what(), tool: call.id.clone() })
+                    card = Some(Card {
+                        thread: thread.to_owned(),
+                        what: what(),
+                        tool: call.id.clone(),
+                    })
                 }
                 PermissionState::Denied => skipped = Some(what()),
                 PermissionState::None | PermissionState::Allowed => {}
             }
-            Part::Step { line: step_line(&call), card, auto, skipped }
+            let escalate = (call.name == ESCALATE_TOOL
+                && call.output.as_ref().is_some_and(|o| !o.is_error))
+            .then(|| {
+                let reason = json::Value::parse(&call.input)
+                    .and_then(|v| v.get("reason")?.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                (call.id.clone(), reason)
+            });
+            Part::Step { line: step_line(&call), card, auto, skipped, escalate }
         }
         Item::TurnEnd(end) => Part::End(end.message.filter(|_| end.is_error)),
         Item::Notice((text, error)) => Part::Note(text, error),
@@ -1065,8 +1395,8 @@ fn to_part(item: Item, cli: &str) -> Part {
 fn group(parts: Vec<Part>) -> Vec<Exchange> {
     let mut out: Vec<Exchange> = Vec::new();
     for part in parts {
-        if let Part::Question(question) = part {
-            out.push(Exchange { question, ..Default::default() });
+        if let Part::Question(question, context) = part {
+            out.push(Exchange { question, context, ..Default::default() });
             continue;
         }
         if out.is_empty() {
@@ -1075,8 +1405,9 @@ fn group(parts: Vec<Part>) -> Vec<Exchange> {
         let Some(exchange) = out.last_mut() else { continue };
         match part {
             Part::Answer(text) => exchange.answers.push(text),
-            Part::Step { line, card, auto, skipped } => {
+            Part::Step { line, card, auto, skipped, escalate } => {
                 exchange.steps.push(line);
+                exchange.escalations.extend(escalate);
                 if card.is_some() {
                     exchange.card = card;
                 }
@@ -1088,7 +1419,7 @@ fn group(parts: Vec<Part>) -> Vec<Exchange> {
                 exchange.notes.extend(error.map(|e| (e, true)));
             }
             Part::Note(text, error) => exchange.notes.push((text, error)),
-            Part::Question(_) | Part::Other => {}
+            Part::Question(..) | Part::Other => {}
         }
     }
     out
@@ -1114,9 +1445,21 @@ fn strip_context(text: &str) -> String {
     }
 }
 
-fn render_exchange(exchange: &Exchange, running: bool) -> El {
+fn render_exchange(exchange: &Exchange) -> El {
     let mut col = div().flex_col().gap(8.);
-    if !exchange.question.is_empty() {
+    if exchange.escalated {
+        // Under the exchange that escalated: whose answer this is.
+        col = col.child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .text_xs()
+                .text_color("text-faint")
+                .child(icon("sparkle").size(11.))
+                .child("Asked Claude"),
+        );
+    } else if !exchange.question.is_empty() {
         col = col.child(
             div()
                 .flex_row()
@@ -1127,7 +1470,7 @@ fn render_exchange(exchange: &Exchange, running: bool) -> El {
                 .child(div().flex_1().min_w_0().child(sel_text(exchange.question.clone()))),
         );
     }
-    let busy = running && !exchange.ended && exchange.card.is_none();
+    let busy = exchange.busy && exchange.card.is_none();
     if !exchange.steps.is_empty() || busy {
         let label = match (busy, exchange.steps.last()) {
             (true, Some(step)) => step.clone(),

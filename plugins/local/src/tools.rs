@@ -78,15 +78,36 @@ impl Call {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
     /// A file or folder (absolute), from line `offset`.
-    Read { path: String, offset: u64 },
+    Read {
+        path: String,
+        offset: u64,
+    },
     /// Text in files under `dir`.
-    Search { query: String, dir: String },
-    ReadThread { id: String, last: u32 },
+    Search {
+        query: String,
+        dir: String,
+    },
+    ReadThread {
+        id: String,
+        last: u32,
+    },
     /// `hal call tasks list`, or `show <id>`, in `dir`.
-    Tasks { dir: String, id: Option<String> },
-    CreateTask { dir: String, title: String, description: String },
-    Send { thread: String, text: String },
-    Escalate { reason: String },
+    Tasks {
+        dir: String,
+        id: Option<String>,
+    },
+    CreateTask {
+        dir: String,
+        title: String,
+        description: String,
+    },
+    Send {
+        thread: String,
+        text: String,
+    },
+    Escalate {
+        reason: String,
+    },
 }
 
 impl Job {
@@ -124,9 +145,13 @@ impl Job {
             Job::Search { query, dir } => {
                 ("Grep".into(), object([("pattern", string(query)), ("path", string(dir))]))
             }
-            Job::ReadThread { id, last } => {
-                hal(vec!["thread".into(), "show".into(), id.clone(), "--last".into(), last.to_string()])
-            }
+            Job::ReadThread { id, last } => hal(vec![
+                "thread".into(),
+                "show".into(),
+                id.clone(),
+                "--last".into(),
+                last.to_string(),
+            ]),
             Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
                 let words = self.tasks_args().unwrap_or_default();
                 let words: Vec<String> = words.iter().map(|w| shell_word(w)).collect();
@@ -143,8 +168,8 @@ impl Job {
 
 /// `word` as the shell would need it: as is when it's plain, else in single quotes.
 fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%".contains(c));
+    let plain =
+        !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%".contains(c));
     if plain { word.to_owned() } else { format!("'{}'", word.replace('\'', "'\\''")) }
 }
 
@@ -255,7 +280,9 @@ mod tests {
         assert_eq!(name, "Bash");
         assert_eq!(
             input.get("command").and_then(Value::as_str),
-            Some("cd '/p/my app' && hal call tasks create 'Fix it' --description 'It'\\''s broken'")
+            Some(
+                "cd '/p/my app' && hal call tasks create 'Fix it' --description 'It'\\''s broken'"
+            )
         );
         assert!(job.acts());
         let send = Job::Send { thread: "t1".into(), text: "hi".into() };

@@ -16,18 +16,27 @@ use hal_sdk::{
 
 use crate::json::{object, string};
 
-/// The body of a `POST …/chat/completions`, streamed. `effort`: one of the
-/// model's effort levels, or `None` to keep thinking off.
+/// The effort level that turns thinking on. Any other (`QUICK`, or the
+/// "high" a thread may carry from a Claude model) leaves it off: thinking is
+/// most of a small model's latency.
+pub const THINKING: &str = "thinking";
+/// The effort level without thinking. Last in the model's levels, so it's
+/// the one the composer starts new threads at (it takes "high" if offered,
+/// else the last level).
+pub const QUICK: &str = "quick";
+
+/// The body of a `POST …/chat/completions`, streamed. `effort`: the
+/// thread's effort ([`THINKING`] turns thinking on).
 pub fn request_body(model: &str, messages: &[Value], tools: &Value, effort: Option<&str>) -> Value {
+    let reasoning = if effort == Some(THINKING) { "medium" } else { "none" };
     object([
         ("model", string(model)),
         ("messages", Value::Array(messages.to_vec())),
         ("tools", tools.clone()),
         ("stream", Value::Bool(true)),
         ("stream_options", object([("include_usage", Value::Bool(true))])),
-        // Ollama, llama.cpp and OpenAI take it; "none" turns thinking off,
-        // which is most of a small model's latency.
-        ("reasoning_effort", string(effort.unwrap_or("none"))),
+        // Ollama, llama.cpp and OpenAI take it; "none" turns thinking off.
+        ("reasoning_effort", string(reasoning)),
         ("temperature", Value::Number(0.2)),
     ])
 }
@@ -212,7 +221,10 @@ impl Stream {
                         ("type", string("function")),
                         (
                             "function",
-                            object([("name", string(&c.name)), ("arguments", string(&c.arguments))]),
+                            object([
+                                ("name", string(&c.name)),
+                                ("arguments", string(&c.arguments)),
+                            ]),
                         ),
                     ])
                 })
@@ -327,6 +339,14 @@ mod tests {
         stream.feed(r#"{"choices":[{"delta":{"content":"<think>hm</think>\n\nHi"}}]}"#);
         stream.finish();
         assert_eq!((stream.thinking.as_str(), stream.text.as_str()), ("hm", "Hi"));
+    }
+
+    #[test]
+    fn thinking_is_opt_in() {
+        let effort = |e| request_body("m", &[], &Value::Null, e).get("reasoning_effort").cloned();
+        assert_eq!(effort(None), Some(string("none")));
+        assert_eq!(effort(Some("high")), Some(string("none")));
+        assert_eq!(effort(Some(THINKING)), Some(string("medium")));
     }
 
     #[test]

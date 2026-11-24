@@ -35,6 +35,8 @@ and watch the window update while you keep working.
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
 │  hal.codex     runs threads on OpenAI's Codex (`codex app-server`)        │
+│  hal.local     runs threads on small models on this Mac (Ollama, …),      │
+│                handing real work to Claude                                │
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
@@ -42,7 +44,8 @@ and watch the window update while you keep working.
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
 │  hal.menu-bar  the menu bar: File, Edit, View, Window, Help (set-menus)   │
 │  hal.about     About: version, build, Claude Code  (window, Settings)     │
-│  hal.mini-agent  ⌘⇧K: a small model answers about Hal  (window)           │
+│  hal.mini-agent  ⌘⇧K: a small model answers about Hal  (window): local    │
+│                first, Claude for what it hands over                       │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -126,7 +129,9 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
   Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
   default: turning it on adds Codex's models to the picker, and it says whether Codex was
-  found). Each provider's tab also lists its models to tick or untick for the model picker
+  found), **Providers › Local models** (a model server on this Mac at any OpenAI-compatible
+  URL, Ollama's by default, and whether it answers; whether handing over to Claude asks first,
+  and on which Claude model). Each provider's tab also lists its models to tick or untick for the model picker
   (the composer's `models` panel, mounted there; unticked ones are kept in its `host::kv`).
   Claude's models are named by version ("Opus 5.5"). A model the app hasn't seen before
   raises a notification that stays until dismissed; clicking it opens that list.

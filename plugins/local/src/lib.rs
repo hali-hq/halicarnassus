@@ -41,8 +41,7 @@ use std::collections::BTreeMap;
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
     json::Value,
-    process,
-    *,
+    process, *,
 };
 
 use crate::{
@@ -149,7 +148,8 @@ impl Local {
         self.http.forget(handle);
         let url = Self::url();
         let status = match (poll.error, poll.status) {
-            (Some(err), _) => Status::Unavailable(format!("Nothing answers at {url}: {err}")),
+            // Already in words for the user ("Nothing is listening at …").
+            (Some(err), _) => Status::Unavailable(err),
             (None, Some(s)) if s >= 400 => Status::Unavailable(format!(
                 "{url} answered, but not with models: {}",
                 hal_sdk::http::status_error(s, &body)
@@ -170,7 +170,9 @@ impl Local {
     /// Tell the host what we offer now.
     fn report(&mut self, status: Status) {
         let (available, note, models) = match &status {
-            Status::Looking => (false, format!("Looking for a model server at {}…", Self::url()), vec![]),
+            Status::Looking => {
+                (false, format!("Looking for a model server at {}…", Self::url()), vec![])
+            }
             Status::Ready(ids) => (true, String::new(), ids.iter().map(|id| model(id)).collect()),
             Status::Unavailable(why) => (false, why.clone(), vec![]),
         };
@@ -232,11 +234,15 @@ impl Local {
             Command::SetEffort { effort } => sess.effort = effort,
             Command::SetMode { mode } => sess.mode = Some(mode),
             Command::ContextUsage => env.emit(id, &[Event::ContextUsageUnsupported]),
-            Command::StopTask { .. } => result = Err("Local models don't run background tasks.".into()),
+            Command::StopTask { .. } => {
+                result = Err("Local models don't run background tasks.".into())
+            }
             Command::Allow { request, remember, .. } => {
                 result = sess.answer(env, id, &request, true, remember, model);
             }
-            Command::Deny { request } => result = sess.answer(env, id, &request, false, false, model),
+            Command::Deny { request } => {
+                result = sess.answer(env, id, &request, false, false, model)
+            }
         });
         result
     }
@@ -286,7 +292,9 @@ fn message_text(content: &[Value]) -> String {
     let mut text = Vec::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => text.extend(block.get("text").and_then(Value::as_str).map(str::to_owned)),
+            Some("text") => {
+                text.extend(block.get("text").and_then(Value::as_str).map(str::to_owned))
+            }
             Some("image") => text.push("(An image was attached, which you can't see.)".into()),
             _ => {}
         }
@@ -298,14 +306,19 @@ fn message_text(content: &[Value]) -> String {
 fn model(id: &str) -> agent::Model {
     let (name, tag) = id.split_once(':').unwrap_or((id, ""));
     let mut chars = name.chars();
-    let name: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-    let tag = if tag.is_empty() || tag == "latest" { String::new() } else { format!(" {}", tag.to_uppercase()) };
+    let name: String =
+        chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let tag = if tag.is_empty() || tag == "latest" {
+        String::new()
+    } else {
+        format!(" {}", tag.to_uppercase())
+    };
     let recommended = if id == RECOMMENDED { " · recommended" } else { "" };
     agent::Model {
         value: id.to_owned(),
         display_name: format!("{name}{tag}"),
-        description: format!("On this Mac{recommended}. Effort turns thinking on."),
-        effort_levels: ["low", "medium", "high"].map(str::to_owned).to_vec(),
+        description: format!("On this Mac{recommended}"),
+        effort_levels: vec![chat::THINKING.to_owned(), chat::QUICK.to_owned()],
     }
 }
 
@@ -321,7 +334,8 @@ struct HostEnv<'a> {
 impl HostEnv<'_> {
     /// The session's folder isn't a project (the mini-agent's home).
     fn no_project(sess: &Sess) -> bool {
-        sess.cwd == host::app_info().data_dir || jobs::project_of(&sess.cwd, &jobs::projects()).is_none()
+        sess.cwd == host::app_info().data_dir
+            || jobs::project_of(&sess.cwd, &jobs::projects()).is_none()
     }
 }
 
@@ -330,10 +344,6 @@ impl Env for HostEnv<'_> {
         if events.is_empty() {
             return;
         }
-        let lost = events.iter().any(|e| {
-            matches!(e, Event::Result(r) if r.result.as_deref().is_some_and(|t| t.starts_with("Nothing answered at")))
-        });
-        self.lost_server |= lost;
         if let Err(err) = agent::emit(session, events) {
             host::log(&format!("[local] events for {session}: {err}"));
         }
@@ -406,6 +416,10 @@ impl Env for HostEnv<'_> {
     fn confirm_escalation(&self) -> bool {
         Local::confirm()
     }
+
+    fn server_lost(&mut self) {
+        self.lost_server = true;
+    }
 }
 
 /// "Tue 24 Nov 2026, 10:31" for unix seconds `now` in the local zone.
@@ -439,7 +453,9 @@ fn clock(now: u64, utc_offset: i32) -> String {
 impl Plugin for Local {
     fn manifest(&self) -> Manifest {
         manifest(ID, NAME)
-            .description("Runs threads on small models served on this Mac, handing bigger work to Claude")
+            .description(
+                "Runs threads on small models served on this Mac, handing bigger work to Claude",
+            )
             .capability("agent-provider")
             .capability("local-network")
             .capability("process")
@@ -447,11 +463,27 @@ impl Plugin for Local {
             .capability("threads")
             .settings(SETTINGS, NAME, "cpu")
             .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
-            .setting("models", "Models in the picker", "local qwen gemma hide show model list picker")
-            .setting("escalation", "Handing over to Claude", "local escalate claude ask confirm automatic")
-            .setting("claude-model", "Claude model for hand-overs", "local escalate claude model opus sonnet")
+            .setting(
+                "models",
+                "Models in the picker",
+                "local qwen gemma hide show model list picker",
+            )
+            .setting(
+                "escalation",
+                "Handing over to Claude",
+                "local escalate claude ask confirm automatic",
+            )
+            .setting(
+                "claude-model",
+                "Claude model for hand-overs",
+                "local escalate claude model opus sonnet",
+            )
             .command(LOOK, "Local models: Look for models again", None)
-            .command(TOGGLE_CONFIRM, "Local models: Ask before handing over to Claude (on/off)", None)
+            .command(
+                TOGGLE_CONFIRM,
+                "Local models: Ask before handing over to Claude (on/off)",
+                None,
+            )
             .build()
     }
 
@@ -487,7 +519,9 @@ impl Plugin for Local {
                 let id = &a[CHAT_TAG.len()..];
                 let handle = self.sessions.get(id).and_then(|s| s.turn.as_ref()?.request);
                 if let Some(handle) = handle {
-                    self.with_session(id, |sess, env, model| sess.on_response(env, id, handle, model));
+                    self.with_session(id, |sess, env, model| {
+                        sess.on_response(env, id, handle, model)
+                    });
                 }
             }
             UiEvent::Action(a) => match a.split_once(':').unwrap_or((a.as_str(), "")) {
@@ -497,7 +531,9 @@ impl Plugin for Local {
                     self.set_url(&draft);
                 }
                 ("default-url", _) => self.set_url(""),
-                ("escalate", how) => host::kv_set(ESCALATE_KEY, (how == "confirm").then_some("confirm")),
+                ("escalate", how) => {
+                    host::kv_set(ESCALATE_KEY, (how == "confirm").then_some("confirm"))
+                }
                 ("claude-model", value) => {
                     host::kv_set(CLAUDE_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
                 }
@@ -519,7 +555,12 @@ impl Plugin for Local {
         }
     }
 
-    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config),
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
@@ -527,9 +568,31 @@ impl Plugin for Local {
             Some(Err(err)) => return Err(err),
             // `hal call local refresh`: ask the server for its models again.
             None if method == "refresh" => self.look(),
+            // `hal call local prompt [<project folder>]`: what the model is
+            // given, as JSON (`scripts/local-models/bench_provider.py` runs
+            // it). Without a folder, as for a thread above every project (the
+            // mini-agent's).
+            None if method == "prompt" => {
+                let projects = jobs::projects();
+                let cwd = args.first().cloned();
+                let setting = prompt::Setting {
+                    project: cwd.as_deref().and_then(|c| jobs::project_of(c, &projects)),
+                    cwd: cwd.unwrap_or_else(|| host::app_info().data_dir),
+                    projects,
+                    instructions: None,
+                };
+                let out = json::object([
+                    ("system", json::string(&prompt::system(&setting))),
+                    ("tools", tools::definitions()),
+                    ("question", json::string(&prompt::question("{state}", "{text}"))),
+                ]);
+                return Ok(out.to_string());
+            }
             None if method == "status" => {
                 return Ok(match &self.status {
-                    Some(Status::Ready(models)) => format!("Ready at {}: {}", Self::url(), models.join(", ")),
+                    Some(Status::Ready(models)) => {
+                        format!("Ready at {}: {}", Self::url(), models.join(", "))
+                    }
                     Some(Status::Unavailable(why)) => why.clone(),
                     Some(Status::Looking) | None => "Looking…".into(),
                 });
@@ -552,8 +615,10 @@ impl Local {
             .into_iter()
             .filter(|m| m.value != "default" && providers.plugin_of(&m.value).is_none())
             .collect();
-        let mut claude_rows = vec![choice(claude_model.is_empty(), action("claude-model", ""))
-            .child(text("Claude Code's default").text_sm())];
+        let mut claude_rows = vec![
+            choice(claude_model.is_empty(), action("claude-model", ""))
+                .child(text("Claude Code's default").text_sm()),
+        ];
         claude_rows.extend(claude.iter().map(|m| {
             choice(claude_model == m.value, action("claude-model", &m.value))
                 .child(text(m.display_name.clone()).text_sm())
@@ -577,15 +642,20 @@ impl Local {
                     .flex_row()
                     .items_center()
                     .gap(8.)
-                    .child(div().flex_1().min_w_0().child(field(
-                        text_input(URL_INPUT, format!("{url}  (type another, ↵ to use it)")).max_lines(1),
-                    )))
+                    .child(
+                        div().flex_1().min_w_0().child(field(
+                            text_input(URL_INPUT, format!("{url}  (type another, ↵ to use it)"))
+                                .max_lines(1),
+                        )),
+                    )
                     .child(
                         primary_button("Use")
                             .when(self.url_draft.trim().is_empty(), |d| d.opacity(0.5))
                             .on_click("use-url"),
                     )
-                    .when(url != DEFAULT_URL, |d| d.child(button("Ollama's").on_click("default-url"))),
+                    .when(url != DEFAULT_URL, |d| {
+                        d.child(button("Ollama's").on_click("default-url"))
+                    }),
             )
             .child(self.status_row(&url))
             .when(matches!(&self.status, Some(Status::Ready(m)) if !m.is_empty()), |d| {
@@ -604,7 +674,11 @@ impl Local {
                 div()
                     .flex_row()
                     .gap(6.)
-                    .child(choice(!confirm, action("escalate", "auto")).flex_1().child(text("At once").text_sm()))
+                    .child(
+                        choice(!confirm, action("escalate", "auto"))
+                            .flex_1()
+                            .child(text("At once").text_sm()),
+                    )
                     .child(
                         choice(confirm, action("escalate", "confirm"))
                             .flex_1()
@@ -632,7 +706,9 @@ impl Local {
             .gap(8.)
             .child(icon(glyph).size(14.).text_color(color))
             .child(text(said).flex_1().min_w_0().text_sm())
-            .when(!matches!(self.status, Some(Status::Looking)), |d| d.child(button("Look again").on_click(LOOK)))
+            .when(!matches!(self.status, Some(Status::Looking)), |d| {
+                d.child(button("Look again").on_click(LOOK))
+            })
     }
 }
 

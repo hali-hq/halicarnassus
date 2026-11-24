@@ -33,7 +33,10 @@ pub const MAX_STEPS: u32 = 8;
 
 /// What a job came to: run already, or running in a process.
 pub enum Started {
-    Done { content: String, is_error: bool },
+    Done {
+        content: String,
+        is_error: bool,
+    },
     /// A process under this id; its output is the result.
     Process(String),
 }
@@ -61,6 +64,8 @@ pub trait Env {
     fn escalate(&mut self, sess: &Sess, reason: &str) -> Result<String, String>;
     /// Whether escalating waits for the user to confirm.
     fn confirm_escalation(&self) -> bool;
+    /// A model call couldn't reach the server.
+    fn server_lost(&mut self);
 }
 
 /// One tool call of the latest reply.
@@ -180,7 +185,7 @@ impl Sess {
         let (system, state) = env.context(self, focused.as_deref());
         let mut messages = vec![message("system", &system)];
         messages.extend(env.history(self));
-        messages.push(message("user", &format!("{state}\n\n{text}")));
+        messages.push(message("user", &crate::prompt::question(&state, &text)));
         self.turn = Some(Turn { messages, started_ms: env.now_ms(), ..Turn::default() });
         env.emit(
             id,
@@ -214,7 +219,8 @@ impl Sess {
             );
             return self.end(env, id, Some(text), false);
         }
-        let body = chat::request_body(&model, &turn.messages, &tools::definitions(), effort.as_deref());
+        let body =
+            chat::request_body(&model, &turn.messages, &tools::definitions(), effort.as_deref());
         let url = env.chat_url();
         match env.transport().start(&url, Some(&body), &format!("chat:{id}")) {
             Ok(handle) => {
@@ -234,13 +240,14 @@ impl Sess {
             return;
         }
         let Some(poll) = env.transport().poll(handle) else {
-            // Gone: the app restarted under it. Ask again.
+            // Gone: the app restarted under it. Ask again (this counts as a
+            // step, so it can't go round for ever).
             turn.request = None;
-            turn.steps -= 1;
             return self.ask_model(env, id, default_model);
         };
-        let (stream, sse) =
-            turn.stream.get_or_insert_with(|| (Stream::new(turn.message_id.clone()), Sse::default()));
+        let (stream, sse) = turn
+            .stream
+            .get_or_insert_with(|| (Stream::new(turn.message_id.clone()), Sse::default()));
         let mut events = Vec::new();
         if poll.status.is_some_and(|s| s >= 400) {
             turn.error_body.push_str(&String::from_utf8_lossy(&poll.body));
@@ -258,8 +265,9 @@ impl Sess {
         env.transport().forget(handle);
         turn.request = None;
         if let Some(err) = poll.error {
-            let url = env.chat_url();
-            return self.end(env, id, Some(format!("Nothing answered at {url}: {err}")), true);
+            // Already in words for the user ("Nothing is listening at …").
+            env.server_lost();
+            return self.end(env, id, Some(err), true);
         }
         if let Some(status) = poll.status.filter(|s| *s >= 400) {
             let why = hal_sdk::http::status_error(status, &turn.error_body);
@@ -328,7 +336,8 @@ impl Sess {
     /// Start what's ready; once every call is done, report them and go on.
     fn advance(&mut self, env: &mut dyn Env, id: &str, default_model: &str) {
         let Some(turn) = &self.turn else { return };
-        let ready: Vec<Pending> = turn.calls.iter().filter(|c| c.state == "ready").cloned().collect();
+        let ready: Vec<Pending> =
+            turn.calls.iter().filter(|c| c.state == "ready").cloned().collect();
         for call in ready {
             let job = self.job(env, &call);
             let outcome = match job {
@@ -501,7 +510,9 @@ impl Sess {
         let call = self
             .turn
             .as_ref()
-            .and_then(|t| t.calls.iter().find(|c| c.id == request.request_id && c.state == "asking"))
+            .and_then(|t| {
+                t.calls.iter().find(|c| c.id == request.request_id && c.state == "asking")
+            })
             .cloned()
             .ok_or("That request has been answered.")?;
         let outcome = if !allow {
@@ -603,6 +614,24 @@ impl Sess {
         }
     }
 
+    /// What the user said in this conversation so far, as sent (the state
+    /// left out), lower-cased: to tell a project they named from one the
+    /// model picked.
+    pub fn said(&self) -> String {
+        let Some(turn) = &self.turn else { return String::new() };
+        let mut said = String::new();
+        for m in &turn.messages {
+            if m.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let text = m.get("content").and_then(Value::as_str).unwrap_or_default();
+            let text = text.split_once(crate::prompt::LABEL).map_or(text, |(_, rest)| rest);
+            said.push_str(&text.to_lowercase());
+            said.push('\n');
+        }
+        said
+    }
+
     /// Calls running in processes, by process id.
     pub fn processes(&self) -> Vec<String> {
         self.turn
@@ -663,6 +692,7 @@ mod tests {
         ran: Vec<Job>,
         /// Jobs run in a process instead of at once.
         processes: bool,
+        lost: bool,
     }
 
     impl Env for Fake {
@@ -709,6 +739,9 @@ mod tests {
         }
         fn confirm_escalation(&self) -> bool {
             self.confirm
+        }
+        fn server_lost(&mut self) {
+            self.lost = true;
         }
     }
 
@@ -757,7 +790,11 @@ mod tests {
         let messages = body.as_ref().unwrap().get("messages").unwrap().as_array().unwrap();
         assert_eq!(messages.len(), 4);
         let last = messages[3].get("content").and_then(Value::as_str).unwrap();
-        assert_eq!(last, "<context>focused=Some(\"f1\")</context>\n\nSay hello");
+        assert_eq!(
+            last,
+            "<context>focused=Some(\"f1\")</context>\n\nThe user's message (reply to this \
+             one):\nSay hello"
+        );
         assert!(matches!(env.events[0], Event::SessionInfo { .. }));
     }
 
@@ -939,7 +976,8 @@ data: [DONE]
         s.send(&mut env, "a", "hi".into(), MODEL);
         pump(&mut s, &mut env);
         let result = result(&env).unwrap();
-        assert!(result.result.as_deref().unwrap().starts_with("Nothing answered at http://"));
+        assert_eq!(result.result.as_deref(), Some("Connection refused"));
+        assert!(env.lost);
     }
 
     #[test]
@@ -958,7 +996,10 @@ data: [DONE]
         assert_eq!(env.transport.sent.len(), 2);
         let body = env.transport.sent[1].1.as_ref().unwrap();
         let messages = body.get("messages").unwrap().as_array().unwrap();
-        assert_eq!(messages.last().and_then(|m| m.get("content")).and_then(Value::as_str), Some("two"));
+        assert_eq!(
+            messages.last().and_then(|m| m.get("content")).and_then(Value::as_str),
+            Some("two")
+        );
         assert!(s.turn.is_none());
     }
 
@@ -967,8 +1008,7 @@ data: [DONE]
         let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_task","arguments":"{\"title\":\"Docs\"}"}}]}}]}
 
 "#;
-        let mut env =
-            Fake { transport: Replay::new([Recording::ok(call)]), ..Fake::default() };
+        let mut env = Fake { transport: Replay::new([Recording::ok(call)]), ..Fake::default() };
         let mut s = sess();
         s.send(&mut env, "a", "File a task".into(), MODEL);
         pump(&mut s, &mut env);

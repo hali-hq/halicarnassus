@@ -77,7 +77,11 @@ pub fn entries(items: &[Item], max_chars: usize) -> String {
                 format!("assistant: {}", cut(text, 800))
             }
             Item::Tool(tool) => {
-                let what = if tool.summary.is_empty() { String::new() } else { format!(" {}", tool.summary) };
+                let what = if tool.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", tool.summary)
+                };
                 format!("(tool: {}{})", tool.name, cut(&what, 160))
             }
             Item::TurnEnd(end) if end.is_error => {

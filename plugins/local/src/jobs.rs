@@ -95,14 +95,17 @@ pub fn resolve(sess: &Sess, call: &Call, no_project: bool) -> Result<Job, String
         Call::ReadFile { path, offset } => Job::Read { path: absolute(&path, &sess.cwd), offset },
         Call::Search { query, path } => {
             let dir = match path {
-                Some(path) => project_dir(&path, &projects).unwrap_or_else(|| absolute(&path, &sess.cwd)),
+                Some(path) => project_dir(&path, &sess.cwd, &projects)
+                    .unwrap_or_else(|| absolute(&path, &sess.cwd)),
                 None if no_project => return Err(which_project("search", &projects)),
                 None => sess.cwd.clone(),
             };
             Job::Search { query, dir }
         }
         Call::ReadThread { id, last } => Job::ReadThread { id: thread_id(&id)?, last },
-        Call::Tasks { project, id } => Job::Tasks { dir: project_for(sess, project, no_project, &projects)?, id },
+        Call::Tasks { project, id } => {
+            Job::Tasks { dir: project_for(sess, project, no_project, &projects)?, id }
+        }
         Call::CreateTask { project, title, description } => Job::CreateTask {
             dir: project_for(sess, project, no_project, &projects)?,
             title,
@@ -127,8 +130,16 @@ fn project_for(
     no_project: bool,
     projects: &[(String, String)],
 ) -> Result<String, String> {
+    // Above every project, the user picks it: small models otherwise file
+    // into the project most threads are in.
+    if no_project
+        && let Some(name) = &project
+        && !named(&sess.said(), name, projects)
+    {
+        return Err(which_project("task", projects));
+    }
     match project {
-        Some(name) => project_dir(&name, projects).ok_or_else(|| {
+        Some(name) => project_dir(&name, &sess.cwd, projects).ok_or_else(|| {
             let names: Vec<&str> = projects.iter().map(|(n, _)| n.as_str()).collect();
             format!("There's no project called {name}. Projects: {}.", names.join(", "))
         }),
@@ -137,13 +148,29 @@ fn project_for(
     }
 }
 
-/// A project's folder from its name (any case) or folder.
-fn project_dir(name: &str, projects: &[(String, String)]) -> Option<String> {
+/// Whether the user named project `name` (by name or folder) in `said`
+/// (lower-cased).
+fn named(said: &str, name: &str, projects: &[(String, String)]) -> bool {
+    let name = name.trim().trim_end_matches('/').to_lowercase();
+    let project =
+        projects.iter().find(|(n, p)| n.to_lowercase() == name || p.to_lowercase() == name);
+    let words = match project {
+        Some((n, p)) => vec![n.to_lowercase(), p.to_lowercase()],
+        None => vec![name],
+    };
+    words.iter().any(|w| !w.is_empty() && said.contains(w.as_str()))
+}
+
+/// A project's folder from its name (any case) or folder: `cwd` when it's
+/// the project the thread works in (a worktree of it, say).
+fn project_dir(name: &str, cwd: &str, projects: &[(String, String)]) -> Option<String> {
     let name = name.trim().trim_end_matches('/');
-    projects
-        .iter()
-        .find(|(n, path)| n.eq_ignore_ascii_case(name) || path == name)
-        .map(|(_, path)| path.clone())
+    let (found, path) =
+        projects.iter().find(|(n, path)| n.eq_ignore_ascii_case(name) || path == name)?;
+    if project_of(cwd, projects).as_ref() == Some(found) {
+        return Some(cwd.to_owned());
+    }
+    Some(path.clone())
 }
 
 /// A thread's full id from its id or the start of it (as the state lists).
@@ -197,21 +224,15 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             let cli = sess.env.get("HAL_CLI").cloned().unwrap_or_else(|| "hal".into());
             let mut command = vec![cli];
             command.extend(job.tasks_args().unwrap_or_default());
-            let spawn_ = sess
-                .env
-                .iter()
-                .fold(Spawn::new(command).cwd(dir), |s, (k, v)| s.env(k, v));
+            let spawn_ =
+                sess.env.iter().fold(Spawn::new(command).cwd(dir), |s, (k, v)| s.env(k, v));
             spawn(key, spawn_, done)
         }
         Job::Escalate { .. } => done(Err("Escalating isn't run as a job.".into())),
     }
 }
 
-fn spawn(
-    key: &str,
-    spawn: Spawn,
-    done: impl Fn(Result<String, String>) -> Started,
-) -> Started {
+fn spawn(key: &str, spawn: Spawn, done: impl Fn(Result<String, String>) -> Started) -> Started {
     let id = process_id(key);
     // An earlier run under this id, finished but not yet forgotten.
     process::forget(&id);
@@ -334,11 +355,24 @@ mod tests {
 
     #[test]
     fn projects_are_found_by_folder() {
-        let projects = vec![("app".to_owned(), "/p/app".to_owned()), ("web".into(), "/p/app-web".into())];
+        let projects =
+            vec![("app".to_owned(), "/p/app".to_owned()), ("web".into(), "/p/app-web".into())];
         assert_eq!(project_of("/p/app/src", &projects).as_deref(), Some("app"));
         assert_eq!(project_of("/p/app-web", &projects).as_deref(), Some("web"));
         assert_eq!(project_of("/q", &projects), None);
-        assert_eq!(project_dir("APP", &projects).as_deref(), Some("/p/app"));
+        assert_eq!(project_dir("APP", "/q", &projects).as_deref(), Some("/p/app"));
+        // The thread's own project: where it works (a worktree, say).
+        let tree = "/p/app/.claude/worktrees/x";
+        assert_eq!(project_dir("app", tree, &projects).as_deref(), Some(tree));
+        assert_eq!(project_dir("web", tree, &projects).as_deref(), Some("/p/app-web"));
+    }
+
+    #[test]
+    fn a_project_counts_as_named_when_the_user_said_it() {
+        let projects = vec![("app".to_owned(), "/p/app".to_owned())];
+        assert!(named("file it in app please\n", "app", &projects));
+        assert!(named("in /p/app\n", "APP", &projects));
+        assert!(!named("file a task about docs\n", "app", &projects));
     }
 
     #[test]

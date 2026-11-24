@@ -63,6 +63,8 @@ You answer quick questions about Hal, its threads and the user's files, and do s
 {place}
 
 Rules:
+- Act only on the last message. Earlier ones have been dealt with (answered, or handed to \
+Claude): never act on them again.
 - Be brief: a few lines. Answer, then stop.
 - Answer from the context in the user's message when you can. Use a tool only when it doesn't \
 have what you need.
@@ -87,11 +89,7 @@ Projects: {projects}."
 
 /// The state put in front of a question: the time, the threads, and the
 /// thread the user is looking at with its last entries.
-pub fn state(
-    now: &str,
-    threads: &[ThreadLine],
-    focused: Option<(&ThreadLine, &str)>,
-) -> String {
+pub fn state(now: &str, threads: &[ThreadLine], focused: Option<(&ThreadLine, &str)>) -> String {
     let mut out = format!("<context>\nNow: {now}.\n");
     if threads.is_empty() {
         out.push_str("No other threads.\n");
@@ -131,6 +129,18 @@ pub fn age(seconds: u64) -> String {
         _ => format!("{}d ago", seconds / 86_400),
     }
 }
+
+/// The question as the model gets it: the state, then the message,
+/// labelled. Without the label a small model reads a short message ("thanks")
+/// as a cue to redo the last request (4 of 5 runs did, against 0 of 5 with
+/// it; a system message for the state worked too, but Qwen's chat template
+/// refuses one after the first on llama.cpp and LM Studio).
+pub fn question(state: &str, text: &str) -> String {
+    format!("{state}\n\n{LABEL}{text}")
+}
+
+/// What comes between the state and the user's message.
+pub const LABEL: &str = "The user's message (reply to this one):\n";
 
 /// The question as sent, without the `<focused-thread id="…" …/>` line the
 /// mini-agent puts first, and that thread's id.

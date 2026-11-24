@@ -61,7 +61,12 @@ impl Transport for Http {
         let response =
             self.running.entry(handle).or_insert_with(|| Response::from_handle(handle, 0));
         let info = response.state()?;
-        Some(Poll { status: info.status, body: response.read(), done: info.done, error: info.error })
+        Some(Poll {
+            status: info.status,
+            body: response.read(),
+            done: info.done,
+            error: info.error,
+        })
     }
 
     fn forget(&mut self, handle: u32) {
