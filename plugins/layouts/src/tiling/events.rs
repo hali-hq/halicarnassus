@@ -8,8 +8,9 @@ impl Tiling {
         {
             return;
         }
-        let (axis, before) = match edge {
-            DropEdge::Center => {
+        let (axis, before) = match split_of(edge) {
+            Some(split) => split,
+            None => {
                 // Swap what the two panes show (and the names the user gave it).
                 let shown = |p: &Pane| (p.show.clone(), p.name.clone());
                 let (Some(a), Some(b)) =
@@ -26,10 +27,6 @@ impl Tiling {
                 self.focus(target);
                 return;
             }
-            DropEdge::Left => (Axis::Horizontal, true),
-            DropEdge::Right => (Axis::Horizontal, false),
-            DropEdge::Top => (Axis::Vertical, true),
-            DropEdge::Bottom => (Axis::Vertical, false),
         };
         if let Some(pane) = self.root.take(source) {
             self.root.insert(target, pane, axis, before, &mut self.next_id);
@@ -49,15 +46,24 @@ impl Tiling {
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
                 id.is_some_and(|id| self.root.set_sizes(id, sizes))
             }
-            // A tab dragged along its strip.
+            // A tab dragged along its strip, into another pane's strip, or
+            // out over a pane (see `drag`).
             UiEvent::Dropped(drop) if drop.payload.starts_with("tab:") => {
-                let (Some((from_pane, from)), Some((to_pane, to))) =
-                    (pane_and_tab(&drop.payload, "tab:"), pane_and_tab(&drop.action, "tab-drop:"))
-                else {
+                // What it showed is what this does: done with it.
+                self.drag = None;
+                let Some(tab) = pane_and_tab(&drop.payload, "tab:") else { return false };
+                if let Some(target) =
+                    drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse().ok())
+                {
+                    return self.drop_tab_out(tab, target, drop.edge);
+                }
+                let Some((to_pane, to)) = pane_and_tab(&drop.action, "tab-drop:") else {
                     return false;
                 };
+                let (from_pane, from) = tab;
                 if from_pane != to_pane {
-                    return false;
+                    let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom);
+                    return self.drop_tab_into(tab, to_pane, to, after);
                 }
                 let to = drop_place(from, to, drop.edge);
                 self.root.pane_mut(to_pane).is_some_and(|p| p.move_tab(from, to))
@@ -81,6 +87,8 @@ impl Tiling {
                 };
                 match (pane(&drop.payload, "pane:"), pane(&drop.action, "tile-drop:")) {
                     (Some(source), Some(target)) => {
+                        // What it showed is what this does: done with it.
+                        self.drag = None;
                         self.drop_pane(source, target, drop.edge);
                         true
                     }
@@ -181,18 +189,12 @@ impl Tiling {
         if Ref::parse(reference).is_none() || self.root.pane(target).is_none() {
             return false;
         }
-        let (axis, before) = match edge {
-            DropEdge::Center => {
-                if let Some(pane) = self.root.pane_mut(target) {
-                    pane.navigate(reference);
-                }
-                self.focus(target);
-                return true;
+        let Some((axis, before)) = split_of(edge) else {
+            if let Some(pane) = self.root.pane_mut(target) {
+                pane.navigate(reference);
             }
-            DropEdge::Left => (Axis::Horizontal, true),
-            DropEdge::Right => (Axis::Horizontal, false),
-            DropEdge::Top => (Axis::Vertical, true),
-            DropEdge::Bottom => (Axis::Vertical, false),
+            self.focus(target);
+            return true;
         };
         let pane = Pane::new(self.next_id, reference);
         self.next_id += 1;
@@ -209,6 +211,11 @@ impl Tiling {
             if self.select_clicked(dividers) {
                 focus_resize_field();
             }
+            return false;
+        }
+        // A pane dragged by its header went somewhere else, or let go.
+        if action == DRAG_WATCH {
+            self.follow_drag(host::current_drag());
             return false;
         }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));

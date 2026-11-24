@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod drag;
 mod focus;
 mod focus_mode;
 mod ghost;

@@ -781,6 +781,18 @@ impl Host for HostState {
         self.effects.push(Effect::ListDrops(targets));
     }
 
+    fn watch_drags(&mut self, prefixes: Vec<String>, action: String) {
+        self.effects.push(Effect::WatchDrags(prefixes, action));
+    }
+
+    fn current_drag(&mut self) -> Option<t::DragState> {
+        super::view::followed_drag(&self.plugin_id, self.app())
+    }
+
+    fn drag_cards(&mut self, cards: Vec<t::DragCard>) {
+        self.effects.push(Effect::DragCards(cards));
+    }
+
     fn divider_clicks(&mut self, action: String) {
         self.effects.push(Effect::DividerClicks(action));
     }

@@ -32,6 +32,10 @@ pub(super) struct Ctx {
     /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
     /// digit. Empty otherwise.
     pub(super) numbered: Vec<u32>,
+    /// What's being dragged (see `drag`): the panes are drawn as the drop
+    /// would leave it, and take no drops themselves (the zones over them
+    /// do). Their tab strips still take a tab.
+    pub(super) dragging: Option<Source>,
 }
 
 impl Ctx {
@@ -109,6 +113,7 @@ impl Tiling {
             widths: Vec::new(),
             bare: false,
             numbered: Vec::new(),
+            dragging: None,
         };
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
@@ -118,15 +123,24 @@ impl Tiling {
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
         let chosen = self.chosen();
-        let tree = match &chosen {
-            Some(chosen) => {
+        // Dragging a pane by its header, or a tab: the panes as the drop
+        // would leave them, under drop zones laid out as they are without it.
+        let dragged = if chosen.is_none() { self.dragged() } else { None };
+        let zones = dragged.as_ref().zip(self.drag).and_then(|(_, d)| self.drag_zones(d.source));
+        let tree = match (&chosen, &dragged) {
+            (Some(chosen), _) => {
                 cx.ghost = Some(chosen.pane);
                 &chosen.tree
             }
-            None => &self.root,
+            (None, Some(dragged)) => {
+                cx.ghost = dragged.glass;
+                cx.dragging = self.drag.map(|d| d.source);
+                &dragged.tree
+            }
+            (None, None) => &self.root,
         };
         // One pane has nothing to choose between.
-        if numbered && cx.ghost.is_none() {
+        if numbered && cx.ghost.is_none() && cx.dragging.is_none() {
             cx.numbered = self.numbered();
             if cx.numbered.len() < 2 {
                 cx.numbered.clear();
@@ -140,7 +154,11 @@ impl Tiling {
                 .collect();
         }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
-        let resizing = if chosen.is_none() { self.resize_overlay(width) } else { None };
+        let resizing = if chosen.is_none() && cx.dragging.is_none() {
+            self.resize_overlay(width)
+        } else {
+            None
+        };
         // Half the gap around the layout, and half around each pane.
         div()
             .size_full()
@@ -148,6 +166,9 @@ impl Tiling {
             .p(ISLAND_GAP / 2.)
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(resizing, |d, overlay| d.child(overlay))
+            .when_some(zones, |d, zones| {
+                d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
+            })
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -171,7 +192,7 @@ impl Tiling {
     pub(super) fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let ghost = cx.ghost == Some(id);
-        if ghost && self.moving.is_none() && self.incoming.is_none() {
+        if ghost && self.moving.is_none() && self.incoming.is_none() && cx.dragging.is_none() {
             // The new pane: only the ghost until Enter.
             return Self::ghost().size_full();
         }
@@ -192,7 +213,8 @@ impl Tiling {
             .border_color(frame)
             .overflow_hidden()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
-            .drop_target(action("tile-drop", id))
+            // While a pane is dragged, the zones over the panes take it.
+            .when(cx.dragging.is_none(), |d| d.drop_target(action("tile-drop", id)))
             .reference_drop_target(action("tile-drop", id))
             // With tabs, their strip is the top row (the title bar's, in the
             // top row of panes) and the header sits under it.
@@ -209,8 +231,12 @@ impl Tiling {
                     ISLAND_PROPS,
                 ))
             })
-            // The pane being moved (or carried in), in its new place under the glass.
-            .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
+            // The pane being moved (or carried in, or dragged), in its new
+            // place under the glass.
+            .when(ghost, |d| {
+                let glass = if cx.dragging.is_some() { Self::drag_glass() } else { Self::ghost() };
+                d.child(div().absolute().inset(0.).child(glass.size_full()))
+            })
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             });
@@ -279,7 +305,10 @@ impl Tiling {
                     .on_click(format!("tab-go:{id}:{ix}"))
                     .on_right_click(format!("tab-menu:{id}:{ix}"))
                     .draggable(format!("tab:{id}:{ix}"))
-                    .drop_target(format!("tab-drop:{id}:{ix}"))
+                    // Not while a pane is dragged: it can't land in a strip.
+                    .when(!matches!(cx.dragging, Some(Source::Pane(_))), |d| {
+                        d.drop_target(format!("tab-drop:{id}:{ix}"))
+                    })
                     .reference_drop_target(format!("tab-drop:{id}:{ix}"))
                     .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
                         d.child(

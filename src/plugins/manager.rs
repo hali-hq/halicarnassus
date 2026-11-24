@@ -1020,6 +1020,8 @@ fn swap_in(
             entry.scoped_commands.clear();
             entry.command_states.clear();
             entry.list_drops.clear();
+            entry.watch_drags = None;
+            entry.drag_cards.clear();
             entry.divider_clicks.clear();
             entry.sliders.clear();
             entry.mentions.clear();

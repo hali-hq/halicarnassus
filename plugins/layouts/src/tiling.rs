@@ -36,6 +36,7 @@ use hal_sdk::{
 
 use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
 
+mod drag;
 mod events;
 mod focus;
 mod focus_mode;
@@ -54,13 +55,16 @@ mod tree;
 mod undo;
 
 pub use self::ghost::{GHOST_INPUT, Landed};
+use self::{
+    drag::*, focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History,
+};
 pub use self::{
+    drag::{DRAG_PREFIXES, DRAG_WATCH},
     focus::Dir,
     presets::Preset,
     render::title_of,
     resize::{DIVIDER_CLICK, focus_resize_field},
 };
-use self::{focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History};
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
 
@@ -467,6 +471,9 @@ pub struct Tiling {
     /// What the user closed, for ⌘Z, and what ⌘Z reopened, for ⌘⇧Z
     /// (see `undo`). Not saved.
     history: History,
+    /// A pane being dragged by its header, and where it would land (see
+    /// `drag`). Not saved.
+    drag: Option<MouseDrag>,
 }
 
 struct Added {
@@ -532,6 +539,7 @@ impl Tiling {
             resize: None,
             elsewhere: Vec::new(),
             history: History::default(),
+            drag: None,
         }
     }
 

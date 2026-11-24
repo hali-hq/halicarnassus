@@ -61,6 +61,13 @@ pub struct PluginEntry {
     /// Its drop targets that are list items: action prefixes and their
     /// list's axis (`list-drops`). Cleared when it reloads.
     pub list_drops: Vec<(String, t::Axis)>,
+    /// The drags it follows (`watch-drags`): `drag`-action prefixes, and the
+    /// action it hears when one starts, moves to another target or ends.
+    /// Cleared when it reloads.
+    pub watch_drags: Option<(Vec<String>, String)>,
+    /// Its drags drawn as small windows (`drag-cards`). Cleared when it
+    /// reloads.
+    pub drag_cards: Vec<t::DragCard>,
     /// What a click on one of its splits' dividers sends, before the
     /// dividers it names (`divider-clicks`); empty: nothing. Cleared when
     /// it reloads.
@@ -158,6 +165,8 @@ impl PluginEntry {
             scoped_commands: Vec::new(),
             command_states: Vec::new(),
             list_drops: Vec::new(),
+            watch_drags: None,
+            drag_cards: Vec::new(),
             divider_clicks: String::new(),
             sliders: Vec::new(),
             mentions: Vec::new(),
@@ -573,6 +582,21 @@ impl PluginRegistry {
             .filter_map(|e| Some((e.id()?, &e.scoped_commands)))
             .flat_map(|(id, names)| names.iter().map(move |n| format!("{id}/{n}")))
             .collect()
+    }
+
+    /// The action `plugin` hears about its drag with the `drag` action
+    /// `payload`, if it follows it (`watch-drags`).
+    pub fn drag_watch(&self, plugin: &str, payload: &str) -> Option<String> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        let (prefixes, action) = entry.watch_drags.as_ref()?;
+        prefixes.iter().any(|p| payload.starts_with(p.as_str())).then(|| action.clone())
+    }
+
+    /// How `plugin`'s drag with the `drag` action `payload` looks as a
+    /// small window (`drag-cards`), if it has a card.
+    pub fn drag_card(&self, plugin: &str, payload: &str) -> Option<t::DragCard> {
+        let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
+        entry.drag_cards.iter().find(|c| c.payload == payload).cloned()
     }
 
     /// The axis of the list a drop target of `plugin` with `action` is an
@@ -1621,6 +1645,20 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
                 for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                     entry.list_drops.clone_from(&targets);
+                }
+            }),
+            Effect::WatchDrags(prefixes, action) => {
+                // No prefixes: it follows none.
+                let watch = (!prefixes.is_empty()).then_some((prefixes, action));
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.watch_drags.clone_from(&watch);
+                    }
+                })
+            }
+            Effect::DragCards(cards) => cx.update_global::<PluginRegistry, _>(|registry, _| {
+                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                    entry.drag_cards.clone_from(&cards);
                 }
             }),
             Effect::DividerClicks(action) => {

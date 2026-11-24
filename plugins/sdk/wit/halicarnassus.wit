@@ -297,6 +297,29 @@ interface types {
         edge: drop-edge,
     }
 
+    /// One of your drags under way, as `watch-drags` follows it.
+    record drag-state {
+        /// The dragged node's `drag` action.
+        payload: string,
+        /// The `drop` target of yours it would land on now (its action) and
+        /// where on it. None while it's over none of yours.
+        over: option<tuple<string, drop-edge>>,
+    }
+
+    /// One of your drags drawn as a small window under the pointer
+    /// (`drag-cards`), rather than its tooltip.
+    record drag-card {
+        /// The `drag` action it's for, all of it.
+        payload: string,
+        /// Its title bar: an icon (a built-in name) and a title.
+        icon: option<string>,
+        title: string,
+        /// The size of what it stands for, in px: the card is that shape,
+        /// scaled down.
+        width: f32,
+        height: f32,
+    }
+
     record terminal-spec {
         /// The id of one of your processes spawned with a `pty`. The host
         /// emulates the terminal (VT parsing, grid, scrollback, selection),
@@ -1566,7 +1589,7 @@ interface host {
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
         input-span, input-chip, message-sender, work-location, mention-source, send-options,
-        background-task, extension, extension-ref, axis,
+        background-task, extension, extension-ref, axis, drag-state, drag-card,
         notification-spec, notification,
     };
 
@@ -1979,6 +2002,22 @@ interface host {
     /// of the highlight a pane gets. Replaces what you set before; set it
     /// in `init` (it's forgotten when your plugin reloads).
     list-drops: func(targets: list<tuple<string, axis>>);
+    /// Follow your drags whose `drag` action starts with one of `prefixes`
+    /// (`"pane:"`), to show where one would land as it moves: you get
+    /// `ui-event::action(action)` when one starts, when the target it
+    /// would land on (or the edge of it) changes, and when it ends, dropped
+    /// or not; `current-drag` says where it is. While one is under way the
+    /// host draws no highlight over your `drop` targets (a `list-drops`
+    /// line still shows): drawing where it lands is up to you. Replaces
+    /// what you set before; set it in `init` (it's forgotten when your
+    /// plugin reloads).
+    watch-drags: func(prefixes: list<string>, action: string);
+    /// The drag `watch-drags` follows, while one is under way.
+    current-drag: func() -> option<drag-state>;
+    /// Draw these drags of yours as small windows under the pointer (a
+    /// title bar, a blank body), each matched by its whole `drag` action.
+    /// Replaces what you set before: set it again when they change.
+    drag-cards: func(cards: list<drag-card>);
     /// Make a click on one of your splits' dividers (pressed and let go
     /// without moving; dragging still resizes) send
     /// `ui-event::action("<action>:<split id>:<n>")`, divider 0 being the

@@ -51,6 +51,9 @@ struct Layouts {
     published_accent: Option<String>,
     /// What the on/off commands were last said to be (`publish_command_states`).
     published_states: Option<CommandStates>,
+    /// The panes' drag cards as last sent (`publish_drag_cards`): payload,
+    /// icon, title and size in whole px.
+    published_cards: Vec<(String, Option<String>, String, i32, i32)>,
     /// ⌃ alone has been held a moment: each pane shows the digit that goes
     /// to it (`host::watch_modifiers`).
     numbered: bool,
@@ -154,6 +157,25 @@ impl Layouts {
         if self.published_accent.as_ref() != Some(&slot) {
             host::call_plugin("hal.composer", "focused-pane", std::slice::from_ref(&slot));
             self.published_accent = Some(slot);
+        }
+    }
+
+    /// Tell the host how dragging each pane looks (a small window with its
+    /// name, the pane's shape), when that changes. `width` × `height`: the
+    /// layout's size; the workspaces' bar, when shown, takes a little of it,
+    /// which a card scaled down doesn't show.
+    fn publish_drag_cards(&mut self, width: f32, height: f32) {
+        let cards = self.ws.tiling().drag_cards(width, height);
+        let now: Vec<_> = cards
+            .iter()
+            .map(|c| {
+                let px = |v: f32| v.round() as i32;
+                (c.payload.clone(), c.icon.clone(), c.title.clone(), px(c.width), px(c.height))
+            })
+            .collect();
+        if self.published_cards != now {
+            self.published_cards = now;
+            host::drag_cards(&cards);
         }
     }
 
@@ -419,6 +441,8 @@ impl Plugin for Layouts {
         ]);
         // A click on a divider selects it for the resize keys.
         host::divider_clicks(tiling::DIVIDER_CLICK);
+        // A pane dragged by its header: the panes make room where it would land.
+        host::watch_drags(&tiling::DRAG_PREFIXES.map(str::to_owned), tiling::DRAG_WATCH);
         // State from a build before workspaces has none: load what's saved instead.
         let has_workspaces =
             previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
@@ -589,6 +613,7 @@ impl Plugin for Layouts {
         self.ws.publish_context();
         self.publish_accent();
         self.publish_command_states();
+        self.publish_drag_cards(view.width, view.height);
         // With several workspaces, their tabs take the title bar (not in
         // focus mode: the pane's own tabs do).
         let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {

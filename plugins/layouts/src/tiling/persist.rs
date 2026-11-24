@@ -209,6 +209,7 @@ impl Persist for Tiling {
             resize: None,
             elsewhere: Vec::new(),
             history: History::default(),
+            drag: None,
         })
     }
 }
