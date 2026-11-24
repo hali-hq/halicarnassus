@@ -11,7 +11,8 @@ use super::{
     runtime::{
         Effect, HostState, t,
         wit::hal::plugin::host::{
-            self as h, Host, LogLine, Topic, WebviewDialogInfo, WebviewDownload, WebviewInfo,
+            self as h, Host, HttpChunk, HttpInfo, HttpSpec, LogLine, Topic, WebviewDialogInfo,
+            WebviewDownload, WebviewInfo,
         },
     },
 };
@@ -1298,6 +1299,21 @@ impl Host for HostState {
         crate::ui::webview::answer_dialog(&self.plugin_id, handle, ok, &text);
         #[cfg(not(target_os = "macos"))]
         let _ = (handle, ok, text);
+    }
+    fn http_request(&mut self, request: HttpSpec, on_change: String) -> Result<u32, String> {
+        crate::http::request(self, request, on_change)
+    }
+    fn http_state(&mut self, handle: u32) -> Option<HttpInfo> {
+        crate::http::global().info(&self.plugin_id, handle)
+    }
+    fn http_read(&mut self, handle: u32, offset: u64, max_bytes: u32) -> Option<HttpChunk> {
+        crate::http::global().read(&self.plugin_id, handle, offset, max_bytes as usize)
+    }
+    fn http_cancel(&mut self, handle: u32) {
+        crate::http::global().cancel(&self.plugin_id, handle);
+    }
+    fn http_forget(&mut self, handle: u32) {
+        crate::http::global().forget(&self.plugin_id, handle);
     }
     fn webview_downloads(&mut self) -> Vec<WebviewDownload> {
         #[cfg(target_os = "macos")]

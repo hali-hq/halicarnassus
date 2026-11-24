@@ -242,7 +242,7 @@ impl Lines {
 
 /// How many bytes at the end of `bytes` start a UTF-8 character that isn't
 /// complete yet.
-fn incomplete_tail(bytes: &[u8]) -> usize {
+pub(crate) fn incomplete_tail(bytes: &[u8]) -> usize {
     match std::str::from_utf8(bytes) {
         Ok(_) => 0,
         Err(err) if err.error_len().is_none() => bytes.len() - err.valid_up_to(),

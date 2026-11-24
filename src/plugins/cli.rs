@@ -299,7 +299,8 @@ hal: drive the running Halicarnassus app.
   hal notifications dismiss <id>|all  close one, or all of them
   hal notifications withdraw <key>  take back `hal notify --key <key>`'s notification
   hal grant <id> [capability]       allow a plugin a capability (default: process;
-                                    also read-files, write-files, threads)
+                                    also read-files, write-files, threads, web,
+                                    local-network)
   hal revoke <id> [capability]      decline it (stops the plugin's processes)
 
 `hal <command> --help` (or `-h`) shows one command's usage. Options start with `--`; put `--`

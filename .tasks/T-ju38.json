@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795538728,
+  "description": "T-sxyl limits plugin HTTP to this Mac and the local network, deciding by name before any lookup, so DNS can't carry data out. That leaves out intranet names (ollama.corp.example.com), Tailscale (100.64/10 and *.ts.net names) and remote HTTPS servers. Idea: let a plugin reach a host the user typed into its settings, approved per host (\"hal.local may talk to box.tailnet.ts.net\"), shown in the approval card. Wanted for a remote Ollama over Tailscale; nothing needs it yet.",
+  "id": "T-ju38",
+  "labels": [
+    "host",
+    "security"
+  ],
+  "priority": 0,
+  "status": "backlog",
+  "title": "HTTP for plugins: reach hosts the user typed in, approved per host",
+  "updated": 1795538728
+}
