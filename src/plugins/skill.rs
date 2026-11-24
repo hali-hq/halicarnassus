@@ -387,6 +387,8 @@ with its own data folder, socket and plugin folder:
 - Start it as a background shell command, with a time limit so it quits even if you forget:
   `HAL_DATA_DIR=/tmp/<name> HAL_EXIT_AFTER=1800 {app}`. Talk to it with
   `HAL_DATA_DIR=/tmp/<name> {hal} …` (the CLI, not the tool: the tool talks to this window).
+- Add `HAL_GRANT_ALL=1` to test sending messages or switching modes with `hal` through the
+  composer: otherwise built-ins refuse to do that for `hal` input, as in the user's window.
 - Its plugin folder (`/tmp/<name>/plugins`) starts empty: copy your plugin's folder there
   (without `target`) before starting it, or `hal new` one in it. Built-ins load as usual.
 - Stop it when you're done: `HAL_DATA_DIR=/tmp/<name> {hal} whoami` prints its pid (check the
@@ -545,8 +547,10 @@ starting threads (`start_thread`, `create_plugin`) need the "threads" capability
 user like "process". Without it the calls that return nothing do nothing;
 `host::capability("threads")` says why. Built-ins and the user's copies of them have it without
 asking. `set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
-built-ins may call `set_keybinding`, `set_plugin_enabled`, `reset_plugin`, `merge_plugin_update`
-and `remove_toolchain`.
+built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `reset_plugin`,
+`merge_plugin_update`, `install_toolchain` and `remove_toolchain`. While the app handles `hal`
+input (`hal click`, `keys`, `input`, `mouse`, `run`), built-ins lose these rights and "threads",
+so driving their UI with `hal` can't send messages, answer prompts or loosen a thread's mode.
 
 - `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a background thread set
   up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to

@@ -3,14 +3,22 @@
 //! inputs (`hal input`, `hal focus`). Everything goes through the same paths
 //! as real input, so plugins can't tell the difference.
 //!
-//! Except for the app's approval cards ("May this plugin run programs?"):
-//! those wait for the user. While one is up, these commands refuse, and the
-//! card ignores whatever input they send ([`synthetic`]), so a thread can't
-//! answer one with `hal keys {cmd-enter}` or a click.
+//! The app can, and it doesn't let `hal` do through its own UI what a thread
+//! may not do itself ([`synthetic`]):
+//!
+//! - The approval cards ("May this plugin run programs?") wait for the user.
+//!   While one is up, the commands that could answer it (`click`, `keys`,
+//!   `input`, `focus`, `mouse` but its scroll) refuse, and the card ignores
+//!   what `hal` sends, so `hal keys {cmd-enter}` doesn't answer it.
+//! - Built-in plugins lose what they may do for the user: driving threads
+//!   (sending messages, answering prompts, loosening a thread's mode) and the
+//!   calls only built-ins may make. Clicking the composer's mode menu with
+//!   `hal click` can't put a thread in full access, nor `hal input` and
+//!   `{enter}` send a message as the user.
 
 use std::{cell::Cell, rc::Rc};
 
-use gpui::{AnyWindowHandle, App, Entity, Focusable as _, WindowHandle};
+use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Focusable as _, WindowHandle};
 
 use super::{
     inputs,
@@ -23,14 +31,33 @@ use super::{
 const LABEL_MAX: usize = 70;
 
 thread_local! {
-    /// Set while this module dispatches input to the window.
+    /// Set while a `hal` input command runs ([`update`]).
     static SYNTHETIC: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the input being handled now comes from `hal` rather than the
-/// user. The approval card answers only the user.
+/// Whether what's being handled now comes from `hal` input rather than the
+/// user's: the approval card doesn't answer it, and built-ins act with no
+/// more rights than any plugin (see `processes::grants`).
 pub fn synthetic() -> bool {
     SYNTHETIC.get()
+}
+
+/// Why a built-in won't `doing` (as in "send messages to Claude threads")
+/// now: it's `hal` input, not the user, that asks.
+pub fn refusal(doing: &str) -> String {
+    format!(
+        "Input from `hal` can't make the app's own plugins {doing}: only the user can, in the window."
+    )
+}
+
+/// Run one `hal` input command, `f`, in an app update of its own with
+/// [`synthetic`] set. GPUI runs what the input sets off before the update
+/// returns: the handlers it reaches, the events they emit, the work they
+/// defer and the plugin effects applied then. So all of that counts as
+/// `hal`'s, and nothing stays marked after. (Tasks and timers it starts run
+/// later, unmarked.)
+pub fn update<R>(cx: &AsyncApp, f: impl FnOnce(&mut App) -> R) -> R {
+    as_synthetic(|| cx.update(f))
 }
 
 /// Run `f` with [`synthetic`] set, as it was again afterwards.
@@ -340,7 +367,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
             // A real click presses first, which focuses the view (`screen`).
             let id = view.read(cx).id();
             super::screen::focus(Some(id), cx);
-            as_synthetic(|| view.update(cx, |v, cx| v.fire_action(a.clone(), cx)));
+            view.update(cx, |v, cx| v.fire_action(a.clone(), cx));
             Ok(format!("Clicked {a} ({label}) in {name}."))
         }
         many => {
@@ -365,11 +392,9 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
     let count = keystrokes.len();
     window
         .update(cx, |_, window, cx| {
-            as_synthetic(|| {
-                for keystroke in keystrokes {
-                    window.dispatch_keystroke(keystroke, cx);
-                }
-            });
+            for keystroke in keystrokes {
+                window.dispatch_keystroke(keystroke, cx);
+            }
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(format!("Sent {count} keystroke{}.", if count == 1 { "" } else { "s" }))
@@ -397,7 +422,7 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
         PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
     window
         .update(cx, |_, window, cx| {
-            as_synthetic(|| window.dispatch_event(event, cx));
+            window.dispatch_event(event, cx);
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(if modifiers.modified() {
@@ -477,7 +502,7 @@ pub fn mouse(
     };
     window
         .update(cx, |_, window, cx| {
-            as_synthetic(|| window.dispatch_event(event, cx));
+            window.dispatch_event(event, cx);
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(format!("{kind} at {x},{y}"))
@@ -518,6 +543,8 @@ pub fn settle(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use gpui::AppContext as _;
+
     use super::*;
 
     #[test]
@@ -530,6 +557,42 @@ mod tests {
         });
         assert!(inside);
         assert!(!synthetic());
+    }
+
+    struct Emitter;
+    impl gpui::EventEmitter<()> for Emitter {}
+
+    /// What the input sets off runs inside the update, so it's `hal`'s: a
+    /// text input's submit event, a deferred plugin call, its effects.
+    #[test]
+    fn update_marks_what_the_input_defers_and_emits() {
+        let app = gpui::TestAppContext::single();
+        let deferred = Rc::new(Cell::new(None));
+        let emitted = Rc::new(Cell::new(None));
+        let emitter = app.update(|cx| {
+            let emitter = cx.new(|_| Emitter);
+            let emitted = emitted.clone();
+            cx.subscribe(&emitter, move |_, _: &(), _| emitted.set(Some(synthetic()))).detach();
+            emitter
+        });
+        update(&app.to_async(), |cx| {
+            let deferred = deferred.clone();
+            // Deferred from deferred work too, as `apply_effects` is.
+            cx.defer(move |cx| cx.defer(move |_| deferred.set(Some(synthetic()))));
+            emitter.update(cx, |_, cx| cx.emit(()));
+        });
+        assert_eq!(deferred.get(), Some(true));
+        assert_eq!(emitted.get(), Some(true));
+        assert!(!synthetic());
+
+        // The user's own input, after: nothing lingers.
+        app.update(|cx| {
+            let deferred = deferred.clone();
+            cx.defer(move |_| deferred.set(Some(synthetic())));
+            emitter.update(cx, |_, cx| cx.emit(()));
+        });
+        assert_eq!(deferred.get(), Some(false));
+        assert_eq!(emitted.get(), Some(false));
     }
 
     #[test]

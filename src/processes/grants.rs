@@ -16,7 +16,9 @@
 //! the user's own copies of them, have them without asking (see
 //! [`trusted_builtin`]). The composer, the conversation and the browser can't
 //! work without them, and they are the app's own UI; asking would only teach
-//! the user to click Allow.
+//! the user to click Allow. That's the user's own input, though: while
+//! `hal` input is handled (`hal click`, `keys`, `run`…), built-ins don't
+//! have "threads" (see `plugins::drive`).
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -64,6 +66,14 @@ pub const ASKED: [&str; 5] =
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
+}
+
+/// Whether built-ins act now without the rights they have for the user:
+/// while the app handles `hal` input ([`crate::plugins::drive::synthetic`]),
+/// unless it was started with `HAL_GRANT_ALL=1` (a test instance, whose
+/// tests drive the composer to send messages).
+pub fn driven_by_hal() -> bool {
+    crate::plugins::drive::synthetic() && !grant_all()
 }
 
 /// Who a grant belongs to: where the plugin was loaded from.
@@ -158,6 +168,9 @@ enum Standing {
     Declined(Grantee),
     /// Not answered yet (maybe not asked yet either).
     Unanswered(Grantee),
+    /// A built-in's own right, which `hal` input doesn't get
+    /// ([`crate::plugins::drive::synthetic`]).
+    Driven,
 }
 
 /// Whether built-ins (and the user's copies of them) have `capability`
@@ -172,12 +185,37 @@ fn builtins_have(capability: &str, declared: &[String]) -> bool {
 }
 
 fn standing(host: &HostState, capability: &str) -> Standing {
-    if builtins_have(capability, &host.capabilities)
-        && let Some((origin, key)) = &host.source
-        && trusted_builtin(&host.plugin_id, *origin, key, host.app())
-    {
+    let builtin_right = builtins_have(capability, &host.capabilities)
+        && host.source.as_ref().is_some_and(|(origin, key)| {
+            trusted_builtin(&host.plugin_id, *origin, key, host.app())
+        });
+    if !builtin_right {
+        return granted(host, capability);
+    }
+    if !builtin_right_withheld(capability, driven_by_hal()) {
         return Standing::Allowed;
     }
+    // Only what the user allowed themselves still holds. It doesn't ask:
+    // a built-in being driven isn't the user's doing.
+    match granted(host, capability) {
+        Standing::Allowed => Standing::Allowed,
+        _ => Standing::Driven,
+    }
+}
+
+/// Whether a built-in's own right to `capability` ([`builtins_have`]) is
+/// withheld: while `hal` drives it ([`driven_by_hal`]), a built-in acts
+/// with no more rights than any plugin, so a thread can't put another in
+/// full access or send messages as the user by driving the composer.
+/// Opening web pages stays: that's what `hal` drives the browser for, and
+/// it gives a thread nothing it can't do itself.
+fn builtin_right_withheld(capability: &str, driven: bool) -> bool {
+    driven && capability != WEB
+}
+
+/// Where `capability` stands for the calling plugin by its manifest and
+/// the user's answers.
+fn granted(host: &HostState, capability: &str) -> Standing {
     if !host.capabilities.iter().any(|c| c == capability) {
         return Standing::Undeclared;
     }
@@ -209,7 +247,8 @@ pub fn state(host: &HostState, capability: &str) -> t::CapabilityState {
             t::CapabilityState::Waiting
         }
         Standing::Unanswered(_) => t::CapabilityState::Unasked,
-        Standing::Declined(_) => t::CapabilityState::Declined,
+        // Only for the moment `hal` input is handled: asking wouldn't help.
+        Standing::Declined(_) | Standing::Driven => t::CapabilityState::Declined,
         Standing::Undeclared | Standing::NoSource => t::CapabilityState::Unavailable,
     }
 }
@@ -244,6 +283,7 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
                  `plugins-changed` event (or `hal grant {name} {capability}`)."
             ))
         }
+        Standing::Driven => Err(crate::plugins::drive::refusal(doing)),
     }
 }
 
@@ -638,6 +678,18 @@ pub fn drop_legacy(cx: &mut App) {
 mod tests {
     use super::*;
     use crate::plugins::registry::tests::{entry, registry};
+
+    #[test]
+    fn hal_input_withholds_builtins_rights_but_web() {
+        // The user's own input: every right built-ins have.
+        for capability in [THREADS, WEB, CAPABILITY] {
+            assert!(!builtin_right_withheld(capability, false));
+        }
+        // `hal` input: no driving threads, no provider processes; pages still open.
+        assert!(builtin_right_withheld(THREADS, true));
+        assert!(builtin_right_withheld(CAPABILITY, true));
+        assert!(!builtin_right_withheld(WEB, true));
+    }
 
     #[test]
     fn grants_belong_to_where_a_plugin_came_from_not_its_id() {

@@ -2072,7 +2072,7 @@ interface host {
     set-plugin-live-reload: func(id: string, on: bool);
     /// Open a Claude thread working on this plugin's source (copying a built-in
     /// plugin into the user's plugin folder first). Its edits load when the
-    /// thread publishes them (`hal build`).
+    /// thread publishes them (`hal build`). Built-in plugins only.
     customize-plugin: func(id: string);
     /// Scaffold a new plugin from the template and open a Claude thread on it.
     /// Needs the "threads" capability.
@@ -2090,6 +2090,7 @@ interface host {
     toolchain: func() -> toolchain-info;
     /// Install Halicarnassus's private toolchain (minimal Rust + the wasm
     /// target, ~425 MB on disk, in the app's data folder; no Xcode or admin).
+    /// Built-in plugins only.
     install-toolchain: func();
     /// Remove the private toolchain. Built-in plugins only.
     remove-toolchain: func();

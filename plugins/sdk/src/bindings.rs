@@ -20301,7 +20301,7 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Open a Claude thread working on this plugin's source (copying a built-in
             /// plugin into the user's plugin folder first). Its edits load when the
-            /// thread publishes them (`hal build`).
+            /// thread publishes them (`hal build`). Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn customize_plugin(id: &str) -> () {
                 unsafe {
@@ -20457,6 +20457,7 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Install Halicarnassus's private toolchain (minimal Rust + the wasm
             /// target, ~425 MB on disk, in the app's data folder; no Xcode or admin).
+            /// Built-in plugins only.
             #[allow(async_fn_in_trait)]
             pub fn install_toolchain() -> () {
                 unsafe {

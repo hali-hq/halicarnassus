@@ -882,6 +882,10 @@ impl Host for HostState {
         self.effects.push(Effect::SetTheme(overrides));
     }
     fn customize_plugin(&mut self, id: String) {
+        // Copies a built-in into the user's folder and starts a Claude thread.
+        if self.builtin_only("customize plugins").is_err() {
+            return;
+        }
         self.effects.push(Effect::CustomizePlugin(id));
     }
     fn create_plugin(&mut self, name: String, idea: String) {
@@ -943,6 +947,9 @@ impl Host for HostState {
         }
     }
     fn install_toolchain(&mut self) {
+        if self.builtin_only("install the plugin toolchain").is_err() {
+            return;
+        }
         self.effects.push(Effect::InstallToolchain);
     }
     fn remove_toolchain(&mut self) {
@@ -967,13 +974,11 @@ impl Host for HostState {
     fn set_claude_config_dir(&mut self, dir: Option<String>) -> Result<(), String> {
         // Claude runs the hooks in that folder's settings.json: as much as
         // running programs.
-        if !self.is_trusted_builtin() {
-            crate::processes::grants::gate(
-                self,
-                crate::processes::CAPABILITY,
-                "choose the Claude config folder, whose hooks run programs",
-                true,
-            )?;
+        let doing = "choose the Claude config folder, whose hooks run programs";
+        if self.is_builtin() {
+            self.builtin_only(doing)?;
+        } else {
+            crate::processes::grants::gate(self, crate::processes::CAPABILITY, doing, true)?;
         }
         if crate::claude::config_dir::set(dir.as_deref())? {
             self.effects.push(Effect::ClaudeConfigChanged);
@@ -1278,10 +1283,9 @@ impl Host for HostState {
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.
-        // Decided by where this instance came from, not by its id.
-        if !self.is_trusted_builtin() {
-            return Err("Only built-in plugins can turn writing the log to disk on or off.".into());
-        }
+        // Decided by where this instance came from, not by its id; and not
+        // for `hal` input, which would get around that card.
+        self.builtin_only("turn writing the log to disk on or off")?;
         crate::log::set_disk(minutes.min(crate::log::MAX_DISK_MINUTES));
         Ok(())
     }
@@ -1376,8 +1380,16 @@ impl HostState {
         (!self.is_trusted_builtin()).then(|| self.plugin_sender())
     }
 
-    /// A built-in (or the user's copy of one), which sends for the user.
+    /// A built-in (or the user's copy of one), acting for the user: it sends
+    /// as them and may make the calls only built-ins may. Not while `hal`
+    /// input is handled, which isn't the user's doing (see `drive`).
     fn is_trusted_builtin(&self) -> bool {
+        !crate::processes::grants::driven_by_hal() && self.is_builtin()
+    }
+
+    /// A built-in (or the user's copy of one), by where this instance came
+    /// from, never by its id alone.
+    fn is_builtin(&self) -> bool {
         self.source.as_ref().is_some_and(|(origin, key)| {
             crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app())
         })
@@ -1398,22 +1410,27 @@ impl HostState {
     }
 
     /// For calls that change how the app itself is set up (its plugins, its
-    /// keys, its toolchain), which no capability covers: only a built-in (or
-    /// the user's copy of one) may make them. The reason goes to the log too,
-    /// for calls that can't return an error.
+    /// keys, its toolchain, its log), which no capability covers: only a
+    /// built-in (or the user's copy of one) may make them, for the user
+    /// ([`Self::is_trusted_builtin`]). The reason goes to the log too, for
+    /// calls that can't return an error.
     fn builtin_only(&self, doing: &str) -> Result<(), String> {
         if self.is_trusted_builtin() {
             return Ok(());
         }
-        let err = format!("Only the app's built-in plugins may {doing}.");
+        let err = if self.is_builtin() {
+            super::drive::refusal(doing)
+        } else {
+            format!("Only the app's built-in plugins may {doing}.")
+        };
         plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
         Err(err)
     }
 }
 
 /// Whether changing the new-thread mode from `old` to `new` lets threads do
-/// more unasked: any change but one to `Ask` or `Plan`. (None is the
-/// default, auto mode.)
+/// more unasked: any change but one to `Ask` or `Plan`. (None, no default,
+/// leaves new threads on the mode last picked, which may be full access.)
 fn loosens(old: Option<PermissionMode>, new: Option<PermissionMode>) -> bool {
     old != new && !matches!(new, Some(PermissionMode::Ask | PermissionMode::Plan))
 }
@@ -1761,7 +1778,7 @@ mod tests {
         assert!(loosens(None, Some(FullAccess)));
         assert!(loosens(Some(Ask), Some(AcceptEdits)));
         assert!(loosens(Some(Ask), Some(Auto)));
-        // Back to the default (auto) from asking.
+        // No default: new threads take the mode last picked, maybe full access.
         assert!(loosens(Some(Plan), None));
     }
 }

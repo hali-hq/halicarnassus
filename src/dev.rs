@@ -35,7 +35,8 @@
 //!   (`set-modifier-hint`), so a test instance in the background shows it; hold
 //!   modifiers with `hal modifiers cmd-shift`
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
-//!   without the approval card (see src/processes/grants.rs)
+//!   without the approval card, and lets built-ins drive threads for `hal` input too, so
+//!   tests can send messages through the composer (see src/processes/grants.rs)
 
 use std::time::Duration;
 
