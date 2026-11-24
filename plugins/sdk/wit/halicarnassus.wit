@@ -2581,6 +2581,8 @@ interface host {
         /// Give up after this many milliseconds in all, connecting and
         /// reading included. None: no limit (a stream can run as long as it
         /// likes; it still fails if nothing answers the connect within 10 s).
+        /// Looking a name up isn't cut short: a `*.local` name nobody has
+        /// can take about 5 s to fail.
         timeout-ms: option<u32>,
     }
 

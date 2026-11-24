@@ -32,7 +32,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{ErrorKind, Read as _},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -48,7 +48,7 @@ use ureq::{
     http::{self, Uri},
     tls::{RootCerts, TlsConfig},
     unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        resolver::{ResolvedSocketAddrs, Resolver},
         transport::{DefaultConnector, NextTimeout},
     },
 };
@@ -77,8 +77,8 @@ const MAX_KEPT: usize = 32;
 /// Body bytes kept per request (the newest).
 const BUFFER: usize = 4 << 20;
 
-/// How long looking a name up, and connecting (TLS included), may each take.
-/// Local servers answer at once or not at all.
+/// How long connecting (TLS included) may take. Local servers answer at
+/// once or not at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name suffixes that stay on this Mac or the local network: mDNS (`.local`)
@@ -201,9 +201,7 @@ fn seed() -> u32 {
 
 impl Registry {
     pub fn new(notify: Notify) -> Self {
-        let lookup: Lookup = Arc::new(|uri: &Uri, config: &Config, timeout: NextTimeout| {
-            DefaultResolver::default().resolve(uri, config, timeout)
-        });
+        let lookup: Lookup = Arc::new(|uri: &Uri, _: &Config, _: NextTimeout| system_lookup(uri));
         Registry::with(notify, lookup, seed())
     }
 
@@ -451,7 +449,6 @@ fn agent(timeout: Option<Duration>, resolver: LocalOnly) -> Agent {
         .proxy(None)
         .http_status_as_error(false)
         .timeout_global(timeout)
-        .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .user_agent(concat!("Halicarnassus/", env!("CARGO_PKG_VERSION")))
@@ -477,9 +474,6 @@ fn describe(
             format!("Nothing is listening at {server} (connection refused). Is the server running?")
         }
         ureq::Error::ConnectionFailed => format!("Couldn't connect to {server}."),
-        ureq::Error::Timeout(ureq::Timeout::Resolve) => {
-            format!("Looking up {host} took longer than {} s.", CONNECT_TIMEOUT.as_secs())
-        }
         ureq::Error::Timeout(ureq::Timeout::Connect) => {
             format!("{server} didn't answer within {} s.", CONNECT_TIMEOUT.as_secs())
         }
@@ -526,7 +520,12 @@ enum HostKind {
 /// How [`LocalOnly`] treats `host` (as `Uri::host` gives it: IPv6 in
 /// brackets).
 fn classify(host: &str) -> HostKind {
-    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Some(bracketed) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        // Only an IPv6 address belongs in brackets (a zone id or an IPvFuture
+        // literal isn't one we can check).
+        return bracketed.parse::<IpAddr>().map_or(HostKind::Public, HostKind::Ip);
+    }
+    let bare = host;
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return HostKind::Ip(ip);
     }
@@ -590,6 +589,25 @@ impl Resolver for LocalOnly {
         }
         Ok(local)
     }
+}
+
+/// Look `uri`'s host up with the system's resolver, on this thread. Not
+/// ureq's resolver: with a timeout it looks up on a thread of its own and
+/// stops waiting, leaving that thread running outside the plugin's
+/// [`Live`] count. Here the worker waits, so it counts until the lookup
+/// returns (getaddrinfo's own timeout bounds it); a cancel ends the request
+/// for the plugin at once anyway.
+fn system_lookup(uri: &Uri) -> Result<ResolvedSocketAddrs, ureq::Error> {
+    let host = uri.host().unwrap_or_default();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    for addr in (host, port).to_socket_addrs()? {
+        if addrs.try_push(addr).is_err() {
+            break;
+        }
+    }
+    if addrs.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(addrs) }
 }
 
 /// Whether `ip` is on this Mac or the local network: loopback, private
@@ -684,7 +702,6 @@ mod tests {
 
     const PLUGIN: &str = "test.http";
 
-    /// A registry whose pokes go to the returned channel.
     /// A registry whose pokes go to the returned channel, and whose lookups
     /// fail and are counted in [`LOOKUPS`]: no test reaches real DNS.
     fn registry() -> (Registry, std_mpsc::Receiver<Key>) {
@@ -1037,6 +1054,9 @@ mod tests {
             assert_eq!(classify(host), HostKind::Public, "{host}");
         }
         assert_eq!(classify("[::1]"), HostKind::Ip(Ipv6Addr::LOCALHOST.into()));
+        for host in ["[fe80::1%25en0]", "[v1.x.lan]", "[box]"] {
+            assert_eq!(classify(host), HostKind::Public, "{host}");
+        }
         assert_eq!(classify("8.8.8.8"), HostKind::Ip([8, 8, 8, 8].into()));
     }
 
@@ -1143,6 +1163,29 @@ mod tests {
         gate.open();
         wait_idle(&reg, PLUGIN);
         start(&reg).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_during_a_lookup_counts_until_the_lookup_returns() {
+        let gate = Arc::new(Gate::default());
+        let (reg, _pokes) = registry_with(gate.lookup(None), 1);
+        let mut quick = spec("GET", "http://slow.lan/");
+        quick.timeout_ms = Some(1);
+        reg.start(PLUGIN, quick, "x".into()).unwrap();
+        gate.wait_entered(1);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(live(&reg, PLUGIN), 1, "the lookup's thread is the worker, still counted");
+        gate.open();
+        wait_idle(&reg, PLUGIN);
+    }
+
+    #[test]
+    fn the_system_lookup_answers_on_the_calling_thread() {
+        // Literals need no DNS: this checks the port and the brackets.
+        let v4 = system_lookup(&"http://127.0.0.1:8080/".parse().unwrap()).unwrap();
+        assert_eq!(*v4, [SocketAddr::from(([127, 0, 0, 1], 8080))]);
+        let v6 = system_lookup(&"https://[::1]/".parse().unwrap()).unwrap();
+        assert_eq!(*v6, [SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 443)]);
     }
 
     #[test]
