@@ -107,7 +107,7 @@ fn main() {
                     window_bounds: Some(bounds),
                     display_id,
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Halicarnassus".into()),
+                        title: Some(locations::APP_NAME.into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(15.))),
                     }),
@@ -182,14 +182,14 @@ fn set_dock_icon() {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_icon() {}
 
-/// Record panics (with a backtrace) in ~/Library/Logs/Halicarnassus/panic.log,
+/// Record panics (with a backtrace) in ~/Library/Logs/<app name>/panic.log,
 /// since a GUI app's stderr usually goes nowhere.
 fn install_panic_log() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         if let Some(home) = std::env::var_os("HOME") {
-            let dir = PathBuf::from(home).join("Library/Logs/Halicarnassus");
+            let dir = log::logs_dir(&PathBuf::from(home));
             let _ = std::fs::create_dir_all(&dir);
             if let Ok(mut file) =
                 std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log"))

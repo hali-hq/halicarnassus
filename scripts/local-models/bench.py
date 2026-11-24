@@ -8,7 +8,7 @@ eval time) and what the model did (tool calls, answer).
 """
 import json, os, subprocess, sys, time, urllib.request
 
-HAL = os.environ.get("HAL_CLI", "/Applications/Halicarnassus.app/Contents/MacOS/hal")
+HAL = os.environ.get("HAL_CLI", "/Applications/Halicarnassium.app/Contents/MacOS/hal")
 OUT = os.environ.get("BENCH_DIR", "/tmp/local-llm")
 URL = "http://localhost:11434/api/chat"
 FOCUSED = "dad8f392"

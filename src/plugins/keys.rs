@@ -18,7 +18,7 @@ pub const HOST_KEYS: [(&str, &str, &str); 7] = [
     ("hal/quit", "Quit", "cmd-q"),
     ("hal/reload-plugins", "Reload all plugins", "cmd-alt-r"),
     ("hal/restart", "Restart in place", "cmd-alt-shift-r"),
-    ("hal/hide", "Hide Halicarnassus", "cmd-h"),
+    ("hal/hide", concat!("Hide ", env!("HAL_APP_NAME")), "cmd-h"),
     ("hal/hide-others", "Hide other apps", "cmd-alt-h"),
     ("hal/minimize", "Minimize the window", "cmd-m"),
     ("hal/fullscreen", "Enter or leave full screen", "ctrl-cmd-f"),

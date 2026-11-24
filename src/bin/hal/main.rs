@@ -193,15 +193,16 @@ fn ask_at(socket: &Path, args: &[String], tool: bool) -> Result<(bool, String), 
             Exchange::Unreachable(why) => return Err(why),
         };
         let Some((thread, deadline, _)) = &waiting else {
-            return Err(format!("Halicarnassus went away before replying ({why})."));
+            return Err(format!("{} went away before replying ({why}).", locations::APP_NAME));
         };
         // Why it went away, as first seen (later tries just find nothing there).
         let (since, first) = lost.get_or_insert_with(|| (Instant::now(), why));
         if since.elapsed() > RECONNECT_FOR {
             return Err(format!(
-                "Lost Halicarnassus while waiting on thread {thread} ({first}), and it didn't come back \
+                "Lost {app} while waiting on thread {thread} ({first}), and it didn't come back \
                  within {} s. The thread may still be working: `hal thread wait {thread}`.",
-                RECONNECT_FOR.as_secs()
+                RECONNECT_FOR.as_secs(),
+                app = locations::APP_NAME,
             ));
         }
         std::thread::sleep(RECONNECT_EVERY);
@@ -237,8 +238,9 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
         Ok(stream) => stream,
         Err(err) => {
             return Exchange::Unreachable(format!(
-                "Halicarnassus isn't running (nothing is listening on {}: {err}). Open the app and try \
+                "{} isn't running (nothing is listening on {}: {err}). Open the app and try \
                  again.",
+                locations::APP_NAME,
                 socket.display()
             ));
         }
@@ -343,7 +345,9 @@ mod tests {
     #[test]
     fn no_app_and_no_wait_under_way_fails_straight_away() {
         let reply = ask_at(&socket("absent"), &args(&["views"]), false);
-        assert!(reply.is_err_and(|e| e.starts_with("Halicarnassus isn't running")));
+        assert!(reply.is_err_and(|e| {
+            e.starts_with(&format!("{} isn't running", crate::locations::APP_NAME))
+        }));
     }
 
     #[test]
@@ -354,7 +358,8 @@ mod tests {
         let reply = ask_at(&path, &args(&["views"]), false);
         server.join().unwrap();
         assert!(
-            reply.as_ref().is_err_and(|e| e.starts_with("Halicarnassus went away before replying")),
+            reply.as_ref().is_err_and(|e| e
+                .starts_with(&format!("{} went away before replying", crate::locations::APP_NAME))),
             "{reply:?}"
         );
         let _ = std::fs::remove_file(&path);

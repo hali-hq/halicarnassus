@@ -126,18 +126,19 @@ const MENUS: &[(&str, &[Item])] = &[
     ),
 ];
 
-/// [`MENUS`] in the host's terms.
-fn menus() -> Vec<Menu> {
+/// [`MENUS`] in the host's terms, with "Halicarnassus" written as `app`: the
+/// copy built from source is Halicarnassium.
+fn menus(app: &str) -> Vec<Menu> {
     MENUS
         .iter()
         .map(|(title, items)| Menu {
-            title: (*title).to_owned(),
+            title: title.replace("Halicarnassus", app),
             items: items
                 .iter()
                 .map(|item| match item {
                     Run(id, title) => MenuItem::Command(MenuCommand {
                         id: (*id).to_owned(),
-                        title: Some((*title).to_owned()),
+                        title: Some(title.replace("Halicarnassus", app)),
                     }),
                     RunAsIs(id) => {
                         MenuItem::Command(MenuCommand { id: (*id).to_owned(), title: None })
@@ -162,7 +163,7 @@ impl Plugin for MenuBar {
         // Nothing of the app's: it draws nothing, and the host keeps the
         // menus' shortcuts and ticks up to date itself.
         interests::subscribe(&[]);
-        host::set_menus(&menus());
+        host::set_menus(&menus(&host::app_name()));
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {

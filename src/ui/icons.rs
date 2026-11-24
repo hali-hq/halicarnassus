@@ -9,9 +9,10 @@ use std::{
 use anyhow::Result;
 use gpui::{AssetSource, Image, ImageFormat, SharedString, Svg, prelude::*, svg};
 
-/// The app icon (`assets/icon.png`): the Dock's for a bare binary, and what
+/// The app icon (`assets/icon.png`, or `icon-source.png` for Halicarnassium,
+/// see `build.rs`): the Dock's for a bare binary, and what
 /// plugins get for `icon("halicarnassus")`.
-pub static APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+pub static APP_ICON_PNG: &[u8] = include_bytes!(env!("HAL_APP_ICON_PNG"));
 
 /// The icon name plugins use for the app icon. It's drawn in its own colors,
 /// not tinted like the rest.

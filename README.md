@@ -151,7 +151,7 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   built-in plugins are edited in place under `plugins/`; from the installed app they're first
   copied to your plugin folder, where your copy replaces the built-in.
 - **New plugin** takes a name and an idea, scaffolds a crate in
-  `~/Library/Application Support/Halicarnassus/plugins/`, opens its panel in a pane, and
+  the data folder's `plugins/`, opens its panel in a pane, and
   starts a Claude thread that builds it.
 - Any crate dropped into that folder (or a prebuilt `.wasm`) is picked up automatically.
 
@@ -275,7 +275,8 @@ runtime (`themes`).
   Space or Esc closes. Video, audio, PDFs, SVG and HEIC play in WebKit inside the preview.
   Any plugin opens one (`call_plugin("hal.preview", "show", paths)`), and so can Claude:
   `hal call preview show <path>…`
-- Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
+- Threads persist in the data folder (`~/Library/Application Support/Halicarnassus`, or
+  `Halicarnassium` for a copy built from source) and resume their Claude Code
   session (`--resume`)
 - **Settings → Providers → Claude → Claude config folder** picks the
   `CLAUDE_CONFIG_DIR` sessions run against, e.g. `~/.claude-work` for another account. It's
@@ -291,10 +292,10 @@ runtime (`themes`).
   Plugins shows them: **App log**, and a **Log** button on each plugin's card, in a pane that
   follows new lines (c copies, x clears the pane). Nothing is written to disk unless asked for:
   **Write them to disk** there, or `hal log --disk [minutes]` once you allow it on the card it
-  puts up, writes every log to `~/Library/Logs/Halicarnassus/app.log` (`logs/` in the data folder
+  puts up, writes every log to `~/Library/Logs/<app name>/app.log` (`logs/` in the data folder
   for an instance with `HAL_DATA_DIR`) for 30 minutes or so, at most 8 hours, then stops by itself;
   the file is kept under about 40 MB.
-- Panics are logged to `~/Library/Logs/Halicarnassus/panic.log`
+- Panics are logged to `~/Library/Logs/<app name>/panic.log` (Halicarnassus or Halicarnassium)
 
 ## Requirements
 
@@ -310,11 +311,11 @@ cargo run --release -- /path/to/project   # defaults to the current directory
 ```
 
 The first launch builds all plugins (a second or two); after that they load from a compiled cache
-instantly. To build `Halicarnassus.app` (icon and prebuilt plugins
+instantly. To build `Halicarnassium.app` (icon and prebuilt plugins
 included) in `target/release/`:
 
 ```sh
-./scripts/bundle.sh && open target/release/Halicarnassus.app
+./scripts/bundle.sh && open target/release/Halicarnassium.app
 ```
 
 Keys: `⌘K` palette · `⌘,` settings · `⌘B` sidebar · `⌘D`/`⇧⌘D` split the pane ·
@@ -343,6 +344,15 @@ Settings → About → Updates turns checking off. `hal update` shows the same s
 from source (`cargo run`, `scripts/bundle.sh`, `scripts/install.sh`) never updates itself.
 Unzip a first download, then right-click → Open: an ad-hoc signature only satisfies Gatekeeper
 for files that weren't downloaded by a browser.
+
+A copy built from source is **Halicarnassium**, like Chromium next to Chrome. It has the icon
+as a blueprint (`assets/AppIcon-source.icns`, made by `scripts/make-icons.sh` from the same
+render), its own bundle ID (`dev.halicarnassus.source`), its own data folder
+(`~/Library/Application Support/Halicarnassium`) and its own logs. So it can be installed
+(`scripts/install.sh` puts it in `/Applications/Halicarnassium.app`) and run beside a release
+without either touching the other's threads, settings or `hal` socket. `build.rs` picks the
+name: a build with `HAL_RELEASE_VERSION` set is Halicarnassus, any other is Halicarnassium.
+Plugins read it with `host::app_name()`.
 
 ## Layout
 

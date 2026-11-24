@@ -2749,6 +2749,11 @@ interface host {
     /// Which build of the app this is, for an About card.
     app-info: func() -> app-details;
 
+    /// The app's name as the user sees it: "Halicarnassus" for a release,
+    /// "Halicarnassium" for a copy built from source. They're installed
+    /// side by side, so say which one in menus and headings.
+    app-name: func() -> string;
+
     // ---- Interests: what you care about ----------------------------------------
 
     /// A kind of change to the app's state. Each function that reads app

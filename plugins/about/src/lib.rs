@@ -50,9 +50,9 @@ fn source_status(info: &AppDetails) -> Option<String> {
 }
 
 /// Everything, as plain text for the clipboard.
-fn details_text(info: &AppDetails, claude: Option<&str>) -> String {
+fn details_text(name: &str, info: &AppDetails, claude: Option<&str>) -> String {
     let mut lines = vec![
-        format!("Halicarnassus {} ({}, built {})", info.version, info.commit, info.built),
+        format!("{name} {} ({}, built {})", info.version, info.commit, info.built),
         format!("Claude Code: {}", claude.unwrap_or("not found")),
         format!("App: {}", info.app_path),
         format!("Data: {}", info.data_dir),
@@ -175,7 +175,7 @@ impl About {
             .gap(14.)
             .when_some(info.icon.clone(), |d, path| d.child(image(path).size(56.)))
             .child(
-                div().flex_col().gap(2.).child(text("Halicarnassus").text_lg().semibold()).child(
+                div().flex_col().gap(2.).child(text(host::app_name()).text_lg().semibold()).child(
                     text(format!("Version {}", info.version)).text_sm().text_color("text-muted"),
                 ),
             );
@@ -252,7 +252,11 @@ impl Plugin for About {
             }
             UiEvent::Action(a) if a == "copy" => {
                 let info = host::app_info();
-                host::copy_to_clipboard(&details_text(&info, host::cli_version().as_deref()));
+                host::copy_to_clipboard(&details_text(
+                    &host::app_name(),
+                    &info,
+                    host::cli_version().as_deref(),
+                ));
                 let token = timer_token("copied");
                 host::set_timer(COPIED_MS, &token);
                 self.copied = Some(token);
@@ -360,7 +364,7 @@ mod tests {
 
     #[test]
     fn details_have_everything_on_its_own_line() {
-        let text = details_text(&info(true, Some(0)), Some("2.1.0"));
+        let text = details_text("Halicarnassus", &info(true, Some(0)), Some("2.1.0"));
         assert_eq!(
             text,
             "Halicarnassus 0.1.0 (abc123, built 2026-11-24 06:16 UTC)\n\
@@ -369,6 +373,9 @@ mod tests {
              Data: /Users/me/Library/Application Support/Halicarnassus\n\
              Source: /Users/me/git/halicarnassus (up to date with its source)\n"
         );
-        assert!(details_text(&info(false, None), None).contains("Claude Code: not found\n"));
+        assert!(
+            details_text("Halicarnassium", &info(false, None), None)
+                .contains("Claude Code: not found\n")
+        );
     }
 }

@@ -19,7 +19,7 @@ use std::{
     fs::File,
     io::Write as _,
     os::unix::fs::OpenOptionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
@@ -175,13 +175,19 @@ pub fn set_disk(minutes: u32) -> Option<u64> {
     Some(until_ms)
 }
 
+/// `~/Library/Logs/<app name>` under `home`: the panic log, and the log when
+/// it's written to disk. Halicarnassus and Halicarnassium keep their own.
+pub fn logs_dir(home: &Path) -> PathBuf {
+    home.join("Library/Logs").join(crate::locations::APP_NAME)
+}
+
 /// Where the log is written when that's on: `app.log` next to `panic.log`
-/// in ~/Library/Logs/Halicarnassus, or in the data folder's `logs/` for an
+/// in ~/Library/Logs/<app name>, or in the data folder's `logs/` for an
 /// instance with its own (`HAL_DATA_DIR`), so test runs keep to themselves.
 pub fn disk_path() -> PathBuf {
     let dir = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HOME")) {
         (Some(data), _) => PathBuf::from(data).join("logs"),
-        (None, Some(home)) => PathBuf::from(home).join("Library/Logs/Halicarnassus"),
+        (None, Some(home)) => logs_dir(&PathBuf::from(home)),
         (None, None) => crate::store::data_dir().join("logs"),
     };
     dir.join("app.log")

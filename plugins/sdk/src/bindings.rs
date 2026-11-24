@@ -27566,6 +27566,46 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// The app's name as the user sees it: "Halicarnassus" for a release,
+            /// "Halicarnassium" for a copy built from source. They're installed
+            /// side by side, so say which one in menus and headings.
+            #[allow(async_fn_in_trait)]
+            pub fn app_name() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "hal:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "app-name"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    wit_import1(ptr0);
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Say what you care about, replacing what you said before.
             ///
             /// Until you first call it, you count as caring about everything: your
@@ -28170,9 +28210,9 @@ macro_rules! __export_plugin_impl {
         "wasm32")] #[unsafe (link_section =
         "component-type:wit-bindgen:0.63.0:hal:plugin@0.1.0:plugin:imports and exports")]
         #[doc(hidden)] #[allow(clippy::octal_escapes)] pub static
-        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 19927] = *
+        __WIT_BINDGEN_COMPONENT_TYPE : [u8; 19941] = *
         b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd9\x9a\x01\x01A\x02\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe7\x9a\x01\x01A\x02\
 \x01A]\x01B\xa9\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02p\
 x\x01v\0\x08fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05st\
@@ -28376,7 +28416,7 @@ ntion-source\x02\x03\0\0\x0csend-options\x02\x03\0\0\x0fbackground-task\x02\x03\
 \0\x09extension\x02\x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\0\x0a\
 drag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x11notification-spec\x02\x03\0\0\
 \x0cnotification\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01\
-B\xf3\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
+B\xf4\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
 \0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\
 \x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0b\
 thread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\
@@ -28606,23 +28646,23 @@ request\xfc\0\x09on-changes\0\xd2\x02\x04\0\x0chttp-request\x01\xfc\x02\x01k\xff
 @\x03\x06plugin\xf0\0\x05afterw\x05limity\0\x81\x03\x04\0\x09log-lines\x01\x82\x03\
 \x04\0\x0blog-to-disk\x01\xfc\x01\x04\0\x08log-file\x01\x97\x02\x04\0\x0fset-log\
 -to-disk\x01\xb3\x02\x01p\x8a\x01\x01@\x01\x05menus\x83\x03\x01\0\x04\0\x09set-m\
-enus\x01\x84\x03\x01@\0\0\x8c\x01\x04\0\x08app-info\x01\x85\x03\x01p\x92\x01\x01\
-@\x01\x09interests\x86\x03\x01\0\x04\0\x09subscribe\x01\x87\x03\x01@\0\0\x98\x01\
-\x04\0\x0dupdate-status\x01\x88\x03\x01@\0\0\xbf\x01\x04\0\x11check-for-updates\x01\
-\x89\x03\x04\0\x0einstall-update\x01\x89\x03\x01@\x01\x07channels\0\xbf\x01\x04\0\
-\x12set-update-channel\x01\x8a\x03\x03\0\x15hal:plugin/host@0.1.0\x059\x02\x03\0\
-\0\x08manifest\x03\0\x08manifest\x03\0:\x02\x03\0\0\x04node\x03\0\x04node\x03\0<\
-\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0>\x02\x03\0\0\x08ui-event\x03\0\
-\x08ui-event\x03\0@\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0B\x02\x03\
-\0\0\x06caller\x03\0\x06caller\x03\0D\x01@\0\0;\x04\0\x08manifest\x01F\x01ks\x01\
-@\x01\x08previous\xc7\0\x01\0\x04\0\x04init\x01H\x01p=\x01@\x01\x04view?\0\xc9\0\
-\x04\0\x06render\x01J\x01@\x03\x04view?\x04lists\x03keys\0\xc9\0\x04\0\x0brender\
--item\x01K\x01k?\x01@\x02\x04view\xcc\0\x05event\xc1\0\x01\0\x04\0\x06handle\x01\
-M\x01@\x01\x05event\xc3\0\x01\0\x04\0\x0don-host-event\x01N\x01@\0\0\xc7\0\x04\0\
-\x0asave-state\x01O\x01ps\x01j\x01s\x01s\x01@\x03\x06methods\x04args\xd0\0\x06ca\
-ller\xc5\0\0\xd1\0\x04\0\x04call\x01R\x04\0\x17hal:plugin/plugin@0.1.0\x04\0\x0b\
-\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-comp\
-onent\x070.262.0\x10wit-bindgen-rust\x060.63.0";
+enus\x01\x84\x03\x01@\0\0\x8c\x01\x04\0\x08app-info\x01\x85\x03\x04\0\x08app-nam\
+e\x01\x97\x02\x01p\x92\x01\x01@\x01\x09interests\x86\x03\x01\0\x04\0\x09subscrib\
+e\x01\x87\x03\x01@\0\0\x98\x01\x04\0\x0dupdate-status\x01\x88\x03\x01@\0\0\xbf\x01\
+\x04\0\x11check-for-updates\x01\x89\x03\x04\0\x0einstall-update\x01\x89\x03\x01@\
+\x01\x07channels\0\xbf\x01\x04\0\x12set-update-channel\x01\x8a\x03\x03\0\x15hal:\
+plugin/host@0.1.0\x059\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0:\x02\x03\0\
+\0\x04node\x03\0\x04node\x03\0<\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0\
+>\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0@\x02\x03\0\0\x0ahost-event\x03\
+\0\x0ahost-event\x03\0B\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0D\x01@\0\0;\x04\
+\0\x08manifest\x01F\x01ks\x01@\x01\x08previous\xc7\0\x01\0\x04\0\x04init\x01H\x01\
+p=\x01@\x01\x04view?\0\xc9\0\x04\0\x06render\x01J\x01@\x03\x04view?\x04lists\x03\
+keys\0\xc9\0\x04\0\x0brender-item\x01K\x01k?\x01@\x02\x04view\xcc\0\x05event\xc1\
+\0\x01\0\x04\0\x06handle\x01M\x01@\x01\x05event\xc3\0\x01\0\x04\0\x0don-host-eve\
+nt\x01N\x01@\0\0\xc7\0\x04\0\x0asave-state\x01O\x01ps\x01j\x01s\x01s\x01@\x03\x06\
+methods\x04args\xd0\0\x06caller\xc5\0\0\xd1\0\x04\0\x04call\x01R\x04\0\x17hal:pl\
+ugin/plugin@0.1.0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cp\
+rocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
         };
     };
 }
@@ -28635,8 +28675,8 @@ pub use __export_plugin_impl as __export_plugin_world;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 19746] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x84\x99\x01\x01A\x02\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 19760] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x92\x99\x01\x01A\x02\
 \x01AH\x01B\xa9\x02\x01s\x04\0\x09reference\x03\0\0\x01o\x02sv\x01q\x03\x05token\
 \x01s\0\x04rgba\x01y\0\x05faded\x01\x02\0\x04\0\x05color\x03\0\x03\x01q\x03\x02p\
 x\x01v\0\x08fraction\x01v\0\x04auto\0\0\x04\0\x06length\x03\0\x05\x01m\x05\x05st\
@@ -28840,7 +28880,7 @@ ntion-source\x02\x03\0\0\x0csend-options\x02\x03\0\0\x0fbackground-task\x02\x03\
 \0\x09extension\x02\x03\0\0\x0dextension-ref\x02\x03\0\0\x04axis\x02\x03\0\0\x0a\
 drag-state\x02\x03\0\0\x09drag-card\x02\x03\0\0\x11notification-spec\x02\x03\0\0\
 \x0cnotification\x02\x03\0\0\x10capability-state\x02\x03\0\0\x0cusage-sample\x01\
-B\xf3\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
+B\xf4\x04\x02\x03\x02\x01\x01\x04\0\x0aattachment\x03\0\0\x02\x03\x02\x01\x02\x04\
 \0\x07project\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x0ethread-summary\x03\0\x04\x02\
 \x03\x02\x01\x04\x04\0\x0farchived-thread\x03\0\x06\x02\x03\x02\x01\x05\x04\0\x0b\
 thread-info\x03\0\x08\x02\x03\x02\x01\x06\x04\0\x08item-key\x03\0\x0a\x02\x03\x02\
@@ -29070,18 +29110,18 @@ request\xfc\0\x09on-changes\0\xd2\x02\x04\0\x0chttp-request\x01\xfc\x02\x01k\xff
 @\x03\x06plugin\xf0\0\x05afterw\x05limity\0\x81\x03\x04\0\x09log-lines\x01\x82\x03\
 \x04\0\x0blog-to-disk\x01\xfc\x01\x04\0\x08log-file\x01\x97\x02\x04\0\x0fset-log\
 -to-disk\x01\xb3\x02\x01p\x8a\x01\x01@\x01\x05menus\x83\x03\x01\0\x04\0\x09set-m\
-enus\x01\x84\x03\x01@\0\0\x8c\x01\x04\0\x08app-info\x01\x85\x03\x01p\x92\x01\x01\
-@\x01\x09interests\x86\x03\x01\0\x04\0\x09subscribe\x01\x87\x03\x01@\0\0\x98\x01\
-\x04\0\x0dupdate-status\x01\x88\x03\x01@\0\0\xbf\x01\x04\0\x11check-for-updates\x01\
-\x89\x03\x04\0\x0einstall-update\x01\x89\x03\x01@\x01\x07channels\0\xbf\x01\x04\0\
-\x12set-update-channel\x01\x8a\x03\x03\0\x15hal:plugin/host@0.1.0\x059\x02\x03\0\
-\0\x08manifest\x03\0\x08manifest\x03\0:\x02\x03\0\0\x04node\x03\0\x04node\x03\0<\
-\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0>\x02\x03\0\0\x08ui-event\x03\0\
-\x08ui-event\x03\0@\x02\x03\0\0\x0ahost-event\x03\0\x0ahost-event\x03\0B\x02\x03\
-\0\0\x06caller\x03\0\x06caller\x03\0D\x04\07hal:plugin/plugin-with-all-of-its-ex\
-ports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-all-of-its-exports-removed\x03\0\
-\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.262.0\x10wit-bi\
-ndgen-rust\x060.63.0";
+enus\x01\x84\x03\x01@\0\0\x8c\x01\x04\0\x08app-info\x01\x85\x03\x04\0\x08app-nam\
+e\x01\x97\x02\x01p\x92\x01\x01@\x01\x09interests\x86\x03\x01\0\x04\0\x09subscrib\
+e\x01\x87\x03\x01@\0\0\x98\x01\x04\0\x0dupdate-status\x01\x88\x03\x01@\0\0\xbf\x01\
+\x04\0\x11check-for-updates\x01\x89\x03\x04\0\x0einstall-update\x01\x89\x03\x01@\
+\x01\x07channels\0\xbf\x01\x04\0\x12set-update-channel\x01\x8a\x03\x03\0\x15hal:\
+plugin/host@0.1.0\x059\x02\x03\0\0\x08manifest\x03\0\x08manifest\x03\0:\x02\x03\0\
+\0\x04node\x03\0\x04node\x03\0<\x02\x03\0\0\x09view-info\x03\0\x09view-info\x03\0\
+>\x02\x03\0\0\x08ui-event\x03\0\x08ui-event\x03\0@\x02\x03\0\0\x0ahost-event\x03\
+\0\x0ahost-event\x03\0B\x02\x03\0\0\x06caller\x03\0\x06caller\x03\0D\x04\07hal:p\
+lugin/plugin-with-all-of-its-exports-removed@0.1.0\x04\0\x0b,\x01\0&plugin-with-\
+all-of-its-exports-removed\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwi\
+t-component\x070.262.0\x10wit-bindgen-rust\x060.63.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

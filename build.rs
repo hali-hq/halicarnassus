@@ -6,7 +6,8 @@
 //! to its tag without the "v": that becomes the app's version (`HAL_VERSION`,
 //! otherwise Cargo.toml's) and turns on updates from the GitHub releases of
 //! `HAL_RELEASE_REPO` (default: `GITHUB_REPOSITORY`, else CremboC/halicarnassus;
-//! see `src/updater.rs`).
+//! see `src/updater.rs`). It also names the app (`HAL_APP_NAME`): Halicarnassus
+//! for a release, Halicarnassium for a copy built from source.
 
 use std::process::Command;
 
@@ -39,6 +40,14 @@ fn main() {
     let repo = env("HAL_RELEASE_REPO")
         .or_else(|| env("GITHUB_REPOSITORY"))
         .unwrap_or_else(|| "CremboC/halicarnassus".into());
+    // A copy built from source is Halicarnassium, with its own name, icon,
+    // bundle id and data folder, so it can be installed beside a release
+    // (Halicarnassus) and run at the same time.
+    let name = if release.is_empty() { "Halicarnassium" } else { "Halicarnassus" };
+    println!("cargo:rustc-env=HAL_APP_NAME={name}");
+    let icon = if release.is_empty() { "icon-source.png" } else { "icon.png" };
+    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    println!("cargo:rustc-env=HAL_APP_ICON_PNG={root}/assets/{icon}");
     println!("cargo:rustc-env=HAL_VERSION={version}");
     println!("cargo:rustc-env=HAL_RELEASE_VERSION={release}");
     println!("cargo:rustc-env=HAL_RELEASE_REPO={repo}");
