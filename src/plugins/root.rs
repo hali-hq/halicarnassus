@@ -617,8 +617,8 @@ fn capability_words(capability: &str) -> (String, &'static str) {
         }
         crate::processes::grants::LOCAL_NETWORK => (
             "reach local servers",
-            "Talk to servers on this Mac and your local network (Ollama, a dev server), \
-             but nothing on the internet.",
+            "Talk to servers on this Mac and your local network (Ollama, a dev server). \
+             Those servers may reach further.",
         ),
         other => return (format!("use “{other}”"), "A capability this app doesn't know."),
     };

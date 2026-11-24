@@ -2554,16 +2554,19 @@ interface host {
     webview-download-forget: func(id: u32);
 
     // ---- HTTP to local servers (needs "local-network") --------------------------
-    // Requests to servers on this Mac or the local network: localhost,
-    // loopback, private (10/8, 172.16/12, 192.168/16, fc00::/7) and
-    // link-local (169.254/16, fe80::/10) addresses, by IP or by any name
-    // that resolves to one (`*.local`, a LAN name). A name is checked by the
-    // addresses it resolves to, and only those are connected to, so DNS
-    // can't point a "local" name elsewhere; redirects are checked the same
-    // way. Anything else fails with an error saying so. HTTPS trusts what
-    // macOS trusts (its keychain, company CAs). Requests belong to your
-    // plugin id: they carry on across hot reloads and crashes, but not
-    // across the app restarting (their handles then read `none`).
+    // Requests to servers on this Mac or the local network: loopback,
+    // private (10/8, 172.16/12, 192.168/16, fc00::/7) and link-local
+    // (169.254/16, fe80::/10) addresses. A host is one of those addresses,
+    // `localhost` (or `*.localhost`), or a name whose lookup stays on the
+    // local network: a single label (`nas`), `*.local`, `*.lan`,
+    // `*.home.arpa` or `*.internal`, resolving to such an address (only
+    // those are connected to). Any other name is refused without being
+    // looked up, as a lookup could reach the internet; redirects are checked
+    // the same way. Refusals are an error saying so. The servers themselves
+    // may reach further (a proxy, a relay). HTTPS trusts what macOS trusts
+    // (its keychain, company CAs). Requests belong to your plugin id: they
+    // carry on across hot reloads and crashes, but not across the app
+    // restarting (their handles then read `none`).
 
     /// A request for `http-request`.
     record http-spec {
@@ -2578,6 +2581,8 @@ interface host {
         /// Give up after this many milliseconds in all, connecting and
         /// reading included. None: no limit (a stream can run as long as it
         /// likes; it still fails if nothing answers the connect within 10 s).
+        /// Looking a name up isn't cut short: a `*.local` name nobody has
+        /// can take about 5 s to fail.
         timeout-ms: option<u32>,
     }
 
@@ -2733,6 +2738,50 @@ interface host {
 
     /// Which build of the app this is, for an About card.
     app-info: func() -> app-details;
+
+    // ---- Updates ---------------------------------------------------------------
+
+    /// A release of the app on GitHub (see `app-updates`).
+    record app-release {
+        /// Its version, e.g. "0.2.0".
+        version: string,
+        /// Its release notes (Markdown), and their page.
+        notes: string,
+        notes-url: string,
+        /// When it was published, e.g. "2026-11-24T10:00:00Z".
+        published: string,
+    }
+
+    /// Whether this copy updates itself, and how far it got.
+    record app-updates {
+        /// Only release builds update themselves. A copy built from a source
+        /// tree is updated by rebuilding it (`source-tree` in `app-info`).
+        supported: bool,
+        /// Which releases it follows: "production" (the latest release) or
+        /// "off" (it doesn't look). More may come.
+        channel: string,
+        /// "idle", "checking", "downloading", or "installed" (the newer
+        /// release is in place; it runs once the app restarts, which it does
+        /// by itself). More may come.
+        phase: string,
+        /// The latest release, when it's newer than this copy.
+        newer: option<app-release>,
+        /// When it last asked (unix milliseconds).
+        checked: option<u64>,
+        /// Why the last check or install failed.
+        error: option<string>,
+    }
+
+    /// The updater's state. Your views are drawn again when it changes.
+    update-status: func() -> app-updates;
+    /// Look for a newer release now. Built-ins only.
+    check-for-updates: func() -> result<_, string>;
+    /// Download the newer release, put it in place of this copy and restart
+    /// in place (conversations keep running); once it's in place, restart.
+    /// Built-ins only.
+    install-update: func() -> result<_, string>;
+    /// Follow `channel` ("production" or "off"). Built-ins only.
+    set-update-channel: func(channel: string) -> result<_, string>;
 }
 
 world plugin {

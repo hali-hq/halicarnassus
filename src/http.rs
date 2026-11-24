@@ -10,10 +10,18 @@
 //! - Each request runs on its own thread with its own `ureq` agent: blocking
 //!   I/O, nothing on the main thread. Cancelling shuts the agent down, which
 //!   interrupts a read in flight.
-//! - [`LocalOnly`] is the agent's resolver. It resolves the host and keeps
-//!   only local addresses, so those are all the agent can connect to: DNS
-//!   can't point a "local" name elsewhere, and a redirect to a remote host
-//!   fails the same way. The agent uses no proxy, which would get around it.
+//! - [`LocalOnly`] is the agent's resolver, so it sees every host, redirects
+//!   included. It decides by the name first ([`classify`]): IP literals,
+//!   `localhost`, and local-only names (`*.local`, `*.lan`, single labels…)
+//!   go on; anything else is refused without a lookup. A lookup of a public
+//!   name would reach whoever runs its DNS, and its answer (or none) would
+//!   come back to the plugin: a channel to the internet. The addresses a name
+//!   resolves to are checked too ([`is_local`]), and only those are connected
+//!   to. The agent uses no proxy, which would get around it.
+//! - A plugin has at most [`MAX_RUNNING`] worker threads alive, cancelled and
+//!   forgotten ones included until they've stopped: cancelling can't
+//!   interrupt a lookup, so counting requests instead would let a plugin
+//!   start threads without end.
 //! - The body goes into a ring buffer (the last [`BUFFER`] bytes) addressed
 //!   by absolute offsets, as process output does.
 //! - A request "pokes" the pump [`init`] starts at most once until the pump
@@ -24,12 +32,12 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{ErrorKind, Read as _},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use futures::{StreamExt as _, channel::mpsc};
@@ -40,7 +48,7 @@ use ureq::{
     http::{self, Uri},
     tls::{RootCerts, TlsConfig},
     unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        resolver::{ResolvedSocketAddrs, Resolver},
         transport::{DefaultConnector, NextTimeout},
     },
 };
@@ -59,7 +67,7 @@ use crate::{
 /// The capability plugins need: HTTP to local servers.
 pub const CAPABILITY: &str = "local-network";
 
-/// Requests one plugin can have running at once.
+/// Worker threads one plugin can have alive at once.
 const MAX_RUNNING: usize = 8;
 
 /// Finished requests kept per plugin until it forgets them; past this the
@@ -69,9 +77,14 @@ const MAX_KEPT: usize = 32;
 /// Body bytes kept per request (the newest).
 const BUFFER: usize = 4 << 20;
 
-/// How long connecting may take, TLS included. Local servers answer at once
-/// or not at all.
+/// How long connecting (TLS included) may take. Local servers answer at
+/// once or not at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Name suffixes that stay on this Mac or the local network: mDNS (`.local`)
+/// and the special-use and home-router domains. A lookup of one doesn't reach
+/// a server on the internet that its owner could watch.
+const LOCAL_SUFFIXES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
 
 /// About one frame: the most often a request's `on-change` is delivered.
 const FRAME: Duration = Duration::from_millis(16);
@@ -85,12 +98,31 @@ pub type Key = (String, u32);
 /// Tells the pump a request changed.
 type Notify = Arc<dyn Fn(&Key) + Send + Sync>;
 
+/// Looks a name up (the system's resolver; a stand-in in tests).
+type Lookup = Arc<
+    dyn Fn(&Uri, &Config, NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> + Send + Sync,
+>;
+
 /// Every plugin's requests.
 pub struct Registry {
     requests: Mutex<HashMap<Key, Arc<Request>>>,
-    /// The last handle handed out (handles start at 1).
+    /// Worker threads alive per plugin (see [`Live`]).
+    live: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    /// The last handle handed out. Seeded per launch, so a handle a plugin
+    /// kept across a restart in place doesn't name a new request.
     last: AtomicU32,
     notify: Notify,
+    lookup: Lookup,
+}
+
+/// One worker thread counted in its plugin's [`Registry::live`] while it's
+/// alive, panics included.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Request {
@@ -143,8 +175,9 @@ impl Request {
     }
 
     fn cancel(&self) {
+        // Ended first: a worker that sees the flag can't end it as a success.
+        self.finish(Some(CANCELLED.to_owned()));
         self.cancelled.store(true, Ordering::SeqCst);
-        self.finish(Some("Cancelled.".to_owned()));
         // Interrupts a connect or read in flight. Taken under the lock the
         // worker stores it under: either it's here to shut down, or the
         // worker stores it after this and then sees `cancelled`.
@@ -155,9 +188,31 @@ impl Request {
     }
 }
 
+/// How a cancelled request ends.
+const CANCELLED: &str = "Cancelled.";
+
+/// A number unlikely to repeat across launches: the time's low 32 bits of
+/// nanoseconds.
+fn seed() -> u32 {
+    let nanos =
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    u32::try_from(nanos % (1 << 32)).unwrap_or(0)
+}
+
 impl Registry {
     pub fn new(notify: Notify) -> Self {
-        Registry { requests: Mutex::default(), last: AtomicU32::new(0), notify }
+        let lookup: Lookup = Arc::new(|uri: &Uri, _: &Config, _: NextTimeout| system_lookup(uri));
+        Registry::with(notify, lookup, seed())
+    }
+
+    fn with(notify: Notify, lookup: Lookup, seed: u32) -> Self {
+        Registry {
+            requests: Mutex::default(),
+            live: Mutex::default(),
+            last: AtomicU32::new(seed),
+            notify,
+            lookup,
+        }
     }
 
     fn get(&self, plugin: &str, handle: u32) -> Option<Arc<Request>> {
@@ -168,25 +223,26 @@ impl Registry {
     pub fn start(&self, plugin: &str, spec: HttpSpec, on_change: String) -> Result<u32, String> {
         let request = build(spec.method, &spec.url, spec.headers, spec.body)?;
         let timeout = spec.timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        let live = {
+            let mut live = lock(&self.live);
+            let count = live.entry(plugin.to_owned()).or_default();
+            if count.load(Ordering::SeqCst) >= MAX_RUNNING {
+                return Err(format!(
+                    "You have {MAX_RUNNING} requests running already (cancelled ones count \
+                     until they've stopped): wait for one to end."
+                ));
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            Live(count.clone())
+        };
         let req = {
             let mut requests = lock(&self.requests);
             let mut finished: Vec<(Instant, u32)> = Vec::new();
-            let mut running = 0;
             for ((owner, handle), req) in requests.iter() {
-                if owner != plugin {
-                    continue;
-                }
                 let ended = lock(&req.state).finished;
-                match ended {
-                    Some(at) => finished.push((at, *handle)),
-                    None => running += 1,
+                if let (true, Some(at)) = (owner == plugin, ended) {
+                    finished.push((at, *handle));
                 }
-            }
-            if running >= MAX_RUNNING {
-                return Err(format!(
-                    "You have {MAX_RUNNING} requests running already: wait for one to end, or \
-                     cancel one."
-                ));
             }
             // Room for one more finished request: drop the oldest.
             finished.sort_unstable();
@@ -215,10 +271,13 @@ impl Registry {
             req
         };
         let worker = req.clone();
+        let lookup = self.lookup.clone();
+        // A failed spawn drops the closure, and `live` with it.
         let spawned = std::thread::Builder::new()
             .name(format!("http {}#{}", req.key.0, req.key.1))
             .spawn(move || {
-                let result = run(&worker, request, timeout);
+                let _live = live;
+                let result = run(&worker, request, timeout, lookup);
                 worker.finish(result.err());
                 // Its connection is closed; the plugin may keep the request a while.
                 drop(lock(&worker.agent).take());
@@ -330,13 +389,15 @@ fn run(
     req: &Request,
     request: http::Request<Vec<u8>>,
     timeout: Option<Duration>,
+    lookup: Lookup,
 ) -> Result<(), String> {
     let uri = request.uri().clone();
     let refused = Arc::new(Mutex::new(None));
-    let agent = agent(timeout, LocalOnly { refused: refused.clone() });
+    let resolver = LocalOnly { plugin: req.key.0.clone(), refused: refused.clone(), lookup };
+    let agent = agent(timeout, resolver);
     *lock(&req.agent) = Some(agent.clone());
     if req.cancelled.load(Ordering::SeqCst) {
-        return Ok(());
+        return Err(CANCELLED.to_owned());
     }
     // Cancelling interrupts the I/O with an error, which `finish` ignores:
     // the request has ended as cancelled already.
@@ -371,7 +432,7 @@ fn run(
             Ok(0) => return Ok(()),
             Ok(n) => {
                 if req.cancelled.load(Ordering::SeqCst) {
-                    return Ok(());
+                    return Err(CANCELLED.to_owned());
                 }
                 req.update(|state| state.body.push(&buf[..n]));
             }
@@ -427,12 +488,66 @@ fn describe(
     }
 }
 
-/// The agent's resolver: only addresses on this Mac or the local network
-/// (see [`is_local`]). A name that resolves to nothing local is refused, and
-/// why is left in `refused` for [`describe`].
-#[derive(Debug)]
+/// The agent's resolver: only addresses on this Mac or the local network,
+/// and only names that can't reach the internet to be looked up (see the
+/// module docs). Why it refused is left in `refused` for [`describe`].
 struct LocalOnly {
+    plugin: String,
     refused: Arc<Mutex<Option<String>>>,
+    lookup: Lookup,
+}
+
+impl std::fmt::Debug for LocalOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalOnly").field("plugin", &self.plugin).finish_non_exhaustive()
+    }
+}
+
+/// What [`LocalOnly`] does with a host, by its name alone.
+#[derive(Debug, PartialEq)]
+enum HostKind {
+    /// An IP address: checked with [`is_local`].
+    Ip(IpAddr),
+    /// `localhost` or `*.localhost`: loopback, without a lookup.
+    Loopback,
+    /// A name whose lookup stays on the local network: look it up, then
+    /// check the addresses.
+    Local,
+    /// Anything else: refused without a lookup.
+    Public,
+}
+
+/// How [`LocalOnly`] treats `host` (as `Uri::host` gives it: IPv6 in
+/// brackets).
+fn classify(host: &str) -> HostKind {
+    if let Some(bracketed) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        // Only an IPv6 address belongs in brackets (a zone id or an IPvFuture
+        // literal isn't one we can check).
+        return bracketed.parse::<IpAddr>().map_or(HostKind::Public, HostKind::Ip);
+    }
+    let bare = host;
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return HostKind::Ip(ip);
+    }
+    let name = bare.strip_suffix('.').unwrap_or(bare).to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        HostKind::Loopback
+    } else if !name.is_empty()
+        && (!name.contains('.') || LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s)))
+    {
+        HostKind::Local
+    } else {
+        HostKind::Public
+    }
+}
+
+impl LocalOnly {
+    fn refuse(&self, host: &str) -> ureq::Error {
+        *lock(&self.refused) = Some(format!(
+            "{host} isn't on this Mac or the local network. Plugins can only reach local servers."
+        ));
+        ureq::Error::HostNotFound
+    }
 }
 
 impl Resolver for LocalOnly {
@@ -442,27 +557,57 @@ impl Resolver for LocalOnly {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let found = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let host = uri.host().unwrap_or_default();
+        let port =
+            uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
         let mut local = self.empty();
-        for addr in found.iter().filter(|a| is_local(a.ip())) {
-            local.push(*addr);
-        }
-        if local.is_empty() {
-            let host = uri.host().unwrap_or_default();
-            let addrs: Vec<String> = found.iter().map(|a| a.ip().to_string()).collect();
-            let at = if addrs.iter().any(|a| a == host) {
-                String::new()
-            } else {
-                format!(" ({})", addrs.join(", "))
-            };
-            *lock(&self.refused) = Some(format!(
-                "{host}{at} isn't on this Mac or the local network. Plugins can only reach \
-                 local servers."
-            ));
-            return Err(ureq::Error::HostNotFound);
+        match classify(host) {
+            HostKind::Ip(ip) if is_local(ip) => local.push(SocketAddr::new(ip, port)),
+            HostKind::Ip(_) | HostKind::Public => return Err(self.refuse(host)),
+            HostKind::Loopback => {
+                local.push(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port));
+                local.push(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port));
+            }
+            HostKind::Local => {
+                let found = (self.lookup)(uri, config, timeout)?;
+                for addr in found.iter().filter(|a| is_local(a.ip())) {
+                    local.push(*addr);
+                }
+                if local.is_empty() {
+                    // Not for the plugin: the addresses are what a lookup
+                    // told whoever answered it.
+                    let addrs: Vec<String> = found.iter().map(|a| a.ip().to_string()).collect();
+                    let plugin = &self.plugin;
+                    plugin_log!(
+                        plugin,
+                        "[http] {host} resolves to {}: not local",
+                        addrs.join(", ")
+                    );
+                    return Err(self.refuse(host));
+                }
+            }
         }
         Ok(local)
     }
+}
+
+/// Look `uri`'s host up with the system's resolver, on this thread. Not
+/// ureq's resolver: with a timeout it looks up on a thread of its own and
+/// stops waiting, leaving that thread running outside the plugin's
+/// [`Live`] count. Here the worker waits, so it counts until the lookup
+/// returns (getaddrinfo's own timeout bounds it); a cancel ends the request
+/// for the plugin at once anyway.
+fn system_lookup(uri: &Uri) -> Result<ResolvedSocketAddrs, ureq::Error> {
+    let host = uri.host().unwrap_or_default();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    for addr in (host, port).to_socket_addrs()? {
+        if addrs.try_push(addr).is_err() {
+            break;
+        }
+    }
+    if addrs.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(addrs) }
 }
 
 /// Whether `ip` is on this Mac or the local network: loopback, private
@@ -551,15 +696,93 @@ mod tests {
         thread,
     };
 
+    use ureq::unversioned::resolver::ArrayVec;
+
     use super::*;
 
     const PLUGIN: &str = "test.http";
 
-    /// A registry whose pokes go to the returned channel.
+    /// A registry whose pokes go to the returned channel, and whose lookups
+    /// fail and are counted in [`LOOKUPS`]: no test reaches real DNS.
     fn registry() -> (Registry, std_mpsc::Receiver<Key>) {
+        registry_with(
+            Arc::new(|_: &Uri, _: &Config, _: NextTimeout| {
+                LOOKUPS.fetch_add(1, Ordering::SeqCst);
+                Err(ureq::Error::HostNotFound)
+            }),
+            0,
+        )
+    }
+
+    /// Lookups by [`registry`]'s registries, in every test.
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+    fn registry_with(lookup: Lookup, seed: u32) -> (Registry, std_mpsc::Receiver<Key>) {
         let (tx, rx) = std_mpsc::channel();
         let tx = Mutex::new(tx);
-        (Registry::new(Arc::new(move |key: &Key| drop(lock(&tx).send(key.clone())))), rx)
+        let notify: Notify = Arc::new(move |key: &Key| drop(lock(&tx).send(key.clone())));
+        (Registry::with(notify, lookup, seed), rx)
+    }
+
+    /// A lookup that waits until [`Gate::open`], counting the lookups that
+    /// have started, then answers `answer`.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        changed: std::sync::Condvar,
+        entered: AtomicUsize,
+    }
+
+    impl Gate {
+        fn lookup(self: &Arc<Self>, answer: Option<SocketAddr>) -> Lookup {
+            let gate = self.clone();
+            Arc::new(move |_: &Uri, _: &Config, _: NextTimeout| {
+                gate.entered.fetch_add(1, Ordering::SeqCst);
+                let mut open = lock(&gate.open);
+                while !*open {
+                    open = gate.changed.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+                let mut addrs = ArrayVec::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                match answer {
+                    Some(addr) => {
+                        addrs.push(addr);
+                        Ok(addrs)
+                    }
+                    None => Err(ureq::Error::HostNotFound),
+                }
+            })
+        }
+
+        fn open(&self) {
+            *lock(&self.open) = true;
+            self.changed.notify_all();
+        }
+
+        fn wait_entered(&self, n: usize) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.entered.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < deadline, "only {:?} lookups started", self.entered);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    fn live(reg: &Registry, plugin: &str) -> usize {
+        lock(&reg.live).get(plugin).map_or(0, |n| n.load(Ordering::SeqCst))
+    }
+
+    fn wait_idle(reg: &Registry, plugin: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live(reg, plugin) > 0 {
+            assert!(Instant::now() < deadline, "{} workers still alive", live(reg, plugin));
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn refusal(host: &str) -> String {
+        format!(
+            "{host} isn't on this Mac or the local network. Plugins can only reach local servers."
+        )
     }
 
     fn spec(method: &str, url: &str) -> HttpSpec {
@@ -814,6 +1037,175 @@ mod tests {
         start(&reg);
         assert!(reg.info(PLUGIN, first).is_none());
         assert_eq!(lock(&reg.requests).len(), MAX_KEPT);
+    }
+
+    #[test]
+    fn hosts_by_name() {
+        let local = ["box", "Ollama.LOCAL.", "router.lan", "nas.home.arpa", "svc.internal"];
+        for host in local {
+            assert_eq!(classify(host), HostKind::Local, "{host}");
+        }
+        for host in ["localhost", "localhost.", "api.LocalHost"] {
+            assert_eq!(classify(host), HostKind::Loopback, "{host}");
+        }
+        let public =
+            ["example.com", "x.local.example.com", "evil.lan.example", "127.1.example.com", "."];
+        for host in public {
+            assert_eq!(classify(host), HostKind::Public, "{host}");
+        }
+        assert_eq!(classify("[::1]"), HostKind::Ip(Ipv6Addr::LOCALHOST.into()));
+        for host in ["[fe80::1%25en0]", "[v1.x.lan]", "[box]"] {
+            assert_eq!(classify(host), HostKind::Public, "{host}");
+        }
+        assert_eq!(classify("8.8.8.8"), HostKind::Ip([8, 8, 8, 8].into()));
+    }
+
+    #[test]
+    fn public_names_are_refused_without_a_lookup() {
+        let (reg, _pokes) = registry();
+        let before = LOOKUPS.load(Ordering::SeqCst);
+        for host in ["c2VjcmV0.attacker.example", "example.com", "ollama.local.example.com"] {
+            let handle = reg.start(PLUGIN, spec("GET", &format!("http://{host}/")), "x".into());
+            let info = wait_for(&reg, handle.unwrap(), |i| i.done);
+            assert_eq!(info.error, Some(refusal(host)));
+        }
+        // Other tests run alongside, but none of theirs reach the lookup either.
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn local_names_are_looked_up_and_their_addresses_checked() {
+        let gate = Arc::new(Gate::default());
+        gate.open();
+        let (reg, _pokes) =
+            registry_with(gate.lookup(Some(SocketAddr::from(([1, 1, 1, 1], 80)))), 1);
+        let handle = reg.start(PLUGIN, spec("GET", "http://nas.lan/"), "x".into()).unwrap();
+        let info = wait_for(&reg, handle, |i| i.done);
+        // The address the lookup found isn't told to the plugin.
+        assert_eq!(info.error, Some(refusal("nas.lan")));
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 1);
+
+        let (url, server) = serve(|mut stream, _| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+        let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+        let (reg, _pokes) = registry_with(gate.lookup(Some(addr)), 1);
+        let local = spec("GET", &format!("http://box:{}/", addr.port()));
+        let handle = reg.start(PLUGIN, local, "x".into()).unwrap();
+        let info = wait_for(&reg, handle, |i| i.done);
+        assert_eq!((info.status, info.error), (Some(200), None));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn localhost_is_loopback() {
+        let (url, server) = serve(|mut stream, _| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+        let (reg, _pokes) = registry();
+        let url = url.replace("127.0.0.1", "localhost");
+        let handle = reg.start(PLUGIN, spec("GET", &url), "x".into()).unwrap();
+        let info = wait_for(&reg, handle, |i| i.done);
+        assert_eq!((info.status, info.error), (Some(200), None));
+        assert_eq!(body(&reg, handle), "ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn redirects_off_the_local_network_are_refused() {
+        for target in ["http://attacker.example/x", "http://1.1.1.1/x"] {
+            let location = target.to_owned();
+            let (url, server) = serve(move |mut stream, _| {
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let (reg, _pokes) = registry();
+            let handle = reg.start(PLUGIN, spec("GET", &url), "x".into()).unwrap();
+            let info = wait_for(&reg, handle, |i| i.done);
+            let host = target.trim_start_matches("http://").trim_end_matches("/x");
+            assert_eq!(info.error, Some(refusal(host)));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_while_connecting_ends_it_at_once() {
+        let gate = Arc::new(Gate::default());
+        let (reg, _pokes) = registry_with(gate.lookup(None), 1);
+        let handle = reg.start(PLUGIN, spec("GET", "http://slow.lan/"), "x".into()).unwrap();
+        gate.wait_entered(1);
+        reg.cancel(PLUGIN, handle);
+        let info = reg.info(PLUGIN, handle).unwrap();
+        assert_eq!((info.done, info.error.as_deref()), (true, Some(CANCELLED)));
+        assert_eq!(live(&reg, PLUGIN), 1, "the worker is still in the lookup");
+        gate.open();
+        wait_idle(&reg, PLUGIN);
+        let info = reg.info(PLUGIN, handle).unwrap();
+        assert_eq!((info.status, info.error.as_deref()), (None, Some(CANCELLED)));
+    }
+
+    #[test]
+    fn forgotten_workers_count_until_they_stop() {
+        let gate = Arc::new(Gate::default());
+        let (reg, _pokes) = registry_with(gate.lookup(None), 1);
+        let start = |reg: &Registry| reg.start(PLUGIN, spec("GET", "http://hole.lan/"), "x".into());
+        // Each forgotten while its lookup runs, which cancelling can't stop.
+        for n in 1..=MAX_RUNNING {
+            let handle = start(&reg).unwrap();
+            gate.wait_entered(n);
+            reg.forget(PLUGIN, handle);
+        }
+        assert!(lock(&reg.requests).is_empty());
+        let refused = start(&reg).unwrap_err();
+        assert!(refused.contains("requests running already"), "{refused}");
+        gate.open();
+        wait_idle(&reg, PLUGIN);
+        start(&reg).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_during_a_lookup_counts_until_the_lookup_returns() {
+        let gate = Arc::new(Gate::default());
+        let (reg, _pokes) = registry_with(gate.lookup(None), 1);
+        let mut quick = spec("GET", "http://slow.lan/");
+        quick.timeout_ms = Some(1);
+        reg.start(PLUGIN, quick, "x".into()).unwrap();
+        gate.wait_entered(1);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(live(&reg, PLUGIN), 1, "the lookup's thread is the worker, still counted");
+        gate.open();
+        wait_idle(&reg, PLUGIN);
+    }
+
+    #[test]
+    fn the_system_lookup_answers_on_the_calling_thread() {
+        // Literals need no DNS: this checks the port and the brackets.
+        let v4 = system_lookup(&"http://127.0.0.1:8080/".parse().unwrap()).unwrap();
+        assert_eq!(*v4, [SocketAddr::from(([127, 0, 0, 1], 8080))]);
+        let v6 = system_lookup(&"https://[::1]/".parse().unwrap()).unwrap();
+        assert_eq!(*v6, [SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 443)]);
+    }
+
+    #[test]
+    fn handles_skip_zero_and_ones_in_use() {
+        let (reg, _pokes) = registry_with(registry().0.lookup, u32::MAX - 1);
+        let refused = |reg: &Registry| {
+            let handle = reg.start(PLUGIN, spec("GET", "http://1.1.1.1/"), "x".into()).unwrap();
+            wait_for(reg, handle, |i| i.done);
+            handle
+        };
+        assert_eq!(refused(&reg), u32::MAX);
+        assert_eq!(refused(&reg), 1);
+        // Seeded so the next would be one in use.
+        reg.last.store(0, Ordering::SeqCst);
+        assert_eq!(refused(&reg), 2);
+        // Seeds differ between launches.
+        assert_ne!(seed(), {
+            thread::sleep(Duration::from_millis(1));
+            seed()
+        });
     }
 
     #[test]

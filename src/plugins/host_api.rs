@@ -1349,6 +1349,38 @@ impl Host for HostState {
         }
         crate::instance::details(self.app())
     }
+    fn update_status(&mut self) -> h::AppUpdates {
+        let status = crate::updater::status(self.app());
+        h::AppUpdates {
+            supported: status.supported,
+            channel: crate::updater::channel_name(status.channel).to_owned(),
+            phase: crate::updater::phase_name(status.phase).to_owned(),
+            newer: status.newer.map(|r| h::AppRelease {
+                version: r.version,
+                notes: r.notes,
+                notes_url: r.notes_url,
+                published: r.published,
+            }),
+            checked: status.checked,
+            error: status.error,
+        }
+    }
+    fn check_for_updates(&mut self) -> Result<(), String> {
+        self.builtin_only("check for updates")?;
+        self.effects.push(Effect::Update(crate::updater::Request::Check));
+        Ok(())
+    }
+    fn install_update(&mut self) -> Result<(), String> {
+        self.builtin_only("install an update")?;
+        self.effects.push(Effect::Update(crate::updater::Request::Install));
+        Ok(())
+    }
+    fn set_update_channel(&mut self, channel: String) -> Result<(), String> {
+        self.builtin_only("change the update channel")?;
+        let channel = crate::updater::parse_channel(&channel)?;
+        self.effects.push(Effect::Update(crate::updater::Request::Channel(channel)));
+        Ok(())
+    }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.

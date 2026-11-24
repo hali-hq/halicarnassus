@@ -1,0 +1,99 @@
+name: Release
+
+# A vX.Y.Z tag builds Halicarnassus.app for that version (scripts/bundle.sh,
+# with HAL_RELEASE_VERSION set, which turns on its updater: src/updater.rs),
+# signs it ad hoc, zips it as Halicarnassus-macos-arm64.zip and publishes the
+# "Next release" draft (release-notes.yml) as the tag's release, with the zip
+# attached. Installed release builds offer it as an update.
+#
+# A manual run only builds, as the run's artifact: a plain build, like one
+# from source, that doesn't update itself.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  ZIP: Halicarnassus-macos-arm64.zip # the name src/updater.rs looks for
+
+jobs:
+  build:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the notes need the previous tag
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Tag $GITHUB_REF_NAME isn't vX.Y.Z."
+              exit 1
+            fi
+            echo "HAL_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            plugins -> plugins/target
+
+      - name: Build the app
+        run: scripts/bundle.sh
+
+      - name: Sign and zip
+        run: |
+          app=target/release/Halicarnassus.app
+          # Ad hoc: no Apple account. The app's own updater downloads without
+          # quarantine, so Gatekeeper doesn't ask; a first download from the
+          # browser needs right-click → Open.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir -p build
+          # `ditto` keeps modification times: the prebuilt plugins must stay
+          # newer than their sources, or the app takes them for out of date.
+          ditto -c -k --keepParent "$app" "build/$ZIP"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Halicarnassus-${{ env.HAL_RELEASE_VERSION || github.sha }}
+          path: build/${{ env.ZIP }}
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Publish the "Next release" draft as this tag's release, its summary
+          # kept and its changes worked out up to the tag.
+          tag=$GITHUB_REF_NAME
+          id=$(scripts/release-notes.sh draft-id)
+          : > /tmp/summary.md
+          if [ -n "$id" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/$id" -q .body | scripts/release-notes.sh summary > /tmp/summary.md
+          fi
+          scripts/release-notes.sh body "$tag" /tmp/summary.md > /tmp/body.md
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f tag_name="$tag" \
+              -f name="Halicarnassus $tag" -F "body=@/tmp/body.md" >/dev/null
+          else
+            gh release create "$tag" --title "Halicarnassus $tag" --notes-file /tmp/body.md --draft
+          fi
+          gh release upload "$tag" "build/$ZIP" --clobber
+          gh release edit "$tag" --draft=false --latest
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

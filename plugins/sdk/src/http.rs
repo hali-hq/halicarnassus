@@ -4,9 +4,12 @@
 //! Needs the `"local-network"` capability: add `.capability("local-network")`
 //! to your manifest. The user is asked once whether your plugin may reach
 //! local servers (built-ins and your copies of them aren't asked). Only local
-//! hosts can be reached for now: `localhost`, loopback, private and
-//! link-local addresses, and names (`*.local`, a LAN name) that resolve to
-//! them. Anything else fails with an error saying so.
+//! hosts can be reached for now: loopback, private and link-local addresses,
+//! `localhost`, and names whose lookup stays on the local network (a single
+//! label like `nas`, `*.local`, `*.lan`, `*.home.arpa`, `*.internal`) that
+//! resolve to such an address. Any other name is refused without being
+//! looked up, so an intranet name like `ollama.corp.example.com` doesn't
+//! work: use its address. Refusals are the request's error.
 //!
 //! Requests run in the host, off the main thread, and belong to your plugin
 //! id: they carry on across hot reloads and crashes. Whenever something
@@ -122,8 +125,9 @@ impl Request {
 }
 
 /// A request you started, and how far you've read its body. Keep it in your
-/// plugin state; across a hot reload, keep [`Response::handle`] and
-/// [`Response::offset`] and carry on with [`Response::from_handle`].
+/// plugin state; across a hot reload, keep [`Response::handle`] and where to
+/// carry on (`offset - pending()`, see [`Response::pending`]) and carry on
+/// with [`Response::from_handle`].
 #[derive(Clone, Debug, Default)]
 pub struct Response {
     /// The host's handle for it.
@@ -169,11 +173,15 @@ impl Response {
     /// New body bytes as text. A multi-byte character split across reads is
     /// held back until the rest arrives; invalid bytes become U+FFFD.
     pub fn read_string(&mut self) -> String {
-        let mut bytes = std::mem::take(&mut self.partial);
-        bytes.extend(self.read());
-        let keep = crate::process::incomplete_tail(&bytes);
-        self.partial = bytes.split_off(bytes.len() - keep);
-        String::from_utf8_lossy(&bytes).into_owned()
+        let new = self.read();
+        text(&mut self.partial, &new)
+    }
+
+    /// Bytes [`Response::read_string`] has read but held back (the start of
+    /// a character not complete yet). To carry on after a reload, keep
+    /// `offset - pending()`, not `offset`, or they're lost.
+    pub fn pending(&self) -> usize {
+        self.partial.len()
     }
 
     /// Stop it if it's running: it ends with the error "Cancelled".
@@ -185,6 +193,16 @@ impl Response {
     pub fn forget(&self) {
         host::http_forget(self.handle)
     }
+}
+
+/// `held` and `new` as text, holding back an incomplete character at the
+/// end in `held`.
+fn text(held: &mut Vec<u8>, new: &[u8]) -> String {
+    let mut bytes = std::mem::take(held);
+    bytes.extend_from_slice(new);
+    let keep = crate::process::incomplete_tail(&bytes);
+    *held = bytes.split_off(bytes.len() - keep);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A line-delimited stream (NDJSON: one JSON value per line) split into
@@ -202,17 +220,17 @@ impl Lines {
     /// The lines finished in `bytes` (and before), without their `\n` or
     /// `\r\n`, empty ones included. Invalid UTF-8 becomes U+FFFD.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.partial.extend_from_slice(bytes);
-        let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') else {
+        // Only the new bytes can hold a newline: what's held back has none.
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            self.partial.extend_from_slice(bytes);
             if self.partial.len() > MAX_LINE {
                 self.partial.clear();
             }
             return Vec::new();
         };
-        let rest = self.partial.split_off(end + 1);
-        let done = std::mem::replace(&mut self.partial, rest);
-        done[..end]
-            .split(|&b| b == b'\n')
+        let mut done = std::mem::replace(&mut self.partial, bytes[end + 1..].to_vec());
+        done.extend_from_slice(&bytes[..end]);
+        done.split(|&b| b == b'\n')
             .map(|line| {
                 String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned()
             })
@@ -365,6 +383,34 @@ mod tests {
             ]
         );
         assert!(events[2].is_done());
+    }
+
+    #[test]
+    fn lines_split_mid_crlf_and_mid_character() {
+        let mut lines = Lines::default();
+        assert!(lines.feed(b"a\r").is_empty());
+        assert_eq!(lines.feed(b"\nb\r\n"), ["a", "b"]);
+        let word = "caf\u{e9}\n".as_bytes();
+        assert!(lines.feed(&word[..4]).is_empty());
+        assert_eq!(lines.feed(&word[4..]), ["caf\u{e9}"]);
+        assert_eq!(lines.pending(), 0);
+    }
+
+    #[test]
+    fn sse_comment_between_data_lines() {
+        let mut sse = Sse::default();
+        let events = sse.feed(b"data: a\n: ping\ndata: b\r\n\r\n");
+        assert_eq!(events, [SseEvent { event: String::new(), data: "a\nb".into() }]);
+    }
+
+    #[test]
+    fn text_holds_back_a_split_character() {
+        let mut held = Vec::new();
+        let euro = "\u{20ac}".as_bytes();
+        assert_eq!(text(&mut held, &[b'x', euro[0], euro[1]]), "x");
+        assert_eq!(held.len(), 2);
+        assert_eq!(text(&mut held, &euro[2..]), "\u{20ac}");
+        assert!(held.is_empty());
     }
 
     #[test]

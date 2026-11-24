@@ -28,6 +28,7 @@ mod store;
 mod textfiles;
 mod thread;
 mod ui;
+mod updater;
 mod usage;
 
 use std::path::PathBuf;
@@ -126,6 +127,7 @@ fn main() {
             cx.activate(true);
         }
         dev::install(window, cx);
+        updater::start(cx);
     });
 }
 

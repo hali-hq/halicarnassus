@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795538728,
+  "description": "A failed lookup of a local name (a .lan name nobody has) reaches the plugin as ureq's io error, so the message is the catch-all \"<server>: io: failed to lookup address information…\". Map the io error from `system_lookup` (src/http.rs) to `ureq::Error::HostNotFound` so it reads \"Couldn't find <host>: no such host.\" From T-sxyl's third review (consider).",
+  "id": "T-ppai",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "HTTP for plugins: say 'no such host' when a local name doesn't resolve",
+  "updated": 1795538728
+}
