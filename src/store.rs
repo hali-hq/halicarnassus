@@ -5,10 +5,17 @@
 //!   threads/<id>.json     one file per thread (metadata + transcript)
 //!   attachments/<uuid>.*  images attached to messages
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::{
     agent::{ContextUsage, PermissionMode},
@@ -38,7 +45,8 @@ pub struct Index {
     pub projects: Vec<ProjectEntry>,
     pub active_thread: Option<String>,
     /// Permission mode last picked by the user; new threads start in it.
-    #[serde(default)]
+    /// One this build doesn't know (a newer build's) reads as `None`.
+    #[serde(default, deserialize_with = "lenient")]
     pub last_mode: Option<PermissionMode>,
     /// Archived threads, most recently archived first. Their files stay in
     /// `threads/`; they're only out of the projects' lists.
@@ -184,22 +192,75 @@ pub struct ThreadSnapshotRef<'a> {
     pub items: &'a [Item],
 }
 
+/// The index. A missing one is empty; one that won't parse is moved aside
+/// (see [`load_json`]) so the next save doesn't overwrite it.
 pub fn load_index() -> Index {
-    std::fs::read(data_dir().join("index.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    load_json(&data_dir().join("index.json")).unwrap_or_default()
 }
 
-pub fn load_thread(id: &str) -> Option<ThreadSnapshot> {
-    let bytes = std::fs::read(thread_path(id)).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(snapshot) => Some(snapshot),
+/// A thread's saved state. `Ok(None)`: it has no file. `Err`: the file is
+/// there but couldn't be read or parsed (logged). It's left in place: it may
+/// be a newer build's, which reads it fine.
+pub fn load_thread(id: &str) -> Result<Option<ThreadSnapshot>, String> {
+    let bytes = match std::fs::read(thread_path(id)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            log!("[store] couldn't parse thread {id}: {err}");
-            None
+            log!("[store] couldn't read thread {id}: {err}");
+            return Err(err.to_string());
         }
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|err| {
+        log!("[store] couldn't parse thread {id}: {err}");
+        err.to_string()
+    })
+}
+
+/// Read a JSON file. `None` if it's missing, can't be read or won't parse
+/// (the last two logged). One that can't be read or won't parse is moved
+/// aside first (see [`set_aside`]), so saving the defaults the caller falls
+/// back to doesn't overwrite what was in it.
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let err = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return Some(value),
+            Err(err) => format!("couldn't parse {}: {err}", path.display()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => format!("couldn't read {}: {err}", path.display()),
+    };
+    match set_aside(path) {
+        Ok(kept) => log!("[store] {err}; moved it to {} and started afresh", kept.display()),
+        Err(move_err) => log!("[store] {err}; couldn't move it aside either: {move_err}"),
     }
+    None
+}
+
+/// Rename `path` to `<name>.corrupt-<unix time>` beside it (with `-2`, `-3`, …
+/// if that's taken), to keep a file that won't load. Returns where it went.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let stem = format!("{name}.corrupt-{}", now_unix());
+    let mut kept = path.with_file_name(&stem);
+    let mut n = 1;
+    while kept.exists() {
+        n += 1;
+        kept = path.with_file_name(format!("{stem}-{n}"));
+    }
+    std::fs::rename(path, &kept)?;
+    Ok(kept)
+}
+
+/// For `#[serde(default, deserialize_with = "…")]` on an `Option` field: a
+/// value this build can't read (an enum case a newer build added) becomes
+/// `None` instead of failing the whole file.
+pub fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 pub fn encode_index(index: &Index) -> Result<Vec<u8>> {
@@ -211,39 +272,144 @@ pub fn encode_thread(snapshot: &ThreadSnapshotRef) -> Result<Vec<u8>> {
 }
 
 /// Pending writes, produced on the main thread and flushed off it.
-#[derive(Default)]
 pub struct SaveBatch {
+    /// When it was collected, relative to other batches: a later batch's
+    /// copy of a file is the newer one (see [`SaveBatch::write`]).
+    seq: u64,
     pub index: Option<Vec<u8>>,
     pub threads: Vec<(String, Vec<u8>)>,
     pub deleted: Vec<String>,
 }
 
+/// What a [`SaveBatch`] couldn't write, to save again.
+#[derive(Debug)]
+pub struct SaveError {
+    /// Threads whose files weren't written, with what they were to hold.
+    pub threads: Vec<(String, Vec<u8>)>,
+    /// The index wasn't written.
+    pub index: bool,
+    /// The first error.
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = self.threads.len() + usize::from(self.index);
+        write!(f, "{files} file(s) not saved, first: {:#}", self.error)
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+/// Hands out [`SaveBatch::seq`].
+static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
+
+/// Each file a batch wrote (or deleted) → that batch's `seq`. Locked while a
+/// batch writes, so batches write one at a time.
+static WRITTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
 impl SaveBatch {
+    /// An empty batch, ordered after every batch started before it. Start
+    /// it on the main thread, as the state it holds is collected.
+    pub fn start() -> Self {
+        SaveBatch {
+            seq: NEXT_BATCH.fetch_add(1, Ordering::Relaxed),
+            index: None,
+            threads: Vec::new(),
+            deleted: Vec::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.index.is_none() && self.threads.is_empty() && self.deleted.is_empty()
     }
 
-    pub fn write(self) -> Result<()> {
-        std::fs::create_dir_all(threads_dir())?;
+    /// Write it into the data dir. Batches write one at a time, and a file a
+    /// later batch has already written is left alone, so a debounced save
+    /// finishing late can't put an older copy back. A failed file doesn't
+    /// stop the others; the error says which to save again.
+    pub fn write(self) -> Result<(), SaveError> {
+        self.write_to(&data_dir())
+    }
+
+    fn write_to(self, dir: &Path) -> Result<(), SaveError> {
+        // Held throughout: batches write one at a time.
+        let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = self.seq;
+        // Whether no later batch has written `path` yet. A file is marked
+        // only once written, so if a write fails, an older batch still
+        // pending may write its copy (better than none).
+        let ours = |written: &BTreeMap<PathBuf, u64>, path: &Path| {
+            written.get(path).is_none_or(|&newer| newer <= seq)
+        };
+        let mut errors = Vec::new();
+        let mut failed_threads = Vec::new();
+        let mut failed_index = false;
+        let threads_dir = dir.join("threads");
+        if let Err(err) = std::fs::create_dir_all(&threads_dir) {
+            errors.push(
+                anyhow::Error::from(err)
+                    .context(format!("couldn't make {}", threads_dir.display())),
+            );
+        }
         for (id, bytes) in self.threads {
-            write_atomic(&thread_path(&id), &bytes)?;
+            let path = threads_dir.join(format!("{id}.json"));
+            if !ours(&written, &path) {
+                continue;
+            }
+            match write_atomic(&path, &bytes) {
+                Ok(()) => _ = written.insert(path, seq),
+                Err(err) => {
+                    errors.push(err);
+                    failed_threads.push((id, bytes));
+                }
+            }
         }
         for id in self.deleted {
-            let _ = std::fs::remove_file(thread_path(&id));
+            let path = threads_dir.join(format!("{id}.json"));
+            if !ours(&written, &path) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    log!("[store] couldn't delete {}: {err}", path.display());
+                }
+                _ => _ = written.insert(path, seq),
+            }
         }
         if let Some(index) = self.index {
-            write_atomic(&data_dir().join("index.json"), &index)?;
+            let path = dir.join("index.json");
+            if ours(&written, &path) {
+                match write_atomic(&path, &index) {
+                    Ok(()) => _ = written.insert(path, seq),
+                    Err(err) => {
+                        errors.push(err);
+                        failed_index = true;
+                    }
+                }
+            }
         }
-        Ok(())
+        drop(written);
+        match errors.into_iter().next() {
+            None => Ok(()),
+            Some(error) => Err(SaveError { threads: failed_threads, index: failed_index, error }),
+        }
     }
 }
 
-/// Write a file whole or not at all: a crash mid-write leaves the old one.
+/// Write a file whole or not at all: it's written beside `path` under a name
+/// of its own, then renamed over it, so a crash mid-write leaves the old one
+/// and two writers can't mix their bytes.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("couldn't write {}", path.display()))
 }
 
 pub fn now_unix() -> u64 {
@@ -251,4 +417,107 @@ pub fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hal-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_that_wont_parse_is_moved_aside() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        std::fs::write(&path, r#"{"a": 1}"#).unwrap();
+        assert_eq!(load_json(&path), Some(BTreeMap::from([("a".to_owned(), 1)])));
+        std::fs::write(&path, "{\"a\": ").unwrap();
+        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        let names = files(&dir);
+        assert_eq!(names.len(), 1);
+        assert!(names[0].starts_with("settings.json.corrupt-"), "{names:?}");
+        // Twice in a second doesn't overwrite the first one kept.
+        std::fs::write(&path, "nope").unwrap();
+        assert_eq!(load_json::<BTreeMap<String, u32>>(&path), None);
+        assert_eq!(files(&dir).len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_mode_doesnt_fail_the_index() {
+        let index: Index = serde_json::from_str(
+            r#"{"projects":[{"path":"/p","threads":["t"]}],"active_thread":null,"last_mode":"Yolo"}"#,
+        )
+        .unwrap();
+        assert_eq!(index.last_mode, None);
+        assert_eq!(index.projects[0].threads, ["t"]);
+        let index: Index =
+            serde_json::from_str(r#"{"projects":[],"active_thread":null,"last_mode":"Ask"}"#)
+                .unwrap();
+        assert_eq!(index.last_mode, Some(PermissionMode::Ask));
+        let index: Index = serde_json::from_str(r#"{"projects":[],"active_thread":null}"#).unwrap();
+        assert_eq!(index.last_mode, None);
+    }
+
+    #[test]
+    fn a_late_batch_doesnt_overwrite_a_newer_one() {
+        let dir = temp_dir();
+        let older = SaveBatch::start();
+        let newer = SaveBatch::start();
+        let fill = |mut batch: SaveBatch, text: &str| {
+            batch.threads.push(("a".into(), text.as_bytes().to_vec()));
+            batch.index = Some(text.as_bytes().to_vec());
+            batch
+        };
+        fill(newer, "new").write_to(&dir).unwrap();
+        let mut older = fill(older, "old");
+        older.threads.push(("b".into(), b"only in the old one".to_vec()));
+        older.write_to(&dir).unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        assert_eq!(read("threads/a.json"), "new");
+        assert_eq!(read("index.json"), "new");
+        assert_eq!(read("threads/b.json"), "only in the old one");
+        // A later delete wins too, and no temp files are left.
+        let mut delete = SaveBatch::start();
+        delete.deleted.push("a".into());
+        delete.write_to(&dir).unwrap();
+        assert_eq!(files(&dir.join("threads")), ["b.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_writes_are_reported_and_dont_stop_the_others() {
+        let dir = temp_dir();
+        // A folder where the file goes: renaming over it fails.
+        std::fs::create_dir_all(dir.join("threads/bad.json/x")).unwrap();
+        let mut batch = SaveBatch::start();
+        batch.threads.push(("bad".into(), b"1".to_vec()));
+        batch.threads.push(("good".into(), b"2".to_vec()));
+        batch.index = Some(b"{}".to_vec());
+        let err = batch.write_to(&dir).unwrap_err();
+        assert_eq!(err.threads, [("bad".to_owned(), b"1".to_vec())]);
+        assert!(!err.index);
+        assert_eq!(std::fs::read(dir.join("threads/good.json")).unwrap(), b"2");
+        assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), b"{}");
+        assert_eq!(files(&dir.join("threads")), ["bad.json", "good.json"]);
+        // The failed file is still an older batch's to write.
+        let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(written.get(&dir.join("threads/bad.json")), None);
+        drop(written);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

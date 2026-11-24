@@ -29,7 +29,12 @@ pub struct Settings {
     pub new_thread_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// One this build doesn't know (a newer build's) reads as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub new_thread_mode: Option<crate::agent::PermissionMode>,
 }
 
@@ -60,13 +65,8 @@ fn path() -> PathBuf {
 
 fn settings() -> &'static Mutex<Settings> {
     static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
-        let settings = std::fs::read(path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Mutex::new(settings)
-    })
+    // A file that won't parse is moved aside, not saved over (`load_json`).
+    SETTINGS.get_or_init(|| Mutex::new(crate::store::load_json(&path()).unwrap_or_default()))
 }
 
 /// Read a setting.
@@ -82,12 +82,10 @@ pub fn update(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let mut settings = settings().lock().map_err(|_| "settings lock poisoned".to_owned())?;
     change(&mut settings);
     let bytes = serde_json::to_vec_pretty(&*settings).map_err(|e| e.to_string())?;
-    let path = path();
-    let tmp = path.with_extension("json.tmp");
     std::fs::create_dir_all(crate::store::data_dir())
-        .and_then(|()| std::fs::write(&tmp, bytes))
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("Couldn't save {}: {e}", path.display()))
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::store::write_atomic(&path(), &bytes))
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]
@@ -101,6 +99,16 @@ mod tests {
         assert_eq!(s.claude_config_dir, Some(PathBuf::from("/x")));
         let s: Settings = serde_json::from_str(r#"{"prompt_cache_1h":false}"#).unwrap();
         assert!(!s.prompt_cache_1h);
+    }
+
+    #[test]
+    fn a_newer_builds_mode_doesnt_reset_the_settings() {
+        let s: Settings =
+            serde_json::from_str(r#"{"new_thread_mode":"Yolo","idle_session_minutes":5}"#).unwrap();
+        assert_eq!(s.new_thread_mode, None);
+        assert_eq!(s.idle_session_minutes, 5);
+        let s: Settings = serde_json::from_str(r#"{"new_thread_mode":"Ask"}"#).unwrap();
+        assert_eq!(s.new_thread_mode, Some(crate::agent::PermissionMode::Ask));
     }
 
     #[test]

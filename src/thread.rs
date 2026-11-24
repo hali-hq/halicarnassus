@@ -2021,6 +2021,7 @@ impl Thread {
         self.current_message = handoff.current_message;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
+        drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
         for (ix, partial) in handoff.partial_inputs {
             if let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(ix) {
                 tool.partial_input = partial;
@@ -2398,7 +2399,10 @@ impl Thread {
         let Some(&ix) = self.block_items.get(&index) else {
             return;
         };
-        match (&mut self.items[ix].kind, delta) {
+        let Some(item) = self.items.get_mut(ix) else {
+            return;
+        };
+        match (&mut item.kind, delta) {
             (ItemKind::Assistant { text, .. }, Delta::Text(chunk)) => text.push_str(&chunk),
             (ItemKind::Thinking { text, .. }, Delta::Thinking(chunk)) => text.push_str(&chunk),
             (ItemKind::Tool(tool), Delta::InputJson(chunk)) => tool.partial_input.push_str(&chunk),
@@ -2411,7 +2415,10 @@ impl Thread {
         let Some(ix) = self.block_items.remove(&index) else {
             return;
         };
-        match &mut self.items[ix].kind {
+        let Some(item) = self.items.get_mut(ix) else {
+            return;
+        };
+        match &mut item.kind {
             ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
                 *streaming = false
             }
@@ -2457,16 +2464,19 @@ impl Thread {
         // Already reconciled (the CLI may repeat earlier blocks)?
         let duplicate = entries.iter().any(|&(k, ix, done)| {
             done && k == kind
-                && matches!(&self.items[ix].kind,
-                    ItemKind::Assistant { text: t, .. } | ItemKind::Thinking { text: t, .. } if *t == text)
+                && self.items.get(ix).is_some_and(|item| matches!(&item.kind,
+                    ItemKind::Assistant { text: t, .. } | ItemKind::Thinking { text: t, .. } if *t == text))
         });
         if duplicate {
             return;
         }
-        let slot = entries.iter_mut().find(|(k, _, done)| *k == kind && !*done).map(|entry| {
-            entry.2 = true;
-            entry.1
-        });
+        let len = self.items.len();
+        let slot = entries.iter_mut().find(|(k, ix, done)| *k == kind && !*done && *ix < len).map(
+            |entry| {
+                entry.2 = true;
+                entry.1
+            },
+        );
         match slot {
             Some(ix) => {
                 match &mut self.items[ix].kind {
@@ -2582,8 +2592,10 @@ impl Thread {
 
     fn finish_streaming(&mut self) {
         for (_, ix) in std::mem::take(&mut self.block_items) {
-            if let ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } =
-                &mut self.items[ix].kind
+            if let Some(Item {
+                kind: ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. },
+                ..
+            }) = self.items.get_mut(ix)
             {
                 *streaming = false;
                 self.mark_dirty(ix);
@@ -2690,6 +2702,38 @@ fn make_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handed_over_places_past_the_transcript_are_dropped() {
+        let mut block_items = HashMap::from([(0, 1), (1, 5)]);
+        let mut streamed = HashMap::from([
+            (
+                "m1".to_owned(),
+                vec![(StreamedKind::Text, 1, false), (StreamedKind::Thinking, 4, false)],
+            ),
+            ("m2".to_owned(), vec![(StreamedKind::Text, 3, true)]),
+        ]);
+        drop_missing_items(2, &mut block_items, &mut streamed);
+        assert_eq!(block_items, HashMap::from([(0, 1)]));
+        assert_eq!(
+            streamed,
+            HashMap::from([("m1".to_owned(), vec![(StreamedKind::Text, 1, false)])])
+        );
+    }
+
+    #[test]
+    fn streaming_into_places_past_the_transcript_doesnt_panic() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.block_items.insert(0, 3);
+        thread.streamed.insert("m".into(), vec![(StreamedKind::Text, 3, true)]);
+        thread.block_delta(0, Delta::Text("hi".into()));
+        thread.block_stop(0);
+        thread.block_items.insert(1, 3);
+        thread.finish_streaming();
+        thread.streamed.insert("m".into(), vec![(StreamedKind::Text, 3, false)]);
+        thread.reconcile_streamed("m", StreamedKind::Text, "hi".into());
+        assert_eq!(thread.items.len(), 1);
+    }
 
     #[test]
     fn headers_name_the_sender_and_come_back_off() {
@@ -2908,4 +2952,20 @@ fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
         return None;
     }
     items.iter().rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
+}
+
+/// Forget handed-over places in the transcript (`block_items`, `streamed`)
+/// past its first `len` items. The file the new build loaded can be shorter
+/// than the transcript the old one had, when the old one's last save didn't
+/// make it; streaming into those places would index past the end.
+fn drop_missing_items(
+    len: usize,
+    block_items: &mut HashMap<usize, usize>,
+    streamed: &mut HashMap<String, Vec<(StreamedKind, usize, bool)>>,
+) {
+    block_items.retain(|_, ix| *ix < len);
+    for entries in streamed.values_mut() {
+        entries.retain(|(_, ix, _)| *ix < len);
+    }
+    streamed.retain(|_, entries| !entries.is_empty());
 }

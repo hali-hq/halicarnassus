@@ -45,40 +45,43 @@ fn path() -> std::path::PathBuf {
     store::data_dir().join("ui.json")
 }
 
+/// The saved config. One that won't parse is moved aside (`store::load_json`),
+/// so saving the defaults doesn't overwrite the user's grants and keys.
 pub fn load() -> UiConfig {
-    std::fs::read(path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    store::load_json(&path()).unwrap_or_default()
 }
 
-/// Change the config and save it.
+/// Change the config and save it. A failed save is logged; the change
+/// still applies to this run.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
     let mut config = cx.global::<UiConfig>().clone();
     f(&mut config);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&config) {
-        let _ = std::fs::create_dir_all(store::data_dir());
-        let _ = std::fs::write(path(), bytes);
+    if let Err(err) = save_json(&path(), &config) {
+        log!("[config] couldn't save the UI config: {err:#}");
     }
     cx.set_global(config);
 }
 
-/// Per-plugin key-value storage (`kv-get`/`kv-set`).
+/// Per-plugin key-value storage (`kv-get`/`kv-set`). A file that won't parse
+/// is moved aside, as for `load`.
 pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
-    std::fs::read(kv_path(plugin_key))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    store::load_json(&kv_path(plugin_key)).unwrap_or_default()
 }
 
-pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) {
-    let path = kv_path(plugin_id);
+/// Save a plugin's storage. Failures are logged, and returned so the caller
+/// can try again later.
+pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    save_json(&kv_path(plugin_id), kv).inspect_err(|err| {
+        log!("[config] couldn't save {plugin_id}'s storage: {err:#}");
+    })
+}
+
+fn save_json(path: &std::path::Path, value: &impl Serialize) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(kv) {
-        let _ = std::fs::write(path, bytes);
-    }
+    store::write_atomic(path, &bytes)
 }
 
 fn kv_path(plugin_id: &str) -> std::path::PathBuf {

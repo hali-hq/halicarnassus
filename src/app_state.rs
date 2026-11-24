@@ -17,7 +17,7 @@ use crate::{
     agent::PermissionMode,
     git,
     import::{self, ImportOrigin},
-    store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
+    store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch, SaveError},
     thread::{
         ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus,
     },
@@ -25,12 +25,19 @@ use crate::{
 
 /// How often idle sessions are looked for.
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long after a change it's saved (more changes in the meantime join it).
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+/// How long after a failed save it's tried again.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
 
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
     /// In the user's order: new threads go first (see [`AppState::move_thread`]).
     pub threads: Vec<Entity<Thread>>,
+    /// Ids of its threads whose files this build couldn't read (a newer
+    /// build's, say). Not shown, but kept in the index, after the others.
+    pub unreadable: Vec<String>,
 }
 
 /// Coarse notifications for plugins (`on-host-event`).
@@ -154,7 +161,7 @@ impl AppState {
         let quit = cx.on_app_quit(|this, cx| {
             // Flush synchronously; the app is about to exit.
             if let Err(err) = this.collect_save(true, &[], cx).write() {
-                log!("[store] save on quit failed: {err:#}");
+                log!("[store] save on quit failed: {err}");
             }
             // Nothing drops the threads on the way out, so end their `claude`
             // processes here, or they'd carry on without the app.
@@ -197,9 +204,16 @@ impl AppState {
                 }
             };
             let mut threads = Vec::new();
+            let mut unreadable = Vec::new();
             for id in &entry.threads {
-                let Some(snapshot) = store::load_thread(id) else {
-                    continue;
+                let snapshot = match store::load_thread(id) {
+                    Ok(Some(snapshot)) => snapshot,
+                    Ok(None) => continue,
+                    // Keep it listed, or the next save would drop it for good.
+                    Err(_) => {
+                        unreadable.push(id.clone());
+                        continue;
+                    }
                 };
                 // A restart in place hands over the thread's live process.
                 let thread = match crate::handoff::take_thread(id) {
@@ -214,20 +228,27 @@ impl AppState {
                 threads.push(thread);
             }
             match fold_into {
-                Some(main) => folded.push((main, threads)),
+                Some(main) => folded.push((main, threads, unreadable)),
                 None => self.projects.push(Project {
                     name: project_name(&entry.path),
                     path: entry.path.clone(),
                     threads,
+                    unreadable,
                 }),
             }
         }
-        for (main, threads) in folded {
+        for (main, threads, unreadable) in folded {
             match self.projects.iter_mut().find(|p| same_path(&p.path, &main)) {
-                Some(project) => project.threads.extend(threads),
-                None => {
-                    self.projects.push(Project { name: project_name(&main), path: main, threads })
+                Some(project) => {
+                    project.threads.extend(threads);
+                    project.unreadable.extend(unreadable);
                 }
+                None => self.projects.push(Project {
+                    name: project_name(&main),
+                    path: main,
+                    threads,
+                    unreadable,
+                }),
             }
         }
         if !index.manual_order {
@@ -433,8 +454,15 @@ impl AppState {
         match known {
             Some(ix) => ix,
             None => {
-                self.projects
-                    .insert(0, Project { name: project_name(&path), path, threads: Vec::new() });
+                self.projects.insert(
+                    0,
+                    Project {
+                        name: project_name(&path),
+                        path,
+                        threads: Vec::new(),
+                        unreadable: Vec::new(),
+                    },
+                );
                 0
             }
         }
@@ -778,8 +806,11 @@ impl AppState {
                 let (_, bytes) = self.archived_writes.remove(w);
                 serde_json::from_slice(&bytes).map_err(|err| err.to_string())?
             }
-            None => store::load_thread(id)
-                .ok_or_else(|| format!("Couldn't read thread {id}'s file."))?,
+            None => match store::load_thread(id) {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Err(format!("Thread {id} has no file.")),
+                Err(err) => return Err(format!("Couldn't read thread {id}'s file: {err}")),
+            },
         };
         let entry = self.archived.remove(ix);
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
@@ -1027,42 +1058,71 @@ impl AppState {
     // ---- Persistence ---------------------------------------------------------
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.schedule_save_in(SAVE_DEBOUNCE, cx);
+    }
+
+    fn schedule_save_in(&mut self, delay: Duration, cx: &mut Context<Self>) {
         if self.save_task.is_some() {
             return;
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(750)).await;
+            cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| {
+                // This drops (cancels) the task we're in once this returns,
+                // so the write gets a task of its own.
                 this.save_task = None;
                 let batch = this.collect_save(false, &[], cx);
-                if !batch.is_empty() {
-                    cx.background_spawn(async move {
-                        if let Err(err) = batch.write() {
-                            log!("[store] save failed: {err:#}");
-                        }
-                    })
-                    .detach();
+                if batch.is_empty() {
+                    return;
                 }
+                cx.spawn(async move |this, cx| {
+                    let written = cx.background_spawn(async move { batch.write() }).await;
+                    if let Err(err) = written {
+                        log!("[store] save failed, trying again soon: {err}");
+                        this.update(cx, |this, cx| this.save_again(err, cx)).ok();
+                    }
+                })
+                .detach();
             })
             .ok();
         }));
+    }
+
+    /// Queue what a save couldn't write for the next one, and schedule it.
+    /// A thread's dirty flag was cleared when its bytes were collected, so
+    /// without this its changes would wait for the next one.
+    fn save_again(&mut self, failed: SaveError, cx: &mut Context<Self>) {
+        for (id, bytes) in failed.threads {
+            if let Some(thread) = self.thread(&id, cx) {
+                thread.update(cx, |t, _| t.mark_persist_dirty());
+            } else if self.archived.iter().any(|a| a.id == id)
+                && !self.archived_writes.iter().any(|(w, _)| *w == id)
+            {
+                self.archived_writes.push((id, bytes));
+            }
+            // Otherwise it's been deleted since.
+        }
+        // The index is in every batch.
+        self.schedule_save_in(SAVE_RETRY, cx);
     }
 
     /// Save everything now, synchronously, before a restart in place. Empty
     /// threads in `keep` (on screen, or active) are saved too, so the new
     /// build has them, under the same ids, for the drafts it hands back.
     pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
-        self.collect_save(true, keep, cx).write()
+        self.collect_save(true, keep, cx).write().map_err(|err| {
+            let error = anyhow::anyhow!("{err}");
+            self.save_again(err, cx);
+            error
+        })
     }
 
     /// Serialize the index and every changed thread (all threads if `all`).
     /// Empty threads are left out, except plugin threads and those in `keep`.
     fn collect_save(&mut self, all: bool, keep: &[String], cx: &mut App) -> SaveBatch {
-        let mut batch = SaveBatch {
-            deleted: std::mem::take(&mut self.deleted),
-            threads: std::mem::take(&mut self.archived_writes),
-            ..Default::default()
-        };
+        let mut batch = SaveBatch::start();
+        batch.deleted = std::mem::take(&mut self.deleted);
+        batch.threads = std::mem::take(&mut self.archived_writes);
         let mut index = Index::default();
         for project in &self.projects {
             let mut ids = Vec::new();
@@ -1083,15 +1143,19 @@ impl AppState {
                         return;
                     }
                     ids.push(thread.id.clone());
-                    if (thread.take_persist_dirty() || all)
-                        && let Ok(bytes) = store::encode_thread(&thread.snapshot())
-                    {
-                        batch.threads.push((thread.id.clone(), bytes));
+                    if thread.take_persist_dirty() || all {
+                        match store::encode_thread(&thread.snapshot()) {
+                            Ok(bytes) => batch.threads.push((thread.id.clone(), bytes)),
+                            Err(err) => {
+                                log!("[store] couldn't encode thread {}: {err:#}", thread.id)
+                            }
+                        }
                     }
                 });
                 orphans.extend(orphan);
             }
             batch.deleted.extend(orphans);
+            ids.extend(project.unreadable.iter().cloned());
             index.projects.push(ProjectEntry { path: project.path.clone(), threads: ids });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());

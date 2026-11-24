@@ -1038,8 +1038,9 @@ pub fn call<R>(
     let result = guard.call(cx, f);
     let state = guard.state();
     let effects = std::mem::take(&mut state.effects);
-    if std::mem::take(&mut state.kv_dirty) {
-        config::save_kv(plugin_id, &state.kv);
+    if std::mem::take(&mut state.kv_dirty) && config::save_kv(plugin_id, &state.kv).is_err() {
+        // Try again after the plugin's next call.
+        state.kv_dirty = true;
     }
     drop(guard);
     if result.is_err() && !was_poisoned {
