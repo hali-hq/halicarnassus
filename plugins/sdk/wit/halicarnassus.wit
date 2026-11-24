@@ -1633,6 +1633,7 @@ interface host {
     /// (`host-event::active-thread-changed`).
     new-pane-thread: func(cwd: option<string>);
     /// Delete a thread for good, live or archived (its transcript goes too).
+    /// Needs the "threads" capability.
     delete-thread: func(id: string);
     /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
     /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
@@ -1686,7 +1687,8 @@ interface host {
     /// for another agent git makes it in the background and the thread
     /// moves into it once it's done. Returns the folder the worktree goes in
     /// (`<main checkout>/.claude/worktrees`). Errors if the thread has
-    /// started already or isn't in a git repository.
+    /// started already or isn't in a git repository. Needs the "threads"
+    /// capability.
     move-to-new-worktree: func(thread: string, text: string) -> result<string, string>;
     /// `send`, `queue-message`, `send-queued`, `answer-permission`,
     /// `answer-question` and `set-mode` (except to `ask` or `plan`) need the
@@ -2031,7 +2033,7 @@ interface host {
     keybindings: func() -> list<keybinding>;
     /// Bind `id` (see `keybinding.id`) to `keys`, replacing what it had
     /// (empty: nothing); none puts its defaults back. Saved, and applied at
-    /// once. Fails on keys the host can't read.
+    /// once. Fails on keys the host can't read. Built-in plugins only.
     set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
     /// What one of your declared keys (`manifest.keys`) is bound to now.
     /// Read it again on `host-event::keybindings-changed`. Not in `init`:
@@ -2059,6 +2061,7 @@ interface host {
     /// publishing its changes. Saving a plugin's source doesn't load it
     /// (unless its live reload is on); this does.
     reload-plugin: func(id: string);
+    /// Built-in plugins only.
     set-plugin-enabled: func(id: string, enabled: bool);
     /// Which plugins have unpublished source changes, and which reload
     /// live. One entry per `plugins()` entry with source, same ids, except
@@ -2070,24 +2073,27 @@ interface host {
     set-plugin-live-reload: func(id: string, on: bool);
     /// Open a Claude thread working on this plugin's source (copying a built-in
     /// plugin into the user's plugin folder first). Its edits load when the
-    /// thread publishes them (`hal build`).
+    /// thread publishes them (`hal build`). Built-in plugins only.
     customize-plugin: func(id: string);
     /// Scaffold a new plugin from the template and open a Claude thread on it.
+    /// Needs the "threads" capability.
     create-plugin: func(name: string, idea: string);
     /// Merge the pending update of a customized built-in into your copy with
     /// Claude: writes the merge (conflict markers included) into the copy,
-    /// keeps a backup, and opens a Claude thread to finish it.
+    /// keeps a backup, and opens a Claude thread to finish it. Built-in
+    /// plugins only.
     merge-plugin-update: func(id: string);
     /// Stop using your copy of a built-in (it's moved to a backup folder) and
-    /// go back to the built-in.
+    /// go back to the built-in. Built-in plugins only.
     reset-plugin: func(id: string);
 
     /// The toolchain used to build plugins from source.
     toolchain: func() -> toolchain-info;
     /// Install Halicarnassus's private toolchain (minimal Rust + the wasm
     /// target, ~425 MB on disk, in the app's data folder; no Xcode or admin).
+    /// Built-in plugins only.
     install-toolchain: func();
-    /// Remove the private toolchain.
+    /// Remove the private toolchain. Built-in plugins only.
     remove-toolchain: func();
 
     // ---- Theme ------------------------------------------------------------------
@@ -2102,7 +2108,8 @@ interface host {
     /// Choose the Claude config folder (none or "": the default; `~` is
     /// expanded). It must exist. Threads keep working: a thread's session is
     /// copied into the new folder when it next resumes. Running turns finish
-    /// in the old one.
+    /// in the old one. Needs the "process" capability (Claude runs that
+    /// folder's hooks), except for built-ins.
     set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
     /// Whether sessions write the prompt cache with the 1-hour lifetime
     /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
@@ -2122,6 +2129,8 @@ interface host {
     /// What new threads start with.
     new-thread-defaults: func() -> thread-defaults;
     /// Change what new threads start with. Threads already open keep theirs.
+    /// Changing the mode to anything but `ask` or `plan` needs the "threads"
+    /// capability.
     set-new-thread-defaults: func(defaults: thread-defaults) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------

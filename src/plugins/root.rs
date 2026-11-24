@@ -534,8 +534,8 @@ fn capability_words(capability: &str) -> (String, &'static str) {
         }
         crate::processes::grants::THREADS => (
             "drive Claude threads",
-            "Start Claude threads, send them messages, answer their permission prompts and switch \
-             them to full access. Those threads can then do whatever Claude may do.",
+            "Start Claude threads, send them messages, answer their permission prompts, switch \
+             them to full access and delete them. Those threads can then do whatever Claude may do.",
         ),
         crate::processes::grants::WEB => {
             ("open web pages", "Show web pages, which can reach the network.")
@@ -567,7 +567,12 @@ fn and_list(items: &[String]) -> String {
 fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
     let answer = |allow: bool| {
         let question = question.clone();
-        move |cx: &mut App| crate::processes::grants::answer(&question, allow, cx)
+        // Only the user answers: a click `hal` sends does nothing.
+        move |cx: &mut App| {
+            if !super::drive::synthetic() {
+                crate::processes::grants::answer(&question, allow, cx);
+            }
+        }
     };
     // A line in the card's list: a name in the text color, then what it means.
     let item = |name: String, detail: String| {
@@ -720,7 +725,8 @@ const DENY_KEY: (&str, &str) = ("cmd-backspace", "⌘⌫");
 
 /// A key pressed while an approval card is up: ⌘⏎ answers Allow and ⌘⌫
 /// Don't Allow, before any binding or input sees the key. Returns whether it
-/// took the key.
+/// took the key. Keys `hal keys` sends are taken but answer nothing: only
+/// the user answers (see `drive`).
 pub(super) fn approval_key(keys: &str, cx: &mut App) -> bool {
     let allow = if keys == ALLOW_KEY.0 {
         true
@@ -733,7 +739,9 @@ pub(super) fn approval_key(keys: &str, cx: &mut App) -> bool {
     else {
         return false;
     };
-    crate::processes::grants::answer(&question, allow, cx);
+    if !super::drive::synthetic() {
+        crate::processes::grants::answer(&question, allow, cx);
+    }
     true
 }
 
