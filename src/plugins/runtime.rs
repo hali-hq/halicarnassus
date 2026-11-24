@@ -17,7 +17,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use super::output::Output;
+use super::{compile_cache, output::Output};
 
 pub mod wit {
     wasmtime::component::bindgen!({
@@ -28,9 +28,16 @@ pub mod wit {
 
 pub use wit::hal::plugin::types as t;
 
-/// How long one call into a plugin may run before it's stopped (ticks of 10ms).
+/// How long one call into a plugin may run before it's stopped, in ticks of
+/// [`TICK`]; `manifest` and `init` get longer.
 const CALL_BUDGET_TICKS: u64 = 150;
 const INIT_BUDGET_TICKS: u64 = 500;
+/// How often the epoch ticks.
+const TICK: Duration = Duration::from_millis(10);
+
+/// The most WebAssembly memory one plugin instance may have. Built-ins use a
+/// few MB; this only stops a runaway one from taking the machine's memory.
+const MAX_MEMORY: u64 = 1 << 30;
 
 /// Something a plugin asked the host to do. Collected during the call and
 /// applied right after it returns, when the app isn't borrowed.
@@ -282,13 +289,20 @@ impl ResourceLimiter for Usage {
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         // Both are multiples of the 64 KiB page size and fit in `usize`.
-        self.memory += desired.saturating_sub(current) as u64;
+        let growth = desired.saturating_sub(current) as u64;
+        if self.memory.saturating_add(growth) > MAX_MEMORY {
+            // `memory.grow` returns -1, which the plugin's allocator reports
+            // as out of memory (a Rust plugin aborts, so it traps).
+            return Ok(false);
+        }
+        self.memory += growth;
         Ok(true)
     }
 
     fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
-        // Counted in `memory_growing` already; growth failing is rare enough
-        // (out of address space) not to undo it.
+        // Counted in `memory_growing` already (unless it said no); growth
+        // failing after that is rare enough (out of address space) not to
+        // undo it.
         Ok(())
     }
 
@@ -346,7 +360,7 @@ impl Runtime {
         let ticker = engine.clone();
         std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(TICK);
                 ticker.increment_epoch();
             }
         })?;
@@ -361,7 +375,9 @@ impl Runtime {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         self.engine.precompile_compatibility_hash().hash(&mut hasher);
-        let cached = cache_dir.join(format!("{:016x}.cwasm", hasher.finish()));
+        let cached = compile_cache::entry(cache_dir, hasher.finish());
+        // Before anything reads or writes it: pruning leaves it alone now.
+        compile_cache::claim(&cached);
         if cached.exists() {
             // SAFETY: we wrote this file ourselves from `precompile_component`
             // with a compatible engine (the hash covers engine settings).
@@ -373,8 +389,9 @@ impl Runtime {
             .engine
             .precompile_component(&bytes)
             .map_err(|e| anyhow::anyhow!("compiling {}: {e:#}", wasm.display()))?;
-        let _ = std::fs::create_dir_all(cache_dir);
-        let _ = std::fs::write(&cached, &native);
+        if let Err(err) = compile_cache::write(&cached, &native) {
+            log!("[plugins] couldn't cache the build of {}: {err}", wasm.display());
+        }
         // SAFETY: produced by this engine just now.
         let component = unsafe { Component::deserialize(&self.engine, &native) }
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
@@ -389,6 +406,8 @@ impl Runtime {
     ) -> Result<(Instance, t::Manifest)> {
         let output = Output::default();
         let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
+        // Instantiating runs the component's start code, which may call host
+        // functions (`HostState::app`): give it the app as a call would.
         let mut store = Store::new(
             &self.engine,
             HostState {
@@ -397,7 +416,7 @@ impl Runtime {
                 wasi,
                 table: ResourceTable::new(),
                 output,
-                app: AppPtr(std::ptr::null_mut()),
+                app: AppPtr(cx as *mut App),
                 effects: Vec::new(),
                 kv,
                 kv_dirty: false,
@@ -410,7 +429,10 @@ impl Runtime {
         store.limiter(|state| &mut state.usage);
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
-        let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker)?;
+        let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker);
+        store.data_mut().app = AppPtr(std::ptr::null_mut());
+        let bindings =
+            bindings.map_err(|err| anyhow::anyhow!(describe_trap(&err, INIT_BUDGET_TICKS)))?;
         let mut instance = Instance { store, bindings, poisoned: None };
         let manifest = instance
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
@@ -489,7 +511,7 @@ impl Instance {
                 Ok(value)
             }
             Err(err) => {
-                let trap = describe_trap(&err);
+                let trap = describe_trap(&err, ticks);
                 let printed = self.store.data().output.crash_tail();
                 self.flush_output(true);
                 let id = &self.store.data().plugin_id;
@@ -520,13 +542,49 @@ impl Instance {
     }
 }
 
-/// Why a call failed, readably.
-fn describe_trap(err: &wasmtime::Error) -> String {
+/// Why a call with a budget of `ticks` failed, readably.
+fn describe_trap(err: &wasmtime::Error, ticks: u64) -> String {
     match err.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => {
-            "it took too long (over 1.5s) and was stopped".to_owned()
+            format!("it took too long (over {}) and was stopped", budget_text(ticks))
         }
         Some(trap) => format!("{trap}"),
         None => format!("{err:#}"),
+    }
+}
+
+/// A budget of `ticks` as people say it: "1.5s", "5s".
+fn budget_text(ticks: u64) -> String {
+    let budget = TICK.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
+    format!("{}s", budget.as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_say_their_own_budget() {
+        assert_eq!(budget_text(CALL_BUDGET_TICKS), "1.5s");
+        assert_eq!(budget_text(INIT_BUDGET_TICKS), "5s");
+        let err = wasmtime::Error::new(wasmtime::Trap::Interrupt);
+        assert_eq!(
+            describe_trap(&err, INIT_BUDGET_TICKS),
+            "it took too long (over 5s) and was stopped"
+        );
+    }
+
+    #[test]
+    fn memory_stops_growing_at_the_cap() {
+        let mut usage = Usage::default();
+        let page = 64 << 10;
+        assert!(usage.memory_growing(0, 16 * page, None).unwrap());
+        assert_eq!(usage.memory, 16 * page as u64);
+        let cap = usize::try_from(MAX_MEMORY).unwrap();
+        assert!(!usage.memory_growing(16 * page, cap + page, None).unwrap(), "over the cap");
+        assert_eq!(usage.memory, 16 * page as u64, "a refused growth isn't counted");
+        assert!(usage.memory_growing(16 * page, cap, None).unwrap(), "up to it");
+        assert_eq!(usage.memory, MAX_MEMORY);
+        assert!(!usage.memory_growing(cap, cap + page, None).unwrap(), "not a page more");
     }
 }

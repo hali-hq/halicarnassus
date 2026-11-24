@@ -2,6 +2,7 @@
 //! plugin; this module hosts them:
 //!
 //! - `runtime`: wasmtime, the WIT bindings, calling exports with a time limit
+//! - `compile_cache`: plugins' native builds, kept between runs and pruned
 //! - `host_api`: the functions plugins import (app state in, effects out)
 //! - `registry`: loaded plugins, dispatching events, applying effects
 //! - `manager`: finding, building, watching and hot-swapping plugins
@@ -26,6 +27,7 @@ mod by_node;
 pub mod cli;
 mod cli_log;
 mod cli_thread;
+mod compile_cache;
 pub mod config;
 mod dividers;
 pub mod drive;

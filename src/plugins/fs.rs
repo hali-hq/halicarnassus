@@ -23,6 +23,7 @@ use std::{
 use gpui::{App, AppContext as _};
 
 use super::{
+    config::UiConfig,
     registry,
     runtime::{Effect, HostState, t},
 };
@@ -101,7 +102,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("{}: no parent folder.", path.display()))?;
     std::fs::create_dir_all(dir).map_err(describe)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per write: two threads may write the same file at once (the
+    // compiled-plugin cache, see `compile_cache`).
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let written = std::fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(data)?;
         file.sync_all()
@@ -173,7 +178,8 @@ pub fn watch(host: &mut HostState, path: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop every watch of `plugin` (its read access was declined).
+/// Stop every watch of `plugin`: its read access was declined, or no plugin
+/// has its id any more.
 pub fn unwatch_plugin(plugin: &str) {
     watches().lock().unwrap().retain(|(p, _), _| p != plugin);
 }
@@ -183,7 +189,19 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(WATCH_EVERY).await;
-            let paths: Vec<(String, PathBuf)> = watches().lock().unwrap().keys().cloned().collect();
+            // A disabled plugin gets no events, so its paths aren't walked.
+            // Its watches stay: enabling it again doesn't run its `init`
+            // again, and the first check after that reports what changed.
+            let disabled = cx.update(|cx| {
+                cx.try_global::<UiConfig>().map(|c| c.disabled.clone()).unwrap_or_default()
+            });
+            let paths: Vec<(String, PathBuf)> = watches()
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(plugin, _)| !disabled.contains(plugin))
+                .cloned()
+                .collect();
             if paths.is_empty() {
                 continue;
             }

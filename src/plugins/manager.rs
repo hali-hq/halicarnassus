@@ -533,9 +533,12 @@ fn summarize_errors(stderr: &str) -> String {
     lines[start..].iter().take(80).cloned().collect::<Vec<_>>().join("\n")
 }
 
+/// A build job's crate and where it's from, and how building it went.
+type BuildResult = (String, Origin, Result<(), String>);
+
 /// Build jobs; returns each crate's result. Built-ins go in one cargo run
 /// (falling back to one per crate to pin failures on the right plugin).
-fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<(), String>)> {
+fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
     let mut results = Vec::new();
     let builtins: Vec<&BuildJob> = jobs.iter().filter(|j| j.origin == Origin::Builtin).collect();
     if let (false, Some(root)) = (builtins.is_empty(), builtin_root()) {
@@ -543,13 +546,15 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<()
         let target = root.join("target");
         let packages: Vec<String> = builtins.iter().map(|j| j.key.clone()).collect();
         match run_cargo(toolchain, &manifest, &target, &packages) {
-            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Ok(())))),
-            Err(err) if packages.len() == 1 => results.push((packages[0].clone(), Err(err))),
+            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Origin::Builtin, Ok(())))),
+            Err(err) if packages.len() == 1 => {
+                results.push((packages[0].clone(), Origin::Builtin, Err(err)));
+            }
             Err(_) => {
                 for package in packages {
                     let result =
                         run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&package));
-                    results.push((package, result));
+                    results.push((package, Origin::Builtin, result));
                 }
             }
         }
@@ -562,7 +567,7 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<()
             _ => user_target_dir(),
         };
         let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &target, &[]);
-        results.push((job.key.clone(), result));
+        results.push((job.key.clone(), job.origin, result));
     }
     results
 }
@@ -610,6 +615,14 @@ pub fn start(cx: &mut App) {
             crate::processes::grants::drop_legacy(cx);
             registry::plugins_changed(cx);
         });
+        // Every plugin has claimed its build's cache entry by now.
+        cx.background_spawn(async {
+            let (files, bytes) = super::compile_cache::prune(&cache_dir());
+            if files > 0 {
+                log!("[plugins] pruned {files} unused compiled builds ({} MB)", bytes >> 20);
+            }
+        })
+        .detach();
         check_updates(cx).await;
         watch(projects_seen, cx).await;
     })
@@ -747,7 +760,7 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
     log!("[plugins] building {}", names.join(", "));
     let started = std::time::Instant::now();
     let results = cx.background_spawn(async move { build_all(&toolchain, &jobs) }).await;
-    for (key, result) in &results {
+    for (key, _, result) in &results {
         match result {
             Ok(()) => {
                 plugin_log!(key, "[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32())
@@ -759,7 +772,11 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
     cx.update(|cx| {
         cx.update_global::<PluginRegistry, _>(|registry, _| {
             for (job, newest) in &stale {
-                let result = results.iter().find(|(k, _)| *k == job.key).map(|(_, r)| r.clone());
+                // A built-in and the user's copy of it share a key.
+                let result = results
+                    .iter()
+                    .find(|(k, o, _)| *k == job.key && *o == job.origin)
+                    .map(|(.., r)| r.clone());
                 let Some(entry) = registry
                     .entries
                     .iter_mut()
@@ -867,6 +884,9 @@ fn swap_in(
         }
     };
     // Before it gets anything kept under its id (storage, grants, saved state).
+    if let Err(error) = check_id(&manifest.id) {
+        return set_error(key, origin, Some(error), cx);
+    }
     if let Some(holder) = cx.global::<PluginRegistry>().id_holder(&manifest.id, origin, key) {
         let error = format!(
             "Another plugin already uses the id {}: {}. Give this one an id of its own in its \
@@ -928,6 +948,21 @@ fn swap_in(
     }
     if cx.global::<PluginRegistry>().ready {
         registry::plugins_changed(cx);
+    }
+}
+
+/// Whether a manifest id can name a plugin: commands are "<id>/<name>", and
+/// its views' key context is `plugin == <id>`, which GPUI can't parse (and
+/// panics binding) when the id is empty.
+fn check_id(id: &str) -> Result<(), String> {
+    let fix = "Give it one in its manifest (`manifest(\"<id>\", …)` in its lib.rs), like \
+               `user.notes`.";
+    if id.is_empty() {
+        Err(format!("The plugin has no id. {fix}"))
+    } else if id.contains('/') || id.chars().any(char::is_whitespace) {
+        Err(format!("The plugin's id “{id}” can't have slashes or spaces in it. {fix}"))
+    } else {
+        Ok(())
     }
 }
 
@@ -1126,6 +1161,8 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
     if let Some(id) = &plugin_id {
         if !shared {
             super::screen::forget_plugin(id, cx);
+            // Watches go by id: a built-in going on under it keeps them.
+            super::fs::unwatch_plugin(id);
             crate::textfiles::close_plugin(id);
             #[cfg(target_os = "macos")]
             crate::ui::webview::close_plugin(id);
@@ -1572,8 +1609,8 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     let (key, ours, _) = customized(id, cx)?;
     let backup = upstream::retire(&key, &ours)
         .map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
-    let plugin_ids: Vec<String> = cx.update_global::<PluginRegistry, _>(|r, _| {
-        let ids = r
+    let plugin_ids: Vec<(String, bool)> = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let ids: Vec<String> = r
             .entries
             .iter()
             .filter(|e| e.key == key && e.origin == Origin::User)
@@ -1581,12 +1618,23 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
             .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
         r.updates.remove(&key);
-        ids
+        // Whether the built-in goes on under the same id.
+        ids.into_iter()
+            .map(|id| {
+                let shared = r.entries.iter().any(|e| e.id() == Some(id.as_str()));
+                (id, shared)
+            })
+            .collect()
     });
-    // The copy's processes and session state go with it.
-    for plugin_id in plugin_ids {
+    // The copy's processes and session state go with it, and its file
+    // watches unless the built-in has its id (watches go by id; the
+    // built-in may have set the same ones).
+    for (plugin_id, shared) in plugin_ids {
         crate::processes::kill_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);
+        if !shared {
+            super::fs::unwatch_plugin(&plugin_id);
+        }
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
@@ -1799,5 +1847,15 @@ mod tests {
         let summary = summarize_errors(stderr);
         assert!(summary.starts_with("error[E0425]"));
         assert!(!summary.contains("Compiling"));
+    }
+
+    #[test]
+    fn manifest_ids_must_be_usable() {
+        for ok in ["hal.sidebar", "user.notes", "halicarnassus.tasks", "x"] {
+            assert!(check_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "a/b", "user notes", "user.notes\n"] {
+            assert!(check_id(bad).is_err(), "{bad:?}");
+        }
     }
 }
