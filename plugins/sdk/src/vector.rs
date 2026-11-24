@@ -30,7 +30,9 @@ use crate::{
 /// It sets the scene and returns the node that draws it, so calling it
 /// from `render` is fine: setting the scene the plugin has already costs no
 /// redraw. Scenes are the plugin's own and last until
-/// [`host::clear_vector_scene`] or the plugin unloads.
+/// [`host::clear_vector_scene`] or the plugin unloads. A name is one scene
+/// across all your views, so give each thing its own (`spark-{id}` for a
+/// list row's chart) and clear the ones you stop showing, or they pile up.
 pub fn vector(name: &str, scene: &VectorScene) -> El {
     host::set_vector_scene(name, scene);
     image(format!("vector:{name}"))

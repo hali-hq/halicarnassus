@@ -422,6 +422,8 @@ Read these before writing code:
   draws a `VectorScene` of paths (lines, Béziers, arrowheads, dashes), rects and circles in
   theme colors, stretched to fill the node (give it a size). Scene units stretch, stroke
   widths and radii stay in px. Call it from `render`: an unchanged scene costs nothing.
+  A name is one scene across the plugin's views, kept until `host::clear_vector_scene`:
+  clear per-row scenes (`spark-{{id}}`) once their rows go.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
   palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an

@@ -640,7 +640,7 @@ impl Host for HostState {
     // Kept here rather than applied as an effect: a scene set while rendering
     // is drawn in that frame. The effect only redraws views showing it.
     fn set_vector_scene(&mut self, name: String, scene: t::VectorScene) {
-        if self.vector_scenes.set(name.clone(), scene) {
+        if self.vector_scenes.set(&name, scene) {
             self.effects.push(Effect::VectorScene(name));
         }
     }

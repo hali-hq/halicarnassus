@@ -572,13 +572,13 @@ impl PluginView {
         &self.popups
     }
 
-    /// The frame (`screen::frame`) it last rendered in.
     /// The version of its vector scene `name` it last painted, if it shows one
     /// by that name (see `vector::scene_changed`).
     pub(super) fn painted_vector(&self, name: &str) -> Option<u64> {
         self.vectors.get(name).map(|p| p.version())
     }
 
+    /// The frame (`screen::frame`) it last rendered in.
     pub(super) fn rendered_in(&self) -> u64 {
         self.rendered_in
     }
@@ -865,7 +865,15 @@ impl PluginView {
                 if let Some(name) = path.strip_prefix(super::vector::PREFIX) {
                     // A vector scene fills the node's box, whatever its shape
                     // (the plugin gives it a size).
-                    let painted = self.vectors.entry(name.to_owned()).or_default().clone();
+                    let painted = match self.vectors.get(name) {
+                        Some(painted) => painted.clone(),
+                        None => {
+                            let painted = Rc::<super::vector::Painted>::default();
+                            self.vectors.insert(name.to_owned(), painted.clone());
+                            painted
+                        }
+                    };
+                    painted.mark_drawn();
                     let scene = super::vector::lookup(&self.plugin, name, cx);
                     let vector = super::vector::element(scene, painted);
                     el = el.relative().child(div().absolute().inset_0().child(vector));
@@ -2392,6 +2400,9 @@ impl Render for PluginView {
         }
         // List rows, built while laying out, add theirs after this.
         self.focusables.clear();
+        // Forget the scenes no node showed since the last render (rows
+        // included): their changes needn't redraw this view.
+        self.vectors.retain(|_, painted| painted.take_drawn());
         self.popups.clear();
         self.focused_slider = self
             .sliders

@@ -55,11 +55,13 @@ pub struct Scenes(HashMap<String, Arc<Stored>>);
 
 impl Scenes {
     /// Set `name` to `scene`. False when it was that already: nothing to draw.
-    pub fn set(&mut self, name: String, scene: t::VectorScene) -> bool {
-        if self.0.get(&name).is_some_and(|old| old.scene == scene) {
+    /// Numbers compare bit for bit, so a scene with a NaN in it is the same
+    /// as itself (`==` on floats would call it new on every render).
+    pub fn set(&mut self, name: &str, scene: t::VectorScene) -> bool {
+        if self.0.get(name).is_some_and(|old| same::scene(&old.scene, &scene)) {
             return false;
         }
-        self.0.insert(name, Arc::new(Stored { version: next_version(), scene }));
+        self.0.insert(name.to_owned(), Arc::new(Stored { version: next_version(), scene }));
         true
     }
 
@@ -81,6 +83,80 @@ pub fn lookup(plugin: &str, name: &str, cx: &App) -> Option<Arc<Stored>> {
     instance.vector_scene(name)
 }
 
+/// Comparing scenes bit for bit (see [`Scenes::set`]).
+mod same {
+    use super::t;
+
+    fn f(a: f32, b: f32) -> bool {
+        a.to_bits() == b.to_bits()
+    }
+
+    fn pt(a: (f32, f32), b: (f32, f32)) -> bool {
+        f(a.0, b.0) && f(a.1, b.1)
+    }
+
+    fn color(a: &t::Color, b: &t::Color) -> bool {
+        match (a, b) {
+            (t::Color::Faded((ta, oa)), t::Color::Faded((tb, ob))) => ta == tb && f(*oa, *ob),
+            _ => a == b,
+        }
+    }
+
+    fn option<T>(a: &Option<T>, b: &Option<T>, eq: impl Fn(&T, &T) -> bool) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn paint(a: &t::VectorPaint, b: &t::VectorPaint) -> bool {
+        option(&a.fill, &b.fill, color)
+            && option(&a.stroke, &b.stroke, color)
+            && f(a.stroke_width, b.stroke_width)
+            && option(&a.dash, &b.dash, |a, b| pt(*a, *b))
+    }
+
+    fn segment(a: &t::VectorSegment, b: &t::VectorSegment) -> bool {
+        match (a, b) {
+            (t::VectorSegment::LineTo(a), t::VectorSegment::LineTo(b)) => pt(*a, *b),
+            (t::VectorSegment::CubicTo((a1, a2, a3)), t::VectorSegment::CubicTo((b1, b2, b3))) => {
+                pt(*a1, *b1) && pt(*a2, *b2) && pt(*a3, *b3)
+            }
+            _ => false,
+        }
+    }
+
+    fn shape(a: &t::VectorShape, b: &t::VectorShape) -> bool {
+        match (a, b) {
+            (t::VectorShape::Path(a), t::VectorShape::Path(b)) => {
+                pt(a.start, b.start)
+                    && a.closed == b.closed
+                    && a.arrow == b.arrow
+                    && paint(&a.paint, &b.paint)
+                    && a.segments.len() == b.segments.len()
+                    && a.segments.iter().zip(&b.segments).all(|(a, b)| segment(a, b))
+            }
+            (t::VectorShape::Rect(a), t::VectorShape::Rect(b)) => {
+                pt((a.x, a.y), (b.x, b.y))
+                    && pt((a.w, a.h), (b.w, b.h))
+                    && f(a.radius, b.radius)
+                    && paint(&a.paint, &b.paint)
+            }
+            (t::VectorShape::Circle(a), t::VectorShape::Circle(b)) => {
+                pt((a.x, a.y), (b.x, b.y)) && f(a.radius, b.radius) && paint(&a.paint, &b.paint)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn scene(a: &t::VectorScene, b: &t::VectorScene) -> bool {
+        pt((a.width, a.height), (b.width, b.height))
+            && a.shapes.len() == b.shapes.len()
+            && a.shapes.iter().zip(&b.shapes).all(|(a, b)| shape(a, b))
+    }
+}
+
 // ---- Redrawing what shows a scene --------------------------------------------------
 
 /// What one view painted under one name: the version, and the paths it made
@@ -88,7 +164,11 @@ pub fn lookup(plugin: &str, name: &str, cx: &App) -> Option<Arc<Stored>> {
 #[derive(Default)]
 pub struct Painted {
     version: Cell<u64>,
-    cache: RefCell<Option<Built>>,
+    /// A node built it since the view's last render (see [`Painted::take_drawn`]).
+    drawn: Cell<bool>,
+    /// The paths built last, for up to two boxes: two nodes in one view can
+    /// show the same scene at different sizes.
+    cache: RefCell<Vec<Built>>,
 }
 
 struct Built {
@@ -102,6 +182,19 @@ impl Painted {
     pub fn version(&self) -> u64 {
         self.version.get()
     }
+
+    /// A node showing it is being built.
+    pub fn mark_drawn(&self) {
+        self.drawn.set(true);
+    }
+
+    /// Whether a node showed it since this was last asked, and start over.
+    /// A view asks as it renders, and forgets the names nothing showed: its
+    /// list rows are built after its render returns, so "since the last
+    /// render" covers those of the frame before.
+    pub fn take_drawn(&self) -> bool {
+        self.drawn.replace(false)
+    }
 }
 
 /// The names of scenes a view shows, and what it painted under each.
@@ -112,7 +205,7 @@ pub type Shown = HashMap<String, Rc<Painted>>;
 /// (the plugin set it while rendering) is left alone.
 pub fn scene_changed(plugin: &str, name: &str, cx: &mut App) {
     let version = lookup(plugin, name, cx).map_or(0, |s| s.version);
-    for view in super::drive::all_views(cx) {
+    for view in super::screen::drawn_views(cx) {
         let stale = {
             let view = view.read(cx);
             view.plugin == plugin && view.painted_vector(name).is_some_and(|v| v != version)
@@ -133,14 +226,15 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>) -> impl IntoEle
             };
             painted.version.set(stored.version);
             let mut cache = painted.cache.borrow_mut();
-            if let Some(built) = cache.as_ref()
-                && built.version == stored.version
-                && built.bounds == bounds
-            {
+            cache.retain(|built| built.version == stored.version);
+            if let Some(built) = cache.iter().find(|built| built.bounds == bounds) {
                 return Some(built.paths.clone());
             }
             let paths = build(&stored.scene, bounds);
-            *cache = Some(Built { version: stored.version, bounds, paths: paths.clone() });
+            if cache.len() >= 2 {
+                cache.remove(0);
+            }
+            cache.push(Built { version: stored.version, bounds, paths: paths.clone() });
             Some(paths)
         },
         |_, paths, window, _| {
@@ -255,9 +349,14 @@ pub fn pieces(scene: &t::VectorScene, origin: Pt, size: Pt) -> Vec<Piece> {
             t::VectorShape::Rect(rect) => {
                 let (x0, y0) = map((rect.x, rect.y));
                 let (x1, y1) = map((rect.x + rect.w, rect.y + rect.h));
+                // Before the radius: `clamp` panics on a NaN bound.
+                if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let (x0, x1) = (x0.min(x1), x0.max(x1));
                 let (y0, y1) = (y0.min(y1), y0.max(y1));
-                let r = rect.radius.clamp(0., (x1 - x0).min(y1 - y0) / 2.);
+                // A NaN radius is 0 (`max` drops a NaN).
+                let r = rect.radius.max(0.).min((x1 - x0).min(y1 - y0) / 2.);
                 push_closed(rounded_rect(x0, y0, x1, y1, r), &rect.paint, &mut out);
             }
             t::VectorShape::Circle(circle) => {
@@ -641,17 +740,56 @@ mod tests {
             &[(0., 0.), (1., 1.)],
             paint(Some("text"), None, 1.),
         ))]);
-        assert!(scenes.set("chart".into(), s.clone()));
+        assert!(scenes.set("chart", s.clone()));
         let first = scenes.get("chart").map(|s| s.version);
-        assert!(!scenes.set("chart".into(), s.clone()));
+        assert!(!scenes.set("chart", s.clone()));
         assert_eq!(scenes.get("chart").map(|s| s.version), first);
         let mut other = s;
         other.width = 50.;
-        assert!(scenes.set("chart".into(), other));
+        assert!(scenes.set("chart", other));
         assert!(scenes.get("chart").map(|s| s.version) > first);
         assert!(scenes.clear("chart"));
         assert!(!scenes.clear("chart"));
         assert!(scenes.get("chart").is_none());
+    }
+
+    #[test]
+    fn a_rect_that_is_not_a_number_is_left_out_without_panicking() {
+        let rect = |x: f32, y: f32, radius: f32| {
+            t::VectorShape::Rect(t::VectorRect {
+                x,
+                y,
+                w: 10.,
+                h: 10.,
+                radius,
+                paint: paint(Some("border"), Some("surface"), 1.),
+            })
+        };
+        // 0/0 from empty data, and same-signed infinities (inf - inf is NaN).
+        for (x, y) in [(f32::NAN, f32::NAN), (f32::INFINITY, f32::INFINITY), (f32::NAN, 0.)] {
+            assert!(pieces(&scene(vec![rect(x, y, 4.)]), (0., 0.), (100., 10.)).is_empty());
+        }
+        // A NaN radius draws a sharp rect.
+        let sharp = pieces(&scene(vec![rect(0., 0., f32::NAN)]), (0., 0.), (100., 10.));
+        assert_eq!(sharp[0].cmds.len(), 5);
+    }
+
+    #[test]
+    fn a_scene_with_a_nan_is_the_same_as_itself() {
+        let mut scenes = Scenes::default();
+        let s = scene(vec![t::VectorShape::Path(line(
+            &[(0., f32::NAN), (1., 1.)],
+            paint(Some("text"), None, 1.),
+        ))]);
+        assert!(scenes.set("chart", s.clone()));
+        assert!(!scenes.set("chart", s.clone()));
+        // A faded color's opacity counts too.
+        let mut faded = s;
+        if let t::VectorShape::Path(p) = &mut faded.shapes[0] {
+            p.paint.stroke = Some(t::Color::Faded(("text".into(), 0.5)));
+        }
+        assert!(scenes.set("chart", faded.clone()));
+        assert!(!scenes.set("chart", faded));
     }
 
     #[test]
