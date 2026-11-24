@@ -13,6 +13,12 @@
       ],
       "text": "Benchmark harness used for the numbers above: bench.py (lean prompt, 5 tools, 7 questions; THINK=1, TAG=-v2-rN env), summary.py (checks) and summary2.py (pools repeats). Needs a frozen snapshot.json of the thread list, which bench.py makes on first run.",
       "thread": "Review task T-7vrc thoughts"
+    },
+    {
+      "at": 1795536509,
+      "by": "Paulius Imbrasas",
+      "text": "Started in parallel with T-sxyl at the user's request (2026-11-24). Transport goes behind a small interface with a fake transport replaying recorded Ollama responses, until T-sxyl's contract is committed on worktree-host-http; then the real one is wired in. Merge order: T-sxyl into main first, then this.",
+      "thread": "Review task T-7vrc thoughts"
     }
   ],
   "created": 1795535547,
@@ -25,5 +31,5 @@
   "size": "l",
   "status": "todo",
   "title": "Local models as an agent provider, with escalation to Claude",
-  "updated": 1795536245
+  "updated": 1795536509
 }
