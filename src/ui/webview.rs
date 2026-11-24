@@ -47,6 +47,10 @@ use objc2_app_kit::{
     NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventModifierFlags,
     NSImage, NSResponder, NSView, NSWindowOrderingMode,
 };
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorSpace, CGColorSpaceModel, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGImageComponentInfo, CGImagePixelFormatInfo,
+};
 use objc2_foundation::{
     NSArray, NSBundle, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
     NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration as _, NSPoint, NSRect,
@@ -1324,11 +1328,14 @@ fn snapshot(handle: u32, web: &HalWebView) {
     unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
 }
 
-/// A snapshot's bitmap, copied out of AppKit on the main thread.
+/// A snapshot's bitmap, taken out of AppKit on the main thread.
 enum Captured {
-    /// Plain 8-bit RGB(A), as WebKit's snapshots are: `samples` bytes a
-    /// pixel, rows `row` bytes apart.
-    Plain { bytes: Vec<u8>, width: u32, height: u32, samples: usize, row: usize },
+    /// WebKit's own image, in a layout [`PixelLayout`] reads. CoreGraphics
+    /// images are immutable and thread-safe: its pixels are copied out
+    /// wherever this goes, not on the main thread.
+    Cg { image: Retained<CGImage>, layout: PixelLayout },
+    /// 8-bit RGB(A) copied out of a bitmap, rows `row` bytes apart.
+    Plain { bytes: Vec<u8>, width: u32, height: u32, layout: PixelLayout, row: usize },
     /// Anything else, through PNG.
     Png(Vec<u8>),
 }
@@ -1336,16 +1343,19 @@ enum Captured {
 impl Captured {
     fn into_rgba(self) -> Option<image::RgbaImage> {
         match self {
-            Captured::Plain { bytes, width, height, samples, row } => {
-                let w = usize::try_from(width).ok()?;
-                let mut out = Vec::with_capacity(w * usize::try_from(height).ok()? * 4);
-                for line in bytes.chunks_exact(row) {
-                    for px in line[..w * samples].chunks_exact(samples) {
-                        let alpha = if samples == 4 { px[3] } else { 255 };
-                        out.extend_from_slice(&[px[0], px[1], px[2], alpha]);
-                    }
-                }
-                image::RgbaImage::from_raw(width, height, out)
+            Captured::Cg { image, layout } => {
+                let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+                let row = CGImage::bytes_per_row(Some(&image));
+                let provider = CGImage::data_provider(Some(&image))?;
+                let data = CGDataProvider::data(Some(&provider))?;
+                // SAFETY: `data` is the provider's data copied into a new,
+                // immutable `CFData` only we hold, so it can't change while
+                // it's borrowed here.
+                let bytes = unsafe { data.as_bytes_unchecked() };
+                layout.unpack(bytes, u32::try_from(width).ok()?, u32::try_from(height).ok()?, row)
+            }
+            Captured::Plain { bytes, width, height, layout, row } => {
+                layout.unpack(&bytes, width, height, row)
             }
             Captured::Png(png) => {
                 image::load_from_memory_with_format(&png, image::ImageFormat::Png)
@@ -1365,14 +1375,137 @@ impl Captured {
     }
 }
 
+/// Where an 8-bit RGB(A) pixel's channels are in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelLayout {
+    /// Bytes a pixel: 3 or 4.
+    size: usize,
+    /// Byte offsets of red, green and blue in a pixel.
+    rgb: [usize; 3],
+    /// Byte offset of alpha; `None` when opaque (a skipped byte included).
+    alpha: Option<usize>,
+    /// The colors are premultiplied by alpha.
+    premultiplied: bool,
+}
+
+impl PixelLayout {
+    const RGB: Self = Self { size: 3, rgb: [0, 1, 2], alpha: None, premultiplied: false };
+
+    /// A CGImage's layout, if it's one this reads: 8-bit RGB, packed, in
+    /// any of CoreGraphics' 24- and 32-bit orders.
+    fn of_cg(image: &CGImage) -> Option<Self> {
+        let image = Some(image);
+        let rgb = CGImage::color_space(image)
+            .is_some_and(|space| CGColorSpace::model(Some(&space)) == CGColorSpaceModel::RGB);
+        let packed = !CGImage::is_mask(image)
+            && CGImage::pixel_format_info(image) == CGImagePixelFormatInfo::Packed
+            && (CGImage::bitmap_info(image) & CGBitmapInfo::ComponentInfoMask).bits()
+                == CGImageComponentInfo::Integer.0;
+        if !rgb || !packed || CGImage::bits_per_component(image) != 8 {
+            return None;
+        }
+        Self::of_cg_info(
+            CGImage::bits_per_pixel(image),
+            CGImage::alpha_info(image),
+            CGImage::byte_order_info(image),
+        )
+    }
+
+    /// [`PixelLayout::of_cg`] for 8-bit components: `bits` a pixel, alpha
+    /// as `alpha` says, in byte order `order`.
+    fn of_cg_info(
+        bits: usize,
+        alpha: CGImageAlphaInfo,
+        order: CGImageByteOrderInfo,
+    ) -> Option<Self> {
+        if bits == 24 {
+            let default = order == CGImageByteOrderInfo::OrderDefault;
+            return (alpha == CGImageAlphaInfo::None && default).then_some(Self::RGB);
+        }
+        if bits != 32 {
+            return None;
+        }
+        // In the order the alpha info names them (CoreGraphics' "big-endian"
+        // order): alpha, or the byte skipped in its place, first or last.
+        let (rgb, a) = match alpha {
+            CGImageAlphaInfo::PremultipliedLast
+            | CGImageAlphaInfo::Last
+            | CGImageAlphaInfo::NoneSkipLast => ([0, 1, 2], 3),
+            CGImageAlphaInfo::PremultipliedFirst
+            | CGImageAlphaInfo::First
+            | CGImageAlphaInfo::NoneSkipFirst => ([1, 2, 3], 0),
+            _ => return None,
+        };
+        // A little-endian 32-bit word holds them the other way round.
+        let at: fn(usize) -> usize = match order {
+            CGImageByteOrderInfo::OrderDefault | CGImageByteOrderInfo::Order32Big => |i| i,
+            CGImageByteOrderInfo::Order32Little => |i| 3 - i,
+            _ => return None,
+        };
+        let has_alpha =
+            !matches!(alpha, CGImageAlphaInfo::NoneSkipLast | CGImageAlphaInfo::NoneSkipFirst);
+        Some(Self {
+            size: 4,
+            rgb: rgb.map(at),
+            alpha: has_alpha.then(|| at(a)),
+            premultiplied: matches!(
+                alpha,
+                CGImageAlphaInfo::PremultipliedLast | CGImageAlphaInfo::PremultipliedFirst
+            ),
+        })
+    }
+
+    /// `width` × `height` pixels laid out so, rows `row` bytes apart, as
+    /// straight (not premultiplied) RGBA. `None` if `bytes` is too short.
+    fn unpack(self, bytes: &[u8], width: u32, height: u32, row: usize) -> Option<image::RgbaImage> {
+        let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+        let line_len = w.checked_mul(self.size)?;
+        let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+        for y in 0..h {
+            let start = y.checked_mul(row)?;
+            let line = bytes.get(start..start.checked_add(line_len)?)?;
+            for px in line.chunks_exact(self.size) {
+                let [r, g, b] = self.rgb.map(|i| px[i]);
+                let a = self.alpha.map_or(255, |i| px[i]);
+                if self.premultiplied && a < 255 {
+                    out.extend_from_slice(&[
+                        unpremultiply(r, a),
+                        unpremultiply(g, a),
+                        unpremultiply(b, a),
+                        a,
+                    ]);
+                } else {
+                    out.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        image::RgbaImage::from_raw(width, height, out)
+    }
+}
+
+/// A color component premultiplied by `alpha`, back to straight, rounded.
+fn unpremultiply(c: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    let (c, alpha) = (u16::from(c), u16::from(alpha));
+    u8::try_from(((c * 255 + alpha / 2) / alpha).min(255)).unwrap_or(u8::MAX)
+}
+
 /// An `NSImage`'s pixels.
 fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
     capture(image)?.into_rgba()
 }
 
-/// An `NSImage`'s bitmap: read straight from it when it's plain 8-bit RGB(A),
-/// as WebKit's snapshots are; as PNG otherwise.
+/// An `NSImage`'s bitmap: its CGImage when it has one this reads, as
+/// WebKit's snapshots do (nothing is copied yet); else copied out of a
+/// bitmap when that's 8-bit RGB(A), as PNG otherwise.
 fn capture(image: &NSImage) -> Option<Captured> {
+    if let Some(cg) = cg_image(image)
+        && let Some(layout) = PixelLayout::of_cg(&cg)
+    {
+        return Some(Captured::Cg { image: cg, layout });
+    }
     let tiff = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
     let (w, h) = (usize::try_from(rep.pixelsWide()).ok()?, usize::try_from(rep.pixelsHigh()).ok()?);
@@ -1391,6 +1524,15 @@ fn capture(image: &NSImage) -> Option<Captured> {
     if !plain || data.is_null() {
         return png_bytes(image).map(Captured::Png);
     }
+    let layout = match samples {
+        3 => PixelLayout::RGB,
+        _ => PixelLayout {
+            size: 4,
+            rgb: [0, 1, 2],
+            alpha: Some(3),
+            premultiplied: !format.contains(NSBitmapFormat::AlphaNonpremultiplied),
+        },
+    };
     // SAFETY: a meshed 8-bit bitmap is `bytesPerRow * pixelsHigh` bytes at
     // `bitmapData`, owned by `rep`, which outlives this slice (copied here).
     let bytes = unsafe { std::slice::from_raw_parts(data, row * h) }.to_vec();
@@ -1398,9 +1540,21 @@ fn capture(image: &NSImage) -> Option<Captured> {
         bytes,
         width: u32::try_from(w).ok()?,
         height: u32::try_from(h).ok()?,
-        samples,
+        layout,
         row,
     })
+}
+
+/// The CGImage behind an `NSImage`, at its full pixel size: the one WebKit
+/// made a snapshot from, handed back as is.
+fn cg_image(image: &NSImage) -> Option<Retained<CGImage>> {
+    // Its biggest bitmap's size in pixels: a null rect would ask for its
+    // size in points, which on a Retina screen is half that.
+    let reps = image.representations();
+    let (w, h) = reps.iter().map(|rep| (rep.pixelsWide(), rep.pixelsHigh())).max()?;
+    let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w as f64, h as f64));
+    // SAFETY: `rect` is a valid rect for the call; no context or hints.
+    unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }
 }
 
 /// An `NSImage` as PNG.
@@ -1655,15 +1809,57 @@ mod tests {
     fn a_captured_snapshot_becomes_bgra() {
         // Two RGB pixels a row, rows padded to 8 bytes.
         let bytes = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
-        let captured = Captured::Plain { bytes, width: 2, height: 2, samples: 3, row: 8 };
+        let captured =
+            Captured::Plain { bytes, width: 2, height: 2, layout: PixelLayout::RGB, row: 8 };
         let image = captured.into_image().expect("an image");
         assert_eq!(
             image.as_bytes(0),
             Some(&[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255][..])
         );
         let rgba = vec![1, 2, 3, 4];
-        let captured = Captured::Plain { bytes: rgba, width: 1, height: 1, samples: 4, row: 4 };
+        let layout = PixelLayout { size: 4, rgb: [0, 1, 2], alpha: Some(3), premultiplied: false };
+        let captured = Captured::Plain { bytes: rgba, width: 1, height: 1, layout, row: 4 };
         assert_eq!(captured.into_image().expect("an image").as_bytes(0), Some(&[3, 2, 1, 4][..]));
+    }
+
+    #[test]
+    fn cg_layouts_find_each_channel() {
+        use CGImageAlphaInfo as A;
+        use CGImageByteOrderInfo as O;
+        let layout = |alpha, order| PixelLayout::of_cg_info(32, alpha, order);
+        // BGRA in memory, as WebKit's snapshots are.
+        let bgra = layout(A::PremultipliedFirst, O::Order32Little).expect("a layout");
+        assert_eq!((bgra.rgb, bgra.alpha, bgra.premultiplied), ([2, 1, 0], Some(3), true));
+        let rgba = layout(A::Last, O::OrderDefault).expect("a layout");
+        assert_eq!((rgba.rgb, rgba.alpha, rgba.premultiplied), ([0, 1, 2], Some(3), false));
+        let argb = layout(A::First, O::Order32Big).expect("a layout");
+        assert_eq!((argb.rgb, argb.alpha), ([1, 2, 3], Some(0)));
+        let xbgr = layout(A::NoneSkipLast, O::Order32Little).expect("a layout");
+        assert_eq!((xbgr.rgb, xbgr.alpha), ([3, 2, 1], None));
+        assert_eq!(PixelLayout::of_cg_info(24, A::None, O::OrderDefault), Some(PixelLayout::RGB));
+        // What it doesn't read: no alpha in 32 bits, 16-bit orders, alpha only.
+        assert_eq!(layout(A::None, O::OrderDefault), None);
+        assert_eq!(layout(A::Last, O::Order16Little), None);
+        assert_eq!(PixelLayout::of_cg_info(8, A::Only, O::OrderDefault), None);
+    }
+
+    #[test]
+    fn unpacking_straightens_premultiplied_pixels_and_skips_padding() {
+        let bgra = PixelLayout::of_cg_info(
+            32,
+            CGImageAlphaInfo::PremultipliedFirst,
+            CGImageByteOrderInfo::Order32Little,
+        )
+        .expect("a layout");
+        // One opaque pixel, one half-transparent red, then 4 bytes of padding.
+        let bytes = [30, 20, 10, 255, 0, 0, 128, 128, 9, 9, 9, 9];
+        let image = bgra.unpack(&bytes, 2, 1, 12).expect("an image");
+        assert_eq!(image.as_raw(), &[10, 20, 30, 255, 255, 0, 0, 128]);
+        // A transparent pixel stays black, not a division by zero.
+        assert_eq!(unpremultiply(0, 0), 0);
+        assert_eq!(unpremultiply(64, 128), 128);
+        // Too few bytes for the rows it says it has.
+        assert!(bgra.unpack(&bytes, 2, 2, 12).is_none());
     }
 
     #[test]
