@@ -125,7 +125,13 @@ So waste turns into lag, not just into heat.
   broadcast a host event for a change nothing draws. Batch streams to one update per frame
   at most.
 - **Keep render cheap and slow work off the main thread** (see the review skill's
-  `project.md`).
+  `project.md`). That includes file reads and writes on every event or plugin call:
+  after the Mac wakes, its security checks can make each one slow, and the window froze
+  for a minute that way once.
+- **Plugins mustn't answer their own echo.** An effect that causes an event the same
+  plugin (or another) answers with that effect again loops without the window getting a
+  turn. The host breaks it up and logs "host events in one pass, a loop?"; treat that
+  line as a bug.
 - **Measure when you touch rendering or invalidation.** That covers render code, `notify`,
   `refresh`, timers, animations, the epoch and broadcasts, in the host or in a plugin.
   Count draws and sample the main thread before and after, on a test instance launched with

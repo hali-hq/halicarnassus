@@ -530,6 +530,11 @@ impl Retry {
         self.next.is_none_or(|next| now >= next)
     }
 
+    /// How long until it's [`Retry::due`] (zero if it is).
+    pub fn until_due(&self, now: Instant) -> Duration {
+        self.next.map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
+    }
+
     /// How long to wait after the failures so far.
     pub fn delay(&self) -> Duration {
         let doublings = self.failures.saturating_sub(1).min(20);

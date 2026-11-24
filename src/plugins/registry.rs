@@ -1091,19 +1091,20 @@ pub fn generation(plugin_id: &str, cx: &App) -> u64 {
         .map_or(0, |e| e.generation)
 }
 
-/// Save every plugin's storage that a failed save left unsaved (at quit).
+/// Write every plugin's storage that isn't on disk yet (at quit).
 pub fn save_all_kv(cx: &App) {
-    let Some(registry) = cx.try_global::<PluginRegistry>() else {
-        return;
-    };
-    for instance in registry.entries.iter().filter_map(|e| e.instance.as_ref()) {
-        if let Ok(mut instance) = instance.try_borrow_mut() {
-            instance.state().save_kv(true);
+    if let Some(registry) = cx.try_global::<PluginRegistry>() {
+        for instance in registry.entries.iter().filter_map(|e| e.instance.as_ref()) {
+            if let Ok(mut instance) = instance.try_borrow_mut() {
+                instance.state().save_kv(true);
+            }
         }
     }
+    super::kv_writer::flush_all();
 }
 
 /// Call into a plugin. Effects it requests are applied right after.
+#[track_caller]
 pub fn call<R>(
     plugin_id: &str,
     cx: &mut App,
@@ -1116,7 +1117,9 @@ pub fn call<R>(
         return Err(format!("The plugin “{plugin_id}” is busy."));
     };
     let was_poisoned = guard.poisoned().is_some();
+    let started = std::time::Instant::now();
     let result = guard.call(cx, f);
+    super::storm::slow(plugin_id, started.elapsed(), std::panic::Location::caller());
     let state = guard.state();
     let effects = std::mem::take(&mut state.effects);
     state.save_kv(false);
@@ -1204,6 +1207,10 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
 
 /// Tell the plugins that care (see `interests`) about a host event.
 pub fn broadcast(event: t::HostEvent, cx: &mut App) {
+    // A loop of events waits for the run loop to turn (see `storm`).
+    if super::storm::hold(&event, cx) {
+        return;
+    }
     if trace_epoch() {
         eprintln!("[epoch] host event: {event:?}");
     }
@@ -1218,6 +1225,7 @@ pub fn broadcast(event: t::HostEvent, cx: &mut App) {
             .map(str::to_owned)
             .collect()
     };
+    let _called_for = super::storm::CalledFor::new(super::storm::name(&event));
     for id in ids {
         let _ = call(&id, cx, |p, s| p.call_on_host_event(s, &event));
     }
@@ -1599,6 +1607,9 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     }
     let state = app_state::get(cx);
     for effect in effects {
+        if !matches!(reach(&effect), Reach::Nothing) {
+            super::storm::effect_applied(plugin_id, &effect, cx);
+        }
         match effect {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),
