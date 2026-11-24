@@ -280,7 +280,7 @@ impl Local {
             _ => match chat::model_ids(&body) {
                 Some(ids) if ids.is_empty() => Status::Unavailable(format!(
                     "The server at {url} has no models yet. Settings › Providers › Local models \
-                     can start a thread that finds the best one for this Mac."
+                     can start a thread that finds the best one for this machine."
                 )),
                 Some(ids) => Status::Ready(ids),
                 None => Status::Unavailable(format!(
@@ -719,7 +719,8 @@ fn model(id: &str, default: bool) -> agent::Model {
     agent::Model {
         value: id.to_owned(),
         display_name: format!("{name}{tag}"),
-        description: if default { "On this Mac · default" } else { "On this Mac" }.to_owned(),
+        description: if default { "On this machine · default" } else { "On this machine" }
+            .to_owned(),
         effort_levels: vec![chat::THINKING.to_owned(), chat::QUICK.to_owned()],
     }
 }
@@ -962,7 +963,9 @@ fn clock(now: u64, utc_offset: i32) -> String {
 impl Plugin for Local {
     fn manifest(&self) -> Manifest {
         manifest(ID, NAME)
-            .description("Runs threads on small models served on this Mac, handing bigger work on")
+            .description(
+                "Runs threads on small models served on this machine, handing bigger work on",
+            )
             .capability("agent-provider")
             .capability("local-network")
             .capability("process")
@@ -991,7 +994,7 @@ impl Plugin for Local {
             )
             .setting(
                 "find",
-                "Finding the best model for this Mac",
+                "Find the best model for this machine",
                 "local best model benchmark download pull recommend",
             )
             .setting(
@@ -1005,7 +1008,7 @@ impl Plugin for Local {
                 "local escalate hand over claude codex model opus sonnet",
             )
             .command(LOOK, "Local models: Look for models again", None)
-            .command(FIND_BEST, "Local models: Find the best model for this Mac", None)
+            .command(FIND_BEST, "Local models: Find the best model for this machine", None)
             .command(TOGGLE_CONFIRM, "Local models: Ask before handing over (on/off)", None)
             .command(START_SERVER, "Local models: Start Ollama", None)
             .command(TOGGLE_MANAGED, "Local models: Let Halicarnassus run Ollama (on/off)", None)
@@ -1235,7 +1238,7 @@ impl Local {
             .gap(10.)
             .child(settings_heading("Model server", hl == Some("server")))
             .child(note(
-                "Run threads on small models served on this Mac: Ollama, LM Studio, llama.cpp or \
+                "Run threads on small models served on this machine: Ollama, LM Studio, llama.cpp or \
                  an MLX server, at any OpenAI-compatible URL. They answer quick questions about \
                  your threads, files and tasks without leaving the machine, and hand anything \
                  bigger to a bigger model.",
@@ -1327,22 +1330,15 @@ impl Local {
             .child(div().flex_col().gap(4.).children(rows))
     }
 
-    /// Start a thread that works out which model suits this Mac best.
+    /// Start a thread that works out which model suits this machine best.
+    /// What it does is in the tooltip, not on the page (asked by the user).
     fn find_row(highlighted: bool) -> El {
-        div()
-            .flex_col()
-            .gap(6.)
-            .child(div().h(6.))
-            .child(settings_heading("Finding the best model for this Mac", highlighted))
-            .child(note(
-                "Which small model is best depends on the Mac: its memory, its chip, what else \
-                 runs. This opens a new thread with a prompt that has it look at this Mac, pick \
-                 models that fit, try them on the questions local threads get (speed, memory, \
-                 right answers, handing over) and set the winner as the default. It runs on \
-                 your usual model, and asks before downloading or deleting as your permissions \
-                 say.",
-            ))
-            .child(div().flex_row().child(button("Find the best model…").on_click(FIND_BEST)))
+        let label = "Find the best model…";
+        let find = if highlighted { primary_button(label) } else { button(label) };
+        div().flex_row().child(find.on_click(FIND_BEST).tooltip(
+            "Opens a thread that tests small models on this machine and makes the best one the \
+             default. It asks before downloading.",
+        ))
     }
 
     /// Who runs Ollama: Halicarnassus (started at launch and whenever it

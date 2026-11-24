@@ -1477,7 +1477,7 @@ fn render_settings(highlighted: Option<&str>) -> El {
             )
     };
     let automatic = match &model {
-        Some(m) if flow::is_local(Some(m)) => "Now: a model on this Mac",
+        Some(m) if flow::is_local(Some(m)) => "Now: a model on this machine",
         _ => "Now: Haiku (no local model is ready)",
     };
     let providers = models::Providers::load();
@@ -1544,18 +1544,16 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .child(div().text_sm().text_color("text-muted").child(
             "The mini-agent (⌘⇧K) answers quick questions about Hal and its threads, \
                  and asks before it acts. A small model keeps it quick and cheap: one on this \
-                 Mac when there is one, which hands what it can't do to a bigger one (Settings \
+                 machine when there is one, which hands what it can't do to a bigger one (Settings \
                  › Providers › Local models choose which), in the same window. ⌥M in its \
                  window picks another model for the next question only.",
         ))
         .child(settings_heading("Model", highlighted == Some("model")))
         .child(div().flex_col().gap(2.).children(model_rows))
         .when_some(local_note(), |d, note| {
-            d.child(
-                div().text_xs().text_color("text-faint").child(format!(
-                    "Models on this Mac: {note} (Settings › Providers › Local models)"
-                )),
-            )
+            d.child(div().text_xs().text_color("text-faint").child(format!(
+                "Models on this machine: {note} (Settings › Providers › Local models)"
+            )))
         })
         .child(div().h(6.))
         .child(settings_heading("Effort", highlighted == Some("effort")))

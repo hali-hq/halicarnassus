@@ -88,7 +88,7 @@ pub fn context_label(tokens: u32) -> String {
 /// `context` tokens.
 pub fn start(binary: &str, url: &str, context: u32) -> Result<(), String> {
     let Some(listen) = local_address(url) else {
-        return Err(format!("{url} isn't on this Mac, so there's nothing to start here."));
+        return Err(format!("{url} isn't on this machine, so there's nothing to start here."));
     };
     process::forget(SERVER);
     Spawn::new([binary, "serve"])

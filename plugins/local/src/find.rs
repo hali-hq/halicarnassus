@@ -16,7 +16,7 @@ pub fn prompt(url: &str, context: Option<u32>) -> String {
         )
     });
     format!(
-        "Find the best small local model for this Mac, for Halicarnassus's local models provider \
+        "Find the best small local model for this machine, for Halicarnassus's local models provider \
 (`hal.local`), and make it the default.
 
 What it's for: local threads and the mini-agent (⌘⇧K) answer quick questions about the user's \
@@ -28,8 +28,9 @@ thinking on), and leaving memory for everything else the user runs.
 
 The model server is at {url} (OpenAI-compatible).{context}
 
-1. **Look at the Mac.** Chip and memory (`sysctl -n machdep.cpu.brand_string hw.memsize`), \
-how much memory is in use now (`memory_pressure`, `vm_stat`), free disk space, which server \
+1. **Look at the machine.** Its OS, chip or GPU and memory (on macOS `sysctl -n \
+machdep.cpu.brand_string hw.memsize`; on Linux `lscpu`, `free -h`, `nvidia-smi`), how much memory \
+is in use now (`memory_pressure` or `vm_stat` on macOS), free disk space, which server \
 runs at that URL and what it has (`curl -s {url}/models`; for Ollama also `ollama list` and \
 `ollama ps`). `hal call local status` says what the provider sees. Set a memory budget for the \
 model while loaded, and say what it is and why.
