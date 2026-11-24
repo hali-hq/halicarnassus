@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     host::{WebviewDialogInfo, WebviewDownload, WebviewInfo},
+    interests::{self, Interest, Topic},
     *,
 };
 
@@ -180,6 +181,15 @@ impl Plugin for Browser {
 
     fn init(&mut self, _previous: Option<String>) {
         self.pages = session::load(PAGES_KEY).unwrap_or_default();
+        // What a page does comes to us as its `changed` action, whatever we list.
+        interests::subscribe(&[
+            // Panes closed (`ViewsChanged`): their pages are closed too.
+            Interest::all(Topic::Views),
+            // The user answering the "web" question (`PluginsChanged`).
+            Interest::all(Topic::Plugins),
+            // Rebound keys (`KeybindingsChanged`): the keys taken and the hints.
+            Interest::all(Topic::Keybindings),
+        ]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {

@@ -798,6 +798,9 @@ impl Plugin for Codex {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Nothing of the app's: its settings draw only what it knows, and it
+        // hears about its own processes whatever it lists.
+        interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", "terminal", 1)]);
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");

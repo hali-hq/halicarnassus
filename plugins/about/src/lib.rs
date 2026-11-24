@@ -9,6 +9,7 @@
 //! picks the channel. A copy built from source shows neither.
 
 use hal_sdk::host::{AppDetails, AppUpdates};
+use hal_sdk::interests::{Interest, Topic};
 use hal_sdk::*;
 
 /// The card over the app.
@@ -228,6 +229,16 @@ impl Plugin for About {
             .command("check-updates", "Check for Updates", None)
             .command("install-update", "Install Update", None)
             .build()
+    }
+
+    fn init(&mut self, _previous: Option<String>) {
+        interests::subscribe(&[
+            // The version, the source checkout and the updater
+            // (`app_info`, `update_status`).
+            Interest::all(Topic::Settings),
+            // Claude Code's version (`cli_version`).
+            Interest::all(Topic::Models),
+        ]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {

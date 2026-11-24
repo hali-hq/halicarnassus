@@ -9,7 +9,10 @@
 
 use std::borrow::Cow;
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 /// How many of the project's files a search lists.
 const SHOWN_FILES: u32 = 12;
@@ -455,6 +458,16 @@ impl Plugin for Palette {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // What the list is made of: threads and the active one (`threads`),
+        // their statuses, other panes and what was used last (`catalog`),
+        // commands with their keys (`keybindings` and `plugins`), and the
+        // layouts and window panels (`plugins`).
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Catalog),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Plugins),
+        ]);
         // The list the palette kept itself: hand it to the host, oldest first
         // so the latest ends up in front.
         if let Some(old) = util::restore::<Vec<String>>(host::kv_get(OLD_RECENT_KEY)) {

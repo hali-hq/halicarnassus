@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use groups::{Group, Kind, Row};
+use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::json::Value;
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
@@ -22,6 +23,7 @@ mod groups;
 mod hal_call;
 mod time;
 
+const ID: &str = "hal.conversation";
 const CONTENT_MAX_W: f32 = 760.;
 /// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
 const COMPOSER_MAX_W: f32 = 780.;
@@ -143,7 +145,7 @@ persist!(Draft { selected, other, rev, at_q, at_o });
 
 impl Plugin for Conversation {
     fn manifest(&self) -> Manifest {
-        let built = manifest("hal.conversation", "Conversation")
+        let built = manifest(ID, "Conversation")
             .description("Thread header and transcript")
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
@@ -177,6 +179,7 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
+        self.subscribe(thread.as_deref());
         // The drawer's Session section. Before the bookkeeping below: it
         // isn't a conversation, so it mustn't take a question's keys when
         // it has the keyboard.
@@ -446,6 +449,63 @@ impl Plugin for Conversation {
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
+}
+
+impl Conversation {
+    /// Say what our views draw from (`interests`), so a conversation doesn't
+    /// render again when another thread streams. On every render: it costs
+    /// nothing when it's the same, and a view that now shows another thread
+    /// says so as it renders. `shown` is the thread of the view rendering.
+    fn subscribe(&self, shown: Option<&str>) {
+        // The threads our views show: this one (a view that just mounted
+        // isn't in `views` yet), the others on screen, and those that drew
+        // since the last frame. A view with no thread of its own shows the
+        // active one (`view_thread`).
+        let shows: BTreeSet<String> = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID)
+            .filter_map(entry_thread)
+            .chain(self.views.values().cloned())
+            .chain(shown.map(str::to_owned))
+            .collect();
+        // And threads with a question half answered, to hear when it's
+        // settled elsewhere or the thread is deleted (and drop the draft).
+        let with_drafts: BTreeSet<String> = shows
+            .iter()
+            .cloned()
+            .chain(self.drafts.keys().filter_map(|slot| slot_thread(slot)).map(str::to_owned))
+            .collect();
+        interests::subscribe(&[
+            // Their title, status and place (header, place line, the Session
+            // section), whether they run (tool calls' spinners), questions.
+            Interest::threads(Topic::Threads, with_drafts),
+            // Their transcripts.
+            Interest::threads(Topic::ThreadItems, shows),
+            // Which view has the keyboard (questions), and the drawer's section.
+            Interest::all(Topic::Views),
+            // The keys question cards and the drawer's button show.
+            Interest::all(Topic::Keybindings),
+            // The drawer's sections, and plugins' names in `hal call` rows.
+            Interest::all(Topic::Plugins),
+            // What plugins offer to mention, for the chips in sent messages.
+            Interest::all(Topic::Mentionables),
+            // The Session section's model.
+            Interest::all(Topic::Models),
+        ]);
+    }
+}
+
+/// The thread a view of ours on screen shows (as `view_thread`).
+fn entry_thread(v: ViewEntry) -> Option<String> {
+    let info = ViewInfo {
+        id: v.id,
+        surface: v.surface,
+        props: v.props,
+        reference: v.reference,
+        width: 0.,
+        height: 0.,
+    };
+    view_thread(&info)
 }
 
 /// What an item is to `groups`: thinking sits inside a group, a tool call

@@ -649,6 +649,14 @@ Rules:
   scripts or derive/proc macros, serde included. `hal_sdk::json` and `persist!` cover JSON.
 - `render()` runs whenever app state changes, so keep it cheap. Keep state in the plugin
   struct and change it in `handle()`; the host re-renders.
+- Say what you care about with `hal_sdk::interests::subscribe(&[Interest::all(Topic::Threads),
+  …])`, in `init`, or at the top of `render` when it follows what your views show (a thread
+  per view: `Interest::threads(Topic::ThreadItems, [id])`; repeats cost nothing). Then your
+  views render again only when a topic you listed changes or you handled something yourself,
+  and you hear only those topics' host events (your processes and watched paths always). Each
+  topic in the WIT (`enum topic`) lists the reads and events it covers; leave out one your
+  render reads and the view goes stale. A debug build of the app logs such reads. Until you
+  first call it, you get everything.
 - Pick where state outlives the plugin by how long it must last. `save_state` → `init` hands
   state over a clean hot reload only; a crashed plugin can't run it. `hal_sdk::session`
   (`get`/`set`, typed `load`/`save`) is host memory: it survives reloads and crashes but not

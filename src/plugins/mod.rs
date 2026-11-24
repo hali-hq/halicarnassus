@@ -311,7 +311,8 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         let before = cx.default_global::<ThreadSignatures>().0.insert(id.clone(), signature);
         let mut topics = Topics::default();
         if before != Some(signature) {
-            topics = topics.with(Topic::Threads);
+            // The catalog lists threads with their titles and status marks.
+            topics = topics.with(Topic::Threads).with(Topic::Catalog);
         }
         if items {
             topics = topics.with(Topic::ThreadItems);
@@ -321,7 +322,7 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         interests::bump(Change { topics, thread: Some(id), plugin: None }, cx);
     }
     if changes.list {
-        interests::bump(Change::topic(Topic::Threads), cx);
+        interests::bump(Change::topics(Topics::of(Topic::Threads).with(Topic::Catalog)), cx);
     }
 }
 

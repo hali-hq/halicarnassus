@@ -10805,7 +10805,9 @@ pub mod hal {
                 /// `focused-view`, `offscreen`, `current-workspace`,
                 /// `current-drag`. Events: `views-changed`, `focus-changed`.
                 Views,
-                /// Reads: `catalog`, `recent`. Event: `catalog-changed`.
+                /// Reads: `catalog`, `recent`. Event: `catalog-changed`. The
+                /// catalog lists threads by title and status, so a `threads` change
+                /// counts as a `catalog` change too.
                 Catalog,
                 /// Reads: `notifications`. Event: `notifications-changed`.
                 Notifications,
@@ -10881,7 +10883,8 @@ pub mod hal {
             pub struct Interest {
                 pub topic: Topic,
                 /// For `threads` and `thread-items`: only changes to these threads
-                /// (ids). None: every thread's, and the thread list itself.
+                /// (ids), and to the thread list as a whole (another thread made
+                /// active, projects reordered). None: every thread's.
                 pub threads: ::core::option::Option<_rt::Vec<_rt::String>>,
             }
             impl ::core::fmt::Debug for Interest {

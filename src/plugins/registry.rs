@@ -1566,8 +1566,9 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Notify(..)
         | Effect::WithdrawNotification(_)
         | Effect::DismissNotification(_)
-        | Effect::SetMentionables(_) => Reach::Own,
-        Effect::Visit(_) => Reach::Topics(Topics::of(wit::hal::plugin::host::Topic::Catalog)),
+        | Effect::SetMentionables(_)
+        // `recent::visit` tells those who care.
+        | Effect::Visit(_) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
         _ => Reach::Everything,
     }
@@ -2217,8 +2218,8 @@ pub(crate) mod tests {
             assert!(matches!(reach(&own), Reach::Own), "{own:?}");
         }
         assert!(matches!(
-            reach(&Effect::Visit("thread:t".into())),
-            Reach::Topics(topics) if topics == Topics::of(wit::hal::plugin::host::Topic::Catalog)
+            reach(&Effect::Changed(Topics::of(wit::hal::plugin::host::Topic::Settings))),
+            Reach::Topics(topics) if topics == Topics::of(wit::hal::plugin::host::Topic::Settings)
         ));
         for loud in
             [Effect::SelectThread("t".into()), Effect::SetLayout("hal.layouts/tiling".into())]

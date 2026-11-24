@@ -13,6 +13,7 @@ mod tiling;
 mod workspaces;
 
 use hal_sdk::{
+    interests::{Interest, Topic},
     json::{Persist, Value},
     *,
 };
@@ -431,6 +432,22 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // What the panes draw and the host events we handle. Not what's said
+        // in threads: a reply streaming doesn't change the layout.
+        interests::subscribe(&[
+            // Every thread: pane titles and status marks (the catalog's
+            // threads come from them), pickers, the active thread, the
+            // projects workspaces belong to, threads deleted.
+            Interest::all(Topic::Threads),
+            // Pane and tab titles, pickers, recent places.
+            Interest::all(Topic::Catalog),
+            // Focus moving to a view in a pane focuses that pane.
+            Interest::all(Topic::Views),
+            // Whether our layout is the one shown; panels in the catalog.
+            Interest::all(Topic::Plugins),
+            // The last-pane notice names the keys that close a workspace.
+            Interest::all(Topic::Keybindings),
+        ]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[
             ("tab-drop".into(), Axis::Horizontal),

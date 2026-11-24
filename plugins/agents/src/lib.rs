@@ -11,7 +11,10 @@
 
 use std::collections::HashMap;
 
-use hal_sdk::{json, *};
+use hal_sdk::{
+    interests::{Interest, Topic},
+    json, *,
+};
 
 const ID: &str = "hal.agents";
 /// Where the conversation mounts its drawer's sections.
@@ -122,10 +125,13 @@ impl Plugin for Agents {
             summary: SUMMARY.into(),
             order: 5,
         }]);
+        declare(None);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let Some(thread) = prop(view, "thread").filter(|t| !t.is_empty()) else {
+        let thread = prop(view, "thread").filter(|t| !t.is_empty());
+        declare(thread.as_deref());
+        let Some(thread) = thread else {
             return div();
         };
         let agents = self.agents(&thread);
@@ -354,6 +360,28 @@ impl Agents {
         self.open.insert(thread.clone(), agents[next].call.item);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
+}
+
+/// Say what the sections care about: what's said in the threads they show
+/// (`rendering`, the one being drawn, and those of the others on screen).
+fn declare(rendering: Option<&str>) {
+    let shown = host::views().into_iter().filter(|v| v.plugin == ID).filter_map(|v| {
+        let thread = json::Value::parse(&v.props)?.get("thread")?.as_str()?.to_owned();
+        (!thread.is_empty()).then_some(thread)
+    });
+    let threads: Vec<String> = rendering.map(str::to_owned).into_iter().chain(shown).collect();
+    interests::subscribe(&[
+        // Which threads the sections show (`views`).
+        Interest::all(Topic::Views),
+        // Their agent calls (`thread_items`, `thread_item`): only those
+        // threads', as what's said streams.
+        Interest::threads(Topic::ThreadItems, threads),
+        // Their tasks, status and reports (`thread_tasks`, `thread`,
+        // `task_report`), and any thread deleted, to forget it.
+        Interest::all(Topic::Threads),
+        // The section's keys (`keys_for`, read again when they change).
+        Interest::all(Topic::Keybindings),
+    ]);
 }
 
 fn call_of(item: u64, tool: ToolItem) -> Call {

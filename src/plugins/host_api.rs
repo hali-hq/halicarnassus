@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use super::{
-    interests::Topics,
+    interests::{Read, Topics},
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
@@ -68,7 +68,7 @@ impl Host for HostState {
     // ---- Reading app state ---------------------------------------------------
 
     fn projects(&mut self) -> Vec<t::Project> {
-        self.reads("projects", &[Topic::Threads], None);
+        self.reads("projects", &[Topic::Threads], Read::List);
         let cx = self.app();
         let state = app_state::get(cx);
         state
@@ -84,34 +84,34 @@ impl Host for HostState {
     }
 
     fn threads(&mut self) -> Vec<t::ThreadSummary> {
-        self.reads("threads", &[Topic::Threads], None);
+        self.reads("threads", &[Topic::Threads], Read::EveryThread);
         let cx = self.app();
         let state = app_state::get(cx);
         state.read(cx).all_threads().map(|t| thread_summary(t.read(cx))).collect()
     }
 
     fn active_thread(&mut self) -> Option<String> {
-        self.reads("active-thread", &[Topic::Threads], None);
+        self.reads("active-thread", &[Topic::Threads], Read::List);
         let cx = self.app();
         app_state::get(cx).read(cx).active_id(cx)
     }
 
     fn thread(&mut self, id: String) -> Option<t::ThreadInfo> {
-        self.reads("thread", &[Topic::Threads], Some(&id));
+        self.reads("thread", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
         Some(thread_info(thread.read(cx), cx))
     }
 
     fn thread_location(&mut self, id: String) -> Option<t::WorkLocation> {
-        self.reads("thread-location", &[Topic::Threads], Some(&id));
+        self.reads("thread-location", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
         Some(work_location(thread.read(cx)))
     }
 
     fn thread_tasks(&mut self, thread: String) -> Vec<t::BackgroundTask> {
-        self.reads("thread-tasks", &[Topic::Threads], Some(&thread));
+        self.reads("thread-tasks", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
             return Vec::new();
@@ -120,7 +120,7 @@ impl Host for HostState {
     }
 
     fn thread_finished_unseen(&mut self, thread: String) -> bool {
-        self.reads("thread-finished-unseen", &[Topic::Threads], Some(&thread));
+        self.reads("thread-finished-unseen", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         app_state::get(cx)
             .read(cx)
@@ -129,14 +129,14 @@ impl Host for HostState {
     }
 
     fn task_report(&mut self, thread: String, task: String) -> Option<String> {
-        self.reads("task-report", &[Topic::Threads], Some(&thread));
+        self.reads("task-report", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         entity.read(cx).tasks.get(&task)?.report.clone()
     }
 
     fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
-        self.reads("thread-items", &[Topic::ThreadItems], Some(&thread));
+        self.reads("thread-items", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
         let state = app_state::get(cx);
         let state = state.read(cx);
@@ -154,7 +154,7 @@ impl Host for HostState {
     }
 
     fn thread_item(&mut self, thread: String, item: u64) -> Option<t::Item> {
-        self.reads("thread-item", &[Topic::ThreadItems], Some(&thread));
+        self.reads("thread-item", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
@@ -163,7 +163,7 @@ impl Host for HostState {
     }
 
     fn item_sender(&mut self, thread: String, item: u64) -> Option<t::MessageSender> {
-        self.reads("item-sender", &[Topic::ThreadItems], Some(&thread));
+        self.reads("item-sender", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
@@ -175,7 +175,7 @@ impl Host for HostState {
     }
 
     fn item_meta(&mut self, thread: String, item: u64) -> Vec<(String, String)> {
-        self.reads("item-meta", &[Topic::ThreadItems], Some(&thread));
+        self.reads("item-meta", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
             return Vec::new();
@@ -190,7 +190,7 @@ impl Host for HostState {
     }
 
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
-        self.reads("item-time", &[Topic::ThreadItems], Some(&thread));
+        self.reads("item-time", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
@@ -198,7 +198,7 @@ impl Host for HostState {
     }
 
     fn models(&mut self) -> Vec<t::ModelInfo> {
-        self.reads("models", &[Topic::Models], None);
+        self.reads("models", &[Topic::Models], Read::List);
         let cx = self.app();
         let model = |m: &agent::ModelInfo, value: String| t::ModelInfo {
             value,
@@ -218,7 +218,7 @@ impl Host for HostState {
     }
 
     fn providers(&mut self) -> Vec<t::ProviderInfo> {
-        self.reads("providers", &[Topic::Models], None);
+        self.reads("providers", &[Topic::Models], Read::List);
         let cx = self.app();
         let claude = t::ProviderInfo {
             id: agent::CLAUDE.into(),
@@ -237,7 +237,7 @@ impl Host for HostState {
     }
 
     fn thread_provider(&mut self, thread: String) -> Option<String> {
-        self.reads("thread-provider", &[Topic::Threads], Some(&thread));
+        self.reads("thread-provider", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
         Some(agent::session::provider_or_default(thread.read(cx).provider.as_deref()).to_owned())
@@ -278,7 +278,7 @@ impl Host for HostState {
     }
 
     fn importable(&mut self) -> String {
-        self.reads("importable", &[Topic::Plugins], None);
+        self.reads("importable", &[Topic::Plugins], Read::List);
         crate::import::importable(self.app())
     }
 
@@ -306,7 +306,7 @@ impl Host for HostState {
     }
 
     fn cli_version(&mut self) -> Option<String> {
-        self.reads("cli-version", &[Topic::Models], None);
+        self.reads("cli-version", &[Topic::Models], Read::List);
         let cx = self.app();
         cx.try_global::<ModelCatalog>()?.cli_version.clone()
     }
@@ -390,7 +390,7 @@ impl Host for HostState {
         Ok(())
     }
     fn archived_threads(&mut self) -> Vec<t::ArchivedThread> {
-        self.reads("archived-threads", &[Topic::Threads], None);
+        self.reads("archived-threads", &[Topic::Threads], Read::List);
         let cx = self.app();
         let state = app_state::get(cx);
         state
@@ -507,7 +507,7 @@ impl Host for HostState {
         self.effects.push(Effect::SendQueued(thread, id));
     }
     fn outgoing_sender(&mut self, thread: String, id: u64) -> Option<t::MessageSender> {
-        self.reads("outgoing-sender", &[Topic::Threads], Some(&thread));
+        self.reads("outgoing-sender", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let outgoing = entity.read(cx).outbox.iter().find(|o| o.id == id)?;
@@ -602,12 +602,12 @@ impl Host for HostState {
         self.effects.push(Effect::Extend(extensions));
     }
     fn extensions(&mut self, point: String) -> Vec<t::ExtensionRef> {
-        self.reads("extensions", &[Topic::Plugins], None);
+        self.reads("extensions", &[Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().extensions(&point, cx.global::<super::config::UiConfig>())
     }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
-        self.reads("mentionables", &[Topic::Mentionables], None);
+        self.reads("mentionables", &[Topic::Mentionables], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>()
             .mentionables(Path::new(&cwd), cx.global::<super::config::UiConfig>())
@@ -667,7 +667,7 @@ impl Host for HostState {
         self.effects.push(Effect::WithdrawNotification(key));
     }
     fn notifications(&mut self) -> Vec<t::Notification> {
-        self.reads("notifications", &[Topic::Notifications], None);
+        self.reads("notifications", &[Topic::Notifications], Read::List);
         self.app()
             .try_global::<super::notifications::Notifications>()
             .map(|n| n.items().to_vec())
@@ -702,7 +702,7 @@ impl Host for HostState {
     }
 
     fn views(&mut self) -> Vec<t::ViewEntry> {
-        self.reads("views", &[Topic::Views], None);
+        self.reads("views", &[Topic::Views], Read::List);
         let cx = self.app();
         cx.try_global::<super::screen::Screen>()
             .map(|s| s.views.iter().map(super::screen::ViewRecord::to_wit).collect())
@@ -710,7 +710,7 @@ impl Host for HostState {
     }
 
     fn focused_view(&mut self) -> Option<u64> {
-        self.reads("focused-view", &[Topic::Views], None);
+        self.reads("focused-view", &[Topic::Views], Read::List);
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
     }
 
@@ -719,7 +719,7 @@ impl Host for HostState {
     }
 
     fn offscreen(&mut self) -> Vec<String> {
-        self.reads("offscreen", &[Topic::Views], None);
+        self.reads("offscreen", &[Topic::Views], Read::List);
         super::screen::offscreen(self.app())
     }
 
@@ -730,7 +730,7 @@ impl Host for HostState {
     }
 
     fn current_workspace(&mut self) -> Option<t::WorkspaceContext> {
-        self.reads("current-workspace", &[Topic::Views], None);
+        self.reads("current-workspace", &[Topic::Views], Read::List);
         let super::screen::WorkspaceContext { project, thread } =
             super::screen::current_workspace(self.app())?;
         Some(t::WorkspaceContext { project, thread })
@@ -781,7 +781,7 @@ impl Host for HostState {
     }
 
     fn current_drag(&mut self) -> Option<t::DragState> {
-        self.reads("current-drag", &[Topic::Views], None);
+        self.reads("current-drag", &[Topic::Views], Read::List);
         super::view::followed_drag(&self.plugin_id, self.app())
     }
 
@@ -798,7 +798,7 @@ impl Host for HostState {
     }
 
     fn scoped_commands(&mut self) -> Vec<String> {
-        self.reads("scoped-commands", &[Topic::Plugins], None);
+        self.reads("scoped-commands", &[Topic::Plugins], Read::List);
         self.app().global::<super::registry::PluginRegistry>().scoped_commands()
     }
 
@@ -807,7 +807,7 @@ impl Host for HostState {
     }
 
     fn catalog(&mut self) -> Vec<t::CatalogItem> {
-        self.reads("catalog", &[Topic::Catalog], None);
+        self.reads("catalog", &[Topic::Catalog], Read::List);
         super::screen::catalog(self.app())
     }
 
@@ -816,14 +816,14 @@ impl Host for HostState {
     }
 
     fn recent(&mut self) -> Vec<String> {
-        self.reads("recent", &[Topic::Catalog], None);
+        self.reads("recent", &[Topic::Catalog], Read::List);
         super::recent::keys(self.app())
     }
 
     // ---- Layout & plugins --------------------------------------------------------
 
     fn current_layout(&mut self) -> String {
-        self.reads("current-layout", &[Topic::Plugins], None);
+        self.reads("current-layout", &[Topic::Plugins], Read::List);
         let cx = self.app();
         registry::current_layout(cx).unwrap_or_default()
     }
@@ -831,12 +831,12 @@ impl Host for HostState {
         self.effects.push(Effect::SetLayout(layout));
     }
     fn surfaces(&mut self) -> Vec<t::SurfaceRef> {
-        self.reads("surfaces", &[Topic::Plugins], None);
+        self.reads("surfaces", &[Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().surfaces()
     }
     fn keybindings(&mut self) -> Vec<t::Keybinding> {
-        self.reads("keybindings", &[Topic::Keybindings], None);
+        self.reads("keybindings", &[Topic::Keybindings], Read::List);
         super::keys::all(self.app())
     }
     fn set_keybinding(&mut self, id: String, keys: Option<Vec<String>>) -> Result<(), String> {
@@ -856,7 +856,7 @@ impl Host for HostState {
         Ok(())
     }
     fn keys_for(&mut self, name: String) -> Vec<String> {
-        self.reads("keys-for", &[Topic::Keybindings], None);
+        self.reads("keys-for", &[Topic::Keybindings], Read::List);
         let plugin = self.plugin_id.clone();
         super::keys::keys_for(&plugin, &name, self.app())
     }
@@ -864,12 +864,12 @@ impl Host for HostState {
         self.effects.push(Effect::CaptureKeys(on));
     }
     fn settings_sections(&mut self) -> Vec<t::SettingsSection> {
-        self.reads("settings-sections", &[Topic::Plugins], None);
+        self.reads("settings-sections", &[Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().settings_sections_with(cx.global::<super::config::UiConfig>())
     }
     fn commands(&mut self) -> Vec<t::CommandRef> {
-        self.reads("commands", &[Topic::Keybindings, Topic::Plugins], None);
+        self.reads("commands", &[Topic::Keybindings, Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().commands()
     }
@@ -880,7 +880,7 @@ impl Host for HostState {
         self.effects.push(Effect::CallPlugin(plugin, method, args));
     }
     fn plugins(&mut self) -> Vec<t::PluginStatus> {
-        self.reads("plugins", &[Topic::Plugins], None);
+        self.reads("plugins", &[Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().statuses(cx)
     }
@@ -894,7 +894,7 @@ impl Host for HostState {
         self.effects.push(Effect::SetPluginEnabled(id, enabled));
     }
     fn plugin_sources(&mut self) -> Vec<t::PluginSource> {
-        self.reads("plugin-sources", &[Topic::Plugins], None);
+        self.reads("plugin-sources", &[Topic::Plugins], Read::List);
         let cx = self.app();
         cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>())
     }
@@ -936,7 +936,7 @@ impl Host for HostState {
     }
 
     fn toolchain(&mut self) -> t::ToolchainInfo {
-        self.reads("toolchain", &[Topic::Settings], None);
+        self.reads("toolchain", &[Topic::Settings], Read::List);
         use super::toolchain::{State, ToolchainStatus};
         let cx = self.app();
         let state = cx.try_global::<ToolchainStatus>().map(|s| s.0.clone());
@@ -989,7 +989,7 @@ impl Host for HostState {
     // ---- Settings ----------------------------------------------------------------
 
     fn claude_config(&mut self) -> t::ClaudeConfigInfo {
-        self.reads("claude-config", &[Topic::Settings], None);
+        self.reads("claude-config", &[Topic::Settings], Read::List);
         use crate::claude::config_dir;
         let show = |p: &Path| config_dir::tidy(p);
         t::ClaudeConfigInfo {
@@ -1022,7 +1022,7 @@ impl Host for HostState {
         crate::settings::update(|s| s.prompt_cache_1h = on)
     }
     fn idle_session_minutes(&mut self) -> u32 {
-        self.reads("idle-session-minutes", &[Topic::Settings], None);
+        self.reads("idle-session-minutes", &[Topic::Settings], Read::List);
         crate::settings::get(|s| s.idle_session_minutes)
     }
     fn set_idle_session_minutes(&mut self, minutes: u32) -> Result<(), String> {
@@ -1030,7 +1030,7 @@ impl Host for HostState {
         crate::settings::update(|s| s.idle_session_minutes = minutes)
     }
     fn new_thread_defaults(&mut self) -> t::ThreadDefaults {
-        self.reads("new-thread-defaults", &[Topic::Settings], None);
+        self.reads("new-thread-defaults", &[Topic::Settings], Read::List);
         crate::settings::get(|s| t::ThreadDefaults {
             model: s.new_thread_model.clone(),
             effort: s.new_thread_effort.clone(),
@@ -1080,7 +1080,7 @@ impl Host for HostState {
     // ---- Capabilities (src/processes/grants.rs) ------------------------------------
 
     fn capability(&mut self, name: String) -> t::CapabilityState {
-        self.reads("capability", &[Topic::Plugins], None);
+        self.reads("capability", &[Topic::Plugins], Read::List);
         crate::processes::grants::state(self, &name)
     }
 
@@ -1321,7 +1321,7 @@ impl Host for HostState {
             .collect()
     }
     fn log_to_disk(&mut self) -> Option<u64> {
-        self.reads("log-to-disk", &[Topic::Settings], None);
+        self.reads("log-to-disk", &[Topic::Settings], Read::List);
         crate::log::disk_until()
     }
     fn log_file(&mut self) -> String {
@@ -1331,7 +1331,7 @@ impl Host for HostState {
         self.effects.push(Effect::SetMenus(menus));
     }
     fn app_info(&mut self) -> h::AppDetails {
-        self.reads("app-info", &[Topic::Settings], None);
+        self.reads("app-info", &[Topic::Settings], Read::List);
         let cx = self.app();
         if crate::instance::host_changes_stale(cx) {
             self.effects.push(Effect::RefreshHostChanges);
@@ -1339,7 +1339,7 @@ impl Host for HostState {
         crate::instance::details(self.app())
     }
     fn update_status(&mut self) -> h::AppUpdates {
-        self.reads("update-status", &[Topic::Settings], None);
+        self.reads("update-status", &[Topic::Settings], Read::List);
         let status = crate::updater::status(self.app());
         h::AppUpdates {
             supported: status.supported,
@@ -1465,28 +1465,26 @@ impl Host for HostState {
 }
 
 impl HostState {
-    /// A read of app state in `topics` (about `thread`, or every thread):
+    /// A read of app state in `topics` (of what `read` says):
     /// in a debug build, while the plugin renders, say once if it didn't
     /// declare them (`subscribe`), since its views would go stale.
-    fn reads(&mut self, what: &'static str, topics: &[Topic], thread: Option<&str>) {
+    fn reads(&mut self, what: &'static str, topics: &[Topic], read: Read) {
         if !cfg!(debug_assertions) {
             return;
         }
         let Some(declared) = &self.render_check else {
             return;
         };
-        let Some(missing) = topics.iter().find(|&&topic| !declared.covers(topic, thread)) else {
+        let Some(missing) = topics.iter().find(|&&topic| !declared.covers(topic, read)) else {
             return;
         };
         if !self.warned_reads.insert(what) {
             return;
         }
-        let whose = match thread {
-            Some(id) => format!(" for thread {id}"),
-            None if matches!(missing, Topic::Threads | Topic::ThreadItems) => {
-                " for every thread".to_owned()
-            }
-            None => String::new(),
+        let whose = match read {
+            Read::Thread(id) => format!(" for thread {id}"),
+            Read::EveryThread => " for every thread".to_owned(),
+            Read::List => String::new(),
         };
         plugin_log!(
             self.plugin_id,

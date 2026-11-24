@@ -81,9 +81,21 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 - **Don't bump or broadcast for a change nothing draws.** Every bump still costs each
   on-screen plugin a `render` call. Every broadcast also calls every plugin's
   `on-host-event`. Never bump in a loop or per delta.
+- **Only the plugins a change concerns render.** A plugin declares the topics it cares about
+  (`host::subscribe`, see `plugins::interests`). `interests::bump` takes a `Change` (topics,
+  maybe one thread, maybe the plugin that handled something), and a view skips `render` unless
+  its plugin was concerned since it last rendered. `bump_epoch` is `Change::everything()`:
+  fine for rare changes, but a change that can come often (per chunk, per keystroke, per
+  timer) should say what it is. Host events go only to plugins that listed their topic.
+  - **should fix:** a frequent bump with `bump_epoch` where the topic is known, or a host
+    read with no topic (`HostState::reads`) whose result changes without an event.
+  - **must fix:** a new host read in a topic's area without `reads(...)`, a new broadcast
+    host event missing from `interests::event_change`, or a change to state a topic covers
+    that doesn't bump that topic: declared plugins then show it stale.
+  - `HAL_NO_INTERESTS=1` ignores declarations, to tell a missed interest from other bugs.
 - **Where the time goes:** in a profile with threads working, about 40% of each frame was
-  plugin `render` calls before views were cached. Now most of a quiet frame's cost is those
-  calls (task T-o2y4's phase 2 is about skipping them).
+  plugin `render` calls before views were cached. Interests (T-9iyr) skip the calls for
+  plugins a change doesn't concern.
 - **Telling whether caching caused a bug:** `HAL_NO_VIEW_CACHE=1` draws every view on
   every frame, as before caching. A bug that goes away with it is a missing invalidation.
 

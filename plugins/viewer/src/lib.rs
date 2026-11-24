@@ -25,7 +25,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.viewer";
 /// Session-state key for the open files: absolute path → handle.
@@ -162,6 +165,14 @@ impl Plugin for Viewer {
         // in file panes, and there win over the same keys elsewhere (⌘L
         // focuses the composer anywhere else).
         host::scope_commands(&COMMANDS.map(str::to_owned));
+        interests::subscribe(&[
+            // Panes closed (`ViewsChanged`): their files are closed too.
+            Interest::all(Topic::Views),
+            // The user answering the "read files" question (`PluginsChanged`).
+            Interest::all(Topic::Plugins),
+            // Rebound keys (`KeybindingsChanged`), sent on to the file views.
+            Interest::all(Topic::Keybindings),
+        ]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {

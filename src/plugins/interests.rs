@@ -109,6 +109,10 @@ impl Change {
         Change { topics: Topics::of(topic), ..Change::default() }
     }
 
+    pub fn topics(topics: Topics) -> Self {
+        Change { topics, ..Change::default() }
+    }
+
     /// A change to `topic` about one thread.
     pub fn thread(topic: Topic, thread: impl Into<String>) -> Self {
         Change { topics: Topics::of(topic), thread: Some(thread.into()), plugin: None }
@@ -167,18 +171,36 @@ impl Declared {
 
     /// Whether `change` concerns a plugin that declared this.
     pub fn wants(&self, change: &Change) -> bool {
-        change.topics.iter().any(|topic| self.covers(topic, change.thread.as_deref()))
+        let thread = change.thread.as_deref();
+        change
+            .topics
+            .iter()
+            .any(|topic| self.0[index(topic)].as_ref().is_some_and(|s| s.covers(thread)))
     }
 
-    /// Whether it listed `topic`, for `thread` (`None`: every thread).
-    pub fn covers(&self, topic: Topic, thread: Option<&str>) -> bool {
-        match &self.0[index(topic)] {
-            None => false,
-            Some(Scope::All) => true,
-            // Reading every thread's state is covered only by every thread.
-            Some(scope @ Scope::Threads(_)) => thread.is_some() && scope.covers(thread),
+    /// Whether it listed what a read of `topic` reads.
+    pub fn covers(&self, topic: Topic, read: Read) -> bool {
+        match (&self.0[index(topic)], read) {
+            (None, _) => false,
+            (Some(Scope::All), _) | (Some(Scope::Threads(_)), Read::List) => true,
+            (Some(Scope::Threads(ids)), Read::Thread(id)) => ids.contains(id),
+            (Some(Scope::Threads(_)), Read::EveryThread) => false,
         }
     }
+}
+
+/// What a host read reads of its topic, for checking it against a
+/// declaration ([`Declared::covers`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Read<'a> {
+    /// The topic as a whole, or for thread topics the list as a whole
+    /// (projects, the active thread), which a change to reaches every
+    /// plugin that listed the topic, for any threads.
+    List,
+    /// One thread's state.
+    Thread(&'a str),
+    /// Every thread's state (`threads`).
+    EveryThread,
 }
 
 struct PluginInterest {
@@ -368,11 +390,15 @@ mod tests {
 
     #[test]
     fn reads_are_covered_by_their_threads() {
-        let declared = Declared::new(&[interest(Topic::ThreadItems, Some(&["a"]))]);
-        assert!(declared.covers(Topic::ThreadItems, Some("a")));
-        assert!(!declared.covers(Topic::ThreadItems, Some("b")));
-        // Every thread's items aren't covered by one thread's.
-        assert!(!declared.covers(Topic::ThreadItems, None));
-        assert!(!declared.covers(Topic::Threads, Some("a")));
+        let declared = Declared::new(&[interest(Topic::Threads, Some(&["a"]))]);
+        assert!(declared.covers(Topic::Threads, Read::Thread("a")));
+        assert!(!declared.covers(Topic::Threads, Read::Thread("b")));
+        // Every thread's state isn't covered by one thread's...
+        assert!(!declared.covers(Topic::Threads, Read::EveryThread));
+        // ...but the list as a whole is: its changes reach every scope.
+        assert!(declared.covers(Topic::Threads, Read::List));
+        assert!(!declared.covers(Topic::ThreadItems, Read::Thread("a")));
+        let everything = Declared::new(&[interest(Topic::Threads, None)]);
+        assert!(everything.covers(Topic::Threads, Read::EveryThread));
     }
 }

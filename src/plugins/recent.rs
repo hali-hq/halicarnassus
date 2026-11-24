@@ -84,7 +84,13 @@ pub fn visit(key: &str, cx: &mut App) {
         return;
     }
     recent.generation += 1;
-    if std::mem::replace(&mut recent.saving, true) {
+    let saving = std::mem::replace(&mut recent.saving, true);
+    // Pickers and ⌘K list what's recent first.
+    super::interests::bump(
+        super::interests::Change::topic(super::runtime::wit::hal::plugin::host::Topic::Catalog),
+        cx,
+    );
+    if saving {
         return;
     }
     cx.spawn(async move |cx| {

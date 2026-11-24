@@ -26,7 +26,10 @@ mod policy;
 
 use std::collections::{BTreeMap, HashMap};
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.mini-agent";
 /// The compact window.
@@ -193,11 +196,14 @@ impl Plugin for MiniAgent {
             summary: String::new(),
             order: 0,
         }]);
+        self.subscribe();
         // Prompts that came while this plugin wasn't loaded to answer them.
         self.allow_reads();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        // A day added since (cheap when nothing changed).
+        self.subscribe();
         match view.surface.as_str() {
             SECTION => self.render_days(),
             SETTINGS_PANEL => render_settings(highlighted_setting(view).as_deref()),
@@ -285,6 +291,25 @@ impl MiniAgent {
 
     fn is_mine(&self, thread: &str) -> bool {
         self.days.values().any(|id| id == thread)
+    }
+
+    /// Say what this plugin cares about.
+    fn subscribe(&self) {
+        // The days in the sidebar, the projects to hand off to, and the
+        // prompts and turns it answers (`threads`, every thread: it reads
+        // the list and the active thread). The window shows what's said
+        // only in its own days' threads (`thread-items`, just those). The
+        // model chip and Settings list the models (`models`); hints show
+        // keys (`keybindings`); the hand-off reads the data folder
+        // (`settings`, as `app-info`).
+        let days = self.days.values().map(String::as_str);
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::threads(Topic::ThreadItems, days),
+            Interest::all(Topic::Models),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Settings),
+        ]);
     }
 
     fn save_days(&self) {
@@ -472,6 +497,7 @@ impl MiniAgent {
         let id = host::start_thread_with(&host::app_info().data_dir, message, &options)?;
         self.days.insert(day::key(today), id);
         self.save_days();
+        self.subscribe();
         Ok(())
     }
 

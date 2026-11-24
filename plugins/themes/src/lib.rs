@@ -364,6 +364,8 @@ impl Plugin for Themes {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Nothing of the app's: Appearance draws only what it keeps itself.
+        interests::subscribe(&[]);
         let saved = |key: &str, len: usize| {
             host::kv_get(key).and_then(|s| s.parse().ok()).filter(|l: &usize| *l < len)
         };

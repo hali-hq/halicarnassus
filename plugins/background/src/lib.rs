@@ -6,7 +6,10 @@
 //! The host follows them from Claude Code's stream (`host::thread_tasks`);
 //! stopping one is Claude Code's own `stop_task` (`host::stop_task`).
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.background";
 /// Where the conversation mounts its drawer's sections.
@@ -57,6 +60,13 @@ impl Plugin for Background {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        interests::subscribe(&[
+            // Each thread's tasks (`thread_tasks`). Not what's said in
+            // threads: the sections don't draw it.
+            Interest::all(Topic::Threads),
+            // Its keys (`keys_for`, read again when they change).
+            Interest::all(Topic::Keybindings),
+        ]);
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: SECTION.into(),

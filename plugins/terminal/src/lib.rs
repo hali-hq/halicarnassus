@@ -6,7 +6,10 @@
 //! carried over hot reloads with `save_state`. After a reload or crash the
 //! plugin picks its processes back up with `host::processes()`.
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.terminal";
 /// The tabbed panel, as a reference.
@@ -105,6 +108,18 @@ impl Plugin for Terminal {
         self.shell = host::kv_get(SHELL_KEY).unwrap_or_default();
         self.font_size =
             host::kv_get(FONT_KEY).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_FONT_SIZE);
+        // Our processes' output, titles and exits come whatever we list.
+        interests::subscribe(&[
+            // Panels and panes opened and closed (`ViewsChanged`), and
+            // whether a terminal has a pane of its own.
+            Interest::all(Topic::Views),
+            // The user letting us run programs (`PluginsChanged`).
+            Interest::all(Topic::Plugins),
+            // The active thread's folder, which a shell started from render
+            // opens in. Only taken then, but listed so a debug build's check
+            // of what render reads stays quiet; threads change rarely.
+            Interest::all(Topic::Threads),
+        ]);
     }
 
     fn save_state(&self) -> Option<String> {

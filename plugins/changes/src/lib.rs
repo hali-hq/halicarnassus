@@ -32,6 +32,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
+    interests::{self, Interest, Topic},
     json,
     process::{self, Output, Spawn},
     *,
@@ -131,6 +132,14 @@ struct Subject {
 fn acts_as_pane(view: &ViewInfo) -> bool {
     view.surface == PANE
         || (view.surface == SECTION && prop(view, "thread").is_none_or(|t| t.is_empty()))
+}
+
+/// The thread a drawer section, summary or diff view shows.
+fn thread_of(view: &ViewInfo) -> Option<String> {
+    match view.surface.as_str() {
+        DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
+        _ => prop(view, "thread"),
+    }
 }
 
 /// Whether a subject is a checkout (a pane's), not a thread.
@@ -234,6 +243,7 @@ impl Plugin for Changes {
         self.split = vec![0.35, 0.65];
         // The pane's launcher, listed before any pane is open.
         self.publish();
+        self.declare(None);
     }
 
     fn call(
@@ -259,22 +269,8 @@ impl Plugin for Changes {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        if acts_as_pane(view) {
-            return self.pane(view);
-        }
-        let thread = match view.surface.as_str() {
-            DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
-            _ => prop(view, "thread"),
-        };
-        let Some(thread) = thread.filter(|t| !t.is_empty()) else {
-            return div();
-        };
-        self.track(&thread);
-        match view.surface.as_str() {
-            SUMMARY => self.summary(&thread),
-            DIFF => self.diff_view(view, &thread),
-            _ => self.section(view, &thread),
-        }
+        self.declare(Some(view));
+        self.render_view(view)
     }
 
     fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
@@ -292,14 +288,8 @@ impl Plugin for Changes {
             if acts_as_pane(view) {
                 let folder = self.panes.get(&view.id).and_then(|p| p.folder.clone());
                 self.view = Some((view.id, PANE.to_owned(), folder.unwrap_or_default()));
-            } else {
-                let subject = match view.surface.as_str() {
-                    DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
-                    _ => prop(view, "thread"),
-                };
-                if let Some(subject) = subject {
-                    self.view = Some((view.id, view.surface.clone(), subject));
-                }
+            } else if let Some(subject) = thread_of(view) {
+                self.view = Some((view.id, view.surface.clone(), subject));
             }
         }
         match event {
@@ -343,6 +333,8 @@ impl Plugin for Changes {
                 self.panes.retain(|id, _| views.iter().any(|v| v.id == *id));
                 self.forget_checkouts();
                 self.publish();
+                // The last pane closed: back to the threads followed.
+                self.declare(None);
             }
             // The user answered whether we may run programs.
             HostEvent::PluginsChanged if self.waiting => {
@@ -358,6 +350,55 @@ impl Plugin for Changes {
             }
             _ => {}
         }
+    }
+}
+
+impl Changes {
+    fn render_view(&mut self, view: &ViewInfo) -> El {
+        if acts_as_pane(view) {
+            return self.pane(view);
+        }
+        let Some(thread) = thread_of(view).filter(|t| !t.is_empty()) else {
+            return div();
+        };
+        self.track(&thread);
+        match view.surface.as_str() {
+            SUMMARY => self.summary(&thread),
+            DIFF => self.diff_view(view, &thread),
+            _ => self.section(view, &thread),
+        }
+    }
+
+    /// Say what we care about (`subscribe`); cheap when it's the same as
+    /// last time. `view`: the one about to be drawn, which may be new.
+    fn declare(&self, view: Option<&ViewInfo>) {
+        let mut wanted = vec![
+            // Panes opened and closed (`ViewsChanged`), and the workspace a pane follows.
+            Interest::all(Topic::Views),
+            // Rebound keys (`KeybindingsChanged`): the hints and the keys taken.
+            Interest::all(Topic::Keybindings),
+            // The user letting us run git (`PluginsChanged`, while `waiting`).
+            Interest::all(Topic::Plugins),
+        ];
+        // A tool run or a turn's end in a thread we follow scans it again.
+        // While a pane is open, any thread may work in its checkout, and the
+        // pane reads the workspace, the project list and threads' folders:
+        // every thread then. Otherwise only the threads followed, which are
+        // the ones on screen and the ones shown before (kept fresh, so they
+        // aren't stale when shown again).
+        let pane = view.is_some_and(acts_as_pane);
+        if pane || !self.panes.is_empty() || self.subjects.keys().any(|s| is_checkout(s)) {
+            wanted.extend([Interest::all(Topic::Threads), Interest::all(Topic::ThreadItems)]);
+        } else {
+            let mut threads: Vec<String> =
+                self.subjects.keys().filter(|s| !is_checkout(s)).cloned().collect();
+            threads.extend(view.and_then(thread_of).filter(|t| !t.is_empty()));
+            wanted.extend([
+                Interest::threads(Topic::Threads, threads.iter().cloned()),
+                Interest::threads(Topic::ThreadItems, threads),
+            ]);
+        }
+        interests::subscribe(&wanted);
     }
 }
 

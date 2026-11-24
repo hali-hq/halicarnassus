@@ -16,7 +16,10 @@
 
 use std::fmt::Write as _;
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.preview";
 const PANEL: &str = "preview";
@@ -155,6 +158,9 @@ impl Plugin for Preview {
         if let Some(saved) = util::restore::<Preview>(previous) {
             *self = saved;
         }
+        // Closing it (`views`) stops a playing page; the hints show the
+        // keys (`keybindings`). Everything else it draws is its own.
+        interests::subscribe(&[Interest::all(Topic::Views), Interest::all(Topic::Keybindings)]);
     }
 
     fn save_state(&self) -> Option<String> {

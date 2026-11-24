@@ -19,6 +19,7 @@ use std::{
 };
 
 use hal_sdk::{
+    interests::{self, Interest, Topic},
     process::{self, Output, Spawn},
     util::short_age,
     *,
@@ -368,6 +369,17 @@ impl Plugin for History {
         }
         // The launcher, listed before any history is open.
         self.publish();
+        interests::subscribe(&[
+            // A turn ending in any thread may have committed (`TurnFinished`);
+            // a launcher shows the repository of the thread you're in.
+            Interest::all(Topic::Threads),
+            // Histories closed (`ViewsChanged`), and the workspace you're in.
+            Interest::all(Topic::Views),
+            // The user letting us run git (`PluginsChanged`, while `waiting`).
+            Interest::all(Topic::Plugins),
+            // Rebound keys (`KeybindingsChanged`).
+            Interest::all(Topic::Keybindings),
+        ]);
     }
 
     fn save_state(&self) -> Option<String> {
