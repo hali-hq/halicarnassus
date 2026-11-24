@@ -1,12 +1,15 @@
 #!/bin/sh
 # Build a release Halicarnassus.app in target/release/.
+# HAL_RELEASE_VERSION=X.Y.Z makes it a release build of that version, which
+# updates itself from GitHub releases (build.rs, src/updater.rs).
 set -eu
 cd "$(dirname "$0")/.."
 cargo build --release
 # The UI: every built-in plugin as a WebAssembly component.
 cargo build --release --target wasm32-wasip2 --manifest-path plugins/Cargo.toml
 app=target/release/Halicarnassus.app
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# A release build (.github/workflows/release.yml) takes its version from its tag.
+version=${HAL_RELEASE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/halicarnassus "$app/Contents/MacOS/halicarnassus"

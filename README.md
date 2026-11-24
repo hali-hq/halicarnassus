@@ -318,6 +318,24 @@ Change any of them, the composer's send/queue/newline keys included, in **Settin
 Keybindings**: press the new shortcut (chords too); a command can have several. Your choices are
 saved in `ui.json` in the data folder. Plugins add their own with commands' default keys.
 
+## Releases and updates
+
+Releases are built by GitHub Actions. Every push to `main` refreshes a **Next release** draft on
+GitHub (`.github/workflows/release-notes.yml`): a summary kept between pushes, then the commits
+since the last `v*` tag. Pushing a `vX.Y.Z` tag builds the app on macOS for that version
+(`.github/workflows/release.yml`), signs it ad hoc and publishes the draft as the tag's release,
+with `Halicarnassus-macos-arm64.zip` attached. `scripts/release-notes.sh` reads and edits the
+draft.
+
+A copy built that way updates itself (`src/updater.rs`). It looks for a newer release a minute
+after starting and every 4 hours after that, using the token `gh auth token` gives it (the repo
+is private). When it finds one it shows a toast, and the About card offers to install it:
+install downloads the zip, puts the app in place of the running one and restarts in place.
+Settings → About → Updates turns checking off. `hal update` shows the same state. A copy built
+from source (`cargo run`, `scripts/bundle.sh`, `scripts/install.sh`) never updates itself.
+Unzip a first download, then right-click → Open: an ad-hoc signature only satisfies Gatekeeper
+for files that weren't downloaded by a browser.
+
 ## Layout
 
 ```
