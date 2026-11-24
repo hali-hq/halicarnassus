@@ -32,6 +32,7 @@ mod jobs;
 mod json;
 mod prompt;
 mod rules;
+mod server;
 mod tools;
 mod transcript;
 mod transport;
@@ -79,6 +80,8 @@ const MODELS_TAG: &str = "models";
 const CHAT_TAG: &str = "chat:";
 const LOOK: &str = "look";
 const TOGGLE_CONFIRM: &str = "toggle-confirm";
+const START_SERVER: &str = "start-server";
+const STOP_SERVER: &str = "stop-server";
 
 /// What answers at the server's URL, as Settings shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +102,18 @@ struct Local {
     status: Option<Status>,
     /// What's typed in the URL field.
     url_draft: String,
+    /// Nothing answered at the URL the last time we asked (not a server
+    /// that answered wrongly), so starting one may help.
+    down: bool,
+    /// The `ollama` binary, if it's installed ([`server::find`]).
+    ollama: Option<String>,
+    /// Waiting for a server we started to answer: the timer's token and the
+    /// looks left.
+    starting: Option<(String, u32)>,
+    /// Why the server we started stopped, until the next start.
+    server_note: Option<String>,
+    /// The user pressed Stop: its ending needs no explaining.
+    stopping: bool,
 }
 
 impl Local {
@@ -154,6 +169,7 @@ impl Local {
         self.probe = None;
         self.http.forget(handle);
         let url = Self::url();
+        self.down = poll.error.is_some() && poll.status.is_none();
         let status = match (poll.error, poll.status) {
             // Already in words for the user ("Nothing is listening at …").
             (Some(err), _) => Status::Unavailable(err),
@@ -171,7 +187,77 @@ impl Local {
                 )),
             },
         };
+        // A server we started answers: stop waiting for it.
+        if !self.down {
+            self.starting = None;
+        }
         self.report(status);
+    }
+
+    /// Look again, and for an installed Ollama too (it may have been
+    /// installed since).
+    fn look_again(&mut self) {
+        if let Err(err) = server::find() {
+            host::log(&format!("[local] looking for ollama: {err}"));
+        }
+        self.look();
+    }
+
+    // ---- Starting a server (Settings) ---------------------------------------------
+
+    /// Settings' Stop, for the server we started.
+    fn stop_server(&mut self) {
+        if process::is_running(server::SERVER) {
+            self.stopping = true;
+            process::kill(server::SERVER);
+        }
+    }
+
+    /// Settings' Start: run `ollama serve` at our URL, then look until it
+    /// answers.
+    fn start_server(&mut self) {
+        let Some(binary) = self.ollama.clone() else { return };
+        if process::is_running(server::SERVER) {
+            return;
+        }
+        self.server_note = None;
+        match server::start(&binary, &Self::url()) {
+            Ok(()) => {
+                let token = timer_token(server::POLL);
+                host::set_timer(server::POLL_MS, &token);
+                self.starting = Some((token, server::POLL_TRIES));
+            }
+            Err(err) => self.server_note = Some(format!("Couldn't start Ollama: {err}")),
+        }
+    }
+
+    /// While a server we started comes up: look again, until it answers or
+    /// we've waited long enough.
+    fn starting_tick(&mut self, token: &str) {
+        let Some((current, left)) = &mut self.starting else { return };
+        if current != token {
+            return;
+        }
+        if *left == 0 || !process::is_running(server::SERVER) {
+            self.starting = None;
+            return;
+        }
+        *left -= 1;
+        host::set_timer(server::POLL_MS, token);
+        if self.probe.is_none() {
+            self.look();
+        }
+    }
+
+    /// One of the server's own processes ended (not a session's job).
+    fn server_process_ended(&mut self, id: &str, code: Option<i32>) {
+        if id == server::FIND {
+            self.ollama = server::found(code);
+        } else {
+            self.starting = None;
+            self.server_note = server::exit_note(code, std::mem::take(&mut self.stopping));
+            self.look();
+        }
     }
 
     /// Tell the host what we offer now.
@@ -621,6 +707,8 @@ impl Plugin for Local {
                 "Local models: Ask before handing over to Claude (on/off)",
                 None,
             )
+            .command(START_SERVER, "Local models: Start Ollama", None)
+            .command(STOP_SERVER, "Local models: Stop the Ollama Halicarnassus started", None)
             .build()
     }
 
@@ -632,6 +720,9 @@ impl Plugin for Local {
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "cpu", 2)]);
         self.look();
+        if let Err(err) = server::find() {
+            host::log(&format!("[local] looking for ollama: {err}"));
+        }
         // What happened while no instance was running: jobs that ended, and
         // model calls whose streaming state went with the last instance.
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
@@ -642,7 +733,14 @@ impl Plugin for Local {
             });
         }
         for info in process::list() {
-            if info.running {
+            // Our server and its finder aren't jobs: a running server is
+            // picked up as ours (Settings shows Stop); one that ended meanwhile
+            // says why; the finder was just started again above.
+            if info.running || info.id == server::FIND {
+                continue;
+            }
+            if info.id == server::SERVER {
+                self.server_note = server::exit_note(info.exit_code, false);
                 continue;
             }
             self.job_done(&info.id, info.exit_code);
@@ -667,7 +765,9 @@ impl Plugin for Local {
                 }
             }
             UiEvent::Action(a) => match a.split_once(':').unwrap_or((a.as_str(), "")) {
-                (LOOK, _) => self.look(),
+                (LOOK, _) => self.look_again(),
+                (START_SERVER, _) => self.start_server(),
+                (STOP_SERVER, _) => self.stop_server(),
                 ("use-url", _) => {
                     let draft = self.url_draft.clone();
                     self.set_url(&draft);
@@ -682,7 +782,10 @@ impl Plugin for Local {
                 }
                 _ => {}
             },
-            UiEvent::Command(c) if c == LOOK => self.look(),
+            UiEvent::Command(c) if c == LOOK => self.look_again(),
+            UiEvent::Command(c) if c == START_SERVER => self.start_server(),
+            UiEvent::Command(c) if c == STOP_SERVER => self.stop_server(),
+            UiEvent::Timer(t) if t.starts_with(server::POLL) => self.starting_tick(&t),
             UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
                 host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
             }
@@ -701,7 +804,11 @@ impl Plugin for Local {
 
     fn on_host_event(&mut self, event: HostEvent) {
         if let HostEvent::ProcessExited((id, code)) = event {
-            self.job_done(&id, code);
+            if id == server::SERVER || id == server::FIND {
+                self.server_process_ended(&id, code);
+            } else {
+                self.job_done(&id, code);
+            }
         }
     }
 
@@ -849,14 +956,41 @@ impl Local {
             }
             Some(Status::Unavailable(why)) => ("alert", "danger", why.clone()),
         };
-        div()
+        let ours = process::is_running(server::SERVER);
+        // Offer to start Ollama when it's installed, nothing answers, and the
+        // URL is on this Mac.
+        let can_start =
+            !ours && self.down && self.ollama.is_some() && server::local_address(url).is_some();
+        let (glyph, color, said) = if self.starting.is_some() {
+            ("refresh", "text-muted", format!("Starting Ollama at {url}…"))
+        } else {
+            (glyph, color, said)
+        };
+        let row = div()
             .flex_row()
             .items_center()
             .gap(8.)
             .child(icon(glyph).size(14.).text_color(color))
             .child(text(said).flex_1().min_w_0().text_sm())
-            .when(!matches!(self.status, Some(Status::Looking)), |d| {
+            .when(can_start, |d| d.child(primary_button("Start Ollama").on_click(START_SERVER)))
+            .when(ours, |d| d.child(button("Stop").on_click(STOP_SERVER)))
+            .when(!matches!(self.status, Some(Status::Looking)) && self.starting.is_none(), |d| {
                 d.child(button("Look again").on_click(LOOK))
+            });
+        let footnote = if ours {
+            Some("Halicarnassus started this Ollama; it stops when you press Stop or quit the app.")
+        } else if can_start {
+            Some("Ollama is installed: Start runs it until you stop it or quit Halicarnassus.")
+        } else {
+            None
+        };
+        div()
+            .flex_col()
+            .gap(4.)
+            .child(row)
+            .when_some(footnote, |d, f| d.child(note(f)))
+            .when_some(self.server_note.clone(), |d, n| {
+                d.child(text(n).text_xs().text_color("danger"))
             })
     }
 }
