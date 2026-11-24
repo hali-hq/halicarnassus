@@ -110,6 +110,15 @@ const TOGGLE_MANAGED: &str = "toggle-managed";
 /// Timer tokens start with this while a managed Ollama waits to start again.
 const RETRY: &str = "server-retry";
 
+/// A managed Ollama that stopped, on its way to being started again.
+#[derive(Clone, Debug, PartialEq)]
+enum Retry {
+    /// Waiting for this timer.
+    Waiting(String),
+    /// The wait is over: start once a look still finds nothing.
+    Due,
+}
+
 /// What answers at the server's URL, as Settings shows it.
 #[derive(Clone, Debug, PartialEq)]
 enum Status {
@@ -145,12 +154,14 @@ struct Local {
     restarting: bool,
     /// Managed: times in a row our Ollama stopped soon after it started
     /// ([`server::retry_delay`]); it isn't started again after
-    /// [`server::MAX_FAILURES`] until the user looks again.
+    /// [`server::MAX_FAILURES`] until the user looks again. In memory only,
+    /// with `started_at` and `retry`: a hot reload in a crash loop starts
+    /// counting again, which costs one more start at most.
     failures: u32,
     /// When our Ollama last started (Unix seconds).
     started_at: u64,
-    /// Managed: the timer before starting it again.
-    retry: Option<String>,
+    /// Managed: waiting to start it again.
+    retry: Option<Retry>,
     /// "Find the best model…" opened a new thread: its prompt, for that
     /// thread's composer once it's the active one.
     finding: Option<String>,
@@ -315,6 +326,8 @@ impl Local {
             self.server_note = None;
             self.keep_running();
         } else {
+            // A Restart under way mustn't bring it back.
+            self.restarting = false;
             self.stop_server();
         }
     }
@@ -323,45 +336,62 @@ impl Local {
     /// and ours isn't running or starting. After it stopped on its own, wait
     /// a little longer each time; give up after a few quick stops in a row.
     fn keep_running(&mut self) {
+        if !self.down {
+            // Something answers: a due retry isn't wanted any more.
+            if self.retry == Some(Retry::Due) {
+                self.retry = None;
+            }
+        }
         let wanted = Self::managed()
             && self.down
             && self.ollama.is_some()
             && self.starting.is_none()
-            && self.retry.is_none()
-            && !process::is_running(server::SERVER)
+            && !matches!(self.retry, Some(Retry::Waiting(_)))
+            && !self.restarting
+            && !self.stopping
+            // Not running, and no exit waiting to be handled (one that has
+            // been is forgotten): starting under the same id would lose it.
+            && process::info(server::SERVER).is_none()
             && server::local_address(&Self::url()).is_some();
         if !wanted {
             return;
+        }
+        if self.retry.take() == Some(Retry::Due) {
+            return self.start_server();
         }
         match server::retry_delay(self.failures) {
             Some(0) => self.start_server(),
             Some(ms) => {
                 let token = timer_token(RETRY);
                 host::set_timer(ms, &token);
-                self.retry = Some(token);
+                self.retry = Some(Retry::Waiting(token));
             }
             None => {}
         }
     }
 
-    /// The wait before starting a managed Ollama again is over.
+    /// The wait before starting a managed Ollama again is over: look
+    /// first, so a server someone started meanwhile (or another URL) is
+    /// left alone; [`Self::keep_running`] starts it if nothing answers.
     fn retry_tick(&mut self, token: &str) {
-        if self.retry.as_deref() != Some(token) {
+        if !matches!(&self.retry, Some(Retry::Waiting(t)) if t == token) {
             return;
         }
-        self.retry = None;
-        if Self::managed() && !process::is_running(server::SERVER) {
-            self.start_server();
-        }
+        self.retry = Some(Retry::Due);
+        self.look();
     }
 
     /// Stop, from Settings or ⌘K. Managed, it would only start again: it
     /// means "I run it myself" then, which stops ours.
     fn user_stop(&mut self) {
-        if Self::managed() {
-            self.set_managed(false);
-        } else {
-            self.stop_server();
+        // A Restart under way mustn't bring it back.
+        self.restarting = false;
+        match (Self::managed(), process::is_running(server::SERVER)) {
+            (true, true) => self.set_managed(false),
+            (false, true) => self.stop_server(),
+            // Nothing of ours runs: nothing to stop, and no reason to
+            // change who runs it.
+            (_, false) => {}
         }
     }
 
@@ -449,7 +479,7 @@ impl Local {
                 // It stopped on its own: started again once the look finds
                 // nothing there ([`Self::keep_running`]).
                 let ran = host::now().saturating_sub(self.started_at);
-                self.failures = if ran < server::QUICK_STOP_SECS { self.failures + 1 } else { 1 };
+                self.failures = server::next_failures(self.failures, ran);
             }
             self.look();
         }
@@ -1444,7 +1474,7 @@ impl Local {
             .when(!matches!(self.status, Some(Status::Looking)) && self.starting.is_none(), |d| {
                 d.child(button("Look again").on_click(LOOK))
             });
-        let gave_up = managed && server::retry_delay(self.failures).is_none();
+        let gave_up = managed && self.down && server::retry_delay(self.failures).is_none();
         let footnote = if gave_up {
             Some(
                 "Ollama kept stopping right after it started, so Halicarnassus stopped starting \
@@ -1457,7 +1487,7 @@ impl Local {
         } else if managed && matches!(self.status, Some(Status::Ready(_))) {
             Some(
                 "This server wasn't started by Halicarnassus, so it's left alone. If it stops, \
-                 Halicarnassus starts Ollama.",
+                 Halicarnassus starts Ollama the next time it's needed.",
             )
         } else if ours {
             Some("Halicarnassus started this Ollama; it stops when you press Stop or quit the app.")

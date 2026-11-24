@@ -51,6 +51,13 @@ pub const QUICK_STOP_SECS: u64 = 60;
 /// until the user looks again.
 pub const MAX_FAILURES: u32 = 5;
 
+/// Quick stops in a row once a managed server has stopped after running
+/// `ran_secs`: one more after a quick stop; none after a long run (it's
+/// started again at once, and counting starts over).
+pub fn next_failures(failures: u32, ran_secs: u64) -> u32 {
+    if ran_secs < QUICK_STOP_SECS { failures + 1 } else { 0 }
+}
+
 /// How long to wait before starting a managed server that has stopped
 /// `failures` times in a row (0: at once), or `None` to give up.
 pub fn retry_delay(failures: u32) -> Option<u32> {
@@ -161,6 +168,16 @@ mod tests {
         let delays: Vec<Option<u32>> = (0..=MAX_FAILURES).map(retry_delay).collect();
         assert_eq!(delays, [Some(0), Some(2_000), Some(5_000), Some(15_000), Some(30_000), None]);
         assert_eq!(retry_delay(40), None);
+    }
+
+    #[test]
+    fn only_quick_stops_count_towards_giving_up() {
+        assert_eq!(next_failures(0, 5), 1);
+        assert_eq!(next_failures(3, QUICK_STOP_SECS - 1), 4);
+        assert_eq!(next_failures(3, QUICK_STOP_SECS), 0);
+        // Five quick stops in a row, from a long run: given up on.
+        let after = (0..MAX_FAILURES).fold(next_failures(2, 3_600), |f, _| next_failures(f, 1));
+        assert_eq!(retry_delay(after), None);
     }
 
     #[test]
