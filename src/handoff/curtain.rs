@@ -6,11 +6,11 @@
 //! window of its own at the same place. The new build opens its window under
 //! it, and once that window has drawn its first real frame, it closes the
 //! helper's stdin and the picture fades away. The picture carries a
-//! "Restarting…" pill in the middle of the window: the window draws it only in
-//! the frame the picture is taken from, so it goes when the picture does. If
-//! anything gets in the way (no
-//! helper next to the binary, a full-screen or hidden window), the restart
-//! shows the "Restarting…" screen instead, as before.
+//! "Restarting…" pill at the bottom of the window: the window draws it only
+//! in the frame the picture is taken from, so it goes when the picture does.
+//! If anything gets in the way (no helper next to the binary, a full-screen
+//! or hidden window), the restart shows the "Restarting…" screen instead, as
+//! before.
 //!
 //! The helper is the app's child, and stays so across the `exec` (same
 //! process), so the new build reaps it. If the new build dies first, the
@@ -187,7 +187,7 @@ async fn show(
     result
 }
 
-/// Draw the window with the "Restarting…" pill in the middle; the picture,
+/// Draw the window with the "Restarting…" pill on it; the picture,
 /// and where the pill went.
 fn draw_with_pill(
     window: gpui::AnyWindowHandle,

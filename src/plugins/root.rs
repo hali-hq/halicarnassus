@@ -1008,16 +1008,18 @@ fn quit_notice(text: String) -> AnyElement {
     .into_any_element()
 }
 
-/// "Restarting…": a pill in the middle of the window, over everything. Drawn
-/// only into the picture that covers a restart in place (see
-/// `crate::handoff`), so it goes when that picture fades.
+/// "Restarting…": a pill at the bottom centre of the window, over everything
+/// (clear of the panes' key-hint rows). Drawn only into the picture that
+/// covers a restart in place (see `crate::handoff`), so it goes when that
+/// picture fades.
 fn restart_pill() -> AnyElement {
     deferred(
         div()
             .absolute()
             .inset_0()
+            .pb(px(48.))
             .flex()
-            .items_center()
+            .items_end()
             .justify_center()
             .on_children_prepainted(|bounds, _, _| {
                 if let Some(pill) = bounds.first() {
