@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795542918,
+  "description": "On 2026-11-24 at 11:51 the app hung (macOS 'not responding'). The report is /Library/Logs/DiagnosticReports/halicarnassus_2026-11-24-115334_Adas-MacBook-Pro.hang. The process had run for 26 h, the Mac had woken 129 s before the report, and the main thread was unresponsive for 93 s, busy rather than waiting (2.8 s of CPU in 3.1 s sampled).\n\nMain thread, all samples: `registry::apply_effects` -> `App::flush_effects` -> `plugins::init` closure -> `registry::broadcast` -> a wasm HostEvent call, inside which plugins call:\n- `plugins::fs::read_file` -> `std::fs::read` -> `open` (several samples);\n- `HostState::save_kv` -> `config::save_kv` -> `store::write_atomic` -> `open` (synchronous kv writes from inside a broadcast).\n\nThe wasm frames have no symbols, so it's not known which plugin. Likely a burst of host events after wake (file-watch events, thread status) made plugins re-read files and save kv once per event.\n\nTo do:\n- Log plugin calls slower than ~50 ms on the main thread, by plugin and event, so the next one names the culprit.\n- Make `save_kv` write off the main thread, coalesced (the latest value per key, flushed later or on quit).\n- Consider moving `read_file` off the main thread for anything but small files, or bounding it (see T-81cs: refuse non-regular files).\n- Check which built-ins read files or save kv in `on_host_event` (tasks? files? git-history? changes?) and make them batch per frame.",
+  "id": "T-y0yc",
+  "labels": [
+    "host",
+    "performance"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "App not responding for 93 s after wake: plugins' file reads and kv saves on the main thread during a broadcast",
+  "updated": 1795542918
+}

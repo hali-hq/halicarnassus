@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795542925,
+  "description": "From T-odye's last review (consider-level; it can't leak content, because the check after every read uses that read's own header). A file whose real name contains newlines (e.g. `…\\n2\\n/h\\n/\\n--\\n`) can make `jobs::folders` parse `found.cwd` as `/`, which `job_done` saves as `Sess.real_cwd` without the `holds_home` filter. `path_verdict` then counts every path as inside, so reads outside the folders get the check after the read instead of a card before it: the card is replaced by a refusal. Fix in plugins/local: make both scripts exit with an error when the resolved path `$r` contains a newline; store `real_cwd` only if `!holds_home(cwd, home)` (or filter it in `path_verdict`); add a test with a forged-name header.",
+  "id": "T-j478",
+  "labels": [
+    "providers",
+    "security"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Local models: harden the read header against forged file names",
+  "updated": 1795542925
+}

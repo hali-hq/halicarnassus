@@ -25,6 +25,12 @@
       "by": "Paulius Imbrasas",
       "text": "Built on branch worktree-local-provider (a595050, review fixes 3b28dde; main merged in 18f9957): plugins/local (hal.local) and the mini-agent changes; benchmark scripts in scripts/local-models. Tested end to end on a test instance with Ollama. Qwen3.5 4B 20/21 through the provider's prompt. Not merged: waiting on the coordinator.",
       "thread": "T-odye: local models as an agent provider"
+    },
+    {
+      "at": 1795542925,
+      "by": "Paulius Imbrasas",
+      "text": "Merged in fa055a5 (branch worktree-local-provider; independent review over six rounds, the last clean). New built-in provider hal.local (plugins/local): threads on any OpenAI-compatible local server (Ollama by default) through hal_sdk::http, with its own lean loop and 7 typed tools (read_file, search, read_thread, tasks, create_task, send_to_thread, escalate). Actions ask first; the thread's allow/deny/ask rules are honoured (rules.rs ports hal_rules.rs; path rules are checked against the folder as written and as resolved, and links are resolved before any content is shown); reads outside the thread's folder and projects ask. Escalation hands over to a Claude thread in place, keeping the permission mode (setting: at once or ask first; the Claude model in Settings). The mini-agent runs Qwen3.5 4B with thinking by default when it's served, else Haiku; its escalations go to the hand-over model and show under 'Asked Claude'. Benchmarks in scripts/local-models.",
+      "thread": "Mini agent"
     }
   ],
   "created": 1795535547,
@@ -35,7 +41,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Local models as an agent provider, with escalation to Claude",
-  "updated": 1795539582
+  "updated": 1795542925
 }
