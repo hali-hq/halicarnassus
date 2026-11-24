@@ -418,6 +418,13 @@ pub struct Thread {
     /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
     /// `cwd` is still the folder it was in.
     worktree_naming: Option<PathBuf>,
+    /// The session's transcript is being brought into the current Claude
+    /// config folder in the background (see [`Thread::prepare_resume`]): the
+    /// outbox id of the message that will start it. Others wait behind it.
+    resume_pending: Option<u64>,
+    /// The Claude config folder the session's transcript was last brought
+    /// into, for the process [`Thread::start_session`] starts next.
+    resume_prepared: Option<PathBuf>,
     /// The worktree Claude Code makes when the thread's first session starts
     /// (`--worktree`; see [`Thread::make_worktree`]). The session stays based
     /// in `cwd`, goes back into the worktree when resumed, and can leave it,
@@ -609,6 +616,8 @@ impl Thread {
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
+            resume_pending: None,
+            resume_prepared: None,
             worktree: None,
             provider: None,
             model,
@@ -1056,12 +1065,19 @@ impl Thread {
         if text.is_empty() && attachments.is_empty() {
             return;
         }
-        if self.worktree_pending.is_some() {
-            return self.hold(text, attachments, envelope, cx);
+        if self.worktree_pending.is_some() || self.resume_pending.is_some() {
+            self.hold(text, attachments, envelope, cx);
+            return;
         }
         if self.is_running() {
             self.steer(text, attachments, envelope, cx);
             return;
+        }
+        if self.session.is_none()
+            && let Some(session_id) = self.resume_to_prepare()
+        {
+            let id = self.hold(text, attachments, envelope, cx);
+            return self.prepare_resume(session_id, id, cx);
         }
         if self.title.is_none() {
             let title = if text.is_empty() { "Image" } else { &text };
@@ -1183,14 +1199,14 @@ impl Thread {
         self.hold(text, attachments, envelope, cx);
     }
 
-    /// Put a message in the outbox as queued, to go out later.
+    /// Put a message in the outbox as queued, to go out later. Its outbox id.
     fn hold(
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
         envelope: Envelope,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u64 {
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.outbox.push(Outgoing {
@@ -1201,6 +1217,76 @@ impl Thread {
             envelope,
         });
         self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        id
+    }
+
+    /// The Claude session a new process would resume, if its transcript
+    /// hasn't been brought into the current config folder for it yet.
+    fn resume_to_prepare(&self) -> Option<String> {
+        let session_id = self.session_id.as_ref().filter(|_| self.provider.is_none())?;
+        let current = config_dir::current();
+        (self.resume_prepared.as_ref() != Some(&current)).then(|| session_id.clone())
+    }
+
+    /// Bring the session's transcript into the current Claude config folder
+    /// in the background, if it's in another (it lives in the folder the
+    /// session last ran in), then send message `id`, which waits in the
+    /// outbox meanwhile, as do messages sent after it. If no folder has it,
+    /// `--resume` reports that itself.
+    fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
+        self.resume_pending = Some(id);
+        let target = config_dir::current();
+        let recorded = self.claude_config_dir.clone();
+        let task = cx.background_spawn({
+            let target = target.clone();
+            async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |thread, cx| thread.resume_ready(target, result, cx));
+        })
+        .detach();
+    }
+
+    /// [`Thread::prepare_resume`] is done: send the message that waited for it.
+    fn resume_ready(
+        &mut self,
+        target: PathBuf,
+        result: anyhow::Result<config_dir::Resume>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.resume_pending.take() else { return };
+        match result {
+            Ok(config_dir::Resume::CopiedFrom(from)) => log!(
+                "[thread {}] copied its session from {} to {}",
+                self.id,
+                from.display(),
+                target.display()
+            ),
+            Ok(_) => {}
+            Err(err) => self.notice(
+                format!(
+                    "Couldn't copy this thread's session into {}: {err:#}",
+                    config_dir::tidy(&target)
+                ),
+                true,
+            ),
+        }
+        self.resume_prepared = Some(target);
+        // Taken back or sent again meanwhile (which queued it anew): the
+        // next one waiting goes instead.
+        if let Some(ix) = self
+            .outbox
+            .iter()
+            .position(|o| o.id == id)
+            .or_else(|| self.outbox.iter().position(|o| o.state == OutgoingState::Queued))
+        {
+            let next = self.outbox.remove(ix);
+            self.persist_dirty = true;
+            self.send_with(next.text, next.attachments, next.envelope, cx);
+        }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
     }
@@ -1830,31 +1916,9 @@ impl Thread {
         }
         let claude_dir = config_dir::current();
         let claude = self.provider.is_none();
-        if claude && let Some(session_id) = &self.session_id {
-            // The transcript lives in the folder the session last ran in; bring
-            // it over if that isn't the current one. If no folder has it,
-            // `--resume` reports that itself.
-            match config_dir::prepare_resume(
-                session_id,
-                self.claude_config_dir.as_deref(),
-                &claude_dir,
-            ) {
-                Ok(config_dir::Resume::CopiedFrom(from)) => log!(
-                    "[thread {}] copied session {session_id} from {} to {}",
-                    self.id,
-                    from.display(),
-                    claude_dir.display()
-                ),
-                Ok(_) => {}
-                Err(err) => self.notice(
-                    format!(
-                        "Couldn't copy this thread's session into {}: {err:#}",
-                        config_dir::tidy(&claude_dir)
-                    ),
-                    true,
-                ),
-            }
-        }
+        // Brought over for this process (see `Thread::prepare_resume`); the
+        // next one checks again.
+        self.resume_prepared = None;
         // Claude Code runs through its plugin when that's working, else
         // natively (`HAL_NATIVE_CLAUDE` asks for native).
         let claude_plugin = claude
