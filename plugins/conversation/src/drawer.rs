@@ -64,9 +64,10 @@ fn thread_props(thread: &str) -> String {
 }
 
 /// The header's part: each section's summary (a click opens the drawer at
-/// it), then the button that opens and closes the drawer.
-pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
-    let sections = host::extensions(POINT);
+/// it; left out without `summaries`, when there's little room), then the
+/// button that opens and closes the drawer.
+pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> El {
+    let sections = if summaries { host::extensions(POINT) } else { Vec::new() };
     let summaries = sections.iter().filter(|s| !s.summary.is_empty()).map(|s| {
         div()
             .h(line)

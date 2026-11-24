@@ -383,7 +383,8 @@ impl Tiling {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        // The drawer's button stays in reach: the title gives way.
+                        .min_w(if cx.sliver(id) { 0. } else { CONVERSATION_CONTROLS_MIN_W })
                         .min_h(height)
                         .flex_row()
                         .items_center()

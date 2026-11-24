@@ -86,6 +86,11 @@ const SLIVER_BELOW: f32 = 80.;
 /// Header height of panes below the top row (the top row doubles as the title bar).
 const PANE_HEADER_H: f32 = 34.;
 
+/// The room (px) a conversation's header always keeps beside its title,
+/// however long that is: enough for its status and the drawer's button.
+/// The title truncates first.
+const CONVERSATION_CONTROLS_MIN_W: f32 = 64.;
+
 /// A pane's tab strip, below the top row.
 const TAB_STRIP_H: f32 = 32.;
 

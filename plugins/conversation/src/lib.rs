@@ -2143,9 +2143,12 @@ impl Conversation {
             self.docked.get(&info.id).copied().unwrap_or(width + 120. >= drawer::DOCK_MIN_W);
         let floating =
             drawer_open.filter(|_| !docked).map(|picked| drawer::floating(&info.id, picked));
-        // Hardly any room (a very narrow pane): the title, as much as fits,
-        // and whether it's working.
-        let tiny = width > 0. && width < TINY_HEADER_BELOW;
+        // Hardly any room beside the title (a very narrow pane): the title,
+        // as much as fits, and whether it's working. Without the title (the
+        // layout shows it, and keeps room for the button), there's always
+        // room for the drawer's button.
+        let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
+        let summaries = width <= 0. || width >= SUMMARIES_BELOW;
         let row = row
             .on_right_click(session)
             .when(titled, |d| {
@@ -2180,7 +2183,7 @@ impl Conversation {
         let controls = div()
             .relative()
             .flex_none()
-            .child(drawer::header_controls(&info.id, drawer_open.is_some(), line))
+            .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries))
             .when_some(floating, |d, floating| d.child(floating));
         row.child(div().flex_1()).child(controls)
     }
@@ -2512,9 +2515,13 @@ fn transcript_list(thread: &str) -> String {
     format!("transcript:{thread}")
 }
 
-/// Below this width (px) a conversation's header shows only its title and
-/// status.
+/// Below this width (px) a conversation's header that shows its title shows
+/// only that and its status.
 const TINY_HEADER_BELOW: f32 = 140.;
+
+/// Below this width (px) the header leaves out the drawer sections'
+/// summaries ("3 files +12 −4"), keeping the drawer's button.
+const SUMMARIES_BELOW: f32 = 220.;
 
 /// Where the thread works, under the composer: the project and the branch,
 /// in the accent color in a linked worktree, so it's plain which checkout
