@@ -364,6 +364,13 @@ impl Tiling {
                 .draggable(action("pane", id))
                 .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
         };
+        // A conversation that finished a turn you haven't looked at: the
+        // header says so until you click in the pane or go to it.
+        let finished = thread.is_some_and(|t| !t.is_empty())
+            && cx.catalog.iter().any(|i| {
+                i.entry.reference == pane.show
+                    && i.entry.status.as_ref().is_some_and(|s| s.kind == StatusKind::Done)
+            });
         let title = match thread {
             // A conversation's header: its title, then the conversation's
             // status and buttons.
@@ -384,6 +391,22 @@ impl Tiling {
                         .on_click(action("tile-focus-pane", id))
                         .cursor(CursorStyle::Arrow);
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
+                })
+                .when(finished, |d| {
+                    d.child(
+                        div()
+                            .h(height)
+                            .flex_none()
+                            .flex_row()
+                            .items_center()
+                            .gap(4.)
+                            .text_xs()
+                            .medium()
+                            .text_color("success")
+                            .tooltip("Claude finished here. Click in the pane to dismiss.")
+                            .child(icon("check").size(12.))
+                            .child("Finished"),
+                    )
                 })
                 .child(
                     div()
@@ -458,6 +481,7 @@ impl Tiling {
             })
             .pr(if sliver { 2. } else { 8. })
             .when(top, |d| d.window_drag())
+            .when(finished, |d| d.bg(faded("success", 0.14)))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the drawer's button…) jumped about.

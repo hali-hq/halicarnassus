@@ -145,11 +145,13 @@ impl Tiling {
                 let changed = gave_up || self.focused != id || self.recent.first() != Some(&id);
                 self.focus(id);
                 // A click in a conversation's header lands outside its
-                // `thread:` view, so the host can't tell; say it here.
+                // `thread:` view, so the host can't tell; say it here. Going
+                // to another pane by keys says it too, so the host knows the
+                // user is looking at it (it clears a finished turn's mark).
                 if let Some(thread) =
                     self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
                     && !thread.is_empty()
-                    && host::active_thread().as_deref() != Some(thread)
+                    && (changed || host::active_thread().as_deref() != Some(thread))
                 {
                     host::select_thread(thread);
                 }

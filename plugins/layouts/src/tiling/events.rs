@@ -239,6 +239,16 @@ impl Tiling {
             ("tile-focus-pane", Some(id)) => {
                 let changed = self.focus_pane(id);
                 self.give_keyboard(id);
+                // Going to a conversation is looking at it, even one already
+                // focused: it clears a finished turn's mark.
+                if let Some(thread) = self
+                    .root
+                    .pane(id)
+                    .and_then(|p| p.show.strip_prefix("thread:"))
+                    .filter(|t| !t.is_empty())
+                {
+                    host::select_thread(thread);
+                }
                 changed
             }
             ("tile-split-right", Some(id)) => {

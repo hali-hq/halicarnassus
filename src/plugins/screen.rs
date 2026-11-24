@@ -287,9 +287,32 @@ pub fn press(id: u64, cx: &mut App) {
         cx.defer(|cx| {
             if let Some(id) = cx.default_global::<Screen>().pending_focus.take() {
                 focus(Some(id), cx);
+                seen_at(id, cx);
             }
         });
     }
+}
+
+/// A click in view `id`: the thread it's part of (its conversation, the
+/// header or composer naming it) has been looked at, even when the view
+/// already had the focus (back from another app, say).
+fn seen_at(id: u64, cx: &mut App) {
+    let place = cx.try_global::<Screen>().and_then(|s| place_at(&s.views, id));
+    if let Some(thread) = place.as_deref().and_then(|p| p.strip_prefix("thread:")) {
+        app_state::get(cx).update(cx, |s, cx| s.mark_seen(thread, cx));
+    }
+}
+
+/// Whether the user is in thread `id` now: the window has the focus, and so
+/// does a view that's part of the thread (see [`place_at`]).
+pub fn in_thread(id: &str, cx: &App) -> bool {
+    let focused = cx.active_window().is_some() || crate::dev::assume_focused();
+    focused
+        && cx.try_global::<Screen>().is_some_and(|s| {
+            s.focused
+                .and_then(|view| place_at(&s.views, view))
+                .is_some_and(|place| place.strip_prefix("thread:") == Some(id))
+        })
 }
 
 /// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
@@ -650,12 +673,40 @@ fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
     }
 }
 
-/// A thread's status in lists: waiting for you beats working.
+/// A thread's status in lists: waiting for you beats working, which beats
+/// work in the background (still working, as far as you're concerned), which
+/// beats a finished turn you haven't looked at.
 fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
-    let (kind, label) = if thread.has_pending_permission() {
+    status_of(ThreadState {
+        waiting: thread.has_pending_permission(),
+        running: thread.is_running(),
+        background: thread.working_in_background(),
+        unseen: thread.finished_unseen(),
+    })
+}
+
+/// What [`thread_status`] goes by.
+#[derive(Clone, Copy, Default)]
+struct ThreadState {
+    /// A permission prompt or question waits for the user.
+    waiting: bool,
+    /// A turn runs.
+    running: bool,
+    /// Background work runs.
+    background: bool,
+    /// A finished turn the user hasn't looked at.
+    unseen: bool,
+}
+
+fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
+    let (kind, label) = if state.waiting {
         (t::StatusKind::Attention, "Waiting for you")
-    } else if thread.is_running() {
+    } else if state.running {
         (t::StatusKind::Working, "Working")
+    } else if state.background {
+        (t::StatusKind::Working, "Working in the background")
+    } else if state.unseen {
+        (t::StatusKind::Done, "Finished")
     } else {
         return None;
     };
@@ -889,6 +940,28 @@ fn restore_focus(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_working_in_the_background_isn_t_finished() {
+        let kind = |state| status_of(state).map(|s| (s.kind, s.label));
+        let unseen = ThreadState { unseen: true, ..Default::default() };
+        assert_eq!(kind(ThreadState::default()), None);
+        assert_eq!(kind(unseen), Some((t::StatusKind::Done, "Finished".into())));
+        // Background work beats a finish: the thread isn't done yet.
+        let background = ThreadState { background: true, ..unseen };
+        assert_eq!(
+            kind(background),
+            Some((t::StatusKind::Working, "Working in the background".into()))
+        );
+        assert_eq!(
+            kind(ThreadState { running: true, ..background }),
+            Some((t::StatusKind::Working, "Working".into()))
+        );
+        assert_eq!(
+            kind(ThreadState { waiting: true, running: true, ..background }),
+            Some((t::StatusKind::Attention, "Waiting for you".into()))
+        );
+    }
 
     #[test]
     fn threads_are_newest_first_across_projects() {

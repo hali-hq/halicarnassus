@@ -629,8 +629,9 @@ interface types {
         /// A thread's permission prompt or question appeared, or was
         /// answered (or withdrawn: the turn was interrupted or ended).
         thread-input(thread-input-event),
-        /// A thread started or finished working, or started or stopped
-        /// waiting on input (`needs-input`).
+        /// A thread started or finished working, started or stopped
+        /// waiting on input (`needs-input`), or its finished turn was marked
+        /// unseen or seen (`thread-finished-unseen`).
         thread-status-changed(thread-status-event),
         /// Items were added to a thread or changed (a message streaming in,
         /// a tool finishing): (thread, how many items it has now). Compare
@@ -1584,6 +1585,12 @@ interface host {
     /// running ones and the last 50 that ended. Background ones are the
     /// ones with `background`.
     thread-tasks: func(thread: string) -> list<background-task>;
+    /// Whether a thread finished a turn the user hasn't looked at yet: it
+    /// ended while they weren't in the thread (the window in the
+    /// background, or the focus elsewhere), and they haven't clicked in it
+    /// or gone to it since. Its next turn clears it too. Show it as done
+    /// (`status-kind::done`); `thread-status-changed` says when it changes.
+    thread-finished-unseen: func(thread: string) -> bool;
     /// A subagent task's report, once it handed it back: what a background
     /// agent found (a foreground one's is its tool call's result). The text
     /// is the subagent's own words, not the user's.
