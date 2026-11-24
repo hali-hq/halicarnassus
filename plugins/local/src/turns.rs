@@ -17,7 +17,7 @@ use hal_sdk::{
     agent::{self, ContentBlock, Event, PermissionRequest, ToolResult, TurnResult},
     http::Sse,
     json::Value,
-    persist,
+    persist, persist_enum,
 };
 
 use crate::{
@@ -66,7 +66,27 @@ pub trait Env {
     fn confirm_escalation(&self) -> bool;
     /// A model call couldn't reach the server.
     fn server_lost(&mut self);
+    /// The model for a thread that names none.
+    fn default_model(&self) -> String;
+    /// The plugin that asked to handle this thread's escalations itself
+    /// (`hal call local escalate-to-parent`), if it's the one that started it.
+    fn escalation_owner(&self, sess: &Sess) -> Option<String>;
 }
+
+/// Where a tool call is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallState {
+    /// Not started.
+    #[default]
+    Ready,
+    /// Waiting on a permission card.
+    Asking,
+    /// Running in a process.
+    Running,
+    /// Its result is in.
+    Done,
+}
+persist_enum!(CallState { Ready, Asking, Running, Done });
 
 /// One tool call of the latest reply.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,8 +95,7 @@ pub struct Pending {
     /// The model's name for the tool and its arguments.
     pub name: String,
     pub arguments: String,
-    /// `ready`, `asking` (a permission card), `running` (a process) or `done`.
-    pub state: String,
+    pub state: CallState,
     pub process: Option<String>,
     pub result: Option<String>,
     pub is_error: bool,
@@ -100,6 +119,8 @@ pub struct Turn {
     pub output_tokens: u64,
     /// The reason it was handed over, which ends it.
     pub escalated: Option<String>,
+    /// Handed to the plugin that started the thread, not to a new thread.
+    pub to_parent: bool,
     /// Streaming state, not kept across reloads: a request in flight then
     /// is asked again.
     stream: Option<(Stream, Sse)>,
@@ -113,7 +134,8 @@ persist!(Turn {
     message_id,
     calls,
     output_tokens,
-    escalated
+    escalated,
+    to_parent
 });
 
 /// One agent the host asked for.
@@ -132,7 +154,7 @@ pub struct Sess {
     pub env: BTreeMap<String, String>,
     /// Added to the system prompt.
     pub instructions: Option<String>,
-    /// The plugin that started the thread: it handles escalations itself.
+    /// The plugin that started the thread, if one did.
     pub parent_plugin: Option<String>,
     /// Tools (model names) the user allowed for the rest of the session.
     pub allowed: Vec<String>,
@@ -162,26 +184,33 @@ fn message(role: &str, content: &str) -> Value {
 }
 
 impl Sess {
-    /// The model to ask: the session's, else `default`.
-    pub fn model_or<'a>(&'a self, default: &'a str) -> &'a str {
-        self.model.as_deref().filter(|m| !m.is_empty() && *m != "default").unwrap_or(default)
+    /// The model to ask: the session's, else the default.
+    fn model(&self, env: &dyn Env) -> String {
+        match self.model.as_deref().filter(|m| !m.is_empty() && *m != "default") {
+            Some(model) => model.to_owned(),
+            None => env.default_model(),
+        }
     }
 
     fn mode(&self) -> PermissionMode {
         self.mode.unwrap_or(PermissionMode::Ask)
     }
 
-    /// A user message.
-    pub fn send(&mut self, env: &mut dyn Env, id: &str, text: String, default_model: &str) {
+    /// A user message. One sent while a turn runs joins it at its next
+    /// step; the host shows each in the transcript when the loop echoes it
+    /// (`ProviderInfo::echoes`), where the model read it.
+    pub fn send(&mut self, env: &mut dyn Env, id: &str, text: String) {
         if self.turn.is_some() {
             self.queued.push(text);
             return;
         }
-        self.start_turn(env, id, text, default_model);
+        self.start_turn(env, id, text);
     }
 
-    fn start_turn(&mut self, env: &mut dyn Env, id: &str, text: String, default_model: &str) {
-        let (focused, text) = crate::prompt::focused_thread(&text);
+    fn start_turn(&mut self, env: &mut dyn Env, id: &str, text: String) {
+        let (focused, question) = crate::prompt::focused_thread(&text);
+        let echo = Event::UserEcho { text };
+        let text = question;
         let (system, state) = env.context(self, focused.as_deref());
         let mut messages = vec![message("system", &system)];
         messages.extend(env.history(self));
@@ -189,28 +218,34 @@ impl Sess {
         self.turn = Some(Turn { messages, started_ms: env.now_ms(), ..Turn::default() });
         env.emit(
             id,
-            &[Event::SessionInfo {
-                session_id: self.session_id.clone(),
-                cwd: Some(self.cwd.clone()),
-                model: Some(self.model_or(default_model).to_owned()),
-                permission_mode: self.mode,
-                skills: Vec::new(),
-            }],
+            &[
+                Event::SessionInfo {
+                    session_id: self.session_id.clone(),
+                    cwd: Some(self.cwd.clone()),
+                    model: Some(self.model(env)),
+                    permission_mode: self.mode,
+                    skills: Vec::new(),
+                },
+                echo,
+            ],
         );
-        self.ask_model(env, id, default_model);
+        self.ask_model(env, id);
     }
 
     /// Send the conversation to the model.
-    fn ask_model(&mut self, env: &mut dyn Env, id: &str, default_model: &str) {
-        let model = self.model_or(default_model).to_owned();
+    fn ask_model(&mut self, env: &mut dyn Env, id: &str) {
+        let model = self.model(env);
         let effort = self.effort.clone();
         self.next_message += 1;
         let message_id = format!("{}-{}", self.session_id, self.next_message);
         let Some(turn) = &mut self.turn else { return };
         // Messages sent meanwhile join here, before the model's next step.
+        let mut echoes = Vec::new();
         for text in self.queued.drain(..) {
             turn.messages.push(message("user", &text));
+            echoes.push(Event::UserEcho { text });
         }
+        env.emit(id, &echoes);
         turn.steps += 1;
         if turn.steps > MAX_STEPS {
             let text = format!(
@@ -233,17 +268,20 @@ impl Sess {
         }
     }
 
-    /// News on the model call `handle`.
-    pub fn on_response(&mut self, env: &mut dyn Env, id: &str, handle: u32, default_model: &str) {
-        let Some(turn) = &mut self.turn else { return };
+    /// News on the model call `handle`. Returns whether anything that's
+    /// saved changed: not while the reply streams (the stream isn't saved),
+    /// which can be every frame.
+    pub fn on_response(&mut self, env: &mut dyn Env, id: &str, handle: u32) -> bool {
+        let Some(turn) = &mut self.turn else { return false };
         if turn.request != Some(handle) {
-            return;
+            return false;
         }
         let Some(poll) = env.transport().poll(handle) else {
             // Gone: the app restarted under it. Ask again (this counts as a
             // step, so it can't go round for ever).
             turn.request = None;
-            return self.ask_model(env, id, default_model);
+            self.ask_model(env, id);
+            return true;
         };
         let (stream, sse) = turn
             .stream
@@ -260,27 +298,27 @@ impl Sess {
         }
         env.emit(id, &events);
         if !poll.done {
-            return;
+            return false;
         }
         env.transport().forget(handle);
         turn.request = None;
         if let Some(err) = poll.error {
             // Already in words for the user ("Nothing is listening at …").
             env.server_lost();
-            return self.end(env, id, Some(err), true);
-        }
-        if let Some(status) = poll.status.filter(|s| *s >= 400) {
+            self.end(env, id, Some(err), true);
+        } else if let Some(status) = poll.status.filter(|s| *s >= 400) {
             let why = hal_sdk::http::status_error(status, &turn.error_body);
-            return self.end(env, id, Some(why), true);
+            self.end(env, id, Some(why), true);
+        } else if let Some((mut stream, _)) = turn.stream.take() {
+            let closing = stream.finish();
+            env.emit(id, &closing);
+            self.reply(env, id, stream);
         }
-        let Some((mut stream, _)) = turn.stream.take() else { return };
-        let closing = stream.finish();
-        env.emit(id, &closing);
-        self.reply(env, id, stream, default_model);
+        true
     }
 
     /// The model's whole reply: show it, then answer it or run its calls.
-    fn reply(&mut self, env: &mut dyn Env, id: &str, stream: Stream, default_model: &str) {
+    fn reply(&mut self, env: &mut dyn Env, id: &str, stream: Stream) {
         let Some(turn) = &mut self.turn else { return };
         turn.output_tokens += stream.usage.map_or(0, |u| u.completion);
         turn.messages.push(stream.message());
@@ -298,7 +336,7 @@ impl Sess {
                 id: c.id.clone(),
                 name: c.name.clone(),
                 arguments: c.arguments.clone(),
-                state: "ready".into(),
+                state: CallState::Ready,
                 ..Pending::default()
             })
             .collect();
@@ -321,11 +359,11 @@ impl Sess {
         );
         if calls.is_empty() {
             if !self.queued.is_empty() {
-                return self.ask_model(env, id, default_model);
+                return self.ask_model(env, id);
             }
             return self.end(env, id, Some(stream.text), false);
         }
-        self.advance(env, id, default_model);
+        self.advance(env, id);
     }
 
     fn job(&mut self, env: &mut dyn Env, call: &Pending) -> Result<Job, String> {
@@ -334,10 +372,10 @@ impl Sess {
     }
 
     /// Start what's ready; once every call is done, report them and go on.
-    fn advance(&mut self, env: &mut dyn Env, id: &str, default_model: &str) {
+    fn advance(&mut self, env: &mut dyn Env, id: &str) {
         let Some(turn) = &self.turn else { return };
         let ready: Vec<Pending> =
-            turn.calls.iter().filter(|c| c.state == "ready").cloned().collect();
+            turn.calls.iter().filter(|c| c.state == CallState::Ready).cloned().collect();
         for call in ready {
             let job = self.job(env, &call);
             let outcome = match job {
@@ -352,7 +390,7 @@ impl Sess {
         }
         self.report(env, id);
         let Some(turn) = &mut self.turn else { return };
-        if turn.calls.iter().any(|c| c.state != "done") {
+        if turn.calls.iter().any(|c| c.state != CallState::Done) {
             return;
         }
         for call in &turn.calls {
@@ -365,9 +403,10 @@ impl Sess {
         turn.calls.clear();
         match turn.escalated.clone() {
             Some(reason) => {
-                let text = match &self.parent_plugin {
-                    Some(_) => format!("Handed to Claude: {reason}"),
-                    None => format!("Handed this to Claude in a new thread: {reason}"),
+                let text = if turn.to_parent {
+                    format!("Handed to Claude: {reason}")
+                } else {
+                    format!("Handed this to Claude in a new thread: {reason}")
                 };
                 self.next_message += 1;
                 let message_id = format!("{}-{}", self.session_id, self.next_message);
@@ -382,12 +421,12 @@ impl Sess {
                 );
                 self.end(env, id, Some(text), false);
             }
-            None => self.ask_model(env, id, default_model),
+            None => self.ask_model(env, id),
         }
     }
 
-    /// `escalate`: left to the plugin that started the thread, else hand
-    /// over now, or once the user confirms.
+    /// `escalate`: left to the plugin that started the thread if it asked
+    /// for that, else hand over now, or once the user confirms.
     fn escalate(
         &mut self,
         env: &mut dyn Env,
@@ -395,10 +434,12 @@ impl Sess {
         call: &Pending,
         reason: &str,
     ) -> Option<Started> {
+        let owner = env.escalation_owner(self);
         if let Some(turn) = &mut self.turn {
             turn.escalated = Some(reason.to_owned());
+            turn.to_parent = owner.is_some();
         }
-        if let Some(plugin) = &self.parent_plugin {
+        if let Some(plugin) = owner {
             return Some(Started::Done {
                 content: format!("Handed to {plugin}, which asks Claude."),
                 is_error: false,
@@ -447,7 +488,7 @@ impl Sess {
         if let Some(turn) = &mut self.turn
             && let Some(pending) = turn.calls.iter_mut().find(|c| c.id == call.id)
         {
-            pending.state = "asking".into();
+            pending.state = CallState::Asking;
         }
         let request = PermissionRequest {
             request_id: call.id.clone(),
@@ -465,12 +506,12 @@ impl Sess {
         let Some(call) = turn.calls.iter_mut().find(|c| c.id == call_id) else { return };
         match outcome {
             Started::Done { content, is_error } => {
-                call.state = "done".into();
+                call.state = CallState::Done;
                 call.result = Some(content);
                 call.is_error = is_error;
             }
             Started::Process(process) => {
-                call.state = "running".into();
+                call.state = CallState::Running;
                 call.process = Some(process);
             }
         }
@@ -482,7 +523,7 @@ impl Sess {
         let results: Vec<ToolResult> = turn
             .calls
             .iter_mut()
-            .filter(|c| c.state == "done" && !c.reported)
+            .filter(|c| c.state == CallState::Done && !c.reported)
             .map(|c| {
                 c.reported = true;
                 ToolResult {
@@ -505,13 +546,12 @@ impl Sess {
         request: &PermissionRequest,
         allow: bool,
         remember: bool,
-        default_model: &str,
     ) -> Result<(), String> {
         let call = self
             .turn
             .as_ref()
             .and_then(|t| {
-                t.calls.iter().find(|c| c.id == request.request_id && c.state == "asking")
+                t.calls.iter().find(|c| c.id == request.request_id && c.state == CallState::Asking)
             })
             .cloned()
             .ok_or("That request has been answered.")?;
@@ -536,7 +576,7 @@ impl Sess {
             }
         };
         self.settle(&call.id, outcome);
-        self.advance(env, id, default_model);
+        self.advance(env, id);
         Ok(())
     }
 
@@ -548,7 +588,6 @@ impl Sess {
         process: &str,
         content: String,
         is_error: bool,
-        default_model: &str,
     ) {
         let Some(turn) = &self.turn else { return };
         let Some(call) = turn.calls.iter().find(|c| c.process.as_deref() == Some(process)) else {
@@ -556,7 +595,7 @@ impl Sess {
         };
         let call_id = call.id.clone();
         self.settle(&call_id, Started::Done { content, is_error });
-        self.advance(env, id, default_model);
+        self.advance(env, id);
     }
 
     /// Stop the turn: the model call, running jobs, cards waiting.
@@ -570,11 +609,10 @@ impl Sess {
             if let Some(process) = &call.process {
                 env.kill(process);
             }
-            if call.state == "asking" {
+            if call.state == CallState::Asking {
                 events.push(Event::PermissionWithdrawn { request_id: call.id.clone() });
             }
         }
-        self.queued.clear();
         events.push(Event::Result(TurnResult {
             is_error: true,
             subtype: "error_during_execution".into(),
@@ -583,6 +621,16 @@ impl Sess {
             ..TurnResult::default()
         }));
         env.emit(id, &events);
+        self.next_turn(env, id);
+    }
+
+    /// Messages that came during a turn that has ended: the host counts them
+    /// as sent (steered), so they start the next turn, as Claude Code does.
+    fn next_turn(&mut self, env: &mut dyn Env, id: &str) {
+        if self.turn.is_none() && !self.queued.is_empty() {
+            let first = self.queued.remove(0);
+            self.start_turn(env, id, first);
+        }
     }
 
     /// End the turn with `text` (the answer, or what went wrong).
@@ -601,16 +649,17 @@ impl Sess {
             output_tokens: Some(turn.output_tokens),
         }));
         env.emit(id, &events);
+        self.next_turn(env, id);
     }
 
     /// After a reload: the model call in flight lost its streaming state,
     /// so ask again.
-    pub fn resume(&mut self, env: &mut dyn Env, id: &str, default_model: &str) {
+    pub fn resume(&mut self, env: &mut dyn Env, id: &str) {
         let Some(turn) = &mut self.turn else { return };
         if let Some(handle) = turn.request.take() {
             env.transport().forget(handle);
             turn.steps = turn.steps.saturating_sub(1);
-            self.ask_model(env, id, default_model);
+            self.ask_model(env, id);
         }
     }
 
@@ -637,7 +686,7 @@ impl Sess {
         self.turn
             .iter()
             .flat_map(|t| t.calls.iter())
-            .filter(|c| c.state == "running")
+            .filter(|c| c.state == CallState::Running)
             .filter_map(|c| c.process.clone())
             .collect()
     }
@@ -693,6 +742,8 @@ mod tests {
         /// Jobs run in a process instead of at once.
         processes: bool,
         lost: bool,
+        /// The parent plugin asked to handle escalations.
+        parent_handles: bool,
     }
 
     impl Env for Fake {
@@ -743,6 +794,12 @@ mod tests {
         fn server_lost(&mut self) {
             self.lost = true;
         }
+        fn default_model(&self) -> String {
+            MODEL.into()
+        }
+        fn escalation_owner(&self, sess: &Sess) -> Option<String> {
+            sess.parent_plugin.clone().filter(|_| self.parent_handles)
+        }
     }
 
     const MODEL: &str = "qwen3.5:4b";
@@ -760,7 +817,7 @@ mod tests {
     /// Answer every model call that's waiting, until none is.
     fn pump(sess: &mut Sess, env: &mut Fake) {
         while let Some(handle) = sess.turn.as_ref().and_then(|t| t.request) {
-            sess.on_response(env, "a", handle, MODEL);
+            sess.on_response(env, "a", handle);
         }
     }
 
@@ -778,7 +835,7 @@ mod tests {
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "<focused-thread id=\"f1\" />\nSay hello".into(), MODEL);
+        s.send(&mut env, "a", "<focused-thread id=\"f1\" />\nSay hello".into());
         pump(&mut s, &mut env);
         assert!(s.turn.is_none());
         let result = result(&env).unwrap();
@@ -808,7 +865,7 @@ mod tests {
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "What does README.md say first?".into(), MODEL);
+        s.send(&mut env, "a", "What does README.md say first?".into());
         pump(&mut s, &mut env);
         assert_eq!(env.ran.len(), 1);
         assert!(env.events.iter().any(|e| matches!(e, Event::ToolResults { .. })));
@@ -836,7 +893,7 @@ mod tests {
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "Refactor the sidebar".into(), MODEL);
+        s.send(&mut env, "a", "Refactor the sidebar".into());
         pump(&mut s, &mut env);
         assert_eq!(env.escalations.len(), 1);
         assert_eq!(env.transport.sent.len(), 1, "no second model call");
@@ -852,7 +909,7 @@ mod tests {
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "Refactor the sidebar".into(), MODEL);
+        s.send(&mut env, "a", "Refactor the sidebar".into());
         pump(&mut s, &mut env);
         let Some(Event::PermissionRequest(request)) =
             env.events.iter().find(|e| matches!(e, Event::PermissionRequest(_))).cloned()
@@ -861,23 +918,36 @@ mod tests {
         };
         assert_eq!(request.tool_name, "escalate");
         assert!(env.escalations.is_empty());
-        s.answer(&mut env, "a", &request, true, false, MODEL).unwrap();
+        s.answer(&mut env, "a", &request, true, false).unwrap();
         assert_eq!(env.escalations.len(), 1);
         assert!(s.turn.is_none());
-        assert!(s.answer(&mut env, "a", &request, true, false, MODEL).is_err());
+        assert!(s.answer(&mut env, "a", &request, true, false).is_err());
     }
 
     #[test]
-    fn a_thread_a_plugin_started_leaves_escalating_to_it() {
+    fn a_plugin_that_asked_handles_its_threads_escalations() {
+        let mut env = Fake {
+            transport: Replay::new([Recording::ok(include_str!("../tests/recorded/escalate.sse"))]),
+            parent_handles: true,
+            ..Fake::default()
+        };
+        let mut s = Sess { parent_plugin: Some("hal.mini-agent".into()), ..sess() };
+        s.send(&mut env, "a", "Refactor the sidebar".into());
+        pump(&mut s, &mut env);
+        assert!(env.escalations.is_empty());
+        assert!(result(&env).unwrap().result.as_deref().unwrap().starts_with("Handed to Claude"));
+    }
+
+    #[test]
+    fn a_plugin_that_didnt_ask_gets_a_claude_thread() {
         let mut env = Fake {
             transport: Replay::new([Recording::ok(include_str!("../tests/recorded/escalate.sse"))]),
             ..Fake::default()
         };
-        let mut s = Sess { parent_plugin: Some("hal.mini-agent".into()), ..sess() };
-        s.send(&mut env, "a", "Refactor the sidebar".into(), MODEL);
+        let mut s = Sess { parent_plugin: Some("someone.else".into()), ..sess() };
+        s.send(&mut env, "a", "Refactor the sidebar".into());
         pump(&mut s, &mut env);
-        assert!(env.escalations.is_empty());
-        assert!(result(&env).unwrap().result.as_deref().unwrap().starts_with("Handed to Claude"));
+        assert_eq!(env.escalations.len(), 1);
     }
 
     #[test]
@@ -896,7 +966,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into(), MODEL);
+        s.send(&mut env, "a", "File a task".into());
         pump(&mut s, &mut env);
         let request = env
             .events
@@ -908,7 +978,7 @@ data: [DONE]
             .unwrap();
         assert_eq!(request.tool_name, "Bash");
         assert!(env.ran.is_empty());
-        s.answer(&mut env, "a", &request, false, false, MODEL).unwrap();
+        s.answer(&mut env, "a", &request, false, false).unwrap();
         pump(&mut s, &mut env);
         assert!(env.ran.is_empty());
         assert!(!result(&env).unwrap().is_error);
@@ -928,7 +998,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into(), MODEL);
+        s.send(&mut env, "a", "File a task".into());
         pump(&mut s, &mut env);
         let request = env
             .events
@@ -938,10 +1008,10 @@ data: [DONE]
                 _ => None,
             })
             .unwrap();
-        s.answer(&mut env, "a", &request, true, true, MODEL).unwrap();
+        s.answer(&mut env, "a", &request, true, true).unwrap();
         assert_eq!(s.processes(), ["p-c1"]);
         assert_eq!(s.allowed, ["create_task"]);
-        s.process_done(&mut env, "a", "p-c1", "T-ab12".into(), false, MODEL);
+        s.process_done(&mut env, "a", "p-c1", "T-ab12".into(), false);
         pump(&mut s, &mut env);
         assert!(s.turn.is_none());
         assert!(!result(&env).unwrap().is_error);
@@ -955,7 +1025,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "hi".into(), MODEL);
+        s.send(&mut env, "a", "hi".into());
         pump(&mut s, &mut env);
         let result = result(&env).unwrap();
         assert!(result.is_error);
@@ -973,7 +1043,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "hi".into(), MODEL);
+        s.send(&mut env, "a", "hi".into());
         pump(&mut s, &mut env);
         let result = result(&env).unwrap();
         assert_eq!(result.result.as_deref(), Some("Connection refused"));
@@ -990,8 +1060,8 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "one".into(), MODEL);
-        s.send(&mut env, "a", "two".into(), MODEL);
+        s.send(&mut env, "a", "one".into());
+        s.send(&mut env, "a", "two".into());
         pump(&mut s, &mut env);
         assert_eq!(env.transport.sent.len(), 2);
         let body = env.transport.sent[1].1.as_ref().unwrap();
@@ -1004,13 +1074,57 @@ data: [DONE]
     }
 
     #[test]
+    fn messages_are_echoed_as_the_model_reads_them() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "one".into());
+        s.send(&mut env, "a", "two".into());
+        assert!(!env.events.iter().any(|e| matches!(e, Event::UserEcho { text } if text == "two")));
+        pump(&mut s, &mut env);
+        let echoes: Vec<&str> = env
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::UserEcho { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoes, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_message_sent_before_a_stop_starts_the_next_turn() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "one".into());
+        s.send(&mut env, "a", "two".into());
+        s.interrupt(&mut env, "a");
+        assert!(s.turn.is_some(), "\"two\" runs");
+        pump(&mut s, &mut env);
+        let results = env.events.iter().filter(|e| matches!(e, Event::Result(_))).count();
+        assert_eq!(results, 2);
+    }
+
+    #[test]
     fn interrupting_withdraws_cards() {
         let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_task","arguments":"{\"title\":\"Docs\"}"}}]}}]}
 
 "#;
         let mut env = Fake { transport: Replay::new([Recording::ok(call)]), ..Fake::default() };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into(), MODEL);
+        s.send(&mut env, "a", "File a task".into());
         pump(&mut s, &mut env);
         s.interrupt(&mut env, "a");
         assert!(env.events.iter().any(|e| matches!(e, Event::PermissionWithdrawn { .. })));

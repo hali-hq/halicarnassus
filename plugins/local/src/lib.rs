@@ -63,6 +63,11 @@ const URL_KEY: &str = "url";
 const ESCALATE_KEY: &str = "escalate";
 /// `host::kv`: the Claude model escalations start on. Unset: Claude Code's default.
 const CLAUDE_MODEL_KEY: &str = "claude-model";
+/// `host::kv`: threads whose parent plugin handles their escalations, newest
+/// last (`hal call local escalate-to-parent <thread>`).
+const TO_PARENT_KEY: &str = "escalate-to-parent";
+/// Threads kept in [`TO_PARENT_KEY`], at most.
+const TO_PARENT_KEPT: usize = 64;
 const DEFAULT_URL: &str = "http://localhost:11434/v1";
 /// The model to use when a thread names none, if the server has it.
 pub const RECOMMENDED: &str = "qwen3.5:4b";
@@ -168,25 +173,39 @@ impl Local {
     }
 
     /// Tell the host what we offer now.
+    /// While looking again, the models found last stay offered: looking
+    /// happens on every reload, and the mini-agent would fall back to Haiku
+    /// meanwhile.
     fn report(&mut self, status: Status) {
-        let (available, note, models) = match &status {
-            Status::Looking => {
-                (false, format!("Looking for a model server at {}…", Self::url()), vec![])
-            }
-            Status::Ready(ids) => (true, String::new(), ids.iter().map(|id| model(id)).collect()),
-            Status::Unavailable(why) => (false, why.clone(), vec![]),
+        let last = match &self.status {
+            Some(Status::Ready(ids)) => ids.clone(),
+            _ => Vec::new(),
         };
-        let info = ProviderInfo { name: NAME.into(), available, note, models, echoes: false };
+        let (ids, note) = match &status {
+            Status::Looking => (last, format!("Looking for a model server at {}…", Self::url())),
+            Status::Ready(ids) => (ids.clone(), String::new()),
+            Status::Unavailable(why) => (Vec::new(), why.clone()),
+        };
+        let available = !ids.is_empty();
+        let models = ids.iter().map(|id| model(id)).collect();
+        // Echoes: the loop says when it reads each message, so one sent mid-turn
+        // joins the transcript where the model took it in.
+        let info = ProviderInfo { name: NAME.into(), available, note, models, echoes: true };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[local] {err}"));
         }
-        self.status = Some(status);
+        // Looking keeps the last list for the next report, until it's in.
+        if !(status == Status::Looking && available) {
+            self.status = Some(status);
+        }
     }
 
     fn set_url(&mut self, url: &str) {
         let url = url.trim().trim_end_matches('/');
         let url = if url.is_empty() || url == DEFAULT_URL { None } else { Some(url) };
         host::kv_set(URL_KEY, url);
+        // Another server: what the last one had doesn't count.
+        self.status = None;
         self.url_draft.clear();
         host::set_input_text(URL_INPUT, "");
         self.look();
@@ -194,15 +213,19 @@ impl Local {
 
     // ---- Sessions -------------------------------------------------------------------
 
-    /// Run `f` on session `id` with the app around it, then save.
-    fn with_session(&mut self, id: &str, f: impl FnOnce(&mut Sess, &mut HostEnv<'_>, &str)) {
+    /// Run `f` on session `id` with the app around it, then save if it
+    /// says what's saved changed.
+    fn with_session(&mut self, id: &str, f: impl FnOnce(&mut Sess, &mut HostEnv<'_>) -> bool) {
         let Some(mut sess) = self.sessions.remove(id) else { return };
         let default_model = self.default_model();
-        let mut env = HostEnv { http: &mut self.http, url: Self::url(), lost_server: false };
-        f(&mut sess, &mut env, &default_model);
+        let mut env =
+            HostEnv { http: &mut self.http, url: Self::url(), default_model, lost_server: false };
+        let changed = f(&mut sess, &mut env);
         let lost = env.lost_server;
         self.sessions.insert(id.to_owned(), sess);
-        self.save();
+        if changed {
+            self.save();
+        }
         // A call found nothing at the URL: say so in Settings and the picker.
         if lost && !matches!(self.status, Some(Status::Looking)) {
             self.look();
@@ -227,36 +250,36 @@ impl Local {
             return Err("There's no such session.".into());
         }
         let mut result = Ok(());
-        self.with_session(id, |sess, env, model| match command {
-            Command::Send { content } => sess.send(env, id, message_text(&content), model),
-            Command::Interrupt => sess.interrupt(env, id),
-            Command::SetModel { model } => sess.model = Some(model),
-            Command::SetEffort { effort } => sess.effort = effort,
-            Command::SetMode { mode } => sess.mode = Some(mode),
-            Command::ContextUsage => env.emit(id, &[Event::ContextUsageUnsupported]),
-            Command::StopTask { .. } => {
-                result = Err("Local models don't run background tasks.".into())
+        self.with_session(id, |sess, env| {
+            match command {
+                Command::Send { content } => sess.send(env, id, message_text(&content)),
+                Command::Interrupt => sess.interrupt(env, id),
+                Command::SetModel { model } => sess.model = Some(model),
+                Command::SetEffort { effort } => sess.effort = effort,
+                Command::SetMode { mode } => sess.mode = Some(mode),
+                Command::ContextUsage => env.emit(id, &[Event::ContextUsageUnsupported]),
+                Command::StopTask { .. } => {
+                    result = Err("Local models don't run background tasks.".into());
+                }
+                Command::Allow { request, remember, .. } => {
+                    result = sess.answer(env, id, &request, true, remember);
+                }
+                Command::Deny { request } => result = sess.answer(env, id, &request, false, false),
             }
-            Command::Allow { request, remember, .. } => {
-                result = sess.answer(env, id, &request, true, remember, model);
-            }
-            Command::Deny { request } => {
-                result = sess.answer(env, id, &request, false, false, model)
-            }
+            true
         });
         result
     }
 
     fn stop(&mut self, id: &str) {
-        if let Some(mut sess) = self.sessions.remove(id) {
-            let mut env = HostEnv { http: &mut self.http, url: Self::url(), lost_server: false };
-            if let Some(turn) = sess.turn.take() {
-                if let Some(handle) = turn.request {
-                    env.http.forget(handle);
-                }
-                for process in turn.calls.iter().filter_map(|c| c.process.as_ref()) {
-                    env.kill(process);
-                }
+        if let Some(mut sess) = self.sessions.remove(id)
+            && let Some(turn) = sess.turn.take()
+        {
+            if let Some(handle) = turn.request {
+                self.http.forget(handle);
+            }
+            for process in turn.calls.iter().filter_map(|c| c.process.as_ref()) {
+                process::kill(process);
             }
         }
         self.save();
@@ -274,7 +297,7 @@ impl Local {
             process::forget(process);
             return;
         };
-        self.with_session(&id, |sess, env, model| {
+        self.with_session(&id, |sess, env| {
             let job = sess
                 .turn
                 .as_ref()
@@ -282,7 +305,8 @@ impl Local {
                 .and_then(|c| Call::parse(&c.name, &c.arguments).ok())
                 .and_then(|call| env.resolve(sess, &call).ok());
             let (content, is_error) = jobs::finish(process, code, job.as_ref());
-            sess.process_done(env, &id, process, content, is_error, model);
+            sess.process_done(env, &id, process, content, is_error);
+            true
         });
     }
 }
@@ -327,6 +351,8 @@ struct HostEnv<'a> {
     http: &'a mut Http,
     /// The server's base URL.
     url: String,
+    /// The model for threads that name none.
+    default_model: String,
     /// A call found nothing at the URL.
     lost_server: bool,
 }
@@ -420,6 +446,39 @@ impl Env for HostEnv<'_> {
     fn server_lost(&mut self) {
         self.lost_server = true;
     }
+
+    fn default_model(&self) -> String {
+        self.default_model.clone()
+    }
+
+    fn escalation_owner(&self, sess: &Sess) -> Option<String> {
+        let parent = sess.parent_plugin.clone()?;
+        to_parent().contains(&sess.thread).then_some(parent)
+    }
+}
+
+/// Threads whose parent plugin handles their escalations ([`TO_PARENT_KEY`]).
+fn to_parent() -> Vec<String> {
+    util::restore(host::kv_get(TO_PARENT_KEY)).unwrap_or_default()
+}
+
+/// `escalate-to-parent <thread>`: the plugin that started `thread` handles its
+/// escalations: the call shows in the transcript and the turn ends there.
+/// Only for threads a plugin started (a caller can't be told apart from `hal
+/// call`, so this is all it can check).
+fn escalate_to_parent(thread: &str) -> Result<String, String> {
+    let info = host::thread(thread).ok_or_else(|| format!("There's no thread {thread}."))?;
+    let Some(ThreadParent::Plugin(plugin)) = info.parent else {
+        return Err("Only a thread a plugin started can leave escalating to it.".into());
+    };
+    let mut threads = to_parent();
+    if !threads.iter().any(|t| t == thread) {
+        threads.push(thread.to_owned());
+    }
+    let excess = threads.len().saturating_sub(TO_PARENT_KEPT);
+    threads.drain(..excess);
+    host::kv_set(TO_PARENT_KEY, util::save(&threads).as_deref());
+    Ok(format!("{plugin} handles {thread}'s escalations."))
 }
 
 /// "Tue 24 Nov 2026, 10:31" for unix seconds `now` in the local zone.
@@ -495,7 +554,10 @@ impl Plugin for Local {
         // model calls whose streaming state went with the last instance.
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
-            self.with_session(&id, |sess, env, model| sess.resume(env, &id, model));
+            self.with_session(&id, |sess, env| {
+                sess.resume(env, &id);
+                true
+            });
         }
         for info in process::list() {
             if info.running {
@@ -516,12 +578,10 @@ impl Plugin for Local {
         match event {
             UiEvent::Action(a) if a == MODELS_TAG => self.probe_news(),
             UiEvent::Action(a) if a.starts_with(CHAT_TAG) => {
-                let id = &a[CHAT_TAG.len()..];
+                let id = a.strip_prefix(CHAT_TAG).unwrap_or_default();
                 let handle = self.sessions.get(id).and_then(|s| s.turn.as_ref()?.request);
                 if let Some(handle) = handle {
-                    self.with_session(id, |sess, env, model| {
-                        sess.on_response(env, id, handle, model)
-                    });
+                    self.with_session(id, |sess, env| sess.on_response(env, id, handle));
                 }
             }
             UiEvent::Action(a) => match a.split_once(':').unwrap_or((a.as_str(), "")) {
@@ -545,6 +605,13 @@ impl Plugin for Local {
             }
             UiEvent::InputChanged(state) if state.id == URL_INPUT => self.url_draft = state.text,
             UiEvent::InputSubmit(state) if state.id == URL_INPUT => self.set_url(&state.text),
+            // A search still running at its deadline: stopping it ends the job.
+            UiEvent::Timer(t) if t.starts_with(jobs::DEADLINE) => {
+                let process = t.strip_prefix(jobs::DEADLINE).unwrap_or_default();
+                if process::is_running(process) {
+                    process::kill(process);
+                }
+            }
             _ => {}
         }
     }
@@ -587,6 +654,10 @@ impl Plugin for Local {
                     ("question", json::string(&prompt::question("{state}", "{text}"))),
                 ]);
                 return Ok(out.to_string());
+            }
+            None if method == "escalate-to-parent" => {
+                let thread = args.first().ok_or("escalate-to-parent <thread>")?;
+                return escalate_to_parent(thread);
             }
             None if method == "status" => {
                 return Ok(match &self.status {

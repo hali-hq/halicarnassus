@@ -96,15 +96,17 @@ pub fn state(now: &str, threads: &[ThreadLine], focused: Option<(&ThreadLine, &s
     } else {
         out.push_str("Threads (id · status · last active · project · title), most recent first:\n");
         for t in threads.iter().take(MAX_THREADS) {
-            out.push_str(&format!("- {}\n", line(t)));
+            out.push_str("- ");
+            out.push_str(&line(t));
+            out.push('\n');
         }
     }
     if let Some((thread, entries)) = focused {
-        out.push_str(&format!(
-            "The thread the user is looking at (\"this thread\", \"it\", \"here\"): {}\n{}\n",
-            line(thread),
-            entries.trim_end()
-        ));
+        out.push_str("The thread the user is looking at (\"this thread\", \"it\", \"here\"): ");
+        out.push_str(&line(thread));
+        out.push('\n');
+        out.push_str(entries.trim_end());
+        out.push('\n');
     }
     out.push_str("</context>");
     out
@@ -194,7 +196,7 @@ mod tests {
             project: "app".into(),
             title: "Fix".into(),
         };
-        let state = state("Tue 24 Nov, 10:31", &[t.clone()], Some((&t, "user: hi\n")));
+        let state = state("Tue 24 Nov, 10:31", std::slice::from_ref(&t), Some((&t, "user: hi\n")));
         assert!(state.contains("- 01234567 · waiting · 2m ago · app · Fix\n"), "{state}");
         assert!(state.contains("looking at (\"this thread\", \"it\", \"here\"): 01234567"));
         assert!(state.ends_with("user: hi\n</context>"));

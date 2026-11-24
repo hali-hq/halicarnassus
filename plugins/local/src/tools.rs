@@ -9,7 +9,7 @@
 
 use hal_sdk::json::Value;
 
-use crate::json::{object, string};
+use crate::json::{count, object, string};
 
 /// A tool call as the model made it.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,14 +50,14 @@ impl Call {
             })
         };
         Ok(match name {
-            "read_file" => Call::ReadFile {
-                path: need("path")?,
-                offset: number("offset").map_or(0, |n| n.max(0.) as u64),
-            },
+            "read_file" => {
+                Call::ReadFile { path: need("path")?, offset: number("offset").map_or(0, count) }
+            }
             "search" => Call::Search { query: need("query")?, path: text("path") },
             "read_thread" => Call::ReadThread {
                 id: need("id")?,
-                last: number("last").map_or(6, |n| n.clamp(1., 40.) as u32),
+                last: number("last")
+                    .map_or(6, |n| u32::try_from(count(n.clamp(1., 40.))).unwrap_or(40)),
             },
             "tasks" => Call::Tasks { project: text("project"), id: text("id") },
             "create_task" => Call::CreateTask {

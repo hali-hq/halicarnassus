@@ -66,6 +66,8 @@ const DEFAULT_EFFORT: &str = "low";
 const DRAFT_KEY: &str = "draft";
 /// Days the sidebar section lists before "Show more".
 const SHOWN_DAYS: usize = 5;
+/// Days whose questions the flow keeps (today's and yesterday's are shown).
+const KEPT_DAYS: usize = 3;
 /// Earlier days named in a new day's instructions.
 const EARLIER_DAYS: usize = 7;
 /// The first line of a question that carries the focused thread.
@@ -360,14 +362,29 @@ impl MiniAgent {
                 .0
                 .into_iter()
                 .filter(|e| !e.question.is_empty())
-                .map(|e| flow::Asked { claude: true, escalated: false, question: e.question })
+                .enumerate()
+                .map(|(ix, e)| flow::Asked {
+                    claude: true,
+                    escalated: false,
+                    question: e.question,
+                    index: u64::try_from(ix).ok(),
+                })
                 .collect();
         }
         day
     }
 
+    /// Record `key`'s day. Days past [`KEPT_DAYS`] keep only their threads
+    /// (for [`Self::is_mine`]): their questions are of no more use.
     fn put_day(&mut self, key: &str, day: flow::Day) {
         self.flow.insert(key.to_owned(), day);
+        let old: Vec<String> = self.flow.keys().rev().skip(KEPT_DAYS).cloned().collect();
+        for old in old {
+            if let Some(day) = self.flow.get_mut(&old) {
+                day.asked.clear();
+                day.forwarded.clear();
+            }
+        }
         self.save_flow();
     }
 
@@ -526,7 +543,17 @@ impl MiniAgent {
         let key = day::key(today);
         let claude = !flow::is_local(model.as_deref());
         let mut day = self.day_for_sending(&key);
-        match day.thread(claude).cloned() {
+        // Which of its thread's exchanges this question will be: past every
+        // one there, and every one asked (the newest may not be in yet).
+        let index = match day.thread(claude).cloned() {
+            Some(thread) => {
+                let there = self.exchanges(&thread, usize::MAX).0;
+                let there = there.iter().filter(|e| !e.question.is_empty()).count();
+                there.max(day.next_index(claude))
+            }
+            None => 0,
+        };
+        let thread = match day.thread(claude).cloned() {
             Some(thread) => {
                 // The setting may have changed since, or ⌥M picked another
                 // model for the last question only.
@@ -539,6 +566,7 @@ impl MiniAgent {
                     }
                 }
                 host::send(&thread, message, &[]);
+                thread
             }
             None => {
                 let id = self.start_thread(today, claude, message, model, effort)?;
@@ -549,12 +577,20 @@ impl MiniAgent {
                 }
                 // The sidebar lists each day's first thread.
                 if !self.days.contains_key(&key) {
-                    self.days.insert(key.clone(), id);
+                    self.days.insert(key.clone(), id.clone());
                     self.save_days();
                 }
+                id
             }
+        };
+        if !claude {
+            // Its escalations come here, to go to the day's Claude thread,
+            // rather than to a Claude thread of their own. (Again for a
+            // thread from before this: it's idempotent.)
+            host::call_plugin(flow::LOCAL, "escalate-to-parent", &[thread]);
         }
-        day.asked.push(flow::Asked { claude, escalated, question: question.to_owned() });
+        let index = Some(u64::try_from(index).unwrap_or(u64::MAX));
+        day.asked.push(flow::Asked { claude, escalated, question: question.to_owned(), index });
         self.put_day(&key, day);
         Ok(())
     }
@@ -598,8 +634,7 @@ impl MiniAgent {
     /// question, with the thread it was about and the model's reason.
     fn forward_escalations(&mut self) {
         let key = self.window_day();
-        let day = self.day(&key);
-        let Some(local) = day.local.clone() else { return };
+        let Some(local) = self.day(&key).local else { return };
         let (recent, _) = self.exchanges(&local, 2);
         for exchange in recent {
             for (tool, reason) in &exchange.escalations {
@@ -881,7 +916,8 @@ answers about the user's threads.{earlier}",
         }
         let mut out = Vec::new();
         for (ix, asked) in day.asked.iter().enumerate().skip(start) {
-            let nth = day.nth(ix);
+            let nth =
+                asked.index.and_then(|i| usize::try_from(i).ok()).unwrap_or_else(|| day.nth(ix));
             let list = &mut all[usize::from(asked.claude)];
             let mut exchange = match list.get_mut(nth) {
                 Some(exchange) => std::mem::take(exchange),

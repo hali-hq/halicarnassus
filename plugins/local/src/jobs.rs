@@ -25,6 +25,10 @@ const RESULT_CHARS: usize = 6_000;
 const FOLDER_ENTRIES: usize = 200;
 /// Matching lines a search returns, at most.
 const SEARCH_LINES: usize = 60;
+/// A search that runs longer is stopped (a search of `~`, say).
+pub const SEARCH_MS: u32 = 10_000;
+/// The timer that stops a search: this, then its process id.
+pub const DEADLINE: &str = "deadline:";
 /// Folders a search skips.
 const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".build", "dist", "build", ".venv"];
 
@@ -67,7 +71,7 @@ pub fn thread_lines(sess: &Sess, projects: &[(String, String)]) -> Vec<ThreadLin
             _ => true,
         })
         .collect();
-    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     threads.into_iter().take(prompt::MAX_THREADS).map(|t| line(&t, now, projects)).collect()
 }
 
@@ -214,11 +218,17 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             done(Ok("Sent.".into()))
         }
         Job::Search { query, dir } => {
+            // -s: files it can't read aren't worth a word (they make grep
+            // exit 2 even when it found matches).
             let mut command: Vec<String> =
-                ["/usr/bin/grep", "-rnIi", "-F", "-m", "5"].map(str::to_owned).to_vec();
+                ["/usr/bin/grep", "-rnIis", "-F", "-m", "5"].map(str::to_owned).to_vec();
             command.extend(SKIP_DIRS.iter().map(|d| format!("--exclude-dir={d}")));
             command.extend(["-e".to_owned(), query.clone(), ".".to_owned()]);
-            spawn(key, Spawn::new(command).cwd(dir), done)
+            let started = spawn(key, &Spawn::new(command).cwd(dir), done);
+            if let Started::Process(id) = &started {
+                host::set_timer(SEARCH_MS, &format!("{DEADLINE}{id}"));
+            }
+            started
         }
         Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
             let cli = sess.env.get("HAL_CLI").cloned().unwrap_or_else(|| "hal".into());
@@ -226,13 +236,13 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             command.extend(job.tasks_args().unwrap_or_default());
             let spawn_ =
                 sess.env.iter().fold(Spawn::new(command).cwd(dir), |s, (k, v)| s.env(k, v));
-            spawn(key, spawn_, done)
+            spawn(key, &spawn_, done)
         }
         Job::Escalate { .. } => done(Err("Escalating isn't run as a job.".into())),
     }
 }
 
-fn spawn(key: &str, spawn: Spawn, done: impl Fn(Result<String, String>) -> Started) -> Started {
+fn spawn(key: &str, spawn: &Spawn, done: impl Fn(Result<String, String>) -> Started) -> Started {
     let id = process_id(key);
     // An earlier run under this id, finished but not yet forgotten.
     process::forget(&id);
@@ -247,8 +257,10 @@ pub fn process_id(key: &str) -> String {
     format!("job-{key}")
 }
 
-/// A job's process ended: its result. `search` jobs say "No matches."
-/// rather than fail when grep finds nothing (exit code 1).
+/// A job's process ended: its result. A search says "No matches." rather
+/// than fail when grep finds nothing (exit code 1), counts what it found
+/// when some files couldn't be read (2), and says so when it was stopped
+/// at [`SEARCH_MS`] (no code).
 pub fn finish(process: &str, code: Option<i32>, job: Option<&Job>) -> (String, bool) {
     let output = Output::new(process).read_string();
     process::forget(process);
@@ -264,8 +276,17 @@ pub fn finish(process: &str, code: Option<i32>, job: Option<&Job>) -> (String, b
                 lines.insert(0, format!("Files named like it: {}", files.join(", ")));
             }
             match code {
-                Some(0 | 1) if lines.is_empty() => ("No matches.".to_owned(), false),
-                Some(0 | 1) => (lines.join("\n"), false),
+                Some(0..=2) if lines.is_empty() && code != Some(2) => {
+                    ("No matches.".to_owned(), false)
+                }
+                Some(0..=2) if !lines.is_empty() => (lines.join("\n"), false),
+                None if lines.is_empty() => {
+                    ("The search took too long: search a narrower folder.".to_owned(), true)
+                }
+                None => {
+                    lines.push("(Stopped: it took too long. Search a narrower folder.)".into());
+                    (lines.join("\n"), false)
+                }
                 _ => (format!("The search failed: {}", output.trim()), true),
             }
         }
@@ -304,18 +325,35 @@ fn read(path: &str, offset: u64) -> Result<String, String> {
     Ok(number_lines(&text, offset, bytes.len() == READ_BYTES as usize))
 }
 
-/// Lines from `offset` (0-based), numbered from 1, [`READ_LINES`] of them.
+/// Lines from `offset` (0-based), numbered from 1: [`READ_LINES`] of them,
+/// or fewer to stay within the result's size, and then where to read on
+/// (which the result's cut would otherwise take off, leaving the model to
+/// guess the file's length).
 fn number_lines(text: &str, offset: u64, truncated: bool) -> String {
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
     let lines: Vec<&str> = text.lines().collect();
-    if start >= lines.len() && !lines.is_empty() {
+    if lines.is_empty() {
+        return "(an empty file)".into();
+    }
+    if start >= lines.len() {
         return format!("The file has {} lines.", lines.len());
     }
-    let end = (start + READ_LINES).min(lines.len());
-    let mut out: Vec<String> =
-        (start..end).map(|ix| format!("{:>4}  {}", ix + 1, cut(lines[ix], 300))).collect();
+    let last = start.saturating_add(READ_LINES).min(lines.len());
+    let mut out: Vec<String> = Vec::new();
+    let mut size = 0;
+    let mut end = start;
+    while end < last {
+        let line = format!("{:>4}  {}", end + 1, cut(lines[end], 300));
+        size += line.len() + 1;
+        if size > RESULT_CHARS - 200 {
+            break;
+        }
+        out.push(line);
+        end += 1;
+    }
     if end < lines.len() || truncated {
-        out.push(format!("(more: read again with offset {end})"));
+        let total = if truncated { String::new() } else { format!(" of {}", lines.len()) };
+        out.push(format!("(lines {}–{end}{total}; more: read again with offset {end})", start + 1));
     }
     out.join("\n")
 }
@@ -349,8 +387,22 @@ mod tests {
         assert!(out.starts_with(" 251  line 251"), "{out}");
         assert!(!out.contains("more:"));
         let first = number_lines(&text, 0, false);
-        assert!(first.ends_with("(more: read again with offset 200)"));
+        assert!(
+            first.ends_with("(lines 1–200 of 300; more: read again with offset 200)"),
+            "{first}"
+        );
+        // Long lines: fewer of them, and still where to read on.
+        let wide = (1..=300).map(|_| "x".repeat(250)).collect::<Vec<_>>().join("\n");
+        let out = number_lines(&wide, 0, false);
+        assert!(out.len() <= RESULT_CHARS, "{}", out.len());
+        assert!(
+            out.ends_with("of 300; more: read again with offset 22)"),
+            "{}",
+            &out[out.len() - 60..]
+        );
         assert_eq!(number_lines("a\nb", 9, false), "The file has 2 lines.");
+        assert_eq!(number_lines("", u64::MAX, false), "(an empty file)");
+        assert_eq!(number_lines("a", u64::MAX, false), "The file has 1 lines.");
     }
 
     #[test]

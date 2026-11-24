@@ -14,7 +14,7 @@ use hal_sdk::{
     persist,
 };
 
-use crate::json::{object, string};
+use crate::json::{count, object, string};
 
 /// The effort level that turns thinking on. Any other (`QUICK`, or the
 /// "high" a thread may carry from a Claude model) leaves it off: thinking is
@@ -98,7 +98,7 @@ impl Stream {
         let Some(chunk) = Value::parse(data) else { return Vec::new() };
         let mut events = Vec::new();
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
-            let n = |v: Option<&Value>| v.and_then(Value::as_f64).map_or(0, |n| n as u64);
+            let n = |v: Option<&Value>| v.and_then(Value::as_f64).map_or(0, count);
             self.usage = Some(Usage {
                 prompt: n(usage.get("prompt_tokens")),
                 completion: n(usage.get("completion_tokens")),
@@ -157,7 +157,8 @@ impl Stream {
 
     /// A piece of a tool call: whole (Ollama) or in parts by `index` (OpenAI).
     fn tool_call(&mut self, call: &Value) {
-        let index = call.get("index").and_then(Value::as_f64).map(|i| i as usize);
+        let index =
+            call.get("index").and_then(Value::as_f64).and_then(|i| usize::try_from(count(i)).ok());
         let function = call.get("function");
         let field = |v: Option<&Value>, key: &str| {
             v.and_then(|v| v.get(key)).and_then(Value::as_str).map(str::to_owned)
@@ -199,12 +200,16 @@ impl Stream {
             self.text = text;
         }
         self.text = self.text.trim().to_owned();
+        self.calls.retain(|c| !c.name.is_empty());
+        // Every call needs an id of its own: results and answers find calls
+        // by it. Make one up for a call with none, or one used already.
+        let mut seen = std::collections::BTreeSet::new();
         for (ix, call) in self.calls.iter_mut().enumerate() {
-            if call.id.is_empty() {
+            if call.id.is_empty() || !seen.insert(call.id.clone()) {
                 call.id = format!("{}-call-{ix}", self.message_id);
+                seen.insert(call.id.clone());
             }
         }
-        self.calls.retain(|c| !c.name.is_empty());
         events
     }
 
@@ -331,6 +336,17 @@ mod tests {
         stream.finish();
         assert_eq!(stream.calls[0].arguments, r#"{"reason":"big"}"#);
         assert_eq!(stream.calls[1].id, "m-call-1");
+    }
+
+    #[test]
+    fn repeated_call_ids_are_made_unique() {
+        let mut stream = Stream::new("m".into());
+        stream.feed(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"a"}},{"index":1,"id":"c","function":{"name":"b"}}]}}]}"#,
+        );
+        stream.finish();
+        let ids: Vec<&str> = stream.calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c", "m-call-1"]);
     }
 
     #[test]

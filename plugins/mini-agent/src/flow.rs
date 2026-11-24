@@ -24,8 +24,11 @@ pub struct Asked {
     pub escalated: bool,
     /// What was asked, to show until the thread has it.
     pub question: String,
+    /// Which of its thread's exchanges it is (from 0), as known when it was
+    /// sent. `None` from before this was kept: see [`Day::nth`].
+    pub index: Option<u64>,
 }
-persist!(Asked { claude, escalated, question });
+persist!(Asked { claude, escalated, question, index });
 
 /// A day's threads, and its questions in order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,11 +52,24 @@ impl Day {
         self.local.iter().chain(self.claude.iter())
     }
 
-    /// Which of its thread's questions question `ix` is (from 0): how many
-    /// of the day's questions before it went to the same thread.
+    /// Which of its thread's questions question `ix` is (from 0), when it
+    /// wasn't noted: how many of the day's questions before it went to the
+    /// same thread. A message sent to the thread some other way (typed in
+    /// it, `hal thread send`) puts this off by one; [`Asked::index`] isn't.
     pub fn nth(&self, ix: usize) -> usize {
         let Some(asked) = self.asked.get(ix) else { return 0 };
         self.asked[..ix].iter().filter(|a| a.claude == asked.claude).count()
+    }
+
+    /// The index the next question to a thread of a kind gets, at least:
+    /// one past the last asked of it.
+    pub fn next_index(&self, claude: bool) -> usize {
+        self.asked.iter().enumerate().rev().find(|(_, a)| a.claude == claude).map_or(
+            0,
+            |(ix, a)| {
+                a.index.and_then(|i| usize::try_from(i).ok()).unwrap_or_else(|| self.nth(ix)) + 1
+            },
+        )
     }
 }
 
@@ -89,5 +105,18 @@ mod tests {
         };
         let nth: Vec<usize> = (0..4).map(|ix| day.nth(ix)).collect();
         assert_eq!(nth, [0, 0, 1, 1]);
+        assert_eq!((day.next_index(false), day.next_index(true)), (2, 2));
+    }
+
+    #[test]
+    fn noted_indexes_win() {
+        // A message typed into the local thread put it one ahead.
+        let day = Day {
+            asked: vec![Asked { index: Some(3), ..asked(false) }, asked(true)],
+            ..Day::default()
+        };
+        assert_eq!(day.next_index(false), 4);
+        assert_eq!(day.next_index(true), 1);
+        assert_eq!(Day::default().next_index(true), 0);
     }
 }
