@@ -166,9 +166,10 @@ fn a_pane_drags_by_its_whole_header_below_the_title_bar() {
     let mut next = t.next_id;
     t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
     t.root.insert(3, conv(11), Axis::Vertical, false, &mut next);
-    // Anywhere on the header, a conversation's too.
-    assert_eq!(header_drags(&t, 10, false), (true, 0));
-    assert_eq!(header_drags(&t, 11, false), (true, 0));
+    // Anywhere on the header, a conversation's too. The name drags on its
+    // own as well: its click stops the press before the header sees it.
+    assert_eq!(header_drags(&t, 10, false), (true, 1));
+    assert_eq!(header_drags(&t, 11, false), (true, 1));
     // Along the window's top the header moves the window: only the name
     // moves the pane.
     assert_eq!(header_drags(&t, 10, true), (false, 1));

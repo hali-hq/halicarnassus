@@ -351,7 +351,9 @@ impl Tiling {
         // Drag a pane by its header to move it, as you'd move a window by its
         // title bar. In the top row, where the header is the window's title
         // bar, its empty space moves the window, so only the name moves the
-        // pane. (The sidebar has no name: it moves by keys.)
+        // pane. (The sidebar has no name: it moves by keys.) The name drags
+        // even inside a draggable header: it takes clicks, and the host stops
+        // a clicked node's press, so the header's drag would never see it.
         let whole = !top && pane.show != SIDEBAR;
         let name = || {
             div()
@@ -359,7 +361,7 @@ impl Tiling {
                 .text_sm()
                 .medium()
                 .truncate()
-                .when(!whole, |d| d.draggable(action("pane", id)))
+                .draggable(action("pane", id))
                 .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
         };
         let title = match thread {
@@ -405,7 +407,9 @@ impl Tiling {
                 ),
             // The sidebar says what it is; a title would only repeat "Threads".
             None if pane.show == SIDEBAR => div().flex_1(),
-            // Click the title to change what the pane shows.
+            // Click the title to change what the pane shows. It looks like
+            // the rest of the header under the pointer, as a window's title
+            // does: no hand, no highlight.
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -416,8 +420,6 @@ impl Tiling {
                 .child(
                     name()
                         .text_color("text-muted")
-                        .cursor(CursorStyle::Pointer)
-                        .hover(|s| s.text_color("text"))
                         .tooltip("Change what this pane shows, or drag to move it")
                         .on_click(action("tile-menu", id)),
                 )
