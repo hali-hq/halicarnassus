@@ -24,6 +24,7 @@ mod plugins;
 mod processes;
 mod project;
 mod settings;
+mod stall;
 mod store;
 mod textfiles;
 mod thread;
@@ -61,6 +62,7 @@ fn main() {
     handoff::mark("main");
     application().with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
+        stall::start(cx);
         set_dock_icon();
         highlight::warm_up();
         watcher::init(cx);

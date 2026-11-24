@@ -192,6 +192,12 @@ For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
     every render, and Changes re-armed a 0 ms timer while it waited for permission to run git.
   - The fix is on whichever side is wrong. Either the effect shouldn't count as a change
     (`registry::rerenders`), or the plugin shouldn't ask again.
+- **After a freeze:** the app samples itself when its main thread hasn't answered for 3 s
+  (`stall`), into `~/Library/Logs/<app name>/stall-<time>.txt` (a test instance's go in
+  `$HAL_DATA_DIR/logs/`). Read the main thread's stack there first: our code (a plugin
+  call, a loop of effects) or a wait on the system (Metal, the window server). macOS's own
+  hang reports, when it writes one, are in `/Library/Logs/DiagnosticReports/`.
+  `HAL_STALL_AT=<secs>` stalls a test instance on purpose.
 - **CPU:** `top -l 3 -s 2 -pid <pid> -stats pid,cpu`. Use it as a quick cross-check, not as
   proof.
 
