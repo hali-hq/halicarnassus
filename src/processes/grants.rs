@@ -436,6 +436,9 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
                 crate::textfiles::close_plugin(&id);
                 crate::plugins::fs::unwatch_plugin(&id);
             }
+            if declined(LOCAL_NETWORK) {
+                crate::http::close_plugin(&id);
+            }
         }
     }
     settle(cx);
