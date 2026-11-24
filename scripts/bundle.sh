@@ -17,6 +17,8 @@ cp target/release/hal "$app/Contents/MacOS/hal"
 mkdir -p "$app/Contents/Helpers"
 cp target/release/hal-curtain "$app/Contents/Helpers/hal-curtain"
 cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+# For the About card (`app-info`): plugins draw PNGs, not .icns.
+cp assets/icon.png "$app/Contents/Resources/icon.png"
 # Plugin sources (for Customize, which copies them into the user's plugin
 # folder) and their prebuilt components, in the same layout as plugins/.
 # When the app runs on the machine it was built on, it uses plugins/ from the

@@ -80,6 +80,8 @@ const ORDER: &[&str] = &[
     "hal.plugins/plugins",
     "hal.plugins/layout",
 ];
+/// After every other section, as on a Mac.
+const ABOUT: &str = "hal.about/settings";
 
 #[derive(Default)]
 struct Settings {
@@ -762,7 +764,11 @@ struct Sections {
 impl Sections {
     fn load() -> Self {
         let mut all = host::settings_sections();
-        all.sort_by_key(|s| ORDER.iter().position(|p| *p == s.panel).unwrap_or(ORDER.len()));
+        all.sort_by_key(|s| match ORDER.iter().position(|p| *p == s.panel) {
+            Some(ix) => ix,
+            None if s.panel == ABOUT => ORDER.len() + 1,
+            None => ORDER.len(),
+        });
         let joined = all
             .iter()
             .flat_map(|g| host::extensions(&g.panel).into_iter().map(|x| (g.panel.clone(), x)))

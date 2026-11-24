@@ -1024,6 +1024,7 @@ fn swap_in(
             entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();
+            entry.menus.clear();
             entry.held_effects = held;
         }
     });

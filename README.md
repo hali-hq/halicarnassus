@@ -40,6 +40,8 @@ and watch the window update while you keep working.
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
+│  hal.menu-bar  the menu bar: File, Edit, View, Window, Help (set-menus)   │
+│  hal.about     About: version, build, Claude Code  (window, Settings)     │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
