@@ -351,20 +351,23 @@ impl Tiling {
         let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
         let focused = cx.panes > 1 && cx.focused == id;
         let thread = pane.show.strip_prefix("thread:");
-        // Drag a pane by its name to move it. (The sidebar has none: it
-        // moves by keys.)
+        // Drag a pane by its header to move it, as you'd move a window by its
+        // title bar. In the top row, where the header is the window's title
+        // bar, its empty space moves the window, so only the name moves the
+        // pane. (The sidebar has no name: it moves by keys.)
+        let whole = !top && pane.show != SIDEBAR;
         let name = || {
             div()
                 .min_w_0()
                 .text_sm()
                 .medium()
                 .truncate()
-                .draggable(action("pane", id))
+                .when(!whole, |d| d.draggable(action("pane", id)))
                 .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
         };
         let title = match thread {
-            // A conversation's header: its title (ours, so it drags like any
-            // pane's), then the conversation's status and buttons.
+            // A conversation's header: its title, then the conversation's
+            // status and buttons.
             // In a narrow pane those may add a second line under this one
             // (`line` is this one's height): the row grows to fit.
             Some(thread) => div()
@@ -376,7 +379,7 @@ impl Tiling {
                 .gap(12.)
                 .when(!thread.is_empty(), |d| {
                     // A click on it focuses the pane, as on the rest of the
-                    // header (the drag stops the press before the host sees it).
+                    // header (a drag stops the press before the host sees it).
                     let name = name().text_color("text").on_click(action("tile-focus-pane", id));
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
                 })
@@ -464,10 +467,11 @@ impl Tiling {
         // before it gets here. It's on a node around the row, not the row: the
         // host stops a clicked node's press, which would keep the row's
         // window drag from starting; this way the drag sees it first.
-        match thread {
+        let row = match thread {
             Some(_) => row,
             None => div().flex_none().on_click(action("tile-focus-pane", id)).child(row),
-        }
+        };
+        row.when(whole, |d| d.draggable(action("pane", id)))
     }
 
     pub(super) fn tools(&self, pane: &Pane, cx: &Ctx) -> El {
