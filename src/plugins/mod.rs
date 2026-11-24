@@ -13,6 +13,7 @@
 //! - `by_node`: what the host keeps per plugin node, looked up without allocating
 //! - `root`: the window root (layout, modal, modifier hint, native fallbacks)
 //! - `hint`: a plugin's panel shown while modifier keys are held
+//! - `menus`: the menu bar, from plugins' menus (`set-menus`)
 //! - `notifications`: what plugins and `hal notify` tell the user; toasts
 //! - `session_store`: per-plugin state that survives reloads and crashes
 //! - `config`: the user's layout and disabled-plugin choices
@@ -38,6 +39,7 @@ mod host_api;
 pub mod inputs;
 pub mod keys;
 pub mod manager;
+pub mod menus;
 pub mod notifications;
 mod output;
 pub mod quit;
@@ -63,7 +65,25 @@ use crate::{
     ui::text_input,
 };
 
-actions!(hal, [Quit, QuitNow, ReloadPlugins, RestartInPlace]);
+actions!(
+    hal,
+    [
+        Quit,
+        QuitNow,
+        ReloadPlugins,
+        RestartInPlace,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        ToggleFullScreen
+    ]
+);
+
+/// A context no element has: bindings in it never match a keystroke, but
+/// the menu bar still shows them as an item's shortcut.
+const MENU_ONLY: &str = "HalMenuOnly";
 
 /// Run a plugin command ("<plugin-id>/<name>"); bound to commands' keys.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
@@ -85,9 +105,18 @@ pub fn bind_base_keys(cx: &mut App) {
             if k.split_whitespace().any(|s| gpui::Keystroke::parse(s).is_err()) {
                 continue;
             }
+            if id == "hal/quit" {
+                // The menu's Quit quits at once; the key asks twice (see
+                // quit.rs). The menu shows the key all the same.
+                bindings.push(KeyBinding::new(k, QuitNow, Some(MENU_ONLY)));
+            }
             bindings.push(match id {
                 "hal/quit" => KeyBinding::new(k, Quit, None),
                 "hal/reload-plugins" => KeyBinding::new(k, ReloadPlugins, None),
+                "hal/hide" => KeyBinding::new(k, Hide, None),
+                "hal/hide-others" => KeyBinding::new(k, HideOthers, None),
+                "hal/minimize" => KeyBinding::new(k, Minimize, None),
+                "hal/fullscreen" => KeyBinding::new(k, ToggleFullScreen, None),
                 _ => KeyBinding::new(k, RestartInPlace, None),
             });
         }
@@ -115,7 +144,22 @@ pub fn init(cx: &mut App) {
         }
     });
     cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    // Keys and menu items run these while the window is being updated:
+    // deferred, so it can be borrowed.
+    let on_window = |f: fn(&mut gpui::Window)| {
+        move |cx: &mut App| cx.defer(move |cx| inputs::with_window(cx, |window, _| f(window)))
+    };
+    let minimize = on_window(|w| w.minimize_window());
+    let zoom = on_window(|w| w.zoom_window());
+    let fullscreen = on_window(|w| w.toggle_fullscreen());
+    cx.on_action(move |_: &Minimize, cx| minimize(cx));
+    cx.on_action(move |_: &Zoom, cx| zoom(cx));
+    cx.on_action(move |_: &ToggleFullScreen, cx| fullscreen(cx));
     bind_base_keys(cx);
+    menus::rebuild(cx);
 
     // Inputs can claim keys (enter/up/down while a popup is open) before
     // key bindings see them.

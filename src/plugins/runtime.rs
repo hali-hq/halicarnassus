@@ -116,6 +116,9 @@ pub enum Effect {
     ScopeCommands(Vec<String>),
     /// What one of the plugin's commands says now (`set-command-state`).
     SetCommandState(String, t::CommandState),
+    SetMenus(Vec<wit::hal::plugin::host::Menu>),
+    /// Ask git again for `app-info`'s `host-changes`.
+    RefreshHostChanges,
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.

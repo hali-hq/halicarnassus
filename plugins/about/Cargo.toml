@@ -1,0 +1,12 @@
+[package]
+name = "about"
+description = "About Halicarnassus: the version and build you're running"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
