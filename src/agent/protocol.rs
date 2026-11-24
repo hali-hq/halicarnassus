@@ -138,8 +138,10 @@ pub struct TurnResult {
     /// The agent's word for how it ended, e.g. `success` or `error_max_turns`.
     pub subtype: String,
     pub result: Option<String>,
-    /// What the agent's process has cost so far, in US dollars: a running
-    /// total since it started, not this turn's share.
+    /// What the agent has cost so far, in US dollars: a running total, not
+    /// this turn's share. Used only when [`AgentEvent::TurnUsage`] doesn't
+    /// give every model's cost; it may start from what a resumed session
+    /// cost before (Claude Code carries that over).
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -388,7 +390,8 @@ pub struct RequestUsage {
 pub struct ModelUsage {
     pub model: String,
     pub tokens: TokenCounts,
-    /// In US dollars; `None` when the provider doesn't say.
+    /// In US dollars; `None` when the provider doesn't say. When every
+    /// model's is set, their sum is the turn's cost: everything billed.
     pub cost_usd: Option<f64>,
 }
 

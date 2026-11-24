@@ -519,6 +519,10 @@ pub struct Thread {
     scheduled: Scheduled,
     /// Cumulative cost reported by the current process (resets on respawn).
     process_cost: f64,
+    /// The process resumed a session and hasn't ended a turn yet: its
+    /// running total may start from the session's earlier cost, which
+    /// isn't known, so the difference isn't the turn's.
+    process_resumed: bool,
     stderr_tail: VecDeque<String>,
 
     // Streaming bookkeeping for the current assistant message.
@@ -568,6 +572,9 @@ pub struct ThreadHandoff {
     /// A turn was running, for this long.
     pub running_for_ms: Option<u64>,
     process_cost: f64,
+    /// See `Thread::process_resumed`.
+    #[serde(default)]
+    process_resumed: bool,
     stderr_tail: Vec<String>,
     current_message: String,
     block_items: Vec<(usize, usize)>,
@@ -704,6 +711,7 @@ impl Thread {
             active_at: now,
             scheduled: Scheduled::default(),
             process_cost: 0.,
+            process_resumed: false,
             stderr_tail: VecDeque::new(),
             current_message: String::new(),
             block_items: HashMap::new(),
@@ -2050,6 +2058,7 @@ impl Thread {
         };
         let (session, events) = AgentSession::start(&config)?;
         self.process_cost = 0.;
+        self.process_resumed = config.resume.is_some();
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
         self.listen(session, events, cx);
@@ -2135,6 +2144,7 @@ impl Thread {
                 .is_running()
                 .then(|| self.turn_started.map_or(0, |t| t.elapsed().as_millis() as u64)),
             process_cost: self.process_cost,
+            process_resumed: self.process_resumed,
             stderr_tail: self.stderr_tail.iter().cloned().collect(),
             current_message: self.current_message.clone(),
             block_items: self.block_items.iter().map(|(k, v)| (*k, *v)).collect(),
@@ -2176,6 +2186,7 @@ impl Thread {
         };
         let (session, events) = AgentSession::adopt(handed);
         self.process_cost = handoff.process_cost;
+        self.process_resumed = handoff.process_resumed;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
         self.open_message = handoff.open_message;
@@ -2617,6 +2628,8 @@ impl Thread {
             .and_then(|models| models.iter().map(|m| m.cost_usd).sum::<Option<f64>>());
         let since =
             total.map(|total| (total - std::mem::replace(&mut self.process_cost, total)).max(0.));
+        // A resumed session's first total has its earlier cost in it.
+        let since = since.filter(|_| !std::mem::take(&mut self.process_resumed));
         let turn = billed.or(since)?;
         self.total_cost += turn;
         Some(turn)
@@ -3551,6 +3564,25 @@ mod tests {
                     .collect();
                 assert_eq!(costs, [0.0021, 0.001, 0.001]);
                 assert!((t.total_cost - 0.0041).abs() < 1e-9, "{}", t.total_cost);
+                // A resumed process without the turn's figures: its first
+                // turn's cost isn't known; the next is the difference.
+                t.process_cost = 0.;
+                t.process_resumed = true;
+                t.handle_event(0, result(0.0200), cx);
+                t.handle_event(0, result(0.0210), cx);
+                let last: Vec<_> = t
+                    .items
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|i| match &i.kind {
+                        ItemKind::TurnEnd { turn_cost, .. } => {
+                            turn_cost.map(|c| (c * 1e4).round() / 1e4)
+                        }
+                        _ => Some(-1.),
+                    })
+                    .collect();
+                assert_eq!(last, [Some(0.001), None]);
             });
         });
     }

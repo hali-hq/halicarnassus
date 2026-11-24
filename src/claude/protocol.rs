@@ -121,7 +121,7 @@ fn parse_tokens(usage: &Value) -> (TokenCounts, bool) {
         };
     let total = count(usage, "cache_creation_input_tokens");
     let (written_5m, written_1h) = split.unwrap_or((0, 0));
-    let (written_5m, written_1h) = with_unsplit(written_5m, written_1h, total);
+    let (written_5m, written_1h, guessed) = with_unsplit(written_5m, written_1h, total);
     let tokens = TokenCounts {
         input: count(usage, "input_tokens"),
         output: count(usage, "output_tokens"),
@@ -129,7 +129,7 @@ fn parse_tokens(usage: &Value) -> (TokenCounts, bool) {
         written_5m,
         written_1h,
     };
-    (tokens, split.is_none() && total > 0)
+    (tokens, guessed)
 }
 
 /// A token count (0 when missing).
@@ -139,7 +139,7 @@ fn count(value: &Value, key: &str) -> u64 {
 
 /// One model's tokens, from a `result`'s `model_usage_since_last_result`.
 fn parse_model_tokens(usage: &Value) -> TokenCounts {
-    let (written_5m, written_1h) = with_unsplit(
+    let (written_5m, written_1h, _) = with_unsplit(
         count(usage, "cacheCreationEphemeral5mInputTokens"),
         count(usage, "cacheCreationEphemeral1hInputTokens"),
         count(usage, "cacheCreationInputTokens"),
@@ -154,10 +154,11 @@ fn parse_model_tokens(usage: &Value) -> TokenCounts {
 }
 
 /// Cache writes by lifetime, with whatever of the `total` the split leaves
-/// out (older CLIs report only the total) counted as 5-minute ones.
-fn with_unsplit(written_5m: u64, written_1h: u64, total: u64) -> (u64, u64) {
+/// out (older CLIs report only the total; a partial split) counted as
+/// 5-minute ones, and whether there was any: then the split is a guess.
+fn with_unsplit(written_5m: u64, written_1h: u64, total: u64) -> (u64, u64, bool) {
     let missing = total.saturating_sub(written_5m.saturating_add(written_1h));
-    (written_5m.saturating_add(missing), written_1h)
+    (written_5m.saturating_add(missing), written_1h, missing > 0)
 }
 
 /// What a line says about token usage: a request's (its stream's start
@@ -197,6 +198,9 @@ fn parse_usage(msg: &Value) -> Option<AgentEvent> {
                 "message_start" => {
                     let message = event.get("message")?;
                     let (tokens, writes_unsplit) = parse_tokens(message.get("usage")?);
+                    if tokens == TokenCounts::default() {
+                        return None;
+                    }
                     Some(AgentEvent::Usage(RequestUsage {
                         message_id: str_field(message, "id")?,
                         parent_tool_use_id: None,
@@ -935,6 +939,12 @@ mod tests {
         // A thin one: only the output, or a total written without a split.
         let thin = r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":146,"cache_creation_input_tokens":494}}}"#;
         assert_eq!(parse_events(thin), [usage("", None, tokens(0, 146, 0, 494, 0), true)]);
+        // Iterations without their split: a guess too.
+        let partial = r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"cache_creation_input_tokens":494,"iterations":[{"type":"message","input_tokens":2}]}}}"#;
+        assert_eq!(parse_events(partial), [usage("", None, tokens(0, 0, 0, 494, 0), true)]);
+        // A stream starting with no figures: nothing to record.
+        let empty = r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","usage":{"input_tokens":0,"output_tokens":0}}}}"#;
+        assert_eq!(parse_events(empty).len(), 1);
         // Without usage, nothing; a subagent's stream isn't read.
         assert!(
             parse_events(r#"{"type":"stream_event","event":{"type":"message_delta"}}"#).is_empty()

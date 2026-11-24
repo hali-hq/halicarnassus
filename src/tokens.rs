@@ -86,7 +86,7 @@ pub struct Request {
     /// The first transcript item made from it; none for a subagent's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
-    /// When it arrived (unix milliseconds).
+    /// When the reply started arriving (unix milliseconds).
     pub at_ms: u64,
     pub model: String,
     /// The Agent/Task tool call whose subagent made it.
@@ -195,19 +195,14 @@ impl TokenLog {
     /// saved. Subagents' in the window may still get theirs (one running
     /// in the background).
     pub fn turn_ended(&mut self) {
+        // One pass over all of them (a few thousand at most, once a turn):
+        // what an earlier turn left, or a process that ended without one,
+        // goes too.
         let window = self.requests.len().saturating_sub(RECENT);
-        for request in &mut self.requests[window..] {
-            if request.subagent.is_none() {
+        for (ix, request) in self.requests.iter_mut().enumerate() {
+            if ix < window || request.subagent.is_none() {
                 request.message_id.clear();
             }
-        }
-        // Older ones were cleared at earlier turns' ends, up to the first
-        // already clear.
-        for request in self.requests[..window].iter_mut().rev() {
-            if request.message_id.is_empty() {
-                break;
-            }
-            request.message_id.clear();
         }
     }
 }
@@ -275,12 +270,37 @@ mod tests {
         assert_eq!(log.requests[37].message_id, "s36");
         assert!(!log.request(&usage("s99", Some("t"), Some("haiku"), 1), "s99", None, None, 13).1);
         assert_eq!(log.requests.len(), 101);
-        // Later turns stop at the ids cleared before.
+        // And at a later turn, the rest that left the window.
         log.request(&usage("m2", None, Some("haiku"), 5), "m2", None, None, 14);
         log.turn_ended();
         assert!(log.requests[37].message_id.is_empty());
         assert!(log.requests[101].message_id.is_empty());
         assert_eq!(log.requests[38].message_id, "s37");
+    }
+
+    /// Subagents' requests between the main agent's: once out of the
+    /// window, a later turn's end drops their ids too.
+    #[test]
+    fn turn_ends_drop_ids_between_the_main_agents() {
+        let mut log = TokenLog::default();
+        for (id, parent) in [("s0", Some("t")), ("m1", None), ("s1", Some("t")), ("s2", Some("t"))]
+            .into_iter()
+            .chain([("m2", None), ("s3", Some("t"))])
+        {
+            log.request(&usage(id, parent, Some("haiku"), 1), id, None, None, 10);
+        }
+        log.turn_ended();
+        let ids = |log: &TokenLog| {
+            log.requests.iter().take(6).map(|r| r.message_id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&log), ["s0", "", "s1", "s2", "", "s3"]);
+        for n in 0..100 {
+            let id = format!("x{n}");
+            log.request(&usage(&id, Some("t"), Some("haiku"), 1), &id, None, None, 11);
+        }
+        log.turn_ended();
+        assert!(ids(&log).iter().all(String::is_empty), "{:?}", ids(&log));
+        assert_eq!(log.requests.last().unwrap().message_id, "x99");
     }
 
     #[test]

@@ -707,8 +707,11 @@ pub struct TurnResult {
     pub subtype: String,
     /// The agent's final text, or the error.
     pub result: Option<String>,
-    /// What the agent has cost so far, in US dollars: a running total since
-    /// its process started, not this turn's share.
+    /// What the agent has cost so far, in US dollars: a running total, not
+    /// this turn's share. The app takes the difference from the last one,
+    /// and only when [`Event::TurnUsage`] doesn't give every model's cost.
+    /// It may start from what a resumed session cost before (Claude Code
+    /// carries that over).
     pub cost_usd: Option<f64>,
     /// How long the turn took, in milliseconds.
     pub duration_ms: Option<u64>,
@@ -928,7 +931,9 @@ pub struct ModelUsage {
     pub model: String,
     /// What the turn used of it.
     pub tokens: TokenCounts,
-    /// In US dollars; `None` when you don't know.
+    /// In US dollars; `None` when you don't know. When every model's is
+    /// set, their sum is the turn's cost, so include everything billed
+    /// (a compaction's summary, a subagent's requests).
     pub cost_usd: Option<f64>,
 }
 persist!(ModelUsage { model, tokens, cost_usd });
