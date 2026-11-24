@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795544011,
+  "description": "Enable the mini agent to handle file uploads - images, documents, videos, etc. via paste and drag-and-drop.",
+  "id": "T-m38s",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Add File Support to Mini Agent",
+  "updated": 1795544011
+}

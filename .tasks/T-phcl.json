@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1795538771,
+  "description": "Thread 'Monitor Input Lag Issue' (dad8f392) shows as active in the thread list only because an agent is running there, not because the user is waiting on work. Investigate the current status model (working/idle) and whether we need distinct active states, e.g. agent running vs. actively producing output vs. waiting on user, so the thread list and the mini-agent answer 'what is active' accurately. Propose a solution before implementing.",
+  "id": "T-phcl",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Investigate thread active states: separate 'working' from 'agent running'",
+  "updated": 1795538771
+}

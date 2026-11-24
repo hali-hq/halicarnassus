@@ -1,0 +1,17 @@
+{
+  "comments": [
+    {
+      "at": 1795528449,
+      "by": "Paulius Imbrasas",
+      "text": "Right now it breaks the UI easily, and is pointless."
+    }
+  ],
+  "created": 1795528437,
+  "description": "",
+  "id": "T-iyaa",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Remove click and then drag using arrows",
+  "updated": 1795528449
+}
