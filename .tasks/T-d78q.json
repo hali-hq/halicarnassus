@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795496598,
+  "description": "Found while fixing T-hlr7. `hal input hal.terminal shell \"<cmd>\"` (the Settings → Terminal shell field, saved in the plugin's own kv) is pre-approved input; the next terminal opened (`hal run hal.terminal/new-terminal`, or `hal open`, which isn't a hal input command and so isn't marked as driven) spawns `<cmd>` split on whitespace. Spawning passes the user-granted \"process\" gate. So a thread can still run a program outside its Bash rules, in two steps.\n\nThe gate belongs where the setting is changed, not at spawn (refusing spawn while driven wouldn't catch `hal open` and would break opening terminals). Options: the terminal plugin refuses to change `shell` unless the change comes from real input (needs a way for a plugin to know: e.g. a host function that says whether the current call is hal-driven, additive in the WIT); or the host treats settings that name a program as privileged. Check other plugins for settings that end up as a command line (Codex/Claude CLI paths, git paths, browser).",
+  "id": "T-d78q",
+  "labels": [
+    "security"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "hal-driven settings can change the terminal's shell to any command",
+  "updated": 1795496598
+}
