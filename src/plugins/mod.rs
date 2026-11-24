@@ -58,6 +58,7 @@ mod slider;
 pub mod storm;
 pub mod toolchain;
 pub mod upstream;
+pub mod vector;
 pub mod view;
 
 use gpui::{Action, App, KeyBinding, actions};
