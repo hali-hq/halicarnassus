@@ -101,6 +101,14 @@ struct Composer {
     focused_pane: Option<String>,
     /// `focused_pane` has been read from the host once.
     focus_loaded: bool,
+    /// The threads our composers on screen show, and the pane each of our
+    /// views is in ([`pane_of`]), as `host::views` lists them. Read again
+    /// only when that can change (`note_views`), not on every render: a
+    /// running thread renders every composer each second.
+    on_screen: BTreeSet<String>,
+    panes: HashMap<u64, String>,
+    /// `on_screen` and `panes` have been read once.
+    views_loaded: bool,
     /// Absolute paths of files known to exist (picked, dropped or found in
     /// the project's index), for drawing their mentions as chips.
     known_files: HashSet<String>,
@@ -253,6 +261,9 @@ struct ThreadState {
     /// still be loading (it starts on the first search).
     span_retries: u32,
     span_retry_pending: bool,
+    /// The composer reads the thread's transcript ([`reads_items`]), as of
+    /// its last render.
+    reads_items: bool,
 }
 persist!(ThreadState { attachments, text, cursor, imports, send_when_imported });
 
@@ -509,11 +520,15 @@ impl Plugin for Composer {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        subscribe(view);
+        if !self.views_loaded {
+            self.note_views();
+        }
         if view.surface == "settings" {
+            self.subscribe(None);
             return settings_section(highlighted_setting(view).as_deref());
         }
         if view.surface == MODELS_PANEL {
+            self.subscribe(None);
             let provider = prop(view, "provider").unwrap_or_else(|| CLAUDE.to_owned());
             return models_section(
                 &provider,
@@ -521,13 +536,19 @@ impl Plugin for Composer {
             );
         }
         self.keys.ensure();
-        let Some(thread) = view_thread(view) else { return div() };
-        let Some(info) = host::thread(&thread) else { return div() };
+        let thread = view_thread(view);
+        let info = thread.as_deref().and_then(host::thread);
+        if let (Some(thread), Some(info)) = (&thread, &info) {
+            self.threads.entry(thread.clone()).or_default().reads_items = reads_items(info);
+        }
+        self.subscribe(thread.as_deref().filter(|_| view.surface == COMPOSER_PANEL));
+        let (Some(thread), Some(info)) = (thread, info) else { return div() };
         if !self.focus_loaded {
             self.focus_loaded = true;
             self.focused_pane = host::focused_view().and_then(pane_of);
         }
-        let pane_focused = self.focused_pane.is_some() && pane_of(view.id) == self.focused_pane;
+        let pane_focused =
+            self.focused_pane.is_some() && self.panes.get(&view.id) == self.focused_pane.as_ref();
         let st = self.threads.entry(thread.clone()).or_default();
         st.drawn = true;
         if st.focus_pending {
@@ -583,9 +604,17 @@ impl Plugin for Composer {
             HostEvent::ThreadCreated(id) => {
                 self.threads.entry(id).or_default().focus_pending = true
             }
-            // "New thread" reuses an empty thread instead of creating one: focus it too.
-            HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
-                self.threads.entry(id).or_default().focus_pending = true;
+            HostEvent::ViewsChanged => self.note_views(),
+            HostEvent::ActiveThreadChanged(id) => {
+                // Composers with no thread of their own follow the active one.
+                self.note_views();
+                // "New thread" reuses an empty thread instead of creating one:
+                // focus it too.
+                if let Some(id) = id
+                    && host::thread_items(&id).is_empty()
+                {
+                    self.threads.entry(id).or_default().focus_pending = true;
+                }
             }
             HostEvent::ThreadDeleted(id) => {
                 self.threads.remove(&id);
@@ -599,48 +628,69 @@ impl Plugin for Composer {
     }
 }
 
-/// Say what our views draw from (`interests`), so a composer doesn't render
-/// again on every word another thread streams. On every render: it costs
-/// nothing when it's the same, and a view that now shows another thread says
-/// so as it renders.
-fn subscribe(view: &ViewInfo) {
-    // The threads our composers show: this one (a view that just mounted
-    // isn't in `views` yet) and the others on screen. One with no thread of
-    // its own shows the active one (`view_thread`).
-    let mut shows: BTreeSet<String> = host::views()
-        .into_iter()
-        .filter(|v| v.plugin == ID && v.surface == COMPOSER_PANEL)
-        .filter_map(entry_thread)
-        .collect();
-    if view.surface == COMPOSER_PANEL {
-        shows.extend(view_thread(view));
+impl Composer {
+    /// Note the threads our composers on screen show (`on_screen`) and the
+    /// panes our views are in (`panes`). Called when that can change: views
+    /// come and go, or the active thread changes (a composer with no thread
+    /// of its own shows it, `view_thread`).
+    fn note_views(&mut self) {
+        self.views_loaded = true;
+        let views = host::views();
+        let ours = || views.iter().filter(|v| v.plugin == ID);
+        let on_screen: BTreeSet<String> = ours()
+            .filter(|v| v.surface == COMPOSER_PANEL)
+            .cloned()
+            .filter_map(entry_thread)
+            .collect();
+        let panes: HashMap<u64, String> =
+            ours().filter_map(|v| Some((v.id, pane_in(&views, v.id)?))).collect();
+        if on_screen != self.on_screen || panes != self.panes {
+            self.on_screen = on_screen;
+            self.panes = panes;
+            // What we subscribe to, and which card has the outline.
+            host::request_render();
+        }
     }
-    // Of those, the ones whose transcript the composer reads: one that hasn't
-    // started (`is_fresh`, `is_starting`) or waits for the user
-    // (`waiting_on_question`). Either changing is a `threads` change, which
-    // renders again and says so here. Not one streaming a reply.
-    let reads_items: Vec<String> = shows
-        .into_iter()
-        .filter(|t| {
-            host::thread(t).is_some_and(|info| info.session_id.is_none() || info.needs_input)
-        })
-        .collect();
-    interests::subscribe(&[
-        // Every thread, not just those shown: a new thread's composer takes
-        // the keyboard (`thread-created`), a deleted one's draft goes. And the
-        // shown thread's model, mode, status, outbox and project.
-        Interest::all(Topic::Threads),
-        Interest::threads(Topic::ThreadItems, reads_items),
-        // Which pane has the focus (the card's outline).
-        Interest::all(Topic::Views),
-        // The composer's keys, as bound (reloaded on `plugins-changed` too).
-        Interest::all(Topic::Keybindings),
-        Interest::all(Topic::Plugins),
-        // The model picker, and the models in Settings.
-        Interest::all(Topic::Models),
-        // What new threads start with (Settings).
-        Interest::all(Topic::Settings),
-    ]);
+
+    /// Say what our views draw from (`interests`), so a composer doesn't
+    /// render again on every word another thread streams. On every render:
+    /// it costs nothing when it's the same, and a view that now shows
+    /// another thread says so as it renders. `rendering` is the thread of the
+    /// composer rendering, if it is one.
+    fn subscribe(&self, rendering: Option<&str>) {
+        // The threads our composers show: this one (a view that just mounted
+        // isn't in `on_screen` yet) and the others on screen. Of those, the
+        // ones whose transcript the composer reads ([`reads_items`], as of
+        // each one's last render: a change to it is a `threads` change, which
+        // renders that composer again and says so here).
+        let shows: BTreeSet<&str> =
+            self.on_screen.iter().map(String::as_str).chain(rendering).collect();
+        let reads_items =
+            shows.into_iter().filter(|t| self.threads.get(*t).is_some_and(|st| st.reads_items));
+        interests::subscribe(&[
+            // Every thread, not just those shown: a new thread's composer takes
+            // the keyboard (`thread-created`), a deleted one's draft goes. And the
+            // shown thread's model, mode, status, outbox and project.
+            Interest::all(Topic::Threads),
+            Interest::threads(Topic::ThreadItems, reads_items),
+            // Which pane has the focus (the card's outline).
+            Interest::all(Topic::Views),
+            // The composer's keys, as bound (reloaded on `plugins-changed` too).
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Plugins),
+            // The model picker, and the models in Settings.
+            Interest::all(Topic::Models),
+            // What new threads start with (Settings).
+            Interest::all(Topic::Settings),
+        ]);
+    }
+}
+
+/// Whether a composer reads its thread's transcript: when the thread hasn't
+/// started (`is_fresh`, `is_starting`) or waits for the user
+/// (`waiting_on_question`). Not while it streams a reply.
+fn reads_items(info: &ThreadInfo) -> bool {
+    info.session_id.is_none() || info.needs_input
 }
 
 /// The thread a view of ours on screen shows (as `view_thread`).
@@ -1711,7 +1761,11 @@ fn thread_context(id: &str) -> Option<String> {
 /// screen, or in the sidebar: like the tiling layout's accent, a click there
 /// doesn't move the focused pane.
 fn pane_of(view: u64) -> Option<String> {
-    let views = host::views();
+    pane_in(&host::views(), view)
+}
+
+/// [`pane_of`], in `views` as `host::views` lists them.
+fn pane_in(views: &[ViewEntry], view: u64) -> Option<String> {
     let mut at = views.iter().find(|v| v.id == view)?;
     loop {
         let parent = views.iter().find(|w| Some(w.id) == at.parent)?;
