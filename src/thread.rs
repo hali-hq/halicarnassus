@@ -20,7 +20,8 @@ use crate::{
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta,
         HalIntegration, Handoff, ModelInfo, PermissionMode, PermissionRequest, StartConfig,
-        TurnResult, protocol,
+        TurnResult,
+        protocol::{self, ModelUsage},
     },
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
@@ -29,6 +30,7 @@ use crate::{
     import::ImportOrigin,
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
+    tokens::TokenLog,
 };
 
 /// Models reported by the CLI, shared app-wide. Saved in the data folder
@@ -489,6 +491,16 @@ pub struct Thread {
     pub fork_pending: bool,
     /// Imported from another app: where from (see `crate::import`).
     pub imported: Option<ImportOrigin>,
+    /// Tokens per API request and per turn (`token-usage`).
+    pub tokens: TokenLog,
+    /// Token usage changed since plugins last heard (see
+    /// [`Thread::take_tokens_changed`]).
+    tokens_changed: bool,
+    /// The message items are being made for now, and the first item id it
+    /// could have: its usage points at its first item.
+    message_items: (String, u64),
+    /// The running turn's usage, waiting for its end.
+    turn_usage: Option<Vec<ModelUsage>>,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -576,6 +588,12 @@ pub struct ThreadHandoff {
     /// Crons and wakeups the process holds (see `Thread::scheduled`).
     #[serde(default)]
     scheduled: Scheduled,
+    /// See `Thread::message_items`.
+    #[serde(default)]
+    message_items: (String, u64),
+    /// See `Thread::turn_usage`.
+    #[serde(default)]
+    turn_usage: Option<Vec<ModelUsage>>,
 }
 
 /// Bookkeeping for `get_context_usage` requests.
@@ -653,6 +671,10 @@ impl Thread {
             quiet_turn: false,
             fork_pending: false,
             imported: None,
+            tokens: TokenLog::default(),
+            tokens_changed: false,
+            message_items: (String::new(), 0),
+            turn_usage: None,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -744,6 +766,7 @@ impl Thread {
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
         thread.imported = snapshot.imported;
+        thread.tokens = snapshot.tokens;
         if let Some(path) = moved_to {
             let waiting =
                 if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
@@ -832,6 +855,7 @@ impl Thread {
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
+            tokens: &self.tokens,
             items: &self.items,
         }
     }
@@ -2112,6 +2136,8 @@ impl Thread {
             written_text: self.written.iter().map(|w| w.text.clone()).collect(),
             request_started: self.request_started,
             scheduled: self.scheduled.clone(),
+            message_items: self.message_items.clone(),
+            turn_usage: self.turn_usage.clone(),
         };
         Some(handoff)
     }
@@ -2131,6 +2157,8 @@ impl Thread {
         self.process_cost = handoff.process_cost;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
+        self.message_items = handoff.message_items;
+        self.turn_usage = handoff.turn_usage;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
         drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
@@ -2279,6 +2307,7 @@ impl Thread {
                 }
             }
             AgentEvent::MessageStart { message_id } => {
+                self.message_items = (message_id.clone(), self.next_item_id);
                 self.current_message = message_id;
                 self.block_items.clear();
                 self.request_started = Some(store::now_unix());
@@ -2298,6 +2327,10 @@ impl Thread {
                 match parent_tool_use_id {
                     Some(parent) => self.subagent_activity(&parent, &blocks),
                     None => {
+                        // Not streamed: its items start here.
+                        if self.message_items.0 != message_id {
+                            self.message_items = (message_id.clone(), self.next_item_id);
+                        }
                         if let Some(cache) = cache.filter(protocol::CacheUsage::used) {
                             self.cache_used(cache);
                         }
@@ -2381,6 +2414,8 @@ impl Thread {
                     self.refresh_context();
                 }
             }
+            AgentEvent::Usage(usage) => self.request_usage(&usage),
+            AgentEvent::TurnUsage { models } => self.turn_usage = Some(models),
             AgentEvent::Result(result) => {
                 self.finish_streaming();
                 let result_failed = result.is_error;
@@ -2399,7 +2434,11 @@ impl Thread {
                     self.updated_at = store::now_unix();
                 }
                 self.refresh_location(cx);
-                self.push(ItemKind::TurnEnd { result, turn_cost });
+                let end = self.push(ItemKind::TurnEnd { result, turn_cost });
+                if let Some(models) = self.turn_usage.take() {
+                    self.tokens.turn(models, self.items[end].id, store::now_unix_ms());
+                    self.tokens_changed = true;
+                }
                 self.resolve_pending_permissions(false);
                 let succeeded = !result_failed;
                 self.set_running(false, cx);
@@ -2449,6 +2488,7 @@ impl Thread {
             AgentEvent::ProcessStarted { .. } | AgentEvent::Skills { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
+                self.turn_usage = None;
                 self._events = None;
                 self.scheduled = Scheduled::default();
                 if self.tasks.session_ended() {
@@ -2544,6 +2584,51 @@ impl Thread {
             _ => {}
         }
         self.mark_dirty(ix);
+    }
+
+    /// Record what a request used. Figures without a message id are for
+    /// the main agent's message streaming now.
+    fn request_usage(&mut self, usage: &protocol::RequestUsage) {
+        let own = usage.parent_tool_use_id.is_none();
+        // The latest message, streamed or not (a build before
+        // `message_items` handed over only the streamed one).
+        let latest = match self.message_items.0.as_str() {
+            "" => self.current_message.as_str(),
+            id => id,
+        };
+        let message_id = match usage.message_id.as_str() {
+            "" if own => latest,
+            id => id,
+        };
+        // Its first reply item (a user message or notice may come between).
+        let item = (own && self.message_items.0 == message_id)
+            .then(|| {
+                let from = self.message_items.1;
+                self.items
+                    .iter()
+                    .rev()
+                    .take_while(|item| item.id >= from)
+                    .filter(|item| {
+                        matches!(
+                            item.kind,
+                            ItemKind::Assistant { .. }
+                                | ItemKind::Thinking { .. }
+                                | ItemKind::Tool(_)
+                        )
+                    })
+                    .last()
+                    .map(|item| item.id)
+            })
+            .flatten();
+        if self.tokens.request(usage, message_id, item, store::now_unix_ms()) {
+            self.tokens_changed = true;
+            self.persist_dirty = true;
+        }
+    }
+
+    /// Whether its token usage changed since the last call.
+    pub fn take_tokens_changed(&mut self) -> bool {
+        std::mem::take(&mut self.tokens_changed)
     }
 
     /// Reconcile a complete assistant message with what was streamed.
@@ -3240,6 +3325,112 @@ mod tests {
         let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
         assert!(!json.contains("worktree_pending"));
+    }
+
+    /// A turn as Claude Code reports it: a streamed tool call, a subagent's
+    /// request, a reply that isn't streamed, then the turn's figures.
+    #[test]
+    fn records_token_usage_per_request_and_turn() {
+        use protocol::{RequestUsage, TokenCounts};
+        let usage = |id: &str, parent: Option<&str>, model: Option<&str>, output| {
+            AgentEvent::Usage(RequestUsage {
+                message_id: id.into(),
+                parent_tool_use_id: parent.map(Into::into),
+                model: model.map(Into::into),
+                tokens: TokenCounts { input: 2, output, cache_read: 23053, ..Default::default() },
+            })
+        };
+        let tool = |id: &str| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "Agent".into(),
+            input: serde_json::json!({}),
+        };
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let assistant = |id: &str, parent: Option<&str>, blocks| AgentEvent::Assistant {
+            message_id: id.into(),
+            parent_tool_use_id: parent.map(Into::into),
+            blocks,
+            cache: None,
+        };
+        let events = vec![
+            AgentEvent::MessageStart { message_id: "m1".into() },
+            AgentEvent::BlockStart {
+                index: 0,
+                kind: BlockKind::ToolUse { id: "t1".into(), name: "Agent".into() },
+            },
+            AgentEvent::BlockStop { index: 0 },
+            assistant("m1", None, vec![tool("t1")]),
+            usage("m1", None, Some("haiku"), 17),
+            assistant("s1", Some("t1"), vec![text("pong")]),
+            usage("s1", Some("t1"), Some("haiku"), 1),
+            // The end of m1's stream, after the subagent's.
+            usage("", None, None, 126),
+            assistant("m2", None, vec![text("It said pong.")]),
+            usage("m2", None, Some("haiku"), 7),
+            usage("m2", None, Some("haiku"), 7),
+            usage("", None, None, 146),
+            AgentEvent::TurnUsage {
+                models: vec![protocol::ModelUsage {
+                    model: "haiku".into(),
+                    tokens: TokenCounts { output: 276, ..Default::default() },
+                    cost_usd: Some(0.0018),
+                }],
+            },
+            AgentEvent::Result(TurnResult { subtype: "success".into(), ..Default::default() }),
+        ];
+        let app = gpui::TestAppContext::single();
+        let thread = app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                for event in events {
+                    t.handle_event(0, event, cx);
+                }
+                assert!(t.take_tokens_changed());
+                assert!(!t.take_tokens_changed());
+            });
+            thread
+        });
+        let (tokens, items) = app.read(|cx| {
+            let t = thread.read(cx);
+            let ids = |pick: fn(&ItemKind) -> bool| {
+                t.items.iter().filter(|i| pick(&i.kind)).map(|i| i.id).collect::<Vec<_>>()
+            };
+            let items = (
+                ids(|k| matches!(k, ItemKind::Tool(_))),
+                ids(|k| matches!(k, ItemKind::Assistant { .. })),
+                ids(|k| matches!(k, ItemKind::TurnEnd { .. })),
+            );
+            (t.tokens.clone(), items)
+        });
+        let (tools, replies, ends) = items;
+        let requests: Vec<_> = tokens
+            .requests
+            .iter()
+            .map(|r| (r.message_id.as_str(), r.item, r.subagent.as_deref(), r.tokens.output))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("m1", Some(tools[0]), None, 126),
+                ("s1", None, Some("t1"), 1),
+                ("m2", Some(replies[0]), None, 146),
+            ]
+        );
+        assert!(tokens.requests.iter().all(|r| r.model == "haiku" && r.at_ms > 0));
+        assert_eq!(tokens.turns.len(), 1);
+        assert_eq!((tokens.turns[0].item, tokens.turns[0].models[0].tokens.output), (ends[0], 276));
+
+        // Saved and loaded with the thread.
+        let json = app.read(|cx| store::encode_thread(&thread.read(cx).snapshot()).unwrap());
+        let back = Thread::from_snapshot(serde_json::from_slice(&json).unwrap());
+        assert_eq!(back.tokens, tokens);
+        // A thread without any writes nothing, and loads without any (as
+        // files from before do).
+        let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json = String::from_utf8(store::encode_thread(&plain.snapshot()).unwrap()).unwrap();
+        assert!(!json.contains("tokens"), "{json}");
+        let back = Thread::from_snapshot(serde_json::from_str(&json).unwrap());
+        assert!(back.tokens.is_empty());
     }
 }
 
