@@ -369,7 +369,11 @@ impl Changes {
         let state = self.subjects.entry(subject.to_owned()).or_default();
         if state.scan.is_none() && !state.running && !state.dirty {
             state.dirty = true;
-            self.settle_in(0);
+            // Waiting for the user to let us run git: scanned once they
+            // answer (`PluginsChanged`), not tried again on every render.
+            if !self.waiting {
+                self.settle_in(0);
+            }
         }
     }
 

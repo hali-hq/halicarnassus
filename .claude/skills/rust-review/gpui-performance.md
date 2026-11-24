@@ -144,8 +144,17 @@ For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
   - Inside a frame, look at plugin `call_render`, `PluginView::build`, `compute_layouts`
     (taffy), and `prepaint_as_root` and `paint`.
   - This works on the installed app too. It's read-only.
-- **Which plugin views render:** `HAL_TRACE_VIEWS=1` logs each plugin view render with its
-  epoch.
+- **Which plugin views render:** `HAL_TRACE_VIEWS=1` logs each plugin `render` call with its
+  epoch ("render"), and each time GPUI draws a view rather than reusing it ("drawn").
+- **Why there's work at all:** `HAL_TRACE_EPOCH=1` logs every render epoch with the line that
+  bumped it, the plugin and host events delivered, and the effects that asked for a re-render.
+  - An idle window should show a few epochs a second at most: timers that change what's
+    shown (the Task Manager's once-a-second refresh, say).
+  - A steady 30 a second is a loop: a plugin whose render asks for something that counts as a
+    change, so it renders again. Two were found this way. Files asked for its project on
+    every render, and Changes re-armed a 0 ms timer while it waited for permission to run git.
+  - The fix is on whichever side is wrong. Either the effect shouldn't count as a change
+    (`registry::rerenders`), or the plugin shouldn't ask again.
 - **CPU:** `top -l 3 -s 2 -pid <pid> -stats pid,cpu`. Use it as a quick cross-check, not as
   proof.
 
