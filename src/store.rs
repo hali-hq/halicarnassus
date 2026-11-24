@@ -326,7 +326,7 @@ pub struct SaveBatch {
 }
 
 /// A thread's file, to write.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadWrite {
     pub id: String,
     pub bytes: Vec<u8>,
@@ -341,6 +341,22 @@ impl ThreadWrite {
     /// A copy collected now.
     pub fn new(id: String, bytes: Vec<u8>) -> Self {
         ThreadWrite { id, bytes, seq: None }
+    }
+
+    /// Whether a write later than this one's place has written or deleted
+    /// its file, which is then newer than these bytes. One without a place
+    /// yet (collected since the last batch) is the newest there is.
+    pub fn superseded(&self) -> bool {
+        self.superseded_in(&data_dir())
+    }
+
+    fn superseded_in(&self, dir: &Path) -> bool {
+        let Some(seq) = self.seq else {
+            return false;
+        };
+        let path = dir.join("threads").join(format!("{}.json", self.id));
+        let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        written.get(&path).is_some_and(|&newer| newer > seq)
     }
 }
 
@@ -382,6 +398,11 @@ impl SaveBatch {
             threads: Vec::new(),
             deleted: Vec::new(),
         }
+    }
+
+    /// Its place in the order of writes.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     pub fn is_empty(&self) -> bool {
@@ -706,6 +727,23 @@ mod tests {
         let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(written.get(&dir.join("threads/bad.json")), None);
         drop(written);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_superseded_once_a_later_write_lands() {
+        let dir = temp_dir();
+        let failed = Some(SaveBatch::start().seq);
+        let old = ThreadWrite { id: "a".into(), bytes: b"old".to_vec(), seq: failed };
+        assert!(!old.superseded_in(&dir));
+        let mut newer = SaveBatch::start();
+        let newer_seq = Some(newer.seq);
+        newer.threads.push(ThreadWrite::new("a".into(), b"new".to_vec()));
+        newer.write_to(&dir).unwrap();
+        assert!(old.superseded_in(&dir));
+        // Not by its own write, nor one without a place yet.
+        assert!(!ThreadWrite { seq: newer_seq, ..old.clone() }.superseded_in(&dir));
+        assert!(!ThreadWrite { seq: None, ..old }.superseded_in(&dir));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
