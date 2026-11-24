@@ -905,6 +905,7 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
+            .children(crate::handoff::restart_pill_shown().then(restart_pill))
             .child(webview_sweep(
                 self.hint.is_some(),
                 self.modal.as_ref().map(|(_, v)| v.read(cx).id()),
@@ -1004,6 +1005,40 @@ fn quit_notice(text: String) -> AnyElement {
         ),
     )
     .priority(4)
+    .into_any_element()
+}
+
+/// "Restarting…": a pill in the middle of the window, over everything. Drawn
+/// only into the picture that covers a restart in place (see
+/// `crate::handoff`), so it goes when that picture fades.
+fn restart_pill() -> AnyElement {
+    deferred(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_children_prepainted(|bounds, _, _| {
+                if let Some(pill) = bounds.first() {
+                    crate::handoff::restart_pill_laid_out(*pill);
+                }
+            })
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded_full()
+                    .bg(theme::surface_raised())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .shadow_lg()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Restarting…"),
+            ),
+    )
+    .priority(6)
     .into_any_element()
 }
 
