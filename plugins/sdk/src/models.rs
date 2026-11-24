@@ -105,6 +105,36 @@ pub fn selected_model_name(
     }
 }
 
+/// One provider's models, as a picker lists them under its name.
+#[derive(Clone, Debug)]
+pub struct Group<'m> {
+    /// The provider's id ([`CLAUDE`] for Claude Code's).
+    pub provider: String,
+    /// Its name ("Claude Code", "Codex", "Local models").
+    pub name: String,
+    /// Its models, in the order given.
+    pub models: Vec<&'m ModelInfo>,
+}
+
+/// `models` by provider: Claude Code's first, then each provider plugin's
+/// in `providers`' order (one not loaded, by its id, last), each keeping
+/// the order given. Providers with none of `models` are left out.
+pub fn by_provider<'m>(models: &'m [ModelInfo], providers: &Providers) -> Vec<Group<'m>> {
+    let mut groups: Vec<Group<'m>> = std::iter::once((CLAUDE, "Claude Code"))
+        .chain(providers.0.iter().map(|(id, name)| (id.as_str(), name.as_str())))
+        .map(|(id, name)| Group { provider: id.into(), name: name.into(), models: Vec::new() })
+        .collect();
+    for m in models {
+        let id = providers.provider_id(&m.value).unwrap_or(CLAUDE);
+        match groups.iter_mut().find(|g| g.provider == id) {
+            Some(group) => group.models.push(m),
+            None => groups.push(Group { provider: id.into(), name: id.into(), models: vec![m] }),
+        }
+    }
+    groups.retain(|g| !g.models.is_empty());
+    groups
+}
+
 /// A catalog entry's exact model id: its value when that's already an id
 /// (or a provider plugin's), else derived from its versioned name ("Opus
 /// 5.5" → "claude-opus-5-5").
@@ -182,6 +212,33 @@ mod tests {
         assert_eq!(id("Opus 5.5", "anything"), "claude-opus-5-5");
         // A description about something else doesn't count.
         assert_eq!(id("Opus", "Sonnet 5.5 · …"), "opus");
+    }
+
+    #[test]
+    fn models_group_by_provider_claude_first() {
+        let providers = Providers::new([
+            ("hal.local".to_owned(), "Local models".to_owned()),
+            ("hal.codex".to_owned(), "Codex".to_owned()),
+        ]);
+        let models = [
+            m("hal.codex:luna", "Luna", ""),
+            m("opus", "Opus", ""),
+            m("hal.gone:x", "X", ""),
+            m("hal.codex:sol", "Sol", ""),
+            m("haiku", "Haiku", ""),
+        ];
+        let groups: Vec<(String, Vec<&str>)> = by_provider(&models, &providers)
+            .into_iter()
+            .map(|g| (g.name, g.models.iter().map(|m| m.display_name.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("Claude Code".to_owned(), vec!["Opus", "Haiku"]),
+                ("Codex".to_owned(), vec!["Luna", "Sol"]),
+                ("hal.gone".to_owned(), vec!["X"]),
+            ]
+        );
     }
 
     #[test]

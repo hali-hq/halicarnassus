@@ -1073,24 +1073,27 @@ impl Local {
         let confirm = Self::confirm();
         let hand_over = hand_over_model().unwrap_or_default();
         let providers = models::Providers::load();
-        // Every provider's models but ours, by provider (Claude Code's first).
-        let mut others: Vec<ModelInfo> = host::models()
+        // Every provider's models but ours, by provider, Claude Code's
+        // first with its default (there even before its list is in).
+        let all = host::models();
+        let others: Vec<ModelInfo> = all
             .into_iter()
-            .filter(|m| {
-                m.value != "default" && providers.plugin_of(&m.value).is_none_or(|(id, _)| id != ID)
-            })
+            .filter(|m| m.value != "default" && providers.provider_id(&m.value) != Some(ID))
             .collect();
-        others.sort_by_key(|m| providers.plugin_of(&m.value).is_some());
         let mut hand_over_rows = vec![
+            provider_heading("Claude Code"),
             choice(hand_over.is_empty(), action("claude-model", ""))
                 .child(text("Claude Code's default").text_sm()),
         ];
-        hand_over_rows.extend(others.iter().map(|m| {
-            let provider = providers.plugin_of(&m.value).map_or("Claude", |(_, name)| name);
-            choice(hand_over == m.value, action("claude-model", &m.value))
-                .child(text(m.display_name.clone()).text_sm())
-                .child(text(provider).text_xs().text_color("text-muted"))
-        }));
+        for group in models::by_provider(&others, &providers) {
+            if group.provider != models::CLAUDE {
+                hand_over_rows.push(provider_heading(&group.name));
+            }
+            hand_over_rows.extend(group.models.into_iter().map(|m| {
+                choice(hand_over == m.value, action("claude-model", &m.value))
+                    .child(text(m.display_name.clone()).text_sm())
+            }));
+        }
         div()
             .size_full()
             .scroll_y()
@@ -1325,6 +1328,11 @@ fn choice(on: bool, act: String) -> El {
         .hover(|s| s.bg("surface-hover"))
         .on_click(act)
         .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+}
+
+/// A provider's name over its models in a list.
+fn provider_heading(name: &str) -> El {
+    div().pt(6.).text_xs().medium().text_color("text-muted").child(name.to_owned())
 }
 
 fn field(input: El) -> El {

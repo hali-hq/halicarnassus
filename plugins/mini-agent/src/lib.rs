@@ -1481,6 +1481,16 @@ fn render_settings(highlighted: Option<&str>) -> El {
         _ => "Now: Haiku (no local model is ready)",
     };
     let providers = models::Providers::load();
+    let model_choice = |m: &ModelInfo| {
+        choice(
+            m.display_name.clone(),
+            m.description.clone(),
+            saved.as_ref() == Some(&m.value),
+            action("set-model", &m.value),
+        )
+    };
+    // By provider, Claude Code's first, with its default (always there, even
+    // before its list is in).
     let mut model_rows = vec![
         choice(
             "Automatic".into(),
@@ -1488,6 +1498,7 @@ fn render_settings(highlighted: Option<&str>) -> El {
             saved.is_none(),
             "auto-model".into(),
         ),
+        provider_heading("Claude Code"),
         choice(
             "Claude Code's default".into(),
             String::new(),
@@ -1495,20 +1506,12 @@ fn render_settings(highlighted: Option<&str>) -> El {
             action("set-model", ""),
         ),
     ];
-    model_rows.extend(models.iter().map(|m| {
-        let detail = match providers.plugin_of(&m.value) {
-            _ if flow::is_local(Some(&m.value)) => m.description.clone(),
-            Some((_, name)) if m.description.is_empty() => name.to_owned(),
-            Some((_, name)) => format!("{name} · {}", m.description),
-            None => m.description.clone(),
-        };
-        choice(
-            m.display_name.clone(),
-            detail,
-            saved.as_ref() == Some(&m.value),
-            action("set-model", &m.value),
-        )
-    }));
+    for group in models::by_provider(&models, &providers) {
+        if group.provider != CLAUDE {
+            model_rows.push(provider_heading(&group.name));
+        }
+        model_rows.extend(group.models.into_iter().map(model_choice));
+    }
     let chip = |label: &str, value: &str| {
         let on = effort == value;
         div()
@@ -1849,6 +1852,11 @@ fn render_handoff(handoff: &Handoff) -> El {
 fn handoff_projects() -> Vec<Project> {
     let own = host::app_info().data_dir;
     host::projects().into_iter().filter(|p| p.path != own).collect()
+}
+
+/// A provider's name over its models in the Settings list.
+fn provider_heading(name: &str) -> El {
+    div().px(10.).pt(10.).pb(2.).text_xs().medium().text_color("text-faint").child(name.to_owned())
 }
 
 fn model_chip(name: &str, once: bool, keys: &[String]) -> El {
