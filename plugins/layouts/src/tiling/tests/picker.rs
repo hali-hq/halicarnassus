@@ -192,7 +192,6 @@ fn titles_never_show_bare_ids() {
         focused: 0,
         ghost: None,
         widths: Vec::new(),
-        islands: false,
         bare: false,
         numbered: Vec::new(),
     };

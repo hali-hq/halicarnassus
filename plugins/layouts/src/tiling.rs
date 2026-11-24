@@ -8,6 +8,8 @@
 //! ⌘P adds a ghost pane that the arrow keys move about, like a tiling window
 //! manager (see `move_ghost`); Enter puts it there and opens its picker.
 //! ⇧⌘P (Pane: Move) lifts the focused pane into the same ghost to move it.
+//! Pane: Move to another workspace… carries it to another workspace's tree
+//! in the ghost (see `crate::workspaces`).
 //! While choosing, the panes are drawn as Enter would leave them (see
 //! `chosen`), but the real tree doesn't change until Enter.
 //!
@@ -51,6 +53,7 @@ mod tests;
 mod tree;
 mod undo;
 
+pub use self::ghost::{GHOST_INPUT, Landed};
 pub use self::{
     focus::Dir,
     presets::Preset,
@@ -96,40 +99,12 @@ const TAB_STRIP_H: f32 = 32.;
 
 const MAX_TAB_W: f32 = 180.;
 
-/// Islands: the space between panes (and around them), and their corners.
+/// Panes are islands: rounded, with a gap between them and round the layout.
+/// The focused one's frame is lit.
 const ISLAND_GAP: f32 = 8.;
 const ISLAND_RADIUS: f32 = 10.;
-/// The props an island pane mounts what it shows with.
+/// The props a pane mounts what it shows with.
 const ISLAND_PROPS: &str = r#"{"chrome":"islands"}"#;
-
-/// How panes are drawn, whatever the theme: Settings › Layout › Panes, ⌘K
-/// ("Layout: Islands…") or `pane-style`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Chrome {
-    /// Edge to edge, lines between them and under each header.
-    #[default]
-    Flat,
-    /// Small windows with gaps between them and rounded corners; the focused
-    /// one's frame is lit.
-    Islands,
-}
-
-impl Chrome {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "flat" => Some(Chrome::Flat),
-            "islands" => Some(Chrome::Islands),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Chrome::Flat => "flat",
-            Chrome::Islands => "islands",
-        }
-    }
-}
 
 const MIN_PANE: f32 = 160.;
 
@@ -468,6 +443,10 @@ pub struct Tiling {
     /// The pane Pane: Move lifted into the ghost: Enter moves it where the
     /// ghost is instead of adding a pane. Only means something with a ghost.
     moving: Option<u32>,
+    /// A pane from another workspace the ghost carries (Pane: Move to
+    /// another workspace…): Enter puts it in this tree. Only means something
+    /// with a ghost.
+    incoming: Option<Incoming>,
     /// The ghost's last step: the way it went, where from and where to.
     /// The opposite arrow, from there, goes straight back.
     stepped: Option<(Dir, Spot, Spot)>,
@@ -545,6 +524,7 @@ impl Tiling {
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
+            incoming: None,
             stepped: None,
             sidebar_share: None,
             focus_mode: false,

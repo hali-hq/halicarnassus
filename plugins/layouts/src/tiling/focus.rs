@@ -173,7 +173,7 @@ impl Tiling {
     /// focused pane (a terminal or Files panel included), unless that's the
     /// sidebar, so a click there doesn't make it the target; then the pane
     /// used last, else the first, else the sidebar itself.
-    pub(super) fn command_pane(&self) -> u32 {
+    pub fn command_pane(&self) -> u32 {
         let focused = self.focused();
         let usable = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show != SIDEBAR);
         if usable(&focused) {
