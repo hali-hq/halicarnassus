@@ -8,10 +8,18 @@
 //! - **Otherwise** (working on the main checkout's branch, where other
 //!   threads work too): only the files it edited with its edit tools, as
 //!   they differ from HEAD.
+//!
+//! The Changes pane asks about a checkout rather than a thread (`--all`):
+//! on a branch of its own, the same as above; on the main checkout's
+//! branch, everything not committed yet.
 
-/// The scan: prints a header, then the changed files. Positional args are
-/// the files the thread edited (absolute), used only in the second case.
+/// The scan: prints a header, then the changed files, then the
+/// repository's worktrees. Positional args are the files the thread edited
+/// (absolute), used only on the main checkout's branch; `--all` instead
+/// takes every change not committed yet there.
 pub const SCAN: &str = r#"
+all=""
+[ "$1" = --all ] && { all=1; shift; }
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo NOGIT; exit 0; }
 top=$(git rev-parse --show-toplevel) || exit 1
 cd "$top" || exit 1
@@ -21,10 +29,15 @@ base=""
 if [ -n "$main" ] && [ "$head" != "$main" ]; then
   base=$(git merge-base HEAD "$main" 2>/dev/null)
 fi
+echo "HEAD $head"
 if [ -n "$base" ]; then
   echo "MODE branch"
   echo "BASE $base $main"
   set --
+elif [ -n "$all" ]; then
+  echo "MODE working"
+  if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
+  echo "BASE $base HEAD"
 else
   echo "MODE edited"
   if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
@@ -54,6 +67,8 @@ git ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read
   n=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
   printf '%s\t%s\n' "${n:-0}" "$f"
 done
+echo "@@WORKTREES"
+git worktree list --porcelain
 "#;
 
 /// One file's diff: `$1` the base, `$2` the path (from the top), `$3`
@@ -72,6 +87,9 @@ pub enum Mode {
     Branch,
     /// The thread's edits, against HEAD.
     Edited,
+    /// Everything not committed yet, against HEAD (the pane, on the main
+    /// checkout's branch).
+    Working,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,7 +118,27 @@ pub struct Scan {
     pub base_name: String,
     /// The checkout's top folder.
     pub top: String,
+    /// Its branch (`HEAD` when detached).
+    pub branch: String,
     pub files: Vec<FileChange>,
+    /// The repository's worktrees, the main checkout first.
+    pub worktrees: Vec<Worktree>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    /// Its top folder, absolute.
+    pub path: String,
+    /// `None` when detached.
+    pub branch: Option<String>,
+}
+
+impl Worktree {
+    /// Its folder's name.
+    pub fn name(&self) -> &str {
+        let path = self.path.trim_end_matches('/');
+        path.rsplit('/').next().unwrap_or(path)
+    }
 }
 
 impl Scan {
@@ -122,6 +160,8 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
     let mut mode = None;
     let mut base = None;
     let mut top = None;
+    let mut branch = String::new();
+    let mut worktrees: Vec<Worktree> = Vec::new();
     let mut section = "";
     let mut numstat: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
     let mut statuses: Vec<(String, char)> = Vec::new();
@@ -132,6 +172,7 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
                 "NUMSTAT" => "numstat",
                 "STATUS" => "status",
                 "UNTRACKED" => "untracked",
+                "WORKTREES" => "worktrees",
                 _ => "",
             };
             continue;
@@ -139,12 +180,18 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
         match section {
             "" => {
                 if let Some(m) = line.strip_prefix("MODE ") {
-                    mode = Some(if m == "branch" { Mode::Branch } else { Mode::Edited });
+                    mode = Some(match m {
+                        "branch" => Mode::Branch,
+                        "working" => Mode::Working,
+                        _ => Mode::Edited,
+                    });
                 } else if let Some(rest) = line.strip_prefix("BASE ") {
                     let (commit, name) = rest.split_once(' ').unwrap_or((rest, rest));
                     base = Some((commit.to_owned(), name.to_owned()));
                 } else if let Some(t) = line.strip_prefix("TOP ") {
                     top = Some(t.to_owned());
+                } else if let Some(h) = line.strip_prefix("HEAD ") {
+                    h.clone_into(&mut branch);
                 }
             }
             "numstat" => {
@@ -170,6 +217,19 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
                     });
                 }
             }
+            // Porcelain: a block per worktree. Ones whose folder is gone
+            // (`prunable`) and bare repositories are dropped.
+            "worktrees" => {
+                if let Some(path) = line.strip_prefix("worktree ") {
+                    worktrees.push(Worktree { path: path.to_owned(), branch: None });
+                } else if let Some(b) = line.strip_prefix("branch ") {
+                    if let Some(last) = worktrees.last_mut() {
+                        last.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
+                    }
+                } else if line == "bare" || line.starts_with("prunable") {
+                    worktrees.pop();
+                }
+            }
             _ => {}
         }
     }
@@ -185,7 +245,7 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
         .collect();
     tracked.append(&mut files);
     tracked.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Some(Scan { mode, base, base_name, top, files: tracked }))
+    Ok(Some(Scan { mode, base, base_name, top, branch, files: tracked, worktrees }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,9 +344,9 @@ mod tests {
 
     #[test]
     fn reads_a_branch_scan() {
-        let out = "MODE branch\nBASE abc123 main\nTOP /repo\n@@NUMSTAT\n3\t1\tsrc/a.rs\n-\t-\timg.png\n@@STATUS\nM\tsrc/a.rs\nA\timg.png\n@@UNTRACKED\n12\tnotes.md\n";
+        let out = "HEAD topic\nMODE branch\nBASE abc123 main\nTOP /repo\n@@NUMSTAT\n3\t1\tsrc/a.rs\n-\t-\timg.png\n@@STATUS\nM\tsrc/a.rs\nA\timg.png\n@@UNTRACKED\n12\tnotes.md\n";
         let scan = parse_scan(out).unwrap().unwrap();
-        assert_eq!(scan.mode, Mode::Branch);
+        assert_eq!((scan.mode, scan.branch.as_str()), (Mode::Branch, "topic"));
         assert_eq!(
             (scan.base.as_str(), scan.base_name.as_str(), scan.top.as_str()),
             ("abc123", "main", "/repo")
@@ -306,7 +366,21 @@ mod tests {
         assert!(parse_scan("fatal: something\n").is_err());
     }
 
-    /// Runs [`SCAN`] for real, in a fresh repo on its main branch (so "edited" mode).
+    #[test]
+    fn reads_the_worktrees() {
+        let out = "HEAD main\nMODE working\nBASE HEAD HEAD\nTOP /r\n@@WORKTREES\n\
+            worktree /r\nHEAD 1\nbranch refs/heads/main\n\n\
+            worktree /r/wt/a\nHEAD 2\nbranch refs/heads/topic\n\n\
+            worktree /r/wt/gone\nHEAD 3\ndetached\nprunable gitdir file points to non-existent location\n\n\
+            worktree /r/wt/b\nHEAD 4\ndetached\n";
+        let scan = parse_scan(out).unwrap().unwrap();
+        assert_eq!((scan.mode, scan.branch.as_str()), (Mode::Working, "main"));
+        let got: Vec<_> = scan.worktrees.iter().map(|w| (w.name(), w.branch.as_deref())).collect();
+        assert_eq!(got, [("r", Some("main")), ("a", Some("topic")), ("b", None)]);
+    }
+
+    /// Runs [`SCAN`] for real, in a fresh repo on its main branch (so
+    /// "edited" mode, or "working" with `--all`).
     #[test]
     fn edits_outside_the_checkout_are_left_out() {
         use std::process::Command;
@@ -340,6 +414,7 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         std::fs::write(repo.join("b.txt"), "two\n").unwrap();
         let outside = std::env::temp_dir().join("hal-changes-outside.txt");
+        std::fs::write(repo.join("c.txt"), "new\n").unwrap();
         let scan = |edited: &[&std::path::Path]| {
             let out = Command::new("sh")
                 .args(["-c", SCAN, "sh"])
@@ -353,6 +428,8 @@ mod tests {
         assert_eq!(scan(&[&repo.join("a.txt"), &outside]), ["a.txt"]);
         // Nothing left inside: no files, not every change in the checkout.
         assert!(scan(&[&outside]).is_empty());
+        // The pane's scan: every change not committed yet, new files too.
+        assert_eq!(scan(&[std::path::Path::new("--all")]), ["a.txt", "b.txt", "c.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
