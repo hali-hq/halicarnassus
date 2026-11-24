@@ -622,6 +622,9 @@ fn hand_over_and_exec(
         .map_err(|err| format!("Couldn't save process output: {err}"))?;
     inheritable.0.extend(processes.iter().flat_map(processes::ProcHandoff::fds));
     let states = plugins::manager::collect_states(cx);
+    // Exec skips the quit hooks: save storage a failed save (or `save-state`
+    // just now) left unsaved, as quitting would.
+    plugins::registry::save_all_kv(cx);
     let window = cx.windows().first().and_then(|w| {
         w.update(cx, |_, window, cx| {
             let display = window.display(cx).map(|d| u64::from(d.id()));

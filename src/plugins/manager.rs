@@ -969,6 +969,9 @@ fn swap_in(
     if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }
+    // It runs as its plugin from here on: what `kv-set` changes is saved. An
+    // instance turned away above is dropped with its storage unsaved.
+    instance.state().kv_adopted = true;
     let mut effects = std::mem::take(&mut instance.state().effects);
     let plugin_id = manifest.id.clone();
     // What a hidden built-in's `init` asks for would act for its copy, as

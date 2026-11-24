@@ -321,15 +321,35 @@ pub struct SaveBatch {
     /// copy of a file is the newer one (see [`SaveBatch::write`]).
     seq: u64,
     pub index: Option<Vec<u8>>,
-    pub threads: Vec<(String, Vec<u8>)>,
+    pub threads: Vec<ThreadWrite>,
     pub deleted: Vec<String>,
+}
+
+/// A thread's file, to write.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ThreadWrite {
+    pub id: String,
+    pub bytes: Vec<u8>,
+    /// Its place in the order of writes (see [`SaveBatch::seq`]): `None`,
+    /// the batch it's in. One a failed save handed back keeps the place of
+    /// the batch it failed in, so a later try never lands over a newer copy
+    /// written since.
+    pub seq: Option<u64>,
+}
+
+impl ThreadWrite {
+    /// A copy collected now.
+    pub fn new(id: String, bytes: Vec<u8>) -> Self {
+        ThreadWrite { id, bytes, seq: None }
+    }
 }
 
 /// What a [`SaveBatch`] couldn't write, to save again.
 #[derive(Debug)]
 pub struct SaveError {
-    /// Threads whose files weren't written, with what they were to hold.
-    pub threads: Vec<(String, Vec<u8>)>,
+    /// Threads whose files weren't written (each with its place in the
+    /// order of writes set).
+    pub threads: Vec<ThreadWrite>,
     /// The index wasn't written.
     pub index: bool,
     /// The first error.
@@ -380,10 +400,10 @@ impl SaveBatch {
         // Held throughout: batches write one at a time.
         let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = self.seq;
-        // Whether no later batch has written `path` yet. A file is marked
-        // only once written, so if a write fails, an older batch still
-        // pending may write its copy (better than none).
-        let ours = |written: &BTreeMap<PathBuf, u64>, path: &Path| {
+        // Whether no later copy than `seq`'s has written `path` yet. A file
+        // is marked only once written, so if a write fails, an older batch
+        // still pending may write its copy (better than none).
+        let ours = |written: &BTreeMap<PathBuf, u64>, path: &Path, seq: u64| {
             written.get(path).is_none_or(|&newer| newer <= seq)
         };
         let mut errors = Vec::new();
@@ -396,22 +416,23 @@ impl SaveBatch {
                     .context(format!("couldn't make {}", threads_dir.display())),
             );
         }
-        for (id, bytes) in self.threads {
-            let path = threads_dir.join(format!("{id}.json"));
-            if !ours(&written, &path) {
+        for write in self.threads {
+            let path = threads_dir.join(format!("{}.json", write.id));
+            let seq = write.seq.unwrap_or(seq);
+            if !ours(&written, &path, seq) {
                 continue;
             }
-            match write_atomic(&path, &bytes) {
+            match write_atomic(&path, &write.bytes) {
                 Ok(()) => _ = written.insert(path, seq),
                 Err(err) => {
                     errors.push(err);
-                    failed_threads.push((id, bytes));
+                    failed_threads.push(ThreadWrite { seq: Some(seq), ..write });
                 }
             }
         }
         for id in self.deleted {
             let path = threads_dir.join(format!("{id}.json"));
-            if !ours(&written, &path) {
+            if !ours(&written, &path, seq) {
                 continue;
             }
             match std::fs::remove_file(&path) {
@@ -423,7 +444,7 @@ impl SaveBatch {
         }
         if let Some(index) = self.index {
             let path = dir.join("index.json");
-            if ours(&written, &path) {
+            if ours(&written, &path, seq) {
                 match write_atomic(&path, &index) {
                     Ok(()) => _ = written.insert(path, seq),
                     Err(err) => {
@@ -464,10 +485,11 @@ impl Retry {
         Retry { first, max, failures: 0, last: None, next: None, error: None }
     }
 
-    /// Whether the last failure was at least `first` ago (or there's none):
-    /// a hint that went right elsewhere may be worth trying sooner.
-    pub fn settled(&self, now: Instant) -> bool {
-        self.last.is_none_or(|last| now.saturating_duration_since(last) >= self.first)
+    /// How long until the last failure was `first` ago (zero if it was, or
+    /// there's none): when a hint that things went right elsewhere is worth
+    /// trying sooner than [`Retry::delay`] on.
+    pub fn until_settled(&self, now: Instant) -> Duration {
+        self.last.map_or(Duration::ZERO, |last| (last + self.first).saturating_duration_since(now))
     }
 
     /// Whether it's time to try (always, unless the last try failed).
@@ -596,11 +618,13 @@ mod tests {
         let first = Duration::from_secs(5);
         let mut retry = Retry::new(first, Duration::from_secs(60));
         let now = Instant::now();
-        assert!(retry.due(now) && retry.settled(now));
+        assert!(retry.due(now));
+        assert_eq!(retry.until_settled(now), Duration::ZERO);
         assert!(retry.failed("disk full", now));
         assert!(!retry.due(now + Duration::from_secs(4)));
-        assert!(!retry.settled(now + Duration::from_secs(4)));
-        assert!(retry.due(now + first) && retry.settled(now + first));
+        assert_eq!(retry.until_settled(now + Duration::from_secs(4)), Duration::from_secs(1));
+        assert!(retry.due(now + first));
+        assert_eq!(retry.until_settled(now + Duration::from_secs(9)), Duration::ZERO);
         assert!(!retry.failed("disk full", now));
         assert_eq!(retry.delay(), Duration::from_secs(10));
         assert!(retry.failed("permission denied", now));
@@ -640,13 +664,13 @@ mod tests {
         let older = SaveBatch::start();
         let newer = SaveBatch::start();
         let fill = |mut batch: SaveBatch, text: &str| {
-            batch.threads.push(("a".into(), text.as_bytes().to_vec()));
+            batch.threads.push(ThreadWrite::new("a".into(), text.as_bytes().to_vec()));
             batch.index = Some(text.as_bytes().to_vec());
             batch
         };
         fill(newer, "new").write_to(&dir).unwrap();
         let mut older = fill(older, "old");
-        older.threads.push(("b".into(), b"only in the old one".to_vec()));
+        older.threads.push(ThreadWrite::new("b".into(), b"only in the old one".to_vec()));
         older.write_to(&dir).unwrap();
         let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
         assert_eq!(read("threads/a.json"), "new");
@@ -666,11 +690,14 @@ mod tests {
         // A folder where the file goes: renaming over it fails.
         std::fs::create_dir_all(dir.join("threads/bad.json/x")).unwrap();
         let mut batch = SaveBatch::start();
-        batch.threads.push(("bad".into(), b"1".to_vec()));
-        batch.threads.push(("good".into(), b"2".to_vec()));
+        let seq = batch.seq;
+        batch.threads.push(ThreadWrite::new("bad".into(), b"1".to_vec()));
+        batch.threads.push(ThreadWrite::new("good".into(), b"2".to_vec()));
         batch.index = Some(b"{}".to_vec());
         let err = batch.write_to(&dir).unwrap_err();
-        assert_eq!(err.threads, [("bad".to_owned(), b"1".to_vec())]);
+        // Handed back with the place it had.
+        let bad = ThreadWrite { id: "bad".into(), bytes: b"1".to_vec(), seq: Some(seq) };
+        assert_eq!(err.threads, [bad]);
         assert!(!err.index);
         assert_eq!(std::fs::read(dir.join("threads/good.json")).unwrap(), b"2");
         assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), b"{}");
@@ -679,6 +706,24 @@ mod tests {
         let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(written.get(&dir.join("threads/bad.json")), None);
         drop(written);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_tried_again_doesnt_land_over_a_newer_copy() {
+        let dir = temp_dir();
+        // A batch couldn't write "old"; a newer one wrote "new" since.
+        let failed = Some(SaveBatch::start().seq);
+        let mut newer = SaveBatch::start();
+        newer.threads.push(ThreadWrite::new("a".into(), b"new".to_vec()));
+        newer.write_to(&dir).unwrap();
+        let mut retry = SaveBatch::start();
+        retry.threads.push(ThreadWrite { id: "a".into(), bytes: b"old".to_vec(), seq: failed });
+        // Nothing newer of this one: it's written.
+        retry.threads.push(ThreadWrite { id: "b".into(), bytes: b"old".to_vec(), seq: failed });
+        retry.write_to(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("threads/a.json")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("threads/b.json")).unwrap(), b"old");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

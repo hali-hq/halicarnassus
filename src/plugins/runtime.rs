@@ -259,6 +259,10 @@ pub struct HostState {
     pub kv_dirty: bool,
     /// Paces saving `kv` while saves fail.
     kv_retry: crate::store::Retry,
+    /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
+    /// `kv` is its storage to save. Until then, `kv` may be half-written by
+    /// a build whose `init` failed, over the storage the next build reads.
+    pub kv_adopted: bool,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
     /// Where this instance was loaded from: its origin and crate key. Set
@@ -337,10 +341,10 @@ impl HostState {
     /// Save its storage if `kv-set` changed it. After a failed save the next
     /// try waits [`KV_RETRY`] (calls come at render rate), unless `now`:
     /// the instance is about to go (unloaded, replaced, quitting). A failure
-    /// is logged when it's new, not on every try.
+    /// is logged when it's new, not on every try. Nothing is saved for an
+    /// instance that never ran as its plugin (`kv_adopted`).
     pub fn save_kv(&mut self, now: bool) {
-        // `plugin_id` is set once it's instantiated; nothing to save before.
-        if !self.kv_dirty || self.plugin_id.is_empty() {
+        if !self.kv_dirty || !self.kv_adopted {
             return;
         }
         let at = Instant::now();
@@ -467,6 +471,7 @@ impl Runtime {
                 kv,
                 kv_dirty: false,
                 kv_retry: crate::store::Retry::new(KV_RETRY, KV_RETRY),
+                kv_adopted: false,
                 capabilities: Vec::new(),
                 source: None,
                 usage: Usage::default(),
