@@ -1094,16 +1094,8 @@ impl Composer {
                             Some((id, title))
                         }
                         None => {
-                            let threads = all_threads.get_or_insert_with(|| {
-                                let mut threads = host::threads();
-                                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                                threads
-                            });
-                            threads
-                                .iter()
-                                .find(|t| {
-                                    t.title.as_deref().is_some_and(|title| slug(title) == token)
-                                })
+                            let threads = all_threads.get_or_insert_with(host::threads);
+                            mention::thread_by_slug(threads, &token)
                                 .map(|t| (t.id.clone(), t.title.clone()))
                         }
                     };
@@ -1394,20 +1386,13 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
 
 /// Thread ids mentioned in `text` as `@thread:<slug>`, in order, deduplicated.
 fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str) -> Vec<String> {
-    let mut threads: Vec<ThreadSummary> = host::threads();
-    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut threads: Option<Vec<ThreadSummary>> = None;
     let mut ids: Vec<String> = Vec::new();
-    for (ix, _) in text.match_indices(THREAD_MENTION) {
-        if !text[..ix].chars().next_back().is_none_or(char::is_whitespace) {
-            continue;
-        }
-        let rest = &text[ix + THREAD_MENTION.len()..];
-        let token = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+    for m in mention::parse(text) {
+        let MentionKind::Thread(token) = m.kind else { continue };
         let id = picked.get(token).cloned().or_else(|| {
-            threads
-                .iter()
-                .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
-                .map(|t| t.id.clone())
+            let threads = threads.get_or_insert_with(host::threads);
+            mention::thread_by_slug(threads, token).map(|t| t.id.clone())
         });
         if let Some(id) = id.filter(|id| id != current && !ids.contains(id)) {
             ids.push(id);
@@ -1489,47 +1474,58 @@ fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
         .collect()
 }
 
+/// The newest of `lines` (given newest first) that fit in `budget` bytes
+/// with a newline after each, oldest first, and whether older ones were left
+/// out. Always at least one, however long; `lines` isn't read past the one
+/// that doesn't fit.
+fn newest_within(lines: impl Iterator<Item = String>, budget: usize) -> (Vec<String>, bool) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut len = 0;
+    let mut cut = false;
+    for line in lines {
+        if len + line.len() > budget && !kept.is_empty() {
+            cut = true;
+            break;
+        }
+        len += line.len() + 1;
+        kept.push(line);
+    }
+    kept.reverse();
+    (kept, cut)
+}
+
 /// A mentioned thread's conversation, condensed for Claude: messages and
 /// one line per tool call; thinking and notices are left out.
 fn thread_context(id: &str) -> Option<String> {
     let info = host::thread(id)?;
-    let mut lines: Vec<String> = Vec::new();
-    for key in host::thread_items(id) {
-        match host::thread_item(id, key.id) {
-            Some(Item::User((text, attachments))) => {
+    // Newest first, read only as far as the budget reaches.
+    let lines = host::thread_items(id).into_iter().rev().filter_map(|key| {
+        match host::thread_item(id, key.id)? {
+            Item::User((text, attachments)) => {
                 // Not the context its own mentions carried: that nests and
                 // grows with every hop, and Claude can open those threads.
                 let mut line = format!("User: {}", without_thread_context(&text));
                 if !attachments.is_empty() {
                     line.push_str(&format!(" [{} image(s)]", attachments.len()));
                 }
-                lines.push(line);
+                Some(line)
             }
-            Some(Item::Assistant((text, _))) if !text.trim().is_empty() => {
-                lines.push(format!("Claude: {}", text.trim()));
+            Item::Assistant((text, _)) if !text.trim().is_empty() => {
+                Some(format!("Claude: {}", text.trim()))
             }
-            Some(Item::Tool(tool)) => {
+            Item::Tool(tool) => {
                 let summary = tool.summary.lines().next().unwrap_or_default();
-                lines.push(format!("[{}] {summary}", tool.name));
+                Some(format!("[{}] {summary}", tool.name))
             }
-            _ => {}
+            _ => None,
         }
-    }
-    // Keep the most recent part if it's long.
+    });
+    let (kept, cut) = newest_within(lines, MAX_TRANSCRIPT_CHARS);
     let mut body = String::new();
-    let mut len = 0;
-    let mut kept = 0;
-    for line in lines.iter().rev() {
-        if len + line.len() > MAX_TRANSCRIPT_CHARS && kept > 0 {
-            break;
-        }
-        len += line.len() + 1;
-        kept += 1;
+    if cut {
+        body.push_str("(earlier entries omitted)\n");
     }
-    if kept < lines.len() {
-        body.push_str(&format!("({} earlier entries omitted)\n", lines.len() - kept));
-    }
-    body.push_str(&lines[lines.len() - kept..].join("\n"));
+    body.push_str(&kept.join("\n"));
     let title = info.title.unwrap_or_else(|| "Untitled".into()).replace('"', "'");
     let session = info.session_id.map(|s| format!(" session=\"{s}\"")).unwrap_or_default();
     // The id is what `hal thread show|wait|send` take, so the reader can act on it.
@@ -2657,7 +2653,7 @@ fn settings_section(hl: Option<&str>) -> El {
         std::iter::once((String::new(), "Same as the current thread".to_owned()))
             .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
                 let id = model_id(m);
-                let label = pretty_model_id(&id);
+                let label = models::pretty_model_id(&id);
                 (id, label)
             }))
             .collect();
@@ -2822,17 +2818,38 @@ mod tests {
     }
 
     #[test]
-    fn versions_come_from_the_description_when_the_name_has_none() {
-        let m = |name: &str, desc: &str| ModelInfo {
-            value: name.to_lowercase(),
-            display_name: name.into(),
-            description: desc.into(),
-            effort_levels: Vec::new(),
-        };
-        assert_eq!(model_id(&m("Opus", "Opus 5.5 · Best for everyday work")), "claude-opus-5-5");
-        assert_eq!(model_id(&m("Opus 5.5", "anything")), "claude-opus-5-5");
-        // A description about something else doesn't count.
-        assert_eq!(model_id(&m("Opus", "Sonnet 5.5 · …")), "opus");
+    fn thread_mentions_stop_at_punctuation() {
+        let picked: HashMap<String, String> =
+            [("fix-the-build".to_owned(), "t1".to_owned()), ("other".to_owned(), "t2".to_owned())]
+                .into();
+        // Picked ones need no lookup: the slug is what's before the period.
+        let ids =
+            mentioned_threads("see @thread:fix-the-build. and (@thread:other)", &picked, "t9");
+        assert_eq!(ids, ["t1"]);
+        let ids =
+            mentioned_threads("@thread:other, @thread:fix-the-build @thread:other", &picked, "t1");
+        assert_eq!(ids, ["t2"]);
+    }
+
+    #[test]
+    fn transcripts_keep_the_newest_lines_that_fit() {
+        let lines = |n: usize| (0..n).rev().map(|i| format!("line {i}"));
+        let (kept, cut) = newest_within(lines(3), 100);
+        assert_eq!((kept, cut), (vec!["line 0".into(), "line 1".into(), "line 2".into()], false));
+        // "line N" is 6 bytes and a newline: two fit in 14.
+        let (kept, cut) = newest_within(lines(5), 14);
+        assert_eq!((kept, cut), (vec!["line 3".into(), "line 4".into()], true));
+        // The newest is kept however long it is.
+        let (kept, cut) = newest_within(["x".repeat(50)].into_iter(), 10);
+        assert_eq!((kept.len(), cut), (1, false));
+        // Nothing past the first line that doesn't fit is read.
+        let mut read = 0;
+        let counted = (0..1000).map(|i| {
+            read += 1;
+            format!("line {i}")
+        });
+        newest_within(counted, 14);
+        assert_eq!(read, 3);
     }
 
     #[test]
@@ -2915,7 +2932,7 @@ mod tests {
 thread_local! {
     /// The provider plugins' ids (not Claude Code's), as of the last
     /// [`all_models`]: their models' values are `<id>:<model>`.
-    static PROVIDERS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PROVIDERS: std::cell::RefCell<models::Providers> = std::cell::RefCell::new(models::Providers::default());
     /// [`KNOWN_MODELS_KEY`], read on first use.
     static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
 }
@@ -2923,9 +2940,7 @@ thread_local! {
 /// Every provider's models (see `host::models`), noting who provides what.
 /// Models seen for the first time are announced.
 fn all_models() -> Vec<ModelInfo> {
-    let providers =
-        host::providers().into_iter().filter(|p| p.id != CLAUDE).map(|p| (p.id, p.name)).collect();
-    PROVIDERS.with(|p| *p.borrow_mut() = providers);
+    PROVIDERS.with(|p| *p.borrow_mut() = models::Providers::load());
     let models = host::models();
     announce_new_models(&models);
     models
@@ -3011,7 +3026,7 @@ fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
         "Claude".to_owned()
     } else {
         PROVIDERS
-            .with(|p| p.borrow().iter().find(|(p, _)| p == provider).map(|(_, name)| name.clone()))
+            .with(|p| p.borrow().name(provider).map(str::to_owned))
             .unwrap_or_else(|| provider.to_owned())
     };
     let about = m.description.trim();
@@ -3046,12 +3061,12 @@ fn settings_section_of(provider: &str) -> String {
     }
 }
 
-const CLAUDE: &str = "hal.claude";
+const CLAUDE: &str = models::CLAUDE;
 
 /// The provider plugin a model value is qualified with, if any.
 fn plugin_provider(value: &str) -> Option<(String, String)> {
-    let (id, _) = value.split_once(':')?;
-    PROVIDERS.with(|p| p.borrow().iter().find(|(p, _)| p == id).cloned())
+    PROVIDERS
+        .with(|p| p.borrow().plugin_of(value).map(|(id, name)| (id.to_owned(), name.to_owned())))
 }
 
 /// The values of the models the user left out of the picker.
@@ -3173,74 +3188,19 @@ fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
         .collect()
 }
 
-/// The model a thread runs, always by its exact id and versioned name. A
-/// thread with no model selected runs the CLI default, shown as the model it
-/// resolved to. Returns the exact id (if known) and the display name.
-fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
-    let selected =
-        info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
-    let Some(selected) = selected else {
-        // Before the session reports its model: the catalog's description of
-        // the default starts with the model it stands for ("Opus 5.5 · …").
-        let name = models
-            .iter()
-            .find(|m| m.value == "default")
-            .and_then(|m| {
-                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
-                let d = &m.description;
-                match d.split_once("currently ") {
-                    Some((_, rest)) => rest.split([')', '·']).next(),
-                    None => d.split(" · ").next(),
-                }
-            })
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or("Claude");
-        return (None, name.to_owned());
-    };
-    let bare = selected.split('[').next().unwrap_or(selected);
-    match models
-        .iter()
-        .find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare))
-    {
-        Some(m) => (Some(model_id(m)), m.display_name.clone()),
-        None => (Some(bare.to_owned()), pretty_model_id(bare)),
-    }
+/// The model a thread runs (see [`models::model_name`]).
+fn model_name(info: &ThreadInfo, list: &[ModelInfo]) -> (Option<String>, String) {
+    PROVIDERS.with(|p| models::model_name(info, list, &p.borrow()))
 }
 
-/// A catalog entry's exact model id: its value when that's already an id,
-/// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
+/// A catalog entry's exact model id (see [`models::model_id`]).
 fn model_id(m: &ModelInfo) -> String {
-    if m.value.starts_with("claude-") || plugin_provider(&m.value).is_some() {
-        return m.value.clone();
-    }
-    match family_version(m) {
-        Some((family, version)) => {
-            let version: Vec<String> = version.iter().map(u32::to_string).collect();
-            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
-        }
-        None => m.value.clone(),
-    }
+    PROVIDERS.with(|p| models::model_id(m, &p.borrow()))
 }
 
-/// "Opus 5.5" → ("Opus", [5, 5]). The CLI's catalog may name a model by its
-/// family alone ("Opus"), with the version only at the start of the
-/// description ("Opus 5.5 · Best for…"): then that's used.
+/// "Opus 5.5" → ("Opus", [5, 5]) (see [`models::family_version`]).
 fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
-    // Families and versions are how Claude's models are named.
-    if plugin_provider(&m.value).is_some() {
-        return None;
-    }
-    fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
-        let (family, version) = name.trim().split_once(' ')?;
-        let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
-        Some((family, version?))
-    }
-    parse(&m.display_name).or_else(|| {
-        let (family, version) = parse(m.description.split(" · ").next()?)?;
-        // Only the same family: a description could start with anything.
-        family.eq_ignore_ascii_case(m.display_name.trim()).then_some((family, version))
-    })
+    PROVIDERS.with(|p| models::family_version(m, &p.borrow()))
 }
 
 /// The newest model of each family, in catalog order, plus `current` if it's
@@ -3267,24 +3227,4 @@ fn latest_models<'a>(models: &'a [ModelInfo], current: Option<&str>) -> Vec<&'a 
         }
     }
     out
-}
-
-/// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
-fn pretty_model_id(id: &str) -> String {
-    let id = id.split('[').next().unwrap_or(id);
-    let parts: Vec<&str> =
-        id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
-    let (words, nums): (Vec<&str>, Vec<&str>) =
-        parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
-    let mut name: Vec<String> = words
-        .iter()
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        })
-        .collect();
-    if !nums.is_empty() {
-        name.push(nums.join("."));
-    }
-    if name.is_empty() { id.to_owned() } else { name.join(" ") }
 }

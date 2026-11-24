@@ -71,8 +71,8 @@
 //! The contract grows by adding fields to its records. Build the ones you
 //! pass in ([`NotificationSpec`], [`SendOptions`], [`CatalogEntry`],
 //! [`CommandState`], [`BackdropSpec`], [`MentionSource`], [`Mentionable`],
-//! [`SpawnOptions`], [`ThreadOptions`]) with `..Default::default()`, so a new
-//! field doesn't stop your plugin building:
+//! [`SpawnOptions`], [`WorkspaceContext`], [`ThreadOptions`]) with
+//! `..Default::default()`, so a new field doesn't stop your plugin building:
 //!
 //! ```ignore
 //! host::notify(&NotificationSpec {
@@ -87,7 +87,7 @@
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
-#[allow(clippy::all, dead_code, unused_imports, missing_docs)]
+#[allow(clippy::all, dead_code, unused_imports, missing_docs, reason = "generated code")]
 #[rustfmt::skip]
 #[path = "bindings.rs"]
 pub mod bindings;
@@ -95,16 +95,15 @@ pub mod bindings;
 #[doc(hidden)]
 pub mod rt;
 
-// Not yet documented throughout (`missing_docs`): el, agent, import. Drop
-// their allows once they are.
-#[allow(missing_docs)]
+#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod agent;
-#[allow(missing_docs)]
+#[allow(missing_docs, reason = "not yet documented throughout")]
 mod el;
-#[allow(missing_docs)]
+#[allow(missing_docs, reason = "not yet documented throughout")]
 pub mod import;
 pub mod json;
 pub mod mention;
+pub mod models;
 pub mod process;
 mod reference;
 pub mod session;
@@ -475,6 +474,13 @@ impl Default for CatalogEntry {
             busy: false,
             status: None,
         }
+    }
+}
+
+/// No project, no thread.
+impl Default for WorkspaceContext {
+    fn default() -> Self {
+        WorkspaceContext { project: None, thread: None }
     }
 }
 
