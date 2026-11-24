@@ -11,7 +11,10 @@
 
 use std::collections::HashMap;
 
-use hal_sdk::{json, *};
+use hal_sdk::{
+    interests::{Interest, Topic},
+    json, *,
+};
 
 const ID: &str = "hal.agents";
 /// Where the conversation mounts its drawer's sections.
@@ -73,6 +76,10 @@ struct Agents {
     /// instance armed has another token and is dropped, so the chains
     /// don't double up.
     ticking: Option<String>,
+    /// The threads our views on screen show (their `thread` props). Read
+    /// again only when views come and go (`note_views`), not on every
+    /// render: a streaming thread renders each view every frame.
+    on_screen: Vec<String>,
 }
 
 /// A call with what the host knows of its task.
@@ -122,10 +129,14 @@ impl Plugin for Agents {
             summary: SUMMARY.into(),
             order: 5,
         }]);
+        self.note_views();
+        self.declare(None);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        let Some(thread) = prop(view, "thread").filter(|t| !t.is_empty()) else {
+        let thread = prop(view, "thread").filter(|t| !t.is_empty());
+        self.declare(thread.as_deref());
+        let Some(thread) = thread else {
             return div();
         };
         let agents = self.agents(&thread);
@@ -169,6 +180,7 @@ impl Plugin for Agents {
                 self.transcripts.remove(&thread);
                 self.open.remove(&thread);
             }
+            HostEvent::ViewsChanged => self.note_views(),
             _ => {}
         }
     }
@@ -353,6 +365,39 @@ impl Agents {
         let Some(next) = next.filter(|ix| *ix < agents.len()) else { return };
         self.open.insert(thread.clone(), agents[next].call.item);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
+    }
+}
+
+impl Agents {
+    /// Note the threads our views on screen show (`on_screen`).
+    fn note_views(&mut self) {
+        self.on_screen = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID)
+            .filter_map(|v| {
+                let thread = json::Value::parse(&v.props)?.get("thread")?.as_str()?.to_owned();
+                (!thread.is_empty()).then_some(thread)
+            })
+            .collect();
+    }
+
+    /// Say what the sections care about: what's said in the threads they
+    /// show (`rendering`, the one being drawn, which may have just mounted,
+    /// and those of the others on screen).
+    fn declare(&self, rendering: Option<&str>) {
+        let threads = rendering.into_iter().chain(self.on_screen.iter().map(String::as_str));
+        interests::subscribe(&[
+            // Which threads the sections show (`views`).
+            Interest::all(Topic::Views),
+            // Their agent calls (`thread_items`, `thread_item`): only those
+            // threads', as what's said streams.
+            Interest::threads(Topic::ThreadItems, threads),
+            // Their tasks, status and reports (`thread_tasks`, `thread`,
+            // `task_report`), and any thread deleted, to forget it.
+            Interest::all(Topic::Threads),
+            // The section's keys (`keys_for`, read again when they change).
+            Interest::all(Topic::Keybindings),
+        ]);
     }
 }
 

@@ -20,8 +20,8 @@ use hal_sdk::{
 };
 
 use crate::{
-    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, STALE_SECS, Scanned, file_name, key_label, message,
-    no_changes_hint, tick, what_it_is,
+    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, SETTLE_MS, STALE_SECS, STALE_TIMER, Scanned,
+    file_name, key_label, message, no_changes_hint, tick, what_it_is,
 };
 
 /// The launcher's id: a new pane's picker and ⌘K list it.
@@ -187,12 +187,25 @@ impl Changes {
     }
 
     /// Ask again about a checkout whose scan is old, now that it's drawn.
+    /// Nothing else draws the pane while threads are quiet, so a timer
+    /// draws it again once the scan goes stale.
     fn refresh_if_stale(&mut self, folder: &str) {
         let Some(state) = self.subjects.get_mut(folder) else { return };
-        let old = host::now().saturating_sub(state.scanned_at) >= STALE_SECS;
-        if old && state.scan.is_some() && !state.running && !state.dirty {
+        let age = host::now().saturating_sub(state.scanned_at);
+        let ready = state.scan.is_some() && !state.running && !state.dirty;
+        // When to draw again: when this scan goes stale, or (a scan is
+        // coming) a full interval after it starts.
+        let mut due_ms = u32::try_from(STALE_SECS * 1000).unwrap_or(u32::MAX) + SETTLE_MS;
+        if ready && age >= STALE_SECS {
             state.dirty = true;
             self.settle();
+        } else if ready {
+            due_ms = u32::try_from((STALE_SECS - age) * 1000).unwrap_or(u32::MAX);
+        }
+        if self.stale_timer.is_none() && !self.waiting {
+            let token = timer_token(STALE_TIMER);
+            host::set_timer(due_ms, &token);
+            self.stale_timer = Some(token);
         }
     }
 

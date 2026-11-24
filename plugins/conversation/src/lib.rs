@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use groups::{Group, Kind, Row};
+use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::json::Value;
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
@@ -22,6 +23,7 @@ mod groups;
 mod hal_call;
 mod time;
 
+const ID: &str = "hal.conversation";
 const CONTENT_MAX_W: f32 = 760.;
 /// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
 const COMPOSER_MAX_W: f32 = 780.;
@@ -65,6 +67,10 @@ struct Conversation {
     view_keys: Vec<String>,
     /// This plugin's views on screen → the thread each shows.
     views: HashMap<u64, String>,
+    /// The threads our views on screen show, as `host::views` lists them.
+    /// Read again only when that can change (`note_views`), not on every
+    /// render: a streaming thread renders each view every frame.
+    on_screen: BTreeSet<String>,
     /// The thread whose conversation has the keyboard while it asks a
     /// question: its card shows the highlight and takes `QUESTION_KEYS`.
     keyboard: Option<String>,
@@ -143,7 +149,7 @@ persist!(Draft { selected, other, rev, at_q, at_o });
 
 impl Plugin for Conversation {
     fn manifest(&self) -> Manifest {
-        let built = manifest("hal.conversation", "Conversation")
+        let built = manifest(ID, "Conversation")
             .description("Thread header and transcript")
             .panel("header", "Thread header")
             .panel("transcript", "Transcript")
@@ -169,6 +175,8 @@ impl Plugin for Conversation {
         // Answered, skipped or deleted while this wasn't running.
         self.drafts.retain(|slot, _| question_pending(slot));
         drawer::extend();
+        self.note_views(&host::views());
+        self.subscribe(None);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -177,6 +185,7 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
+        self.subscribe(thread.as_deref());
         // The drawer's Session section. Before the bookkeeping below: it
         // isn't a conversation, so it mustn't take a question's keys when
         // it has the keyboard.
@@ -401,10 +410,14 @@ impl Plugin for Conversation {
             }
             HostEvent::ViewsChanged => {
                 self.focus_drawer_section();
-                let on_screen: BTreeSet<u64> = host::views().iter().map(|v| v.id).collect();
+                let views = host::views();
+                let on_screen: BTreeSet<u64> = views.iter().map(|v| v.id).collect();
                 self.views.retain(|id, _| on_screen.contains(id));
+                self.note_views(&views);
                 self.sync_keyboard();
             }
+            // Views with no thread of their own follow the active one.
+            HostEvent::ActiveThreadChanged(_) => self.note_views(&host::views()),
             HostEvent::FocusChanged(_) | HostEvent::ThreadStatusChanged(_) => self.sync_keyboard(),
             HostEvent::ThreadInput(input) if input.question => {
                 if input.pending {
@@ -446,6 +459,70 @@ impl Plugin for Conversation {
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
+}
+
+impl Conversation {
+    /// Note the threads our views on screen show (`on_screen`). Called when
+    /// that can change: views come and go, or the active thread changes (a
+    /// view with no thread of its own shows it, `view_thread`).
+    fn note_views(&mut self, views: &[ViewEntry]) {
+        self.on_screen =
+            views.iter().filter(|v| v.plugin == ID).cloned().filter_map(entry_thread).collect();
+    }
+
+    /// Say what our views draw from (`interests`), so a conversation doesn't
+    /// render again when another thread streams. On every render: it costs
+    /// nothing when it's the same, and a view that now shows another thread
+    /// says so as it renders. `shown` is the thread of the view rendering.
+    fn subscribe(&self, shown: Option<&str>) {
+        // The threads our views show: this one (a view that just mounted
+        // isn't in `on_screen` yet), the others on screen, and those that
+        // drew since the last frame.
+        let shows: BTreeSet<String> = self
+            .on_screen
+            .iter()
+            .chain(self.views.values())
+            .cloned()
+            .chain(shown.map(str::to_owned))
+            .collect();
+        // And threads with a question half answered, to hear when it's
+        // settled elsewhere or the thread is deleted (and drop the draft).
+        let with_drafts: BTreeSet<String> = shows
+            .iter()
+            .cloned()
+            .chain(self.drafts.keys().filter_map(|slot| slot_thread(slot)).map(str::to_owned))
+            .collect();
+        interests::subscribe(&[
+            // Their title, status and place (header, place line, the Session
+            // section), whether they run (tool calls' spinners), questions.
+            Interest::threads(Topic::Threads, with_drafts),
+            // Their transcripts.
+            Interest::threads(Topic::ThreadItems, shows),
+            // Which view has the keyboard (questions), and the drawer's section.
+            Interest::all(Topic::Views),
+            // The keys question cards and the drawer's button show.
+            Interest::all(Topic::Keybindings),
+            // The drawer's sections, and plugins' names in `hal call` rows.
+            Interest::all(Topic::Plugins),
+            // What plugins offer to mention, for the chips in sent messages.
+            Interest::all(Topic::Mentionables),
+            // The Session section's model.
+            Interest::all(Topic::Models),
+        ]);
+    }
+}
+
+/// The thread a view of ours on screen shows (as `view_thread`).
+fn entry_thread(v: ViewEntry) -> Option<String> {
+    let info = ViewInfo {
+        id: v.id,
+        surface: v.surface,
+        props: v.props,
+        reference: v.reference,
+        width: 0.,
+        height: 0.,
+    };
+    view_thread(&info)
 }
 
 /// What an item is to `groups`: thinking sits inside a group, a tool call
@@ -540,7 +617,11 @@ impl Conversation {
             .collect();
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
-        div().size_full().child(list(transcript_list(thread), keys, true))
+        div()
+            .size_full()
+            .relative()
+            .child(list(transcript_list(thread), keys, true))
+            .child(top_fade())
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
@@ -2680,6 +2761,29 @@ impl Conversation {
         host::scroll_to_child(&transcript_list(thread), row);
         Ok(format!("Scrolled to item {item}."))
     }
+}
+
+/// How tall the fade at the transcript's top is (px), and in how many bands.
+const TOP_FADE_H: f32 = 18.;
+const TOP_FADE_STEPS: u16 = 9;
+
+/// The transcript's top edge fades into the pane, so text scrolls away
+/// under the header instead of being cut off by a hard line. The contract
+/// has no gradients, so it's thin bands of the pane's color, each fainter
+/// than the one above. Nothing animates: it's a few quads, drawn only when
+/// the transcript is. It takes no events, so clicks, selection and the
+/// wheel reach the transcript under it.
+fn top_fade() -> El {
+    let band = TOP_FADE_H / f32::from(TOP_FADE_STEPS);
+    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).flex_col().children(
+        (0..TOP_FADE_STEPS).map(|step| {
+            // Opaque at the header and easing out, so the last bands are
+            // barely there.
+            let t = (f32::from(step) + 0.5) / f32::from(TOP_FADE_STEPS);
+            let opacity = (1. - t) * (1. - t);
+            div().h(band).flex_none().bg(faded("app-bg", opacity))
+        }),
+    )
 }
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the

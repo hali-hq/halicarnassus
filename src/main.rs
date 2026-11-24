@@ -30,6 +30,7 @@ mod thread;
 mod ui;
 mod updater;
 mod usage;
+mod watcher;
 
 use std::path::PathBuf;
 
@@ -62,6 +63,7 @@ fn main() {
         handoff::mark("app running");
         set_dock_icon();
         highlight::warm_up();
+        watcher::init(cx);
         let state = cx.new(|cx| app_state::AppState::new(explicit, fallback, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));

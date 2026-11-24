@@ -5,6 +5,7 @@
 //! - `compile_cache`: plugins' native builds, kept between runs and pruned
 //! - `host_api`: the functions plugins import (app state in, effects out)
 //! - `registry`: loaded plugins, dispatching events, applying effects
+//! - `interests`: what each plugin cares about, so a change renders only those
 //! - `manager`: finding, building, watching and hot-swapping plugins
 //! - `build_info`: where each plugin's source is (git checkout, changes)
 //! - `view`: turning a plugin's nodes into GPUI elements
@@ -37,6 +38,7 @@ pub mod hal_rules;
 pub mod hint;
 mod host_api;
 pub mod inputs;
+pub mod interests;
 pub mod keys;
 pub mod manager;
 pub mod menus;
@@ -204,8 +206,20 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
+    // Models and providers (`models`), and so every thread's model label.
+    cx.observe_global::<crate::thread::ModelCatalog>(|cx| {
+        use runtime::wit::hal::plugin::host::Topic;
+        let topics = interests::Topics::of(Topic::Models).with(Topic::Threads);
+        interests::bump(interests::Change::topics(topics), cx);
+    })
+    .detach();
+
     let state = app_state::get(cx);
-    cx.observe(&state, |_, cx| registry::bump_epoch(cx)).detach();
+    cx.observe(&state, |state, cx| {
+        let changes = state.update(cx, |s, _| s.take_changes());
+        state_changed(changes, cx);
+    })
+    .detach();
     cx.subscribe(&state, |_, event: &AppEvent, cx| {
         use runtime::t::HostEvent as H;
         let event = match event.clone() {
@@ -248,6 +262,10 @@ pub fn init(cx: &mut App) {
         cx.defer(move |cx| {
             if scope_changed {
                 registry::rebind_keys(cx);
+                // Project plugins' commands came or went (`commands`).
+                use runtime::wit::hal::plugin::host::Topic;
+                let topics = interests::Topics::of(Topic::Plugins).with(Topic::Keybindings);
+                interests::bump(interests::Change::topics(topics), cx);
             }
             if let Some(visited) = visited {
                 recent::visit(&visited, cx);
@@ -274,11 +292,109 @@ pub fn init(cx: &mut App) {
     recent::init(cx);
     crate::processes::init(cx);
     crate::http::init(cx);
-    fs::init(cx);
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);
     manager::start(cx);
+}
+
+/// What each thread looked like to plugins when it last changed
+/// ([`host_api::thread_signature`]).
+#[derive(Default)]
+struct ThreadSignatures {
+    /// By thread id.
+    known: std::collections::HashMap<String, u64>,
+    /// Threads that changed since they were last compared.
+    pending: std::collections::BTreeSet<String>,
+    /// A comparison is due ([`settle_threads`]).
+    settling: bool,
+}
+
+impl gpui::Global for ThreadSignatures {}
+
+/// The app state changed: tell the plugins it concerns (see `interests`).
+/// A thread streaming a reply changes its items many times a second, and
+/// what else it shows (its status, its cost) only now and then: whether it
+/// did is worked out a frame later, once for the whole burst
+/// ([`settle_threads`]).
+fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
+    use interests::{Change, Topics};
+    use runtime::wit::hal::plugin::host::Topic;
+
+    for (id, items) in changes.threads {
+        let topics = if items { Topics::of(Topic::ThreadItems) } else { Topics::default() };
+        // Even with no topic: plugins that never declared render on every
+        // change, as they always did.
+        interests::bump(Change { topics, thread: Some(id.clone()), plugin: None }, cx);
+        let signatures = cx.default_global::<ThreadSignatures>();
+        signatures.pending.insert(id);
+        if !std::mem::replace(&mut signatures.settling, true) {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                cx.update(settle_threads);
+            })
+            .detach();
+        }
+    }
+    if changes.list {
+        // Forget threads that are gone.
+        let state = app_state::get(cx);
+        let ids: std::collections::HashSet<String> =
+            state.read(cx).all_threads().map(|t| t.read(cx).id.clone()).collect();
+        cx.default_global::<ThreadSignatures>().known.retain(|id, _| ids.contains(id));
+        interests::bump(Change::topics(Topics::of(Topic::Threads).with(Topic::Catalog)), cx);
+    }
+}
+
+/// The threads that changed lately: which of them now look different to
+/// plugins, apart from their items ([`host_api::thread_signature`]).
+fn settle_threads(cx: &mut App) {
+    use interests::{Change, Topics};
+    use runtime::wit::hal::plugin::host::Topic;
+
+    let pending = {
+        let signatures = cx.default_global::<ThreadSignatures>();
+        signatures.settling = false;
+        std::mem::take(&mut signatures.pending)
+    };
+    let state = app_state::get(cx);
+    for id in pending {
+        let Some(thread) = state.read(cx).thread(&id, cx) else {
+            continue;
+        };
+        let signature = host_api::thread_signature(thread.read(cx), cx);
+        let before = cx.default_global::<ThreadSignatures>().known.insert(id.clone(), signature);
+        if before != Some(signature) {
+            // The catalog lists threads with their titles and status marks.
+            let topics = Topics::of(Topic::Threads).with(Topic::Catalog);
+            interests::bump(Change { topics, thread: Some(id), plugin: None }, cx);
+        }
+    }
+}
+
+/// Writing the log to disk was turned on or off: tell those who show it
+/// (`log-to-disk`), now and when the time it was turned on for runs out.
+pub fn log_to_disk_changed(cx: &mut App) {
+    use runtime::wit::hal::plugin::host::Topic;
+    interests::bump(interests::Change::topic(Topic::Settings), cx);
+    let Some(until) = crate::log::disk_until() else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // A moment after, so it has run out when they read it.
+    let wait = std::time::Duration::from_millis(until.saturating_sub(now) + 500);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        cx.update(|cx| {
+            // Turned on again for longer meanwhile: that one's timer tells.
+            if crate::log::disk_until().is_none_or(|now| now <= until) {
+                interests::bump(interests::Change::topic(Topic::Settings), cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Threads whose items changed since plugins last heard: thread → item

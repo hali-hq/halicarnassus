@@ -37,7 +37,10 @@ mod policy;
 
 use std::collections::{BTreeMap, HashMap};
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.mini-agent";
 /// The compact window.
@@ -240,6 +243,7 @@ impl Plugin for MiniAgent {
             summary: String::new(),
             order: 0,
         }]);
+        self.subscribe();
         // Prompts that came while this plugin wasn't loaded to answer them,
         // and escalations it didn't see.
         self.allow_reads();
@@ -247,6 +251,8 @@ impl Plugin for MiniAgent {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        // A day added since (cheap when nothing changed).
+        self.subscribe();
         match view.surface.as_str() {
             SECTION => self.render_days(),
             SETTINGS_PANEL => render_settings(highlighted_setting(view).as_deref()),
@@ -370,6 +376,30 @@ impl MiniAgent {
             || self.flow.values().any(|d| d.threads().any(|id| id == thread))
     }
 
+    /// Say what this plugin cares about.
+    fn subscribe(&self) {
+        // The days in the sidebar, the projects to hand off to, and the
+        // prompts and turns it answers (`threads`, every thread: it reads
+        // the list and the active thread). The window shows what's said
+        // only in its own days' threads (`thread-items`, just those). The
+        // model chip and Settings list the models (`models`); hints show
+        // keys (`keybindings`); the hand-off reads the data folder
+        // (`settings`, as `app-info`).
+        // Both of a day's threads (local and Claude), and each day's first.
+        let days = self
+            .days
+            .values()
+            .chain(self.flow.values().flat_map(|d| d.threads()))
+            .map(String::as_str);
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::threads(Topic::ThreadItems, days),
+            Interest::all(Topic::Models),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Settings),
+        ]);
+    }
+
     fn save_days(&self) {
         host::kv_set(DAYS_KEY, util::save(&self.days).as_deref());
     }
@@ -407,6 +437,8 @@ impl MiniAgent {
     /// (for [`Self::is_mine`]): their questions are of no more use.
     fn put_day(&mut self, key: &str, day: flow::Day) {
         self.flow.insert(key.to_owned(), day);
+        // A thread it may have added: follow what's said in it.
+        self.subscribe();
         let old: Vec<String> = self.flow.keys().rev().skip(KEPT_DAYS).cloned().collect();
         for old in old {
             if let Some(day) = self.flow.get_mut(&old) {

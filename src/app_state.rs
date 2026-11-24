@@ -3,7 +3,7 @@
 //! host API (see `plugins::host_api`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -207,9 +207,22 @@ pub struct AppState {
     last_mode: PermissionMode,
     revs: HashMap<String, Revs>,
     next_rev: u64,
+    /// What changed since observers last took it ([`AppState::take_changes`]).
+    changes: StateChanges,
     _subscriptions: Vec<Subscription>,
     /// Ends idle sessions (see [`AppState::end_idle_sessions`]).
     _idle_sweep: Task<()>,
+}
+
+/// What changed in the app state since its observers last looked
+/// ([`AppState::take_changes`]).
+#[derive(Debug, Default)]
+pub struct StateChanges {
+    /// Something other than one thread: the list, the active thread, an
+    /// archive.
+    pub list: bool,
+    /// Threads that changed, and whether their items did.
+    pub threads: BTreeMap<String, bool>,
 }
 
 /// The app state, reachable from anywhere (plugins' host calls in particular).
@@ -245,6 +258,7 @@ impl AppState {
             last_mode: PermissionMode::Auto,
             revs: HashMap::new(),
             next_rev: 1,
+            changes: StateChanges::default(),
             _subscriptions: Vec::new(),
             _idle_sweep: cx.spawn(async move |this, cx| {
                 loop {
@@ -382,25 +396,29 @@ impl AppState {
     /// Wire a thread in: track item revisions and turn transitions, save soon
     /// after anything happens.
     fn register_thread(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
-        self._subscriptions.push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
+        self._subscriptions.push(cx.subscribe(thread, |this, thread, event: &ThreadEvent, cx| {
             // Plan is a one-off step, not a default to start threads in.
             if let ThreadEvent::ModeChosen(mode) = event
                 && *mode != PermissionMode::Plan
             {
                 this.last_mode = *mode;
             }
+            this.changes.threads.entry(thread.read(cx).id.clone()).or_default();
             this.schedule_save(cx);
             cx.notify();
         }));
         self._subscriptions.push(cx.observe(thread, |this, thread, cx| {
-            this.sync_revs(&thread, cx);
+            let items = this.sync_revs(&thread, cx);
+            let id = thread.read(cx).id.clone();
+            *this.changes.threads.entry(id).or_default() |= items;
             this.schedule_save(cx);
             cx.notify();
         }));
         self.sync_revs(thread, cx);
     }
 
-    fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
+    /// Whether the thread's items changed.
+    fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) -> bool {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
         let (id, dirty, len, status, pending, unseen) = thread.update(cx, |t, _| {
             let dirty = t.take_dirty();
@@ -477,6 +495,24 @@ impl AppState {
         for event in events {
             cx.emit(event);
         }
+        items_changed
+    }
+
+    /// Something other than one thread changed (the list, the active
+    /// thread, an archive): tell observers.
+    fn list_changed(&mut self, cx: &mut Context<Self>) {
+        self.changes.list = true;
+        cx.notify();
+    }
+
+    /// What changed since the last call, for observers that redraw only
+    /// what changed. A notify that recorded nothing counts as the list.
+    pub fn take_changes(&mut self) -> StateChanges {
+        let mut changes = std::mem::take(&mut self.changes);
+        if changes.threads.is_empty() {
+            changes.list = true;
+        }
+        changes
     }
 
     pub fn activate(&mut self, thread: Entity<Thread>, cx: &mut Context<Self>) {
@@ -487,7 +523,7 @@ impl AppState {
         self.active = Some(thread);
         cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
     }
 
     pub fn select_thread(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -748,7 +784,7 @@ impl AppState {
         self.projects[ix].threads.insert(0, thread.clone());
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         thread
     }
 
@@ -802,7 +838,7 @@ impl AppState {
             self.activate(fork.clone(), cx);
         }
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         Ok(fork)
     }
 
@@ -871,7 +907,7 @@ impl AppState {
         let id = thread.read(cx).id.clone();
         cx.emit(AppEvent::ThreadCreated(id.clone()));
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         Ok(id)
     }
 
@@ -882,13 +918,13 @@ impl AppState {
             self.archived_writes.retain(|w| w.id != id);
             self.deleted.push(id.to_owned());
             self.schedule_save(cx);
-            cx.notify();
+            self.list_changed(cx);
             return;
         }
         if self.detach_thread(id, cx).is_some() {
             self.deleted.push(id.to_owned());
             self.schedule_save(cx);
-            cx.notify();
+            self.list_changed(cx);
         }
     }
 
@@ -918,7 +954,7 @@ impl AppState {
             self.archived.insert(0, entry);
         }
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         Ok(())
     }
 
@@ -956,7 +992,7 @@ impl AppState {
         cx.emit(AppEvent::ThreadCreated(id.to_owned()));
         self.activate(thread.clone(), cx);
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         Ok(thread)
     }
 
@@ -967,7 +1003,7 @@ impl AppState {
         };
         if move_to(&mut self.projects, from, to) {
             self.schedule_save(cx);
-            cx.notify();
+            self.list_changed(cx);
         }
     }
 
@@ -986,7 +1022,7 @@ impl AppState {
         };
         if move_to(&mut project.threads, from, to) {
             self.schedule_save(cx);
-            cx.notify();
+            self.list_changed(cx);
         }
     }
 
@@ -1019,7 +1055,7 @@ impl AppState {
             self.projects[to].threads.splice(0..0, movers);
         }
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
         Ok(())
     }
 
@@ -1164,7 +1200,7 @@ impl AppState {
             thread.update(cx, |t, cx| t.send(message, Vec::new(), cx));
         }
         self.schedule_save(cx);
-        cx.notify();
+        self.list_changed(cx);
     }
 
     // ---- Idle sessions ---------------------------------------------------------

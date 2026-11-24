@@ -5,7 +5,10 @@
 
 mod log;
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{Interest, Topic},
+    *,
+};
 
 const NAME_INPUT: &str = "new-plugin-name";
 const IDEA_INPUT: &str = "new-plugin-idea";
@@ -52,6 +55,22 @@ impl Plugin for Manager {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // A log pane's lines need none: its own timer fetches them.
+        interests::subscribe(&[
+            // Plugins, their source and builds, layouts and panels, a log
+            // pane's title (`plugins`, `plugin_sources`, `surfaces`,
+            // `current_layout`).
+            Interest::all(Topic::Plugins),
+            // The panels Layout offers to open (`catalog`).
+            Interest::all(Topic::Catalog),
+            // Which of them are on screen (`shown`, from `views`).
+            Interest::all(Topic::Views),
+            // The toolchain and writing logs to disk (`toolchain`,
+            // `log_to_disk`).
+            Interest::all(Topic::Settings),
+            // A log pane's keys (`keys_for`, read again when they change).
+            Interest::all(Topic::Keybindings),
+        ]);
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }

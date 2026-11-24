@@ -21,9 +21,9 @@ use gpui::{
 
 use super::{
     by_node::ByNode,
-    dividers, inputs,
+    dividers, inputs, interests,
     registry::{self, RenderEpoch},
-    runtime::t,
+    runtime::{HostState, t},
     screen::{self, ViewRecord},
     scrolls::{self, ScrollAt, ScrollHandoff},
     slider,
@@ -588,7 +588,12 @@ impl PluginView {
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
         let generation = registry::generation(&self.plugin, cx);
-        if self.rendered == Some((epoch, generation, self.size)) {
+        // Nothing it cares about changed since (see `interests`).
+        if let Some((at, g, size)) = self.rendered
+            && g == generation
+            && size == self.size
+            && !interests::changed_since(&self.plugin, at, cx)
+        {
             return false;
         }
         if trace_views() {
@@ -609,7 +614,10 @@ impl PluginView {
         }
         self.rendered = Some((epoch, generation, self.size));
         let info = self.info();
-        let nodes = match registry::call(&self.plugin, cx, |p, s| p.call_render(s, &info)) {
+        let check = interests::render_check(&self.plugin, cx);
+        let nodes = match registry::call(&self.plugin, cx, |p, s| {
+            with_read_check(s, check, |s| p.call_render(s, &info))
+        }) {
             Ok(nodes) => nodes,
             Err(err) => {
                 let same = self.error.as_ref() == Some(&err);
@@ -2162,8 +2170,9 @@ impl PluginView {
                 let key = key.clone();
                 let info = self.info();
                 let list = list_id.to_owned();
+                let check = interests::render_check(&self.plugin, cx);
                 let result = registry::call(&self.plugin, cx, |p, s| {
-                    p.call_render_item(s, &info, &list, &key)
+                    with_read_check(s, check, |s| p.call_render_item(s, &info, &list, &key))
                 });
                 match result {
                     Ok(nodes) => {
@@ -2513,6 +2522,24 @@ fn sized_in(around: Around, styles: &[t::Style]) -> bool {
 fn trace_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HAL_TRACE_VIEWS").is_some())
+}
+
+/// Run a render with what its plugin declared at hand, so its reads can be
+/// checked against it (debug builds; see `HostState::reads`).
+fn with_read_check<R>(
+    store: &mut wasmtime::Store<HostState>,
+    check: Option<std::sync::Arc<interests::Declared>>,
+    render: impl FnOnce(&mut wasmtime::Store<HostState>) -> R,
+) -> R {
+    if check.is_none() {
+        return render(store);
+    }
+    // What it declared last, which the registry may not have yet.
+    let data = store.data_mut();
+    data.render_check = data.last_declared.clone().or(check);
+    let result = render(store);
+    store.data_mut().render_check = None;
+    result
 }
 
 /// `HAL_NO_VIEW_CACHE=1`: draw every view on every frame, as builds before

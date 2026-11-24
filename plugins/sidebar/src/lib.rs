@@ -1,9 +1,14 @@
 //! The project/thread sidebar.
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 /// The title editor shown in place of a thread's title while renaming.
 const RENAME: &str = "rename";
+/// The timer that draws the threads' ages again.
+const AGES_TIMER: &str = "ages";
 /// The archive's search field.
 const SEARCH: &str = "archive-search";
 /// `host::kv_*`: how many top-level threads a project shows before "Show
@@ -52,6 +57,8 @@ enum Entry {
 
 #[derive(Default)]
 struct Sidebar {
+    /// The timer set to draw the threads' ages ("5m") again, by token.
+    ages_timer: Option<String>,
     /// Thread row under the pointer (shows its buttons).
     hovered: Option<String>,
     /// Projects the user folded away.
@@ -143,6 +150,18 @@ impl Plugin for Sidebar {
         }
         self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
         self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
+        // Every thread's title, status, background tasks and place, the
+        // projects, the active thread and the archive (`threads`); which
+        // threads show in a pane or another tab, and whether the list has
+        // focus (`views`); the sections other plugins add and their names
+        // (`plugins`); the key hints (`keybindings`). Not what's said in
+        // threads.
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Plugins),
+            Interest::all(Topic::Keybindings),
+        ]);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -152,6 +171,14 @@ impl Plugin for Sidebar {
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == "settings" {
             return self.settings(highlighted_setting(view).as_deref());
+        }
+        // Ages count in minutes, in the list and the archive alike: draw
+        // them again once a minute, since nothing else needs to while the
+        // threads are quiet.
+        if self.ages_timer.is_none() {
+            let token = timer_token(AGES_TIMER);
+            host::set_timer(60_000, &token);
+            self.ages_timer = Some(token);
         }
         if let Some(archive) = &self.archive {
             return self.render_archive(archive);
@@ -406,6 +433,14 @@ impl Plugin for Sidebar {
             UiEvent::FilesPicked((token, paths)) => {
                 if let (Some(id), Some(folder)) = (token.strip_prefix("move:"), paths.first()) {
                     move_thread(id, folder);
+                }
+                return;
+            }
+            UiEvent::Timer(t) if t.starts_with(AGES_TIMER) => {
+                // Rendering after this sets the next one. One a build
+                // before this one set is left to lapse.
+                if self.ages_timer.as_ref() == Some(&t) {
+                    self.ages_timer = None;
                 }
                 return;
             }

@@ -31,6 +31,10 @@
 //! - `HAL_NO_VIEW_CACHE=1`             draw every plugin view on every frame, as before
 //!   views were cached (see `plugins::view::fill`): a view that draws stale only
 //!   with caching is missing an invalidation
+//! - `HAL_NO_INTERESTS=1`              ignore what plugins declare they care about
+//!   (`host::subscribe`, see `plugins::interests`): every plugin renders on every change
+//!   and hears every host event, as before declarations. A view that draws stale only
+//!   without it is missing an interest; and it's the "before" for measuring them
 //! - `HAL_TRACE_EPOCH=1`               log each render epoch with the line that bumped it,
 //!   the plugin events and host events delivered, and the effects that asked for a
 //!   re-render: where work comes from while the app should be idle

@@ -25,6 +25,7 @@ use std::{
 
 use hal_sdk::{
     import::{self, Conversation, Importable, Listed, Request},
+    interests::{Interest, Topic},
     process::{Output, Spawn},
     *,
 };
@@ -572,6 +573,18 @@ impl Plugin for Import {
             m = m.key(name, title, defaults);
         }
         m.build()
+    }
+
+    fn init(&mut self, _previous: Option<String>) {
+        interests::subscribe(&[
+            // What every importer offers (`importable`), and the user
+            // answering a capability question it waits on.
+            Interest::all(Topic::Plugins),
+            // The window's keys (`keys_for`).
+            Interest::all(Topic::Keybindings),
+            // A thread made: the one an import asked to open may be it.
+            Interest::all(Topic::Threads),
+        ]);
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {

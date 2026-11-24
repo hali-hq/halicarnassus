@@ -25,7 +25,10 @@ mod history;
 
 use std::collections::BTreeSet;
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.notifications";
 const TOASTS: &str = "toasts";
@@ -322,6 +325,18 @@ impl Plugin for Notifications {
 
     fn init(&mut self, previous: Option<String>) {
         host::set_toast_panel(Some(TOASTS));
+        // The toasts and History draw the list (`notifications`); History
+        // shows its keys (`keybindings`) and its selection only while it
+        // has focus (`views`). Turns starting and ending and prompts
+        // appearing (`threads`, every thread) send the thread
+        // notifications; a turn's reply is read when it ends, so not
+        // `thread-items`.
+        interests::subscribe(&[
+            Interest::all(Topic::Notifications),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Threads),
+        ]);
         self.history = history::History::load();
         if let Some(previous) = previous {
             self.faded = previous.split(',').filter_map(|id| id.parse().ok()).collect();
@@ -398,6 +413,9 @@ impl Plugin for Notifications {
                 }
             }
             UiEvent::Timer(token) => {
+                if self.history.timer(&token) {
+                    return;
+                }
                 if let Some(id) = token.strip_prefix("fade:").and_then(|id| id.parse().ok()) {
                     self.fade(id);
                 }

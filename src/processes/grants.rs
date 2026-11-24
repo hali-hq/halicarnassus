@@ -434,7 +434,7 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
             }
             if declined(crate::textfiles::CAPABILITY) {
                 crate::textfiles::close_plugin(&id);
-                crate::plugins::fs::unwatch_plugin(&id);
+                crate::plugins::fs::unwatch_plugin(&id, cx);
             }
             if declined(LOCAL_NETWORK) {
                 crate::http::close_plugin(&id);
@@ -607,6 +607,7 @@ fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
     cx.default_global::<PendingApprovals>().0.retain(|q| !matches!(q, Question::DiskLog { .. }));
     if allow {
         crate::log::set_disk(minutes);
+        crate::plugins::log_to_disk_changed(cx);
     } else {
         log!("[log] the user didn't allow writing the log to disk");
     }

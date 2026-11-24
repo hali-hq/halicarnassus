@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
     *,
@@ -22,6 +23,8 @@ use hal_sdk::{
 mod project;
 
 const ID: &str = "hal.composer";
+/// The composer itself (the other panels are its settings).
+const COMPOSER_PANEL: &str = "composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
 /// `host::kv_*`: the models left out of the picker, a JSON array of their
@@ -394,7 +397,7 @@ impl Plugin for Composer {
             .description(
                 "Write messages to Claude: @files, /commands, $skills, images, model and mode",
             )
-            .panel("composer", "Composer")
+            .panel(COMPOSER_PANEL, "Composer")
             .settings("settings", "Composer", "message")
             .setting("model", "Model for new threads", "default opus sonnet haiku")
             .setting(
@@ -492,6 +495,7 @@ impl Plugin for Composer {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        subscribe(view);
         if view.surface == "settings" {
             return settings_section(highlighted_setting(view).as_deref());
         }
@@ -576,6 +580,63 @@ impl Plugin for Composer {
             _ => {}
         }
     }
+}
+
+/// Say what our views draw from (`interests`), so a composer doesn't render
+/// again on every word another thread streams. On every render: it costs
+/// nothing when it's the same, and a view that now shows another thread says
+/// so as it renders.
+fn subscribe(view: &ViewInfo) {
+    // The threads our composers show: this one (a view that just mounted
+    // isn't in `views` yet) and the others on screen. One with no thread of
+    // its own shows the active one (`view_thread`).
+    let mut shows: BTreeSet<String> = host::views()
+        .into_iter()
+        .filter(|v| v.plugin == ID && v.surface == COMPOSER_PANEL)
+        .filter_map(entry_thread)
+        .collect();
+    if view.surface == COMPOSER_PANEL {
+        shows.extend(view_thread(view));
+    }
+    // Of those, the ones whose transcript the composer reads: one that hasn't
+    // started (`is_fresh`, `is_starting`) or waits for the user
+    // (`waiting_on_question`). Either changing is a `threads` change, which
+    // renders again and says so here. Not one streaming a reply.
+    let reads_items: Vec<String> = shows
+        .into_iter()
+        .filter(|t| {
+            host::thread(t).is_some_and(|info| info.session_id.is_none() || info.needs_input)
+        })
+        .collect();
+    interests::subscribe(&[
+        // Every thread, not just those shown: a new thread's composer takes
+        // the keyboard (`thread-created`), a deleted one's draft goes. And the
+        // shown thread's model, mode, status, outbox and project.
+        Interest::all(Topic::Threads),
+        Interest::threads(Topic::ThreadItems, reads_items),
+        // Which pane has the focus (the card's outline).
+        Interest::all(Topic::Views),
+        // The composer's keys, as bound (reloaded on `plugins-changed` too).
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Plugins),
+        // The model picker, and the models in Settings.
+        Interest::all(Topic::Models),
+        // What new threads start with (Settings).
+        Interest::all(Topic::Settings),
+    ]);
+}
+
+/// The thread a view of ours on screen shows (as `view_thread`).
+fn entry_thread(v: ViewEntry) -> Option<String> {
+    let info = ViewInfo {
+        id: v.id,
+        surface: v.surface,
+        props: v.props,
+        reference: v.reference,
+        width: 0.,
+        height: 0.,
+    };
+    view_thread(&info)
 }
 
 // ---- Events ------------------------------------------------------------------------

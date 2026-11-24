@@ -263,6 +263,9 @@ impl Plugin for Claude {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Nothing of the app's: it draws nothing, and hears about its own
+        // processes whatever it lists.
+        interests::subscribe(&[]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         // Models come from the app's own catalog; the rest is what matters.
         let info = ProviderInfo {

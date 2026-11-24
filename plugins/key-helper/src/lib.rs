@@ -9,7 +9,10 @@
 //! ⌘P's ghost is up. This plugin only draws the card, and offers a setting
 //! to turn it off (the card then draws nothing).
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.key-helper";
 const CARD: &str = "card";
@@ -334,6 +337,9 @@ impl Plugin for KeyHelper {
         // Even when it's off: the host keeps a hint panel out of pane
         // pickers and ⌘K, and the card draws nothing then.
         host::set_modifier_hint(Some(CARD), DELAY_MS);
+        // The card lists the keybindings of the commands in scope, so it
+        // reads both (`commands` belongs to both topics).
+        interests::subscribe(&[Interest::all(Topic::Keybindings), Interest::all(Topic::Plugins)]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {

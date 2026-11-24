@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
+    interests::{self, Interest, Topic},
     json::Value,
     process, *,
 };
@@ -613,6 +614,10 @@ impl Plugin for Local {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Its views are its Settings tab, which lists the models (the
+        // picker's and Claude's); it hears about its own processes whatever
+        // it lists, and its model calls come as its own actions.
+        interests::subscribe(&[Interest::all(Topic::Models)]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "cpu", 2)]);
         self.look();

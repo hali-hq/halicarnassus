@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "Settled with the user (2026-11-24): declarations are made at runtime (e.g. `host::subscribe([...])`, called in `init` and again whenever what a plugin shows changes), since interests depend on what its views show (one thread's items, the threads Changes' panes show). Compatibility: a plugin that has never declared counts as interested in everything, so plugins that don't use it re-render and hear every host event exactly as today; only plugins that declare get narrowed (their own events, timers and calls always count). A plugin is 'everything' until its first declaration, so nothing is missed before it declares. The risk is a plugin that declares but forgets a topic: the debug-build warning for reads outside its declared topics is part of the work.",
       "thread": "Monitor Input Lag Issue"
+    },
+    {
+      "at": 1795541214,
+      "by": "Paulius Imbrasas",
+      "text": "Done, merged to main (branch worktree-plugin-interests). host::subscribe(list<interest>) with 11 topics (WIT `enum topic`), threads/thread-items scopable to threads; src/plugins/interests.rs decides whose views render on each epoch and who hears each host event; undeclared plugins get everything. All built-ins declare (only views of a streaming thread take its items). Debug builds log renders reading undeclared topics; HAL_NO_INTERESTS=1 ignores declarations. Measured with 3 threads streaming: plugin renders 5,940 → 2,997 in 10 s, main thread in plugin renders 7.9% → 2.3%; typing renders only the composer. Two independent review rounds, the second clean. Follow-ups not filed: per-view interests (all conversation views still render when one thread streams), composer reads views()/thread() per render.",
+      "thread": "T-9iyr: plugins declare what they care about"
     }
   ],
   "created": 1795530902,
@@ -21,7 +27,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Plugins declare what they care about: only those re-render and hear events",
-  "updated": 1795536951
+  "updated": 1795541214
 }
