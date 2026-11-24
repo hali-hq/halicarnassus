@@ -280,6 +280,7 @@ pub fn finish(process: &str, code: Option<i32>, job: Option<&Job>) -> (String, b
                     ("No matches.".to_owned(), false)
                 }
                 Some(0..=2) if !lines.is_empty() => (lines.join("\n"), false),
+                Some(2) => ("No matches (some files couldn't be read).".to_owned(), false),
                 None if lines.is_empty() => {
                     ("The search took too long: search a narrower folder.".to_owned(), true)
                 }

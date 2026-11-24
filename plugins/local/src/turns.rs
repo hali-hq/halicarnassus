@@ -239,13 +239,8 @@ impl Sess {
         self.next_message += 1;
         let message_id = format!("{}-{}", self.session_id, self.next_message);
         let Some(turn) = &mut self.turn else { return };
-        // Messages sent meanwhile join here, before the model's next step.
-        let mut echoes = Vec::new();
-        for text in self.queued.drain(..) {
-            turn.messages.push(message("user", &text));
-            echoes.push(Event::UserEcho { text });
-        }
-        env.emit(id, &echoes);
+        // Before taking in messages sent meanwhile: at the limit they start
+        // the next turn instead (`end`), rather than being read and dropped.
         turn.steps += 1;
         if turn.steps > MAX_STEPS {
             let text = format!(
@@ -254,6 +249,13 @@ impl Sess {
             );
             return self.end(env, id, Some(text), false);
         }
+        // Messages sent meanwhile join here, before the model's next step.
+        let mut echoes = Vec::new();
+        for text in self.queued.drain(..) {
+            turn.messages.push(message("user", &text));
+            echoes.push(Event::UserEcho { text });
+        }
+        env.emit(id, &echoes);
         let body =
             chat::request_body(&model, &turn.messages, &tools::definitions(), effort.as_deref());
         let url = env.chat_url();
@@ -1096,6 +1098,29 @@ data: [DONE]
             })
             .collect();
         assert_eq!(echoes, ["one", "two"]);
+    }
+
+    #[test]
+    fn at_the_step_limit_a_waiting_message_starts_the_next_turn() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "one".into());
+        if let Some(turn) = &mut s.turn {
+            turn.steps = MAX_STEPS;
+        }
+        s.send(&mut env, "a", "two".into());
+        pump(&mut s, &mut env);
+        let results = env.events.iter().filter(|e| matches!(e, Event::Result(_))).count();
+        assert_eq!(results, 2, "\"two\" got a turn of its own");
+        let body = env.transport.sent[1].1.as_ref().unwrap();
+        let last = body.get("messages").unwrap().as_array().unwrap().last().cloned().unwrap();
+        assert!(last.get("content").and_then(Value::as_str).unwrap().ends_with("two"));
     }
 
     #[test]
