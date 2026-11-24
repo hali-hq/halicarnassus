@@ -111,7 +111,7 @@ struct Composer {
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
 }
-persist!(Composer { threads, worktree });
+persist!(Composer { threads, worktree, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
 /// use, not in `init`: the host only knows our manifest (so our keys) once
@@ -218,7 +218,8 @@ struct ThreadState {
     attachments: Vec<Att>,
     /// Images the host is still importing for it.
     imports: Imports,
-    /// Sent (queued: `true`) before they were all in: it goes once they are.
+    /// Sent (queued: `true`) before they were all in: it goes once they
+    /// are, unless the draft is edited first.
     send_when_imported: Option<bool>,
     /// Mirror of the host input (from `input-changed`).
     text: String,
@@ -244,28 +245,46 @@ struct ThreadState {
     span_retries: u32,
     span_retry_pending: bool,
 }
-persist!(ThreadState { attachments, text, cursor });
+persist!(ThreadState { attachments, text, cursor, imports, send_when_imported });
 
 /// The `import-attachments` calls made for a draft and not yet attached,
 /// oldest first: each call's id and, once it's back, what it brought.
 /// Calls can finish in any order; their images join the draft in the order
 /// they were dropped.
 #[derive(Default)]
-struct Imports(Vec<(u64, Option<Vec<Att>>)>);
+struct Imports(Vec<ImportCall>);
+
+/// One `import-attachments` call (see [`Imports`]).
+#[derive(Default)]
+struct ImportCall {
+    id: u64,
+    /// What it brought, once it's back.
+    back: Option<Vec<Att>>,
+}
+persist!(ImportCall { id, back });
+
+impl json::Persist for Imports {
+    fn to_json(&self) -> json::Value {
+        json::Persist::to_json(&self.0)
+    }
+    fn from_json(value: &json::Value) -> Option<Self> {
+        <Vec<ImportCall> as json::Persist>::from_json(value).map(Imports)
+    }
+}
 
 impl Imports {
     fn start(&mut self, id: u64) {
-        self.0.push((id, None));
+        self.0.push(ImportCall { id, back: None });
     }
 
     /// Call `id` is back with `atts`: what can join the draft now (none
-    /// while an earlier call is still out). One we don't know of (made
-    /// before the plugin reloaded): all of it, at once.
+    /// while an earlier call is still out). One we don't know of: all of
+    /// it, at once.
     fn finish(&mut self, id: u64, atts: Vec<Att>) -> Vec<Att> {
-        let Some(slot) = self.0.iter_mut().find(|(i, _)| *i == id) else { return atts };
-        slot.1 = Some(atts);
-        let done = self.0.iter().take_while(|(_, back)| back.is_some()).count();
-        self.0.drain(..done).filter_map(|(_, back)| back).flatten().collect()
+        let Some(call) = self.0.iter_mut().find(|c| c.id == id) else { return atts };
+        call.back = Some(atts);
+        let done = self.0.iter().take_while(|c| c.back.is_some()).count();
+        self.0.drain(..done).filter_map(|c| c.back).flatten().collect()
     }
 
     /// Calls still out.
@@ -584,6 +603,11 @@ impl Composer {
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
                 let st = self.threads.entry(thread.to_owned()).or_default();
+                // An edit takes back a send waiting for images: it would
+                // send something else than what Enter was pressed on.
+                if st.text != state.text {
+                    st.send_when_imported = None;
+                }
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
                 st.span_retries = 0;
@@ -952,19 +976,21 @@ impl Composer {
     /// Send what's in the input. While Claude works it steers (read at its
     /// next step), or with `queue` waits for the turn to end.
     fn submit(&mut self, thread: &str, queue: bool) {
+        // Not while it may not send (as for `hal` input, which the app doesn't
+        // let send as the user): keep the draft, and don't start a worktree
+        // or hold it for images still coming in.
+        if !matches!(host::capability("threads"), CapabilityState::Allowed) {
+            host::log("not sending: this plugin may not drive threads right now");
+            return;
+        }
         let st = self.threads.entry(thread.to_owned()).or_default();
-        // Images still coming in: send once they're all in.
+        // Images still coming in: send once they're all in (an edit first
+        // takes it back; see `InputChanged`).
         if !st.imports.is_empty() {
             st.send_when_imported = Some(queue);
             return;
         }
         if st.text.trim().is_empty() && st.attachments.is_empty() {
-            return;
-        }
-        // Not while it may not send (as for `hal` input, which the app doesn't
-        // let send as the user): keep the draft, and don't start a worktree.
-        if !matches!(host::capability("threads"), CapabilityState::Allowed) {
-            host::log("not sending: this plugin may not drive threads right now");
             return;
         }
         let mut text = std::mem::take(&mut st.text);
@@ -2185,6 +2211,15 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
                 .tooltip("Attaching…")
                 .child(spinner())
         }))
+        .when(st.send_when_imported.is_some() && !st.imports.is_empty(), |d| {
+            d.child(
+                div()
+                    .self_center()
+                    .text_xs()
+                    .text_color("text-muted")
+                    .child("Sends once attached · edit to cancel"),
+            )
+        })
 }
 
 fn completion_popup(thread: &str, c: &Completion) -> El {
@@ -2844,8 +2879,25 @@ mod tests {
         imports.start(3);
         assert!(imports.finish(3, Vec::new()).is_empty());
         assert!(imports.is_empty());
-        // One started before a reload: attached as it comes.
+        // One we don't know of: attached as it comes.
         assert_eq!(names(&imports.finish(9, vec![att("c")])), ["c"]);
+    }
+
+    #[test]
+    fn imports_and_a_held_send_outlive_a_reload() {
+        use json::Persist as _;
+        let mut st = ThreadState::default();
+        st.imports.start(4);
+        st.imports.start(5);
+        assert!(st.imports.finish(5, vec![att("b")]).is_empty());
+        st.send_when_imported = Some(true);
+        let mut back = ThreadState::from_json(&st.to_json()).expect("a thread state");
+        assert_eq!(back.send_when_imported, Some(true));
+        assert_eq!(back.imports.pending(), 2);
+        assert_eq!(names(&back.imports.finish(4, vec![att("a")])), ["a", "b"]);
+        let composer = Composer { next_import: 6, ..Composer::default() };
+        let back = Composer::from_json(&composer.to_json()).expect("a composer");
+        assert_eq!(back.next_import, 6);
     }
 
     #[test]
