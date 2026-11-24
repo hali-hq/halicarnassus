@@ -109,6 +109,30 @@ The user usually has several threads working on this repo at once.
     stop if it does: don't chain the merge after it). After merging branches that touched the
     same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
 
+## Performance
+
+The app is meant to be light. Idle, it should use close to no CPU, and it should redraw only
+what changed. It should stay smooth on a 5K display at 120 Hz. There a frame has 8 ms and covers
+far more of the window than on a laptop, and input waits on the main thread behind drawing.
+So waste turns into lag, not just into heat.
+
+- **Nothing redraws at frame rate when nothing changes.** Don't animate with
+  `with_animation`, `request_animation_frame` or a per-frame timer. Each one rebuilds the
+  window on every refresh for as long as it's on screen. Use a GPU scene animation
+  (`svg().with_timed_transformation(..).with_max_fps(..)`, as `ui::spinner()` does).
+- **Invalidate narrowly.** Notify the entity that changed, not a parent. Keep
+  `refresh_windows` for changes that really are global. Don't bump the render epoch or
+  broadcast a host event for a change nothing draws. Batch streams to one update per frame
+  at most.
+- **Keep render cheap and slow work off the main thread** (see the review skill's
+  `project.md`).
+- **Measure when you touch rendering or invalidation.** That covers render code, `notify`,
+  `refresh`, timers, animations, the epoch and broadcasts, in the host or in a plugin.
+  Count draws and sample the main thread before and after, on a test instance whose window
+  is in front (a covered window draws nothing). Put the numbers in the history entry.
+  `.claude/skills/rust-review/gpui-performance.md` explains how GPUI frames work, how to
+  measure, and what reviews flag.
+
 ## Testing changes
 
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.

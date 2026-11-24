@@ -16,8 +16,8 @@ pub mod webview;
 use std::{path::Path, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, div, pulsating_between,
+    Context, Easing, IntoElement, ParentElement, Render, SharedString, Styled, TimedTransformation,
+    Transformation, Window, div, svg,
 };
 use serde_json::Value;
 
@@ -40,14 +40,27 @@ impl Render for Tooltip {
 }
 
 /// The pulsing activity dot.
-pub fn spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
-    div().size_2().rounded_full().bg(theme::accent()).with_animation(
-        id,
-        Animation::new(Duration::from_millis(1000))
-            .repeat()
-            .with_easing(pulsating_between(0.25, 1.)),
-        |d, delta| d.opacity(delta),
-    )
+///
+/// It pulses on the GPU (a timed transformation of an SVG sprite): the window
+/// presents the scene it already has with the dot's alpha moved on, rather
+/// than being rebuilt. Don't make it an element animation (`with_animation`):
+/// that rebuilds, lays out and paints the whole window on every display
+/// refresh while any dot shows, which holds up input. 30 frames a second is
+/// plenty for the pulse.
+pub fn spinner() -> impl IntoElement {
+    svg()
+        .path(icons::DOT_PATH)
+        .flex_none()
+        .size_2()
+        .text_color(theme::accent())
+        .with_timed_transformation(
+            TimedTransformation::new(Duration::from_millis(1000))
+                .from(Transformation::alpha(0.25))
+                .to(Transformation::alpha(1.))
+                .with_easing(Easing::EaseInOut)
+                .alternate()
+                .with_max_fps(30.),
+        )
 }
 
 /// One-line description of a tool call for the work log.

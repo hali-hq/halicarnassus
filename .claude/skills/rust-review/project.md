@@ -39,6 +39,10 @@ Layout (details in `README.md`):
   return a `Result` that must be handled, not unwrapped.
 - **Render code runs every frame that changes.** Keep allocation and cloning out of it where
   it's easy. Use `SharedString` for text that's cloned into elements.
+- **Frames cost main-thread time, and input waits behind them.** A change to rendering,
+  `notify`/`refresh`, animations, timers, the render epoch or host-event broadcasts gets
+  checked against [gpui-performance.md](gpui-performance.md). Something that redraws at frame
+  rate while nothing changes (a `with_animation` spinner, for one) is a must-fix.
 
 ## The plugin runtime
 

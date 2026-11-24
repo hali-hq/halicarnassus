@@ -334,8 +334,17 @@ impl Icon {
 /// Serves the icon set to GPUI's `svg()` element.
 pub struct Assets;
 
+/// A filled round dot, as a mask (tinted at render time). Not one of the
+/// icons plugins can name: the host draws it for [`super::spinner`].
+pub const DOT_PATH: &str = "shapes/dot.svg";
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == DOT_PATH {
+            return Ok(Some(Cow::Borrowed(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="black"/></svg>"#,
+            )));
+        }
         let Some(name) = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg")) else {
             return Ok(None);
         };

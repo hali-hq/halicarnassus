@@ -466,13 +466,13 @@ impl Tiling {
     /// What's drawn over the panes in resize mode: the selection lit, a
     /// legend of the keys, and the field that takes them. `width`: the
     /// layout's, to centre the legend (0 if unknown).
-    pub(super) fn resize_overlay(&self, width: f32, islands: bool) -> Option<El> {
+    pub(super) fn resize_overlay(&self, width: f32) -> Option<El> {
         let resize = self.resize.as_ref()?;
         let lines = self.root.lines();
         let lit: Vec<&Line> =
             lines.iter().filter(|l| resize.selected.edges().contains(&l.edge)).collect();
-        // Islands: the panes are inset by half a gap.
-        let inset = if islands { ISLAND_GAP / 2. } else { 0. };
+        // The panes are inset by half a gap.
+        let inset = ISLAND_GAP / 2.;
         let mut layer = div().absolute().inset(inset);
         for line in &lit {
             let bar = div().absolute().rounded_full().bg("accent");

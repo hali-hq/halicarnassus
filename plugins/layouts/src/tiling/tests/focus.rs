@@ -124,8 +124,8 @@ fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
     assert_eq!(t.root.pane(10).unwrap().show, "thread:x");
 }
 
-/// The header's own click (its root node, last in the wire format).
-fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
+/// A header's nodes, in the wire format (its root last).
+fn header_nodes(t: &Tiling, pane: u32, top: bool) -> Vec<hal_sdk::Node> {
     let cx = Ctx {
         catalog: Vec::new(),
         recent: OnceCell::new(),
@@ -137,12 +137,45 @@ fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
         focused: 3,
         ghost: None,
         widths: Vec::new(),
-        islands: false,
         bare: false,
         numbered: Vec::new(),
     };
-    let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
+    t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes()
+}
+
+/// The header's own click (its root node).
+fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
+    let nodes = header_nodes(t, pane, top);
     nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
+}
+
+/// Which of a header's nodes move the pane: its root (the whole header) and
+/// how many inside it (the name).
+fn header_drags(t: &Tiling, pane: u32, top: bool) -> (bool, usize) {
+    let nodes = header_nodes(t, pane, top);
+    let payload = format!("pane:{pane}");
+    let drags =
+        |n: &hal_sdk::Node| n.on.iter().any(|h| h.event == EventKind::Drag && h.action == payload);
+    let (root, inside) = nodes.split_last().unwrap();
+    (drags(root), inside.iter().filter(|n| drags(n)).count())
+}
+
+#[test]
+fn a_pane_drags_by_its_whole_header_below_the_title_bar() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+    t.root.insert(3, conv(11), Axis::Vertical, false, &mut next);
+    // Anywhere on the header, a conversation's too. The name drags on its
+    // own as well: its click stops the press before the header sees it.
+    assert_eq!(header_drags(&t, 10, false), (true, 1));
+    assert_eq!(header_drags(&t, 11, false), (true, 1));
+    // Along the window's top the header moves the window: only the name
+    // moves the pane.
+    assert_eq!(header_drags(&t, 10, true), (false, 1));
+    assert_eq!(header_drags(&t, 11, true), (false, 1));
+    // The sidebar moves by keys.
+    assert_eq!(header_drags(&t, 2, false), (false, 0));
 }
 
 #[test]

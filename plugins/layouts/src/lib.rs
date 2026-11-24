@@ -47,9 +47,6 @@ struct Layouts {
     /// A picker is on screen and a [`PICKER_TICK`] timer is set, to draw it
     /// again so its "5 min ago"s stay current.
     picker_ticking: bool,
-    /// How panes are drawn, edge to edge or as islands (saved as
-    /// `pane-style`; Settings › Layout and ⌘K change it).
-    chrome: tiling::Chrome,
     /// The pane slot last told to the composer (`publish_accent`).
     published_accent: Option<String>,
     /// What the on/off commands were last said to be (`publish_command_states`).
@@ -59,12 +56,11 @@ struct Layouts {
     numbered: bool,
 }
 
-/// Where the commands ⌘K ticks stand: focus mode, the sidebar, the pane style.
+/// Where the commands ⌘K ticks stand: focus mode, the sidebar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CommandStates {
     focus_mode: bool,
     sidebar: bool,
-    chrome: tiling::Chrome,
 }
 persist!(Layouts { ws });
 
@@ -82,12 +78,9 @@ const NUMBERS_DELAY_MS: u32 = 300;
 /// was last active is never more than this out of date.
 const PICKER_TICK_MS: u32 = 60_000;
 const PICKER_TICK: &str = "picker-tick";
-const PANE_STYLE_KEY: &str = "pane-style";
 /// The focus mode command's title (Settings › Keybindings); ⌘K says which
 /// way it goes now (`publish_command_states`).
 const FOCUS_MODE_TITLE: &str = "Pane: Enter or exit focus mode (only this pane, centred)";
-/// The panel Settings › Layout mounts: how panes are drawn.
-const SETTINGS: &str = "settings";
 
 impl Layouts {
     fn load(&mut self) {
@@ -112,69 +105,6 @@ impl Layouts {
         // What a build from before workspaces reads: the one on screen.
         host::kv_set("tiling", Some(&self.ws.tiling().to_json().to_string()));
         self.ws.publish();
-    }
-
-    /// Draw panes as `chrome` from now on, and remember it.
-    fn set_chrome(&mut self, chrome: tiling::Chrome) {
-        if chrome != self.chrome {
-            self.chrome = chrome;
-            host::kv_set(PANE_STYLE_KEY, Some(chrome.name()));
-            self.apply_chrome();
-        }
-    }
-
-    /// The host draws the lines between a split's panes (the `divider`
-    /// token). Islands have gaps there instead, so they hide the lines; the
-    /// host then draws the handles as rounded pills in the gaps.
-    fn apply_chrome(&self) {
-        match self.chrome {
-            tiling::Chrome::Flat => host::set_theme(&[]),
-            tiling::Chrome::Islands => host::set_theme(&[("divider".to_owned(), 0x0000_0000)]),
-        }
-    }
-
-    /// Settings › Layout mounts this under the layout picker.
-    fn settings(&self, hl: Option<&str>) -> El {
-        let option = |chrome: tiling::Chrome, title: &str, detail: &str| {
-            let on = self.chrome == chrome;
-            div()
-                .flex_1()
-                .flex_row()
-                .items_center()
-                .gap(12.)
-                .p(8.)
-                .rounded(8.)
-                .border_1()
-                .border_color(if on { "accent" } else { "border" })
-                .when(on, |d| d.bg("accent-soft"))
-                .when(!on, |d| d.hover(|s| s.bg("surface-hover")))
-                .cursor_pointer()
-                .on_click(action("pane-style", chrome.name()))
-                .child(chrome_preview(chrome))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(2.)
-                        .child(text(title.to_owned()).text_sm().medium().text_color("text"))
-                        .child(text(detail.to_owned()).text_xs().text_color("text-muted")),
-                )
-        };
-        div().flex_col().gap(10.).child(settings_heading("Panes", hl == Some("panes"))).child(
-            div()
-                .flex_row()
-                .gap(8.)
-                .child(option(
-                    tiling::Chrome::Flat,
-                    "Edge to edge",
-                    "Lines between panes; the most room",
-                ))
-                .child(option(
-                    tiling::Chrome::Islands,
-                    "Islands",
-                    "Rounded panes with gaps between them",
-                )),
-        )
     }
 
     fn tiling(&mut self) -> &mut tiling::Tiling {
@@ -233,7 +163,6 @@ impl Layouts {
         let now = CommandStates {
             focus_mode: self.ws.tiling().in_focus_mode(),
             sidebar: self.ws.tiling().shows_sidebar(),
-            chrome: self.chrome,
         };
         if self.published_states == Some(now) {
             return;
@@ -250,11 +179,6 @@ impl Layouts {
         };
         host::set_command_state("focus-mode", &state(Some(focus_title), now.focus_mode));
         host::set_command_state("toggle-sidebar", &state(None, now.sidebar));
-        host::set_command_state(
-            "panes-islands",
-            &state(None, now.chrome == tiling::Chrome::Islands),
-        );
-        host::set_command_state("panes-flat", &state(None, now.chrome == tiling::Chrome::Flat));
     }
 
     /// Whether the window shows our layout (the user may have picked another).
@@ -408,10 +332,6 @@ impl Plugin for Layouts {
         let manifest = manifest(ID, "Layouts")
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
-            // Settings › Layout mounts it (and lists it for search).
-            .panel(SETTINGS, "Panes")
-            .command("panes-islands", "Layout: Islands (rounded panes, gaps between them)", None)
-            .command("panes-flat", "Layout: Edge to edge panes", None)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("focus-mode", FOCUS_MODE_TITLE, Some("cmd-shift-f"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
@@ -507,10 +427,12 @@ impl Plugin for Layouts {
             self.loaded = true;
             self.ws.publish();
         }
-        self.chrome = host::kv_get(PANE_STYLE_KEY)
-            .and_then(|s| tiling::Chrome::parse(&s))
-            .unwrap_or_default();
-        self.apply_chrome();
+        // Panes are islands: gaps between them rather than the lines the
+        // host draws (the `divider` token), so those go; the host then draws
+        // the handles as rounded pills in the gaps.
+        host::set_theme(&[("divider".to_owned(), 0x0000_0000)]);
+        // What chose flat or islands before they were the only style.
+        host::kv_set("pane-style", None);
         host::watch_modifiers(Some(MODIFIERS_TIMER), NUMBERS_DELAY_MS);
         // Before anything draws: ⌘K may be what the user opens first.
         self.load();
@@ -527,8 +449,7 @@ impl Plugin for Layouts {
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
     /// pane showing `old`, else beside. `open-at <reference> [options]`
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
-    /// (`hal views`). `pane-style <flat|islands>`: how panes are drawn, as
-    /// in Settings › Layout.
+    /// (`hal views`).
     fn call(
         &mut self,
         method: &str,
@@ -536,13 +457,6 @@ impl Plugin for Layouts {
         _caller: &Caller,
     ) -> Result<String, String> {
         match (method, args.as_slice()) {
-            ("pane-style", [style]) => {
-                let chrome = tiling::Chrome::parse(style).ok_or_else(|| format!("No pane style “{style}”: flat or islands."))?;
-                self.set_chrome(chrome);
-                self.publish_command_states();
-                Ok(String::new())
-            }
-            ("pane-style", _) => Err("pane-style takes one style: flat or islands.".into()),
             ("open-choosing", [reference]) if Self::showing() => {
                 self.load();
                 self.tiling().new_pane_showing(reference);
@@ -653,9 +567,6 @@ impl Plugin for Layouts {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        if view.surface == SETTINGS {
-            return self.settings(highlighted_setting(view).as_deref());
-        }
         self.load();
         self.active = host::active_thread();
         let mut changed = self.tiling().fix_threads();
@@ -681,16 +592,15 @@ impl Plugin for Layouts {
         // With several workspaces, their tabs take the title bar (not in
         // focus mode: the pane's own tabs do).
         let layout = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
-            div().size_full().flex_col().child(self.ws.render_bar(self.chrome)).child(
+            div().size_full().flex_col().child(self.ws.render_bar()).child(
                 div().flex_1().min_h_0().child(self.ws.tiling().render(
                     view.width,
                     false,
-                    self.chrome,
                     self.numbered,
                 )),
             )
         } else {
-            self.ws.tiling().render(view.width, true, self.chrome, self.numbered)
+            self.ws.tiling().render(view.width, true, self.numbered)
         };
         if !self.picker_ticking && self.ws.tiling().shows_picker() {
             self.picker_ticking = true;
@@ -716,8 +626,6 @@ impl Plugin for Layouts {
             }
             UiEvent::Command(command) => {
                 match command.as_str() {
-                    "panes-islands" => self.set_chrome(tiling::Chrome::Islands),
-                    "panes-flat" => self.set_chrome(tiling::Chrome::Flat),
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "focus-mode" => self.command(tiling::Tiling::toggle_focus_mode),
                     "split-right" => self.arrange(|t| t.split_focused(Axis::Horizontal)),
@@ -821,14 +729,6 @@ impl Plugin for Layouts {
                 self.publish_command_states();
                 return;
             }
-            UiEvent::Action(a)
-                if let Some(chrome) =
-                    a.strip_prefix("pane-style:").and_then(tiling::Chrome::parse) =>
-            {
-                self.set_chrome(chrome);
-                self.publish_command_states();
-                return;
-            }
             UiEvent::Timer(token) if token == MODIFIERS_TIMER => {
                 self.numbered = host::held_modifiers() == ["ctrl"];
                 return;
@@ -862,36 +762,6 @@ impl Plugin for Layouts {
         self.publish_accent();
         self.publish_command_states();
     }
-}
-
-/// A thumbnail of two panes drawn as `chrome`, for its settings card.
-fn chrome_preview(chrome: tiling::Chrome) -> El {
-    let islands = chrome == tiling::Chrome::Islands;
-    let pane = |w: f32| {
-        div()
-            .w(w)
-            .h_full()
-            .flex_none()
-            .p(4.)
-            .gap(3.)
-            .when(islands, |d| d.rounded(4.).border_1().border_color("border-strong"))
-            .child(div().w(14.).h(3.).rounded(2.).bg("text-muted"))
-            .child(div().w(10.).h(3.).rounded(2.).bg("text-faint"))
-    };
-    div()
-        .flex_row()
-        .w(64.)
-        .h(40.)
-        .flex_none()
-        .rounded(5.)
-        .overflow_hidden()
-        .border_1()
-        .border_color("border-strong")
-        .bg("app-bg")
-        .when(islands, |d| d.p(3.).gap(3.).child(pane(22.)).child(pane(30.)))
-        .when(!islands, |d| {
-            d.child(pane(24.)).child(div().w(1.).h_full().bg("border-strong")).child(pane(37.))
-        })
 }
 
 export_plugin!(Layouts);

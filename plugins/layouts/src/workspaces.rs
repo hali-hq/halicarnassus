@@ -26,7 +26,7 @@ use hal_sdk::{
 
 use crate::{
     TITLEBAR_H, TRAFFIC_LIGHTS_W,
-    tiling::{Chrome, GHOST_INPUT, How, Landed, Tiling},
+    tiling::{GHOST_INPUT, How, Landed, Tiling},
 };
 
 /// Ids each workspace's tree has to itself: workspace `n`'s are
@@ -833,9 +833,9 @@ impl Workspaces {
             .min_by_key(|s| rank(s.kind))
     }
 
-    /// The tab bar, in the title bar beside the traffic lights. Over
-    /// islands it has no line under it: the gap sets the panes apart.
-    pub fn render_bar(&self, chrome: Chrome) -> El {
+    /// The tab bar, in the title bar beside the traffic lights. It has no
+    /// line under it: the gap above the panes sets them apart.
+    pub fn render_bar(&self) -> El {
         let catalog = host::catalog();
         let projects = host::projects();
         let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
@@ -851,7 +851,6 @@ impl Workspaces {
             .pl(TRAFFIC_LIGHTS_W)
             .pr(8.)
             .bg("sidebar-bg")
-            .when(chrome == Chrome::Flat, |d| d.border_b(1.).border_color("border"))
             .window_drag()
             .child(tabs)
             .child(

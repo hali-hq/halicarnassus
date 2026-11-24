@@ -46,6 +46,9 @@ meanwhile. Its findings are leads. Confirm each against the code and the notes i
 - **[project.md](project.md):** how Halicarnassus does things: GPUI and the main thread, the
   plugin runtime and contract, persisted state, processes, logging, comments. Always read it;
   it's what a generic Rust reviewer would get wrong here.
+- **[gpui-performance.md](gpui-performance.md):** what a frame costs and what makes GPUI
+  redraw. Read it when the change touches rendering, `notify`/`refresh`, animations, timers,
+  the render epoch, host-event broadcasts or view caching, in the host or in a plugin.
 - **`unsafe`, FFI, `unsafe impl Send/Sync`, `pre_exec`, raw pointers:** if the change touches
   any of these, also run the `rust-unsafe-audit` skill on those sites.
 
