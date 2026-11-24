@@ -13,6 +13,10 @@
 //! focused terminal so app bindings like Esc don't steal them, while ⌘
 //! shortcuts (⌘K and friends) and unbound combinations pass through to the
 //! app. Plain typing arrives through the input handler, so IME works.
+//!
+//! What `hal` input types, pastes, clicks or scrolls into a terminal never
+//! reaches its process: `processes::write_native` refuses it, so `hal keys`
+//! can't run commands a thread's Bash rules don't allow.
 
 mod colors;
 mod element;
@@ -266,7 +270,8 @@ impl TerminalView {
         }
         if respond {
             if !reply.is_empty() {
-                let _ = processes::write_native(&self.plugin, &self.id, &reply, cx);
+                // A program that quit or closed its input wants no answer.
+                processes::answer_native(&self.plugin, &self.id, &reply, cx).ok();
             }
             if let Some(text) = self.state.clipboard.take() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));

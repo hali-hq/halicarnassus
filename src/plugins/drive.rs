@@ -16,6 +16,12 @@
 //!   `hal click` can't put a thread in full access, nor `hal input` and
 //!   `{enter}` send a message as the user. Nor can `hal keys` record a
 //!   shortcut in Settings (`keys::captured`), which it saves from a timer.
+//! - Nothing it sets off writes to a process (`processes::write_native`,
+//!   `processes::write`): typed into a terminal, `touch x{enter}` would run
+//!   a command the thread's Bash rules may not allow. Keys, pastes, mouse
+//!   reports and scrolls a terminal would send its program are refused, and
+//!   the command fails with why ([`input`]). Agent providers still write to
+//!   their CLIs (interrupting a turn with `{escape}`).
 //!
 //! What it doesn't cover:
 //!
@@ -26,7 +32,10 @@
 //!   their usual rights, built-ins' too (`hal call hal.import import …`
 //!   creates threads with "threads", but sends them nothing).
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Focusable as _, WindowHandle};
 
@@ -43,6 +52,9 @@ const LABEL_MAX: usize = 70;
 thread_local! {
     /// Set while a `hal` input command runs ([`update`]).
     static SYNTHETIC: Cell<bool> = const { Cell::new(false) };
+    /// The first refusal ([`refused`]) of what the `hal` input command
+    /// being handled set off, for [`input`] to answer with.
+    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Whether what's being handled now comes from `hal` input rather than the
@@ -58,6 +70,35 @@ pub fn refusal(doing: &str) -> String {
     format!(
         "Input from `hal` can't make the app's own plugins {doing}: only the user can, in the window."
     )
+}
+
+/// Note that `err` refused something `hal` input set off where the error
+/// can't reach `hal` (a keystroke's handler returns nothing), so [`input`]
+/// fails the command with it. Logged for `plugin`, once per command (a
+/// refused `hal keys` is a refusal per key). Returns `err`.
+pub fn refused(plugin: &str, err: String) -> String {
+    REFUSED.with_borrow_mut(|first| {
+        if first.is_none() {
+            plugin_log!(plugin, "[plugin {plugin}] {err}");
+            *first = Some(err.clone());
+        }
+    });
+    err
+}
+
+/// [`update`] for a command that answers `hal`: it fails if anything it
+/// set off was [`refused`], even where `f` itself got on fine (`hal keys`
+/// sends its keystrokes whether or not a terminal takes them).
+pub fn input(
+    cx: &AsyncApp,
+    f: impl FnOnce(&mut App) -> Result<String, String>,
+) -> Result<String, String> {
+    REFUSED.take();
+    let reply = update(cx, f);
+    match (REFUSED.take(), reply) {
+        (None, reply) => reply,
+        (Some(err), Ok(done) | Err(done)) => Err(format!("{done}\n{err}")),
+    }
 }
 
 /// Run one `hal` input command, `f`, in an app update of its own with
@@ -603,6 +644,51 @@ mod tests {
         });
         assert_eq!(deferred.get(), Some(false));
         assert_eq!(emitted.get(), Some(false));
+    }
+
+    /// What a `hal` command sets off and gets refused fails the command,
+    /// once, and doesn't linger into the next.
+    #[test]
+    fn input_fails_with_what_it_set_off_and_had_refused() {
+        let app = gpui::TestAppContext::single();
+        let cx = app.to_async();
+        let reply = input(&cx, |cx| {
+            cx.defer(|_| {
+                refused("p", "first".into());
+                refused("p", "second".into());
+            });
+            Ok("Sent 2 keystrokes.".into())
+        });
+        assert_eq!(reply, Err("Sent 2 keystrokes.\nfirst".into()));
+        assert_eq!(input(&cx, |_| Ok("Clicked.".into())), Ok("Clicked.".into()));
+    }
+
+    /// `hal keys` into a terminal: the keystroke handler's write to its
+    /// process is refused before it reaches the process, and the command
+    /// says so. The user's own typing (not synthetic) goes on to the
+    /// registry, which here has no such process.
+    #[test]
+    fn terminal_writes_refused_while_driven() {
+        if std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1") {
+            return;
+        }
+        let app = gpui::TestAppContext::single();
+        let cx = app.to_async();
+        let mut written = None;
+        let reply = input(&cx, |cx| {
+            written = Some(crate::processes::write_native("p", "nope", b"touch x\r", cx));
+            Ok("Sent 8 keystrokes.".into())
+        });
+        let Some(Err(err)) = written else { panic!("the write went through: {written:?}") };
+        assert!(err.contains("doesn't reach terminals"), "{err}");
+        assert_eq!(reply, Err(format!("Sent 8 keystrokes.\n{err}")));
+        let own = app.update(|cx| crate::processes::write_native("p", "nope", b"ls\r", cx));
+        assert!(own.is_err_and(|e| e.contains("no process")));
+        // A terminal's answer to its program's query isn't input.
+        let answer = app.update(|cx| {
+            as_synthetic(|| crate::processes::answer_native("p", "nope", b"\x1b[1;1R", cx))
+        });
+        assert!(answer.is_err_and(|e| e.contains("no process")));
     }
 
     #[test]

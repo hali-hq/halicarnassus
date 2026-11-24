@@ -472,7 +472,7 @@ async fn run(
         // keys typed next land where the command put the focus.
         (Some("run"), Some(command)) => {
             // As if picked in ⌘K: input, so it counts as `hal`'s (see `drive`).
-            let reply = super::drive::update(cx, |cx| {
+            let reply = super::drive::input(cx, |cx| {
                 let known = cx
                     .global::<PluginRegistry>()
                     .commands_with(cx.global::<UiConfig>())
@@ -494,27 +494,27 @@ async fn run(
             cx.update(|cx| ok(super::drive::describe(plugin.as_deref(), with_text, cx)))
         }
         (Some("click"), Some(action)) => {
-            let reply = super::drive::update(cx, |cx| super::drive::click(action, arg(2), cx));
+            let reply = super::drive::input(cx, |cx| super::drive::click(action, arg(2), cx));
             settled(reply, cx).await
         }
         (Some("keys"), Some(_)) => {
             let spec = rest(1);
-            let reply = super::drive::update(cx, |cx| super::drive::keys(&spec, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::keys(&spec, cx));
             settled(reply, cx).await
         }
         (Some("modifiers"), _) => {
             let spec = rest(1);
-            let reply = super::drive::update(cx, |cx| super::drive::modifiers(&spec, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::modifiers(&spec, cx));
             settled(reply, cx).await
         }
         (Some("input"), Some(plugin)) if arg(2).is_some() => {
             let (id, text) = (arg(2).unwrap_or_default().to_owned(), rest(3));
-            let reply = super::drive::update(cx, |cx| super::drive::set_input(plugin, &id, &text, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::set_input(plugin, &id, &text, cx));
             settled(reply, cx).await
         }
         (Some("focus"), Some(plugin)) if arg(2).is_some() => {
             let id = arg(2).unwrap_or_default().to_owned();
-            let reply = super::drive::update(cx, |cx| super::drive::focus(plugin, &id, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::focus(plugin, &id, cx));
             settled(reply, cx).await
         }
         (Some("mouse"), Some(kind)) => {
@@ -524,7 +524,7 @@ async fn run(
             let (Some(x), Some(y)) = (num(2), num(3)) else { return fail(usage) };
             if kind == "scroll" {
                 let Some(dy) = num(4) else { return fail(usage) };
-                let reply = super::drive::update(cx, |cx| super::drive::scroll(x, y, dy, cx));
+                let reply = super::drive::input(cx, |cx| super::drive::scroll(x, y, dy, cx));
                 return settled(reply, cx).await;
             }
             // Real input arrives over several frames: let each step render, as
@@ -554,7 +554,7 @@ async fn run(
             let right = args.iter().any(|a| a == "--right");
             let mut done = Vec::new();
             for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
-                match super::drive::update(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
+                match super::drive::input(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
                     Ok(line) => done.push(line),
                     Err(err) => return fail(err),
                 }
