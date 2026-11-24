@@ -496,6 +496,9 @@ pub struct Thread {
     /// Token usage changed since plugins last heard (see
     /// [`Thread::take_tokens_changed`]).
     tokens_changed: bool,
+    /// Changes with `tokens` (`token-usage-revision`; see
+    /// [`crate::tokens::next_revision`]).
+    pub tokens_revision: u64,
     /// The message items are being made for now, and the first item id it
     /// could have: its usage points at its first item.
     message_items: (String, u64),
@@ -673,6 +676,7 @@ impl Thread {
             imported: None,
             tokens: TokenLog::default(),
             tokens_changed: false,
+            tokens_revision: crate::tokens::next_revision(),
             message_items: (String::new(), 0),
             turn_usage: None,
             next_item_id: 0,
@@ -2437,7 +2441,7 @@ impl Thread {
                 let end = self.push(ItemKind::TurnEnd { result, turn_cost });
                 if let Some(models) = self.turn_usage.take() {
                     self.tokens.turn(models, self.items[end].id, store::now_unix_ms());
-                    self.tokens_changed = true;
+                    self.tokens_touched();
                 }
                 self.resolve_pending_permissions(false);
                 let succeeded = !result_failed;
@@ -2621,9 +2625,16 @@ impl Thread {
             })
             .flatten();
         if self.tokens.request(usage, message_id, item, store::now_unix_ms()) {
-            self.tokens_changed = true;
-            self.persist_dirty = true;
+            self.tokens_touched();
         }
+    }
+
+    /// Its token log changed: save it, give it a new revision and tell
+    /// plugins.
+    fn tokens_touched(&mut self) {
+        self.tokens_changed = true;
+        self.tokens_revision = crate::tokens::next_revision();
+        self.persist_dirty = true;
     }
 
     /// Whether its token usage changed since the last call.
@@ -3382,9 +3393,11 @@ mod tests {
         let thread = app.update(|cx| {
             let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
             thread.update(cx, |t, cx| {
+                let revision = t.tokens_revision;
                 for event in events {
                     t.handle_event(0, event, cx);
                 }
+                assert_ne!(t.tokens_revision, revision);
                 assert!(t.take_tokens_changed());
                 assert!(!t.take_tokens_changed());
             });

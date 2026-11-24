@@ -2,9 +2,24 @@
 //! `token-usage` host call (the Usage pane). Kept with the thread and saved
 //! with it: compactly, as a long thread makes thousands of requests.
 
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::agent::protocol::{ModelUsage, RequestUsage, TokenCounts};
+
+/// A new value for a thread's `token-usage-revision`: never one handed out
+/// before, by this process or (going by the clock) an earlier one, so a
+/// plugin that kept one across a restart or a thread being replaced still
+/// sees a change.
+pub fn next_revision() -> u64 {
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| AtomicU64::new(crate::store::now_unix_ms().max(1)))
+        .fetch_add(1, Ordering::Relaxed)
+}
 
 /// How far back a request's later figures look for it: Claude Code repeats
 /// a message right after itself, a subagent's between the parent's.
