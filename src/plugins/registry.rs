@@ -1494,6 +1494,7 @@ fn rerenders(effect: &Effect) -> bool {
             | Effect::OpenUrl(_)
             | Effect::SetTimer(..)
             | Effect::Screenshot(..)
+            | Effect::Watch(..)
             // The menu bar isn't in the window; `host-changes` draws views
             // again itself when the answer is new.
             | Effect::SetMenus(_)
@@ -1529,6 +1530,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     for effect in effects {
         match effect {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
+            Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),
             // A plugin goes to a thread when the user does (a sidebar row, a
             // pane's header, opening it): they see how it ended.
             Effect::SelectThread(id) => state.update(cx, |s, cx| {
@@ -1815,10 +1817,13 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     if enabled {
                         c.disabled.remove(&id);
                     } else {
-                        c.disabled.insert(id);
+                        c.disabled.insert(id.clone());
                     }
                 });
                 plugins_changed(cx);
+                if enabled {
+                    super::fs::plugin_enabled(&id, cx);
+                }
             }
             Effect::SetPluginLiveReload(id, on) => {
                 config::update(cx, |c| {

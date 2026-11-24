@@ -224,6 +224,8 @@ pub enum Effect {
     SetWorkspaceContext(Option<super::screen::WorkspaceContext>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
+    /// `watch`: start (true) or stop following changes at a path.
+    Watch(PathBuf, bool),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
     /// named after its title, the one `text` (its first message) gets.
     MoveToWorktree {

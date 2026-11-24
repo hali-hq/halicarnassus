@@ -16,11 +16,12 @@
 //! with an empty query: files that aren't ignored, up to 30,000), which also
 //! serves the filter.
 //!
-//! The host re-indexes a project when someone asks and the index is older
-//! than 15 s. While a pane is on screen it asks every few seconds: a timer
-//! re-renders it, and `render` fetches when the last fetch is stale. Once no
-//! pane is on screen nothing renders, so nothing re-arms the timer and the
-//! polling stops by itself.
+//! Nothing polls. The host keeps a project's index up to date from file
+//! events and says `files-changed` with the folder when files in it change
+//! or its repository's state moves (a commit, a checkout, staging); panes on
+//! that folder then fetch the list again and ask git for their marks. Only
+//! while the host is still indexing a folder does a pane ask again every
+//! [`INDEXING_TICK_MS`], until the files come or the host says it's done.
 //!
 //! Clicking a file opens it in the viewer (`hal.viewer`, which shows every
 //! `file:` reference): in one pane beside the tree that follows the clicks,
@@ -54,7 +55,7 @@ mod git;
 mod pane;
 
 use git::Mark;
-use pane::{Pane, Saved, Shared, pane_key, pane_of_id, panel_shown, thread_of_view, tick_ms};
+use pane::{Pane, Saved, Shared, pane_key, pane_of_id, panel_shown, thread_of_view};
 
 const ID: &str = "hal.files";
 /// The panel, as a reference.
@@ -70,15 +71,10 @@ const LAYOUTS: &str = "hal.layouts";
 /// The most files the host indexes per project.
 const MAX_FILES: u32 = 30_000;
 const MAX_MATCHES: u32 = 300;
-/// Fetch the file list again once it's this old (seconds).
-const REFRESH_SECS: u64 = 3;
-const TICK_MS: u32 = 2_000;
-/// While the project is still being indexed.
-const FAST_TICK_MS: u32 = 250;
+/// While the host is still indexing the folder shown, ask again this often.
+const INDEXING_TICK_MS: u32 = 250;
 /// A pane drawn before the host listed its view: draw again this soon.
 const RETRY_MS: u32 = 50;
-/// Ask git what the branch changed again once the marks are this old (seconds).
-const MARKS_SECS: u64 = 5;
 /// Forget a pane not drawn for this long (seconds): it was closed.
 const FORGET_SECS: u64 = 30 * 24 * 3600;
 /// Note that a pane was drawn at most this often (seconds), to save rarely.
@@ -159,9 +155,8 @@ struct Files {
     on_disk: Option<String>,
     /// Focus the filter of the next pane drawn (⌘⇧E opened one).
     focus_filter: bool,
-    /// Token of the pending refresh timer, if one is armed, and whether it's
-    /// the fast one.
-    timer: Option<(String, bool)>,
+    /// Token of the pending indexing timer, if one is armed.
+    timer: Option<String>,
     timer_seq: u64,
     /// A retry timer is armed (see `RETRY_MS`).
     retry: bool,
@@ -256,9 +251,8 @@ impl Plugin for Files {
             host::focus_input(&pane.filter_id());
         }
         let el = pane.tree_column(sh, host::focused_view() == Some(view.id));
-        let poll = pane.has_root().then(|| pane.indexing());
-        if let Some(indexing) = poll {
-            self.arm_timer(indexing);
+        if pane.has_root() && pane.indexing() {
+            self.arm_timer();
         }
         self.flush();
         el
@@ -278,9 +272,18 @@ impl Plugin for Files {
             // Claude just finished changing things: look again soon.
             HostEvent::TurnFinished(_) => {
                 for pane in self.panes.values_mut() {
-                    pane.fetched_at = 0;
+                    pane.stale = true;
                     pane.relist = true;
-                    pane.marked_at = 0;
+                    pane.marks_stale = true;
+                }
+            }
+            // Files changed in a folder a pane shows, or its repository's
+            // state moved: the list and the marks may be out of date.
+            HostEvent::FilesChanged(root) => {
+                for pane in self.panes.values_mut().filter(|p| p.shows(&root)) {
+                    pane.stale = true;
+                    pane.indexed = true;
+                    pane.marks_stale = true;
                 }
             }
             // Maybe the user answered the "read files" or "run programs"
@@ -289,9 +292,9 @@ impl Plugin for Files {
                 self.sh.waiting = false;
                 self.sh.git_blocked = false;
                 for pane in self.panes.values_mut() {
-                    pane.fetched_at = 0;
+                    pane.stale = true;
                     pane.relist = true;
-                    pane.marked_at = 0;
+                    pane.marks_stale = true;
                     pane.worktrees_stale = true;
                 }
             }
@@ -429,7 +432,7 @@ impl Files {
             }
             UiEvent::Action(a) | UiEvent::Command(a) => self.act(from, &a),
             UiEvent::Timer(token) => {
-                if self.timer.as_ref().is_some_and(|(t, _)| *t == token) {
+                if self.timer.as_ref().is_some_and(|t| *t == token) {
                     // Handling it re-renders the panes, which fetch and re-arm.
                     self.timer = None;
                 } else if token.starts_with("retry:") {
@@ -479,7 +482,7 @@ impl Files {
                 host::kv_set(SHOW_IGNORED_KEY, self.sh.show_ignored.then_some("on"));
                 for pane in self.panes.values_mut() {
                     pane.relist = true;
-                    pane.fetched_at = 0;
+                    pane.stale = true;
                 }
             }
             "open-project" => host::open_folder(),
@@ -510,17 +513,15 @@ impl Files {
         self.sh.tree_keys = Some(tree);
     }
 
-    /// Re-render in a while to poll; soon if a pane is still indexing. A
-    /// slow timer already armed is replaced by a fast one (its token then
-    /// counts for nothing).
-    fn arm_timer(&mut self, indexing: bool) {
-        if self.timer.as_ref().is_some_and(|(_, fast)| *fast || !indexing) {
+    /// Render again soon: a pane is waiting for the host to index its folder.
+    fn arm_timer(&mut self) {
+        if self.timer.is_some() {
             return;
         }
         self.timer_seq += 1;
         let token = format!("refresh:{}", self.timer_seq);
-        host::set_timer(tick_ms(indexing), &token);
-        self.timer = Some((token, indexing));
+        host::set_timer(INDEXING_TICK_MS, &token);
+        self.timer = Some(token);
     }
 
     fn retry_soon(&mut self) {

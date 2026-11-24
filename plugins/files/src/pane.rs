@@ -20,9 +20,9 @@ use hal_sdk::{
 
 use crate::git::{self, Mark, Worktree};
 use crate::{
-    CHANGES, Dir, FAST_TICK_MS, Job, LAYOUTS, MARKS_SECS, MAX_FILES, MAX_MATCHES, PANEL,
-    REFRESH_SECS, ROW_H, Row, TICK_MS, TREE_KEYS, empty_state, file_url, fingerprint, flatten,
-    folder_gone, gone_state, list_dir, menu_box, menu_heading, menu_item, menu_separator,
+    CHANGES, Dir, Job, LAYOUTS, MAX_FILES, MAX_MATCHES, PANEL, ROW_H, Row, TREE_KEYS, empty_state,
+    file_url, fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box, menu_heading,
+    menu_item, menu_separator,
 };
 
 /// Prefixes of a pane's filter field and list ids: the host keys inputs and
@@ -236,10 +236,15 @@ pub struct Pane {
     /// Keys of the rows on screen (see `render_item`).
     rows: Vec<String>,
     pub rows_dirty: bool,
-    pub fetched_at: u64,
+    /// Fetch the file list again at the next render (the host said files
+    /// changed, or something else might have).
+    pub stale: bool,
     /// Fetches since the root changed (the first ones may come back empty
     /// while the host indexes).
     fetches: u32,
+    /// The host said the folder is indexed (`files-changed`): an empty list
+    /// means an empty folder.
+    pub indexed: bool,
     matches: Vec<String>,
     /// The row whose context menu is open.
     menu: Option<String>,
@@ -251,8 +256,8 @@ pub struct Pane {
     /// What the shown folder's branch changed: relative path → mark, folders
     /// holding changes included. Empty on the main checkout's branch.
     marks: BTreeMap<String, Mark>,
-    /// When the marks were last asked for (0: ask now).
-    pub marked_at: u64,
+    /// Ask git for the marks again at the next render.
+    pub marks_stale: bool,
     /// The worktree list is out of date: ask for it at the next render.
     pub worktrees_stale: bool,
     /// The folder shown doesn't exist anymore.
@@ -277,7 +282,14 @@ impl Pane {
 
     /// A pane whose state was saved before.
     pub fn restored(key: String, saved: Saved) -> Pane {
-        Pane { key, saved, worktrees_stale: true, rows_dirty: true, ..Pane::default() }
+        Pane {
+            key,
+            saved,
+            worktrees_stale: true,
+            marks_stale: true,
+            rows_dirty: true,
+            ..Pane::default()
+        }
     }
 
     pub fn filter_id(&self) -> String {
@@ -292,9 +304,15 @@ impl Pane {
         self.root.is_some()
     }
 
-    /// Still waiting for the host to index the folder: poll faster.
+    /// Whether it shows `folder` (as the host names it in `files-changed`:
+    /// the folder passed to `search_files`).
+    pub fn shows(&self, folder: &str) -> bool {
+        self.root.as_deref() == Some(folder)
+    }
+
+    /// Still waiting for the host to index the folder: ask again soon.
     pub fn indexing(&self) -> bool {
-        self.files.is_empty() && self.fetches < 40
+        self.files.is_empty() && !self.indexed && self.fetches < 40
     }
 
     pub fn save_view(&mut self) {
@@ -357,7 +375,7 @@ impl Pane {
         self.projects_menu = false;
         self.gone = false;
         self.relist = true;
-        self.fetched_at = 0;
+        self.stale = true;
     }
 
     /// Follow whichever thread you're in.
@@ -388,9 +406,10 @@ impl Pane {
             self.listed = false;
             self.matches.clear();
             self.fetches = 0;
+            self.indexed = false;
             self.menu = None;
             self.marks.clear();
-            self.marked_at = 0;
+            self.marks_stale = true;
             self.worktrees_stale = true;
             self.gone = false;
             // A selection restored after a reload belongs to this root.
@@ -403,8 +422,9 @@ impl Pane {
         if self.root.is_none() || self.gone {
             return;
         }
-        // An empty list usually means the host is still indexing: ask every tick.
-        if self.files.is_empty() || host::now().saturating_sub(self.fetched_at) >= REFRESH_SECS {
+        // An empty list usually means the host is still indexing: ask until
+        // it says it's done.
+        if self.stale || self.indexing() {
             self.fetch(sh);
         }
         if self.gone {
@@ -413,7 +433,7 @@ impl Pane {
         if std::mem::take(&mut self.worktrees_stale) {
             self.run_git(sh, Job::Worktrees);
         }
-        if host::now().saturating_sub(self.marked_at) >= MARKS_SECS {
+        if self.marks_stale {
             self.run_git(sh, Job::Marks);
         }
     }
@@ -426,7 +446,7 @@ impl Pane {
             return;
         }
         if job == Job::Marks {
-            self.marked_at = host::now();
+            self.marks_stale = false;
         }
         sh.job_seq += 1;
         let id = format!("git-{}", sh.job_seq);
@@ -439,7 +459,8 @@ impl Pane {
                 sh.jobs.insert(id, (job, self.key.clone(), root));
             }
             // Waiting for the user (asked again on `plugins-changed`), or
-            // declined; anything else is tried again later.
+            // declined; anything else (git missing) is tried again at the
+            // next `files-changed`, turn or Refresh, not on every render.
             Err(_) => {
                 sh.git_blocked = !matches!(host::capability("process"), CapabilityState::Allowed);
             }
@@ -453,7 +474,7 @@ impl Pane {
         // An answer about a folder no longer shown.
         if self.root.as_deref() != Some(root) {
             if job == Job::Marks {
-                self.marked_at = 0;
+                self.marks_stale = true;
             }
             return;
         }
@@ -490,7 +511,7 @@ impl Pane {
 
     fn fetch(&mut self, sh: &mut Shared) {
         let Some(root) = self.root.clone() else { return };
-        self.fetched_at = host::now();
+        self.stale = false;
         self.fetches = self.fetches.saturating_add(1);
         // The index keeps listing a folder for a while after it's removed (a
         // worktree cleaned up after merging), so look for it, unless the
@@ -563,7 +584,7 @@ impl Pane {
     pub fn refresh(&mut self, sh: &mut Shared) {
         self.gone = false;
         self.relist = true;
-        self.marked_at = 0;
+        self.marks_stale = true;
         self.worktrees_stale = true;
         self.fetch(sh);
     }
@@ -1237,11 +1258,6 @@ impl Pane {
         }
         true
     }
-}
-
-/// How long to wait before re-rendering to poll again.
-pub fn tick_ms(indexing: bool) -> u32 {
-    if indexing { FAST_TICK_MS } else { TICK_MS }
 }
 
 /// Whether the plain Files panel is open somewhere.
