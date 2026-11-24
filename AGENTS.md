@@ -65,7 +65,7 @@ How to use it:
   if you stop partway.
 - **Finished** (merged or committed to `main`): mark it done with a closing comment saying what
   changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
-  it up in today's history file.
+  it up in today's history file. Then push `main` (see "Merge and install", step 4).
 - Looking for something to do? Take the highest-priority unclaimed `todo` issue.
 
 ## History: `docs/history/`
@@ -155,7 +155,11 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    until the session leaves. That's not a sandbox. Call `ExitWorktree` with `keep` (load it
    with ToolSearch) and the session moves back to the main checkout, with the branch and
    worktree kept, then merge from there.
-4. Close out the docs: mark the issue done and log it in today's history file.
+4. Close out the docs: mark the issue done and log it in today's history file. Commit that,
+   then push: `git push origin main`. Every commit that lands on `main` (merges, docs,
+   plugin-only work committed there directly) is pushed right away; there's no reason to hold
+   it back. If the push is rejected because `origin` moved, `git pull --rebase` isn't safe on
+   merge commits: `git fetch` and `git merge origin/main`, then push.
 5. Run `scripts/install.sh`. If only plugins changed, it publishes the built-ins with
    unpublished changes (`hal build`, which hot-swaps them) and stops: no restart. If the
    host changed (`hal whoami`'s `host:` line says "behind"), it builds the bundle and puts it
@@ -167,4 +171,5 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    app keeps building plugins from the tree it came from.
 6. Stop the test instances you started, remove the worktree and delete the merged branch.
 
-"Merge" on its own means steps 1–4 and 6. Skip the install only when the user says so.
+"Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
+user says so.
