@@ -44,6 +44,7 @@ pub mod registry;
 pub mod root;
 pub mod runtime;
 pub mod screen;
+pub mod scrolls;
 pub mod session_store;
 pub mod skill;
 mod slider;

@@ -28,7 +28,7 @@ fn any_window(cx: &App) -> Option<AnyWindowHandle> {
 
 /// Every mounted plugin view, depth first: the layout, the panels in its
 /// slots (and theirs), then the modal.
-fn all_views(cx: &mut App) -> Vec<Entity<PluginView>> {
+pub(crate) fn all_views(cx: &App) -> Vec<Entity<PluginView>> {
     let Some(window) = root_window(cx) else {
         return Vec::new();
     };
@@ -424,6 +424,27 @@ pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, 
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
     Ok(format!("{kind} at {x},{y}"))
+}
+
+/// Send the window a real scroll at (`x`, `y`) in window points: `dy` points
+/// of a trackpad's precise scroll (positive moves the content down, so the
+/// view goes up, as when the fingers move down).
+pub fn scroll(x: f32, y: f32, dy: f32, cx: &mut App) -> Result<String, String> {
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+    let window = any_window(cx).ok_or("There's no window to send it to.")?;
+    let event = PlatformInput::Scroll(ScrollEvent {
+        position: point(px(x), px(y)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers: window.update(cx, |_, window, _| window.modifiers()).unwrap_or_default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .map_err(|e| format!("The window is gone: {e}"))?;
+    Ok(format!("scroll {dy} at {x},{y}"))
 }
 
 pub fn settle(cx: &mut App) {

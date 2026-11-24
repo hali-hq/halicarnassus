@@ -278,6 +278,7 @@ hal: drive the running Halicarnassus app.
                                     keys `hal modifiers` holds are held for it too
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
+  hal mouse scroll <x> <y> <dy>     scroll what's at x,y by dy points (positive: up, toward the start)
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
@@ -519,8 +520,14 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
         }
         (Some("mouse"), Some(kind)) => {
             let num = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
-            let usage = "Usage: hal mouse click|down|up|move <x> <y>, or hal mouse drag <x1> <y1> <x2> <y2>";
+            let usage = "Usage: hal mouse click|down|up|move <x> <y>, hal mouse drag <x1> <y1> <x2> <y2>, \
+                         or hal mouse scroll <x> <y> <dy>";
             let (Some(x), Some(y)) = (num(2), num(3)) else { return fail(usage) };
+            if kind == "scroll" {
+                let Some(dy) = num(4) else { return fail(usage) };
+                let reply = cx.update(|cx| super::drive::scroll(x, y, dy, cx));
+                return settled(reply, cx).await;
+            }
             // Real input arrives over several frames: let each step render, as
             // the app would between a press and a release.
             let mut steps: Vec<(&str, f32, f32, bool)> = Vec::new();

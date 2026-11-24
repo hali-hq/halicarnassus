@@ -90,6 +90,10 @@ pub struct Handoff {
     /// The app's and plugins' logs. Older builds didn't hand them over.
     #[serde(default)]
     log: crate::log::LogHandoff,
+    /// Lists and boxes scrolled away from where they start. Older builds
+    /// didn't hand them over.
+    #[serde(default)]
+    scrolls: Vec<plugins::scrolls::ScrollHandoff>,
     /// The picture covering the window, to take away once the new one draws.
     /// Older builds didn't put one up.
     #[serde(default)]
@@ -284,17 +288,19 @@ pub fn take_processes() -> Vec<processes::ProcHandoff> {
 
 /// Plugins' `save_state` and session store; call before plugins load.
 pub fn restore_plugin_state() {
-    if let Some((states, store, inputs, focus)) = take(|h| {
+    if let Some((states, store, inputs, scrolls, focus)) = take(|h| {
         (
             std::mem::take(&mut h.plugin_states),
             std::mem::take(&mut h.session_store),
             std::mem::take(&mut h.inputs),
+            std::mem::take(&mut h.scrolls),
             h.focus.take(),
         )
     }) {
         plugins::manager::set_handed_over_state(states);
         plugins::session_store::import(store);
         plugins::inputs::import(inputs);
+        plugins::scrolls::import(scrolls);
         if let Some(focus) = focus {
             plugins::screen::import_focus(focus);
         }
@@ -465,6 +471,7 @@ fn hand_over_and_exec(
         window,
         exec_at_ms: now_ms(),
         log: crate::log::export(),
+        scrolls: plugins::scrolls::export(cx),
         curtain,
     };
     let path = dir.join("handoff.json");
