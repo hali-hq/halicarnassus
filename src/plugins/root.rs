@@ -628,7 +628,8 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
             "Write the app's log to disk?".to_owned(),
             format!(
                 "`hal log --disk` asks to save what the app and its plugins log to {} for the next {}. It \
-                 stops by itself after that, and keeps the file under about 40 MB.",
+                 stops by itself after that, and keeps the file under about 40 MB. The file stays \
+                 there, readable only by you, until you delete it.",
                 crate::log::disk_path().display(),
                 duration_words(*minutes)
             ),

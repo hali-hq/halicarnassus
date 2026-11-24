@@ -1229,7 +1229,8 @@ impl Host for HostState {
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.
-        if !crate::processes::grants::active_is_trusted_builtin(&self.plugin_id, self.app()) {
+        // Decided by where this instance came from, not by its id.
+        if !self.is_trusted_builtin() {
             return Err("Only built-in plugins can turn writing the log to disk on or off.".into());
         }
         crate::log::set_disk(minutes.min(crate::log::MAX_DISK_MINUTES));
