@@ -2323,7 +2323,11 @@ impl Conversation {
                         .tooltip("Waiting for you"),
                 )
             })
-            .when(running && !info.needs_input, |d| d.child(spinner()));
+            .when(running && !info.needs_input, |d| d.child(spinner()))
+            // Idle, with work still going in the background: still working.
+            .when(!running && !info.needs_input && in_background(&info.id), |d| {
+                d.child(div().flex_none().tooltip("Working in the background").child(spinner()))
+            });
         // No room for the drawer's button: it's a right-click away, and
         // hangs from the end of the row.
         if tiny {
@@ -2750,6 +2754,12 @@ fn place_line(thread: &str, width: f32) -> El {
                 }),
         ),
     )
+}
+
+/// Whether `thread` has work running in the background (commands,
+/// monitors, subagents).
+fn in_background(thread: &str) -> bool {
+    host::thread_tasks(thread).iter().any(|t| t.background && t.status == "running")
 }
 
 fn project_name(cwd: &str) -> String {

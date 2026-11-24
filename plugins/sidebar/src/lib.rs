@@ -901,6 +901,8 @@ impl Sidebar {
                 .filter(|t| t.background && t.status == "running")
                 .count()
         };
+        // A turn ended that you haven't looked at yet.
+        let unseen = !running && background == 0 && host::thread_finished_unseen(&thread.id);
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         // The plugin that started it, if one did: named quietly after the title.
         let started_by = match &thread.parent {
@@ -1016,19 +1018,17 @@ impl Sidebar {
             } else if running {
                 spinner()
             } else if background > 0 && !hovered {
+                // Still at work, as far as you're concerned: the turn's
+                // spinner, not a quiet mark.
                 div()
-                    .flex_row()
-                    .items_center()
-                    .gap(2.)
-                    .text_xs()
-                    .text_color("accent")
                     .tooltip(if background == 1 {
-                        "1 task running in the background".to_owned()
+                        "Working: 1 task running in the background".to_owned()
                     } else {
-                        format!("{background} tasks running in the background")
+                        format!("Working: {background} tasks running in the background")
                     })
-                    .child(icon("terminal").size(12.))
-                    .when(background > 1, |d| d.child(background.to_string()))
+                    .child(spinner())
+            } else if unseen && !hovered {
+                div().size(7.).rounded_full().bg("success").tooltip("Finished")
             } else if hovered {
                 div()
                     .flex_row()

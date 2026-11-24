@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795530902,
+  "description": "Phase 3 of T-o2y4. `Root::render` runs on every frame the window draws (it's the window's root view): focus checks (`return_keyboard`, `keep_keyboard`), the modifier hint, glass, `RootKey::now` (which allocates the layout name and the problems list), the screen walk after the frame. Profile what it costs per frame once phase 2 is in, and cache or skip what doesn't need to run every frame.",
+  "id": "T-gz1o",
+  "labels": [
+    "performance"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "Check what the root view's per-frame work costs",
+  "updated": 1795530902
+}

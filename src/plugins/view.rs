@@ -15,8 +15,8 @@ use gpui::{
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, WeakEntity, Window, anchored, canvas, deferred, div, img, list, point,
-    prelude::FluentBuilder, px, relative,
+    WeakEntity, Window, anchored, canvas, deferred, div, img, list, point, prelude::FluentBuilder,
+    px, relative,
 };
 
 use super::{
@@ -138,7 +138,9 @@ pub fn set_webview(plugin: &str, id: String, handle: Option<u32>, cx: &mut App) 
         return;
     }
     shown.set(plugin, id, handle);
-    registry::bump_epoch(cx);
+    // Not in the plugin's nodes: its views draw it again even though those
+    // didn't change.
+    cx.refresh_windows();
 }
 
 /// `backdrop-blur` requests: the glass behind a node.
@@ -151,9 +153,9 @@ impl Global for Backdrops {}
 /// `id`. Its views put the glass there when they draw the node.
 pub fn set_backdrop(plugin: &str, id: String, spec: Option<t::BackdropSpec>, cx: &mut App) {
     cx.default_global::<Backdrops>().0.set(plugin, id, spec);
-    // Views draw from cached nodes; a new epoch makes them render again, so
-    // the glass goes on (or comes off) even if the node was drawn already.
-    registry::bump_epoch(cx);
+    // Not in the plugin's nodes: its views draw again even though those
+    // didn't change, so the glass goes on (or comes off).
+    cx.refresh_windows();
 }
 
 thread_local! {
@@ -348,6 +350,9 @@ pub struct PluginView {
     /// Never takes the keyboard or becomes the focused view, even when
     /// pressed (the modifier hint, which goes away on any press).
     pub passive: bool,
+    /// Drawn in a box whose size the layout sets (the window, a pane): the
+    /// views its own slots mount in boxes it sizes can be cached.
+    pub sized: bool,
     view_id: u64,
     /// What it is and where it's mounted, as `screen` lists it: made once,
     /// handed over on every frame.
@@ -399,7 +404,15 @@ pub struct PluginView {
     focus_handle: FocusHandle,
     /// While building: what scrolls the node being built (`scroll-to-node`).
     scroller: Option<Scroller>,
-    _observe: Subscription,
+    /// The focusable widgets (inputs, terminals, file views, sliders) its
+    /// last render drew, in tree order, for `screen`. Kept while the view is
+    /// reused from the frame before without rendering.
+    focusables: Vec<FocusHandle>,
+    /// The popups (overlays with `click-outside`) its last render drew.
+    popups: Vec<screen::Popup>,
+    /// The frame (`screen::frame`) it last rendered in. A view drawn in a
+    /// frame without rendering in it was reused from the frame before.
+    rendered_in: u64,
 }
 
 /// A panel a slot mounted. Its view's record says what the slot asked for
@@ -410,11 +423,57 @@ struct Slot {
     seen: Instant,
 }
 
-/// Text color inherited down the tree (icons don't inherit it on their own).
+/// What a node gets from the nodes around it: the text color (icons don't
+/// inherit it on their own), and whether its box gets its size from them.
 #[derive(Clone, Default)]
 struct Inherited {
     color: Option<Hsla>,
     hover: Option<(SharedString, Hsla)>,
+    /// The box the node is in, as far as its size goes (see [`sized_in`]).
+    around: Around,
+}
+
+/// The box a node is laid out in, as far as whether the node's own size is
+/// set by the layout (rather than by what it holds) goes.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Around {
+    /// Its width and height are set by the layout, not by its content.
+    sized: bool,
+    /// How it lays out its children.
+    flow: Flow,
+    /// It stretches its children across its flow (`items-stretch`, the
+    /// default), so their cross size is its own.
+    stretch: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+enum Flow {
+    /// Not a flex box: children stack, as wide as it is.
+    #[default]
+    Block,
+    Row,
+    Column,
+}
+
+impl Around {
+    /// A box whose size the layout sets, laying out its children by `styles`.
+    fn of(sized: bool, styles: &[t::Style]) -> Self {
+        use t::{Align as A, Style as S};
+        let flow = styles.iter().rev().find_map(|s| match s {
+            S::FlexRow => Some(Flow::Row),
+            S::FlexCol => Some(Flow::Column),
+            _ => None,
+        });
+        let items = styles.iter().rev().find_map(|s| match s {
+            S::Items(a) => Some(*a),
+            _ => None,
+        });
+        Around {
+            sized,
+            flow: flow.unwrap_or_default(),
+            stretch: matches!(items, None | Some(A::Stretch)),
+        }
+    }
 }
 
 /// Where a view is mounted, and for what.
@@ -455,6 +514,7 @@ impl PluginView {
             reference: mount.reference,
             fit_height: false,
             passive: false,
+            sized: false,
             view_id,
             tree: None,
             rendered: None,
@@ -479,7 +539,9 @@ impl PluginView {
             scroller: None,
             selection: Rc::new(RefCell::new(SelectionState::default())),
             focus_handle: cx.focus_handle(),
-            _observe: cx.observe_global::<RenderEpoch>(|_, cx| cx.notify()),
+            focusables: Vec::new(),
+            popups: Vec::new(),
+            rendered_in: 0,
         }
     }
 
@@ -493,8 +555,23 @@ impl PluginView {
     }
 
     /// The view as of now: its record and size.
-    fn drawn(&self) -> screen::DrawnView {
+    pub(super) fn drawn(&self) -> screen::DrawnView {
         screen::DrawnView { record: self.record.clone(), size: self.size }
+    }
+
+    /// The focusable widgets its last render drew, in tree order.
+    pub(super) fn drawn_focusables(&self) -> &[FocusHandle] {
+        &self.focusables
+    }
+
+    /// The popups its last render drew, in drawing order.
+    pub(super) fn drawn_popups(&self) -> &[screen::Popup] {
+        &self.popups
+    }
+
+    /// The frame (`screen::frame`) it last rendered in.
+    pub(super) fn rendered_in(&self) -> u64 {
+        self.rendered_in
     }
 
     /// Layout measured the root at `size`: render again if it changed.
@@ -506,19 +583,22 @@ impl PluginView {
     }
 
     /// Re-render through the plugin if anything changed since last time.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// Whether what the view draws changed: its nodes, its error, or the
+    /// plugin's build.
+    fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
         let generation = registry::generation(&self.plugin, cx);
         if self.rendered == Some((epoch, generation, self.size)) {
-            return;
+            return false;
         }
-        if std::env::var_os("HAL_TRACE_VIEWS").is_some() {
+        if trace_views() {
             eprintln!(
                 "[view] {}/{} render epoch={epoch} gen={generation}",
                 self.plugin, self.surface
             );
         }
-        if self.rendered.is_some_and(|(_, g, _)| g != generation) {
+        let rebuilt = self.rendered.is_some_and(|(_, g, _)| g != generation);
+        if rebuilt {
             // A new build of the plugin: rows may render differently now.
             self.list_generation += 1;
             for entry in self.lists.values_mut() {
@@ -529,19 +609,34 @@ impl PluginView {
         }
         self.rendered = Some((epoch, generation, self.size));
         let info = self.info();
-        match registry::call(&self.plugin, cx, |p, s| p.call_render(s, &info)) {
-            Ok(nodes) => match Tree::new(nodes) {
-                Ok(Some(tree)) => {
-                    self.tree = Some(Rc::new(tree));
-                    self.error = None;
-                }
-                Ok(None) => self.tree = None,
-                Err(why) => {
-                    self.error = Some(format!("render returned nodes that aren't a tree: {why}"))
-                }
-            },
-            Err(err) => self.error = Some(err),
+        let nodes = match registry::call(&self.plugin, cx, |p, s| p.call_render(s, &info)) {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                let same = self.error.as_ref() == Some(&err);
+                self.error = Some(err);
+                return rebuilt || !same;
+            }
+        };
+        // The same nodes draw the same: keep the tree (and what it parsed).
+        let same = self.error.is_none()
+            && self.tree.as_ref().map_or(nodes.is_empty(), |tree| tree.nodes == nodes);
+        if same {
+            return rebuilt;
         }
+        match Tree::new(nodes) {
+            Ok(Some(tree)) => {
+                self.tree = Some(Rc::new(tree));
+                self.error = None;
+            }
+            Ok(None) => {
+                self.tree = None;
+                self.error = None;
+            }
+            Err(why) => {
+                self.error = Some(format!("render returned nodes that aren't a tree: {why}"))
+            }
+        }
+        true
     }
 
     fn fire(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
@@ -670,6 +765,11 @@ impl PluginView {
         }) {
             inherited.color = Some(color);
         }
+        // A slot fills the box it's in: whether that box's size is set by
+        // the layout decides whether the view in it can be cached.
+        let slot_sized = inherited.around.sized && !matches!(node.kind, t::NodeKind::Overlay(_));
+        let sized = sized_in(inherited.around, &node.style);
+        inherited.around = Around::of(sized, &node.style);
 
         match &node.kind {
             t::NodeKind::Icon(name) => return self.build_icon(tree, ix, pos, name, &inherited, cx),
@@ -768,7 +868,7 @@ impl PluginView {
             }
             t::NodeKind::TextInput(spec) => {
                 let input = inputs::get_or_create(&self.plugin, spec, self.drawn(), cx);
-                screen::focusable(self.view_id, input.focus_handle(cx), cx);
+                self.focusables.push(input.focus_handle(cx));
                 let max_h = spec.max_lines.max(1) as f32 * 21. + 4.;
                 el = el.child(
                     div()
@@ -812,14 +912,14 @@ impl PluginView {
                 // `h-auto` on a slot: as tall as what it shows (a panel in a
                 // scrolling column), not filling the box it's in.
                 let fit = node.style.iter().any(|s| matches!(s, t::Style::H(t::Length::Auto)));
-                el = el.child(self.build_slot(spec, fit, cx));
+                el = el.child(self.build_slot(spec, fit, slot_sized || sized, cx));
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
                 if let Some(handle) =
                     crate::ui::file_view::focus_handle(&self.plugin, spec.file, cx)
                 {
-                    screen::focusable(self.view_id, handle, cx);
+                    self.focusables.push(handle);
                 }
             }
             t::NodeKind::Terminal(spec) => {
@@ -827,7 +927,7 @@ impl PluginView {
                 if let Some(handle) =
                     crate::ui::terminal::focus_handle(&self.plugin, &spec.process, cx)
                 {
-                    screen::focusable(self.view_id, handle, cx);
+                    self.focusables.push(handle);
                 }
             }
             t::NodeKind::Split(spec) => {
@@ -1148,7 +1248,7 @@ impl PluginView {
             .entry(slider.prefix.clone())
             .or_insert_with(|| SliderState { focus: cx.focus_handle(), track: Rc::default() });
         let (focus, track) = (state.focus.clone(), state.track.clone());
-        screen::focusable(self.view_id, focus.clone(), cx);
+        self.focusables.push(focus.clone());
         let focused = self.focused_slider.as_deref() == Some(slider.prefix.as_str());
         let dragging = self.slider_drag.as_ref().is_some_and(|drag| drag.prefix == slider.prefix);
         let registry::Slider { prefix, stops, stop } = slider;
@@ -1484,10 +1584,11 @@ impl PluginView {
                 .filter(|h| h.event == t::EventKind::ClickOutside)
                 .map(|h| h.action.clone())
                 .collect();
-            screen::popup(
-                screen::Popup { view: self.view_id, owner: cx.entity().downgrade(), actions },
-                cx,
-            );
+            self.popups.push(screen::Popup {
+                view: self.view_id,
+                owner: cx.entity().downgrade(),
+                actions,
+            });
         }
         let mut inner_inherited = inherited.clone();
         let mut content = self
@@ -1559,7 +1660,16 @@ impl PluginView {
             .into_any_element()
     }
 
-    fn build_slot(&mut self, spec: &t::SlotSpec, fit: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// `sized`: the slot's box gets its size from the layout, so the view
+    /// in it can be cached (GPUI lays a cached view out from its style
+    /// alone, not from what it draws).
+    fn build_slot(
+        &mut self,
+        spec: &t::SlotSpec,
+        fit: bool,
+        sized: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let reference = &spec.show;
         if reference.is_empty() {
             return div().into_any_element();
@@ -1603,11 +1713,20 @@ impl PluginView {
                 view
             }
         };
-        if view.read(cx).fit_height != fit {
-            view.update(cx, |view, _| view.fit_height = fit);
+        if view.read(cx).fit_height != fit || view.read(cx).sized != sized {
+            view.update(cx, |view, _| {
+                view.fit_height = fit;
+                view.sized = sized;
+            });
         }
         self.mounted_slots.push(view.clone());
-        div().w_full().when(!fit, |d| d.h_full()).child(view).into_any_element()
+        if fit {
+            div().w_full().child(view).into_any_element()
+        } else if sized {
+            div().size_full().child(fill(&view)).into_any_element()
+        } else {
+            div().size_full().child(view).into_any_element()
+        }
     }
 
     // ---- Splits & drops ------------------------------------------------------------
@@ -1700,12 +1819,15 @@ impl PluginView {
                 cell = if horizontal { cell.border_l_1() } else { cell.border_t_1() }
                     .border_color(theme::divider());
             }
+            // A cell's size is its share of the split, whatever it holds.
+            let cell_box = Around { sized: true, flow: Flow::Column, stretch: true };
+            let in_cell = Inherited { around: cell_box, ..inherited.clone() };
             el = el.child(cell.child(self.build(
                 tree,
                 child as usize,
                 ix,
                 sel,
-                inherited,
+                &in_cell,
                 window,
                 cx,
             )));
@@ -2225,8 +2347,13 @@ impl Drop for PluginView {
 impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
-        screen::record(self.record.clone(), cx);
-        screen::own_handle(&self.focus_handle, self.drawn(), cx);
+        self.rendered_in = screen::frame(cx);
+        if trace_views() {
+            eprintln!("[view] {}/{} drawn frame={}", self.plugin, self.surface, self.rendered_in);
+        }
+        // List rows, built while laying out, add theirs after this.
+        self.focusables.clear();
+        self.popups.clear();
         self.focused_slider = self
             .sliders
             .iter()
@@ -2249,7 +2376,14 @@ impl Render for PluginView {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
             (None, Some(tree)) => {
                 let mut sel = SelCtx::new(self.selection.clone(), 0);
-                self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
+                // The view's own box fills what it's drawn in, a column.
+                let around = Around {
+                    sized: self.sized && !self.fit_height,
+                    flow: Flow::Column,
+                    stretch: true,
+                };
+                let inherited = Inherited { around, ..Inherited::default() };
+                self.build(&tree, tree.root(), 0, &mut sel, &inherited, window, cx)
             }
             (None, None) => div().into_any_element(),
         };
@@ -2319,6 +2453,98 @@ impl Render for PluginView {
             .child(measure)
             .child(content)
             .children(junctions)
+    }
+}
+
+// ---- Redrawing only what changed ------------------------------------------------------
+
+/// Whether a node with these styles, in the box `around`, gets its width and
+/// height from the layout rather than from what it holds. GPUI lays a cached
+/// view out from its box alone, so only a slot in such a box can be cached;
+/// in a box sized by its content (the composer under a transcript, a pane's
+/// header) it would collapse. Sized:
+/// - a set width and height in px;
+/// - in a sized box: filling it (`size-full`, or other fractions or px);
+/// - in a sized flex box that stretches it across: growing along it (`flex-1`)
+///   with its content not holding it open on that axis (`min-h-0` in a
+///   column, `min-w-0` in a row), as layouts put panes.
+fn sized_in(around: Around, styles: &[t::Style]) -> bool {
+    use t::{Align as A, Length as L, Style as S};
+    let last_w = styles.iter().rev().find_map(|s| match s {
+        S::W(l) => Some(l),
+        _ => None,
+    });
+    let last_h = styles.iter().rev().find_map(|s| match s {
+        S::H(l) => Some(l),
+        _ => None,
+    });
+    let px = |l: Option<&L>| matches!(l, Some(L::Px(_)));
+    let set = |l: Option<&L>| matches!(l, Some(L::Px(_) | L::Fraction(_)));
+    if px(last_w) && px(last_h) {
+        return true;
+    }
+    if !around.sized {
+        return false;
+    }
+    if set(last_w) && set(last_h) {
+        return true;
+    }
+    let zero = |l: &L| matches!(l, L::Px(v) if *v == 0.);
+    let grows = styles.iter().any(|s| matches!(s, S::Grow(n) if *n > 0.));
+    let unheld = |row: bool| {
+        styles.iter().any(|s| match s {
+            S::MinW(l) if row => zero(l),
+            S::MinH(l) if !row => zero(l),
+            _ => false,
+        })
+    };
+    let stretched =
+        around.stretch && styles.iter().all(|s| !matches!(s, S::SelfAlign(a) if *a != A::Stretch));
+    let along = match around.flow {
+        Flow::Row => unheld(true),
+        Flow::Column => unheld(false),
+        Flow::Block => false,
+    };
+    grows && along && stretched
+}
+
+/// `HAL_TRACE_VIEWS=1`: log each plugin render ("render") and each time GPUI
+/// draws a view rather than reusing it ("drawn").
+fn trace_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HAL_TRACE_VIEWS").is_some())
+}
+
+/// `HAL_NO_VIEW_CACHE=1`: draw every view on every frame, as builds before
+/// view caching did, to tell whether a view drawing stale is caching's fault.
+fn no_view_cache() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("HAL_NO_VIEW_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// A view that fills the box it's put in, reused from the frame before
+/// (GPUI doesn't render, lay out or paint it again) unless it was notified
+/// since: see [`redraw_changed`]. Anything a view draws from outside its
+/// nodes must notify it when it changes, or call `cx.refresh_windows()`,
+/// which redraws everything.
+pub fn fill(view: &Entity<PluginView>) -> AnyElement {
+    if no_view_cache() {
+        return view.clone().into_any_element();
+    }
+    view.clone().cached(gpui::StyleRefinement::default().size_full()).into_any_element()
+}
+
+/// Plugins may draw something else now (the render epoch moved): render the
+/// views drawn in the last frame again, and redraw those whose nodes
+/// changed. Run just before a frame, so a burst of changes costs one render
+/// per view, and a frame where nothing changed isn't drawn at all.
+pub fn redraw_changed(cx: &mut App) {
+    for view in screen::drawn_views(cx) {
+        view.update(cx, |view, cx| {
+            if view.refresh(cx) || no_view_cache() {
+                cx.notify();
+            }
+        });
     }
 }
 
@@ -3047,6 +3273,60 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod sizing {
+        use super::super::{Around, Flow, sized_in, t};
+        use t::{Align as A, Length as L, Style as S};
+
+        const COLUMN: Around = Around { sized: true, flow: Flow::Column, stretch: true };
+        const ROW: Around = Around { sized: true, flow: Flow::Row, stretch: true };
+
+        #[test]
+        fn a_pane_growing_in_a_column_is_sized() {
+            // The tiling layout's pane content: `flex-1 min-h-0` in the pane's column.
+            let pane = [S::Grow(1.), S::MinH(L::Px(0.))];
+            assert!(sized_in(COLUMN, &pane));
+            assert!(sized_in(ROW, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+        }
+
+        #[test]
+        fn growing_without_its_axis_unheld_is_not() {
+            // `min-w-0` in a column leaves the height to the content.
+            assert!(!sized_in(COLUMN, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+            assert!(!sized_in(COLUMN, &[S::Grow(1.)]));
+        }
+
+        #[test]
+        fn a_box_that_doesnt_stretch_leaves_the_cross_size_to_the_content() {
+            // A pane header: a row that grows, in a row with `items-start`.
+            let start = Around { stretch: false, ..ROW };
+            assert!(!sized_in(start, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+            let header = [S::Grow(1.), S::MinW(L::Px(0.)), S::SelfAlign(A::Center)];
+            assert!(!sized_in(ROW, &header));
+        }
+
+        #[test]
+        fn nothing_in_a_box_sized_by_its_content_is_sized_but_px() {
+            let loose = Around { sized: false, ..COLUMN };
+            assert!(!sized_in(loose, &[S::Grow(1.), S::MinH(L::Px(0.))]));
+            assert!(!sized_in(loose, &[S::W(L::Fraction(1.)), S::H(L::Fraction(1.))]));
+            assert!(sized_in(loose, &[S::W(L::Px(300.)), S::H(L::Px(200.))]));
+        }
+
+        #[test]
+        fn filling_a_sized_box_is_sized() {
+            assert!(sized_in(COLUMN, &[S::W(L::Fraction(1.)), S::H(L::Fraction(1.))]));
+            // The last width counts: `h-auto` after `size-full` fits the content.
+            let fit = [S::W(L::Fraction(1.)), S::H(L::Fraction(1.)), S::H(L::Auto)];
+            assert!(!sized_in(COLUMN, &fit));
+        }
+
+        #[test]
+        fn a_block_box_sizes_no_grower() {
+            let block = Around { flow: Flow::Block, ..COLUMN };
+            assert!(!sized_in(block, &[S::Grow(1.), S::MinH(L::Px(0.))]));
+        }
+    }
 
     fn keys(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()

@@ -526,6 +526,10 @@ struct Page {
     shown: Option<(Placed, f64)>,
     /// Drawn in the frame being painted, and where.
     drawn: Option<Placed>,
+    /// Where it was drawn in the last frame that showed it. A frame that
+    /// reuses its view's drawing from the frame before (the view didn't
+    /// change, so GPUI didn't paint it again) leaves it there.
+    last: Option<Placed>,
     /// The plugin view that drew it last.
     view: Option<u64>,
     error: Option<String>,
@@ -848,6 +852,7 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         delegate,
         shown: None,
         drawn: None,
+        last: None,
         view: None,
         error: None,
         snapshot: None,
@@ -1143,10 +1148,12 @@ pub enum Cover {
 
 /// After everything else is painted: show the pages drawn this frame where
 /// they were drawn, hide the rest, or hide the ones `cover` covers. A page
-/// under something `obstruct` named is hidden too. Also hands the keyboard
-/// back to GPUI when its focus moved off a page's view, and back to a page
-/// that had it before it was covered once it's uncovered.
-pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
+/// under something `obstruct` named is hidden too. A page of a view in
+/// `reused` (drawn this frame as it was in the frame before, without
+/// painting) stays where it was. Also hands the keyboard back to GPUI when
+/// its focus moved off a page's view, and back to a page that had it before
+/// it was covered once it's uncovered.
+pub fn end_frame(window: &Window, cover: Cover, reused: &[u64], cx: &App) {
     let obstructions = OBSTRUCTIONS.take();
     let Some((container, gpui_view)) = super::backdrop::container(window) else {
         return;
@@ -1159,7 +1166,9 @@ pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
     let height = container.bounds().size.height;
     PAGES.with_borrow_mut(|pages| {
         for (&handle, page) in pages.iter_mut() {
-            let drawn = page.drawn.take();
+            let reused_view = page.view.is_some_and(|view| reused.contains(&view));
+            let drawn = page.drawn.take().or(page.last.filter(|_| reused_view));
+            page.last = drawn;
             let covered = match cover {
                 Cover::None => false,
                 Cover::All => true,

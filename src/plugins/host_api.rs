@@ -160,6 +160,14 @@ impl Host for HostState {
             .collect()
     }
 
+    fn thread_finished_unseen(&mut self, thread: String) -> bool {
+        let cx = self.app();
+        app_state::get(cx)
+            .read(cx)
+            .thread(&thread, cx)
+            .is_some_and(|t| t.read(cx).finished_unseen())
+    }
+
     fn task_report(&mut self, thread: String, task: String) -> Option<String> {
         let cx = self.app();
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;

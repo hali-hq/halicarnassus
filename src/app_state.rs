@@ -174,6 +174,8 @@ struct Revs {
     status: Option<ThreadStatus>,
     /// Prompts waiting, as last told to plugins.
     pending: Vec<Pending>,
+    /// [`Thread::finished_unseen`], as last told to plugins.
+    unseen: bool,
 }
 
 pub struct AppState {
@@ -400,13 +402,13 @@ impl AppState {
 
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
-        let (id, dirty, len, status, pending) = thread.update(cx, |t, _| {
+        let (id, dirty, len, status, pending, unseen) = thread.update(cx, |t, _| {
             let dirty = t.take_dirty();
             // Only a change can add or settle a prompt, but a thread seen for
             // the first time may already be waiting (handed over by a
             // restart in place mid-prompt).
             let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
-            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending)
+            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, t.finished_unseen())
         });
         let entry = self.revs.entry(id.clone()).or_default();
         let first_sync = entry.status.is_none();
@@ -447,16 +449,26 @@ impl AppState {
         let needs_input = !entry.pending.is_empty();
 
         let previous = entry.status.replace(status.clone());
+        let had_unseen = std::mem::replace(&mut entry.unseen, unseen);
         match (&previous, &status) {
             (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
-                events.push(AppEvent::TurnStarted(id.clone()))
+                events.push(AppEvent::TurnStarted(id.clone()));
+                // Working again: what it finished before is behind it.
+                // (Its own notify comes back here and tells plugins.)
+                if unseen {
+                    thread.update(cx, |t, cx| t.set_finished_unseen(false, cx));
+                }
             }
             (Some(ThreadStatus::Running), ThreadStatus::Idle) => {
                 events.push(AppEvent::TurnFinished(id.clone()))
             }
             _ => {}
         }
-        if !first_sync && (previous.as_ref() != Some(&status) || had_input != needs_input) {
+        if !first_sync
+            && (previous.as_ref() != Some(&status)
+                || had_input != needs_input
+                || had_unseen != unseen)
+        {
             events.push(AppEvent::StatusChanged { thread: id.clone(), status, needs_input });
         }
         if items_changed && !first_sync {
@@ -481,6 +493,26 @@ impl AppState {
     pub fn select_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(thread) = self.thread(id, cx) {
             self.activate(thread, cx);
+        }
+    }
+
+    /// The user looked at thread `id` (clicked in it, went to it): clear its
+    /// finished-unseen mark ([`Thread::finished_unseen`]). Only for what the
+    /// user did: focus the app moves itself (restoring it after a restart,
+    /// an input taking the keyboard) isn't looking.
+    pub fn mark_seen(&self, id: &str, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread(id, cx) {
+            thread.update(cx, |t, cx| t.set_finished_unseen(false, cx));
+        }
+    }
+
+    /// A turn of thread `id` ended while the user wasn't in it: mark it
+    /// finished but unseen until they go to it ([`Thread::finished_unseen`]).
+    pub fn mark_unseen(&self, id: &str, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread(id, cx)
+            && !thread.read(cx).is_running()
+        {
+            thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
         }
     }
 

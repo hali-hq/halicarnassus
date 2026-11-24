@@ -153,6 +153,9 @@ pub struct ThreadSnapshot {
     /// Background commands, monitors and subagents its sessions ran.
     #[serde(default)]
     pub tasks: Tasks,
+    /// A turn ended that the user hasn't looked at yet.
+    #[serde(default)]
+    pub finished_unseen: bool,
     pub items: Vec<Item>,
 }
 
@@ -197,6 +200,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Tasks::is_empty")]
     pub tasks: &'a Tasks,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub finished_unseen: bool,
     pub items: &'a [Item],
 }
 

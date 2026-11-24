@@ -463,6 +463,9 @@ pub struct Thread {
     pub context: Option<ContextUsage>,
     /// Background commands, monitors and subagents its sessions ran.
     pub tasks: Tasks,
+    /// A turn ended that the user hasn't looked at yet (see
+    /// [`Thread::set_finished_unseen`]).
+    finished_unseen: bool,
     context_poll: ContextPoll,
     /// The Claude config folder the session last ran in (see
     /// `claude::config_dir`).
@@ -638,6 +641,7 @@ impl Thread {
             updated_at: now,
             context: None,
             tasks: Tasks::default(),
+            finished_unseen: false,
             context_poll: ContextPoll::default(),
             claude_config_dir: None,
             restart_after_turn: false,
@@ -719,6 +723,7 @@ impl Thread {
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
         thread.tasks = snapshot.tasks;
+        thread.finished_unseen = snapshot.finished_unseen;
         thread.claude_config_dir = snapshot.claude_config_dir;
         if snapshot.work_dir.is_some() {
             thread.work_dir = snapshot.work_dir;
@@ -826,6 +831,7 @@ impl Thread {
             resume_pending: self.resume_pending,
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
+            finished_unseen: self.finished_unseen,
             items: &self.items,
         }
     }
@@ -976,6 +982,30 @@ impl Thread {
 
     pub fn is_running(&self) -> bool {
         self.status == ThreadStatus::Running
+    }
+
+    /// A turn ended that the user hasn't looked at yet: it ended while they
+    /// weren't in the thread, and they haven't gone to it since.
+    pub fn finished_unseen(&self) -> bool {
+        self.finished_unseen
+    }
+
+    /// Set or clear [`Thread::finished_unseen`] (the app state decides when;
+    /// see `AppState::sync_revs` and `AppState::mark_seen`). Saved with the
+    /// thread, so a restart keeps it.
+    pub fn set_finished_unseen(&mut self, unseen: bool, cx: &mut Context<Self>) {
+        if self.finished_unseen == unseen {
+            return;
+        }
+        self.finished_unseen = unseen;
+        self.persist_dirty = true;
+        cx.notify();
+    }
+
+    /// Whether background work runs (commands, monitors, subagents): once
+    /// the turn ends, the thread is idle but not done.
+    pub fn working_in_background(&self) -> bool {
+        self.tasks.running_in_background() > 0
     }
 
     pub fn has_pending_permission(&self) -> bool {

@@ -239,6 +239,11 @@ pub fn init(cx: &mut App) {
             H::ActiveThreadChanged(Some(id)) => Some(format!("thread:{id}")),
             _ => None,
         };
+        // A turn that ended while the user was elsewhere waits to be seen.
+        let unseen = match &event {
+            H::TurnFinished(id) if !screen::in_thread(id, cx) => Some(id.clone()),
+            _ => None,
+        };
         // Not mid-update of the app state: plugins may read it.
         cx.defer(move |cx| {
             if scope_changed {
@@ -246,6 +251,9 @@ pub fn init(cx: &mut App) {
             }
             if let Some(visited) = visited {
                 recent::visit(&visited, cx);
+            }
+            if let Some(thread) = unseen {
+                app_state::get(cx).update(cx, |s, cx| s.mark_unseen(&thread, cx));
             }
             registry::broadcast(event, cx);
             if catalog {
