@@ -5,7 +5,8 @@
 //! it merges. Claims aren't: they say which thread is on an issue right now,
 //! for every thread on this machine, and would only conflict in git.
 
-use std::collections::{BTreeMap, hash_map::RandomState};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
 
 use hal_sdk::{host, json::Value};
@@ -441,33 +442,86 @@ fn issue_path(dir: &str, id: &str) -> String {
     format!("{dir}/{id}.json")
 }
 
+/// An issue file as last read: its size and modified time then, and what it
+/// held (or that it isn't a valid issue). Files that couldn't be read
+/// aren't kept: they're tried again on the next call.
+struct Read {
+    size: u64,
+    modified: u64,
+    issue: Option<Issue>,
+}
+
+thread_local! {
+    /// Issue files already read, by path, so a reload reads only those that
+    /// changed. A reload reads them all on every active-thread change into
+    /// another checkout and every change in the folder, and each read is a
+    /// call into the host on its main thread (T-y0yc: 200 of them, while the
+    /// Mac's file checks were slow after waking, kept the window frozen).
+    static READ: RefCell<HashMap<String, Read>> = RefCell::default();
+}
+
+/// A file modified this recently is read again even if its size and time
+/// match: times are whole seconds, so a second edit within the same one
+/// could leave both the same.
+const SETTLED_SECS: u64 = 2;
+
 /// Every issue in a `.tasks` folder, newest first. Unreadable files are
-/// reported in the second list.
+/// reported in the second list. Files unchanged since the last call aren't
+/// read again.
 pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
     let mut issues = Vec::new();
     let mut errors = Vec::new();
     let Ok(entries) = host::read_folder(dir) else { return (issues, errors) };
-    for entry in entries {
-        if entry.is_dir || !entry.name.ends_with(".json") || entry.name.starts_with('.') {
-            continue;
-        }
-        let path = format!("{dir}/{}", entry.name);
-        match host::read_file(&path) {
-            Ok(bytes) => match Value::parse(&String::from_utf8_lossy(&bytes))
-                .as_ref()
-                .and_then(Issue::from_json)
-            {
-                Some(issue) => issues.push(issue),
-                None => errors.push(format!(
+    let now = host::now();
+    READ.with_borrow_mut(|read| {
+        // Files gone from this folder; other folders' are kept.
+        let prefix = format!("{dir}/");
+        let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        read.retain(|path, _| path.strip_prefix(&prefix).is_none_or(|name| names.contains(name)));
+        for entry in &entries {
+            if entry.is_dir || !entry.name.ends_with(".json") || entry.name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{prefix}{}", entry.name);
+            let unchanged = read.get(&path).is_some_and(|r| {
+                r.size == entry.size
+                    && r.modified == entry.modified
+                    && entry.modified != 0
+                    && now.saturating_sub(entry.modified) >= SETTLED_SECS
+            });
+            if !unchanged {
+                match host::read_file(&path) {
+                    Ok(bytes) => {
+                        let issue = parse_issue(&bytes);
+                        read.insert(
+                            path.clone(),
+                            Read { size: entry.size, modified: entry.modified, issue },
+                        );
+                    }
+                    Err(err) => {
+                        read.remove(&path);
+                        errors.push(err);
+                        continue;
+                    }
+                }
+            }
+            match read.get(&path).map(|r| &r.issue) {
+                Some(Some(issue)) => issues.push(issue.clone()),
+                Some(None) => errors.push(format!(
                     "{}: not a valid issue (bad JSON, or a merge conflict?)",
                     entry.name
                 )),
-            },
-            Err(err) => errors.push(err),
+                None => {}
+            }
         }
-    }
+    });
     issues.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
     (issues, errors)
+}
+
+/// The issue an issue file's bytes hold, if they're a valid one.
+fn parse_issue(bytes: &[u8]) -> Option<Issue> {
+    Value::parse(&String::from_utf8_lossy(bytes)).as_ref().and_then(Issue::from_json)
 }
 
 pub fn load(dir: &str, id: &str) -> Result<Issue, String> {

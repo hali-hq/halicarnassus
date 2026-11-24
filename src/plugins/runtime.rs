@@ -280,8 +280,6 @@ pub struct HostState {
     pub kv: BTreeMap<String, String>,
     /// `kv` changed since it was last saved (see [`HostState::save_kv`]).
     pub kv_dirty: bool,
-    /// Paces saving `kv` while saves fail.
-    kv_retry: crate::store::Retry,
     /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
     /// `kv` is its storage to save. Until then, `kv` may be half-written by
     /// a build whose `init` failed, over the storage the next build reads.
@@ -369,41 +367,29 @@ impl HostState {
         unsafe { &*self.app.0 }
     }
 
-    /// Save its storage if `kv-set` changed it. After a failed save the next
-    /// try waits [`KV_RETRY`] (calls come at render rate), unless `now`:
-    /// the instance is about to go (unloaded, replaced, quitting). A failure
-    /// is logged when it's new, not on every try. Nothing is saved for an
-    /// instance that never ran as its plugin (`kv_adopted`).
+    /// Save its storage if `kv-set` changed it: a copy goes to the storage
+    /// writer ([`super::kv_writer`]), off the main thread, unless `now`: the
+    /// instance is about to go (unloaded, replaced, quitting), so it's
+    /// written here and then, and `kv_dirty` stays set if that fails.
+    /// Nothing is saved for an instance that never ran as its plugin
+    /// (`kv_adopted`).
     pub fn save_kv(&mut self, now: bool) {
         if !self.kv_dirty || !self.kv_adopted {
             return;
         }
-        let at = Instant::now();
-        if !now && !self.kv_retry.due(at) {
+        if !now {
+            super::kv_writer::queue(&self.plugin_id, self.kv.clone());
+            self.kv_dirty = false;
             return;
         }
-        match super::config::save_kv(&self.plugin_id, &self.kv) {
-            Ok(()) => {
-                self.kv_dirty = false;
-                if self.kv_retry.succeeded() {
-                    plugin_log!(self.plugin_id, "[plugins] saved its storage again");
-                }
-            }
+        match super::kv_writer::flush(&self.plugin_id, Some(&self.kv)) {
+            Ok(()) => self.kv_dirty = false,
             Err(err) => {
-                let cause = err.root_cause().to_string();
-                if self.kv_retry.failed(&cause, at) {
-                    plugin_log!(
-                        self.plugin_id,
-                        "[plugins] couldn't save its storage (trying again): {err:#}"
-                    );
-                }
+                plugin_log!(self.plugin_id, "[plugins] couldn't save its storage: {err:#}");
             }
         }
     }
 }
-
-/// How long a plugin's storage waits after a failed save before the next try.
-const KV_RETRY: Duration = Duration::from_secs(5);
 
 impl Drop for HostState {
     /// The last chance to save what `kv-set` changed: the plugin was unloaded
@@ -501,7 +487,6 @@ impl Runtime {
                 effects: Vec::new(),
                 kv,
                 kv_dirty: false,
-                kv_retry: crate::store::Retry::new(KV_RETRY, KV_RETRY),
                 kv_adopted: false,
                 capabilities: Vec::new(),
                 source: None,

@@ -134,6 +134,31 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 - **Virtualize long content.** Use `list` or `uniform_list` for anything with an unbounded
   number of rows (transcripts, file trees, logs), so only the visible rows are built.
 
+### No disk work on the main thread, plugin calls included
+
+- **A file read or write is quick until it isn't.** Just after the Mac wakes, its Endpoint
+  Security checks can hold each file open for a long time. On 2026-11-24 the window froze
+  for over a minute (T-y0yc) because every plugin call ended with a storage write, and
+  Tasks re-read 200 issue files on every active-thread change.
+  - **Plugin storage (`kv-set`) is saved by `plugins::kv_writer`** on its own thread,
+    batched per plugin. Don't add a synchronous save back on a call path.
+  - **A plugin that reads files from an event handler reads only what changed.** Cache by
+    size and modified time, as Tasks' `store::load_all` does.
+  - **must fix:** new host code that reads or writes files on the main thread per event,
+    per render or per plugin call.
+
+### Event loops
+
+- **Effects and the app events they cause are handled in the same pass.** Two plugins
+  that answer each other's events (one selects a thread, another reacts by selecting
+  another) never let the main thread get back to its run loop.
+  - **`plugins::storm` holds broadcasts past 500 in one pass for the next turn** and logs
+    "host events in one pass, a loop?" with the events and the effects that kept them
+    coming. A loop then costs CPU but leaves the window responsive. That log line is a
+    bug to fix in whichever plugin answers its own echo.
+  - **A plugin call over 50 ms is logged** ("a call for <event> took N ms") with the
+    plugin's name. Look there first when the app stutters.
+
 ## Measuring
 
 Measure before and after any change to rendering or invalidation, and put the numbers in the

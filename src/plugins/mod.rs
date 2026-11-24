@@ -40,6 +40,7 @@ mod host_api;
 pub mod inputs;
 pub mod interests;
 pub mod keys;
+pub mod kv_writer;
 pub mod manager;
 pub mod menus;
 pub mod notifications;
@@ -54,6 +55,7 @@ pub mod scrolls;
 pub mod session_store;
 pub mod skill;
 mod slider;
+pub mod storm;
 pub mod toolchain;
 pub mod upstream;
 pub mod view;
@@ -281,8 +283,8 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
-    // Nothing drops the plugins on the way out: save the storage of any whose
-    // last save failed.
+    // Nothing drops the plugins on the way out: write the storage that's
+    // queued, or whose last save failed.
     cx.on_app_quit(|cx| {
         registry::save_all_kv(cx);
         async {}

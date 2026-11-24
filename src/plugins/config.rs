@@ -63,12 +63,20 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
 }
 
 /// Per-plugin key-value storage (`kv-get`/`kv-set`). A file that won't parse
-/// is copied aside, as for `load`.
+/// is copied aside, as for `load`. A copy still waiting to be written goes
+/// to disk first.
 pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
+    if let Err(err) = super::kv_writer::flush(plugin_key, None) {
+        plugin_log!(plugin_key, "[plugins] couldn't save its storage: {err:#}");
+        // Newer than the file: the writer keeps trying to save it.
+        if let Some(kv) = super::kv_writer::queued(plugin_key) {
+            return kv;
+        }
+    }
     store::load_json(&kv_path(plugin_key), SetAside::Copy).unwrap_or_default()
 }
 
-/// Save a plugin's storage (see `HostState::save_kv`, which retries).
+/// Save a plugin's storage, here and now (`kv_writer` calls it).
 pub fn save_kv(plugin_id: &str, kv: &BTreeMap<String, String>) -> anyhow::Result<()> {
     save_json(&kv_path(plugin_id), kv)
 }
