@@ -9,7 +9,9 @@
 //!   threads work too): only the files it edited with its edit tools, as
 //!   they differ from HEAD.
 
-/// The scan: prints a header, then the changed files. Positional args are
+/// The scan: prints a header, then the changed files (paths as they are:
+/// `core.quotePath` would print `é.txt` as `"\303\251.txt"`, which then names
+/// no file). Positional args are
 /// the files the thread edited (absolute), used only in the second case.
 pub const SCAN: &str = r#"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo NOGIT; exit 0; }
@@ -46,11 +48,11 @@ else
 fi
 echo "TOP $top"
 echo "@@NUMSTAT"
-git diff --no-renames --numstat "$base" -- "$@"
+git -c core.quotePath=false diff --no-renames --numstat "$base" -- "$@"
 echo "@@STATUS"
-git diff --no-renames --name-status "$base" -- "$@"
+git -c core.quotePath=false diff --no-renames --name-status "$base" -- "$@"
 echo "@@UNTRACKED"
-git ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
+git -c core.quotePath=false ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
   n=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
   printf '%s\t%s\n' "${n:-0}" "$f"
 done
@@ -60,10 +62,10 @@ done
 /// "new" for an untracked file.
 pub const DIFF: &str = r#"
 if [ "$3" = new ]; then
-  git diff --no-index -- /dev/null "$2"
+  git -c core.quotePath=false diff --no-index -- /dev/null "$2"
   exit 0
 fi
-git diff --no-renames "$1" -- "$2"
+git -c core.quotePath=false diff --no-renames "$1" -- "$2"
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,22 +337,29 @@ mod tests {
         git(&["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         std::fs::write(repo.join("b.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("é.txt"), "one\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("é.txt"), "two\n").unwrap();
         let outside = std::env::temp_dir().join("hal-changes-outside.txt");
         let scan = |edited: &[&std::path::Path]| {
             let out = Command::new("sh")
                 .args(["-c", SCAN, "sh"])
                 .args(edited)
                 .current_dir(&repo)
+                // `core.quotePath` as git has it by default.
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .unwrap();
             let scan = parse_scan(&String::from_utf8_lossy(&out.stdout)).unwrap().unwrap();
             scan.files.into_iter().map(|f| f.path).collect::<Vec<_>>()
         };
         assert_eq!(scan(&[&repo.join("a.txt"), &outside]), ["a.txt"]);
+        // Not quoted (`"\303\251.txt"`).
+        assert_eq!(scan(&[&repo.join("é.txt")]), ["é.txt"]);
         // Nothing left inside: no files, not every change in the checkout.
         assert!(scan(&[&outside]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
