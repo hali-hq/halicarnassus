@@ -27,7 +27,7 @@
 //! global map, so the position survives re-renders and hot reloads. It's
 //! dropped once the plugin closes the file.
 
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
@@ -36,6 +36,7 @@ use gpui::{
     ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled, StyledText, Window, canvas,
     div, prelude::FluentBuilder as _, px,
 };
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::{
     highlight::{FileHighlights, Language, Spans, expand_tabs},
@@ -989,6 +990,7 @@ impl Render for FileView {
         self.following = if indexed { (at >= max).then_some(at) } else { follow.then_some(at) };
 
         let find = self.file.current_find();
+        let finder = find.as_deref().and_then(|f| LineFinder::new(&f.query, f.case_sensitive));
         self.pick_language(total);
         // Two more rows than fit: the partly visible ones at the top and
         // bottom.
@@ -1009,10 +1011,7 @@ impl Render for FileView {
                 block.as_ref().and_then(|(_, b, _)| b.get(ix)).map_or("", String::as_str),
             );
             let spans = block.as_ref().and_then(|(_, _, s)| s.as_ref()?.get(ix));
-            let matches = find
-                .as_deref()
-                .map(|f| matches_in(&text, &f.query, f.case_sensitive))
-                .unwrap_or_default();
+            let matches = finder.as_ref().map(|f| f.matches_in(&text)).unwrap_or_default();
             let ranges = if self.wrap { wrap_rows(&text, self.cols) } else { vec![0..text.len()] };
             for range in ranges.into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX)) {
                 if lines.len() >= want {
@@ -1091,24 +1090,31 @@ impl Render for FileView {
     }
 }
 
-/// Where a line breaks into rows `cols` characters wide (byte ranges):
-/// after the last space in a row if there's one, else mid-word. The font is
-/// monospaced, so this is what's drawn, and every line's height is known
-/// without laying it out. An empty line is one empty row.
+/// Where a line breaks into rows `cols` columns wide (byte ranges): after
+/// the last space in a row if there's one, else mid-word. The font is
+/// monospaced, with wide characters (CJK, emoji) two columns, so this is
+/// what's drawn, and every line's height is known without laying it out.
+/// An empty line is one empty row.
 fn wrap_rows(text: &str, cols: usize) -> Vec<Range<usize>> {
     let cols = cols.max(1);
     let mut rows = Vec::new();
-    let (mut start, mut count, mut space) = (0, 0, None);
+    let (mut start, mut width, mut space) = (0, 0, None);
     for (i, c) in text.char_indices() {
-        if count == cols {
+        let w = c.width().unwrap_or(0);
+        if width + w > cols && i > start {
             // Both just after an ASCII space or at a char's start (`i`).
             let end = space.filter(|&s| s > start).unwrap_or(i);
             rows.push(start..end);
-            count = text[end..i].chars().count();
+            width = text[end..i].width();
             start = end;
             space = None;
+            // What carried over, and a wide character, may still not fit.
+            if width + w > cols && i > start {
+                rows.push(start..i);
+                (start, width) = (i, 0);
+            }
         }
-        count += 1;
+        width += w;
         if c == ' ' {
             space = Some(i + 1);
         }
@@ -1170,19 +1176,42 @@ fn offset(from: u64, delta: i64) -> u64 {
     }
 }
 
-/// Where `query` occurs in `text` (byte ranges), ASCII letters in either case
-/// unless `case_sensitive`. Lowercasing ASCII keeps byte offsets, and a
-/// match of valid UTF-8 in valid UTF-8 starts and ends on char boundaries.
-fn matches_in(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
+/// Finds a query in lines, ASCII letters in either case unless
+/// `case_sensitive`. Made once a frame, not once a line. Lowercasing ASCII
+/// keeps byte offsets, and a match of valid UTF-8 in valid UTF-8 starts and
+/// ends on char boundaries.
+struct LineFinder {
+    finder: memchr::memmem::Finder<'static>,
+    case_sensitive: bool,
+}
+
+impl LineFinder {
+    /// None for an empty query, which matches nothing.
+    fn new(query: &str, case_sensitive: bool) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        let needle = if case_sensitive {
+            Cow::Borrowed(query)
+        } else {
+            Cow::Owned(query.to_ascii_lowercase())
+        };
+        Some(LineFinder {
+            finder: memchr::memmem::Finder::new(needle.as_bytes()).into_owned(),
+            case_sensitive,
+        })
     }
-    let (hay, needle) = if case_sensitive {
-        (text.as_bytes().to_vec(), query.as_bytes().to_vec())
-    } else {
-        (text.to_ascii_lowercase().into_bytes(), query.to_ascii_lowercase().into_bytes())
-    };
-    memchr::memmem::find_iter(&hay, &needle).map(|at| at..at + needle.len()).collect()
+
+    /// Where the query occurs in `text` (byte ranges).
+    fn matches_in(&self, text: &str) -> Vec<Range<usize>> {
+        let hay = if self.case_sensitive || !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(text.as_bytes())
+        } else {
+            Cow::Owned(text.to_ascii_lowercase().into_bytes())
+        };
+        let len = self.finder.needle().len();
+        self.finder.find_iter(&hay).map(|at| at..at + len).collect()
+    }
 }
 
 /// What a file view shows, for `hal ui`.
@@ -1236,6 +1265,10 @@ mod tests {
 
     #[test]
     fn finds_matches_in_a_line() {
+        let matches_in = |text: &str, query: &str, case_sensitive| {
+            LineFinder::new(query, case_sensitive).map(|f| f.matches_in(text)).unwrap_or_default()
+        };
+        assert_eq!(matches_in("all lower error", "Error", false), vec![10..15]);
         assert_eq!(matches_in("Error: error ERROR", "error", false), vec![0..5, 7..12, 13..18]);
         assert_eq!(matches_in("Error: error ERROR", "error", true), vec![7..12]);
         assert_eq!(matches_in("é error", "ERROR", false), vec![3..8]);
@@ -1264,6 +1297,22 @@ mod tests {
         assert_eq!(rows("", 4), [""]);
         assert_eq!(rows("short", 80), ["short"]);
         assert_eq!(rows("ééé ééé", 4), ["ééé ", "ééé"]);
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        let rows = |text: &str, cols| {
+            wrap_rows(text, cols).into_iter().map(|r| text[r].to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(rows("日本語のテキスト", 6), ["日本語", "のテキ", "スト"]);
+        assert_eq!(rows("ab日本", 3), ["ab", "日", "本"]);
+        // What carries over from the last space, plus a wide character, may
+        // still be too wide: it breaks again.
+        assert_eq!(rows(" abc日", 4), [" ", "abc", "日"]);
+        // Wider than a row on its own: a row of its own.
+        assert_eq!(rows("日日", 1), ["日", "日"]);
+        // Zero-width (a combining accent) stays with its letter.
+        assert_eq!(rows("abe\u{301}", 3), ["abe\u{301}"]);
     }
 
     #[test]

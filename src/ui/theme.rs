@@ -44,9 +44,22 @@ fn overridden(token: &str) -> Option<Hsla> {
 macro_rules! colors {
     ($($name:ident = $value:expr;)*) => {
         // Native widgets use some directly; plugins reach all of them by name.
+        // Each keeps what it resolved to until the overrides change: these
+        // are called per terminal cell and per highlight span, every frame.
         $(#[allow(dead_code)]
         pub fn $name() -> Hsla {
-            overridden(&stringify!($name).replace('_', "-")).unwrap_or_else(|| $value.into())
+            thread_local! {
+                static RESOLVED: Cell<Option<(u64, Hsla)>> = const { Cell::new(None) };
+            }
+            let generation = generation();
+            RESOLVED.with(|resolved| match resolved.get() {
+                Some((at, color)) if at == generation => color,
+                _ => {
+                    let color = overridden(&stringify!($name).replace('_', "-")).unwrap_or_else(|| $value.into());
+                    resolved.set(Some((generation, color)));
+                    color
+                }
+            })
         })*
 
         /// A color by token name (`text-muted`), with plugin overrides.
@@ -160,5 +173,18 @@ mod tests {
         assert_eq!(accent(), Hsla::from(rgba(0x7dd3fcff)));
         set_overrides(Vec::new());
         assert_eq!(accent(), Hsla::from(rgb(0xd8bc8c)));
+    }
+
+    #[test]
+    fn a_resolved_color_follows_later_overrides() {
+        // Resolved (and kept) before any override, then overridden twice.
+        assert_eq!(text_faint(), Hsla::from(rgb(0x6b6b76)));
+        set_overrides(vec![("text-faint".into(), 0x112233ff)]);
+        assert_eq!(text_faint(), Hsla::from(rgba(0x112233ff)));
+        assert_eq!(text_faint(), Hsla::from(rgba(0x112233ff)));
+        set_overrides(vec![("text-faint".into(), 0x445566ff)]);
+        assert_eq!(text_faint(), Hsla::from(rgba(0x445566ff)));
+        set_overrides(Vec::new());
+        assert_eq!(text_faint(), Hsla::from(rgb(0x6b6b76)));
     }
 }

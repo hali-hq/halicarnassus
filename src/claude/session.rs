@@ -38,7 +38,7 @@ use crate::agent::{AgentCommand, AgentEvent, PermissionRequest, StartConfig};
 pub const CONTEXT_USAGE_REQUEST: &str = "get_context_usage";
 
 pub struct ClaudeSession {
-    stdin: Arc<Mutex<File>>,
+    stdin: StdinWriter,
     child: Arc<ChildHandle>,
     reader: Arc<ReaderCtl>,
     /// The pipes' descriptors, for a handoff (the reader threads own the files).
@@ -100,6 +100,64 @@ struct ReaderCtl {
     /// channel is drained.
     sent: AtomicU64,
     handled: Arc<AtomicU64>,
+}
+
+/// Writes lines to the CLI's stdin on a thread of its own, in order. A
+/// message with images is megabytes, more than the pipe holds: written from
+/// the main thread, a CLI that stops reading would freeze the window.
+struct StdinWriter {
+    lines: std::sync::mpsc::Sender<Vec<u8>>,
+    state: Arc<WriterState>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Lines handed to the thread, and lines it's done with: equal when
+    /// nothing is waiting to be written (a handoff waits for that).
+    queued: AtomicU64,
+    done: AtomicU64,
+    /// Why writing failed (the CLI is gone): later lines are dropped.
+    failed: std::sync::OnceLock<String>,
+}
+
+impl StdinWriter {
+    fn spawn(mut stdin: File) -> Self {
+        let (lines, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let state = Arc::new(WriterState::default());
+        let shared = state.clone();
+        std::thread::Builder::new()
+            .name("claude-stdin".into())
+            .spawn(move || {
+                for line in rx {
+                    if shared.failed.get().is_none()
+                        && let Err(err) = stdin.write_all(&line).and_then(|()| stdin.flush())
+                    {
+                        let _ = shared.failed.set(err.to_string());
+                    }
+                    shared.done.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+            .expect("spawn stdin writer");
+        StdinWriter { lines, state }
+    }
+
+    /// Queue `line`. An error only if an earlier write failed: this one
+    /// fails later, if it does, and the CLI's exit says so.
+    fn write(&self, line: Vec<u8>) -> Result<()> {
+        if let Some(err) = self.state.failed.get() {
+            return Err(anyhow!("couldn't write to Claude: {err}"));
+        }
+        self.state.queued.fetch_add(1, Ordering::AcqRel);
+        self.lines.send(line).map_err(|_| {
+            self.state.queued.fetch_sub(1, Ordering::AcqRel);
+            anyhow!("Claude's input is closed")
+        })
+    }
+
+    /// Everything queued has been written (or dropped).
+    fn idle(&self) -> bool {
+        self.state.done.load(Ordering::Acquire) == self.state.queued.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -276,7 +334,7 @@ impl ClaudeSession {
         spawn_stdout_reader(stdout, tx.clone(), child.clone(), reader.clone());
         spawn_stderr_reader(stderr, tx, reader.clone());
         let session = ClaudeSession {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: StdinWriter::spawn(stdin),
             child,
             reader,
             fds,
@@ -311,9 +369,12 @@ impl ClaudeSession {
         self.child.pid
     }
 
-    /// Paused and every event sent has been handled.
+    /// Paused, every event sent has been handled, and everything written
+    /// has reached the pipe.
     pub fn is_quiet(&self) -> bool {
-        (self.reader.parked.load(Ordering::Acquire) || self.reader.done.load(Ordering::Acquire))
+        self.stdin.idle()
+            && (self.reader.parked.load(Ordering::Acquire)
+                || self.reader.done.load(Ordering::Acquire))
             && self.reader.sent.load(Ordering::Acquire)
                 == self.reader.handled.load(Ordering::Acquire)
     }
@@ -390,12 +451,9 @@ impl ClaudeSession {
     }
 
     fn write(&self, value: &Value) -> Result<()> {
-        let mut line = serde_json::to_string(value)?;
-        line.push('\n');
-        let mut stdin = self.stdin.lock().map_err(|_| anyhow!("stdin poisoned"))?;
-        stdin.write_all(line.as_bytes())?;
-        stdin.flush()?;
-        Ok(())
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        self.stdin.write(line)
     }
 }
 
@@ -775,5 +833,54 @@ mod title_tests {
         assert_eq!(clean_title("Title: Haiku thread names").as_deref(), Some("Haiku thread names"));
         assert_eq!(clean_title("  \n \n"), None);
         assert_eq!(clean_title(&"a".repeat(70)).map(|t| t.chars().count()), Some(61));
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use std::{
+        fs::File,
+        io::{BufRead as _, BufReader},
+        os::fd::OwnedFd,
+        time::{Duration, Instant},
+    };
+
+    use super::StdinWriter;
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn writes_in_order_without_blocking_the_caller() {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let stdin = StdinWriter::spawn(File::from(OwnedFd::from(writer)));
+        // Far more than a pipe holds, with nobody reading yet: queued, not
+        // waited for.
+        let big = vec![b'x'; 1 << 20];
+        let started = Instant::now();
+        stdin.write([&big[..], b"\n"].concat()).expect("queued");
+        stdin.write(b"second\n".to_vec()).expect("queued");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!stdin.idle(), "the pipe is full");
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(lines.next().unwrap().unwrap().len(), big.len());
+        assert_eq!(lines.next().unwrap().unwrap(), "second");
+        wait_until("it's idle", || stdin.idle());
+    }
+
+    #[test]
+    fn a_failed_write_fails_the_next() {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let stdin = StdinWriter::spawn(File::from(OwnedFd::from(writer)));
+        stdin.write(b"lost\n".to_vec()).expect("queued before it's known");
+        wait_until("it's idle", || stdin.idle());
+        assert!(stdin.write(b"next\n".to_vec()).is_err());
+        assert!(stdin.idle());
     }
 }

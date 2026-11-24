@@ -187,12 +187,13 @@ pub struct SelCtx {
 
 impl SelCtx {
     pub fn new(state: SharedSelection, item: usize) -> Self {
-        // The item is re-rendering; drop text cached from its last render.
+        // The item is re-rendering; drop text cached from its last render
+        // (only its own blocks: the root renders item 0 every frame).
         {
             let mut st = state.borrow_mut();
-            let mut tail = st.texts.split_off(&(item, 0));
-            let rest = tail.split_off(&(item + 1, 0));
-            st.texts.extend(rest);
+            while let Some(key) = st.texts.range((item, 0)..(item + 1, 0)).next().map(|(&k, _)| k) {
+                st.texts.remove(&key);
+            }
         }
         SelCtx { state, item, seq: 0 }
     }
@@ -438,6 +439,23 @@ mod tests {
             s.texts.insert(*k, SharedString::from(t.to_string()));
         }
         s
+    }
+
+    #[test]
+    fn rendering_an_item_again_forgets_only_its_own_text() {
+        let state = Rc::new(RefCell::new(state_with(&[
+            ((0, 0), "a"),
+            ((0, 1), "b"),
+            ((1, 0), "c"),
+            ((2, 0), "d"),
+            ((2, 3), "e"),
+        ])));
+        let _ = SelCtx::new(state.clone(), 2);
+        let keys: Vec<BlockKey> = state.borrow().texts.keys().copied().collect();
+        assert_eq!(keys, [(0, 0), (0, 1), (1, 0)]);
+        let _ = SelCtx::new(state.clone(), 0);
+        let keys: Vec<BlockKey> = state.borrow().texts.keys().copied().collect();
+        assert_eq!(keys, [(1, 0)]);
     }
 
     #[test]

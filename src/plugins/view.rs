@@ -133,7 +133,11 @@ impl Global for Webviews {}
 
 /// `webview-show`: show (or stop showing) a plugin's page over its node `id`.
 pub fn set_webview(plugin: &str, id: String, handle: Option<u32>, cx: &mut App) {
-    cx.default_global::<Webviews>().0.set(plugin, id, handle);
+    let shown = &mut cx.default_global::<Webviews>().0;
+    if shown.get(plugin, &id).copied() == handle {
+        return;
+    }
+    shown.set(plugin, id, handle);
     registry::bump_epoch(cx);
 }
 

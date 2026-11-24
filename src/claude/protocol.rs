@@ -213,6 +213,24 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
             parse_peer(&msg).map(AgentEvent::PeerMessage)
         }
 
+        // A message the CLI made itself (a task notification, a hook's
+        // context: it replays those with `isSynthetic`): not one we wrote,
+        // so not an echo. Echoes are matched to what we wrote by position.
+        "user"
+            if parent.is_none()
+                && msg.get("isSynthetic").and_then(Value::as_bool) == Some(true)
+                && msg.get("message")?.get("content").is_some_and(|c| {
+                    c.is_string()
+                        || c.as_array().is_some_and(|blocks| {
+                            blocks.iter().all(|b| {
+                                b.get("type").and_then(Value::as_str) != Some("tool_result")
+                            })
+                        })
+                }) =>
+        {
+            None
+        }
+
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
         "user"
             if parent.is_none()
@@ -621,6 +639,13 @@ mod tests {
         // A message of ours echoed back (`--replay-user-messages`) isn't a tool result.
         let echo = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#;
         assert!(matches!(parse_line(echo), Some(AgentEvent::UserEcho { text }) if text == "hi"));
+        // One the CLI made itself isn't an echo of ours (it'd be matched to
+        // the oldest message we wrote).
+        let synthetic = r#"{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"},"parent_tool_use_id":null,"isReplay":true,"isSynthetic":true}"#;
+        assert!(parse_line(synthetic).is_none());
+        // A tool's result stays one, synthetic or not.
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]},"parent_tool_use_id":null,"isSynthetic":true}"#;
+        assert!(matches!(parse_line(result), Some(AgentEvent::ToolResults { .. })));
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
         let Some(AgentEvent::ToolResults { results, .. }) = parse_line(line) else {
             panic!("expected tool results");

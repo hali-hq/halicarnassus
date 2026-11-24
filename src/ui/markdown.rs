@@ -34,11 +34,21 @@ const ICON_SPACE: &str = "\u{2003}";
 enum Block {
     Paragraph(Inline),
     Heading(u8, Inline),
-    Code { lang: Option<String>, text: String },
-    List { start: Option<u64>, items: Vec<Vec<Block>> },
+    /// Shared: drawn (and its copy button made) every frame.
+    Code {
+        lang: Option<String>,
+        text: SharedString,
+    },
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
     Quote(Vec<Block>),
     Rule,
-    Table { header: Vec<Inline>, rows: Vec<Vec<Inline>> },
+    Table {
+        header: Vec<Inline>,
+        rows: Vec<Vec<Inline>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,6 +76,8 @@ struct Link {
 #[derive(Debug, Default)]
 struct Inline {
     text: String,
+    /// `text`, shared, once it's drawn (see `Inline::source`).
+    source: std::cell::OnceCell<SharedString>,
     /// Contiguous (len, style) spans covering `text`.
     spans: Vec<(usize, Style)>,
     links: Vec<Link>,
@@ -87,6 +99,12 @@ impl Inline {
 
     fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
+    }
+
+    /// The finished text, shared: made once, not on every frame that draws
+    /// it. (Nothing changes `text` once the document is parsed.)
+    fn source(&self) -> SharedString {
+        self.source.get_or_init(|| self.text.clone().into()).clone()
     }
 
     /// Turn bare web addresses in the text into links, as GitHub does.
@@ -331,7 +349,11 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
                         if text.ends_with('\n') {
                             text.pop();
                         }
-                        stack.last_mut().unwrap().blocks().push(Block::Code { lang, text });
+                        stack
+                            .last_mut()
+                            .unwrap()
+                            .blocks()
+                            .push(Block::Code { lang, text: text.into() });
                     }
                 }
                 TagEnd::Item => {
@@ -433,7 +455,7 @@ fn parse(text: &str, routed_links: bool) -> Vec<Block> {
         stack.last_mut().unwrap().blocks().push(block);
     }
     if let Some((lang, text)) = code {
-        stack.last_mut().unwrap().blocks().push(Block::Code { lang, text });
+        stack.last_mut().unwrap().blocks().push(Block::Code { lang, text: text.into() });
     }
     match stack.pop() {
         Some(Container::Root(blocks)) => blocks,
@@ -671,7 +693,7 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
             InlineIcon { range: at..at + ICON_SPACE.len(), path: icon.path(), color }
         })
         .collect();
-    let source: SharedString = inline.text.clone().into();
+    let source = inline.source();
     let text = StyledText::new(source.clone()).with_runs(runs);
     if inline.links.is_empty() {
         return ctx.sel.styled(source, text).with_icons(icons).into_any_element();
@@ -724,8 +746,7 @@ fn render_inline(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla) -> AnyElement 
         .into_any_element()
 }
 
-fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement {
-    let copy_text = text.to_owned();
+fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -747,7 +768,7 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
                 .text_xs()
                 .text_color(theme::text_faint())
                 .child(lang.unwrap_or("text").to_owned())
-                .child(copy_button(ctx.next_id(), copy_text)),
+                .child(copy_button(ctx.next_id(), text.clone())),
         )
         .child(
             div()
@@ -781,10 +802,10 @@ fn render_code(lang: Option<&str>, text: &str, ctx: &mut Ctx<'_>) -> AnyElement 
 /// (`crate::highlight`), and selectable either way.
 fn code_text(
     lang: Option<&str>,
-    text: &str,
+    text: &SharedString,
     ctx: &mut Ctx<'_>,
 ) -> crate::ui::selection::Selectable {
-    let source = SharedString::from(text.to_owned());
+    let source = text.clone();
     let Some(spans) = lang.and_then(|lang| crate::highlight::code(lang, text)) else {
         return ctx.sel.text(source);
     };
@@ -795,7 +816,7 @@ fn code_text(
     ctx.sel.styled(source, styled)
 }
 
-pub fn copy_button(id: ElementId, text: String) -> impl IntoElement {
+pub fn copy_button(id: ElementId, text: SharedString) -> impl IntoElement {
     div()
         .id(id)
         .flex()
@@ -809,7 +830,9 @@ pub fn copy_button(id: ElementId, text: String) -> impl IntoElement {
         .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
         .child(Icon::Copy.svg().size_3().text_color(theme::text_faint()))
         .child("Copy")
-        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
+        })
 }
 
 #[cfg(test)]
