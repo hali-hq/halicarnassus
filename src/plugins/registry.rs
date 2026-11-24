@@ -1450,7 +1450,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     for effect in effects {
         match effect {
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
-            Effect::SelectThread(id) => state.update(cx, |s, cx| s.select_thread(&id, cx)),
+            // A plugin goes to a thread when the user does (a sidebar row, a
+            // pane's header, opening it): they see how it ended.
+            Effect::SelectThread(id) => state.update(cx, |s, cx| {
+                s.mark_seen(&id, cx);
+                s.select_thread(&id, cx);
+            }),
             Effect::NewThread(cwd) => {
                 state.update(cx, |s, cx| s.new_thread(cwd.map(PathBuf::from), cx))
             }
