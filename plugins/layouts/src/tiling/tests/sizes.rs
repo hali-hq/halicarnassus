@@ -85,10 +85,16 @@ fn flipping_turns_the_split_and_keeps_the_sidebar_docked() {
     assert!(t.flip_split());
     assert_eq!(
         arrangement_of(&t),
-        Arrangement::Split(Axis::Horizontal, vec![
-            Arrangement::Pane(2),
-            Arrangement::Split(Axis::Vertical, vec![Arrangement::Pane(3), Arrangement::Pane(10)]),
-        ])
+        Arrangement::Split(
+            Axis::Horizontal,
+            vec![
+                Arrangement::Pane(2),
+                Arrangement::Split(
+                    Axis::Vertical,
+                    vec![Arrangement::Pane(3), Arrangement::Pane(10)]
+                ),
+            ]
+        )
     );
     assert!(near(t.root.extent(2).unwrap().0, 0.2));
     assert!(near(t.root.extent(3).unwrap().1, 0.5));
@@ -96,7 +102,10 @@ fn flipping_turns_the_split_and_keeps_the_sidebar_docked() {
     assert!(t.flip_split());
     assert_eq!(
         arrangement_of(&t),
-        Arrangement::Split(Axis::Horizontal, vec![Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(10)])
+        Arrangement::Split(
+            Axis::Horizontal,
+            vec![Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(10)]
+        )
     );
     assert!(near(t.root.extent(3).unwrap().0, 0.4) && near(t.root.extent(2).unwrap().0, 0.2));
 }

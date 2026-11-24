@@ -210,7 +210,8 @@ pub fn view_focused_itself(view: u64, window: &Window, cx: &App) -> bool {
 
 /// `handle` got the keyboard: if it's a view's own, focus moves to that view.
 pub fn focus_owner(handle: &FocusHandle, cx: &mut App) {
-    let owner = cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
+    let owner =
+        cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
     if owner.is_some() {
         focus(owner, cx);
     }
@@ -257,7 +258,9 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     screen.own = std::mem::take(&mut screen.drawing_own);
     screen.popups = std::mem::take(&mut screen.drawing_popups);
     // Remember the focused widget for its view and every view around it.
-    let owner = focused.as_ref().and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
+    let owner = focused
+        .as_ref()
+        .and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {
         for id in lineage(&screen.drawing, owner) {
             screen.last_focused.insert(id, handle.clone());
@@ -290,7 +293,8 @@ pub fn press(id: u64, cx: &mut App) {
 }
 
 /// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
-const MOVING_KEYS: [&str; 11] = ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
+const MOVING_KEYS: [&str; 11] =
+    ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
 
 /// The user clicked (`keystroke` is none) or pressed `keystroke`: note it if
 /// it moves about rather than types (see `user-input-age`).
@@ -360,7 +364,9 @@ fn widget_owner<H: PartialEq>(
 /// nothing focusable).
 pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
-    let Some(target) = pick_focus(&screen.views, &screen.focusables, screen.last_focused.get(&view), view) else {
+    let Some(target) =
+        pick_focus(&screen.views, &screen.focusables, screen.last_focused.get(&view), view)
+    else {
         return;
     };
     match target {
@@ -378,7 +384,12 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
 /// view then. Not if something drawn already has the keyboard: what the
 /// modal did moved it there. Either way, focus ends up on a view that's on
 /// screen (or none), not on the modal's.
-pub fn return_keyboard(handle: Option<&FocusHandle>, view: Option<u64>, window: &mut Window, cx: &mut App) {
+pub fn return_keyboard(
+    handle: Option<&FocusHandle>,
+    view: Option<u64>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if !window.focused(cx).is_some_and(|f| f.is_rendered(window)) {
         if let Some(handle) = handle.filter(|h| h.is_rendered(window)) {
             window.focus(handle, cx);
@@ -435,7 +446,11 @@ fn pick_focus(
 
 /// The focusable widgets `view` and the views inside it draw, in drawing
 /// order (parents first), with the view that drew each.
-fn subtree_focusables<'a, H>(views: &[ViewRecord], focusables: &'a HashMap<u64, Vec<H>>, view: u64) -> Vec<(u64, &'a H)> {
+fn subtree_focusables<'a, H>(
+    views: &[ViewRecord],
+    focusables: &'a HashMap<u64, Vec<H>>,
+    view: u64,
+) -> Vec<(u64, &'a H)> {
     views
         .iter()
         .filter(|v| lineage(views, v.id).contains(&view))
@@ -578,7 +593,9 @@ pub fn current_workspace(cx: &App) -> Option<WorkspaceContext> {
 /// The plugin id of the current layout.
 fn current_layout_plugin(cx: &App) -> Option<String> {
     let layout = registry::current_layout(cx)?;
-    Some(registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin).to_owned())
+    Some(
+        registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin).to_owned(),
+    )
 }
 
 /// The threads views show, or the layout keeps off screen: the ones that
@@ -586,9 +603,15 @@ fn current_layout_plugin(cx: &App) -> Option<String> {
 pub fn shown_threads(cx: &App) -> Vec<String> {
     let mut threads: Vec<String> = cx
         .try_global::<Screen>()
-        .map(|s| s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect())
+        .map(|s| {
+            s.views
+                .iter()
+                .filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default();
-    threads.extend(offscreen(cx).iter().filter_map(|r| r.strip_prefix("thread:").map(str::to_owned)));
+    threads
+        .extend(offscreen(cx).iter().filter_map(|r| r.strip_prefix("thread:").map(str::to_owned)));
     threads.retain(|t| !t.is_empty());
     threads.sort_unstable();
     threads.dedup();
@@ -601,7 +624,8 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
     let same = screen.catalogs.get(plugin).is_some_and(|old| {
         old.len() == entries.len()
             && old.iter().zip(&entries).all(|(a, b)| {
-                (&a.reference, &a.title, &a.icon, &a.detail, a.busy) == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
+                (&a.reference, &a.title, &a.icon, &a.detail, a.busy)
+                    == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
                     && same_status(a.status.as_ref(), b.status.as_ref())
             })
     });
@@ -642,8 +666,10 @@ fn newest_first<P: Copy, T>(
     projects: impl IntoIterator<Item = (P, impl IntoIterator<Item = T>)>,
     updated_at: impl Fn(&T) -> u64,
 ) -> Vec<(P, T)> {
-    let mut all: Vec<(P, T)> =
-        projects.into_iter().flat_map(|(project, threads)| threads.into_iter().map(move |t| (project, t))).collect();
+    let mut all: Vec<(P, T)> = projects
+        .into_iter()
+        .flat_map(|(project, threads)| threads.into_iter().map(move |t| (project, t)))
+        .collect();
     all.sort_by_key(|(_, t)| std::cmp::Reverse(updated_at(t)));
     all
 }
@@ -696,7 +722,12 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     if let Some(screen) = cx.try_global::<Screen>() {
         for (plugin, entries) in &screen.catalogs {
             if loaded.contains(plugin) {
-                out.extend(entries.iter().cloned().map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }));
+                out.extend(
+                    entries
+                        .iter()
+                        .cloned()
+                        .map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }),
+                );
             }
         }
     }
@@ -823,7 +854,8 @@ fn restore_focus(window: &mut Window, cx: &mut App) {
         *restoring() = Some(pending);
         return;
     }
-    let late = Instant::now() > *pending.deadline.get_or_insert_with(|| Instant::now() + RESTORE_WINDOW);
+    let late =
+        Instant::now() > *pending.deadline.get_or_insert_with(|| Instant::now() + RESTORE_WINDOW);
     let Some(view) = find_path(&screen.views, &pending.focus.path) else {
         if !late {
             *restoring() = Some(pending);
@@ -860,7 +892,8 @@ mod tests {
     fn threads_are_newest_first_across_projects() {
         // (id, updated_at); two projects whose threads interleave in time.
         let projects = [("a", vec![("a1", 10), ("a2", 30)]), ("b", vec![("b1", 40), ("b2", 20)])];
-        let order: Vec<_> = newest_first(projects, |&(_, at)| at).into_iter().map(|(p, (id, _))| (p, id)).collect();
+        let order: Vec<_> =
+            newest_first(projects, |&(_, at)| at).into_iter().map(|(p, (id, _))| (p, id)).collect();
         assert_eq!(order, [("b", "b1"), ("a", "a2"), ("b", "b2"), ("a", "a1")]);
     }
 

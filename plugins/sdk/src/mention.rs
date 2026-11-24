@@ -37,7 +37,8 @@ pub fn parse(text: &str) -> Vec<Mention<'_>> {
         }
         let rest = &text[at + 1..];
         if let Some(quoted) = rest.strip_prefix('"') {
-            let Some(close) = quoted.find(['"', '\n']).filter(|&i| quoted[i..].starts_with('"')) else {
+            let Some(close) = quoted.find(['"', '\n']).filter(|&i| quoted[i..].starts_with('"'))
+            else {
                 continue;
             };
             if close > 0 {
@@ -51,7 +52,9 @@ pub fn parse(text: &str) -> Vec<Mention<'_>> {
         let range = at..at + 1 + word.len();
         if raw.starts_with(&THREAD_PREFIX[1..]) {
             match word.strip_prefix(&THREAD_PREFIX[1..]) {
-                Some(slug) if !slug.is_empty() => found.push(Mention { range, kind: MentionKind::Thread(slug) }),
+                Some(slug) if !slug.is_empty() => {
+                    found.push(Mention { range, kind: MentionKind::Thread(slug) })
+                }
                 _ => {}
             }
         } else if !word.is_empty() {
@@ -135,7 +138,9 @@ pub fn sent_mentions(text: &str) -> Vec<SentMention> {
         // header itself (a task about these blocks, say).
         rest = header.find(BLOCK_CLOSE).map_or("", |close| &header[close + BLOCK_CLOSE.len()..]);
         let Some((attrs, _)) = header_attrs(header) else { continue };
-        let attr = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default();
+        let attr = |name: &str| {
+            attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default()
+        };
         let mention = attr("mention");
         let Some((kind, token)) = mention.strip_prefix('@').and_then(tagged) else { continue };
         let plugin = attr("plugin");
@@ -229,7 +234,10 @@ mod tests {
     #[test]
     fn skips_what_isnt_a_mention() {
         assert_eq!(kinds("mail a@b.com, a lone @ or @, @\"unclosed\nquote\" @thread: @\"\""), []);
-        assert_eq!(kinds("@a\n@b"), [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]);
+        assert_eq!(
+            kinds("@a\n@b"),
+            [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]
+        );
     }
 
     #[test]
@@ -240,7 +248,10 @@ mod tests {
             assert_eq!(tagged(path), None, "{path:?}");
         }
         // `parse` sees them as file mentions, minus trailing punctuation.
-        assert_eq!(kinds("see @task:T-k3f9."), [("@task:T-k3f9", MentionKind::File("task:T-k3f9"))]);
+        assert_eq!(
+            kinds("see @task:T-k3f9."),
+            [("@task:T-k3f9", MentionKind::File("task:T-k3f9"))]
+        );
     }
 
     #[test]
@@ -261,8 +272,16 @@ mod tests {
              title=\"Say &quot;hi&quot; &amp; &lt;go&gt; now\" label=\"T-ab12 Say…\" icon=\"circle\" \
              open=\"open\">\nWhy\n</mention-context>"
         );
-        let bare = SentMention { kind: "gh".into(), token: "42".into(), plugin: "p".into(), ..Default::default() };
-        assert_eq!(bare.block(""), "<mention-context mention=\"@gh:42\" plugin=\"p\"></mention-context>");
+        let bare = SentMention {
+            kind: "gh".into(),
+            token: "42".into(),
+            plugin: "p".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bare.block(""),
+            "<mention-context mention=\"@gh:42\" plugin=\"p\"></mention-context>"
+        );
         let text = format!("Do @task:T-ab12 and @gh:42\n\n{with}\n\n{}", bare.block(""));
         let read = sent_mentions(&text);
         assert_eq!(read.len(), 2);
@@ -278,17 +297,29 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!((read[0].title.as_str(), read[0].open_method.as_str()), ("a > 'b'", ""));
         // Not a plugin's mention, or no plugin: skipped.
-        assert!(sent_mentions("<mention-context mention=\"@src/a.rs\" plugin=\"p\"></mention-context>").is_empty());
-        assert!(sent_mentions("<mention-context mention=\"@task:T-1\"></mention-context>").is_empty());
+        assert!(
+            sent_mentions("<mention-context mention=\"@src/a.rs\" plugin=\"p\"></mention-context>")
+                .is_empty()
+        );
+        assert!(
+            sent_mentions("<mention-context mention=\"@task:T-1\"></mention-context>").is_empty()
+        );
         assert!(sent_mentions("<mention-context mention=\"@task:T-1").is_empty());
     }
 
     #[test]
     fn mention_blocks_may_quote_headers() {
         let block = |token: &str, body: &str| {
-            SentMention { kind: "task".into(), token: token.into(), plugin: "p".into(), ..Default::default() }.block(body)
+            SentMention {
+                kind: "task".into(),
+                token: token.into(),
+                plugin: "p".into(),
+                ..Default::default()
+            }
+            .block(body)
         };
-        let quoting = block("T-1", "The composer appends `<mention-context mention=… plugin=…>` blocks.");
+        let quoting =
+            block("T-1", "The composer appends `<mention-context mention=… plugin=…>` blocks.");
         let broken = "<mention-context mention=\"@task:T-2\" plugin=\"p\" title=\"a\nb\">\n</mention-context>";
         let text = format!("x\n\n{quoting}\n\n{broken}\n\n{}", block("T-3", ""));
         let tokens: Vec<String> = sent_mentions(&text).into_iter().map(|m| m.token).collect();

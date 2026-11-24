@@ -51,10 +51,8 @@ pub fn pressed(cx: &mut App) {
 pub fn notice(cx: &App) -> Option<String> {
     cx.try_global::<QuitPrompt>()?.until?;
     let config = cx.try_global::<UiConfig>().cloned().unwrap_or_default();
-    let default = keys::HOST_KEYS
-        .iter()
-        .find(|(id, ..)| *id == "hal/quit")
-        .map(|(_, _, k)| (*k).to_owned());
+    let default =
+        keys::HOST_KEYS.iter().find(|(id, ..)| *id == "hal/quit").map(|(_, _, k)| (*k).to_owned());
     let key = keys::effective("hal/quit", default.as_slice(), &config)
         .first()
         .map_or_else(|| "the quit key".to_owned(), |k| symbols(k));
@@ -74,23 +72,16 @@ fn symbols(keys: &str) -> String {
             parts.pop().unwrap_or_default().to_uppercase()
         };
         let mut out = String::new();
-        for (name, symbol) in [
-            ("ctrl", "⌃"),
-            ("alt", "⌥"),
-            ("shift", "⇧"),
-            ("cmd", "⌘"),
-            ("fn", "fn "),
-        ] {
+        for (name, symbol) in
+            [("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘"), ("fn", "fn ")]
+        {
             if parts.contains(&name) {
                 out.push_str(symbol);
             }
         }
         out + &key
     };
-    keys.split_whitespace()
-        .map(stroke)
-        .collect::<Vec<_>>()
-        .join(" ")
+    keys.split_whitespace().map(stroke).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

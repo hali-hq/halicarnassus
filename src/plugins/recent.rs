@@ -54,19 +54,13 @@ fn path() -> std::path::PathBuf {
 pub fn init(cx: &mut App) {
     let keys = match std::fs::read(path()) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            log!(
-                "[recent] {} is unreadable, starting afresh: {err}",
-                path().display()
-            );
+            log!("[recent] {} is unreadable, starting afresh: {err}", path().display());
             Vec::new()
         }),
         // Not saved yet.
         Err(_) => Vec::new(),
     };
-    cx.set_global(Recent {
-        keys,
-        ..Recent::default()
-    });
+    cx.set_global(Recent { keys, ..Recent::default() });
     cx.on_app_quit(|cx| {
         flush(cx);
         async {}
@@ -76,9 +70,7 @@ pub fn init(cx: &mut App) {
 
 /// Most recent first.
 pub fn keys(cx: &App) -> Vec<String> {
-    cx.try_global::<Recent>()
-        .map(|r| r.keys.clone())
-        .unwrap_or_default()
+    cx.try_global::<Recent>().map(|r| r.keys.clone()).unwrap_or_default()
 }
 
 /// The user went to `key`: it moves to the front, and a save is scheduled
@@ -110,8 +102,7 @@ pub fn visit(key: &str, cx: &mut App) {
             }) else {
                 break;
             };
-            cx.background_spawn(async move { write(generation, &bytes) })
-                .await;
+            cx.background_spawn(async move { write(generation, &bytes) }).await;
         }
     })
     .detach();
@@ -128,9 +119,7 @@ pub fn flush(cx: &mut App) {
 }
 
 fn snapshot(keys: &[String]) -> Option<Vec<u8>> {
-    serde_json::to_vec(keys)
-        .map_err(|err| log!("[recent] couldn't serialize: {err}"))
-        .ok()
+    serde_json::to_vec(keys).map_err(|err| log!("[recent] couldn't serialize: {err}")).ok()
 }
 
 /// Write generation `generation` of the list unless a newer one is there.

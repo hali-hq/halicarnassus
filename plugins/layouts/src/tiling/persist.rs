@@ -58,10 +58,14 @@ impl Persist for Tile {
                 (Some(show), _, _) => show,
                 // Saved before panes held references.
                 (None, Some(panel), _) => format!("panel:{panel}"),
-                (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
+                (None, None, Some(thread)) => {
+                    format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default())
+                }
                 (None, None, None) => return None,
             };
-            let history = |v: &Value, key: &str| v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            let history = |v: &Value, key: &str| {
+                v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default()
+            };
             // Named since tabs can be renamed.
             let name = TabName::load;
             // Its other tabs (saved since panes have tabs).
@@ -72,7 +76,12 @@ impl Persist for Tile {
                     tabs.iter()
                         .filter_map(|t| {
                             let show = t.get("show").and_then(String::from_json)?;
-                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward"), name: name(t) })
+                            Some(Tab {
+                                show,
+                                back: history(t, "back"),
+                                forward: history(t, "forward"),
+                                name: name(t),
+                            })
                         })
                         .collect()
                 })
@@ -104,7 +113,11 @@ impl Persist for Tile {
             return None;
         }
         let sizes = value.get("sizes").and_then(Vec::<f32>::from_json).unwrap_or_default();
-        let sizes = if sizes.len() == children.len() { normalized(&sizes) } else { vec![1. / children.len() as f32; children.len()] };
+        let sizes = if sizes.len() == children.len() {
+            normalized(&sizes)
+        } else {
+            vec![1. / children.len() as f32; children.len()]
+        };
         let mut tile = Tile::Split { id, axis, sizes, children };
         tile.simplify();
         Some(tile)
@@ -156,12 +169,19 @@ impl Persist for Tiling {
         }
         let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
-            next_id: value.get("next_id").and_then(u32::from_json).unwrap_or(0).max(root.max_id() + 1),
+            next_id: value
+                .get("next_id")
+                .and_then(u32::from_json)
+                .unwrap_or(0)
+                .max(root.max_id() + 1),
             // The workspace sets it (`rebase`); trees from before workspaces start at 0.
             base: 0,
             project: None,
             focused,
-            recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
+            recent: value
+                .get("recent")
+                .and_then(Vec::<u32>::from_json)
+                .unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
             tab_menu: None,

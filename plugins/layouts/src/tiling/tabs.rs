@@ -117,7 +117,9 @@ impl Tiling {
     /// `reference` in a new tab of `pane` (the tab that shows it already
     /// comes to the front; an empty pane just shows it).
     pub(super) fn put_in_tab(&mut self, pane: u32, reference: &str) -> Result<u32, String> {
-        let Some(p) = self.root.pane_mut(pane) else { return Err(format!("There's no pane-{pane} here.")) };
+        let Some(p) = self.root.pane_mut(pane) else {
+            return Err(format!("There's no pane-{pane} here."));
+        };
         match p.tab_showing(reference) {
             Some(ix) => {
                 p.switch_tab(ix);
@@ -261,7 +263,12 @@ impl Tiling {
     /// The tab menu's name field changed, or got a key it intercepts
     /// (`key`). `None` if `input` isn't that field; else whether the tree
     /// changed.
-    pub(super) fn tab_menu_input(&mut self, input: &str, text: &str, key: Option<&str>) -> Option<bool> {
+    pub(super) fn tab_menu_input(
+        &mut self,
+        input: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Option<bool> {
         let pane = self.tab_menu.as_ref().map(|m| m.pane)?;
         if input != tab_name_input(pane) {
             return None;

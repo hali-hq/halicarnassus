@@ -2,13 +2,7 @@ use super::*;
 
 /// A pane's [left, top, width, height], unrounded.
 fn exact(t: &Tiling, id: u32) -> [f32; 4] {
-    let [x0, y0, x1, y1] = t
-        .root
-        .rects()
-        .into_iter()
-        .find(|(p, _)| *p == id)
-        .unwrap()
-        .1;
+    let [x0, y0, x1, y1] = t.root.rects().into_iter().find(|(p, _)| *p == id).unwrap().1;
     [x0, y0, x1 - x0, y1 - y0]
 }
 
@@ -16,10 +10,8 @@ fn exact(t: &Tiling, id: u32) -> [f32; 4] {
 fn four_columns(focus: u32) -> Tiling {
     let mut t = Tiling::default();
     let mut next = t.next_id;
-    t.root
-        .insert(3, conv(10), Axis::Horizontal, false, &mut next);
-    t.root
-        .insert(10, conv(11), Axis::Horizontal, false, &mut next);
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
     t.next_id = next;
     t.focus(focus);
     t
@@ -78,19 +70,13 @@ fn the_keys_select_an_edge_then_the_arrows_move_it_either_way() {
     let ([x, _, w, _], w11) = (exact(&t, 10), exact(&t, 11)[2]);
     assert!(t.resize_key("left"));
     assert!(near(exact(&t, 10)[2], w - RESIZE_STEP) && near(exact(&t, 10)[0], x));
-    assert!(
-        near(exact(&t, 11)[2], w11 + RESIZE_STEP),
-        "the neighbour takes the room"
-    );
+    assert!(near(exact(&t, 11)[2], w11 + RESIZE_STEP), "the neighbour takes the room");
     assert!(t.resize_key("right"));
     assert!(t.resize_key("right"));
     assert!(near(exact(&t, 10)[2], w + RESIZE_STEP));
     // ⇧: further.
     assert!(t.resize_key("shift-left"));
-    assert!(near(
-        exact(&t, 10)[2],
-        w + RESIZE_STEP - BIG_STEPS * RESIZE_STEP
-    ));
+    assert!(near(exact(&t, 10)[2], w + RESIZE_STEP - BIG_STEPS * RESIZE_STEP));
     // ⌃⌘← in the mode: its left edge instead.
     assert!(t.select_edge(Dir::Left));
     assert_eq!(selected_edge(&t), Some(edge(1, 1)));
@@ -118,8 +104,7 @@ fn nested_panes_select_the_divider_drawn_next_to_them() {
     let mut t = Tiling::default();
     let mut next = t.next_id;
     t.root.insert(3, conv(10), Axis::Vertical, false, &mut next);
-    t.root
-        .insert(10, conv(11), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
     t.next_id = next;
     t.focus(10);
     // ←: the sidebar's divider, in the outer split; →: the inner one.
@@ -131,10 +116,7 @@ fn nested_panes_select_the_divider_drawn_next_to_them() {
     let x11 = exact(&t, 11)[0];
     assert!(t.resize_key("left"));
     assert!(near(exact(&t, 11)[0], x11 - RESIZE_STEP));
-    assert!(
-        near(exact(&t, 3)[0], exact(&t, 10)[0]),
-        "the pane above stays put"
-    );
+    assert!(near(exact(&t, 3)[0], exact(&t, 10)[0]), "the pane above stays put");
 }
 
 #[test]
@@ -161,10 +143,7 @@ fn arrows_along_a_divider_go_to_a_junction_which_moves_every_way() {
     assert!(near(exact(&t, 3)[3], h), "← leaves the heights");
     assert!(t.resize_key("down"));
     assert!(near(exact(&t, 3)[3], h + RESIZE_STEP));
-    assert!(
-        near(exact(&t, 2)[2], w2 - RESIZE_STEP),
-        "↓ leaves the widths"
-    );
+    assert!(near(exact(&t, 2)[2], w2 - RESIZE_STEP), "↓ leaves the widths");
 }
 
 #[test]
@@ -173,10 +152,8 @@ fn a_junction_level_with_the_panes_middle_is_reached_either_way() {
     // between 10 and 11 halfway down, the middle of 3's side.
     let mut t = Tiling::default();
     let mut next = t.next_id;
-    t.root
-        .insert(3, conv(10), Axis::Horizontal, false, &mut next);
-    t.root
-        .insert(10, conv(11), Axis::Vertical, false, &mut next);
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Vertical, false, &mut next);
     t.next_id = next;
     t.focus(3);
     for arrow in ["down", "up"] {
@@ -191,10 +168,7 @@ fn a_crossing_moves_its_dividers_together() {
     let mut t = cross(3);
     assert!(t.select_edge(Dir::Right));
     assert!(!t.resize_key("down"));
-    assert_eq!(
-        selected_junction(&t),
-        Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)])
-    );
+    assert_eq!(selected_junction(&t), Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)]));
     assert!(t.resize_key("right"));
     assert!(near(exact(&t, 10)[0], 0.5 + RESIZE_STEP) && near(exact(&t, 12)[0], 0.5 + RESIZE_STEP));
     assert!(t.resize_key("up"));
@@ -215,10 +189,7 @@ fn tab_goes_round_the_focused_panes_edges_and_corners() {
     let mut t = cross(3);
     assert!(t.select_edge(Dir::Right));
     t.resize_key("tab");
-    assert_eq!(
-        selected_junction(&t),
-        Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)])
-    );
+    assert_eq!(selected_junction(&t), Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)]));
     t.resize_key("tab");
     assert_eq!(selected_edge(&t), Some(edge(1, 0)));
     t.resize_key("tab");
@@ -236,13 +207,7 @@ fn escape_puts_the_sizes_back_and_enter_keeps_them() {
     t.resize_key("left");
     assert!(t.resize_key("escape"));
     assert!(!t.resizing());
-    assert!(
-        sizes(&t)
-            .concat()
-            .iter()
-            .zip(start.concat())
-            .all(|(a, b)| near(*a, b))
-    );
+    assert!(sizes(&t).concat().iter().zip(start.concat()).all(|(a, b)| near(*a, b)));
 
     t.select_edge(Dir::Right);
     t.resize_key("left");
@@ -279,10 +244,7 @@ fn a_click_on_a_divider_or_where_they_meet_selects_it() {
     assert!(t.select_clicked("tile-2:0"));
     assert_eq!(selected_edge(&t), Some(edge(2, 0)));
     assert!(t.select_clicked("tile-5:0;tile-1:0;tile-2:0"));
-    assert_eq!(
-        selected_junction(&t),
-        Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)])
-    );
+    assert_eq!(selected_junction(&t), Some(vec![edge(1, 0), edge(2, 0), edge(5, 0)]));
     // Not ours, or not there: nothing.
     let mut t = cross(3);
     for bad in ["tile-9:0", "tile-2:1", "ws-1:0", ""] {

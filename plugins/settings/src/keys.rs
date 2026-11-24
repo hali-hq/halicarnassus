@@ -50,7 +50,8 @@ impl Keybindings {
             self.took_prop = Some(view.id);
             self.recording = None;
             self.conflict = None;
-            self.highlight = highlighted_setting(view).and_then(|s| s.strip_prefix("kb:").map(str::to_owned));
+            self.highlight =
+                highlighted_setting(view).and_then(|s| s.strip_prefix("kb:").map(str::to_owned));
             if let Some(id) = &self.highlight
                 && let Some(b) = host::keybindings().into_iter().find(|b| &b.id == id)
             {
@@ -66,9 +67,14 @@ impl Keybindings {
             .iter()
             .filter(|b| {
                 query.is_empty()
-                    || format!("{} {} {}", b.title, b.owner, b.keys.iter().map(|k| util::pretty_keys(k)).collect::<Vec<_>>().join(" "))
-                        .to_lowercase()
-                        .contains(&query)
+                    || format!(
+                        "{} {} {}",
+                        b.title,
+                        b.owner,
+                        b.keys.iter().map(|k| util::pretty_keys(k)).collect::<Vec<_>>().join(" ")
+                    )
+                    .to_lowercase()
+                    .contains(&query)
             })
             .collect();
         let mut groups: Vec<(String, Vec<&Keybinding>)> = Vec::new();
@@ -106,11 +112,20 @@ impl Keybindings {
                     .text_sm()
                     // Up 2px: centred on the text's capitals, not its line box.
                     .child(icon("search").size(13.).text_color("text-faint").mb(4.))
-                    .child(div().flex_1().min_w_0().child(text_input(FILTER_INPUT, "Filter shortcuts").max_lines(1))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text_input(FILTER_INPUT, "Filter shortcuts").max_lines(1)),
+                    ),
             )
-            .when_some(self.error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .when_some(self.error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
             .children(self.conflict_banner(&all))
-            .when(groups.is_empty(), |d| d.child(text("Nothing matches.").text_sm().text_color("text-muted")))
+            .when(groups.is_empty(), |d| {
+                d.child(text("Nothing matches.").text_sm().text_color("text-muted"))
+            })
             .children(groups.into_iter().map(|(owner, list)| {
                 div()
                     .flex_col()
@@ -149,61 +164,61 @@ impl Keybindings {
                         .child(icon("x").size(10.)),
                 )
         });
-        div()
-            .flex_col()
-            .rounded(8.)
-            .when(highlighted, |d| d.bg("accent-soft"))
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .px(8.)
-                    .py(5.)
-                    .rounded(8.)
-                    .hover(|d| d.bg("surface-hover"))
-                    .child(title(b, highlighted, scoped))
-                    .child(div().flex_row().flex_wrap().gap(4.).children(chips))
-                    .when_some(recording, |d, r| {
-                        d.child(
-                            div()
-                                .px(8.)
-                                .py(2.)
-                                .rounded(6.)
-                                .border_1()
-                                .border_color("accent")
-                                .bg("accent-soft")
-                                .text_xs()
-                                .text_color("accent")
-                                .child(if r.strokes.is_empty() {
-                                    "Press a shortcut…".to_owned()
-                                } else {
-                                    format!("{} …", util::pretty_keys(&r.strokes.join(" ")))
-                                }),
-                        )
-                    })
-                    .when(recording.is_none(), |d| {
-                        d.child(
-                            icon_button("plus")
-                                .tooltip(if b.single { "Add a key" } else { "Add a shortcut" })
-                                .on_click(action("kb-record", &b.id)),
-                        )
-                    })
-                    .when(changed && recording.is_none(), |d| {
-                        d.child(
-                            ghost_button("Reset")
-                                .tooltip(if b.defaults.is_empty() {
-                                    "Back to no shortcut".to_owned()
-                                } else {
-                                    format!(
-                                        "Back to {}",
-                                        b.defaults.iter().map(|k| util::pretty_keys(k)).collect::<Vec<_>>().join(", ")
-                                    )
-                                })
-                                .on_click(action("kb-reset", &b.id)),
-                        )
-                    }),
-            )
+        div().flex_col().rounded(8.).when(highlighted, |d| d.bg("accent-soft")).child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(8.)
+                .py(5.)
+                .rounded(8.)
+                .hover(|d| d.bg("surface-hover"))
+                .child(title(b, highlighted, scoped))
+                .child(div().flex_row().flex_wrap().gap(4.).children(chips))
+                .when_some(recording, |d, r| {
+                    d.child(
+                        div()
+                            .px(8.)
+                            .py(2.)
+                            .rounded(6.)
+                            .border_1()
+                            .border_color("accent")
+                            .bg("accent-soft")
+                            .text_xs()
+                            .text_color("accent")
+                            .child(if r.strokes.is_empty() {
+                                "Press a shortcut…".to_owned()
+                            } else {
+                                format!("{} …", util::pretty_keys(&r.strokes.join(" ")))
+                            }),
+                    )
+                })
+                .when(recording.is_none(), |d| {
+                    d.child(
+                        icon_button("plus")
+                            .tooltip(if b.single { "Add a key" } else { "Add a shortcut" })
+                            .on_click(action("kb-record", &b.id)),
+                    )
+                })
+                .when(changed && recording.is_none(), |d| {
+                    d.child(
+                        ghost_button("Reset")
+                            .tooltip(if b.defaults.is_empty() {
+                                "Back to no shortcut".to_owned()
+                            } else {
+                                format!(
+                                    "Back to {}",
+                                    b.defaults
+                                        .iter()
+                                        .map(|k| util::pretty_keys(k))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            })
+                            .on_click(action("kb-reset", &b.id)),
+                    )
+                }),
+        )
     }
 
     /// "⌘L is used by … Move it here?", shown at the top so it's seen.
@@ -212,25 +227,28 @@ impl Keybindings {
         let title = all.iter().find(|b| b.id == c.id).map(|b| b.title.clone()).unwrap_or_default();
         let names = c.with.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().join(", ");
         Some(
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .gap(8.)
-                        .px(10.)
-                        .py(6.)
-                        .rounded(8.)
-                        .bg("surface")
-                        .border_1()
-                        .border_color("warning")
-                        .child(
-                            text(format!("{} is used by {names}. Move it to {title}?", util::pretty_keys(&c.keys)))
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color("text"),
-                        )
-                        .child(primary_button("Move").flex_none().on_click("kb-move"))
-                        .child(ghost_button("Cancel").flex_none().on_click("kb-cancel")),
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(6.)
+                .rounded(8.)
+                .bg("surface")
+                .border_1()
+                .border_color("warning")
+                .child(
+                    text(format!(
+                        "{} is used by {names}. Move it to {title}?",
+                        util::pretty_keys(&c.keys)
+                    ))
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color("text"),
+                )
+                .child(primary_button("Move").flex_none().on_click("kb-move"))
+                .child(ghost_button("Cancel").flex_none().on_click("kb-cancel")),
         )
     }
 
@@ -241,7 +259,8 @@ impl Keybindings {
                 self.seq += 1;
                 self.conflict = None;
                 self.error = None;
-                self.recording = Some(Recording { id: arg.to_owned(), strokes: Vec::new(), seq: self.seq });
+                self.recording =
+                    Some(Recording { id: arg.to_owned(), strokes: Vec::new(), seq: self.seq });
                 host::capture_keys(true);
             }
             "kb-unbind" => {
@@ -259,7 +278,8 @@ impl Keybindings {
                 if let Some(c) = self.conflict.take() {
                     for (other, _) in &c.with {
                         if let Some(b) = find(other) {
-                            let keys: Vec<String> = b.keys.into_iter().filter(|k| *k != c.keys).collect();
+                            let keys: Vec<String> =
+                                b.keys.into_iter().filter(|k| *k != c.keys).collect();
                             self.set(other, Some(&keys));
                         }
                     }
@@ -330,7 +350,12 @@ impl Keybindings {
         // Only bindings in the same place clash: a command scoped to its
         // plugin's panes wins there over a global one with the same keys.
         let scoped = host::scoped_commands();
-        let scope = |id: &str| scoped.iter().any(|s| s == id).then(|| id.split('/').next().unwrap_or_default().to_owned());
+        let scope = |id: &str| {
+            scoped
+                .iter()
+                .any(|s| s == id)
+                .then(|| id.split('/').next().unwrap_or_default().to_owned())
+        };
         let mine = scope(&r.id);
         let with: Vec<(String, String)> = host::keybindings()
             .into_iter()

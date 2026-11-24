@@ -80,11 +80,7 @@ pub fn set(plugin: &str, panel: Option<String>, delay_ms: u32, cx: &mut App) {
     match panel {
         Some(panel) => {
             let delay = Duration::from_millis(u64::from(delay_ms)).min(MAX_DELAY);
-            hint.owner = Some(Owner {
-                plugin: plugin.to_owned(),
-                panel,
-                delay,
-            });
+            hint.owner = Some(Owner { plugin: plugin.to_owned(), panel, delay });
             hint.shown = None;
         }
         None => forget(plugin, cx),
@@ -153,21 +149,13 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
     let mut delays: Vec<Duration> = hint
         .owner
         .as_ref()
-        .map(|o| {
-            if hint.shown.is_some() {
-                Duration::ZERO
-            } else {
-                o.delay
-            }
-        })
+        .map(|o| if hint.shown.is_some() { Duration::ZERO } else { o.delay })
         .into_iter()
-        .chain(hint.watchers.iter().map(|w| {
-            if w.told.modified() {
-                Duration::ZERO
-            } else {
-                w.delay
-            }
-        }))
+        .chain(hint.watchers.iter().map(
+            |w| {
+                if w.told.modified() { Duration::ZERO } else { w.delay }
+            },
+        ))
         .collect();
     delays.sort();
     delays.dedup();
@@ -182,10 +170,7 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
             cx.background_executor().timer(delay).await;
             handle
                 .update(cx, |_, window, cx| {
-                    if cx
-                        .try_global::<ModifierHint>()
-                        .is_some_and(|h| h.generation == generation)
-                    {
+                    if cx.try_global::<ModifierHint>().is_some_and(|h| h.generation == generation) {
                         show(delay, window, cx);
                     }
                 })
@@ -286,9 +271,8 @@ fn hide(cx: &mut App) {
     let Some(hint) = cx.try_global::<ModifierHint>() else {
         return;
     };
-    let told: Vec<usize> = (0..hint.watchers.len())
-        .filter(|&i| hint.watchers[i].told.modified())
-        .collect();
+    let told: Vec<usize> =
+        (0..hint.watchers.len()).filter(|&i| hint.watchers[i].told.modified()).collect();
     if hint.shown.is_some() {
         cx.global_mut::<ModifierHint>().shown = None;
     }
@@ -323,9 +307,7 @@ fn tell(indices: &[usize], held: Modifiers, cx: &mut App) {
 fn free(window: &Window, cx: &App) -> bool {
     (window.is_window_active() || crate::dev::assume_focused())
         && !super::root::modal_open(cx)
-        && cx
-            .try_global::<PendingApprovals>()
-            .is_none_or(|p| p.0.is_empty())
+        && cx.try_global::<PendingApprovals>().is_none_or(|p| p.0.is_empty())
         && !super::keys::capturing(cx)
         && !legend_shown()
 }
@@ -373,12 +355,7 @@ mod tests {
 
     #[test]
     fn props_list_the_held_modifiers_in_order() {
-        let held = Modifiers {
-            platform: true,
-            shift: true,
-            control: true,
-            ..Modifiers::default()
-        };
+        let held = Modifiers { platform: true, shift: true, control: true, ..Modifiers::default() };
         assert_eq!(props(held), r#"{"modifiers":["ctrl","shift","cmd"]}"#);
         assert_eq!(props(Modifiers::default()), r#"{"modifiers":[]}"#);
     }

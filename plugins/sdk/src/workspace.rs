@@ -34,9 +34,17 @@ pub fn here() -> Here {
 
 /// A workspace tagged with `project` and showing `thread`: the thread if it's
 /// in that project (`project_of`), else the project.
-fn resolve(project: Option<String>, thread: Option<String>, project_of: impl Fn(&str) -> Option<String>) -> Here {
+fn resolve(
+    project: Option<String>,
+    thread: Option<String>,
+    project_of: impl Fn(&str) -> Option<String>,
+) -> Here {
     match (project, thread) {
-        (Some(project), Some(thread)) if project_of(&thread).as_deref() == Some(project.as_str()) => Here::Thread(thread),
+        (Some(project), Some(thread))
+            if project_of(&thread).as_deref() == Some(project.as_str()) =>
+        {
+            Here::Thread(thread)
+        }
         (Some(project), _) => Here::Project(project),
         (None, Some(thread)) => Here::Thread(thread),
         (None, None) => Here::Nothing,

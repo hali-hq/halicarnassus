@@ -212,7 +212,8 @@ pub fn reveal(plugin: &str, handle: u32, line: u64, cx: &mut App) {
     if let Some(file) = textfiles::get(plugin, handle) {
         *file.pending_cursor.lock().unwrap() = None;
     }
-    let view = cx.try_global::<Store>().and_then(|s| s.views.get(&(plugin.to_owned(), handle)).cloned());
+    let view =
+        cx.try_global::<Store>().and_then(|s| s.views.get(&(plugin.to_owned(), handle)).cloned());
     match view {
         Some(view) => view.update(cx, |v, cx| {
             v.anchor = None;
@@ -608,7 +609,9 @@ impl FileView {
             Verb::SelectUp => self.move_cursor(offset(self.from(), -1), true),
             Verb::SelectDown => self.move_cursor(offset(self.from(), 1), true),
             Verb::PageUp | Verb::SelectPageUp => self.page_by(-page_i, verb == Verb::SelectPageUp),
-            Verb::PageDown | Verb::SelectPageDown => self.page_by(page_i, verb == Verb::SelectPageDown),
+            Verb::PageDown | Verb::SelectPageDown => {
+                self.page_by(page_i, verb == Verb::SelectPageDown)
+            }
             Verb::Top => self.move_cursor(0, false),
             Verb::Bottom => self.move_cursor(self.last_line(), false),
             Verb::SelectTop => self.move_cursor(0, true),
@@ -638,7 +641,9 @@ impl FileView {
     fn copy(&self, cx: &mut Context<Self>) {
         let Some((first, last)) = self.selection().or(self.cursor.map(|c| (c, c))) else { return };
         let file = self.file.clone();
-        let read = cx.background_executor().spawn(async move { file.copy_range(first, last, COPY_LINE_LIMIT, COPY_LIMIT) });
+        let read = cx
+            .background_executor()
+            .spawn(async move { file.copy_range(first, last, COPY_LINE_LIMIT, COPY_LIMIT) });
         // On the app, not the view: the copy happens even if the view has
         // gone by then.
         cx.spawn(async move |_, cx| {
@@ -691,7 +696,12 @@ impl FileView {
         line.min(self.last_line())
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         let Some(bounds) = self.bounds else { return };
         let local = event.position - bounds.origin;
@@ -702,7 +712,8 @@ impl FileView {
         } else if local.y >= px(0.) && self.file.line_count() > 0 {
             let line = self.line_at(f32::from(local.y));
             // Shift-click extends the selection from where it started.
-            self.anchor = if event.modifiers.shift { self.anchor.or(self.cursor) } else { None }.or(Some(line));
+            self.anchor = if event.modifiers.shift { self.anchor.or(self.cursor) } else { None }
+                .or(Some(line));
             self.cursor = Some(line);
             self.drag = Drag::Lines;
         }
@@ -768,7 +779,11 @@ impl FileView {
             Choice::Set(language) => Some(language),
             Choice::Auto if self.guessed => return,
             Choice::Auto => {
-                let first = if total > 0 { self.file.lines(0, 1, 256).pop().unwrap_or_default() } else { String::new() };
+                let first = if total > 0 {
+                    self.file.lines(0, 1, 256).pop().unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 self.guessed = total > 0;
                 Language::detect(self.file.path(), &first)
             }
@@ -792,7 +807,9 @@ impl FileView {
         self.highlight_wait = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(INDEX_POLL).await;
-                let done = this.update(cx, |view, _| !view.highlights.as_ref().is_some_and(FileHighlights::pending));
+                let done = this.update(cx, |view, _| {
+                    !view.highlights.as_ref().is_some_and(FileHighlights::pending)
+                });
                 match done {
                     Ok(false) => {}
                     // Done, or the view is gone.
@@ -842,7 +859,14 @@ impl FileView {
     /// One row: `range` of line `line`'s (tab-expanded) `text`, with the
     /// line's search `matches` and highlight `spans` that fall in it.
     /// The line number shows on its first row.
-    fn row(&self, line: u64, text: &str, range: Range<usize>, matches: &[Range<usize>], spans: Option<&Spans>) -> impl IntoElement {
+    fn row(
+        &self,
+        line: u64,
+        text: &str,
+        range: Range<usize>,
+        matches: &[Range<usize>],
+        spans: Option<&Spans>,
+    ) -> impl IntoElement {
         let selected = self.selection().is_some_and(|(a, b)| (a..=b).contains(&line));
         let cursor = self.cursor == Some(line);
         let first = range.start == 0;
@@ -855,8 +879,17 @@ impl FileView {
             .into_iter()
             .flatten()
             // Spans come from another thread; never split a character.
-            .filter(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
-            .filter_map(|(r, kind)| Some((clip(r)?, HighlightStyle { color: Some(kind.color()), ..HighlightStyle::default() })))
+            .filter(|(r, _)| {
+                r.end <= text.len()
+                    && text.is_char_boundary(r.start)
+                    && text.is_char_boundary(r.end)
+            })
+            .filter_map(|(r, kind)| {
+                Some((
+                    clip(r)?,
+                    HighlightStyle { color: Some(kind.color()), ..HighlightStyle::default() },
+                ))
+            })
             .collect();
         let found: Vec<Range<usize>> = matches.iter().filter_map(clip).collect();
         // `range` is a whole line or a row from `wrap_rows`: on char boundaries.
@@ -868,10 +901,15 @@ impl FileView {
                 background_color: Some(theme::warning().opacity(0.35)),
                 ..HighlightStyle::default()
             };
-            let highlights = gpui::combine_highlights(colours, found.into_iter().map(|r| (r, style)));
+            let highlights =
+                gpui::combine_highlights(colours, found.into_iter().map(|r| (r, style)));
             StyledText::new(text).with_highlights(highlights).into_any_element()
         };
-        let number = if first { SharedString::from((line + 1).to_string()) } else { SharedString::default() };
+        let number = if first {
+            SharedString::from((line + 1).to_string())
+        } else {
+            SharedString::default()
+        };
         div()
             .h(px(self.line_h))
             .flex()
@@ -886,15 +924,17 @@ impl FileView {
                         .pr(px(self.char_w * 1.5))
                         .flex()
                         .justify_end()
-                        .text_color(if cursor || selected { theme::text_muted() } else { theme::text_faint() })
+                        .text_color(if cursor || selected {
+                            theme::text_muted()
+                        } else {
+                            theme::text_faint()
+                        })
                         .child(number),
                 )
             })
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    div().ml(px(-self.left)).pl(px(self.char_w)).whitespace_nowrap().child(content),
-                ),
-            )
+            .child(div().flex_1().min_w_0().overflow_hidden().child(
+                div().ml(px(-self.left)).pl(px(self.char_w)).whitespace_nowrap().child(content),
+            ))
     }
 }
 
@@ -918,7 +958,10 @@ impl Render for FileView {
         if self.wrap {
             // What fits beside the gutter, its padding and the scrollbar.
             let gutter = if self.line_numbers { self.gutter_w } else { 0. };
-            let width = self.bounds.map_or(800., |b| f32::from(b.size.width)) - gutter - self.char_w - SCROLLBAR_W;
+            let width = self.bounds.map_or(800., |b| f32::from(b.size.width))
+                - gutter
+                - self.char_w
+                - SCROLLBAR_W;
             self.cols = ((width / self.char_w).floor() as usize).max(8);
             self.left = 0.;
         } else {
@@ -962,9 +1005,14 @@ impl Render for FileView {
                 block = Some((n, self.file.block(n), spans));
             }
             let ix = (line % STRIDE) as usize;
-            let text = expand_tabs(block.as_ref().and_then(|(_, b, _)| b.get(ix)).map_or("", String::as_str));
+            let text = expand_tabs(
+                block.as_ref().and_then(|(_, b, _)| b.get(ix)).map_or("", String::as_str),
+            );
             let spans = block.as_ref().and_then(|(_, _, s)| s.as_ref()?.get(ix));
-            let matches = find.as_deref().map(|f| matches_in(&text, &f.query, f.case_sensitive)).unwrap_or_default();
+            let matches = find
+                .as_deref()
+                .map(|f| matches_in(&text, &f.query, f.case_sensitive))
+                .unwrap_or_default();
             let ranges = if self.wrap { wrap_rows(&text, self.cols) } else { vec![0..text.len()] };
             for range in ranges.into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX)) {
                 if lines.len() >= want {
@@ -1024,26 +1072,20 @@ impl Render for FileView {
             .child(div().flex().flex_col().mt(px(-self.shift)).children(lines))
             .when(scrollable && height > 0., |d| {
                 d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .w(px(SCROLLBAR_W))
-                        .h_full()
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(thumb_top))
-                                .right(px(2.))
-                                .w(px(SCROLLBAR_W - 4.))
-                                .h(px(thumb_h))
-                                .rounded_full()
-                                .bg(if self.drag == Drag::Thumb {
-                                    theme::text_faint()
-                                } else {
-                                    theme::border_strong()
-                                }),
-                        ),
+                    div().absolute().top_0().right_0().w(px(SCROLLBAR_W)).h_full().child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .right(px(2.))
+                            .w(px(SCROLLBAR_W - 4.))
+                            .h(px(thumb_h))
+                            .rounded_full()
+                            .bg(if self.drag == Drag::Thumb {
+                                theme::text_faint()
+                            } else {
+                                theme::border_strong()
+                            }),
+                    ),
                 )
             })
     }
@@ -1121,7 +1163,11 @@ fn walk_back(pos: Pos, n: u64, rows: impl Fn(u64) -> u64) -> (Pos, u64) {
 
 /// `from` moved by `delta` lines, not below 0.
 fn offset(from: u64, delta: i64) -> u64 {
-    if delta < 0 { from.saturating_sub(delta.unsigned_abs()) } else { from.saturating_add(delta.unsigned_abs()) }
+    if delta < 0 {
+        from.saturating_sub(delta.unsigned_abs())
+    } else {
+        from.saturating_add(delta.unsigned_abs())
+    }
 }
 
 /// Where `query` occurs in `text` (byte ranges), ASCII letters in either case
@@ -1156,16 +1202,22 @@ pub fn describe(plugin: &str, handle: u32, cx: &App) -> Option<Shown> {
     let first = (view.top + 1).min(end);
     let indexing = if view.file.is_indexed() { "" } else { " (indexing)" };
     let cursor = view.cursor.map(|line| format!(" · cursor {}", line + 1)).unwrap_or_default();
-    let selection = view.selection().map(|(a, b)| format!(" · selected {}–{}", a + 1, b + 1)).unwrap_or_default();
+    let selection = view
+        .selection()
+        .map(|(a, b)| format!(" · selected {}–{}", a + 1, b + 1))
+        .unwrap_or_default();
     let find = view.file.current_find().map(|f| {
         let info = f.info();
         let state = if info.done { "" } else { ", searching" };
         format!(" · {} matching lines for {:?}{state}", info.matches, info.query)
     });
     let find = find.unwrap_or_default();
-    let language = view.highlights.as_ref().map(|h| format!(" · {}", h.language().name())).unwrap_or_default();
+    let language =
+        view.highlights.as_ref().map(|h| format!(" · {}", h.language().name())).unwrap_or_default();
     let wrapped = if view.wrap { " · wrapped" } else { "" };
-    let summary = format!("lines {first}–{end} of {total}{indexing}{language}{wrapped}{cursor}{selection}{find}");
+    let summary = format!(
+        "lines {first}–{end} of {total}{indexing}{language}{wrapped}{cursor}{selection}{find}"
+    );
     let count = usize::try_from(end - view.top.min(end)).unwrap_or(0);
     let texts = view.file.lines(view.top, count, textfiles::VIEW_LINE_BYTES);
     let lines = (view.top..).zip(texts).collect();
@@ -1204,7 +1256,9 @@ mod tests {
 
     #[test]
     fn wraps_at_spaces_else_mid_word() {
-        let rows = |text: &str, cols| wrap_rows(text, cols).into_iter().map(|r| text[r].to_owned()).collect::<Vec<_>>();
+        let rows = |text: &str, cols| {
+            wrap_rows(text, cols).into_iter().map(|r| text[r].to_owned()).collect::<Vec<_>>()
+        };
         assert_eq!(rows("hello wide world", 8), ["hello ", "wide ", "world"]);
         assert_eq!(rows("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(rows("", 4), [""]);

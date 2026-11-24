@@ -60,11 +60,7 @@ impl Raised {
         let fd = self.child.stdin.as_ref()?.as_raw_fd();
         set_cloexec(fd, false);
         let pid = i32::try_from(self.child.id()).ok()?;
-        Some(CurtainHandoff {
-            pid,
-            fd,
-            window: self.window,
-        })
+        Some(CurtainHandoff { pid, fd, window: self.window })
     }
 
     /// The restart didn't happen: take the picture away.
@@ -80,10 +76,7 @@ pub async fn raise(cx: &mut AsyncApp) -> Option<Raised> {
     let started = Instant::now();
     match try_raise(cx).await {
         Ok(raised) => {
-            log!(
-                "[handoff] curtain up in {} ms",
-                started.elapsed().as_millis()
-            );
+            log!("[handoff] curtain up in {} ms", started.elapsed().as_millis());
             Some(raised)
         }
         Err(err) => {
@@ -95,9 +88,7 @@ pub async fn raise(cx: &mut AsyncApp) -> Option<Raised> {
 
 async fn try_raise(cx: &mut AsyncApp) -> Result<Raised, String> {
     let helper = helper().ok_or("there's no hal-curtain next to the app")?;
-    let window = cx
-        .update(|cx| cx.windows().first().copied())
-        .ok_or("there's no window")?;
+    let window = cx.update(|cx| cx.windows().first().copied()).ok_or("there's no window")?;
     let place = window
         .update(cx, |_, window, _| placement(window))
         .map_err(|_| "the window is gone".to_owned())??;
@@ -116,10 +107,7 @@ async fn try_raise(cx: &mut AsyncApp) -> Result<Raised, String> {
         .await
         .map_err(|err| format!("couldn't start {}: {err}", helper.display()))?;
     match show(&mut child, window, cx).await {
-        Ok(number) => Ok(Raised {
-            child,
-            window: number,
-        }),
+        Ok(number) => Ok(Raised { child, window: number }),
         Err(err) => {
             let _ = child.kill();
             reap(child);
@@ -165,14 +153,10 @@ async fn shown(child: &mut Child, cx: &mut AsyncApp) -> Result<isize, String> {
         if Instant::now() > deadline {
             return Err("the helper didn't show its window in time".into());
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(5))
-            .await;
+        cx.background_executor().timer(Duration::from_millis(5)).await;
     }
     let mut line = String::new();
-    BufReader::new(out)
-        .read_line(&mut line)
-        .map_err(|err| err.to_string())?;
+    BufReader::new(out).read_line(&mut line).map_err(|err| err.to_string())?;
     line.trim()
         .strip_prefix("shown ")
         .and_then(|number| number.parse().ok())
@@ -267,11 +251,7 @@ pub fn opened_behind(window: &gpui::Window) {
 
 /// The window has drawn a real frame: take the picture away (once).
 pub fn lift(cx: &mut App) {
-    let Some(curtain) = UP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    else {
+    let Some(curtain) = UP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
         return;
     };
     cx.spawn(async move |cx| {
@@ -281,28 +261,24 @@ pub fn lift(cx: &mut App) {
         unsafe { libc::close(curtain.fd) };
         super::mark("curtain lifted");
         let pid = curtain.pid;
-        let _ = std::thread::Builder::new()
-            .name("curtain-wait".into())
-            .spawn(move || {
-                let mut status = 0;
-                // SAFETY: plain syscall; the helper is this process's child (it
-                // was started before the `exec`).
-                while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                }
-            });
+        let _ = std::thread::Builder::new().name("curtain-wait".into()).spawn(move || {
+            let mut status = 0;
+            // SAFETY: plain syscall; the helper is this process's child (it
+            // was started before the `exec`).
+            while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        });
     })
     .detach();
 }
 
 /// Wait for a helper we started, off the main thread.
 fn reap(mut child: Child) {
-    let _ = std::thread::Builder::new()
-        .name("curtain-wait".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    let _ = std::thread::Builder::new().name("curtain-wait".into()).spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 #[cfg(test)]

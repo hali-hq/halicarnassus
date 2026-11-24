@@ -29,21 +29,9 @@ const NARROW: f32 = 460.;
 const KEYS: [(&str, &str, &[&str]); 9] = [
     ("next", "Task Manager: Next row", &["down", "j"]),
     ("prev", "Task Manager: Previous row", &["up", "k"]),
-    (
-        "expand",
-        "Task Manager: Show what's inside",
-        &["right", "l"],
-    ),
-    (
-        "collapse",
-        "Task Manager: Hide what's inside",
-        &["left", "h"],
-    ),
-    (
-        "open",
-        "Task Manager: Open the thread, or show what's inside",
-        &["enter"],
-    ),
+    ("expand", "Task Manager: Show what's inside", &["right", "l"]),
+    ("collapse", "Task Manager: Hide what's inside", &["left", "h"]),
+    ("open", "Task Manager: Open the thread, or show what's inside", &["enter"]),
     ("end", "Task Manager: End process", &["x"]),
     ("force", "Task Manager: Force end process", &["shift-x"]),
     ("reload", "Task Manager: Reload plugin", &["r"]),
@@ -79,12 +67,7 @@ struct Saved {
     collapsed: Vec<String>,
     selected: String,
 }
-persist!(Saved {
-    sort,
-    expanded,
-    collapsed,
-    selected
-});
+persist!(Saved { sort, expanded, collapsed, selected });
 
 #[derive(Default)]
 struct TaskManager {
@@ -203,19 +186,11 @@ impl Plugin for TaskManager {
             self.saved.selected.clone_from(&rows[ix].node.key);
         }
         let body = match &self.now {
-            Some(now) if now.sampled_at > 0 => div()
-                .id(ROWS)
-                .flex_1()
-                .min_h_0()
-                .scroll_y()
-                .flex_col()
-                .px(6.)
-                .py(4.)
-                .children(
-                    rows.iter()
-                        .enumerate()
-                        .map(|(ix, r)| row(r, Some(ix) == selected, wide)),
-                ),
+            Some(now) if now.sampled_at > 0 => {
+                div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().px(6.).py(4.).children(
+                    rows.iter().enumerate().map(|(ix, r)| row(r, Some(ix) == selected, wide)),
+                )
+            }
             _ => div()
                 .flex_1()
                 .flex_row()
@@ -243,10 +218,7 @@ impl Plugin for TaskManager {
                 host::request_render();
             }
             UiEvent::Command(command) if command == "open" => {
-                host::open(
-                    &Ref::panel(format!("{ID}/{PANEL}")).to_string(),
-                    Placement::Auto,
-                );
+                host::open(&Ref::panel(format!("{ID}/{PANEL}")).to_string(), Placement::Auto);
             }
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
@@ -272,11 +244,11 @@ impl Plugin for TaskManager {
                 self.refresh();
                 Ok(self.report())
             }
-            "help" | "" => Ok(
-                "usage: what the app, its plugins and every process under it use now \
+            "help" | "" => {
+                Ok("usage: what the app, its plugins and every process under it use now \
                                (memory, and CPU since the last reading)."
-                    .into(),
-            ),
+                    .into())
+            }
             other => Err(format!("No method \"{other}\" (try `help`).")),
         }
     }
@@ -286,10 +258,7 @@ impl TaskManager {
     /// Read the figures now, keeping the previous reading for CPU rates.
     fn refresh(&mut self) {
         let sample = host::resource_usage();
-        let changed = self
-            .now
-            .as_ref()
-            .is_none_or(|now| now.sampled_at != sample.sampled_at);
+        let changed = self.now.as_ref().is_none_or(|now| now.sampled_at != sample.sampled_at);
         if changed {
             self.before = self.now.take();
         }
@@ -317,15 +286,10 @@ impl TaskManager {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS
-                .iter()
-                .map(|(name, ..)| (*name, host::keys_for(name)))
-                .collect();
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
             host::set_view_keys(
-                &keys
-                    .iter()
-                    .flat_map(|(_, k)| k.iter().cloned())
-                    .collect::<Vec<_>>(),
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
             );
             self.keys = Some(keys);
         }
@@ -337,10 +301,8 @@ impl TaskManager {
         let Some(now) = &self.now else {
             return Vec::new();
         };
-        let titles: HashMap<String, String> = host::threads()
-            .into_iter()
-            .map(|t| (t.id, t.title.unwrap_or_default()))
-            .collect();
+        let titles: HashMap<String, String> =
+            host::threads().into_iter().map(|t| (t.id, t.title.unwrap_or_default())).collect();
         let nodes = tree(now, self.before.as_ref(), &titles);
         let mut rows = Vec::new();
         let expanded: HashSet<&str> = self.saved.expanded.iter().map(String::as_str).collect();
@@ -359,11 +321,7 @@ impl TaskManager {
             return None;
         }
         let gone = self.last_selected.min(rows.len() - 1);
-        Some(
-            rows.iter()
-                .position(|r| r.node.key == self.saved.selected)
-                .unwrap_or(gone),
-        )
+        Some(rows.iter().position(|r| r.node.key == self.saved.selected).unwrap_or(gone))
     }
 
     fn select(&mut self, key: &str) {
@@ -419,9 +377,8 @@ impl TaskManager {
 
     /// A key the panel took while it had the keyboard.
     fn key(&mut self, key: &str) {
-        let Some((name, ..)) = KEYS
-            .iter()
-            .find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
         else {
             return;
         };
@@ -534,18 +491,15 @@ impl TaskManager {
             return div();
         };
         let total = now.app.footprint + now.processes.iter().map(|p| p.footprint).sum::<u64>();
-        let cpu = rate(
-            now.app.cpu_ns,
-            self.before.as_ref().map(|b| b.app.cpu_ns),
-            self.elapsed_ns(),
-        )
-        .map(|app| {
-            app + now
-                .processes
-                .iter()
-                .filter_map(|p| rate(p.cpu_ns, self.before_cpu(p.pid), self.elapsed_ns()))
-                .sum::<f64>()
-        });
+        let cpu =
+            rate(now.app.cpu_ns, self.before.as_ref().map(|b| b.app.cpu_ns), self.elapsed_ns())
+                .map(|app| {
+                    app + now
+                        .processes
+                        .iter()
+                        .filter_map(|p| rate(p.cpu_ns, self.before_cpu(p.pid), self.elapsed_ns()))
+                        .sum::<f64>()
+                });
         let mut parts = vec![format!("{} in all", bytes(total))];
         if let Some(cpu) = cpu {
             parts.push(format!("{} CPU", percent(cpu)));
@@ -563,18 +517,8 @@ impl TaskManager {
             .px(12.)
             .pt(10.)
             .pb(6.)
-            .child(
-                text("Halicarnassus and everything it runs")
-                    .text_sm()
-                    .medium()
-                    .truncate(),
-            )
-            .child(
-                text(parts.join(" · "))
-                    .text_xs()
-                    .text_color("text-muted")
-                    .nowrap(),
-            )
+            .child(text("Halicarnassus and everything it runs").text_sm().medium().truncate())
+            .child(text(parts.join(" · ")).text_xs().text_color("text-muted").nowrap())
     }
 
     fn header(&self, wide: bool) -> El {
@@ -601,42 +545,22 @@ impl TaskManager {
             .border_b(1.)
             .border_color("border")
             .text_xs()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(column("Task", Sort::Name, "name")),
-            )
+            .child(div().flex_1().min_w_0().child(column("Task", Sort::Name, "name")))
             .child(div().w(84.).flex_row().justify_end().child(column(
                 "Memory",
                 Sort::Memory,
                 "memory",
             )))
-            .child(
-                div()
-                    .w(64.)
-                    .flex_row()
-                    .justify_end()
-                    .child(column("CPU", Sort::Cpu, "cpu")),
-            )
+            .child(div().w(64.).flex_row().justify_end().child(column("CPU", Sort::Cpu, "cpu")))
             .when(wide, |d| {
-                d.child(
-                    div()
-                        .w(64.)
-                        .text_right()
-                        .text_color("text-faint")
-                        .child("PID"),
-                )
+                d.child(div().w(64.).text_right().text_color("text-faint").child("PID"))
             })
             .child(div().w(54.))
     }
 
     fn footer(&self) -> El {
         let key = |name: &str| {
-            self.keys_of(name)
-                .first()
-                .map(|k| util::pretty_keys(k))
-                .unwrap_or_default()
+            self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
         };
         let hints = [
             format!("{}{} select", key("prev"), key("next")),
@@ -652,14 +576,7 @@ impl TaskManager {
             .border_t(1.)
             .border_color("border")
             .when_some(self.status.clone(), |d, status| {
-                d.child(
-                    div()
-                        .px(12.)
-                        .pt(6.)
-                        .text_xs()
-                        .text_color("text-muted")
-                        .child(status),
-                )
+                d.child(div().px(12.).pt(6.).text_xs().text_color("text-muted").child(status))
             })
             .child(
                 div()
@@ -678,23 +595,11 @@ impl TaskManager {
         let mut out = String::new();
         let expand_all = |_: &Node| true;
         let Some(now) = &self.now else { return out };
-        let titles: HashMap<String, String> = host::threads()
-            .into_iter()
-            .map(|t| (t.id, t.title.unwrap_or_default()))
-            .collect();
+        let titles: HashMap<String, String> =
+            host::threads().into_iter().map(|t| (t.id, t.title.unwrap_or_default())).collect();
         let mut rows = Vec::new();
-        flatten(
-            tree(now, self.before.as_ref(), &titles),
-            0,
-            Sort::Memory,
-            &expand_all,
-            &mut rows,
-        );
-        let _ = writeln!(
-            out,
-            "{:<56} {:>10} {:>7} {:>7}",
-            "Task", "Memory", "CPU", "PID"
-        );
+        flatten(tree(now, self.before.as_ref(), &titles), 0, Sort::Memory, &expand_all, &mut rows);
+        let _ = writeln!(out, "{:<56} {:>10} {:>7} {:>7}", "Task", "Memory", "CPU", "PID");
         for row in rows {
             let n = &row.node;
             let mut label = format!("{}{}", "  ".repeat(row.depth), n.label);
@@ -727,12 +632,7 @@ impl TaskManager {
     }
 
     fn before_cpu(&self, pid: u32) -> Option<u64> {
-        self.before
-            .as_ref()?
-            .processes
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| p.cpu_ns)
+        self.before.as_ref()?.processes.iter().find(|p| p.pid == pid).map(|p| p.cpu_ns)
     }
 }
 
@@ -742,34 +642,24 @@ fn row(row: &Row, selected: bool, wide: bool) -> El {
     let key = &node.key;
     let faint = matches!(node.target, Target::None) && row.depth > 0;
     let chevron = if row.expandable {
-        icon_button(if row.open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        })
-        .on_click(format!("toggle:{key}"))
+        icon_button(if row.open { "chevron-down" } else { "chevron-right" })
+            .on_click(format!("toggle:{key}"))
     } else {
         div().w(24.).flex_none()
     };
     let button = |name: &str, tip: &str, act: &str| {
-        icon_button(name)
-            .tooltip(tip.to_owned())
-            .on_click(format!("{act}:{key}"))
+        icon_button(name).tooltip(tip.to_owned()).on_click(format!("{act}:{key}"))
     };
-    let buttons = div()
-        .w(54.)
-        .flex_none()
-        .flex_row()
-        .justify_end()
-        .gap(2.)
-        .when(selected, |d| match &node.target {
+    let buttons = div().w(54.).flex_none().flex_row().justify_end().gap(2.).when(selected, |d| {
+        match &node.target {
             Target::Thread { .. } => d
                 .child(button("message", "Open the thread", "open"))
                 .child(button("stop", "End its Claude session", "end")),
             Target::Process(_) => d.child(button("x", "End process", "end")),
             Target::Plugin(_) => d.child(button("refresh", "Reload plugin", "reload")),
             Target::None => d,
-        });
+        }
+    });
     div()
         .flex_row()
         .items_center()
@@ -795,9 +685,7 @@ fn row(row: &Row, selected: bool, wide: bool) -> El {
                 .items_center()
                 .gap(6.)
                 .pl(6.)
-                .when(!node.tooltip.is_empty(), |d| {
-                    d.tooltip(node.tooltip.clone())
-                })
+                .when(!node.tooltip.is_empty(), |d| d.tooltip(node.tooltip.clone()))
                 .child(
                     div()
                         .truncate()
@@ -858,16 +746,10 @@ fn tree(
         .map(|b| b.sampled_at)
         .filter(|&b| b > 0 && now.sampled_at > b)
         .map(|b| (now.sampled_at - b) * 1_000_000);
-    let cpu_before: HashMap<u32, u64> = before
-        .map(|b| b.processes.iter().map(|p| (p.pid, p.cpu_ns)).collect())
-        .unwrap_or_default();
+    let cpu_before: HashMap<u32, u64> =
+        before.map(|b| b.processes.iter().map(|p| (p.pid, p.cpu_ns)).collect()).unwrap_or_default();
     let busy_before: HashMap<&str, u64> = before
-        .map(|b| {
-            b.plugins
-                .iter()
-                .map(|p| (p.id.as_str(), p.busy_ns))
-                .collect()
-        })
+        .map(|b| b.plugins.iter().map(|p| (p.id.as_str(), p.busy_ns)).collect())
         .unwrap_or_default();
     let cpu_of = |p: &ProcessUsage| rate(p.cpu_ns, cpu_before.get(&p.pid).copied(), elapsed);
 
@@ -890,10 +772,7 @@ fn tree(
                 "message",
             );
             g.tooltip = "A thread's Claude session, and what it runs".into();
-            g.target = Target::Thread {
-                id: thread.clone(),
-                pid: root.pid,
-            };
+            g.target = Target::Thread { id: thread.clone(), pid: root.pid };
             g
         } else if let Some((plugin, id)) = &root.plugin_process {
             let name = now
@@ -1055,10 +934,7 @@ fn flatten(
 ) {
     if depth == 0 {
         // The app first; the rest by the sort.
-        let app = nodes
-            .iter()
-            .position(|n| n.key == "app")
-            .map(|ix| nodes.remove(ix));
+        let app = nodes.iter().position(|n| n.key == "app").map(|ix| nodes.remove(ix));
         sort_nodes(&mut nodes, sort);
         if let Some(app) = app {
             nodes.insert(0, app);
@@ -1072,12 +948,7 @@ fn flatten(
             sort_nodes(&mut children, sort);
         }
         let expandable = !children.is_empty();
-        out.push(Row {
-            depth,
-            expandable,
-            open,
-            node,
-        });
+        out.push(Row { depth, expandable, open, node });
         if open {
             flatten(children, depth + 1, sort, is_open, out);
         }
@@ -1117,11 +988,7 @@ fn bytes(n: u64) -> String {
         format!("{:.0} KB", n / KB)
     } else if n < KB * KB * KB {
         let mb = n / KB / KB;
-        if mb < 100. {
-            format!("{mb:.1} MB")
-        } else {
-            format!("{mb:.0} MB")
-        }
+        if mb < 100. { format!("{mb:.1} MB") } else { format!("{mb:.0} MB") }
     } else {
         format!("{:.2} GB", n / KB / KB / KB)
     }
@@ -1177,10 +1044,7 @@ mod tests {
         assert_eq!(percent(0.01), "0%");
         assert_eq!(percent(3.21), "3.2%");
         assert_eq!(percent(42.4), "42%");
-        assert_eq!(
-            rate(2_000_000, Some(1_000_000), Some(10_000_000)),
-            Some(10.)
-        );
+        assert_eq!(rate(2_000_000, Some(1_000_000), Some(10_000_000)), Some(10.));
         assert_eq!(rate(2_000_000, None, Some(10_000_000)), None);
     }
 
@@ -1188,10 +1052,7 @@ mod tests {
     fn a_session_groups_what_it_runs() {
         let mut claude = process(10, 1, "claude", 100 << 20, 0);
         claude.thread = Some("t1".into());
-        let before = sample(
-            1000,
-            vec![claude.clone(), process(11, 10, "zsh", 2 << 20, 0)],
-        );
+        let before = sample(1000, vec![claude.clone(), process(11, 10, "zsh", 2 << 20, 0)]);
         claude.cpu_ns = 500_000_000;
         let now = sample(
             2000,
@@ -1204,20 +1065,11 @@ mod tests {
         );
         let titles = HashMap::from([("t1".to_owned(), "Fix the bug".to_owned())]);
         let nodes = tree(&now, Some(&before), &titles);
-        let session = nodes
-            .iter()
-            .find(|n| n.key == "thread:t1")
-            .expect("a group for the session");
+        let session = nodes.iter().find(|n| n.key == "thread:t1").expect("a group for the session");
         assert_eq!(session.label, "Fix the bug");
         assert_eq!(session.memory, Some(152 << 20));
         assert_eq!(session.cpu, Some(50.));
-        assert_eq!(
-            session.target,
-            Target::Thread {
-                id: "t1".into(),
-                pid: 10
-            }
-        );
+        assert_eq!(session.target, Target::Thread { id: "t1".into(), pid: 10 });
         // claude › zsh › cargo
         assert_eq!(session.children.len(), 1);
         assert_eq!(session.children[0].label, "claude");
@@ -1227,13 +1079,7 @@ mod tests {
         assert!(git.children.is_empty());
 
         let mut rows = Vec::new();
-        flatten(
-            nodes,
-            0,
-            Sort::Memory,
-            &|n: &Node| n.open_by_default,
-            &mut rows,
-        );
+        flatten(nodes, 0, Sort::Memory, &|n: &Node| n.open_by_default, &mut rows);
         let keys: Vec<&str> = rows.iter().map(|r| r.node.key.as_str()).collect();
         // The app first, open; then by memory: the session, plugins, git.
         assert_eq!(

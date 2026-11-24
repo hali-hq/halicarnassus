@@ -134,18 +134,12 @@ mod tests {
         assert_eq!(
             list,
             [
-                Worktree {
-                    path: "/r/main".into(),
-                    branch: Some("main".into())
-                },
+                Worktree { path: "/r/main".into(), branch: Some("main".into()) },
                 Worktree {
                     path: "/r/.claude/worktrees/text-blocks".into(),
                     branch: Some("worktree-text-blocks".into())
                 },
-                Worktree {
-                    path: "/r/wt/detached".into(),
-                    branch: None
-                },
+                Worktree { path: "/r/wt/detached".into(), branch: None },
             ]
         );
         assert_eq!(list[1].name(), "text-blocks");

@@ -38,9 +38,8 @@ impl Lanes {
     /// Place the next commit and say how to draw its row.
     pub fn next(&mut self, hash: &str, parents: &[String]) -> Row {
         let before: Vec<bool> = self.slots.iter().map(Option::is_some).collect();
-        let waiting: Vec<usize> = (0..self.slots.len())
-            .filter(|&i| self.slots[i].as_deref() == Some(hash))
-            .collect();
+        let waiting: Vec<usize> =
+            (0..self.slots.len()).filter(|&i| self.slots[i].as_deref() == Some(hash)).collect();
         let lane = match waiting.first() {
             Some(&lane) => lane,
             None => self.free(),

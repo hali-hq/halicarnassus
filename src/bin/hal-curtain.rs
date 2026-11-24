@@ -74,10 +74,7 @@ mod macos {
         };
         let num = |s: &String| s.parse::<f64>().map_err(|_| usage());
         Ok(Args {
-            frame: NSRect::new(
-                NSPoint::new(num(x)?, num(y)?),
-                NSSize::new(num(w)?, num(h)?),
-            ),
+            frame: NSRect::new(NSPoint::new(num(x)?, num(y)?), NSSize::new(num(w)?, num(h)?)),
             float: level == "float",
             above: above.parse().map_err(|_| usage())?,
         })
@@ -93,10 +90,7 @@ mod macos {
         let window = make_window(&args, mtm);
 
         let mut line = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(|err| err.to_string())?;
+        std::io::stdin().lock().read_line(&mut line).map_err(|err| err.to_string())?;
         let image = picture(&line)?;
         let view = NSImageView::imageViewWithImage(&image, mtm);
         view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
@@ -237,11 +231,7 @@ mod macos {
 
     /// Whether stdin has hit end of file (or failed): the app let go of us.
     fn stdin_closed() -> bool {
-        let mut pfd = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd; a zero timeout doesn't block.
         let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
         if ready <= 0 {

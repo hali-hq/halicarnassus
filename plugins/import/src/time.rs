@@ -22,11 +22,7 @@ pub fn parse_iso_ms(text: &str) -> Option<u64> {
     }
     let mut ms = 0;
     if b.get(19) == Some(&b'.') {
-        let digits: String = text[20..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .take(3)
-            .collect();
+        let digits: String = text[20..].chars().take_while(char::is_ascii_digit).take(3).collect();
         let n: i64 = digits.parse().ok()?;
         ms = n * 10_i64.pow(3 - digits.len() as u32);
     }
@@ -52,14 +48,8 @@ mod tests {
     #[test]
     fn parses() {
         assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            parse_iso_ms("2026-11-02T16:54:41.449Z"),
-            Some(1_793_638_481_449)
-        );
-        assert_eq!(
-            parse_iso_ms("2000-02-29T12:00:00.5Z"),
-            Some(951_825_600_500)
-        );
+        assert_eq!(parse_iso_ms("2026-11-02T16:54:41.449Z"), Some(1_793_638_481_449));
+        assert_eq!(parse_iso_ms("2000-02-29T12:00:00.5Z"), Some(951_825_600_500));
         assert_eq!(parse_iso_ms("not a date"), None);
     }
 }

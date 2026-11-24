@@ -68,13 +68,8 @@ pub fn track(stop: u32, stops: u32, focused: bool, bounds: TrackBounds) -> Div {
     #[allow(clippy::cast_precision_loss, reason = "a slider has few stops")]
     let at = |stop: u32| stop.min(last) as f32 / last as f32;
     let fraction = at(stop);
-    let bar = |d: Div| {
-        d.absolute()
-            .top(relative(0.5))
-            .mt(px(-TRACK / 2.))
-            .h(px(TRACK))
-            .rounded_full()
-    };
+    let bar =
+        |d: Div| d.absolute().top(relative(0.5)).mt(px(-TRACK / 2.)).h(px(TRACK)).rounded_full();
     let ticks = (stops <= MAX_TICKS).then(|| {
         (stop + 1..stops).map(|s| {
             div()
@@ -121,12 +116,7 @@ pub fn track(stop: u32, stops: u32, focused: bool, bounds: TrackBounds) -> Div {
         .left(px(INSET))
         .right(px(INSET))
         .child(bar(div()).left_0().right_0().bg(theme::border_strong()))
-        .child(
-            bar(div())
-                .left_0()
-                .w(relative(fraction))
-                .bg(theme::accent()),
-        )
+        .child(bar(div()).left_0().w(relative(fraction)).bg(theme::accent()))
         .children(ticks.into_iter().flatten())
         .child(thumb)
         .child(measure)
@@ -139,10 +129,7 @@ mod tests {
     use super::*;
 
     fn track_at(x: f32, width: f32) -> Bounds<Pixels> {
-        Bounds {
-            origin: point(px(x), px(0.)),
-            size: size(px(width), px(20.)),
-        }
+        Bounds { origin: point(px(x), px(0.)), size: size(px(width), px(20.)) }
     }
 
     #[test]

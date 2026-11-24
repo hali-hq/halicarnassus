@@ -62,10 +62,7 @@ struct Shared {
     asked: Option<Instant>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared {
-    latest: None,
-    asked: None,
-});
+static SHARED: Mutex<Shared> = Mutex::new(Shared { latest: None, asked: None });
 static SAMPLER: OnceLock<Option<Thread>> = OnceLock::new();
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
@@ -139,11 +136,7 @@ pub fn sample() -> Sample {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let pid = std::process::id();
-    Sample {
-        at_ms,
-        app: sys::app_sample(pid),
-        processes: sys::descendants(pid),
-    }
+    Sample { at_ms, app: sys::app_sample(pid), processes: sys::descendants(pid) }
 }
 
 /// What the system says: macOS's process and VM calls.
@@ -163,10 +156,7 @@ mod sys {
         // GPU memory the process owns: what's mapped (IOAccelerator regions) and
         // what isn't (textures, buffers), as the kernel tags it.
         let gpu = vm.map_or(0, |vm| {
-            ledger(
-                vm.ledger_tag_graphics_footprint,
-                vm.ledger_tag_graphics_footprint_compressed,
-            )
+            ledger(vm.ledger_tag_graphics_footprint, vm.ledger_tag_graphics_footprint_compressed)
         });
         // The window's frame buffers: IOSurfaces the process owns, which the
         // kernel counts as purgeable memory that's in use (as it does the odd
@@ -174,10 +164,7 @@ mod sys {
         // which also hold surfaces other processes own (WebKit's layers, which
         // its GPU process pays for) and surfaces the system may empty at will.
         let surfaces = vm.map_or(0, |vm| {
-            ledger(
-                vm.ledger_purgeable_nonvolatile,
-                vm.ledger_purgeable_novolatile_compressed,
-            )
+            ledger(vm.ledger_purgeable_nonvolatile, vm.ledger_purgeable_novolatile_compressed)
         });
         AppSample {
             footprint: rusage.map_or(0, |r| r.footprint),
@@ -315,13 +302,7 @@ mod sys {
         let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         // SAFETY: `info` has room for a `proc_bsdinfo`, the size passed.
         let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
         };
         if written != size {
             return None;
@@ -487,10 +468,7 @@ mod tests {
 
     #[test]
     fn children_are_listed_with_their_parent() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
         let pid = child.id();
         let sample = sample();
         let found = sample.processes.iter().find(|p| p.pid == pid).cloned();

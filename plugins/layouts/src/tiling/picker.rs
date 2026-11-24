@@ -45,7 +45,10 @@ impl Tiling {
     /// title menu.
     pub fn shows_picker(&self) -> bool {
         self.menu.is_some()
-            || self.pane_ids().into_iter().any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
+            || self
+                .pane_ids()
+                .into_iter()
+                .any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
     }
 
     pub(super) fn query_for(&self, pane: u32) -> &str {
@@ -107,8 +110,10 @@ impl Tiling {
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
         let catalog = with_files(host::catalog(), self.query_for(pane));
-        let (recent, active, live, open) = (host::recent(), active_ref(), live_now(), self.open_references());
-        let ranking = Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
+        let (recent, active, live, open) =
+            (host::recent(), active_ref(), live_now(), self.open_references());
+        let ranking =
+            Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
         let rows = picker_items(&catalog, self.query_for(pane), &ranking);
         match key {
             "up" | "down" => {
@@ -117,7 +122,10 @@ impl Tiling {
                     _ => (self.picked + 1).min(rows.len().saturating_sub(1)),
                 };
                 let searching = !self.query_for(pane).trim().is_empty();
-                host::scroll_to_child(&picker_list_id(pane), picker_row(&rows, self.picked, searching));
+                host::scroll_to_child(
+                    &picker_list_id(pane),
+                    picker_row(&rows, self.picked, searching),
+                );
             }
             "enter" => match rows.get(self.picked).map(|r| r.pick) {
                 Some(Pick::NewThread) => return self.new_thread_in(pane),
@@ -167,7 +175,14 @@ impl Tiling {
                 section = Some(row.section);
                 if let Some(heading) = row.section.heading() {
                     list = list.child(
-                        div().px(10.).pt(8.).pb(2.).text_xs().medium().text_color("text-faint").child(heading),
+                        div()
+                            .px(10.)
+                            .pt(8.)
+                            .pb(2.)
+                            .text_xs()
+                            .medium()
+                            .text_color("text-faint")
+                            .child(heading),
                     );
                 }
             }
@@ -177,9 +192,14 @@ impl Tiling {
                 Pick::NewThread => None,
             };
             let (icon_name, title, detail, status, current, click) = match row.pick {
-                Pick::NewThread => {
-                    ("plus", "New thread".to_owned(), String::new(), None, false, action("tile-new-thread", id))
-                }
+                Pick::NewThread => (
+                    "plus",
+                    "New thread".to_owned(),
+                    String::new(),
+                    None,
+                    false,
+                    action("tile-new-thread", id),
+                ),
                 Pick::Item(item) => (
                     item.entry.icon.as_deref().unwrap_or("layout"),
                     item.entry.title.clone(),
@@ -201,9 +221,21 @@ impl Tiling {
                     .when(picked, |d| d.bg("surface-hover"))
                     .hover(|s| s.bg("surface-hover"))
                     .on_click(click)
-                    .child(icon(icon_name).size(13.).flex_none().text_color(if current { "accent" } else { "text-faint" }))
+                    .child(icon(icon_name).size(13.).flex_none().text_color(if current {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(detail))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child(detail),
+                    )
                     .when_some(last_active, |d, ago| {
                         d.child(div().flex_none().text_xs().text_color("text-faint").child(ago))
                     })
@@ -223,7 +255,9 @@ impl Tiling {
             );
         }
         if rows.is_empty() {
-            list = list.child(div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"));
+            list = list.child(
+                div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"),
+            );
         }
         div()
             .flex_col()
@@ -239,9 +273,12 @@ impl Tiling {
                     .border_color("border")
                     .text_sm()
                     .child(
-                        text_input(filter_id(id), "Search conversations, panels, terminals, files…")
-                            .max_lines(1)
-                            .intercept(&["up", "down", "enter", "escape"]),
+                        text_input(
+                            filter_id(id),
+                            "Search conversations, panels, terminals, files…",
+                        )
+                        .max_lines(1)
+                        .intercept(&["up", "down", "enter", "escape"]),
                     ),
             )
             .child(list)
@@ -360,7 +397,11 @@ thread_local! {
 /// can open any file, not just the open ones.
 pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
     let query = query.trim();
-    let Some(cwd) = (!query.is_empty()).then(host::active_thread).flatten().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+    let Some(cwd) = (!query.is_empty())
+        .then(host::active_thread)
+        .flatten()
+        .and_then(|t| host::thread(&t))
+        .map(|t| t.cwd)
     else {
         return catalog;
     };
@@ -458,7 +499,11 @@ impl Ranking<'_> {
 /// in a pane, then panels, what plugins list and the other conversations
 /// (most recently updated first). Else the best matches, recently used ones
 /// ahead of close calls. Parts of a conversation pane aren't listed.
-pub(super) fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking: &Ranking) -> Vec<PickRow<'a>> {
+pub(super) fn picker_items<'a>(
+    catalog: &'a [CatalogItem],
+    query: &str,
+    ranking: &Ranking,
+) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
         !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
     });
@@ -484,18 +529,25 @@ pub(super) fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking:
         let mut ranked: Vec<(usize, &CatalogItem)> = usable
             .clone()
             .filter(|i| !ranking.is_open(&i.entry.reference) && !is_live(i))
-            .filter_map(|i| Some((util::recency(&i.entry.reference, ranking.active, ranking.recent)?, i)))
+            .filter_map(|i| {
+                Some((util::recency(&i.entry.reference, ranking.active, ranking.recent)?, i))
+            })
             .collect();
         ranked.sort_by_key(|(r, _)| *r);
         let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
         ranked.truncate(shown);
-        let is_recent = |i: &CatalogItem| ranked.iter().any(|(_, r)| r.entry.reference == i.entry.reference);
+        let is_recent =
+            |i: &CatalogItem| ranked.iter().any(|(_, r)| r.entry.reference == i.entry.reference);
         out.extend(live.iter().map(|i| PickRow { pick: Pick::Item(i), section: Section::Live }));
-        out.extend(ranked.iter().map(|(_, i)| PickRow { pick: Pick::Item(i), section: Section::Recent }));
+        out.extend(
+            ranked.iter().map(|(_, i)| PickRow { pick: Pick::Item(i), section: Section::Recent }),
+        );
         let rest: Vec<&CatalogItem> = usable.filter(|i| !is_live(i) && !is_recent(i)).collect();
-        for (section, limit) in
-            [(Section::Panels, usize::MAX), (Section::Open, usize::MAX), (Section::Conversations, SHOWN_CONVERSATIONS)]
-        {
+        for (section, limit) in [
+            (Section::Panels, usize::MAX),
+            (Section::Open, usize::MAX),
+            (Section::Conversations, SHOWN_CONVERSATIONS),
+        ] {
             out.extend(
                 rest.iter()
                     .filter(|i| section_of(i) == section)

@@ -9,10 +9,10 @@ use std::ops::Range;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign, TextRun, TextStyle,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, size,
+    GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
+    point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -183,11 +183,19 @@ impl EditHistory {
     /// Note `before`, the text as it is before an edit of `kind` that
     /// replaces `range` with `inserted` bytes: a new step, unless the edit
     /// carries on the last one's run.
-    fn will_edit(&mut self, before: impl FnOnce() -> Snapshot, kind: EditKind, range: &Range<usize>, inserted: usize) {
+    fn will_edit(
+        &mut self,
+        before: impl FnOnce() -> Snapshot,
+        kind: EditKind,
+        range: &Range<usize>,
+        inserted: usize,
+    ) {
         let carries_on = match (kind, self.last) {
             (EditKind::Typing, Some((EditKind::Typing, at))) => range.start == at,
             // Backspace (the range ends there) or Delete (it starts there).
-            (EditKind::Deleting, Some((EditKind::Deleting, at))) => range.end == at || range.start == at,
+            (EditKind::Deleting, Some((EditKind::Deleting, at))) => {
+                range.end == at || range.start == at
+            }
             _ => false,
         };
         if !carries_on {
@@ -268,7 +276,10 @@ impl DisplayMap {
 /// `offset` carried across `pairs`, ranges that line up (`from` on the side
 /// `offset` is on, `to` on the other), in order. An offset inside a `from`
 /// goes to the nearer edge of its `to`.
-fn map_offset<'a>(pairs: impl Iterator<Item = (&'a Range<usize>, &'a Range<usize>)>, offset: usize) -> usize {
+fn map_offset<'a>(
+    pairs: impl Iterator<Item = (&'a Range<usize>, &'a Range<usize>)>,
+    offset: usize,
+) -> usize {
     let mut mapped = offset;
     for (from, to) in pairs {
         if offset <= from.start {
@@ -296,7 +307,11 @@ fn display_text(content: &str, spans: &[Span]) -> (String, DisplayMap) {
         let Some(before) = content.get(at..span.range.start) else { continue };
         text.push_str(before);
         let start = text.len();
-        text.extend(span.label.chars().map(|c| if c.is_whitespace() || c.is_control() { '\u{a0}' } else { c }));
+        text.extend(
+            span.label
+                .chars()
+                .map(|c| if c.is_whitespace() || c.is_control() { '\u{a0}' } else { c }),
+        );
         map.chips.push((span.range.clone(), start..text.len()));
         at = span.range.end;
     }
@@ -349,20 +364,14 @@ impl InputLayout {
     }
 
     fn display_offset_for_position(&self, position: Point<Pixels>) -> usize {
-        let Some(line) = self
-            .lines
-            .iter()
-            .find(|l| position.y < l.top + l.height)
-            .or(self.lines.last())
+        let Some(line) =
+            self.lines.iter().find(|l| position.y < l.top + l.height).or(self.lines.last())
         else {
             return 0;
         };
         let local_y = (position.y - line.top).min(line.height - px(1.)).max(px(0.));
         let local = point(position.x.max(px(0.)), local_y);
-        match line
-            .wrapped
-            .closest_index_for_position(local, self.line_height)
-        {
+        match line.wrapped.closest_index_for_position(local, self.line_height) {
             Ok(ix) | Err(ix) => line.start + ix,
         }
     }
@@ -522,7 +531,12 @@ impl TextInput {
     /// Replace the text (a plugin's `set-input-text`). ⌘Z doesn't go back
     /// past it: after a message is sent and the field cleared, ⌘Z reaches the
     /// layout again.
-    pub fn set_text(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_text(
+        &mut self,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.content = text.into();
         self.spans.clear();
         self.history = EditHistory::default();
@@ -573,7 +587,11 @@ impl TextInput {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.snap(self.previous_boundary(self.cursor_offset()), Snap::Start), window, cx);
+        self.select_to(
+            self.snap(self.previous_boundary(self.cursor_offset()), Snap::Start),
+            window,
+            cx,
+        );
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,15 +599,28 @@ impl TextInput {
     }
 
     fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
+        self.move_to(
+            self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start),
+            window,
+            cx,
+        );
     }
 
     fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.snap(self.next_word_end(self.cursor_offset()), Snap::End), window, cx);
     }
 
-    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
+    fn select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(
+            self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start),
+            window,
+            cx,
+        );
     }
 
     fn select_word_right(
@@ -653,9 +684,18 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
-    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected_range.is_empty() {
-            self.select_to(self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start), window, cx);
+            self.select_to(
+                self.snap(self.previous_word_start(self.cursor_offset()), Snap::Start),
+                window,
+                cx,
+            );
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -669,11 +709,8 @@ impl TextInput {
         if self.selected_range.is_empty() {
             let start = self.line_start(self.cursor_offset());
             // At a line start, join with the previous line instead.
-            let start = if start == self.cursor_offset() {
-                self.previous_boundary(start)
-            } else {
-                start
-            };
+            let start =
+                if start == self.cursor_offset() { self.previous_boundary(start) } else { start };
             self.select_to(start, window, cx);
         }
         self.replace_text_in_range(None, "", window, cx)
@@ -740,7 +777,6 @@ impl TextInput {
         ));
     }
 
-
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -796,7 +832,11 @@ impl TextInput {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { content: self.content.clone(), selected_range: self.selected_range.clone(), spans: self.spans.clone() }
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            spans: self.spans.clone(),
+        }
     }
 
     /// Put the text, selection and chips back as `snapshot` has them.
@@ -815,7 +855,10 @@ impl TextInput {
 
     /// Note the text before `range` is replaced with `new_text`, for ⌘Z.
     fn will_edit(&mut self, range: &Range<usize>, new_text: &str) {
-        let kind = if new_text.is_empty() && !range.is_empty() && self.next_boundary(range.start) == range.end {
+        let kind = if new_text.is_empty()
+            && !range.is_empty()
+            && self.next_boundary(range.start) == range.end
+        {
             EditKind::Deleting
         } else if range.is_empty() && new_text != "\n" && new_text.graphemes(true).count() == 1 {
             EditKind::Typing
@@ -823,22 +866,28 @@ impl TextInput {
             EditKind::Other
         };
         let (content, selected_range, spans) = (&self.content, &self.selected_range, &self.spans);
-        let before = || Snapshot { content: content.clone(), selected_range: selected_range.clone(), spans: spans.clone() };
+        let before = || Snapshot {
+            content: content.clone(),
+            selected_range: selected_range.clone(),
+            spans: spans.clone(),
+        };
         self.history.will_edit(before, kind, range, new_text.len());
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.is_selecting = true;
         let plain = event.click_count == 1 && !event.modifiers.shift;
         self.pressed_span = self.chip_at(event.position).filter(|_| plain).map(|s| s.range.clone());
         let offset = self.snap(self.index_for_mouse_position(event.position), Snap::Nearest);
         if event.click_count >= 2 {
             let (start, end) = (self.line_start(offset), self.line_end(offset));
-            let (start, end) = if event.click_count == 2 {
-                self.word_range_at(offset)
-            } else {
-                (start, end)
-            };
+            let (start, end) =
+                if event.click_count == 2 { self.word_range_at(offset) } else { (start, end) };
             self.move_to(start, window, cx);
             self.select_to(end, window, cx);
         } else if event.modifiers.shift {
@@ -865,7 +914,12 @@ impl TextInput {
         self.pressed_span = None;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_selecting {
             let offset = self.snap(self.index_for_mouse_position(event.position), Snap::Nearest);
             self.select_to(offset, window, cx);
@@ -899,7 +953,13 @@ impl TextInput {
         cx.notify()
     }
 
-    fn move_vertically(&mut self, direction: f32, select: bool, window: &Window, cx: &mut Context<Self>) {
+    fn move_vertically(
+        &mut self,
+        direction: f32,
+        select: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(layout) = &self.layout else { return };
         let cursor = self.cursor_offset();
         let pos = layout.position_for_offset(cursor);
@@ -923,11 +983,7 @@ impl TextInput {
     }
 
     fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
-        }
+        if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -960,9 +1016,7 @@ impl TextInput {
     }
 
     fn line_end(&self, offset: usize) -> usize {
-        self.content[offset..]
-            .find('\n')
-            .map_or(self.content.len(), |i| offset + i)
+        self.content[offset..].find('\n').map_or(self.content.len(), |i| offset + i)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -983,13 +1037,11 @@ impl TextInput {
     fn previous_word_start(&self, offset: usize) -> usize {
         let before = &self.content[..offset];
         let trimmed = before.trim_end();
-        trimmed
-            .rfind(|c: char| c.is_whitespace() || is_word_separator(c))
-            .map_or(0, |i| {
-                let i = i + trimmed[i..].chars().next().map_or(1, char::len_utf8);
-                // If we were right after a separator, step over it.
-                if i == trimmed.len() && i > 0 { self.previous_boundary(i) } else { i }
-            })
+        trimmed.rfind(|c: char| c.is_whitespace() || is_word_separator(c)).map_or(0, |i| {
+            let i = i + trimmed[i..].chars().next().map_or(1, char::len_utf8);
+            // If we were right after a separator, step over it.
+            if i == trimmed.len() && i > 0 { self.previous_boundary(i) } else { i }
+        })
     }
 
     fn next_word_end(&self, offset: usize) -> usize {
@@ -1103,8 +1155,22 @@ fn snap_offset(spans: &[Span], offset: usize, snap: Snap) -> usize {
 fn is_word_separator(c: char) -> bool {
     matches!(
         c,
-        '.' | ',' | ';' | ':' | '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
-            | '-' | '='
+        '.' | ','
+            | ';'
+            | ':'
+            | '/'
+            | '\\'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '"'
+            | '\''
+            | '`'
+            | '-'
+            | '='
     )
 }
 
@@ -1145,14 +1211,20 @@ impl EntityInputHandler for TextInput {
         cx.notify();
     }
 
-    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
         Some(self.content.encode_utf16().count())
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked_range
-            .as_ref()
-            .map(|range| self.range_to_utf16(range))
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_range.as_ref().map(|range| self.range_to_utf16(range))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1213,7 +1285,8 @@ impl EntityInputHandler for TextInput {
         }
         self.content.replace_range(range.clone(), new_text);
         self.adjust_spans(&range, new_text.len());
-        self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.marked_range =
+            (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
         let inserted_length_utf16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
@@ -1312,9 +1385,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(InputElement {
-                input: cx.entity(),
-            })
+            .child(InputElement { input: cx.entity() })
     }
 }
 
@@ -1346,7 +1417,10 @@ struct TextMetrics {
 impl TextMetrics {
     fn new(style: &TextStyle, window: &Window) -> Self {
         let rem = window.rem_size();
-        Self { font_size: style.font_size.to_pixels(rem), line_height: style.line_height_in_pixels(rem) }
+        Self {
+            font_size: style.font_size.to_pixels(rem),
+            line_height: style.line_height_in_pixels(rem),
+        }
     }
 }
 
@@ -1373,12 +1447,7 @@ fn layout_text(
             .and_then(|mut lines| lines.pop())
             .unwrap_or_default();
         let height = wrapped.size(line_height).height.max(line_height);
-        lines.push(LayoutLine {
-            start,
-            wrapped,
-            top,
-            height,
-        });
+        lines.push(LayoutLine { start, wrapped, top, height });
         top += height;
         start += paragraph.len() + 1;
     }
@@ -1424,10 +1493,8 @@ fn runs_for_range(
 fn chip_rows(layout: &InputLayout, text: &str, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new(); // (top, left, right)
     let Some(chip_text) = text.get(range.clone()) else { return Vec::new() };
-    let boundaries = chip_text
-        .char_indices()
-        .map(|(i, _)| range.start + i)
-        .chain(std::iter::once(range.end));
+    let boundaries =
+        chip_text.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
     for offset in boundaries {
         let p = layout.display_position(offset);
         match rows.last_mut() {
@@ -1445,7 +1512,10 @@ fn chip_rows(layout: &InputLayout, text: &str, range: &Range<usize>) -> Vec<Boun
     rows.into_iter()
         .filter(|(_, left, right)| right > left)
         .map(|(top, left, right)| {
-            Bounds::from_corners(point(left - CHIP_PAD_X, top + px(1.)), point(right + CHIP_PAD_X, top + lh - px(1.)))
+            Bounds::from_corners(
+                point(left - CHIP_PAD_X, top + px(1.)),
+                point(right + CHIP_PAD_X, top + lh - px(1.)),
+            )
         })
         .collect()
 }
@@ -1480,28 +1550,36 @@ impl Element for InputElement {
         let input = self.input.clone();
         let text_style = window.text_style();
         let metrics = TextMetrics::new(&text_style, window);
-        let layout_id = window.request_measured_layout(style, move |known, available, window, cx| {
-            let width = known.width.or(match available.width {
-                AvailableSpace::Definite(w) => Some(w),
-                _ => None,
+        let layout_id =
+            window.request_measured_layout(style, move |known, available, window, cx| {
+                let width = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let input = input.read(cx);
+                let (text, map) = if input.content.is_empty() {
+                    (input.placeholder.to_string(), DisplayMap::default())
+                } else {
+                    display_text(&input.content, &input.spans)
+                };
+                let base = TextRun {
+                    len: 0,
+                    font: text_style.font(),
+                    color: text_style.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout = layout_text(
+                    &text,
+                    map,
+                    |r| runs_for_range(r, &base, None, &[]),
+                    width,
+                    metrics,
+                    window,
+                );
+                size(width.unwrap_or_default(), layout.height())
             });
-            let input = input.read(cx);
-            let (text, map) = if input.content.is_empty() {
-                (input.placeholder.to_string(), DisplayMap::default())
-            } else {
-                display_text(&input.content, &input.spans)
-            };
-            let base = TextRun {
-                len: 0,
-                font: text_style.font(),
-                color: text_style.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let layout = layout_text(&text, map, |r| runs_for_range(r, &base, None, &[]), width, metrics, window);
-            size(width.unwrap_or_default(), layout.height())
-        });
         (layout_id, ())
     }
 
@@ -1530,13 +1608,16 @@ impl Element for InputElement {
             underline: None,
             strikethrough: None,
         };
-        let marked = input.marked_range.as_ref().map(|m| map.to_display(m.start)..map.to_display(m.end));
+        let marked =
+            input.marked_range.as_ref().map(|m| map.to_display(m.start)..map.to_display(m.end));
         let selected = input.selected_range.clone();
         let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
         let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
         // Where each chip is in the drawn text.
-        let shown: Vec<Range<usize>> =
-            spans.iter().map(|s| map.to_display(s.range.start)..map.to_display(s.range.end)).collect();
+        let shown: Vec<Range<usize>> = spans
+            .iter()
+            .map(|s| map.to_display(s.range.start)..map.to_display(s.range.end))
+            .collect();
 
         let mut layout = layout_text(
             &text,
@@ -1560,10 +1641,7 @@ impl Element for InputElement {
 
         let cursor = selected.is_empty().then(|| {
             let p = layout.position_for_offset(cursor_offset);
-            fill(
-                Bounds::new(bounds.origin + p, size(px(1.5), lh)),
-                theme::accent(),
-            )
+            fill(Bounds::new(bounds.origin + p, size(px(1.5), lh)), theme::accent())
         });
 
         let mut selections = Vec::new();
@@ -1593,12 +1671,7 @@ impl Element for InputElement {
             }
         }
 
-        Some(PrepaintState {
-            layout,
-            cursor,
-            selections,
-            chip_hitboxes,
-        })
+        Some(PrepaintState { layout, cursor, selections, chip_hitboxes })
     }
 
     fn paint(
@@ -1715,7 +1788,8 @@ mod tests {
     #[test]
     fn invalid_and_overlapping_spans_are_left_out() {
         let content = "hi @é.rs and @b";
-        let spans = vec![span(14..16), span(3..9), span(5..7), span(4..5), span(9..9), span(15..20)];
+        let spans =
+            vec![span(14..16), span(3..9), span(5..7), span(4..5), span(9..9), span(15..20)];
         // 4..5 splits "é"; 5..7 overlaps 3..9; 9..9 is empty; 15..20 runs past the end.
         assert_eq!(ranges(&valid_spans(content, spans)), [3..9, 14..16]);
     }
@@ -1761,7 +1835,9 @@ mod tests {
         assert_eq!(text, "see @Fix\u{a0}it, @a.rs and @X\u{a0}y");
         assert_eq!(map.chips, [(4..18, 4..12), (30..39, 24..29)]);
         // Offsets before, at the edges of, between and after chips line up.
-        for (content_at, shown_at) in [(0, 0), (4, 4), (18, 12), (20, 14), (25, 19), (30, 24), (39, 29)] {
+        for (content_at, shown_at) in
+            [(0, 0), (4, 4), (18, 12), (20, 14), (25, 19), (30, 24), (39, 29)]
+        {
             assert_eq!(map.to_display(content_at), shown_at);
             assert_eq!(map.to_content(shown_at), content_at);
         }

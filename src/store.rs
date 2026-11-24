@@ -11,8 +11,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    background::Tasks,
     agent::{ContextUsage, PermissionMode},
+    background::Tasks,
     import::ImportOrigin,
     thread::{CacheState, Item, Outgoing, PermissionRules, ThreadParent},
 };

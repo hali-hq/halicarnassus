@@ -47,10 +47,11 @@ reliable until it does.
 
 ## Don't
 
-- **Reformat whole files.** The repo isn't rustfmt-clean yet. The script only reports rustfmt
-  changes that touch lines in scope. Format those lines if you like, but leave the rest of the
-  file alone: mass reformatting buries the real diff and conflicts with other threads' branches.
-- **Add a `[lints]` table, `clippy.toml` or `rustfmt.toml` to the repo** unless the user asks.
+- **Leave code unformatted.** The repo is rustfmt-clean (`rustfmt.toml` at the root). When the
+  script lists files, run `cargo fmt` at the root and `cargo fmt --all` in `plugins/`; for a
+  project plugin outside both workspaces, `rustfmt --edition 2024 <file>`. Don't change
+  `rustfmt.toml` unless the user asks: a new style reformats every branch in flight.
+- **Add a `[lints]` table or `clippy.toml` to the repo** unless the user asks.
   That's a project decision (task T-tvex in `.tasks/`).
   The `clippy.toml` in this skill only applies to the script's runs: it lets tests unwrap,
   expect and panic.

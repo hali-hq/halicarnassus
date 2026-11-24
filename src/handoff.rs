@@ -329,12 +329,10 @@ pub fn window() -> Option<RestoredWindow> {
 /// build). Returns once the restart is under way; `Err` if it can't start.
 /// If it fails later, the app carries on as before.
 pub fn restart(cx: &mut App) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|err| format!("Can't find the app's binary: {err}"))?;
+    let exe =
+        std::env::current_exe().map_err(|err| format!("Can't find the app's binary: {err}"))?;
     if !exe.is_file() {
-        return Err(format!(
-            "There's no binary at {} (is a build still running?).",
-            exe.display()
-        ));
+        return Err(format!("There's no binary at {} (is a build still running?).", exe.display()));
     }
     cx.spawn(async move |cx| {
         // Let a `hal restart` reply go out first.
@@ -356,7 +354,9 @@ pub fn restart(cx: &mut App) -> Result<(), String> {
         let focus = cx.update(|cx| {
             cx.windows()
                 .first()
-                .and_then(|w| w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok())
+                .and_then(|w| {
+                    w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok()
+                })
                 .flatten()
         });
         // Cover the window with a picture of itself, so nothing on screen
@@ -419,7 +419,8 @@ fn hand_over_and_exec(
 ) -> Result<(), String> {
     let dir = dir();
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("Can't create {}: {err}", dir.display()))?;
 
     // Empty threads shown or active survive the restart (with their drafts).
     // Off screen too: another workspace's panes.
@@ -429,7 +430,8 @@ fn hand_over_and_exec(
         .update(cx, |state, cx| state.save_now(&keep, cx))
         .map_err(|err| format!("Couldn't save conversations: {err:#}"))?;
     plugins::recent::flush(cx);
-    let threads: Vec<ThreadHandoff> = threads(cx).iter().filter_map(|t| t.read(cx).handoff()).collect();
+    let threads: Vec<ThreadHandoff> =
+        threads(cx).iter().filter_map(|t| t.read(cx).handoff()).collect();
     let processes = processes::global()
         .handoff(&dir)
         .map_err(|err| format!("Couldn't save process output: {err}"))?;

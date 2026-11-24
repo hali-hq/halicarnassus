@@ -42,8 +42,8 @@ use std::time::Duration;
 use gpui::{App, AsyncApp, WindowHandle};
 
 use crate::{
-    app_state,
     agent::PermissionMode,
+    app_state,
     plugins::{self, root::Root},
 };
 
@@ -57,7 +57,10 @@ fn env_secs(key: &str) -> Option<f32> {
     std::env::var(key).ok()?.parse().ok()
 }
 
-fn with_active(cx: &mut App, f: impl FnOnce(&mut crate::thread::Thread, &mut gpui::Context<crate::thread::Thread>)) {
+fn with_active(
+    cx: &mut App,
+    f: impl FnOnce(&mut crate::thread::Thread, &mut gpui::Context<crate::thread::Thread>),
+) {
     let state = app_state::get(cx);
     if let Some(thread) = state.read(cx).active.clone() {
         thread.update(cx, f);
@@ -146,9 +149,7 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
         let mut elapsed = 0.;
         for (at, step) in timeline {
             if at > elapsed {
-                cx.background_executor()
-                    .timer(Duration::from_secs_f32(at - elapsed))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs_f32(at - elapsed)).await;
                 elapsed = at;
             }
             run_step(step, window, cx);
@@ -275,12 +276,16 @@ pub async fn capture_with_pages(
 }
 
 /// Draw a fresh frame of `window` with the web pages on screen painted in.
-pub async fn render_with_pages(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {
+pub async fn render_with_pages(
+    window: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     #[allow(unused_mut, reason = "only macOS paints pages in")]
     let mut image = render_window(window, cx)?;
     #[cfg(target_os = "macos")]
     {
-        let width = window.update(cx, |_, window, _| window.viewport_size().width.as_f32()).unwrap_or(0.);
+        let width =
+            window.update(cx, |_, window, _| window.viewport_size().width.as_f32()).unwrap_or(0.);
         let pages = cx.update(|_| crate::ui::webview::capture_pages());
         for (bounds, visible, picture) in pages {
             if let Ok(Some(picture)) = picture.await {
@@ -293,7 +298,10 @@ pub async fn render_with_pages(window: gpui::AnyWindowHandle, cx: &mut AsyncApp)
 
 /// Draw a fresh frame of `window` and return it. Main thread only.
 #[cfg(feature = "window-capture")]
-pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {
+pub fn render_window(
+    window: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
     // capture uses the last drawn frame.
     window
@@ -307,16 +315,24 @@ pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result
 }
 
 #[cfg(not(feature = "window-capture"))]
-pub fn render_window(_: gpui::AnyWindowHandle, _: &mut AsyncApp) -> Result<image::RgbaImage, String> {
+pub fn render_window(
+    _: gpui::AnyWindowHandle,
+    _: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     Err("This build can't render its window (built without the window-capture feature).".into())
 }
 
 /// Scale `image` to at most `max_width` wide (0: as is), encode it as PNG and
 /// write it atomically, so watchers never see half a file. Slow for a big
 /// window: keep it off the main thread where you can.
-pub fn save_png(image: image::RgbaImage, path: &std::path::Path, max_width: u32) -> Result<(), String> {
+pub fn save_png(
+    image: image::RgbaImage,
+    path: &std::path::Path,
+    max_width: u32,
+) -> Result<(), String> {
     let image = if max_width > 0 && image.width() > max_width {
-        let height = (u64::from(image.height()) * u64::from(max_width) / u64::from(image.width())).max(1);
+        let height =
+            (u64::from(image.height()) * u64::from(max_width) / u64::from(image.width())).max(1);
         image::imageops::resize(
             &image,
             max_width,

@@ -46,11 +46,7 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
 }
 
 fn u64_field(value: &Value, key: &str) -> Option<u64> {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|n| *n >= 0.)
-        .map(|n| n as u64)
+    value.get(key).and_then(Value::as_f64).filter(|n| *n >= 0.).map(|n| n as u64)
 }
 
 fn bool_field(value: &Value, key: &str) -> Option<bool> {
@@ -61,12 +57,7 @@ fn bool_field(value: &Value, key: &str) -> Option<bool> {
 fn names(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
@@ -82,9 +73,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
                 session_id: str_field(&msg, "session_id")?,
                 cwd: str_field(&msg, "cwd"),
                 model: str_field(&msg, "model"),
-                permission_mode: str_field(&msg, "permissionMode")
-                    .as_deref()
-                    .and_then(parse_mode),
+                permission_mode: str_field(&msg, "permissionMode").as_deref().and_then(parse_mode),
                 skills: names(msg.get("skills")),
             }),
             Some("compact_boundary") => {
@@ -124,10 +113,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
         // of ours, so not an echo of what we wrote.
         "user"
             if parent.is_none()
-                && msg
-                    .get("origin")
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
+                && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str)
                     == Some("peer") =>
         {
             parse_peer(&msg).map(Event::PeerMessage)
@@ -135,9 +121,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
 
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
         "user" if parent.is_none() && is_echo(msg.get("message")?.get("content")?) => {
-            Some(Event::UserEcho {
-                text: user_text(msg.get("message")?.get("content")?)?,
-            })
+            Some(Event::UserEcho { text: user_text(msg.get("message")?.get("content")?)? })
         }
 
         "user" => {
@@ -153,10 +137,8 @@ pub fn parse_line(line: &str) -> Option<Event> {
                     })
                 })
                 .collect();
-            (!results.is_empty()).then_some(Event::ToolResults {
-                parent_tool_use_id: parent,
-                results,
-            })
+            (!results.is_empty())
+                .then_some(Event::ToolResults { parent_tool_use_id: parent, results })
         }
 
         "control_request" => {
@@ -178,9 +160,9 @@ pub fn parse_line(line: &str) -> Option<Event> {
             }))
         }
 
-        "control_cancel_request" => Some(Event::PermissionWithdrawn {
-            request_id: str_field(&msg, "request_id")?,
-        }),
+        "control_cancel_request" => {
+            Some(Event::PermissionWithdrawn { request_id: str_field(&msg, "request_id")? })
+        }
 
         "control_response" => parse_control_response(msg.get("response")?),
 
@@ -216,10 +198,7 @@ fn parse_control_response(response: &Value) -> Option<Event> {
         return Some(if request_id.starts_with(CONTEXT_USAGE_REQUEST) {
             Event::ContextUsageUnsupported
         } else {
-            Event::CommandFailed {
-                command: request_id,
-                error,
-            }
+            Event::CommandFailed { command: request_id, error }
         });
     }
     let payload = response.get("response")?;
@@ -297,10 +276,9 @@ fn parse_task(subtype: &str, msg: &Value) -> Option<TaskEvent> {
                 })
                 .collect(),
         },
-        "task_updated" => TaskEvent::Status {
-            id: id()?,
-            status: str_field(msg.get("patch")?, "status")?,
-        },
+        "task_updated" => {
+            TaskEvent::Status { id: id()?, status: str_field(msg.get("patch")?, "status")? }
+        }
         "task_notification" => TaskEvent::Ended {
             id: id()?,
             tool_use_id,
@@ -424,9 +402,7 @@ fn parse_context_usage(payload: &Value) -> Option<ContextUsage> {
             ]
             .into_iter()
             .filter_map(|(key, label)| {
-                u64_field(b, key)
-                    .filter(|&t| t > 0)
-                    .map(|t| (label.to_owned(), t))
+                u64_field(b, key).filter(|&t| t > 0).map(|t| (label.to_owned(), t))
             })
             .collect()
         })
@@ -458,10 +434,7 @@ fn parse_stream_event(event: &Value) -> Option<Event> {
                 },
                 _ => BlockKind::Other,
             };
-            Some(Event::BlockStart {
-                index: index()?,
-                kind,
-            })
+            Some(Event::BlockStart { index: index()?, kind })
         }
         "content_block_delta" => {
             let delta = event.get("delta")?;
@@ -471,10 +444,7 @@ fn parse_stream_event(event: &Value) -> Option<Event> {
                 "input_json_delta" => Delta::InputJson(str_field(delta, "partial_json")?),
                 _ => return None,
             };
-            Some(Event::BlockDelta {
-                index: index()?,
-                delta,
-            })
+            Some(Event::BlockDelta { index: index()?, delta })
         }
         "content_block_stop" => Some(Event::BlockStop { index: index()? }),
         _ => None,
@@ -483,12 +453,10 @@ fn parse_stream_event(event: &Value) -> Option<Event> {
 
 fn parse_content_block(block: &Value) -> Option<ContentBlock> {
     match block.get("type")?.as_str()? {
-        "text" => Some(ContentBlock::Text {
-            text: str_field(block, "text")?,
-        }),
-        "thinking" => Some(ContentBlock::Thinking {
-            text: str_field(block, "thinking").unwrap_or_default(),
-        }),
+        "text" => Some(ContentBlock::Text { text: str_field(block, "text")? }),
+        "thinking" => {
+            Some(ContentBlock::Thinking { text: str_field(block, "thinking").unwrap_or_default() })
+        }
         "tool_use" | "server_tool_use" => Some(ContentBlock::ToolUse {
             id: str_field(block, "id")?,
             name: str_field(block, "name")?,
@@ -531,10 +499,7 @@ fn string(s: &str) -> Value {
 pub fn user_message(content: Vec<Value>) -> Value {
     object([
         ("type", string("user")),
-        (
-            "message",
-            object([("role", string("user")), ("content", Value::Array(content))]),
-        ),
+        ("message", object([("role", string("user")), ("content", Value::Array(content))])),
         ("parent_tool_use_id", Value::Null),
         ("session_id", string("")),
     ])
@@ -593,34 +558,20 @@ mod tests {
     fn parses_skills() {
         let init = r#"{"type":"system","subtype":"init","session_id":"s","skills":["dataviz","halicarnassus:tasks"],"permissionMode":"acceptEdits"}"#;
         match parse_line(init) {
-            Some(Event::SessionInfo {
-                skills,
-                permission_mode,
-                ..
-            }) => {
+            Some(Event::SessionInfo { skills, permission_mode, .. }) => {
                 assert_eq!(skills, ["dataviz", "halicarnassus:tasks"]);
                 assert_eq!(permission_mode, Some(PermissionMode::AcceptEdits));
             }
             other => panic!("{other:?}"),
         }
         let reload = r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"skills":[{"name":"run","description":"d"},{"description":"no name"}]}}}"#;
-        assert_eq!(
-            parse_line(reload),
-            Some(Event::Skills {
-                names: vec!["run".into()]
-            })
-        );
+        assert_eq!(parse_line(reload), Some(Event::Skills { names: vec!["run".into()] }));
     }
 
     #[test]
     fn parses_initialize() {
         let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"initialize_1","response":{"models":[{"value":"opus","displayName":"Opus","description":"d","supportedEffortLevels":["low","high"]},{"value":"haiku","supportsEffort":false,"supportedEffortLevels":["low"]}],"commands":[{"name":"compact","description":"c","argumentHint":"x"},{"name":"__hidden"}],"claude_code_version":"2.1"}}}"#;
-        let Some(Event::Initialized {
-            models,
-            commands,
-            version,
-        }) = parse_line(line)
-        else {
+        let Some(Event::Initialized { models, commands, version }) = parse_line(line) else {
             panic!()
         };
         assert_eq!(models[0].effort_levels, ["low", "high"]);
@@ -648,10 +599,7 @@ mod tests {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hi"}},"parent_tool_use_id":null}"#;
         assert_eq!(
             parse_line(line),
-            Some(Event::BlockDelta {
-                index: 2,
-                delta: Delta::Text("hi".into())
-            })
+            Some(Event::BlockDelta { index: 2, delta: Delta::Text("hi".into()) })
         );
         let sub = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_1"}"#;
         assert_eq!(parse_line(sub), None, "subagent streams are skipped");
@@ -660,10 +608,7 @@ mod tests {
             parse_line(tool),
             Some(Event::BlockStart {
                 index: 1,
-                kind: BlockKind::ToolUse {
-                    id: "t".into(),
-                    name: "Read".into()
-                }
+                kind: BlockKind::ToolUse { id: "t".into(), name: "Read".into() }
             })
         );
     }
@@ -689,10 +634,7 @@ mod tests {
     #[test]
     fn echoes_and_tool_results() {
         let echo = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#;
-        assert_eq!(
-            parse_line(echo),
-            Some(Event::UserEcho { text: "hi".into() })
-        );
+        assert_eq!(parse_line(echo), Some(Event::UserEcho { text: "hi".into() }));
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
         let Some(Event::ToolResults { results, .. }) = parse_line(line) else {
             panic!("expected tool results")
@@ -708,16 +650,10 @@ mod tests {
                 r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"nope"}}}}"#
             ))
         };
-        assert_eq!(
-            error("get_context_usage_4"),
-            Some(Event::ContextUsageUnsupported)
-        );
+        assert_eq!(error("get_context_usage_4"), Some(Event::ContextUsageUnsupported));
         assert_eq!(
             error("set_model_2"),
-            Some(Event::CommandFailed {
-                command: "set_model_2".into(),
-                error: "nope".into()
-            })
+            Some(Event::CommandFailed { command: "set_model_2".into(), error: "nope".into() })
         );
     }
 
@@ -738,13 +674,8 @@ mod tests {
     #[test]
     fn parses_results_compaction_and_cache() {
         let line = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"total_cost_usd":0.01,"usage":{"output_tokens":9}}"#;
-        let Some(Event::Result(r)) = parse_line(line) else {
-            panic!("expected result")
-        };
-        assert_eq!(
-            (r.duration_ms, r.output_tokens, r.cost_usd),
-            (Some(1200), Some(9), Some(0.01))
-        );
+        let Some(Event::Result(r)) = parse_line(line) else { panic!("expected result") };
+        assert_eq!((r.duration_ms, r.output_tokens, r.cost_usd), (Some(1200), Some(9), Some(0.01)));
         let compact = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":22819,"post_tokens":6164}}"#;
         assert_eq!(
             parse_line(compact),
@@ -755,22 +686,11 @@ mod tests {
             })
         );
         let assistant = r#"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"x"}],"usage":{"cache_creation_input_tokens":10,"cache_read_input_tokens":3}}}"#;
-        let Some(Event::Assistant {
-            cache: Some(cache),
-            blocks,
-            ..
-        }) = parse_line(assistant)
+        let Some(Event::Assistant { cache: Some(cache), blocks, .. }) = parse_line(assistant)
         else {
             panic!()
         };
-        assert_eq!(
-            cache,
-            CacheUsage {
-                read: 3,
-                written_5m: 10,
-                written_1h: 0
-            }
-        );
+        assert_eq!(cache, CacheUsage { read: 3, written_5m: 10, written_1h: 0 });
         assert_eq!(blocks, [ContentBlock::Text { text: "x".into() }]);
     }
 
@@ -789,11 +709,7 @@ mod tests {
         );
         let updated =
             r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"end_time":1}}"#;
-        assert_eq!(
-            parse_line(updated),
-            None,
-            "a patch without a status isn't news"
-        );
+        assert_eq!(parse_line(updated), None, "a patch without a status isn't news");
     }
 
     #[test]
@@ -805,9 +721,7 @@ mod tests {
         );
         let user = user_message(vec![Value::String("x".into())]);
         assert_eq!(
-            user.get("message")
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str),
+            user.get("message").and_then(|m| m.get("role")).and_then(Value::as_str),
             Some("user")
         );
     }

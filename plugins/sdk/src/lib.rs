@@ -77,13 +77,13 @@ pub mod bindings;
 #[doc(hidden)]
 pub mod rt;
 
-mod el;
 pub mod agent;
+mod el;
 pub mod import;
 pub mod json;
 pub mod mention;
-mod reference;
 pub mod process;
+mod reference;
 pub mod session;
 pub mod util;
 pub mod workspace;
@@ -264,10 +264,7 @@ impl ManifestBuilder {
     /// that panel is mounted with `view.reference` set (read it with
     /// [`Ref::of`]).
     pub fn viewer(mut self, kind: &str, panel: &str) -> Self {
-        self.0.viewers.push(ViewerInfo {
-            kind: kind.into(),
-            panel: panel.into(),
-        });
+        self.0.viewers.push(ViewerInfo { kind: kind.into(), panel: panel.into() });
         self
     }
     /// A section of Settings: your panel `panel` (declared by this call if
@@ -292,7 +289,11 @@ impl ManifestBuilder {
     /// [`highlighted_setting`]).
     pub fn setting(mut self, id: &str, title: &str, keywords: &str) -> Self {
         if let Some(section) = self.0.settings.last_mut() {
-            section.items.push(SettingsItem { id: id.into(), title: title.into(), keywords: keywords.into() });
+            section.items.push(SettingsItem {
+                id: id.into(),
+                title: title.into(),
+                keywords: keywords.into(),
+            });
         }
         self
     }
@@ -453,7 +454,13 @@ pub const SETTINGS_PROVIDERS: &str = "hal.settings/providers";
 /// (each call replaces the last). Any section can be a group: declare one and
 /// others can join it. A group that declares settings of its own shows them
 /// in a first tab, "General".
-pub fn settings_subsection(group: &str, panel: &str, title: &str, icon: &str, order: i32) -> Extension {
+pub fn settings_subsection(
+    group: &str,
+    panel: &str,
+    title: &str,
+    icon: &str,
+    order: i32,
+) -> Extension {
     Extension {
         point: group.into(),
         panel: panel.into(),

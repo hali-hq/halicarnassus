@@ -161,12 +161,9 @@ pub fn detect() -> State {
     }
     match find_on_path("cargo") {
         Some(cargo) => match check(&cargo, &[]) {
-            Ok(version) => State::Ready(Toolchain {
-                cargo,
-                env: Vec::new(),
-                managed: false,
-                version,
-            }),
+            Ok(version) => {
+                State::Ready(Toolchain { cargo, env: Vec::new(), managed: false, version })
+            }
             Err(reason) => State::Missing(reason),
         },
         None => State::Missing("No Rust toolchain found".into()),
@@ -176,11 +173,7 @@ pub fn detect() -> State {
 pub fn init(cx: &mut App) {
     let state = detect();
     if let State::Ready(t) = &state {
-        log!(
-            "[toolchain] Rust {} ({})",
-            t.version,
-            if t.managed { "private" } else { "yours" }
-        );
+        log!("[toolchain] Rust {} ({})", t.version, if t.managed { "private" } else { "yours" });
     }
     cx.set_global(ToolchainStatus(state));
 }
@@ -327,9 +320,7 @@ pub fn uninstall(cx: &mut App) {
     let dir = managed_dir();
     set(State::Installing("Removing the private toolchain…".into()), cx);
     cx.spawn(async move |cx| {
-        let removed = cx
-            .background_spawn(async move { std::fs::remove_dir_all(dir) })
-            .await;
+        let removed = cx.background_spawn(async move { std::fs::remove_dir_all(dir) }).await;
         cx.update(|cx| match removed {
             Ok(()) => set(detect(), cx),
             Err(err) => set(State::Failed(format!("Couldn't remove it: {err}")), cx),

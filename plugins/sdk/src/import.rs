@@ -71,17 +71,7 @@ pub struct Offer {
     /// Anything else worth showing beside it (its size, the model, …).
     pub detail: String,
 }
-persist!(Offer {
-    id,
-    source,
-    title,
-    preview,
-    cwd,
-    created,
-    updated,
-    session,
-    detail
-});
+persist!(Offer { id, source, title, preview, cwd, created, updated, session, detail });
 
 /// Say what you can import, replacing what you offered before. `complete`
 /// is false while you're still looking.
@@ -172,12 +162,7 @@ pub struct Tool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Text(String),
-    Tool {
-        id: String,
-        name: String,
-        input: Value,
-        failed: bool,
-    },
+    Tool { id: String, name: String, input: Value, failed: bool },
 }
 
 /// How a turn ended.
@@ -209,10 +194,9 @@ impl Persist for Item {
             Item::User(t) => text("user", t),
             Item::Assistant(t) => text("assistant", t),
             Item::Thinking(t) => text("thinking", t),
-            Item::Notice { text, error } => object(
-                "notice",
-                vec![("text", text.to_json()), ("error", error.to_json())],
-            ),
+            Item::Notice { text, error } => {
+                object("notice", vec![("text", text.to_json()), ("error", error.to_json())])
+            }
             Item::Tool(tool) => object(
                 "tool",
                 vec![
@@ -246,10 +230,7 @@ impl Persist for Item {
             "user" => Item::User(s("text")?),
             "assistant" => Item::Assistant(s("text")?),
             "thinking" => Item::Thinking(s("text")?),
-            "notice" => Item::Notice {
-                text: s("text")?,
-                error: b("error"),
-            },
+            "notice" => Item::Notice { text: s("text")?, error: b("error") },
             "tool" => Item::Tool(Tool {
                 id: s("id").unwrap_or_default(),
                 name: s("name")?,
@@ -275,12 +256,7 @@ impl Persist for Step {
     fn to_json(&self) -> Value {
         match self {
             Step::Text(t) => text("text", t),
-            Step::Tool {
-                id,
-                name,
-                input,
-                failed,
-            } => object(
+            Step::Tool { id, name, input, failed } => object(
                 "tool",
                 vec![
                     ("id", id.to_json()),
@@ -300,10 +276,7 @@ impl Persist for Step {
                 id: s("id").unwrap_or_default(),
                 name: s("name")?,
                 input: value.get("input").cloned().unwrap_or_default(),
-                failed: value
-                    .get("failed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                failed: value.get("failed").and_then(Value::as_bool).unwrap_or(false),
             },
             _ => return None,
         })
@@ -366,13 +339,7 @@ pub struct Importer {
     pub error: Option<String>,
     pub offers: Vec<Listed>,
 }
-persist!(Importer {
-    plugin,
-    name,
-    looking,
-    error,
-    offers
-});
+persist!(Importer { plugin, name, looking, error, offers });
 
 /// An offer, and where its import stands.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -402,10 +369,7 @@ impl Persist for Listed {
         Some(Listed {
             offer: Offer::from_json(value)?,
             thread: s("thread"),
-            importing: value
-                .get("importing")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            importing: value.get("importing").and_then(Value::as_bool).unwrap_or(false),
             failed: s("failed"),
         })
     }
@@ -413,9 +377,7 @@ impl Persist for Listed {
 
 /// What every importer offers now.
 pub fn importable() -> Importable {
-    Value::parse(&host::importable())
-        .and_then(|v| Importable::from_json(&v))
-        .unwrap_or_default()
+    Value::parse(&host::importable()).and_then(|v| Importable::from_json(&v)).unwrap_or_default()
 }
 
 /// Ask every importer what it can import now; read the answers with
@@ -440,10 +402,7 @@ mod tests {
             Item::User("hi".into()),
             Item::Assistant("hello".into()),
             Item::Thinking("hmm".into()),
-            Item::Notice {
-                text: "Compacted".into(),
-                error: false,
-            },
+            Item::Notice { text: "Compacted".into(), error: false },
             Item::Tool(Tool {
                 id: "t1".into(),
                 name: "Agent".into(),
@@ -461,16 +420,10 @@ mod tests {
                 ],
                 answers: Some(vec![("Which?".into(), "That".into())]),
             }),
-            Item::TurnEnd(TurnEnd {
-                duration_ms: Some(1200),
-                ..TurnEnd::default()
-            }),
+            Item::TurnEnd(TurnEnd { duration_ms: Some(1200), ..TurnEnd::default() }),
         ];
         let json = items.to_json().to_string();
-        assert_eq!(
-            Vec::<Item>::from_json(&Value::parse(&json).unwrap()),
-            Some(items)
-        );
+        assert_eq!(Vec::<Item>::from_json(&Value::parse(&json).unwrap()), Some(items));
     }
 
     #[test]

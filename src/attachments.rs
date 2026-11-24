@@ -63,17 +63,9 @@ pub fn store_bytes(bytes: Vec<u8>, media_type: &str, name: String) -> Result<Att
     let (bytes, media_type) = fit_for_api(bytes, media_type)?;
     let dir = store::attachments_dir();
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!(
-        "{}.{}",
-        uuid::Uuid::new_v4(),
-        extension_for(&media_type)
-    ));
+    let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), extension_for(&media_type)));
     std::fs::write(&path, bytes)?;
-    Ok(Attachment {
-        path,
-        media_type,
-        name,
-    })
+    Ok(Attachment { path, media_type, name })
 }
 
 /// Downscale images the API would reject for size.
@@ -90,9 +82,7 @@ fn fit_for_api(bytes: Vec<u8>, media_type: &str) -> Result<(Vec<u8>, String)> {
         return Ok((out.into_inner(), "image/png".into()));
     }
     let mut out = std::io::Cursor::new(Vec::new());
-    resized
-        .to_rgb8()
-        .write_to(&mut out, image::ImageFormat::Jpeg)?;
+    resized.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg)?;
     if out.get_ref().len() > MAX_BYTES {
         bail!("image is too large even after downscaling");
     }

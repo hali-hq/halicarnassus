@@ -204,7 +204,10 @@ pub enum Effect {
     Screenshot(PathBuf, u32),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
     /// named after its title, the one `text` (its first message) gets.
-    MoveToWorktree { thread: String, text: String },
+    MoveToWorktree {
+        thread: String,
+        text: String,
+    },
     /// `new-worktree-thread`: a thread with this id in a new worktree
     /// `name` of `cwd`'s repository, made active, and its first message.
     WorktreeThread {
@@ -272,7 +275,12 @@ pub struct Usage {
 }
 
 impl ResourceLimiter for Usage {
-    fn memory_growing(&mut self, current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         // Both are multiples of the 64 KiB page size and fit in `usize`.
         self.memory += desired.saturating_sub(current) as u64;
         Ok(true)
@@ -284,17 +292,19 @@ impl ResourceLimiter for Usage {
         Ok(())
     }
 
-    fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         Ok(true)
     }
 }
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.table,
-        }
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
     }
 }
 
@@ -334,14 +344,12 @@ impl Runtime {
 
         // Drives call time limits.
         let ticker = engine.clone();
-        std::thread::Builder::new()
-            .name("plugin-epoch".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(10));
-                    ticker.increment_epoch();
-                }
-            })?;
+        std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                ticker.increment_epoch();
+            }
+        })?;
         Ok(Runtime { engine, linker })
     }
 
@@ -368,7 +376,8 @@ impl Runtime {
         let _ = std::fs::create_dir_all(cache_dir);
         let _ = std::fs::write(&cached, &native);
         // SAFETY: produced by this engine just now.
-        let component = unsafe { Component::deserialize(&self.engine, &native) }.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let component = unsafe { Component::deserialize(&self.engine, &native) }
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         Ok((component, false))
     }
 
@@ -402,11 +411,7 @@ impl Runtime {
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
         let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker)?;
-        let mut instance = Instance {
-            store,
-            bindings,
-            poisoned: None,
-        };
+        let mut instance = Instance { store, bindings, poisoned: None };
         let manifest = instance
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
             .map_err(anyhow::Error::msg)?;
@@ -453,7 +458,11 @@ impl Instance {
         self.call_with_budget(cx, CALL_BUDGET_TICKS, f)
     }
 
-    pub fn call_init(&mut self, cx: &mut App, previous: Option<String>) -> std::result::Result<(), String> {
+    pub fn call_init(
+        &mut self,
+        cx: &mut App,
+        previous: Option<String>,
+    ) -> std::result::Result<(), String> {
         self.call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_init(s, previous.as_deref()))
     }
 
@@ -514,7 +523,9 @@ impl Instance {
 /// Why a call failed, readably.
 fn describe_trap(err: &wasmtime::Error) -> String {
     match err.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::Interrupt) => "it took too long (over 1.5s) and was stopped".to_owned(),
+        Some(wasmtime::Trap::Interrupt) => {
+            "it took too long (over 1.5s) and was stopped".to_owned()
+        }
         Some(trap) => format!("{trap}"),
         None => format!("{err:#}"),
     }

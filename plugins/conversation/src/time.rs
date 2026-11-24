@@ -3,9 +3,8 @@
 
 use hal_sdk::host;
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const MONTHS: [&str; 12] =
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /// A moment in local time.
@@ -21,20 +20,11 @@ struct Local {
 
 impl Local {
     fn of(secs: u64, offset: i64) -> Self {
-        let local = i64::try_from(secs)
-            .unwrap_or(i64::MAX)
-            .saturating_add(offset);
+        let local = i64::try_from(secs).unwrap_or(i64::MAX).saturating_add(offset);
         let days = local.div_euclid(86_400);
         let rem = local.rem_euclid(86_400);
         let (year, month, day) = civil(days);
-        Local {
-            days,
-            year,
-            month,
-            day,
-            hour: rem / 3600,
-            minute: rem % 3600 / 60,
-        }
+        Local { days, year, month, day, hour: rem / 3600, minute: rem % 3600 / 60 }
     }
 
     fn clock(&self) -> String {
@@ -60,14 +50,7 @@ pub fn when(secs: u64, now: u64) -> String {
 /// "Sun, Nov 23 2026, 14:32".
 pub fn full(secs: u64) -> String {
     let t = Local::of(secs, i64::from(host::utc_offset()));
-    format!(
-        "{}, {} {} {}, {}",
-        t.weekday(),
-        t.month(),
-        t.day,
-        t.year,
-        t.clock()
-    )
+    format!("{}, {} {} {}, {}", t.weekday(), t.month(), t.day, t.year, t.clock())
 }
 
 fn when_at(secs: u64, now: u64, offset: i64) -> String {
@@ -116,10 +99,7 @@ mod tests {
     fn local_midnight_decides_the_day() {
         // 14:32 UTC is 01:32 the next day at UTC+11; 23:00 UTC the day
         // before is 10:00 there, so it's yesterday.
-        assert_eq!(
-            when_at(NOW - 15 * 3600 - 32 * 60, NOW, 11 * 3600),
-            "Yesterday 10:00"
-        );
+        assert_eq!(when_at(NOW - 15 * 3600 - 32 * 60, NOW, 11 * 3600), "Yesterday 10:00");
         assert_eq!(when_at(NOW, NOW, 11 * 3600), "01:32");
     }
 }

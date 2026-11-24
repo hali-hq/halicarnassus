@@ -107,10 +107,7 @@ impl Value {
 
     /// Parse JSON text.
     pub fn parse(text: &str) -> Option<Value> {
-        let mut p = Parser {
-            s: text.as_bytes(),
-            i: 0,
-        };
+        let mut p = Parser { s: text.as_bytes(), i: 0 };
         let value = p.value()?;
         p.ws();
         (p.i == p.s.len()).then_some(value)
@@ -248,14 +245,12 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Option<Value> {
         let start = self.i;
-        while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        while self.i < self.s.len()
+            && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        {
             self.i += 1;
         }
-        std::str::from_utf8(&self.s[start..self.i])
-            .ok()?
-            .parse()
-            .ok()
-            .map(Value::Number)
+        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok().map(Value::Number)
     }
 
     fn string(&mut self) -> Option<String> {
@@ -292,7 +287,9 @@ impl Parser<'_> {
                             // Surrogate pair.
                             if (0xd800..0xdc00).contains(&code) && self.eat("\\u") {
                                 let low = self.hex4()?;
-                                code = 0x10000 + ((code - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff);
+                                code = 0x10000
+                                    + ((code - 0xd800) << 10)
+                                    + (low.wrapping_sub(0xdc00) & 0x3ff);
                             }
                             out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
@@ -497,13 +494,8 @@ mod tests {
 
     #[test]
     fn persists_structs() {
-        let state = State {
-            name: "x".into(),
-            tags: vec!["a".into()],
-            count: 3,
-            pinned: None,
-            skipped: 9,
-        };
+        let state =
+            State { name: "x".into(), tags: vec!["a".into()], count: 3, pinned: None, skipped: 9 };
         let back = State::from_json(&Value::parse(&state.to_json().to_string()).unwrap()).unwrap();
         assert_eq!(back, State { skipped: 0, ..state });
     }

@@ -78,27 +78,18 @@ pub(super) struct Reply {
 }
 
 pub(super) fn ok(output: impl Into<String>) -> Reply {
-    Reply {
-        ok: true,
-        output: output.into(),
-    }
+    Reply { ok: true, output: output.into() }
 }
 
 pub(super) fn fail(output: impl Into<String>) -> Reply {
-    Reply {
-        ok: false,
-        output: output.into(),
-    }
+    Reply { ok: false, output: output.into() }
 }
 
 /// Start listening, unless another instance of the app already is.
 pub fn start(cx: &mut App) {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
-        log!(
-            "[hal] another Halicarnassus is answering on {}",
-            path.display()
-        );
+        log!("[hal] another Halicarnassus is answering on {}", path.display());
         return;
     }
     let _ = std::fs::remove_file(&path);
@@ -128,12 +119,17 @@ pub fn start(cx: &mut App) {
                 // The permission hook has asked already; this holds if it didn't run.
                 let refused = request
                     .tool
-                    .then(|| cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx)))
+                    .then(|| {
+                        cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx))
+                    })
                     .flatten()
                     .filter(|decision| matches!(decision, Decision::Deny(_)));
                 let reply = match refused {
                     Some(decision) => fail(decision.reason()),
-                    None => run(&request.args, &request.cwd, request.thread, &request.progress, cx).await,
+                    None => {
+                        run(&request.args, &request.cwd, request.thread, &request.progress, cx)
+                            .await
+                    }
                 };
                 let _ = request.reply.send(reply);
             })
@@ -155,11 +151,7 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
         Ok(value) => {
             let args = value["args"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
             let thread = value["thread"].as_str().map(str::to_owned);
@@ -363,7 +355,13 @@ fn check_options(command: &str, args: &[String]) -> Option<Reply> {
     None
 }
 
-async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+async fn run(
+    args: &[String],
+    cwd: &Path,
+    thread: Option<String>,
+    progress: &Progress,
+    cx: &mut AsyncApp,
+) -> Reply {
     if let Some((command, rest)) = args.split_first()
         && let Some(reply) = check_options(command, rest)
     {
@@ -670,8 +668,9 @@ fn notify_spec(args: &[String]) -> Result<t::NotificationSpec, String> {
             "--body" => spec.body = Some(value()?),
             "--level" => {
                 let level = value()?;
-                spec.level = super::notifications::parse_level(&level)
-                    .ok_or_else(|| format!("No level “{level}”: info, success, warning or error."))?;
+                spec.level = super::notifications::parse_level(&level).ok_or_else(|| {
+                    format!("No level “{level}”: info, success, warning or error.")
+                })?;
             }
             "--open" => spec.open = Some(value()?),
             "--key" => spec.key = value()?,
@@ -703,7 +702,10 @@ fn notifications(args: &[String], cx: &mut App) -> Reply {
                 n::activate(id, arg(2).map(str::to_owned), cx);
                 ok(format!("Clicked notification {id}."))
             }
-            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+            _ => fail(format!(
+                "There's no notification {}. `hal notifications` lists them.",
+                arg(1).unwrap_or_default()
+            )),
         },
         (Some("dismiss"), Some("all")) => {
             let ids: Vec<u64> = cx
@@ -720,7 +722,10 @@ fn notifications(args: &[String], cx: &mut App) -> Reply {
                 n::dismiss(id, cx);
                 ok(format!("Dismissed notification {id}."))
             }
-            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+            _ => fail(format!(
+                "There's no notification {}. `hal notifications` lists them.",
+                arg(1).unwrap_or_default()
+            )),
         },
         (Some("withdraw"), Some(key)) => {
             n::withdraw(n::HAL, key, cx);
@@ -827,7 +832,11 @@ pub(super) fn open(opts: &OpenArgs, cx: &mut App) -> Result<String, String> {
     let reference = &opts.reference;
     let panel = registry::resolve_reference(reference, cx)?;
     if registry::window_of(&panel, cx).is_some() {
-        registry::apply_effects("hal", vec![Effect::Open(reference.clone(), t::Placement::Auto)], cx);
+        registry::apply_effects(
+            "hal",
+            vec![Effect::Open(reference.clone(), t::Placement::Auto)],
+            cx,
+        );
         return Ok(format!("Opened {reference} (a window)."));
     }
     if opts.targeted() {
@@ -869,12 +878,30 @@ fn views(cx: &mut App) -> String {
     let Some(screen) = cx.try_global::<super::screen::Screen>() else {
         return "Nothing has been drawn yet.".into();
     };
-    fn walk(views: &[super::screen::ViewRecord], parent: Option<u64>, depth: usize, focused: Option<u64>, out: &mut Vec<String>) {
+    fn walk(
+        views: &[super::screen::ViewRecord],
+        parent: Option<u64>,
+        depth: usize,
+        focused: Option<u64>,
+        out: &mut Vec<String>,
+    ) {
         for v in views.iter().filter(|v| v.parent == parent) {
             let mark = if focused == Some(v.id) { "*" } else { " " };
-            let shows = if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
-            let props = if v.props.is_empty() || v.props == "{}" { String::new() } else { format!("  {}", v.props) };
-            out.push(format!("{mark}{}{} {}/{}  [{}]{shows}{props}", "  ".repeat(depth), v.id, v.plugin, v.surface, v.slot));
+            let shows =
+                if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
+            let props = if v.props.is_empty() || v.props == "{}" {
+                String::new()
+            } else {
+                format!("  {}", v.props)
+            };
+            out.push(format!(
+                "{mark}{}{} {}/{}  [{}]{shows}{props}",
+                "  ".repeat(depth),
+                v.id,
+                v.plugin,
+                v.surface,
+                v.slot
+            ));
             walk(views, Some(v.id), depth + 1, focused, out);
         }
     }
@@ -883,7 +910,9 @@ fn views(cx: &mut App) -> String {
     if out.is_empty() {
         out.push("No views on screen.".into());
     }
-    if let Some(super::screen::WorkspaceContext { project, thread }) = super::screen::current_workspace(cx) {
+    if let Some(super::screen::WorkspaceContext { project, thread }) =
+        super::screen::current_workspace(cx)
+    {
         let none = || "none".to_owned();
         out.push(format!(
             "\nThis workspace is about: project {}, thread {}",
@@ -959,9 +988,9 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     let sources = cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>());
     let source = |p: &t::PluginStatus| sources.iter().find(|s| s.id == p.id);
     let unpublished = |p: &t::PluginStatus| {
-        source(p)
-            .filter(|s| s.unpublished)
-            .map(|_| format!("unpublished changes: saving doesn't load them; `hal build {}` does", p.id))
+        source(p).filter(|s| s.unpublished).map(|_| {
+            format!("unpublished changes: saving doesn't load them; `hal build {}` does", p.id)
+        })
     };
     let live = |p: &t::PluginStatus| source(p).is_some_and(|s| s.live_reload);
     let kind = |p: &t::PluginStatus| {
@@ -1000,10 +1029,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
             }
             if let Some(err) = &p.error {
-                line.push_str(&format!(
-                    "\n    error: {}",
-                    err.lines().next().unwrap_or_default()
-                ));
+                line.push_str(&format!("\n    error: {}", err.lines().next().unwrap_or_default()));
             }
             if p.update.is_some() {
                 line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with Claude)");
@@ -1023,13 +1049,8 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         .filter(|s| s.id.starts_with(&format!("{id}/")))
         .map(|s| format!("{}{}", s.id, if s.is_layout { " (layout)" } else { "" }))
         .collect();
-    let mut out = format!(
-        "{}  {}\n  kind: {}\n  state: {}\n",
-        p.id,
-        p.name,
-        kind(p),
-        state_name(p)
-    );
+    let mut out =
+        format!("{}  {}\n  kind: {}\n  state: {}\n", p.id, p.name, kind(p), state_name(p));
     if !p.description.is_empty() {
         out.push_str(&format!("  description: {}\n", p.description));
     }
@@ -1068,7 +1089,10 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
                 Some(true) => format!("{c} (allowed)"),
                 Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
-                None if grantee.as_ref().is_some_and(|g| crate::processes::grants::is_pending(g, c, cx)) => {
+                None if grantee
+                    .as_ref()
+                    .is_some_and(|g| crate::processes::grants::is_pending(g, c, cx)) =>
+                {
                     format!("{c} (waiting for the user to answer)")
                 }
                 None => format!("{c} (not asked yet)"),
@@ -1079,10 +1103,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     if let Some(update) = &p.update {
         out.push_str("  update pending: a newer built-in couldn't be merged automatically\n");
         if !update.conflicts.is_empty() {
-            out.push_str(&format!(
-                "    conflicts in: {}\n",
-                update.conflicts.join(", ")
-            ));
+            out.push_str(&format!("    conflicts in: {}\n", update.conflicts.join(", ")));
         }
         if let Some(err) = &update.build_error {
             out.push_str(&format!("    the clean merge doesn't build:\n{err}\n"));
@@ -1098,9 +1119,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
@@ -1125,7 +1144,9 @@ fn checkout_label(git: &t::SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
     match &git.main_checkout {
         Some(_) => {
-            let name = std::path::Path::new(&git.root).file_name().map(|n| n.to_string_lossy().into_owned());
+            let name = std::path::Path::new(&git.root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
             format!("{} worktree, {at}", name.unwrap_or_else(|| git.root.clone()))
         }
         None => at,
@@ -1174,7 +1195,11 @@ fn build_details(build: &t::PluginBuild, now: u64) -> String {
     let code = if build.from_cache { "from the compiled cache" } else { "compiled when loaded" };
     out.push(format!("    machine code: {code}"));
     if let Some(at) = build.source_modified_at {
-        let after = if source_newer(build) { " (after this build: a rebuild is pending or failed)" } else { "" };
+        let after = if source_newer(build) {
+            " (after this build: a rebuild is pending or failed)"
+        } else {
+            ""
+        };
         out.push(format!("    source last changed: {}{after}", ago(at, now)));
     }
     match &build.git {
@@ -1185,7 +1210,9 @@ fn build_details(build: &t::PluginBuild, now: u64) -> String {
             };
             out.push(format!("    git: {} in {} ({place})", checkout_label(git), git.root));
             out.push(match git.uncommitted {
-                Some(n) => format!("    uncommitted changes: {n} (in its folder and the SDK it builds against)"),
+                Some(n) => format!(
+                    "    uncommitted changes: {n} (in its folder and the SDK it builds against)"
+                ),
                 None => "    uncommitted changes: unknown (git isn't installed)".into(),
             });
         }
@@ -1215,12 +1242,19 @@ fn panels(cx: &mut App) -> Reply {
     for s in registry.settings_sections_with(config) {
         out.push_str(&format!("   {}  {}\n", s.panel, s.title));
     }
-    out.push_str("\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n");
+    out.push_str(
+        "\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n",
+    );
     let mut viewers: Vec<(String, String)> = registry
         .loaded_ids(config)
         .iter()
         .filter_map(|id| registry.active(id, config)?.manifest.clone())
-        .flat_map(|m| m.viewers.iter().map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel))).collect::<Vec<_>>())
+        .flat_map(|m| {
+            m.viewers
+                .iter()
+                .map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel)))
+                .collect::<Vec<_>>()
+        })
         .collect();
     viewers.sort();
     for (kind, panel) in viewers {
@@ -1263,7 +1297,12 @@ async fn browser(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             }
             "--page" => match it.next().and_then(|n| n.parse::<u32>().ok()) {
                 Some(n) => page = Some(n),
-                None => return fail(format!("`--page` takes a page number (`hal browser list`).\n\n{}", usage())),
+                None => {
+                    return fail(format!(
+                        "`--page` takes a page number (`hal browser list`).\n\n{}",
+                        usage()
+                    ));
+                }
             },
             word => words.push(word),
         }
@@ -1285,7 +1324,9 @@ async fn browser(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             match rx.await {
                 Ok(Ok(json)) => {
                     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                    let field = |k: &str| value.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                    let field = |k: &str| {
+                        value.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned()
+                    };
                     ok(format!("{}\n{}\n\n{}", field("title"), field("url"), field("text").trim()))
                 }
                 Ok(Err(err)) => fail(err),
@@ -1323,7 +1364,13 @@ fn browser_list() -> String {
     pages
         .iter()
         .map(|p| {
-            let mark = if p.focused { "*" } else if p.shown { "+" } else { " " };
+            let mark = if p.focused {
+                "*"
+            } else if p.shown {
+                "+"
+            } else {
+                " "
+            };
             let title = if p.title.is_empty() { String::new() } else { format!("  {}", p.title) };
             format!("{mark} {}  {}{title}  ({})", p.handle, p.url, p.plugin)
         })
@@ -1435,11 +1482,16 @@ mod tests {
     fn usage_picks_a_commands_entries() {
         assert_eq!(
             usage(HELP, "hal build").as_deref(),
-            Some("  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails")
+            Some(
+                "  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails"
+            )
         );
         // Continuation lines come along; every `hal mouse …` entry does.
         let mouse = usage(HELP, "hal mouse").unwrap();
-        assert!(mouse.contains("--right: right button") && mouse.contains("hal mouse drag"), "{mouse}");
+        assert!(
+            mouse.contains("--right: right button") && mouse.contains("hal mouse drag"),
+            "{mouse}"
+        );
         // A prefix of another command's name isn't that command.
         assert!(usage(HELP, "hal re").is_none());
         assert!(!usage(HELP, "hal reset").unwrap().contains("restart"));
@@ -1475,7 +1527,9 @@ mod tests {
 
     #[test]
     fn notify_takes_the_title_from_the_words_that_arent_options() {
-        let spec = notify_spec(&args("Build done --level success --open thread:t1 --key build --sticky")).unwrap();
+        let spec =
+            notify_spec(&args("Build done --level success --open thread:t1 --key build --sticky"))
+                .unwrap();
         assert_eq!(spec.title, "Build done");
         assert_eq!(spec.level, t::NotificationLevel::Success);
         assert_eq!(spec.open.as_deref(), Some("thread:t1"));
@@ -1501,7 +1555,10 @@ mod tests {
     #[test]
     fn build_line_names_the_worktree_and_changes() {
         let b = build(Some(git(Some("/repo"), Some(3))), true);
-        assert_eq!(build_line(&b, 1120), "built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted changes");
+        assert_eq!(
+            build_line(&b, 1120),
+            "built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted changes"
+        );
         let mut stale = build(None, false);
         stale.source_modified_at = Some(1010);
         assert_eq!(build_line(&stale, 1000), "built just now · source changed since");
@@ -1511,14 +1568,18 @@ mod tests {
     fn warns_only_when_off_main() {
         assert!(off_main_warning(&build(Some(git(Some("/repo"), None)), false)).is_none());
         let warning = off_main_warning(&build(Some(git(Some("/repo"), None)), true)).unwrap();
-        assert!(warning.contains("/repo/.claude/worktrees/tasks") && warning.contains("not the main checkout (/repo)"));
+        assert!(
+            warning.contains("/repo/.claude/worktrees/tasks")
+                && warning.contains("not the main checkout (/repo)")
+        );
         let branch = off_main_warning(&build(Some(git(None, None)), true)).unwrap();
         assert!(branch.contains("branch tasks, not the default branch"));
     }
 
     #[test]
     fn open_reads_where_to_put_it() {
-        let parse = |line: &str| OpenArgs::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let parse =
+            |line: &str| OpenArgs::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
         // Options go anywhere around the reference.
         let opts = parse("--workspace Workers thread:abc --tab --focus").unwrap();
         assert_eq!(
@@ -1532,7 +1593,10 @@ mod tests {
             }
         );
         assert!(opts.targeted());
-        assert_eq!(opts.layout_args(), ["thread:abc", "--tab", "--workspace", "Workers", "--focus"]);
+        assert_eq!(
+            opts.layout_args(),
+            ["thread:abc", "--tab", "--workspace", "Workers", "--focus"]
+        );
         let opts = parse("file:/a.rs --pane pane-7 --beside").unwrap();
         assert_eq!(opts.layout_args(), ["file:/a.rs", "--beside", "--pane", "pane-7"]);
         // Left to the layout, as before.

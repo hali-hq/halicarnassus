@@ -66,7 +66,11 @@ impl Composer {
         let projects = host::projects();
         self.project_query.clear();
         self.project_picked = current(&projects, thread)
-            .and_then(|c| rows(&projects, "").iter().position(|r| matches!(r, Row::Project(p) if p.path == c.path)))
+            .and_then(|c| {
+                rows(&projects, "")
+                    .iter()
+                    .position(|r| matches!(r, Row::Project(p) if p.path == c.path))
+            })
             .unwrap_or(0);
         self.menu = Some((thread.to_owned(), Menu::Project));
         // The field outlives the menu: clear what was typed last time.
@@ -87,7 +91,9 @@ impl Composer {
         let rows = rows(&projects, &self.project_query);
         match key {
             "up" => self.project_picked = self.project_picked.saturating_sub(1),
-            "down" => self.project_picked = (self.project_picked + 1).min(rows.len().saturating_sub(1)),
+            "down" => {
+                self.project_picked = (self.project_picked + 1).min(rows.len().saturating_sub(1))
+            }
             "enter" => {
                 if let Some(row) = rows.get(self.project_picked).copied() {
                     self.pick_project(thread, row);
@@ -135,11 +141,22 @@ impl Composer {
     /// icon when `tight`), opening the menu above it.
     pub(crate) fn project_chip(&self, thread: &str, open: Option<Menu>, tight: bool) -> El {
         let projects = host::projects();
-        let name = current(&projects, thread).map(|p| p.name.clone()).unwrap_or_else(|| "Project".to_owned());
+        let name = current(&projects, thread)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Project".to_owned());
         let key = self.keys.label(Switch::Project).map(|k| format!(" ({k})")).unwrap_or_default();
-        let panel = if open == Some(Menu::Project) { self.project_menu(thread, &projects) } else { div() };
-        menu_trigger(thread, Menu::Project, open, "folder", if tight { String::new() } else { name.clone() }, "text-muted", panel)
-            .tooltip(format!("Start this thread in another project: {name}{key}"))
+        let panel =
+            if open == Some(Menu::Project) { self.project_menu(thread, &projects) } else { div() };
+        menu_trigger(
+            thread,
+            Menu::Project,
+            open,
+            "folder",
+            if tight { String::new() } else { name.clone() },
+            "text-muted",
+            panel,
+        )
+        .tooltip(format!("Start this thread in another project: {name}{key}"))
     }
 
     fn project_menu(&self, thread: &str, projects: &[Project]) -> El {
@@ -148,7 +165,9 @@ impl Composer {
         for (ix, row) in rows(projects, &self.project_query).into_iter().enumerate() {
             let picked = ix == self.project_picked;
             let (glyph, label, detail, selected) = match row {
-                Row::Project(p) => ("folder", p.name.clone(), tilde(&p.path), here == Some(p.path.as_str())),
+                Row::Project(p) => {
+                    ("folder", p.name.clone(), tilde(&p.path), here == Some(p.path.as_str()))
+                }
                 Row::OpenFolder => ("folder-open", "Open folder…".to_owned(), String::new(), false),
             };
             list = list.child(
@@ -162,10 +181,23 @@ impl Composer {
                     .when(picked, |d| d.bg("surface-hover"))
                     .hover(|s| s.bg("surface-hover"))
                     .on_click(format!("project:{ix}:{thread}"))
-                    .child(icon(glyph).size(14.).flex_none().text_color(if selected { "accent" } else { "text-faint" }))
+                    .child(icon(glyph).size(14.).flex_none().text_color(if selected {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
                     .child(text(label).text_sm().text_color("text").nowrap().flex_none())
-                    .child(text(detail).text_xs().text_color("text-faint").truncate().min_w_0().flex_1())
-                    .when(selected, |d| d.child(icon("check").size(14.).text_color("accent").flex_none())),
+                    .child(
+                        text(detail)
+                            .text_xs()
+                            .text_color("text-faint")
+                            .truncate()
+                            .min_w_0()
+                            .flex_1(),
+                    )
+                    .when(selected, |d| {
+                        d.child(icon("check").size(14.).text_color("accent").flex_none())
+                    }),
             );
         }
         menu_panel("project-menu")
@@ -203,7 +235,9 @@ fn move_to(thread: &str, folder: &str) {
 fn tilde(path: &str) -> String {
     let home = host::home_dir();
     match path.strip_prefix(home.trim_end_matches('/')) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
         _ => path.to_owned(),
     }
 }
@@ -213,7 +247,11 @@ mod tests {
     use super::*;
 
     fn project(path: &str, name: &str, threads: &[&str]) -> Project {
-        Project { path: path.into(), name: name.into(), threads: threads.iter().map(|t| (*t).to_owned()).collect() }
+        Project {
+            path: path.into(),
+            name: name.into(),
+            threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+        }
     }
 
     fn names(rows: &[Row]) -> Vec<String> {

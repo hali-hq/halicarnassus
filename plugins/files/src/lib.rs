@@ -179,7 +179,11 @@ impl Plugin for Files {
             .description("The project's files as a folder tree")
             .panel("files", "Files")
             .settings("settings", "Files", "folder")
-            .setting("show-ignored", "Ignored files", "gitignore hidden build target node_modules show")
+            .setting(
+                "show-ignored",
+                "Ignored files",
+                "gitignore hidden build target node_modules show",
+            )
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
             .command("mention", "Files: Mention the selected file in the composer", None)
@@ -236,7 +240,8 @@ impl Plugin for Files {
             return div().size_full();
         };
         let Files { sh, panes, legacy, focus_filter, .. } = self;
-        let pane = panes.entry(key.clone()).or_insert_with(|| Pane::new(key, &sh.here(), legacy.take()));
+        let pane =
+            panes.entry(key.clone()).or_insert_with(|| Pane::new(key, &sh.here(), legacy.take()));
         pane.view = Some(view.id);
         let now = host::now();
         if now.saturating_sub(pane.saved.seen) >= SEEN_SECS {
@@ -398,7 +403,11 @@ impl Files {
             .find(|key| shown.contains(key) && self.panes.contains_key(key))
     }
 
-    fn with_pane<R>(&mut self, key: &str, f: impl FnOnce(&mut Pane, &mut Shared) -> R) -> Option<R> {
+    fn with_pane<R>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&mut Pane, &mut Shared) -> R,
+    ) -> Option<R> {
         let pane = self.panes.get_mut(key)?;
         Some(f(pane, &mut self.sh))
     }
@@ -493,7 +502,8 @@ impl Files {
         if self.sh.tree_keys.is_some() && self.sh.mention_keys.is_some() {
             return;
         }
-        let tree: Vec<_> = TREE_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+        let tree: Vec<_> =
+            TREE_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
         let mut claimed: Vec<String> = tree.iter().flat_map(|(_, k)| k.iter().cloned()).collect();
         claimed.extend(self.sh.mention_keys().iter().cloned());
         host::set_view_keys(&claimed);
@@ -612,9 +622,15 @@ impl Dir {
 
 /// List `rel` under `root` with `read_folder`, and every expanded folder in
 /// it. Ignored entries are left out unless `show_ignored`; `.git` always is.
-fn list_dir(root: &str, rel: &str, expanded: &BTreeSet<String>, show_ignored: bool) -> Result<Dir, String> {
+fn list_dir(
+    root: &str,
+    rel: &str,
+    expanded: &BTreeSet<String>,
+    show_ignored: bool,
+) -> Result<Dir, String> {
     let root_trimmed = root.trim_end_matches('/');
-    let abs = if rel.is_empty() { root_trimmed.to_owned() } else { format!("{root_trimmed}/{rel}") };
+    let abs =
+        if rel.is_empty() { root_trimmed.to_owned() } else { format!("{root_trimmed}/{rel}") };
     let mut dir = Dir::default();
     for entry in host::read_folder(&abs)? {
         if entry.name == ".git" || (entry.ignored && !show_ignored) {
@@ -623,7 +639,8 @@ fn list_dir(root: &str, rel: &str, expanded: &BTreeSet<String>, show_ignored: bo
         if entry.ignored {
             dir.ignored.insert(entry.name.clone());
         }
-        let path = if rel.is_empty() { entry.name.clone() } else { format!("{rel}/{}", entry.name) };
+        let path =
+            if rel.is_empty() { entry.name.clone() } else { format!("{rel}/{}", entry.name) };
         if entry.is_dir {
             // A folder that can't be read (permissions) just shows empty.
             let sub = if expanded.contains(&path) {
@@ -659,7 +676,8 @@ fn flatten(
     menu: Option<&str>,
     out: &mut Vec<String>,
 ) {
-    let join = |name: &str| if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+    let join =
+        |name: &str| if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
     for (name, sub) in &dir.dirs {
         let path = join(name);
         let open = expanded.contains(&path);
@@ -870,14 +888,7 @@ fn menu_item(label: &str, checked: bool, act: String) -> El {
 }
 
 fn menu_heading(label: &str) -> El {
-    div()
-        .px(8.)
-        .pt(8.)
-        .pb(3.)
-        .text_xs()
-        .medium()
-        .text_color("text-faint")
-        .child(label.to_owned())
+    div().px(8.).pt(8.).pb(3.).text_xs().medium().text_color("text-faint").child(label.to_owned())
 }
 
 fn menu_separator() -> El {
@@ -906,10 +917,23 @@ mod tests {
 
     #[test]
     fn builds_folders_first_case_insensitively() {
-        let tree = Dir::build(&paths(&["b.txt", "src/lib.rs", "README.md", "src/a/x.rs", "Docs/y.md", "a.txt"]));
+        let tree = Dir::build(&paths(&[
+            "b.txt",
+            "src/lib.rs",
+            "README.md",
+            "src/a/x.rs",
+            "Docs/y.md",
+            "a.txt",
+        ]));
         assert_eq!(
             visible(&tree, &[]),
-            [".d.....|0|Docs", ".d....M|0|src", ".......|0|a.txt", ".......|0|b.txt", ".......|0|README.md"]
+            [
+                ".d.....|0|Docs",
+                ".d....M|0|src",
+                ".......|0|a.txt",
+                ".......|0|b.txt",
+                ".......|0|README.md"
+            ]
         );
         assert_eq!(
             visible(&tree, &["src", "src/a"]),
@@ -941,7 +965,9 @@ mod tests {
         };
         let key = row.key();
         let back = Row::parse(&key).unwrap();
-        assert!(back.flat && !back.dir && back.ignored && !back.expanded && back.selected && back.menu);
+        assert!(
+            back.flat && !back.dir && back.ignored && !back.expanded && back.selected && back.menu
+        );
         assert_eq!((back.mark, back.depth, back.path), (Mark::Added, 3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
     }

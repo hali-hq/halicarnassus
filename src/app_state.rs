@@ -18,7 +18,9 @@ use crate::{
     git,
     import::{self, ImportOrigin},
     store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
-    thread::{ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
+    thread::{
+        ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus,
+    },
 };
 
 /// How often idle sessions are looked for.
@@ -223,11 +225,9 @@ impl AppState {
         for (main, threads) in folded {
             match self.projects.iter_mut().find(|p| same_path(&p.path, &main)) {
                 Some(project) => project.threads.extend(threads),
-                None => self.projects.push(Project {
-                    name: project_name(&main),
-                    path: main,
-                    threads,
-                }),
+                None => {
+                    self.projects.push(Project { name: project_name(&main), path: main, threads })
+                }
             }
         }
         if !index.manual_order {
@@ -261,17 +261,16 @@ impl AppState {
     /// Wire a thread in: track item revisions and turn transitions, save soon
     /// after anything happens.
     fn register_thread(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
-        self._subscriptions
-            .push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
-                // Plan is a one-off step, not a default to start threads in.
-                if let ThreadEvent::ModeChosen(mode) = event
-                    && *mode != PermissionMode::Plan
-                {
-                    this.last_mode = *mode;
-                }
-                this.schedule_save(cx);
-                cx.notify();
-            }));
+        self._subscriptions.push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
+            // Plan is a one-off step, not a default to start threads in.
+            if let ThreadEvent::ModeChosen(mode) = event
+                && *mode != PermissionMode::Plan
+            {
+                this.last_mode = *mode;
+            }
+            this.schedule_save(cx);
+            cx.notify();
+        }));
         self._subscriptions.push(cx.observe(thread, |this, thread, cx| {
             this.sync_revs(&thread, cx);
             this.schedule_save(cx);
@@ -317,8 +316,12 @@ impl AppState {
                         pending,
                     })
                 };
-                events.extend(entry.pending.iter().filter(|p| !pending.contains(p)).map(|p| change(p, false)));
-                events.extend(pending.iter().filter(|p| !entry.pending.contains(p)).map(|p| change(p, true)));
+                events.extend(
+                    entry.pending.iter().filter(|p| !pending.contains(p)).map(|p| change(p, false)),
+                );
+                events.extend(
+                    pending.iter().filter(|p| !entry.pending.contains(p)).map(|p| change(p, true)),
+                );
             }
             entry.pending = pending;
         }
@@ -326,16 +329,16 @@ impl AppState {
 
         let previous = entry.status.replace(status.clone());
         match (&previous, &status) {
-            (Some(ThreadStatus::Idle), ThreadStatus::Running) => events.push(AppEvent::TurnStarted(id.clone())),
-            (Some(ThreadStatus::Running), ThreadStatus::Idle) => events.push(AppEvent::TurnFinished(id.clone())),
+            (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
+                events.push(AppEvent::TurnStarted(id.clone()))
+            }
+            (Some(ThreadStatus::Running), ThreadStatus::Idle) => {
+                events.push(AppEvent::TurnFinished(id.clone()))
+            }
             _ => {}
         }
         if !first_sync && (previous.as_ref() != Some(&status) || had_input != needs_input) {
-            events.push(AppEvent::StatusChanged {
-                thread: id.clone(),
-                status,
-                needs_input,
-            });
+            events.push(AppEvent::StatusChanged { thread: id.clone(), status, needs_input });
         }
         if items_changed && !first_sync {
             events.push(AppEvent::ItemsChanged(id, len as u64));
@@ -381,7 +384,12 @@ impl AppState {
 
     /// Like `new_thread`, for a pane of its own: an untouched thread is only
     /// reused if it isn't one of `on_screen` (ids of threads a view shows).
-    pub fn new_pane_thread(&mut self, cwd: Option<PathBuf>, on_screen: &[String], cx: &mut Context<Self>) {
+    pub fn new_pane_thread(
+        &mut self,
+        cwd: Option<PathBuf>,
+        on_screen: &[String],
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = cwd.or_else(|| self.default_folder()) {
             let path = self.live_folder(path);
             let ix = self.ensure_project(path.clone());
@@ -416,23 +424,17 @@ impl AppState {
             .position(|p| p.path == path)
             .or_else(|| self.projects.iter().position(|p| same_path(&p.path, &path)))
             .or_else(|| {
-                candidates
-                    .iter()
-                    .find_map(|candidate| self.projects.iter().position(|p| same_path(&p.path, candidate)))
+                candidates.iter().find_map(|candidate| {
+                    self.projects.iter().position(|p| same_path(&p.path, candidate))
+                })
             });
         // A worktree of a repository not open yet: its main checkout.
         let path = candidates.last().cloned().unwrap_or(path);
         match known {
             Some(ix) => ix,
             None => {
-                self.projects.insert(
-                    0,
-                    Project {
-                        name: project_name(&path),
-                        path,
-                        threads: Vec::new(),
-                    },
-                );
+                self.projects
+                    .insert(0, Project { name: project_name(&path), path, threads: Vec::new() });
                 0
             }
         }
@@ -534,9 +536,9 @@ impl AppState {
     ) -> Result<Entity<Thread>, String> {
         let name = name.trim();
         git::check_worktree_name(name)?;
-        let main = git::checkout(from)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", from.display()))?;
+        let main = git::checkout(from).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", from.display())
+        })?;
         let path = git::worktree_path(&main, name);
         if path.exists() {
             return Err(format!("{} already exists.", path.display()));
@@ -578,7 +580,8 @@ impl AppState {
         if let Some(id) = id {
             new.id = id;
         }
-        new.title = setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
+        new.title =
+            setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
         new.rules = rules;
         new.parent = setup.parent;
@@ -594,7 +597,12 @@ impl AppState {
     /// A new thread from `id`'s conversation so far: a copy of its transcript,
     /// whose first message starts a new Claude session from the original's
     /// (`--fork-session`). It goes right below the original.
-    pub fn fork_thread(&mut self, id: &str, activate: bool, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+    pub fn fork_thread(
+        &mut self,
+        id: &str,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         let parent = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let (bytes, title) = {
             let p = parent.read(cx);
@@ -602,12 +610,15 @@ impl AppState {
                 return Err("It's still working; fork it once the turn ends.".into());
             }
             if p.session_id.is_none() {
-                return Err("There's nothing to fork yet: it has no conversation with Claude.".into());
+                return Err(
+                    "There's nothing to fork yet: it has no conversation with Claude.".into()
+                );
             }
             let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
             (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
         };
-        let mut snapshot: store::ThreadSnapshot = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        let mut snapshot: store::ThreadSnapshot =
+            serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
         let now = store::now_unix();
         snapshot.id = uuid::Uuid::new_v4().to_string();
         snapshot.title = Some(format!("{title} (fork)"));
@@ -657,7 +668,10 @@ impl AppState {
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| self.live_folder(conversation.cwd.clone()));
             if !instead.is_dir() {
-                return Err(format!("{} is gone, and there's no folder to carry on in.", conversation.cwd.display()));
+                return Err(format!(
+                    "{} is gone, and there's no folder to carry on in.",
+                    conversation.cwd.display()
+                ));
             }
             notes.push(format!(
                 "This conversation ran in {}, which is gone, so it carries on in {}.",
@@ -732,7 +746,8 @@ impl AppState {
             if t.items.is_empty() && t.plugin_source.is_none() {
                 None
             } else {
-                let bytes = store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
+                let bytes =
+                    store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
                 Some((bytes, archived_entry(t, self.project_of(&thread))))
             }
         };
@@ -747,7 +762,11 @@ impl AppState {
     }
 
     /// Bring an archived thread back into its project, and show it.
-    pub fn unarchive_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+    pub fn unarchive_thread(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         let ix = self
             .archived
             .iter()
@@ -759,7 +778,8 @@ impl AppState {
                 let (_, bytes) = self.archived_writes.remove(w);
                 serde_json::from_slice(&bytes).map_err(|err| err.to_string())?
             }
-            None => store::load_thread(id).ok_or_else(|| format!("Couldn't read thread {id}'s file."))?,
+            None => store::load_thread(id)
+                .ok_or_else(|| format!("Couldn't read thread {id}'s file."))?,
         };
         let entry = self.archived.remove(ix);
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
@@ -812,7 +832,12 @@ impl AppState {
     /// list. The subthreads it started that work where it did go with it.
     /// See [`Thread::move_to_folder`]. Errors, moving nothing, if any of
     /// them can't move now.
-    pub fn move_thread_to_folder(&mut self, id: &str, folder: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn move_thread_to_folder(
+        &mut self,
+        id: &str,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         // Every check first, so either all of them move or none does.
         let (movers, folder) = self.check_move(id, folder, cx)?;
         for thread in &movers {
@@ -837,12 +862,20 @@ impl AppState {
     /// What [`AppState::move_thread_to_folder`] would move (the thread, then
     /// its subthreads in its folder, in list order), and the folder, or why
     /// it can't. Changes nothing.
-    pub fn check_move(&self, id: &str, folder: &Path, cx: &App) -> Result<(Vec<Entity<Thread>>, PathBuf), String> {
+    pub fn check_move(
+        &self,
+        id: &str,
+        folder: &Path,
+        cx: &App,
+    ) -> Result<(Vec<Entity<Thread>>, PathBuf), String> {
         if !folder.is_absolute() {
             return Err(format!("Use a full path ({} isn't one).", folder.display()));
         }
         // Tidy (`/a/./b/` is `/a/b`); `..` needs the file system.
-        let folder: PathBuf = match folder.components().any(|c| c == std::path::Component::ParentDir) {
+        let folder: PathBuf = match folder
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             true => folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?,
             false => folder.components().collect(),
         };
@@ -878,7 +911,10 @@ impl AppState {
             let t = t.read(cx);
             t.can_move_to(&folder).map_err(|err| match t.id == id {
                 true => err,
-                false => format!("Its subthread \"{}\" can't move: {err}", t.title.as_deref().unwrap_or("untitled")),
+                false => format!(
+                    "Its subthread \"{}\" can't move: {err}",
+                    t.title.as_deref().unwrap_or("untitled")
+                ),
             })?;
         }
         Ok((movers, folder))
@@ -1056,10 +1092,7 @@ impl AppState {
                 orphans.extend(orphan);
             }
             batch.deleted.extend(orphans);
-            index.projects.push(ProjectEntry {
-                path: project.path.clone(),
-                threads: ids,
-            });
+            index.projects.push(ProjectEntry { path: project.path.clone(), threads: ids });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.manual_order = true;
@@ -1182,9 +1215,7 @@ fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
 /// checkout.
 fn gone_worktree_main(path: &Path) -> Option<PathBuf> {
     let main = path.ancestors().find(|a| a.ends_with(".claude/worktrees"))?.parent()?.parent()?;
-    git::checkout(main)
-        .filter(|c| c.root == main && !c.is_linked())
-        .map(|_| main.to_path_buf())
+    git::checkout(main).filter(|c| c.root == main && !c.is_linked()).map(|_| main.to_path_buf())
 }
 
 /// Where the project for `path` would be if `path` is in a linked git
@@ -1276,13 +1307,29 @@ mod tests {
         let main = tmp.join("repo");
         std::fs::create_dir_all(main.join("sub")).unwrap();
         git(&main, &["init", "-q"]);
-        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
         let wt = main.join(".claude/worktrees/w");
         git(&main, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
         let main_c = main.canonicalize().unwrap();
 
         assert_eq!(worktree_project_candidates(&wt), vec![main_c.clone()]);
-        assert_eq!(worktree_project_candidates(&wt.join("sub")), vec![main_c.join("sub"), main_c.clone()]);
+        assert_eq!(
+            worktree_project_candidates(&wt.join("sub")),
+            vec![main_c.join("sub"), main_c.clone()]
+        );
         // The main checkout and folders outside git aren't worktrees.
         assert!(worktree_project_candidates(&main).is_empty());
         assert!(worktree_project_candidates(&main.join("sub")).is_empty());

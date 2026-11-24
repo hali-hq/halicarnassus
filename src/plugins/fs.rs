@@ -71,7 +71,12 @@ pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
 
 /// Up to `max_bytes` (capped at [`MAX_READ`]) of a file from byte `offset`:
 /// fewer at its end, none past it.
-pub fn read_file_range(host: &mut HostState, path: &str, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+pub fn read_file_range(
+    host: &mut HostState,
+    path: &str,
+    offset: u64,
+    max_bytes: u32,
+) -> Result<Vec<u8>, String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     gate_read(host)?;
     let path = absolute(path)?;
@@ -79,9 +84,7 @@ pub fn read_file_range(host: &mut HostState, path: &str, offset: u64, max_bytes:
     let mut file = std::fs::File::open(&path).map_err(fail)?;
     file.seek(SeekFrom::Start(offset)).map_err(fail)?;
     let mut data = Vec::new();
-    file.take(u64::from(max_bytes).min(MAX_READ))
-        .read_to_end(&mut data)
-        .map_err(fail)?;
+    file.take(u64::from(max_bytes).min(MAX_READ)).read_to_end(&mut data).map_err(fail)?;
     Ok(data)
 }
 
@@ -131,12 +134,10 @@ pub fn copy_file(host: &mut HostState, src: &str, dst: &str) -> Result<(), Strin
 pub fn remove_file(host: &mut HostState, path: &str) -> Result<(), String> {
     gate_write(host)?;
     let path = absolute(path)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let removed = if meta.is_dir() {
-        std::fs::remove_dir(&path)
-    } else {
-        std::fs::remove_file(&path)
-    };
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let removed =
+        if meta.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
     removed.map_err(|err| format!("{}: {err}", path.display()))
 }
 
@@ -256,8 +257,7 @@ fn walk(path: &Path, rel: &Path, hasher: &mut impl Hasher, seen: &mut usize) {
 }
 
 fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -278,7 +278,8 @@ mod tests {
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        let names: Vec<_> = std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> =
+            std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["c.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -91,7 +91,9 @@ impl Checkout {
         }
         // `<main>/.git`; a bare repository has no checkout of its own, so name it.
         Some(match self.common_dir.file_name() {
-            Some(name) if name == ".git" => self.common_dir.parent().unwrap_or(&self.common_dir).to_owned(),
+            Some(name) if name == ".git" => {
+                self.common_dir.parent().unwrap_or(&self.common_dir).to_owned()
+            }
             _ => self.common_dir.clone(),
         })
     }
@@ -172,7 +174,8 @@ static GIT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     {
         return Some(git);
     }
-    let tools = Command::new("/usr/bin/xcode-select").arg("-p").stderr(Stdio::null()).output().ok()?;
+    let tools =
+        Command::new("/usr/bin/xcode-select").arg("-p").stderr(Stdio::null()).output().ok()?;
     let developer = PathBuf::from(String::from_utf8_lossy(&tools.stdout).trim());
     (tools.status.success() && developer.join("usr/bin/git").is_file()).then(|| shim.to_owned())
 });
@@ -183,7 +186,14 @@ fn changed_files(root: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let git = GIT.as_ref()?;
     let output = Command::new(git)
         // Don't take the index lock: the user may be running git right now.
-        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+        ])
         .args(paths)
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -241,10 +251,16 @@ impl Prober {
         sources: &[Source],
         newest: impl Fn(&Path, Option<&Path>) -> Option<SystemTime>,
     ) -> Vec<SourceInfo> {
-        let modified: Vec<Option<SystemTime>> = sources.iter().map(|s| newest(&s.dir, s.sdk.as_deref())).collect();
+        let modified: Vec<Option<SystemTime>> =
+            sources.iter().map(|s| newest(&s.dir, s.sdk.as_deref())).collect();
         let checkouts: Vec<Option<Checkout>> = sources
             .iter()
-            .map(|s| self.checkouts.entry(s.dir.clone()).or_insert_with(|| Checkout::find(&s.dir)).clone())
+            .map(|s| {
+                self.checkouts
+                    .entry(s.dir.clone())
+                    .or_insert_with(|| Checkout::find(&s.dir))
+                    .clone()
+            })
             .collect();
         // One `git status` per checkout, over every plugin in it.
         let mut by_root: Vec<(&Checkout, Vec<usize>)> = Vec::new();
@@ -273,7 +289,8 @@ impl Prober {
                 .is_some_and(|s| s.key == key && s.at.elapsed() < GIT_REFRESH);
             if !fresh {
                 let changed = changed_files(&checkout.root, &key.2);
-                self.statuses.insert(checkout.root.clone(), GitStatus { key, at: Instant::now(), changed });
+                self.statuses
+                    .insert(checkout.root.clone(), GitStatus { key, at: Instant::now(), changed });
             }
             let changed = self.statuses.get(&checkout.root).and_then(|s| s.changed.as_ref());
             let (branch, commit) = checkout.head().unwrap_or_default();
@@ -282,9 +299,10 @@ impl Prober {
             for &i in &members {
                 let source = &sources[i];
                 let uncommitted = changed.map(|files| {
-                    let mine = files
-                        .iter()
-                        .filter(|f| f.starts_with(&source.dir) || source.sdk.as_ref().is_some_and(|s| f.starts_with(s)));
+                    let mine = files.iter().filter(|f| {
+                        f.starts_with(&source.dir)
+                            || source.sdk.as_ref().is_some_and(|s| f.starts_with(s))
+                    });
                     u32::try_from(mine.count()).unwrap_or(u32::MAX)
                 });
                 out[i].git = Some(GitInfo {

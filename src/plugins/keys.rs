@@ -51,7 +51,11 @@ pub fn normalize(keys: &str) -> Option<String> {
     }
     let strokes: Option<Vec<String>> = keys
         .split_whitespace()
-        .map(|k| Keystroke::parse(super::registry::intern(k)).ok().map(|k| k.unparse(gpui::OperatingSystem::Mac)))
+        .map(|k| {
+            Keystroke::parse(super::registry::intern(k))
+                .ok()
+                .map(|k| k.unparse(gpui::OperatingSystem::Mac))
+        })
         .collect();
     strokes.filter(|s| !s.is_empty()).map(|s| s.join(" "))
 }
@@ -114,13 +118,17 @@ pub fn all(cx: &App) -> Vec<t::Keybinding> {
 
 /// Bind `id` to `keys` (`None`: back to its defaults), save, and apply.
 pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), String> {
-    let binding = all(cx).into_iter().find(|b| b.id == id).ok_or_else(|| format!("Nothing is called “{id}”."))?;
+    let binding = all(cx)
+        .into_iter()
+        .find(|b| b.id == id)
+        .ok_or_else(|| format!("Nothing is called “{id}”."))?;
     let keys = match keys {
         None => None,
         Some(keys) => {
             let mut out = Vec::new();
             for k in &keys {
-                let k = normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
+                let k =
+                    normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
                 if binding.single && k.contains(' ') {
                     return Err(format!("{} takes single keystrokes, not chords.", binding.title));
                 }

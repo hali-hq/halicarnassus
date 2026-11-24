@@ -56,19 +56,9 @@ pub fn of_split(split: &str, horizontal: bool, sizes: &[f32], bounds: [f32; 4]) 
         .enumerate()
         .map(|(index, share)| {
             edge += share;
-            let (at, from, to) = if horizontal {
-                (x + w * edge, y, y + h)
-            } else {
-                (y + h * edge, x, x + w)
-            };
-            Divider {
-                split: split.to_owned(),
-                index,
-                upright: horizontal,
-                at,
-                from,
-                to,
-            }
+            let (at, from, to) =
+                if horizontal { (x + w * edge, y, y + h) } else { (y + h * edge, x, x + w) };
+            Divider { split: split.to_owned(), index, upright: horizontal, at, from, to }
         })
         .collect()
 }
@@ -93,12 +83,7 @@ pub fn junctions(dividers: &[Divider], slack: f32) -> Vec<Junction> {
             let ix = match out.iter().position(|j| near(j.x, x) && near(j.y, y)) {
                 Some(ix) => ix,
                 None => {
-                    out.push(Junction {
-                        x,
-                        y,
-                        dividers: Vec::new(),
-                        arms: Arms::default(),
-                    });
+                    out.push(Junction { x, y, dividers: Vec::new(), arms: Arms::default() });
                     out.len() - 1
                 }
             };
@@ -151,12 +136,7 @@ mod tests {
     fn nested() -> Vec<Divider> {
         let mut d = of_split("outer", true, &[0.4, 0.6], [0., 0., 1000., 600.]);
         // The right cell starts at x 400; its 1px border puts the child at 401.
-        d.extend(of_split(
-            "right",
-            false,
-            &[0.5, 0.5],
-            [401., 0., 599., 600.],
-        ));
+        d.extend(of_split("right", false, &[0.5, 0.5], [401., 0., 599., 600.]));
         d.extend(of_split("top", true, &[0.5, 0.5], [401., 0., 599., 300.]));
         d
     }
@@ -169,10 +149,7 @@ mod tests {
         assert_eq!(d[1].at, 300.);
         assert!(d.iter().all(|d| d.upright));
         let d = of_split("s", false, &[0.5, 0.5], [0., 100., 300., 200.]);
-        assert_eq!(
-            (d[0].at, d[0].from, d[0].to, d[0].upright),
-            (200., 0., 300., false)
-        );
+        assert_eq!((d[0].at, d[0].from, d[0].to, d[0].upright), (200., 0., 300., false));
         assert!(of_split("s", true, &[1.], [0., 0., 10., 10.]).is_empty());
     }
 
@@ -196,12 +173,7 @@ mod tests {
         // Two columns, each split in two at the same height.
         let mut d = of_split("cols", true, &[0.5, 0.5], [0., 0., 800., 600.]);
         d.extend(of_split("left", false, &[0.5, 0.5], [0., 0., 400., 600.]));
-        d.extend(of_split(
-            "right",
-            false,
-            &[0.5, 0.5],
-            [401., 0., 399., 600.],
-        ));
+        d.extend(of_split("right", false, &[0.5, 0.5], [401., 0., 399., 600.]));
         let j = junctions(&d, 4.);
         assert_eq!(j.len(), 1);
         assert_eq!(keys(&j[0]), [("cols", 0), ("left", 0), ("right", 0)]);
@@ -214,12 +186,7 @@ mod tests {
         let mut d = of_split("cols", true, &[0.5, 0.5], [0., 0., 800., 600.]);
         // Stacked in the right column, but its divider stops short of the
         // left column's edge: a nested split further in.
-        d.extend(of_split(
-            "inner",
-            false,
-            &[0.5, 0.5],
-            [420., 0., 380., 600.],
-        ));
+        d.extend(of_split("inner", false, &[0.5, 0.5], [420., 0., 380., 600.]));
         assert!(junctions(&d, 4.).is_empty());
         // Parallel dividers never meet.
         let mut d = of_split("a", true, &[0.5, 0.5], [0., 0., 800., 300.]);

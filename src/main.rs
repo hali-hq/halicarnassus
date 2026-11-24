@@ -6,10 +6,10 @@
 
 #[macro_use]
 mod log;
+mod agent;
 mod app_state;
 mod attachments;
 mod background;
-mod agent;
 mod claude;
 mod dev;
 mod git;
@@ -68,7 +68,9 @@ fn main() {
         // fresh one from a probe of the project in front (no API call).
         thread::ModelCatalog::load_saved(cx);
         let front = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
-        if let Some(path) = front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone())) {
+        if let Some(path) =
+            front.or_else(|| state.read(cx).projects.first().map(|p| p.path.clone()))
+        {
             project::ensure(&path, cx);
         }
         agent::plugins::init(cx);
@@ -76,7 +78,9 @@ fn main() {
         #[cfg(target_os = "macos")]
         ui::webview::init(cx);
         handoff::mark("plugins started");
-        cx.set_menus([Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::QuitNow)])]);
+        cx.set_menus([
+            Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::QuitNow)])
+        ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -89,29 +93,34 @@ fn main() {
         let restored = handoff::window();
         let (bounds, display_id, focus) = match restored {
             Some(w) => (w.bounds, w.display, w.active),
-            None => (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx)), None, true),
+            None => (
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx)),
+                None,
+                true,
+            ),
         };
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                display_id,
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Halicarnassus".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.), px(15.))),
-                }),
-                window_min_size: Some(size(px(720.), px(480.))),
-                // Layouts draw their own title bars and move the window with the
-                // `window-drag` style. Without this, AppKit turns any drag in the
-                // top ~28px into a window move, so things in a title bar (pane
-                // grips, split dividers) can't be dragged.
-                app_owns_titlebar_drag: true,
-                focus,
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
-        )
-        .expect("failed to open window");
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(bounds),
+                    display_id,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Halicarnassus".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(15.))),
+                    }),
+                    window_min_size: Some(size(px(720.), px(480.))),
+                    // Layouts draw their own title bars and move the window with the
+                    // `window-drag` style. Without this, AppKit turns any drag in the
+                    // top ~28px into a window move, so things in a title bar (pane
+                    // grips, split dividers) can't be dragged.
+                    app_owns_titlebar_drag: true,
+                    focus,
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
+            )
+            .expect("failed to open window");
         handoff::mark("window open");
         let _ = window.update(cx, |_, window, _| handoff::window_opened(window, focus));
         if focus {
@@ -166,10 +175,8 @@ fn install_panic_log() {
         if let Some(home) = std::env::var_os("HOME") {
             let dir = PathBuf::from(home).join("Library/Logs/Halicarnassus");
             let _ = std::fs::create_dir_all(&dir);
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("panic.log"))
+            if let Ok(mut file) =
+                std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log"))
             {
                 use std::io::Write as _;
                 let thread = std::thread::current();

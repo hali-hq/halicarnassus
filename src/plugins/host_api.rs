@@ -13,11 +13,10 @@ use super::{
     },
 };
 use crate::{
+    agent::{self, ContextKind, PermissionMode},
     app_state,
     attachments::{self, Attachment},
-    agent::{self, ContextKind, PermissionMode},
-    git,
-    project,
+    git, project,
     thread::{
         self, ItemKind, ModelCatalog, PermissionState, SubStatus, SubStep, Thread, ThreadStatus,
     },
@@ -178,10 +177,7 @@ impl Host for HostState {
             .items
             .iter()
             .enumerate()
-            .map(|(ix, item)| t::ItemKey {
-                id: item.id,
-                rev: revs.get(ix).copied().unwrap_or(0),
-            })
+            .map(|(ix, item)| t::ItemKey { id: item.id, rev: revs.get(ix).copied().unwrap_or(0) })
             .collect()
     }
 
@@ -211,7 +207,9 @@ impl Host for HostState {
         };
         let thread = entity.read(cx);
         match thread.item_index(item).map(|ix| &thread.items[ix].kind) {
-            Some(ItemKind::User { meta, .. }) => meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Some(ItemKind::User { meta, .. }) => {
+                meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -285,7 +283,11 @@ impl Host for HostState {
         Ok(())
     }
 
-    fn import_deliver(&mut self, id: String, conversation: Result<String, String>) -> Result<(), String> {
+    fn import_deliver(
+        &mut self,
+        id: String,
+        conversation: Result<String, String>,
+    ) -> Result<(), String> {
         self.is_importer()?;
         let delivered = crate::import::deliver(&self.plugin_id, &id, conversation);
         // A failure is recorded: show it.
@@ -310,7 +312,12 @@ impl Host for HostState {
         Ok(())
     }
 
-    fn read_file_range(&mut self, path: String, offset: u64, max_bytes: u32) -> Result<Vec<u8>, String> {
+    fn read_file_range(
+        &mut self,
+        path: String,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<Vec<u8>, String> {
         super::fs::read_file_range(self, &path, offset, max_bytes)
     }
 
@@ -354,11 +361,7 @@ impl Host for HostState {
             .filter_map(|f| project::fuzzy_score(&query, f).map(|s| (s, f)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored
-            .into_iter()
-            .take(limit as usize)
-            .map(|(_, f)| f.clone())
-            .collect()
+        scored.into_iter().take(limit as usize).map(|(_, f)| f.clone()).collect()
     }
 
     fn now(&mut self) -> u64 {
@@ -425,42 +428,44 @@ impl Host for HostState {
     }
     fn move_to_new_worktree(&mut self, thread: String, text: String) -> Result<String, String> {
         let cx = self.app();
-        let entity = app_state::get(cx).read(cx).thread(&thread, cx).ok_or_else(|| format!("There's no thread {thread}."))?;
+        let entity = app_state::get(cx)
+            .read(cx)
+            .thread(&thread, cx)
+            .ok_or_else(|| format!("There's no thread {thread}."))?;
         let t = entity.read(cx);
         if !t.items.is_empty() || t.session_id.is_some() {
             return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
         }
-        let main = git::checkout(&t.cwd)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", t.cwd.display()))?;
+        let main = git::checkout(&t.cwd).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", t.cwd.display())
+        })?;
         // Its name comes with the title, later: the folder it goes in.
         let folder = git::worktrees_folder(&main);
         self.effects.push(Effect::MoveToWorktree { thread, text });
         Ok(folder.display().to_string())
     }
-    fn new_worktree_thread(&mut self, cwd: String, name: String, prompt: String) -> Result<String, String> {
+    fn new_worktree_thread(
+        &mut self,
+        cwd: String,
+        name: String,
+        prompt: String,
+    ) -> Result<String, String> {
         if !prompt.trim().is_empty() {
             self.drive_threads("send messages to Claude threads")?;
         }
         let cwd = PathBuf::from(cwd);
         let name = name.trim().to_owned();
         git::check_worktree_name(&name)?;
-        let main = git::checkout(&cwd)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", cwd.display()))?;
+        let main = git::checkout(&cwd).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", cwd.display())
+        })?;
         let path = git::worktree_path(&main, &name);
         if path.exists() {
             return Err(format!("{} already exists.", path.display()));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
-        self.effects.push(Effect::WorktreeThread {
-            id: id.clone(),
-            cwd,
-            name,
-            prompt,
-            sender,
-        });
+        self.effects.push(Effect::WorktreeThread { id: id.clone(), cwd, name, prompt, sender });
         Ok(id)
     }
     fn send(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
@@ -468,14 +473,15 @@ impl Host for HostState {
             return;
         }
         let envelope = self.sender().into();
-        self.effects.push(Effect::Send {
-            thread,
-            text,
-            attachments,
-            envelope,
-        });
+        self.effects.push(Effect::Send { thread, text, attachments, envelope });
     }
-    fn send_with(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>, options: t::SendOptions) {
+    fn send_with(
+        &mut self,
+        thread: String,
+        text: String,
+        attachments: Vec<t::Attachment>,
+        options: t::SendOptions,
+    ) {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
@@ -486,24 +492,14 @@ impl Host for HostState {
         };
         let meta = options.meta.into_iter().filter(|(key, _)| !key.starts_with("hal.")).collect();
         let envelope = thread::Envelope { sender, meta, trusted, quiet: options.quiet };
-        self.effects.push(Effect::Send {
-            thread,
-            text,
-            attachments,
-            envelope,
-        });
+        self.effects.push(Effect::Send { thread, text, attachments, envelope });
     }
     fn queue_message(&mut self, thread: String, text: String, attachments: Vec<t::Attachment>) {
         if self.drive_threads("send messages to Claude threads").is_err() {
             return;
         }
         let envelope = self.sender().into();
-        self.effects.push(Effect::QueueMessage {
-            thread,
-            text,
-            attachments,
-            envelope,
-        });
+        self.effects.push(Effect::QueueMessage { thread, text, attachments, envelope });
     }
     fn unqueue_message(&mut self, thread: String, id: u64) -> Option<(String, Vec<t::Attachment>)> {
         let cx = self.app();
@@ -559,22 +555,13 @@ impl Host for HostState {
         if self.drive_threads("answer Claude's permission prompts").is_err() {
             return;
         }
-        self.effects.push(Effect::AnswerPermission {
-            thread,
-            tool: tool_id,
-            allow,
-            always,
-        });
+        self.effects.push(Effect::AnswerPermission { thread, tool: tool_id, allow, always });
     }
     fn answer_question(&mut self, thread: String, tool_id: String, answers: Vec<(String, String)>) {
         if self.drive_threads("answer Claude's questions").is_err() {
             return;
         }
-        self.effects.push(Effect::AnswerQuestion {
-            thread,
-            tool: tool_id,
-            answers,
-        });
+        self.effects.push(Effect::AnswerQuestion { thread, tool: tool_id, answers });
     }
     fn toggle_expanded(&mut self, thread: String, item: u64) {
         self.effects.push(Effect::ToggleExpanded(thread, item));
@@ -605,7 +592,12 @@ impl Host for HostState {
     fn set_input_spans(&mut self, id: String, spans: Vec<t::InputSpan>) {
         let chips = spans
             .into_iter()
-            .map(|s| t::InputChip { start: s.start, end: s.end, action: s.action, label: String::new() })
+            .map(|s| t::InputChip {
+                start: s.start,
+                end: s.end,
+                action: s.action,
+                label: String::new(),
+            })
             .collect();
         self.effects.push(Effect::SetInputChips(id, chips));
     }
@@ -629,8 +621,12 @@ impl Host for HostState {
     }
     fn mention_context(&mut self, plugin: String, kind: String, token: String) -> Option<String> {
         let cx = self.app();
-        cx.global::<PluginRegistry>()
-            .mention_context(&plugin, &kind, &token, cx.global::<super::config::UiConfig>())
+        cx.global::<PluginRegistry>().mention_context(
+            &plugin,
+            &kind,
+            &token,
+            cx.global::<super::config::UiConfig>(),
+        )
     }
     fn copy_to_clipboard(&mut self, text: String) {
         self.effects.push(Effect::Copy(text));
@@ -728,17 +724,22 @@ impl Host for HostState {
     }
 
     fn set_workspace_context(&mut self, context: Option<t::WorkspaceContext>) {
-        let context = context.map(|c| super::screen::WorkspaceContext { project: c.project, thread: c.thread });
+        let context = context
+            .map(|c| super::screen::WorkspaceContext { project: c.project, thread: c.thread });
         self.effects.push(Effect::SetWorkspaceContext(context));
     }
 
     fn current_workspace(&mut self) -> Option<t::WorkspaceContext> {
-        let super::screen::WorkspaceContext { project, thread } = super::screen::current_workspace(self.app())?;
+        let super::screen::WorkspaceContext { project, thread } =
+            super::screen::current_workspace(self.app())?;
         Some(t::WorkspaceContext { project, thread })
     }
 
     fn click_modifiers(&mut self) -> Vec<String> {
-        self.app().try_global::<super::view::ClickModifiers>().map(|m| m.0.clone()).unwrap_or_default()
+        self.app()
+            .try_global::<super::view::ClickModifiers>()
+            .map(|m| m.0.clone())
+            .unwrap_or_default()
     }
 
     fn user_input_age(&mut self) -> Option<u64> {
@@ -820,7 +821,8 @@ impl Host for HostState {
             .find(|b| b.id == id)
             .ok_or_else(|| format!("Nothing is called “{id}”."))?;
         for k in keys.iter().flatten() {
-            let normal = super::keys::normalize(k).ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
+            let normal = super::keys::normalize(k)
+                .ok_or_else(|| format!("“{k}” isn't a key the app can read."))?;
             if binding.single && normal.contains(' ') {
                 return Err(format!("{} takes single keystrokes, not chords.", binding.title));
             }
@@ -1021,7 +1023,12 @@ impl Host for HostState {
     fn process_pid(&mut self, id: String) -> Option<u32> {
         crate::processes::pid(self, &id)
     }
-    fn process_read(&mut self, id: String, offset: u64, max_bytes: u32) -> Option<t::ProcessReadResult> {
+    fn process_read(
+        &mut self,
+        id: String,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Option<t::ProcessReadResult> {
         crate::processes::read(self, &id, offset, max_bytes)
     }
     fn process_write(&mut self, id: String, data: Vec<u8>) -> Result<(), String> {
@@ -1058,7 +1065,13 @@ impl Host for HostState {
     fn file(&mut self, handle: u32) -> Option<t::FileInfo> {
         crate::textfiles::info(self, handle)
     }
-    fn file_lines(&mut self, handle: u32, start: u64, count: u32, max_line_bytes: u32) -> Vec<String> {
+    fn file_lines(
+        &mut self,
+        handle: u32,
+        start: u64,
+        count: u32,
+        max_line_bytes: u32,
+    ) -> Vec<String> {
         crate::textfiles::lines(self, handle, start, count, max_line_bytes)
     }
     fn file_view_scroll(&mut self, handle: u32, line: u64) {
@@ -1098,7 +1111,12 @@ impl Host for HostState {
         self.effects.push(Effect::BackdropBlur(id, spec));
     }
     fn webview_open(&mut self, url: String, on_change: String) -> Result<u32, String> {
-        crate::processes::grants::gate(self, crate::processes::grants::WEB, "open web pages", true)?;
+        crate::processes::grants::gate(
+            self,
+            crate::processes::grants::WEB,
+            "open web pages",
+            true,
+        )?;
         #[cfg(target_os = "macos")]
         return crate::ui::webview::open(&self.plugin_id, &url, &on_change);
         #[cfg(not(target_os = "macos"))]
@@ -1212,12 +1230,7 @@ impl Host for HostState {
     fn log_lines(&mut self, plugin: Option<String>, after: u64, limit: u32) -> Vec<LogLine> {
         crate::log::lines(plugin.as_deref(), after, limit as usize)
             .into_iter()
-            .map(|l| LogLine {
-                seq: l.seq,
-                at_ms: l.at_ms,
-                host: l.host,
-                text: l.text,
-            })
+            .map(|l| LogLine { seq: l.seq, at_ms: l.at_ms, host: l.host, text: l.text })
             .collect()
     }
     fn log_to_disk(&mut self) -> Option<u64> {
@@ -1272,16 +1285,17 @@ impl Host for HostState {
             effort: None,
             title: None,
             instructions: None,
-            rules: t::PermissionRules {
-                allow: Vec::new(),
-                deny: Vec::new(),
-                ask: Vec::new(),
-            },
+            rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             parent: None,
         };
         self.start_thread_with(cwd, prompt, options).unwrap_or_default()
     }
-    fn start_thread_with(&mut self, cwd: String, prompt: String, options: t::ThreadOptions) -> Result<String, String> {
+    fn start_thread_with(
+        &mut self,
+        cwd: String,
+        prompt: String,
+        options: t::ThreadOptions,
+    ) -> Result<String, String> {
         self.drive_threads("start Claude threads")?;
         let cwd = PathBuf::from(cwd);
         if !cwd.is_dir() {
@@ -1328,25 +1342,23 @@ impl HostState {
 
     /// A built-in (or the user's copy of one), which sends for the user.
     fn is_trusted_builtin(&self) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|(origin, key)| crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app()))
+        self.source.as_ref().is_some_and(|(origin, key)| {
+            crate::processes::grants::trusted_builtin(&self.plugin_id, *origin, key, self.app())
+        })
     }
 
     /// This plugin, as the sender of a message on its own behalf.
     fn plugin_sender(&self) -> thread::Sender {
-        thread::Sender::Plugin {
-            id: self.plugin_id.clone(),
-            name: self.plugin_name.clone(),
-        }
+        thread::Sender::Plugin { id: self.plugin_id.clone(), name: self.plugin_name.clone() }
     }
 
     /// The "threads" capability, for calls that drive threads. Calls that
     /// can't return an error drop the request; the reason goes to the log.
     fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
-        crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true).inspect_err(|err| {
-            plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
-        })
+        crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true)
+            .inspect_err(|err| {
+                plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
+            })
     }
 }
 
@@ -1379,15 +1391,13 @@ fn to_wit_parent(parent: &thread::ThreadParent) -> t::ThreadParent {
 fn to_wit_sender(sender: &thread::Sender, cx: &App) -> t::MessageSender {
     let name = match sender {
         thread::Sender::Thread { id, title } => {
-            let now = app_state::get(cx).read(cx).thread(id, cx).and_then(|t| t.read(cx).title.clone());
+            let now =
+                app_state::get(cx).read(cx).thread(id, cx).and_then(|t| t.read(cx).title.clone());
             now.map_or_else(|| title.clone().unwrap_or_default(), |t| t.to_string())
         }
         thread::Sender::Plugin { name, .. } | thread::Sender::Session { name } => name.clone(),
     };
-    t::MessageSender {
-        reference: sender.reference(),
-        name,
-    }
+    t::MessageSender { reference: sender.reference(), name }
 }
 
 fn to_wit_rules(rules: &thread::PermissionRules) -> t::PermissionRules {
@@ -1600,16 +1610,13 @@ fn local_utc_offset() -> i32 {
 
 fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
     match kind {
-        ItemKind::User { text, attachments, .. } => t::Item::User((
-            text.clone(),
-            attachments.iter().map(to_wit_attachment).collect(),
-        )),
+        ItemKind::User { text, attachments, .. } => {
+            t::Item::User((text.clone(), attachments.iter().map(to_wit_attachment).collect()))
+        }
         ItemKind::Assistant { text, streaming } => t::Item::Assistant((text.clone(), *streaming)),
-        ItemKind::Thinking {
-            text,
-            streaming,
-            expanded,
-        } => t::Item::Thinking((text.clone(), *streaming, *expanded)),
+        ItemKind::Thinking { text, streaming, expanded } => {
+            t::Item::Thinking((text.clone(), *streaming, *expanded))
+        }
         ItemKind::Tool(tool) => {
             // While streaming, the input is still partial JSON.
             let input = if tool.input.is_null() && !tool.partial_input.is_empty() {
@@ -1622,10 +1629,10 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
                 name: tool.name.clone(),
                 summary: tool_summary(&tool.name, &input, cwd),
                 input: input.to_string(),
-                output: tool.output.as_ref().map(|o| t::ToolOutput {
-                    content: o.content.clone(),
-                    is_error: o.is_error,
-                }),
+                output: tool
+                    .output
+                    .as_ref()
+                    .map(|o| t::ToolOutput { content: o.content.clone(), is_error: o.is_error }),
                 permission_detail: match &tool.permission {
                     Some(PermissionState::Pending(request)) => request.description.clone(),
                     _ => None,
@@ -1643,21 +1650,18 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
                     .iter()
                     .map(|step| match step {
                         SubStep::Text(text) => t::SubStep::Text(text.clone()),
-                        SubStep::Tool {
-                            id,
-                            name,
-                            summary,
-                            status,
-                        } => t::SubStep::Tool(t::SubTool {
-                            id: id.clone(),
-                            name: name.clone(),
-                            summary: summary.clone(),
-                            status: match status {
-                                SubStatus::Running => t::SubStatus::Running,
-                                SubStatus::Done => t::SubStatus::Done,
-                                SubStatus::Failed => t::SubStatus::Failed,
-                            },
-                        }),
+                        SubStep::Tool { id, name, summary, status } => {
+                            t::SubStep::Tool(t::SubTool {
+                                id: id.clone(),
+                                name: name.clone(),
+                                summary: summary.clone(),
+                                status: match status {
+                                    SubStatus::Running => t::SubStatus::Running,
+                                    SubStatus::Done => t::SubStatus::Done,
+                                    SubStatus::Failed => t::SubStatus::Failed,
+                                },
+                            })
+                        }
                     })
                     .collect(),
                 answers: tool.answers.clone(),

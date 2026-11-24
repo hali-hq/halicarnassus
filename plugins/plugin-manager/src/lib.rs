@@ -280,7 +280,9 @@ impl Manager {
                 PluginState::Loaded => ("running", "success"),
                 PluginState::Building => ("building…", "info"),
                 // New, waiting to be published (Load changes).
-                PluginState::Failed if p.error.is_none() && p.build.is_none() => ("not loaded", "text-faint"),
+                PluginState::Failed if p.error.is_none() && p.build.is_none() => {
+                    ("not loaded", "text-faint")
+                }
                 PluginState::Failed => ("failed", "danger"),
                 PluginState::Disabled => ("off", "text-faint"),
             };
@@ -473,7 +475,11 @@ impl Manager {
                 .when(on, |d| d.bg("accent-soft"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(action("layout", &s.id))
-                .child(icon("layout").size(14.).text_color(if on { "accent" } else { "text-faint" }))
+                .child(icon("layout").size(14.).text_color(if on {
+                    "accent"
+                } else {
+                    "text-faint"
+                }))
                 .child(
                     div()
                         .flex_col()
@@ -640,10 +646,7 @@ fn update_card(id: &str, update: &PluginUpdate) -> El {
     let detail = if update.conflicts.is_empty() {
         "The new version merges cleanly with your changes, but the result doesn't build.".to_owned()
     } else {
-        format!(
-            "The new version and your changes overlap in {}.",
-            update.conflicts.join(", ")
-        )
+        format!("The new version and your changes overlap in {}.", update.conflicts.join(", "))
     };
     div()
         .p(10.)
@@ -693,14 +696,7 @@ fn update_card(id: &str, update: &PluginUpdate) -> El {
 /// `full` also shows the compact ready state (the Create tab hides it).
 fn toolchain_card(full: bool) -> El {
     let tc = host::toolchain();
-    let card = || {
-        div()
-            .p(12.)
-            .rounded(10.)
-            .border_1()
-            .flex_col()
-            .gap(8.)
-    };
+    let card = || div().p(12.).rounded(10.).border_1().flex_col().gap(8.);
     match tc.state {
         ToolchainState::Ready => {
             if !full {
@@ -718,7 +714,11 @@ fn toolchain_card(full: bool) -> El {
                 .child(text(format!("Plugin toolchain ready: Rust {} ({who})", tc.version)))
                 .child(div().flex_1())
                 .when(tc.managed, |d| {
-                    d.child(ghost_button("Remove").tooltip("Delete the private toolchain").on_click("remove-toolchain"))
+                    d.child(
+                        ghost_button("Remove")
+                            .tooltip("Delete the private toolchain")
+                            .on_click("remove-toolchain"),
+                    )
                 })
         }
         ToolchainState::Installing => card()
@@ -830,7 +830,8 @@ fn build_row(p: &PluginStatus, build: &PluginBuild, unpublished: bool) -> El {
     }
     tip.push(format!("Running: {}", build.wasm));
     tip.push(
-        if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }.to_owned(),
+        if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }
+            .to_owned(),
     );
     // Off main is flagged once, in a banner above the cards.
     // Unpublished changes get a row of their own below.
@@ -850,5 +851,7 @@ fn off_main_warning(build: &PluginBuild) -> Option<String> {
         (None, Some(branch)) => format!("branch {branch}, not the default branch"),
         (None, None) => format!("a detached HEAD ({}), not the default branch", git.commit),
     };
-    Some(format!("Built-in plugins are built from {from}: fixes that land on main won't reach this app."))
+    Some(format!(
+        "Built-in plugins are built from {from}: fixes that land on main won't reach this app."
+    ))
 }

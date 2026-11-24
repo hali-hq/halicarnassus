@@ -74,25 +74,26 @@ pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
             .flex_none()
             .cursor_pointer()
             .on_click(action("drawer-open", format!("{thread}|{}", s.panel)))
-            .child(mount(Ref::panel(s.summary.clone()), format!("summary:{}", s.panel), thread_props(thread)).w_auto())
+            .child(
+                mount(
+                    Ref::panel(s.summary.clone()),
+                    format!("summary:{}", s.panel),
+                    thread_props(thread),
+                )
+                .w_auto(),
+            )
     });
     let keys = host::keys_for("drawer");
     let tip = match keys.first() {
         Some(key) => format!("Drawer ({key})"),
         None => "Drawer".to_owned(),
     };
-    div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .children(summaries)
-        .child(
-            icon_button("details")
-                .tooltip(tip)
-                .on_click(action("drawer", thread))
-                .when(open, |d| d.bg("surface-hover").text_color("text")),
-        )
+    div().flex_none().flex_row().items_center().gap(6.).children(summaries).child(
+        icon_button("details")
+            .tooltip(tip)
+            .on_click(action("drawer", thread))
+            .when(open, |d| d.bg("surface-hover").text_color("text")),
+    )
 }
 
 /// The drawer's content: a tab per section (the picked one named, the
@@ -123,7 +124,15 @@ fn body(thread: &str, picked: &str) -> El {
             .when(on, |d| d.child(s.title.clone()))
     });
     // More tabs than fit even so scroll sideways; ✕ stays put.
-    let tabs = div().flex_1().min_w_0().flex_row().items_center().gap(2.).scroll_x().id("drawer-tabs").children(tabs);
+    let tabs = div()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .items_center()
+        .gap(2.)
+        .scroll_x()
+        .id("drawer-tabs")
+        .children(tabs);
     let bar = div()
         .flex_none()
         .flex_row()
@@ -134,20 +143,20 @@ fn body(thread: &str, picked: &str) -> El {
         .border_b(1.)
         .border_color("border")
         .child(tabs)
-        .child(icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)));
+        .child(
+            icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)),
+        );
     let content = match shown {
-        Some(section) => mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread)),
+        Some(section) => {
+            mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread))
+        }
         None => div()
             .p(16.)
             .text_sm()
             .text_color("text-faint")
             .child("No plugin adds anything to the drawer."),
     };
-    div()
-        .size_full()
-        .flex_col()
-        .child(bar)
-        .child(div().flex_1().min_h_0().child(content))
+    div().size_full().flex_col().child(bar).child(div().flex_1().min_h_0().child(content))
 }
 
 /// Beside the transcript, in a wide pane: split off by a line that meets

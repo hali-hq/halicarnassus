@@ -130,13 +130,8 @@ impl Import {
             return;
         }
         process::forget(T3_PROCESS);
-        let spawn = Spawn::new([
-            "/usr/bin/sqlite3",
-            "-readonly",
-            "-json",
-            db.as_str(),
-            sources::T3_QUERY,
-        ]);
+        let spawn =
+            Spawn::new(["/usr/bin/sqlite3", "-readonly", "-json", db.as_str(), sources::T3_QUERY]);
         match spawn.start(T3_PROCESS) {
             Ok(()) => self.scanner.t3_running = true,
             Err(err) => host::log(&format!("[import] T3 Code's database: {err}")),
@@ -174,12 +169,7 @@ impl Import {
         if self.loads.iter().any(|l| l.id == id) {
             return Ok(());
         }
-        self.loads.push_back(Loading {
-            id,
-            session,
-            offset: 0,
-            reader: Reader::default(),
-        });
+        self.loads.push_back(Loading { id, session, offset: 0, reader: Reader::default() });
         if self.loads.len() == 1 {
             host::set_timer(0, "load");
         }
@@ -236,9 +226,7 @@ impl Import {
             .unwrap_or_else(|| sources::one_line(&session.first_prompt, 80));
         Ok(Conversation {
             title: Some(title),
-            project: record
-                .and_then(|r| r.project.clone())
-                .filter(|p| *p != session.cwd),
+            project: record.and_then(|r| r.project.clone()).filter(|p| *p != session.cwd),
             created: Some(session.created),
             updated: Some(session.updated.max(record.map_or(0, |r| r.updated))),
             model: record.and_then(|r| r.model.clone()).or(read.model),
@@ -284,19 +272,12 @@ impl Import {
                         None => continue,
                     }
                 };
-                rows.push((
-                    score,
-                    Row {
-                        plugin: importer.plugin.clone(),
-                        listed: listed.clone(),
-                    },
-                ));
+                rows.push((score, Row { plugin: importer.plugin.clone(), listed: listed.clone() }));
             }
         }
         // Best match first, then the most recent.
         rows.sort_by(|(a, ra), (b, rb)| {
-            b.cmp(a)
-                .then(rb.listed.offer.updated.cmp(&ra.listed.offer.updated))
+            b.cmp(a).then(rb.listed.offer.updated.cmp(&ra.listed.offer.updated))
         });
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
         self.highlighted = self.highlighted.min(self.rows.len().saturating_sub(1));
@@ -348,12 +329,8 @@ impl Import {
     /// Mark every row shown that can be imported, or clear the marks if
     /// they're all marked.
     fn mark_all(&mut self) {
-        let shown: Vec<(String, String)> = self
-            .rows
-            .iter()
-            .filter(|r| r.listed.thread.is_none())
-            .map(Row::key)
-            .collect();
+        let shown: Vec<(String, String)> =
+            self.rows.iter().filter(|r| r.listed.thread.is_none()).map(Row::key).collect();
         if shown.iter().all(|k| self.marked.contains(k)) {
             self.marked.clear();
         } else {
@@ -405,18 +382,12 @@ impl Import {
             .flat_map(|i| &i.offers)
             .find(|l| l.offer.id == id);
         match listed {
-            Some(Listed {
-                thread: Some(thread),
-                ..
-            }) => {
+            Some(Listed { thread: Some(thread), .. }) => {
                 self.open_after = None;
                 let thread = thread.clone();
                 self.show(&thread);
             }
-            Some(Listed {
-                failed: Some(_), ..
-            })
-            | None => self.open_after = None,
+            Some(Listed { failed: Some(_), .. }) | None => self.open_after = None,
             _ => {}
         }
     }
@@ -429,10 +400,7 @@ impl Import {
     }
 
     fn keys(name: &str) -> String {
-        host::keys_for(name)
-            .first()
-            .map(|k| util::pretty_keys(k))
-            .unwrap_or_default()
+        host::keys_for(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
     }
 
     fn render_row(&self, ix: usize) -> El {
@@ -526,18 +494,13 @@ impl Import {
                         .child(status),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .w(56.)
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(if offer.updated > 0 {
-                        util::short_age(now.saturating_sub(offer.updated))
-                    } else {
-                        String::new()
-                    }),
-            )
+            .child(div().flex_none().w(56.).text_xs().text_color("text-faint").child(
+                if offer.updated > 0 {
+                    util::short_age(now.saturating_sub(offer.updated))
+                } else {
+                    String::new()
+                },
+            ))
     }
 
     /// `hal call hal.import list`: what can be imported, one per line.
@@ -545,11 +508,7 @@ impl Import {
         let importable = import::importable();
         let mut out = String::new();
         for importer in &importable.importers {
-            let looking = if importer.looking {
-                " (still looking)"
-            } else {
-                ""
-            };
+            let looking = if importer.looking { " (still looking)" } else { "" };
             let _ = writeln!(out, "{} — {}{looking}", importer.plugin, importer.name);
             if let Some(err) = &importer.error {
                 let _ = writeln!(out, "  couldn't look: {err}");
@@ -619,12 +578,7 @@ impl Plugin for Import {
             })
             .collect();
         let looking = self.importable.importers.iter().any(|i| i.looking);
-        let total: usize = self
-            .importable
-            .importers
-            .iter()
-            .map(|i| i.offers.len())
-            .sum();
+        let total: usize = self.importable.importers.iter().map(|i| i.offers.len()).sum();
         let errors: Vec<String> = self
             .importable
             .importers
@@ -637,10 +591,8 @@ impl Plugin for Import {
         } else {
             format!("{total} conversations")
         };
-        let mut intercept: Vec<String> = KEYS
-            .iter()
-            .flat_map(|(name, _, _)| host::keys_for(name))
-            .collect();
+        let mut intercept: Vec<String> =
+            KEYS.iter().flat_map(|(name, _, _)| host::keys_for(name)).collect();
         intercept.push("escape".into());
         let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
@@ -656,12 +608,7 @@ impl Plugin for Import {
                 .on_click(act)
                 .child(format!("{label} {n}"))
         };
-        let mut tabs = vec![tab(
-            "All".into(),
-            total,
-            self.source.is_none(),
-            action("source", ""),
-        )];
+        let mut tabs = vec![tab("All".into(), total, self.source.is_none(), action("source", ""))];
         for (source, n) in self.sources() {
             let on = self.source.as_deref() == Some(&source);
             tabs.push(tab(source.clone(), n, on, action("source", &source)));
@@ -674,11 +621,7 @@ impl Plugin for Import {
             format!(
                 "{} {}",
                 Self::keys("import"),
-                if marked > 0 {
-                    format!("import {marked} marked")
-                } else {
-                    "import".into()
-                }
+                if marked > 0 { format!("import {marked} marked") } else { "import".into() }
             ),
             format!("{} app", Self::keys("next-source")),
             format!("{} look again", Self::keys("rescan")),
@@ -706,31 +649,12 @@ impl Plugin for Import {
                                 .max_lines(1),
                         ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color("text-faint")
-                            .child(status),
-                    ),
+                    .child(div().flex_none().text_xs().text_color("text-faint").child(status)),
             )
-            .child(
-                div()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(4.)
-                    .px(12.)
-                    .py(8.)
-                    .children(tabs),
-            )
+            .child(div().flex_row().flex_wrap().gap(4.).px(12.).py(8.).children(tabs))
             .when(!errors.is_empty(), |d| {
                 d.child(
-                    div()
-                        .px(16.)
-                        .pb(6.)
-                        .text_xs()
-                        .text_color("danger")
-                        .child(errors.join("\n")),
+                    div().px(16.).pb(6.).text_xs().text_color("danger").child(errors.join("\n")),
                 )
             })
             .child(if self.rows.is_empty() {

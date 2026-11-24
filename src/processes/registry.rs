@@ -143,19 +143,11 @@ pub struct Listed {
 
 impl Registry {
     pub fn new(notify: Notifier) -> Self {
-        Registry {
-            procs: Mutex::default(),
-            notify,
-            serial: AtomicU64::new(1),
-        }
+        Registry { procs: Mutex::default(), notify, serial: AtomicU64::new(1) }
     }
 
     fn get(&self, plugin: &str, id: &str) -> Option<Arc<Proc>> {
-        self.procs
-            .lock()
-            .unwrap()
-            .get(&(plugin.to_owned(), id.to_owned()))
-            .cloned()
+        self.procs.lock().unwrap().get(&(plugin.to_owned(), id.to_owned())).cloned()
     }
 
     pub fn spawn(&self, plugin: &str, id: &str, opts: t::SpawnOptions) -> Result<(), String> {
@@ -202,7 +194,13 @@ impl Registry {
                 info: proc.info(id.clone()),
             })
             .collect();
-        out.sort_by(|a, b| (&a.plugin, a.info.started_at, &a.info.id).cmp(&(&b.plugin, b.info.started_at, &b.info.id)));
+        out.sort_by(|a, b| {
+            (&a.plugin, a.info.started_at, &a.info.id).cmp(&(
+                &b.plugin,
+                b.info.started_at,
+                &b.info.id,
+            ))
+        });
         out
     }
 
@@ -233,9 +231,7 @@ impl Registry {
         }
         let input = proc.input.lock().unwrap();
         let sender = input.as_ref().ok_or_else(|| format!("The input of “{id}” is closed."))?;
-        sender
-            .send(data.to_vec())
-            .map_err(|_| format!("The input of “{id}” is closed."))
+        sender.send(data.to_vec()).map_err(|_| format!("The input of “{id}” is closed."))
     }
 
     /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
@@ -305,7 +301,9 @@ impl Registry {
             proc.signal_terminate();
         }
         let deadline = std::time::Instant::now() + grace;
-        while std::time::Instant::now() < deadline && procs.iter().any(|p| !p.shared.reaped.load(Ordering::Acquire)) {
+        while std::time::Instant::now() < deadline
+            && procs.iter().any(|p| !p.shared.reaped.load(Ordering::Acquire))
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         for proc in &procs {
@@ -325,11 +323,7 @@ impl Registry {
     }
 
     pub fn readers_parked(&self) -> bool {
-        self.procs
-            .lock()
-            .unwrap()
-            .values()
-            .all(|p| p.shared.parked.load(Ordering::Acquire))
+        self.procs.lock().unwrap().values().all(|p| p.shared.parked.load(Ordering::Acquire))
     }
 
     /// Describe every process for the next build, saving output buffers in
@@ -516,58 +510,60 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
     });
 
     let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
-    let (child, output, input, master): (std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>) =
-        match opts.pty {
-            Some((rows, cols)) => {
-                let (master, slave) = open_pty(rows, cols).map_err(describe)?;
-                cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
-                    .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
-                    .stderr(Stdio::from(slave));
-                // SAFETY: only async-signal-safe calls between fork and exec.
-                unsafe {
-                    cmd.pre_exec(|| {
-                        // A session of its own, with the PTY (now stdin) as
-                        // its controlling terminal; its pgid is its pid.
-                        if libc::setsid() == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-                let child = cmd.spawn().map_err(describe)?;
-                // Drop our copies of the slave so reads see EOF at the end.
-                drop(cmd);
-                let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
-                let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
-                (child, reader, writer, Some(master))
+    let (child, output, input, master): (
+        std::process::Child,
+        std::fs::File,
+        std::fs::File,
+        Option<OwnedFd>,
+    ) = match opts.pty {
+        Some((rows, cols)) => {
+            let (master, slave) = open_pty(rows, cols).map_err(describe)?;
+            cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
+                .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
+                .stderr(Stdio::from(slave));
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    // A session of its own, with the PTY (now stdin) as
+                    // its controlling terminal; its pgid is its pid.
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            None => {
-                // stdout and stderr share one pipe: one stream, in order.
-                let (reader, writer) = std::io::pipe().map_err(describe)?;
-                cmd.stdin(Stdio::piped())
-                    .stdout(writer.try_clone().map_err(describe)?)
-                    .stderr(writer)
-                    .process_group(0);
-                let mut child = cmd.spawn().map_err(describe)?;
-                drop(cmd);
-                let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
-                (
-                    child,
-                    std::fs::File::from(OwnedFd::from(reader)),
-                    std::fs::File::from(OwnedFd::from(stdin)),
-                    None,
-                )
-            }
-        };
+            let child = cmd.spawn().map_err(describe)?;
+            // Drop our copies of the slave so reads see EOF at the end.
+            drop(cmd);
+            let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
+            let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
+            (child, reader, writer, Some(master))
+        }
+        None => {
+            // stdout and stderr share one pipe: one stream, in order.
+            let (reader, writer) = std::io::pipe().map_err(describe)?;
+            cmd.stdin(Stdio::piped())
+                .stdout(writer.try_clone().map_err(describe)?)
+                .stderr(writer)
+                .process_group(0);
+            let mut child = cmd.spawn().map_err(describe)?;
+            drop(cmd);
+            let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
+            (
+                child,
+                std::fs::File::from(OwnedFd::from(reader)),
+                std::fs::File::from(OwnedFd::from(stdin)),
+                None,
+            )
+        }
+    };
     let pid = child.id() as i32;
     // Tracked by pid from here on (so a later build can take it over).
     drop(child);
-    let started_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let program = command[0].clone();
     run(
         Proc {
@@ -780,12 +776,7 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn winsize(rows: u16, cols: u16) -> libc::winsize {
-    libc::winsize {
-        ws_row: rows.max(1),
-        ws_col: cols.max(1),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    }
+    libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
 }
 
 fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
@@ -802,7 +793,8 @@ mod tests {
     fn registry() -> (Registry, Arc<Mutex<Vec<Key>>>) {
         let pokes = Arc::new(Mutex::new(Vec::new()));
         let log = pokes.clone();
-        let registry = Registry::new(Arc::new(move |key: &Key| log.lock().unwrap().push(key.clone())));
+        let registry =
+            Registry::new(Arc::new(move |key: &Key| log.lock().unwrap().push(key.clone())));
         (registry, pokes)
     }
 
@@ -836,8 +828,12 @@ mod tests {
     #[test]
     fn piped_echo_merges_stderr_and_reports_exit() {
         let (r, pokes) = registry();
-        r.spawn("p", "e", opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None))
-            .unwrap();
+        r.spawn(
+            "p",
+            "e",
+            opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None),
+        )
+        .unwrap();
         let info = wait_exit(&r, "p", "e");
         assert_eq!(info.exit_code, Some(3));
         assert!(!info.pty);
@@ -910,7 +906,11 @@ mod tests {
             "p",
             "t",
             opts(
-                &["sh", "-c", "printf '\\033]0;my title\\007'; [ -t 1 ] && echo tty; echo $TERM; stty size"],
+                &[
+                    "sh",
+                    "-c",
+                    "printf '\\033]0;my title\\007'; [ -t 1 ] && echo tty; echo $TERM; stty size",
+                ],
                 Some((30, 100)),
             ),
         )

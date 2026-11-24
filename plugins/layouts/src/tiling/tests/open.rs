@@ -144,7 +144,9 @@ fn beside_splits_across_the_longer_side() {
     t.focus(3);
     t.place("thread:a", Placement::Beside);
     let a = t.focused;
-    assert!(matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3));
+    assert!(
+        matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3)
+    );
     // Now 40% wide and full height (0.64 vs 1 at 16:10): split down.
     t.place("thread:b", Placement::Beside);
     let (w, h) = t.root.extent(t.focused).unwrap();
@@ -258,7 +260,10 @@ fn cmd_n_shows_the_picker_in_place_and_goes_back() {
     assert!(t.show_picker(pane));
     assert!(t.shows_picker());
     let p = t.root.pane(pane).unwrap();
-    assert_eq!((t.focused, p.show.as_str(), p.back.clone()), (pane, "", vec!["thread:x".to_owned()]));
+    assert_eq!(
+        (t.focused, p.show.as_str(), p.back.clone()),
+        (pane, "", vec!["thread:x".to_owned()])
+    );
     // Back again (Escape, ⌘[): the picker isn't a place to come forward to.
     let p = t.root.pane_mut(pane).unwrap();
     assert!(p.step(false, |_| true));

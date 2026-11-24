@@ -6,7 +6,11 @@ use super::*;
 impl Tiling {
     /// Add `pane` to the tree with `put`, remembering the sizes from before
     /// so closing it straight away puts them back. Returns whether it went in.
-    pub(super) fn add(&mut self, pane: Pane, put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool) -> bool {
+    pub(super) fn add(
+        &mut self,
+        pane: Pane,
+        put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool,
+    ) -> bool {
         let id = pane.id;
         let before = self.shape();
         if !put(&mut self.root, pane, &mut self.next_id) {
@@ -26,7 +30,11 @@ impl Tiling {
     pub(super) fn showing(&self, reference: &str) -> Option<u32> {
         let ids = self.pane_ids();
         let shows = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show == reference);
-        self.recent.iter().copied().find(|id| ids.contains(id) && shows(id)).or_else(|| ids.into_iter().find(shows))
+        self.recent
+            .iter()
+            .copied()
+            .find(|id| ids.contains(id) && shows(id))
+            .or_else(|| ids.into_iter().find(shows))
     }
 
     /// Show `reference` (an `open` request). Returns whether the tree changed.
@@ -117,15 +125,24 @@ impl Tiling {
         // Tabs behind others whose thread is gone just close.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id) {
-                changed |= p.retain_hidden_tabs(|show| show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t)));
+                changed |= p.retain_hidden_tabs(|show| {
+                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t))
+                });
             }
         }
         for id in self.pane_ids() {
-            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:")) else { continue };
+            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
+            else {
+                continue;
+            };
             if exists(thread) {
                 continue;
             }
-            let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
+            let shown: Vec<String> = self
+                .pane_ids()
+                .iter()
+                .filter_map(|id| Some(self.root.pane(*id)?.show.clone()))
+                .collect();
             let free = |t: &String| !shown.contains(&format!("thread:{t}"));
             let pick = active
                 .clone()
@@ -210,7 +227,11 @@ impl Tiling {
     /// terminal) are skipped. Returns whether anything changed.
     pub fn go(&mut self, forward: bool) -> bool {
         let focused = self.focused();
-        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) { focused } else { self.command_pane() };
+        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) {
+            focused
+        } else {
+            self.command_pane()
+        };
         self.step_pane(pane, forward)
     }
 
@@ -238,7 +259,13 @@ impl Tiling {
         let alive = |reference: &str| match Ref::parse(reference) {
             Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
             // Files and web pages can always be shown again.
-            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE || matches!(r.kind.as_str(), "http" | "https") => true,
+            Some(r)
+                if r.kind == Ref::PANEL
+                    || r.kind == Ref::FILE
+                    || matches!(r.kind.as_str(), "http" | "https") =>
+            {
+                true
+            }
             Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
             None => false,
         };
@@ -300,7 +327,12 @@ impl Tiling {
     }
 
     /// [`Tiling::put`], leaving the pane it lands in focused.
-    pub(super) fn put_focusing(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+    pub(super) fn put_focusing(
+        &mut self,
+        reference: &str,
+        how: How,
+        pane: Option<u32>,
+    ) -> Result<u32, String> {
         let gone = || format!("“{reference}” didn't land in a pane.");
         let Some(target) = pane else {
             let placement = match how {
@@ -321,7 +353,9 @@ impl Tiling {
             return Err(format!("There's no pane-{target} here."));
         };
         if p.show == SIDEBAR && how != How::Beside {
-            return Err(format!("pane-{target} is the sidebar, which shows nothing else: use --beside."));
+            return Err(format!(
+                "pane-{target} is the sidebar, which shows nothing else: use --beside."
+            ));
         }
         match how {
             How::Beside => {
@@ -381,7 +415,9 @@ impl Tiling {
         if self.root.take(pane).is_some() {
             // A ghost moving this pane, or placed beside it, has nothing left
             // to stand on: give it up rather than leave it unseen but set.
-            if self.moving == Some(pane) || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane) {
+            if self.moving == Some(pane)
+                || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane)
+            {
                 self.drop_ghost();
             }
             if let Some(undo) = undo {
@@ -391,7 +427,8 @@ impl Tiling {
             if self.focused == pane {
                 // Focus the pane used before it, else the one before it in reading order.
                 let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
-                let before = if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
+                let before =
+                    if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
                 self.focused = self.recent.first().copied().unwrap_or(before);
             }
         }

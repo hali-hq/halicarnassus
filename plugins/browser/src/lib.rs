@@ -72,16 +72,8 @@ const KEYS: [(&str, &str, &[&str]); 13] = [
     ("zoom-in", "Browser: Zoom in", &["cmd-="]),
     ("zoom-out", "Browser: Zoom out", &["cmd--"]),
     ("zoom-reset", "Browser: Actual size", &["cmd-0"]),
-    (
-        "show-download",
-        "Browser: Show the latest download in Finder",
-        &["cmd-alt-l"],
-    ),
-    (
-        "dismiss-downloads",
-        "Browser: Dismiss downloads (cancelling running ones)",
-        &["cmd-alt-k"],
-    ),
+    ("show-download", "Browser: Show the latest download in Finder", &["cmd-alt-l"]),
+    ("dismiss-downloads", "Browser: Dismiss downloads (cancelling running ones)", &["cmd-alt-k"]),
 ];
 
 const SKILL: &str = r#"The app has a browser: web pages open in panes, next to conversations, using the
@@ -178,9 +170,7 @@ impl Plugin for Browser {
                 SKILL,
             );
         KEYS.iter()
-            .fold(manifest, |m, (name, title, defaults)| {
-                m.key(name, title, defaults)
-            })
+            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
             .build()
     }
 
@@ -199,7 +189,11 @@ impl Plugin for Browser {
                 Some(blank) => blank.clone(),
                 None => {
                     let blank = self.take_blank();
-                    host::call_plugin("hal.layouts", "show-instead", &[NEW.to_owned(), blank.clone()]);
+                    host::call_plugin(
+                        "hal.layouts",
+                        "show-instead",
+                        &[NEW.to_owned(), blank.clone()],
+                    );
                     self.launched.insert(view.id, blank.clone());
                     blank
                 }
@@ -232,8 +226,7 @@ impl Plugin for Browser {
             if dialog.kind == "prompt" {
                 let input = input_id(DIALOG, view.id);
                 host::set_input_text(&input, &dialog.default_text);
-                self.dialog_text
-                    .insert(view.id, dialog.default_text.clone());
+                self.dialog_text.insert(view.id, dialog.default_text.clone());
                 host::select_input(&input);
             } else {
                 // For Enter and Escape (see `claim_keys`).
@@ -427,17 +420,10 @@ impl Browser {
             ("zoom-in" | "zoom-out" | "zoom-reset", Some(h)) => {
                 let now = info.as_ref().map_or(1., |i| i.zoom);
                 let zoom = match name {
-                    "zoom-in" => ZOOMS
-                        .iter()
-                        .copied()
-                        .find(|z| *z > now + 0.01)
-                        .unwrap_or(now),
-                    "zoom-out" => ZOOMS
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|z| *z < now - 0.01)
-                        .unwrap_or(now),
+                    "zoom-in" => ZOOMS.iter().copied().find(|z| *z > now + 0.01).unwrap_or(now),
+                    "zoom-out" => {
+                        ZOOMS.iter().rev().copied().find(|z| *z < now - 0.01).unwrap_or(now)
+                    }
                     _ => 1.,
                 };
                 host::webview_set_zoom(h, zoom);
@@ -448,9 +434,8 @@ impl Browser {
             }
             ("focus-page", Some(h)) => host::webview_focus(h),
             ("open-external", _) => {
-                if let Some(url) = info
-                    .map(|i| i.url)
-                    .filter(|u| !u.is_empty() && !u.starts_with(BLANK))
+                if let Some(url) =
+                    info.map(|i| i.url).filter(|u| !u.is_empty() && !u.starts_with(BLANK))
                 {
                     host::open_url(&url);
                 }
@@ -528,9 +513,7 @@ impl Browser {
             .iter()
             .rev()
             .take(MAX_DOWNLOADS)
-            .fold(div().flex_col().gap(4.), |list, d| {
-                list.child(download_row(d))
-            });
+            .fold(div().flex_col().gap(4.), |list, d| list.child(download_row(d)));
         Some(
             div()
                 .flex_none()
@@ -585,19 +568,12 @@ impl Browser {
         let is_new = |h: &u32, d: &WebviewDialogInfo| {
             self.dialogs.get(h).is_none_or(|old| !same_dialog(old, d))
         };
-        let new: BTreeSet<u32> = dialogs
-            .iter()
-            .filter(|(h, d)| is_new(h, d))
-            .map(|(h, _)| *h)
-            .collect();
+        let new: BTreeSet<u32> =
+            dialogs.iter().filter(|(h, d)| is_new(h, d)).map(|(h, _)| *h).collect();
         if !new.is_empty() || dialogs.len() != self.dialogs.len() {
             // A new dialog gets the keyboard in the views showing its page.
             for (view, reference) in &self.views {
-                if self
-                    .pages
-                    .get(reference)
-                    .is_some_and(|p| new.contains(&p.handle))
-                {
+                if self.pages.get(reference).is_some_and(|p| new.contains(&p.handle)) {
                     self.dialog_focus.insert(*view);
                     self.dialog_text.remove(view);
                 }
@@ -630,13 +606,15 @@ impl Browser {
                 if (zoom - 1.).abs() > 0.01 {
                     host::webview_set_zoom(handle, zoom);
                 }
-                self.pages
-                    .insert(reference.to_owned(), Page { handle, url, zoom });
+                self.pages.insert(reference.to_owned(), Page { handle, url, zoom });
                 session::save(PAGES_KEY, &self.pages);
                 Some(handle)
             }
             Err(err) => {
-                if matches!(host::capability("web"), CapabilityState::Waiting | CapabilityState::Unasked) {
+                if matches!(
+                    host::capability("web"),
+                    CapabilityState::Waiting | CapabilityState::Unasked
+                ) {
                     self.waiting = true;
                 } else {
                     self.error = Some(err);
@@ -647,17 +625,12 @@ impl Browser {
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {
-        self.views
-            .get(&view)
-            .and_then(|r| self.pages.get(r))
-            .map(|p| p.handle)
+        self.views.get(&view).and_then(|r| self.pages.get(r)).map(|p| p.handle)
     }
 
     /// The view a command is for: ours with the keyboard, else the one drawn last.
     fn target_view(&self) -> Option<u64> {
-        host::focused_view()
-            .filter(|v| self.views.contains_key(v))
-            .or(self.last_view)
+        host::focused_view().filter(|v| self.views.contains_key(v)).or(self.last_view)
     }
 
     fn new_page(&mut self) {
@@ -685,11 +658,7 @@ impl Browser {
             .map(|i| i.url.clone())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| start_url(reference));
-        let shown = if url.starts_with(BLANK) {
-            String::new()
-        } else {
-            url
-        };
+        let shown = if url.starts_with(BLANK) { String::new() } else { url };
         if self.addr_text.get(&view) != Some(&shown) {
             if !self.addr_text.contains_key(&view) && shown.is_empty() {
                 self.addr_focus.insert(view);
@@ -704,10 +673,7 @@ impl Browser {
         if self.keys.is_some() {
             return;
         }
-        let keys: Vec<_> = KEYS
-            .iter()
-            .map(|(name, ..)| (*name, host::keys_for(name)))
-            .collect();
+        let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
         // Before the first render `keys-for` has nothing: try again then.
         if keys.iter().all(|(_, k)| k.is_empty()) {
             return;
@@ -749,12 +715,8 @@ impl Browser {
 
     /// A faint line of the main keys.
     fn hints(&self) -> El {
-        let pairs = [
-            ("address", "address"),
-            ("back", "back"),
-            ("reload", "reload"),
-            ("find", "find"),
-        ];
+        let pairs =
+            [("address", "address"), ("back", "back"), ("reload", "reload"), ("find", "find")];
         let line = pairs
             .iter()
             .map(|(name, what)| (self.keys_of(name), what))
@@ -777,11 +739,7 @@ impl Browser {
     /// and forget views that are gone.
     fn close_unshown(&mut self) {
         let views = host::views();
-        let ours: BTreeSet<u64> = views
-            .iter()
-            .filter(|v| v.plugin == ID)
-            .map(|v| v.id)
-            .collect();
+        let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         self.launched.retain(|id, _| ours.contains(id));
         self.editing.retain(|id| ours.contains(id));
@@ -832,14 +790,8 @@ impl Browser {
             .iter()
             .map(|(reference, page)| {
                 let info = host::webview_state(page.handle);
-                let title = info
-                    .as_ref()
-                    .map(|i| i.title.clone())
-                    .filter(|t| !t.is_empty());
-                let url = info
-                    .as_ref()
-                    .map(|i| i.url.clone())
-                    .unwrap_or_else(|| page.url.clone());
+                let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
+                let url = info.as_ref().map(|i| i.url.clone()).unwrap_or_else(|| page.url.clone());
                 let title =
                     title.unwrap_or_else(|| host_of(&url).unwrap_or_else(|| "New page".into()));
                 (reference.clone(), title, info.is_some_and(|i| i.loading))
@@ -857,20 +809,22 @@ impl Browser {
             status: None,
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
-            .chain(now.iter().map(|(reference, title, loading)| CatalogEntry {
-                reference: reference.clone(),
-                title: title.clone(),
-                icon: Some("globe".into()),
-                detail: self
-                    .pages
-                    .get(reference)
-                    .map(|p| p.url.clone())
-                    .filter(|u| !u.starts_with(BLANK)),
-                busy: false,
-                status: loading.then(|| EntryStatus {
-                    kind: StatusKind::Working,
-                    label: "Loading".into(),
-                }),
+            .chain(now.iter().map(|(reference, title, loading)| {
+                CatalogEntry {
+                    reference: reference.clone(),
+                    title: title.clone(),
+                    icon: Some("globe".into()),
+                    detail: self
+                        .pages
+                        .get(reference)
+                        .map(|p| p.url.clone())
+                        .filter(|u| !u.starts_with(BLANK)),
+                    busy: false,
+                    status: loading.then(|| EntryStatus {
+                        kind: StatusKind::Working,
+                        label: "Loading".into(),
+                    }),
+                }
             }))
             .collect();
         host::publish_catalog(&entries);
@@ -977,12 +931,11 @@ fn progress(info: Option<&WebviewInfo>) -> El {
     let Some(info) = info.filter(|i| i.loading) else {
         return div().flex_none().h(2.);
     };
-    div().flex_none().h(2.).w_full().child(
-        div()
-            .h(2.)
-            .w_frac(info.progress.clamp(0.05, 1.))
-            .bg("accent"),
-    )
+    div()
+        .flex_none()
+        .h(2.)
+        .w_full()
+        .child(div().h(2.).w_frac(info.progress.clamp(0.05, 1.)).bg("accent"))
 }
 
 fn find_bar(view: u64) -> El {
@@ -1008,19 +961,17 @@ fn find_bar(view: u64) -> El {
                 .border_1()
                 .border_color("border")
                 .child(
-                    text_input(input_id(FIND, view), "Find in the page")
-                        .max_lines(1)
-                        .intercept(&["enter", "shift-enter", "escape"]),
+                    text_input(input_id(FIND, view), "Find in the page").max_lines(1).intercept(&[
+                        "enter",
+                        "shift-enter",
+                        "escape",
+                    ]),
                 ),
         )
         .child(ghost_button("Previous").on_click(format!("find-previous:{view}")))
         .child(ghost_button("Next").on_click(format!("find-next:{view}")))
         .child(div().flex_1())
-        .child(
-            icon_button("x")
-                .tooltip("Close")
-                .on_click(format!("close-find:{view}")),
-        )
+        .child(icon_button("x").tooltip("Close").on_click(format!("close-find:{view}")))
 }
 
 /// One download: its name, how far it's got, and what can be done with it.
@@ -1031,18 +982,12 @@ fn download_row(d: &WebviewDownload) -> El {
         d.name.clone()
     };
     let (glyph, color, status) = match d.state.as_str() {
-        "downloading" if d.total > 0 => (
-            "circle-dashed",
-            "text-muted",
-            format!("{} of {}", size(d.received), size(d.total)),
-        ),
+        "downloading" if d.total > 0 => {
+            ("circle-dashed", "text-muted", format!("{} of {}", size(d.received), size(d.total)))
+        }
         "downloading" => ("circle-dashed", "text-muted", size(d.received)),
         "done" => ("circle-check", "success", size(d.received.max(d.total))),
-        "failed" => (
-            "circle-x",
-            "danger",
-            d.error.clone().unwrap_or_else(|| "Failed".into()),
-        ),
+        "failed" => ("circle-x", "danger", d.error.clone().unwrap_or_else(|| "Failed".into())),
         _ => ("circle-x", "text-faint", "Cancelled".to_owned()),
     };
     let running = d.state == "downloading";
@@ -1060,13 +1005,7 @@ fn download_row(d: &WebviewDownload) -> El {
                 .items_center()
                 .gap(8.)
                 .child(div().min_w(0.).truncate().child(text(name)))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color("text-muted")
-                        .child(text(status)),
-                ),
+                .child(div().flex_none().text_xs().text_color("text-muted").child(text(status))),
         )
         .when(d.state == "done", |r| {
             r.child(ghost_button("Show in Finder").on_click(format!("download-reveal:{id}")))
@@ -1075,17 +1014,10 @@ fn download_row(d: &WebviewDownload) -> El {
             r.child(ghost_button("Cancel").on_click(format!("download-cancel:{id}")))
         })
         .when(!running, |r| {
-            r.child(
-                icon_button("x")
-                    .tooltip("Dismiss")
-                    .on_click(format!("download-forget:{id}")),
-            )
+            r.child(icon_button("x").tooltip("Dismiss").on_click(format!("download-forget:{id}")))
         });
-    let fraction = if d.total > 0 {
-        (d.received as f32 / d.total as f32).clamp(0.02, 1.)
-    } else {
-        0.02
-    };
+    let fraction =
+        if d.total > 0 { (d.received as f32 / d.total as f32).clamp(0.02, 1.) } else { 0.02 };
     div().flex_col().gap(2.).child(row).when(running, |c| {
         c.child(
             div()
@@ -1131,11 +1063,7 @@ fn dialog_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
     };
     let prompt = dialog.kind == "prompt";
     let alert = dialog.kind == "alert";
-    let keys = if alert {
-        "⏎ OK"
-    } else {
-        "⏎ OK  ·  esc Cancel"
-    };
+    let keys = if alert { "⏎ OK" } else { "⏎ OK  ·  esc Cancel" };
     div()
         .flex_none()
         .flex_col()
@@ -1147,12 +1075,7 @@ fn dialog_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
         .bg("surface")
         .text_sm()
         .child(div().text_xs().text_color("text-muted").child(text(from)))
-        .child(
-            div()
-                .max_h(160.)
-                .scroll_y()
-                .child(sel_text(dialog.message.clone())),
-        )
+        .child(div().max_h(160.).scroll_y().child(sel_text(dialog.message.clone())))
         .when(prompt, |d| {
             d.child(
                 div()
@@ -1174,13 +1097,7 @@ fn dialog_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
                 .flex_row()
                 .items_center()
                 .gap(6.)
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color("text-faint")
-                        .child(text(keys)),
-                )
+                .child(div().flex_1().text_xs().text_color("text-faint").child(text(keys)))
                 .when(!alert, |d| {
                     d.child(ghost_button("Cancel").on_click(format!("dialog-cancel:{view}")))
                 })
@@ -1290,30 +1207,15 @@ mod tests {
 
     #[test]
     fn typed_text_becomes_an_address_or_a_search() {
-        assert_eq!(
-            to_url("https://x.dev/a").as_deref(),
-            Some("https://x.dev/a")
-        );
-        assert_eq!(
-            to_url("example.com").as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(
-            to_url("localhost:3000/app").as_deref(),
-            Some("http://localhost:3000/app")
-        );
-        assert_eq!(
-            to_url("127.0.0.1:8080").as_deref(),
-            Some("http://127.0.0.1:8080")
-        );
+        assert_eq!(to_url("https://x.dev/a").as_deref(), Some("https://x.dev/a"));
+        assert_eq!(to_url("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(to_url("localhost:3000/app").as_deref(), Some("http://localhost:3000/app"));
+        assert_eq!(to_url("127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(
             to_url("rust iterators").as_deref(),
             Some("https://duckduckgo.com/?q=rust+iterators")
         );
-        assert_eq!(
-            to_url("gpui").as_deref(),
-            Some("https://duckduckgo.com/?q=gpui")
-        );
+        assert_eq!(to_url("gpui").as_deref(), Some("https://duckduckgo.com/?q=gpui"));
         assert_eq!(to_url("about:blank").as_deref(), Some("about:blank"));
         assert_eq!(to_url("  "), None);
     }
@@ -1329,10 +1231,7 @@ mod tests {
 
     #[test]
     fn hosts() {
-        assert_eq!(
-            host_of("https://docs.rs/gpui?x").as_deref(),
-            Some("docs.rs")
-        );
+        assert_eq!(host_of("https://docs.rs/gpui?x").as_deref(), Some("docs.rs"));
         assert_eq!(host_of("about:blank"), None);
     }
 }

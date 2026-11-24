@@ -68,12 +68,7 @@ impl Logs {
         if !self.shown.contains_key(&key) {
             self.shown.insert(
                 key.clone(),
-                Shown {
-                    plugin: plugin.clone(),
-                    lines: Vec::new(),
-                    last: 0,
-                    cleared: false,
-                },
+                Shown { plugin: plugin.clone(), lines: Vec::new(), last: 0, cleared: false },
             );
             self.fetch();
             self.publish();
@@ -88,7 +83,9 @@ impl Logs {
             Some(id) => format!("Log · {}", plugin_name(id)),
         };
         let about = match &plugin {
-            None => "What the app said: builds, loads, crashes and errors. Each plugin's own log has what it printed.",
+            None => {
+                "What the app said: builds, loads, crashes and errors. Each plugin's own log has what it printed."
+            }
             Some(_) => "What it printed (stdout, stderr, host::log), and the app's lines about it.",
         };
         let rows: Vec<String> = shown.lines.iter().map(|l| l.seq.to_string()).collect();
@@ -157,7 +154,10 @@ impl Logs {
     pub fn render_item(&self, view: &ViewInfo, key: &str) -> El {
         let Some(plugin) = log_of(view) else { return div() };
         let Some(shown) = self.shown.get(&reference(plugin.as_deref())) else { return div() };
-        let found = key.parse().ok().and_then(|seq: u64| shown.lines.binary_search_by_key(&seq, |l| l.seq).ok());
+        let found = key
+            .parse()
+            .ok()
+            .and_then(|seq: u64| shown.lines.binary_search_by_key(&seq, |l| l.seq).ok());
         let Some(line) = found.map(|ix| &shown.lines[ix]) else {
             return div();
         };
@@ -173,12 +173,11 @@ impl Logs {
             .mono()
             .child(text(clock(line.at_ms)).flex_none().text_color("text-faint"))
             .when(app_line, |d| d.child(text("app").flex_none().text_color("accent")))
-            .child(
-                sel_text(line.text.clone())
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(if app_line { "text-muted" } else { "text" }),
-            )
+            .child(sel_text(line.text.clone()).flex_1().min_w_0().text_color(if app_line {
+                "text-muted"
+            } else {
+                "text"
+            }))
     }
 
     /// "Logs are kept in memory · Write to disk for 30 min / 2 hours", or
@@ -189,11 +188,15 @@ impl Logs {
             Some(until) => bar
                 .child(icon("file").size(12.).text_color("warning").flex_none())
                 .child(
-                    text(format!("Writing every log to {} until {}", host::log_file(), hh_mm(until)))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color("text-muted"),
+                    text(format!(
+                        "Writing every log to {} until {}",
+                        host::log_file(),
+                        hh_mm(until)
+                    ))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color("text-muted"),
                 )
                 .child(ghost_button("Stop").on_click("log-disk:0")),
             None => DISK_MINUTES.iter().fold(
@@ -204,7 +207,9 @@ impl Logs {
                         .truncate()
                         .text_color("text-faint"),
                 ),
-                |bar, (minutes, label)| bar.child(ghost_button(*label).on_click(format!("log-disk:{minutes}"))),
+                |bar, (minutes, label)| {
+                    bar.child(ghost_button(*label).on_click(format!("log-disk:{minutes}")))
+                },
             ),
         }
     }
@@ -215,8 +220,9 @@ impl Logs {
         let views = host::views();
         let offscreen = host::offscreen();
         let before = self.shown.len();
-        self.shown
-            .retain(|reference, _| views.iter().any(|v| v.reference == *reference) || offscreen.contains(reference));
+        self.shown.retain(|reference, _| {
+            views.iter().any(|v| v.reference == *reference) || offscreen.contains(reference)
+        });
         if self.shown.len() != before {
             self.publish();
         }
@@ -259,7 +265,14 @@ impl Logs {
                     let text: Vec<String> = shown
                         .lines
                         .iter()
-                        .map(|l| format!("{}  {}{}", clock(l.at_ms), if shown.plugin.is_some() && l.host { "app: " } else { "" }, l.text))
+                        .map(|l| {
+                            format!(
+                                "{}  {}{}",
+                                clock(l.at_ms),
+                                if shown.plugin.is_some() && l.host { "app: " } else { "" },
+                                l.text
+                            )
+                        })
                         .collect();
                     host::copy_to_clipboard(&text.join("\n"));
                 }
@@ -297,7 +310,9 @@ impl Logs {
         if view.and_then(log_of).is_none() {
             return;
         }
-        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
             return;
         };
         match *name {
@@ -333,8 +348,11 @@ impl Logs {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
@@ -371,10 +389,7 @@ impl Logs {
 }
 
 fn plugin_name(id: &str) -> String {
-    host::plugins()
-        .into_iter()
-        .find(|p| p.id == id)
-        .map_or_else(|| id.to_owned(), |p| p.name)
+    host::plugins().into_iter().find(|p| p.id == id).map_or_else(|| id.to_owned(), |p| p.name)
 }
 
 /// "17:03:01.123", local time.

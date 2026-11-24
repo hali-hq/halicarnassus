@@ -104,27 +104,17 @@ impl Places {
         };
         let config = host::claude_config();
         let mut dirs = Vec::new();
-        for dir in config
-            .found
-            .into_iter()
-            .chain([config.current, config.default_dir])
-        {
+        for dir in config.found.into_iter().chain([config.current, config.default_dir]) {
             let dir = full(dir);
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
-        Places {
-            home,
-            config_dirs: dirs,
-        }
+        Places { home, config_dirs: dirs }
     }
 
     pub fn desktop_sessions(&self) -> String {
-        format!(
-            "{}/Library/Application Support/Claude/claude-code-sessions",
-            self.home
-        )
+        format!("{}/Library/Application Support/Claude/claude-code-sessions", self.home)
     }
 
     pub fn t3_db(&self) -> String {
@@ -152,10 +142,7 @@ impl Scanner {
             let projects = format!("{config_dir}/projects");
             let Ok(folders) = entries(&projects, true) else {
                 // Not a folder Claude Code has used; but a refusal stops us.
-                if matches!(
-                    host::capability("read-files"),
-                    hal_sdk::CapabilityState::Allowed
-                ) {
+                if matches!(host::capability("read-files"), hal_sdk::CapabilityState::Allowed) {
                     continue;
                 }
                 return Err(host::read_folder(&projects).err().unwrap_or_default());
@@ -222,10 +209,7 @@ impl Scanner {
             let s = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
             let Some(session) = s("native") else { continue };
             let secs = |key: &str| {
-                s(key)
-                    .as_deref()
-                    .and_then(time::parse_iso_ms)
-                    .map_or(0, |ms| ms / 1000)
+                s(key).as_deref().and_then(time::parse_iso_ms).map_or(0, |ms| ms / 1000)
             };
             // T3 imports sessions too ("import:…" threads): those are
             // another app's, and only T3's title is worth keeping.
@@ -240,11 +224,7 @@ impl Scanner {
                 ..AppRecord::default()
             };
             // Claude Desktop's record wins: it's where the session came from.
-            if self
-                .records
-                .get(&session)
-                .is_none_or(|r| r.app != "Claude Desktop")
-            {
+            if self.records.get(&session).is_none_or(|r| r.app != "Claude Desktop") {
                 self.records.insert(session, record);
             }
         }
@@ -252,11 +232,8 @@ impl Scanner {
 
     /// Everything found so far, as offers, newest first.
     pub fn offers(&self) -> Vec<Offer> {
-        let mut offers: Vec<Offer> = self
-            .latest()
-            .into_values()
-            .filter_map(|s| offer(s, self.records.get(&s.id)))
-            .collect();
+        let mut offers: Vec<Offer> =
+            self.latest().into_values().filter_map(|s| offer(s, self.records.get(&s.id))).collect();
         offers.sort_by_key(|o| std::cmp::Reverse(o.updated));
         offers
     }
@@ -290,10 +267,8 @@ impl Scanner {
 
 /// What a session is offered as. Sessions with nothing said in them aren't.
 fn offer(session: &Session, record: Option<&AppRecord>) -> Option<Offer> {
-    let title = record
-        .and_then(|r| r.title.clone())
-        .or_else(|| session.title.clone())
-        .or_else(|| {
+    let title =
+        record.and_then(|r| r.title.clone()).or_else(|| session.title.clone()).or_else(|| {
             (!session.first_prompt.is_empty()).then(|| one_line(&session.first_prompt, 80))
         })?;
     let source = match record.map(|r| r.app).filter(|app| !app.is_empty()) {
@@ -329,12 +304,7 @@ pub fn source_of(entrypoint: &str) -> &'static str {
 
 /// What the start and end of a transcript say about it.
 fn summarize(file: &File) -> Option<Session> {
-    let id = file
-        .path
-        .rsplit('/')
-        .next()?
-        .strip_suffix(".jsonl")?
-        .to_owned();
+    let id = file.path.rsplit('/').next()?.strip_suffix(".jsonl")?.to_owned();
     let head = host::read_file_range(&file.path, 0, PEEK).ok()?;
     let tail_from = file.size.saturating_sub(u64::from(PEEK));
     let tail = if tail_from == 0 {
@@ -371,10 +341,7 @@ fn summarize(file: &File) -> Option<Session> {
         {
             session.entrypoint = entrypoint;
         }
-        if let Some(at) = field(line, "timestamp")
-            .as_deref()
-            .and_then(time::parse_iso_ms)
-        {
+        if let Some(at) = field(line, "timestamp").as_deref().and_then(time::parse_iso_ms) {
             first_at.get_or_insert(at);
             last_at = Some(at);
         }
@@ -396,9 +363,7 @@ fn summarize(file: &File) -> Option<Session> {
     }
     session.title = custom_title.or(ai_title).filter(|t| !t.trim().is_empty());
     session.created = first_at.map_or(file.modified, |ms| ms / 1000);
-    session.updated = last_at
-        .map_or(file.modified, |ms| ms / 1000)
-        .max(session.created);
+    session.updated = last_at.map_or(file.modified, |ms| ms / 1000).max(session.created);
     Some(session)
 }
 
@@ -420,10 +385,8 @@ fn whole_lines(text: &str, skip_first: bool, skip_last: bool) -> Vec<&str> {
 fn number(line: &str, key: &str) -> Option<f64> {
     let needle = format!("\"{key}\":");
     let start = line.find(&needle)? + needle.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
+    let digits: String =
+        line[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
     digits.parse().ok()
 }
 
@@ -534,10 +497,7 @@ mod tests {
             ..Session::default()
         };
         let plain = offer(&session, None).unwrap();
-        assert_eq!(
-            (plain.source.as_str(), plain.title.as_str()),
-            ("Claude Code", "From the CLI")
-        );
+        assert_eq!((plain.source.as_str(), plain.title.as_str()), ("Claude Code", "From the CLI"));
         assert_eq!(plain.preview, "Fix the bug");
         assert_eq!(plain.detail, "3.0 MB · ~/.claude");
         let desktop = AppRecord {
@@ -553,14 +513,8 @@ mod tests {
         );
         assert!(offered.detail.ends_with("archived in Claude Desktop"));
         // T3's record of another app's session keeps that app's label.
-        let t3_import = AppRecord {
-            title: Some("T3 title".into()),
-            ..AppRecord::default()
-        };
-        assert_eq!(
-            offer(&session, Some(&t3_import)).unwrap().source,
-            "Claude Code"
-        );
+        let t3_import = AppRecord { title: Some("T3 title".into()), ..AppRecord::default() };
+        assert_eq!(offer(&session, Some(&t3_import)).unwrap().source, "Claude Code");
         // Nothing said: nothing to offer.
         assert_eq!(offer(&Session::default(), None), None);
     }

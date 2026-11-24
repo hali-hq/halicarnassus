@@ -26,7 +26,9 @@ impl Spot {
     /// Put `pane` there in `root`. Returns whether it went in.
     pub(super) fn apply(self, root: &mut Tile, pane: Pane, next_id: &mut u32) -> bool {
         match self {
-            Spot::Beside { target, axis, before } => root.insert(target, pane, axis, before, next_id),
+            Spot::Beside { target, axis, before } => {
+                root.insert(target, pane, axis, before, next_id)
+            }
             Spot::Edge { axis, before, share } => {
                 dock(root, pane, axis, before, share, next_id);
                 true
@@ -144,8 +146,12 @@ impl Tiling {
         next_id += 1;
         // A new thread's pane is empty until the thread arrives.
         let shows = if self.ghost_shows == NEW_THREAD { "" } else { &self.ghost_shows };
-        spot.apply(&mut tree, Pane::new(pane, shows), &mut next_id)
-            .then_some(Chosen { tree, next_id, pane, changed: true })
+        spot.apply(&mut tree, Pane::new(pane, shows), &mut next_id).then_some(Chosen {
+            tree,
+            next_id,
+            pane,
+            changed: true,
+        })
     }
 
     /// Give up on the ghost and everything that goes with it (the pane it
@@ -345,7 +351,9 @@ impl Tiling {
                     let pane = self.moving;
                     let moved = self.place_ghost().is_some();
                     match pane {
-                        Some(pane) if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) => focus_soon(pane),
+                        Some(pane) if self.root.pane(pane).is_some_and(|p| p.show.is_empty()) => {
+                            focus_soon(pane)
+                        }
                         Some(pane) => focus_view_soon(pane),
                         None => {}
                     }

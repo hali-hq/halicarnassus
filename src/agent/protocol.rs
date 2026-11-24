@@ -102,17 +102,9 @@ pub enum Delta {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text {
-        text: String,
-    },
-    Thinking {
-        text: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        input: Value,
-    },
+    Text { text: String },
+    Thinking { text: String },
+    ToolUse { id: String, name: String, input: Value },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,7 +268,9 @@ pub enum AgentEvent {
     },
     /// The agent's process started: its id (for the task manager, and to
     /// tell which thread a peer message came from).
-    ProcessStarted { pid: i32 },
+    ProcessStarted {
+        pid: i32,
+    },
     /// The agent's process ended.
     Exited {
         code: Option<i32>,
@@ -570,18 +564,12 @@ mod tests {
         round_trip(
             AgentEvent::BlockStart {
                 index: 1,
-                kind: BlockKind::ToolUse {
-                    id: "t".into(),
-                    name: "Bash".into(),
-                },
+                kind: BlockKind::ToolUse { id: "t".into(), name: "Bash".into() },
             },
             json!({"type": "block_start", "index": 1, "kind": {"type": "tool_use", "id": "t", "name": "Bash"}}),
         );
         round_trip(
-            AgentEvent::BlockDelta {
-                index: 0,
-                delta: Delta::InputJson("{\"a".into()),
-            },
+            AgentEvent::BlockDelta { index: 0, delta: Delta::InputJson("{\"a".into()) },
             json!({"type": "block_delta", "index": 0, "delta": {"type": "input_json", "text": "{\"a"}}),
         );
         round_trip(
@@ -596,11 +584,7 @@ mod tests {
                         input: json!({"file_path": "/a"}),
                     },
                 ],
-                cache: Some(CacheUsage {
-                    read: 1,
-                    written_5m: 0,
-                    written_1h: 2,
-                }),
+                cache: Some(CacheUsage { read: 1, written_5m: 0, written_1h: 2 }),
             },
             json!({"type": "assistant", "message_id": "m", "parent_tool_use_id": null,
                 "blocks": [{"type": "text", "text": "hi"},
@@ -665,22 +649,14 @@ mod tests {
             json!({"type": "result", "is_error": false, "subtype": "success", "result": null, "cost_usd": 0.5,
                 "duration_ms": null, "output_tokens": null}),
         );
-        round_trip(
-            AgentEvent::Stderr { line: "x".into() },
-            json!({"type": "stderr", "line": "x"}),
-        );
-        round_trip(
-            AgentEvent::Exited { code: Some(1) },
-            json!({"type": "exited", "code": 1}),
-        );
+        round_trip(AgentEvent::Stderr { line: "x".into() }, json!({"type": "stderr", "line": "x"}));
+        round_trip(AgentEvent::Exited { code: Some(1) }, json!({"type": "exited", "code": 1}));
     }
 
     #[test]
     fn commands_have_a_stable_json_form() {
         round_trip(
-            AgentCommand::Send {
-                content: vec![json!({"type": "text", "text": "hi"})],
-            },
+            AgentCommand::Send { content: vec![json!({"type": "text", "text": "hi"})] },
             json!({"type": "send", "content": [{"type": "text", "text": "hi"}]}),
         );
         round_trip(AgentCommand::Interrupt, json!({"type": "interrupt"}));
@@ -689,9 +665,7 @@ mod tests {
             json!({"type": "set_effort", "effort": null}),
         );
         round_trip(
-            AgentCommand::SetMode {
-                mode: PermissionMode::Plan,
-            },
+            AgentCommand::SetMode { mode: PermissionMode::Plan },
             json!({"type": "set_mode", "mode": "Plan"}),
         );
     }
@@ -772,31 +746,15 @@ mod tests {
                 permission_mode: Some(PermissionMode::FullAccess),
                 skills: vec!["k".into()],
             },
-            AgentEvent::Skills {
-                names: vec!["k".into()],
-            },
-            AgentEvent::MessageStart {
-                message_id: "m1".into(),
-            },
-            AgentEvent::BlockStart {
-                index: 0,
-                kind: BlockKind::Text,
-            },
+            AgentEvent::Skills { names: vec!["k".into()] },
+            AgentEvent::MessageStart { message_id: "m1".into() },
+            AgentEvent::BlockStart { index: 0, kind: BlockKind::Text },
             AgentEvent::BlockStart {
                 index: 1,
-                kind: BlockKind::ToolUse {
-                    id: "t".into(),
-                    name: "Bash".into(),
-                },
+                kind: BlockKind::ToolUse { id: "t".into(), name: "Bash".into() },
             },
-            AgentEvent::BlockDelta {
-                index: 0,
-                delta: Delta::Text("hi".into()),
-            },
-            AgentEvent::BlockDelta {
-                index: 1,
-                delta: Delta::InputJson("{".into()),
-            },
+            AgentEvent::BlockDelta { index: 0, delta: Delta::Text("hi".into()) },
+            AgentEvent::BlockDelta { index: 1, delta: Delta::InputJson("{".into()) },
             AgentEvent::BlockStop { index: 0 },
             AgentEvent::Assistant {
                 message_id: "m1".into(),
@@ -810,15 +768,9 @@ mod tests {
                         input: json!({"command": "ls"}),
                     },
                 ],
-                cache: Some(CacheUsage {
-                    read: 1,
-                    written_5m: 2,
-                    written_1h: 3,
-                }),
+                cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
-            AgentEvent::UserEcho {
-                text: "hello".into(),
-            },
+            AgentEvent::UserEcho { text: "hello".into() },
             AgentEvent::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),
@@ -835,14 +787,9 @@ mod tests {
                 }],
             },
             AgentEvent::PermissionRequest(request),
-            AgentEvent::PermissionWithdrawn {
-                request_id: "r".into(),
-            },
+            AgentEvent::PermissionWithdrawn { request_id: "r".into() },
             AgentEvent::ContextUsageUnsupported,
-            AgentEvent::CommandFailed {
-                command: "set_model".into(),
-                error: "no".into(),
-            },
+            AgentEvent::CommandFailed { command: "set_model".into(), error: "no".into() },
             AgentEvent::ContextUsage(ContextUsage {
                 categories: vec![ContextCategory {
                     id: "messages".into(),
@@ -869,10 +816,7 @@ mod tests {
                     description: "d".into(),
                 }],
             }),
-            AgentEvent::Task(TaskEvent::Status {
-                id: "b".into(),
-                status: "killed".into(),
-            }),
+            AgentEvent::Task(TaskEvent::Status { id: "b".into(), status: "killed".into() }),
             AgentEvent::Task(TaskEvent::Ended {
                 id: "b".into(),
                 tool_use_id: None,
@@ -895,9 +839,7 @@ mod tests {
                 duration_ms: Some(1200),
                 output_tokens: Some(9),
             }),
-            AgentEvent::Stderr {
-                line: "warn".into(),
-            },
+            AgentEvent::Stderr { line: "warn".into() },
             AgentEvent::ProcessStarted { pid: 42 },
             AgentEvent::Exited { code: Some(1) },
         ]
@@ -913,18 +855,12 @@ mod tests {
             suggestions: vec![json!({"type": "addRules"})],
         };
         vec![
-            AgentCommand::Send {
-                content: vec![text_block("hi")],
-            },
+            AgentCommand::Send { content: vec![text_block("hi")] },
             AgentCommand::Interrupt,
-            AgentCommand::StopTask {
-                task_id: "b".into(),
-            },
+            AgentCommand::StopTask { task_id: "b".into() },
             AgentCommand::SetModel { model: "m".into() },
             AgentCommand::SetEffort { effort: None },
-            AgentCommand::SetMode {
-                mode: PermissionMode::AcceptEdits,
-            },
+            AgentCommand::SetMode { mode: PermissionMode::AcceptEdits },
             AgentCommand::ContextUsage,
             AgentCommand::Allow {
                 request: request.clone(),
@@ -971,18 +907,9 @@ mod tests {
     fn the_sdk_fixtures_match() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/sdk/tests");
         let fixtures = [
-            (
-                "agent-events.json",
-                serde_json::to_value(every_event()).unwrap(),
-            ),
-            (
-                "agent-commands.json",
-                serde_json::to_value(every_command()).unwrap(),
-            ),
-            (
-                "agent-start.json",
-                serde_json::to_value(start_request()).unwrap(),
-            ),
+            ("agent-events.json", serde_json::to_value(every_event()).unwrap()),
+            ("agent-commands.json", serde_json::to_value(every_command()).unwrap()),
+            ("agent-start.json", serde_json::to_value(start_request()).unwrap()),
         ];
         for (name, value) in fixtures {
             let path = dir.join(name);
@@ -1011,10 +938,7 @@ mod tests {
             serde_json::from_value(json!({"type": "result", "subtype": "success"})).unwrap();
         assert_eq!(
             event,
-            AgentEvent::Result(TurnResult {
-                subtype: "success".into(),
-                ..Default::default()
-            })
+            AgentEvent::Result(TurnResult { subtype: "success".into(), ..Default::default() })
         );
         let event: AgentEvent = serde_json::from_value(
             json!({"type": "permission_request", "request_id": "r", "tool_name": "Bash", "input": {}}),

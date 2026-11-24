@@ -14,11 +14,7 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(cap: usize) -> Self {
-        Ring {
-            buf: VecDeque::new(),
-            start: 0,
-            cap: cap.max(1),
-        }
+        Ring { buf: VecDeque::new(), start: 0, cap: cap.max(1) }
     }
 
     /// Start over at absolute offset `start` with `data` (a ring saved by an

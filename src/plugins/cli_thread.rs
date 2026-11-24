@@ -12,9 +12,8 @@ use gpui::{App, AsyncApp, Entity};
 
 use super::cli::{Progress, Reply, fail, ok};
 use crate::{
-    app_state,
     agent::PermissionMode,
-    store,
+    app_state, store,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent},
 };
 
@@ -90,7 +89,13 @@ const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 /// `caller`: the app thread whose Claude ran `hal`, if any.
 /// `progress`: told when a command starts waiting on a thread, so a client
 /// that loses the app mid-wait can pick it back up.
-pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+pub async fn run(
+    args: &[String],
+    cwd: &Path,
+    caller: Option<&str>,
+    progress: &Progress,
+    cx: &mut AsyncApp,
+) -> Reply {
     let sub = args.first().map(String::as_str);
     if matches!(sub, Some("-h" | "--help" | "help")) {
         return ok(HELP);
@@ -107,7 +112,9 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
         Some("list" | "ls") if opts.archived => cx.update(|cx| list_archived(&opts.text(), cx)),
         Some("list" | "ls") => cx.update(list),
         Some("archive") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread archive <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread archive <id>`");
+            };
             cx.update(|cx| {
                 let id = match find(&id, cx) {
                     Ok(thread) => thread.read(cx).id.clone(),
@@ -120,7 +127,9 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
             })
         }
         Some("unarchive") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread unarchive <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread unarchive <id>`");
+            };
             cx.update(|cx| {
                 let id = match find_archived(&id, cx) {
                     Ok(id) => id,
@@ -133,7 +142,9 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
             })
         }
         Some("delete" | "rm") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread delete <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread delete <id>`");
+            };
             cx.update(|cx| {
                 let id = match find_archived(&id, cx) {
                     Ok(id) => id,
@@ -149,21 +160,27 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
         Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
         Some("send") => send(&mut opts, caller, progress, cx).await,
         Some("fork") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread fork <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread fork <id>`");
+            };
             cx.update(|cx| {
                 let thread = match find(&id, cx) {
                     Ok(thread) => thread,
                     Err(err) => return fail(err),
                 };
                 let id = thread.read(cx).id.clone();
-                match app_state::get(cx).update(cx, |state, cx| state.fork_thread(&id, opts.focus, cx)) {
+                match app_state::get(cx)
+                    .update(cx, |state, cx| state.fork_thread(&id, opts.focus, cx))
+                {
                     Ok(fork) => ok(format!("Forked {id} as {}.", fork.read(cx).id)),
                     Err(err) => fail(err),
                 }
             })
         }
         Some("move" | "mv") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread move <id> <folder>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread move <id> <folder>`");
+            };
             let folder = opts.text();
             if folder.trim().is_empty() {
                 return fail("Which folder? `hal thread move <id> <folder>`");
@@ -174,14 +191,18 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
                     Ok(thread) => thread.read(cx).id.clone(),
                     Err(err) => return fail(err),
                 };
-                match app_state::get(cx).update(cx, |state, cx| state.move_thread_to_folder(&id, &folder, cx)) {
+                match app_state::get(cx)
+                    .update(cx, |state, cx| state.move_thread_to_folder(&id, &folder, cx))
+                {
                     Ok(()) => ok(format!("Moved {id} to {}.", folder.display())),
                     Err(err) => fail(err),
                 }
             })
         }
         Some("rename") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread rename <id> <title…>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread rename <id> <title…>`");
+            };
             let title = opts.text();
             if title.trim().is_empty() {
                 return fail("What title? `hal thread rename <id> <title…>`");
@@ -195,14 +216,18 @@ pub async fn run(args: &[String], cwd: &Path, caller: Option<&str>, progress: &P
             })
         }
         Some("show") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread show <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread show <id>`");
+            };
             cx.update(|cx| match find(&id, cx) {
                 Ok(thread) => ok(show(&thread, opts.last.unwrap_or(10), cx)),
                 Err(err) => fail(err),
             })
         }
         Some("wait") => {
-            let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread wait <id>`") };
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread wait <id>`");
+            };
             match cx.update(|cx| find(&id, cx)) {
                 Ok(thread) => {
                     let id = cx.update(|cx| thread.read(cx).id.clone());
@@ -256,9 +281,8 @@ impl Options {
         let mut opts = Options::default();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
-            let mut value = |name: &str| {
-                it.next().cloned().ok_or_else(|| format!("`{name}` needs a value."))
-            };
+            let mut value =
+                |name: &str| it.next().cloned().ok_or_else(|| format!("`{name}` needs a value."));
             match arg.as_str() {
                 "--cwd" => opts.cwd = Some(value("--cwd")?),
                 "--worktree" => opts.worktree = Some(value("--worktree")?),
@@ -272,12 +296,18 @@ impl Options {
                         "edits" => PermissionMode::AcceptEdits,
                         "plan" => PermissionMode::Plan,
                         "full" => PermissionMode::FullAccess,
-                        _ => return Err(format!("Unknown mode `{mode}` (auto, ask, edits, plan, full).")),
+                        _ => {
+                            return Err(format!(
+                                "Unknown mode `{mode}` (auto, ask, edits, plan, full)."
+                            ));
+                        }
                     });
                 }
                 "--title" => opts.title = Some(value("--title")?),
                 "--instructions" => opts.instructions = Some(value("--instructions")?),
-                "--instructions-file" => opts.instructions_file = Some(value("--instructions-file")?),
+                "--instructions-file" => {
+                    opts.instructions_file = Some(value("--instructions-file")?)
+                }
                 "--allow" => opts.allow.push(value("--allow")?),
                 "--deny" => opts.deny.push(value("--deny")?),
                 "--ask" => opts.ask.push(value("--ask")?),
@@ -291,11 +321,13 @@ impl Options {
                 "--help" | "-h" => opts.help = true,
                 "--timeout" => {
                     let v = value("--timeout")?;
-                    opts.timeout = Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
+                    opts.timeout =
+                        Some(v.parse().map_err(|_| format!("`--timeout {v}`: seconds, please."))?);
                 }
                 "--last" => {
                     let v = value("--last")?;
-                    opts.last = Some(v.parse().map_err(|_| format!("`--last {v}`: a number, please."))?);
+                    opts.last =
+                        Some(v.parse().map_err(|_| format!("`--last {v}`: a number, please."))?);
                 }
                 "--" => {
                     opts.words.extend(it.by_ref().cloned());
@@ -333,7 +365,8 @@ impl Options {
 // ---- Commands ----------------------------------------------------------------------------
 
 fn threads(cx: &App) -> Vec<Entity<Thread>> {
-    let mut threads: Vec<Entity<Thread>> = app_state::get(cx).read(cx).all_threads().cloned().collect();
+    let mut threads: Vec<Entity<Thread>> =
+        app_state::get(cx).read(cx).all_threads().cloned().collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
     threads
 }
@@ -348,7 +381,9 @@ fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
     let pick = |matches: Vec<Entity<Thread>>, what: &str| match matches.as_slice() {
         [one] => Some(Ok(one.clone())),
         [] => None,
-        _ => Some(Err(format!("{} threads match {what} “{key}”; be more specific.", matches.len()))),
+        _ => {
+            Some(Err(format!("{} threads match {what} “{key}”; be more specific.", matches.len())))
+        }
     };
     if key.len() >= 4 {
         let by_id = all.iter().filter(|t| t.read(cx).id.starts_with(key)).cloned().collect();
@@ -370,7 +405,9 @@ fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
         .cloned()
         .collect();
     pick(by_title, "the title").unwrap_or_else(|| {
-        Err(format!("No thread “{given}” (by id, session id or title). `hal thread list` shows them."))
+        Err(format!(
+            "No thread “{given}” (by id, session id or title). `hal thread list` shows them."
+        ))
     })
 }
 
@@ -396,15 +433,26 @@ fn title_slug(title: &str) -> String {
 fn find_archived(id: &str, cx: &App) -> Result<String, String> {
     let id = id.trim();
     if id.len() < 4 {
-        return Err(format!("“{id}” is too short to identify a thread (use 4+ characters of its id)."));
+        return Err(format!(
+            "“{id}” is too short to identify a thread (use 4+ characters of its id)."
+        ));
     }
     let state = app_state::get(cx);
-    let matches: Vec<&str> =
-        state.read(cx).archived.iter().map(|a| a.id.as_str()).filter(|a| a.starts_with(id)).collect();
+    let matches: Vec<&str> = state
+        .read(cx)
+        .archived
+        .iter()
+        .map(|a| a.id.as_str())
+        .filter(|a| a.starts_with(id))
+        .collect();
     match matches.as_slice() {
         [one] => Ok((*one).to_owned()),
-        [] => Err(format!("No archived thread with id {id}. `hal thread list --archived` shows them.")),
-        _ => Err(format!("{} archived threads start with {id}; give more of the id.", matches.len())),
+        [] => Err(format!(
+            "No archived thread with id {id}. `hal thread list --archived` shows them."
+        )),
+        _ => {
+            Err(format!("{} archived threads start with {id}; give more of the id.", matches.len()))
+        }
     }
 }
 
@@ -448,7 +496,10 @@ fn list(cx: &mut App) -> Reply {
         .iter()
         .map(|t| {
             let t = t.read(cx);
-            let project = t.cwd.file_name().map_or_else(|| t.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let project = t
+                .cwd
+                .file_name()
+                .map_or_else(|| t.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
             format!(
                 "{}  {:<9}  {:>4}  {:<20}  {}",
                 short(&t.id),
@@ -495,12 +546,22 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
         })
         .collect();
     if rows.is_empty() {
-        return ok(if words.is_empty() { "No archived threads." } else { "No archived threads match." });
+        return ok(if words.is_empty() {
+            "No archived threads."
+        } else {
+            "No archived threads match."
+        });
     }
     ok(rows.join("\n"))
 }
 
-async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+async fn new(
+    opts: &mut Options,
+    cwd: &Path,
+    caller: Option<&str>,
+    progress: &Progress,
+    cx: &mut AsyncApp,
+) -> Reply {
     let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let dir = match dir.canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
@@ -569,8 +630,11 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
         let thread = match &worktree {
-            Some(name) => state.update(cx, |state, cx| state.start_in_worktree(&dir, name, None, setup, cx))?,
-            None => state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
+            Some(name) => state
+                .update(cx, |state, cx| state.start_in_worktree(&dir, name, None, setup, cx))?,
+            None => {
+                state.update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx))
+            }
         };
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
@@ -587,7 +651,11 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     };
     let (id, started, folder, worktree) = cx.update(|cx| {
         let t = thread.read(cx);
-        let worktree = t.checkout.as_ref().filter(|c| c.is_linked()).map(|c| (c.root.clone(), c.branch.clone()));
+        let worktree = t
+            .checkout
+            .as_ref()
+            .filter(|c| c.is_linked())
+            .map(|c| (c.root.clone(), c.branch.clone()));
         (t.id.clone(), last_notice_error(t), t.cwd.clone(), worktree)
     });
     if let Some(err) = started {
@@ -613,8 +681,15 @@ async fn new(opts: &mut Options, cwd: &Path, caller: Option<&str>, progress: &Pr
     ok(header)
 }
 
-async fn send(opts: &mut Options, caller: Option<&str>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
-    let Some(id) = opts.take_id() else { return fail("Which thread? `hal thread send <id> <text…>`") };
+async fn send(
+    opts: &mut Options,
+    caller: Option<&str>,
+    progress: &Progress,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let Some(id) = opts.take_id() else {
+        return fail("Which thread? `hal thread send <id> <text…>`");
+    };
     let text = opts.text();
     if text.trim().is_empty() {
         return fail("Nothing to send.");
@@ -663,7 +738,8 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
         let (running, needs_you) = cx.update(|cx| {
             let t = thread.read(cx);
             // A steered message Claude hasn't read yet starts a turn of its own.
-            let steering = t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
+            let steering =
+                t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
             (t.is_running() || steering, t.has_pending_permission())
         });
         if needs_you {
@@ -675,7 +751,13 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
         if let (Some(deadline), Some(timeout)) = (deadline, timeout)
             && Instant::now() > deadline
         {
-            return cx.update(|cx| fail(format!("Still working after {}s.\n{}", timeout.as_secs(), show(thread, 3, cx))));
+            return cx.update(|cx| {
+                fail(format!(
+                    "Still working after {}s.\n{}",
+                    timeout.as_secs(),
+                    show(thread, 3, cx)
+                ))
+            });
         }
         cx.background_executor().timer(Duration::from_millis(250)).await;
     }
@@ -685,7 +767,8 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
 fn finished(thread: &Entity<Thread>, cx: &App) -> String {
     let t = thread.read(cx);
     let mut out = format!("{} is idle.", t.id);
-    let last_user = t.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })).unwrap_or(0);
+    let last_user =
+        t.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })).unwrap_or(0);
     for item in &t.items[last_user..] {
         match &item.kind {
             ItemKind::Assistant { text, .. } if !text.trim().is_empty() => {
@@ -728,18 +811,27 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
         None => {}
     }
-    for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)] {
+    for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)]
+    {
         if !rules.is_empty() {
             out.push_str(&format!("\n{kind}: {}", rules.join(", ")));
         }
     }
-    let running: Vec<_> = t.tasks.all().iter().filter(|task| task.background && task.is_running()).collect();
+    let running: Vec<_> =
+        t.tasks.all().iter().filter(|task| task.background && task.is_running()).collect();
     if !running.is_empty() {
         out.push_str(&format!("\nrunning in the background ({}):", running.len()));
         let now = crate::store::now_unix();
         for task in running {
             let secs = now.saturating_sub(task.started_at);
-            out.push_str(&format!("\n  {}  {}  ({}, {}m {:02}s)", task.id, task.description, task.kind, secs / 60, secs % 60));
+            out.push_str(&format!(
+                "\n  {}  {}  ({}, {}m {:02}s)",
+                task.id,
+                task.description,
+                task.kind,
+                secs / 60,
+                secs % 60
+            ));
         }
     }
     let entries: Vec<String> = t.items.iter().filter_map(entry).collect();
@@ -767,9 +859,15 @@ fn entry(item: &Item) -> Option<String> {
         }
         ItemKind::Assistant { text, .. } if !text.trim().is_empty() => truncate(text.trim(), 4000),
         ItemKind::Tool(tool) => {
-            let mut s = format!("[{}] {}", tool.name, truncate(&tool_summary(&tool.name, &tool.input), 160));
+            let mut s = format!(
+                "[{}] {}",
+                tool.name,
+                truncate(&tool_summary(&tool.name, &tool.input), 160)
+            );
             match &tool.permission {
-                Some(PermissionState::Pending(_)) => s.push_str("  ← waiting for the user to allow it"),
+                Some(PermissionState::Pending(_)) => {
+                    s.push_str("  ← waiting for the user to allow it")
+                }
                 Some(PermissionState::Denied) => s.push_str("  (denied)"),
                 _ => {}
             }
@@ -804,7 +902,8 @@ fn tool_summary(name: &str, input: &serde_json::Value) -> String {
     {
         return command;
     }
-    for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
+    for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"]
+    {
         if let Some(value) = input.get(key).and_then(|v| v.as_str()) {
             return value.replace('\n', " ");
         }
@@ -872,12 +971,18 @@ mod tests {
     #[test]
     fn subcommand_usage() {
         let new = usage(Some("new"));
-        assert!(new.starts_with("  hal thread new [options]") && new.contains("(until it's done)"), "{new}");
+        assert!(
+            new.starts_with("  hal thread new [options]") && new.contains("(until it's done)"),
+            "{new}"
+        );
         assert!(!new.contains("hal thread send"), "{new}");
         // It takes no <id>, so no note about them; `wait` does.
         assert!(!new.contains("<id> is"));
         let wait = usage(Some("wait"));
-        assert!(wait.starts_with("  hal thread wait") && wait.contains("<id> is a thread id"), "{wait}");
+        assert!(
+            wait.starts_with("  hal thread wait") && wait.contains("<id> is a thread id"),
+            "{wait}"
+        );
         // Aliases, and both `list` entries.
         assert_eq!(usage(Some("ls")).matches("hal thread list").count(), 2);
         assert_eq!(usage(Some("nope")), HELP);
@@ -885,7 +990,10 @@ mod tests {
 
     #[test]
     fn slugs_match_mentions() {
-        assert_eq!(title_slug("Let's build a few new themes for the app, add li…"), "let-s-build-a-few-new-themes-for-the-app-add-li");
+        assert_eq!(
+            title_slug("Let's build a few new themes for the app, add li…"),
+            "let-s-build-a-few-new-themes-for-the-app-add-li"
+        );
         assert_eq!(title_slug("Fix the build!"), "fix-the-build");
         assert_eq!(title_slug("…"), "untitled");
     }
@@ -924,7 +1032,10 @@ mod tests {
 
     #[test]
     fn tool_summary_picks_the_telling_field() {
-        assert_eq!(tool_summary("Bash", &serde_json::json!({"command": "ls\n-la", "description": "x"})), "ls -la");
+        assert_eq!(
+            tool_summary("Bash", &serde_json::json!({"command": "ls\n-la", "description": "x"})),
+            "ls -la"
+        );
         assert_eq!(tool_summary("Read", &serde_json::json!({"file_path": "/a"})), "/a");
         assert_eq!(tool_summary("X", &serde_json::Value::Null), "");
         // Only the `hal` tool's `args` are a `hal` command.
