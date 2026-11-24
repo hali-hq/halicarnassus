@@ -11,6 +11,7 @@ mod app_state;
 mod attachments;
 mod background;
 mod claude;
+mod data_folder;
 mod dev;
 mod git;
 mod handoff;
@@ -46,6 +47,9 @@ fn main() {
     // First: it unsets an environment variable, which needs a single thread.
     handoff::take_from_env();
     install_panic_log();
+    // Before anything touches the data folder (stopping "leftover" sessions
+    // would stop the other copy's).
+    refuse_if_data_folder_in_use();
     // After a restart in place the environment is already right (and asking a
     // login shell can take a second, which the user would see as a blank gap).
     if !handoff::restarted() {
@@ -162,6 +166,51 @@ fn default_project() -> PathBuf {
         _ => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into()),
     }
 }
+
+/// Quit, saying why, when another copy already runs on this data folder (it
+/// answers on the folder's socket): Halicarnassus and Halicarnassium can
+/// each use the other's folder (Settings → About), but not at once. Two on
+/// one folder would write the same threads and stop each other's sessions.
+/// Not after a restart in place: the socket is ours then.
+fn refuse_if_data_folder_in_use() {
+    if handoff::restarted() {
+        return;
+    }
+    let dir = store::data_dir();
+    if !data_folder::in_use(&dir) {
+        return;
+    }
+    let title = format!("{} is already open on its data folder", locations::APP_NAME);
+    let text = format!(
+        "Another copy of the app is using {}. Quit it first, or have this copy use its own \
+         folder (Settings → About in the other copy).",
+        dir.display()
+    );
+    log!("[data-folder] {title}: {text}");
+    show_alert(&title, &text);
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "macos")]
+fn show_alert(title: &str, text: &str) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSApplication};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    #[expect(deprecated, reason = "activate() needs macOS 14; we support 13")]
+    app.activateIgnoringOtherApps(true);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert.runModal();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show_alert(_title: &str, _text: &str) {}
 
 /// The Dock's (and ⌘Tab's) icon while the app runs: the one picked in
 /// Settings → Appearance (`AppIcon::current`). Again when that changes. A bare

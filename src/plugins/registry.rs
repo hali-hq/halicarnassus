@@ -1537,6 +1537,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::RefreshHostChanges
         // The updater draws views again itself when its state changes.
         | Effect::Update(_)
+        // The app quits.
+        | Effect::Relaunch
         // Files asks for its project on every render: nothing when it's
         // indexed already, and an index finishing renders plugins again by
         // itself. As
@@ -1787,6 +1789,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
             Effect::Update(request) => crate::updater::handle(request, cx),
+            // Not now: let the plugin's call finish first.
+            Effect::Relaunch => cx.defer(crate::data_folder::relaunch),
             Effect::SetAppIcon(icon) => {
                 match crate::settings::update(|s| s.app_icon = Some(icon)) {
                     Ok(()) => crate::set_dock_icon(),
