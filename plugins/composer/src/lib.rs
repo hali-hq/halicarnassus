@@ -238,6 +238,12 @@ struct ThreadState {
     focused: bool,
     /// A new thread: focus its input once it has been rendered.
     focus_pending: bool,
+    /// This instance has drawn the thread's input: until then the host has
+    /// no input to write into, and `insert` waits ([`Self::queued`]).
+    drawn: bool,
+    /// Text `insert` was given before the input was drawn, added once it is
+    /// (with the focus [`Self::focus_pending`] gives).
+    queued: Vec<String>,
     /// Thread mentions picked from the popup: slug -> thread id. Hand-typed
     /// (or forgotten after a reload) slugs are resolved by title on send.
     mentions: HashMap<String, String>,
@@ -476,6 +482,14 @@ impl Plugin for Composer {
                 if text.is_empty() {
                     return Err("Usage: insert <text>".into());
                 }
+                let st = self.threads.entry(thread.clone()).or_default();
+                if !st.drawn {
+                    // A thread just opened (`new-thread`, then this): its
+                    // input isn't there yet. Added once it's drawn.
+                    st.queued.push(text);
+                    st.focus_pending = true;
+                    return Ok(format!("Added to the composer of thread {thread}."));
+                }
                 self.insert_at_cursor(&thread, &text);
             }
             "mention" => {
@@ -514,8 +528,11 @@ impl Plugin for Composer {
             self.focused_pane = host::focused_view().and_then(pane_of);
         }
         let pane_focused = self.focused_pane.is_some() && pane_of(view.id) == self.focused_pane;
-        if let Some(st) = self.threads.get_mut(&thread).filter(|st| st.focus_pending) {
-            // The input only exists once this render is mounted; focus it after.
+        let st = self.threads.entry(thread.clone()).or_default();
+        st.drawn = true;
+        if st.focus_pending {
+            // The input only exists once this render is mounted; focus it
+            // (and add what `insert` queued) after.
             st.focus_pending = false;
             host::set_timer(50, &format!("focus:{thread}"));
         }
@@ -780,6 +797,11 @@ impl Composer {
                 if token == "tick" {
                     self.tick_pending = false;
                 } else if let Some(thread) = token.strip_prefix("focus:") {
+                    let queued =
+                        self.threads.get_mut(thread).map(|st| std::mem::take(&mut st.queued));
+                    for text in queued.unwrap_or_default() {
+                        self.insert_at_cursor(thread, &text);
+                    }
                     host::focus_input(&input_id(thread));
                 } else if let Some(thread) = token.strip_prefix("project-focus:") {
                     host::focus_input(&project::filter_id(thread));

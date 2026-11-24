@@ -244,7 +244,15 @@ fn hal_approval(rules: &agent::Rules) -> &'static str {
         let tool = rule.split('(').next().unwrap_or(rule);
         matches!(tool, "hal" | "mcp__hal__hal")
             || rule.strip_prefix("Bash(").is_some_and(|cmd| {
-                let program = cmd.split([' ', ':', ')']).next().unwrap_or_default();
+                // The program, quoted or not, as the host reads it
+                // (`src/plugins/hal_rules.rs`).
+                let cmd = cmd.trim_start();
+                let quoted = ['\'', '"']
+                    .into_iter()
+                    .find_map(|q| cmd.strip_prefix(q).and_then(|c| c.split_once(q)))
+                    .map(|(program, _)| program);
+                let program =
+                    quoted.unwrap_or_else(|| cmd.split([' ', ':', ')']).next().unwrap_or_default());
                 program == "hal" || program.ends_with("/hal")
             })
     };
@@ -1061,6 +1069,12 @@ mod tests {
         assert_eq!(ask(&["hal(thread send)"]), "prompt");
         assert_eq!(ask(&["Bash(hal thread send:*)"]), "prompt");
         assert_eq!(ask(&["Bash(/Applications/X.app/Contents/MacOS/hal call:*)"]), "prompt");
+        assert_eq!(
+            ask(&["Bash('/Applications/My Apps/X.app/Contents/MacOS/hal' thread send:*)"]),
+            "prompt"
+        );
+        assert_eq!(ask(&["Bash(\"/opt/hal\" call:*)"]), "prompt");
+        assert_eq!(ask(&["Bash('/opt/halt' x)"]), "approve");
         assert_eq!(ask(&["halt"]), "approve");
     }
 

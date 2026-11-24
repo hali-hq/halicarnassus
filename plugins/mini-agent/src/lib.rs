@@ -431,7 +431,6 @@ impl MiniAgent {
                 .enumerate()
                 .map(|(ix, e)| flow::Asked {
                     provider: CLAUDE.to_owned(),
-                    claude: false,
                     escalated: false,
                     question: e.question,
                     index: u64::try_from(ix).ok(),
@@ -658,13 +657,7 @@ impl MiniAgent {
             host::call_plugin(flow::LOCAL, "escalate-to-parent", &[thread]);
         }
         let index = Some(u64::try_from(index).unwrap_or(u64::MAX));
-        day.asked.push(flow::Asked {
-            provider,
-            claude: false,
-            escalated,
-            question: question.to_owned(),
-            index,
-        });
+        day.asked.push(flow::Asked { provider, escalated, question: question.to_owned(), index });
         self.put_day(&key, day);
         Ok(())
     }
@@ -687,9 +680,9 @@ impl MiniAgent {
         let suffix = match provider {
             flow::LOCAL => " · local".to_owned(),
             CLAUDE => String::new(),
-            other => models::Providers::load()
-                .name(other)
-                .map_or_else(String::new, |name| format!(" · {name}")),
+            other => {
+                format!(" · {}", models::Providers::load().name(other).unwrap_or(other))
+            }
         };
         let options = ThreadOptions {
             model,
@@ -1349,14 +1342,14 @@ fn provider_of(model: Option<&str>, providers: &models::Providers) -> String {
     if flow::is_local(model) {
         return flow::LOCAL.to_owned();
     }
-    model.and_then(|m| providers.plugin_of(m)).map_or(CLAUDE, |(id, _)| id).to_owned()
+    model.and_then(|m| providers.provider_id(m)).unwrap_or(CLAUDE).to_owned()
 }
 
-/// Whether a model value is a provider plugin's (`hal.codex:…`), loaded or
-/// not: one that isn't offered now can't be used.
-fn is_plugin_model(value: &str, providers: &models::Providers) -> bool {
-    providers.plugin_of(value).is_some()
-        || value.split_once(':').is_some_and(|(id, _)| id.starts_with("hal."))
+/// Whether `value` can be asked now: a Claude Code model (whose list may
+/// not be in yet), or a provider plugin's that `models` offers. One of a
+/// provider that's off or gone can't.
+fn usable(value: &str, models: &[ModelInfo], providers: &models::Providers) -> bool {
+    providers.provider_id(value).is_none() || models.iter().any(|m| m.value == value)
 }
 
 /// The newest Haiku the CLI offers.
@@ -1381,9 +1374,7 @@ fn local_default(models: &[ModelInfo]) -> Option<String> {
 /// turned off) gives way to Haiku.
 fn setting_model(models: &[ModelInfo]) -> Option<String> {
     match host::kv_get(MODEL_KEY) {
-        Some(value) if is_plugin_model(&value, &models::Providers::load()) => {
-            if models.iter().any(|m| m.value == value) { Some(value) } else { haiku(models) }
-        }
+        Some(value) if !usable(&value, models, &models::Providers::load()) => haiku(models),
         // A Claude model no longer offered (or the list isn't in yet) still counts.
         Some(value) => Some(value).filter(|v| !v.is_empty()),
         None => local_default(models).or_else(|| haiku(models)),
@@ -1408,7 +1399,13 @@ fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
 /// hand-over model, else the setting's when it isn't local, else Haiku.
 fn handover_model() -> (Option<String>, Option<String>) {
     let models = choices();
-    let model = handover_of(host::kv_get(HANDOVER_KEY), host::kv_get(MODEL_KEY), haiku(&models));
+    let providers = models::Providers::load();
+    let usable = |m: &String| usable(m, &models, &providers);
+    let model = handover_of(
+        host::kv_get(HANDOVER_KEY).filter(usable),
+        host::kv_get(MODEL_KEY).filter(usable),
+        haiku(&models),
+    );
     let effort = setting_effort(model.as_deref(), &models);
     (model, effort)
 }
@@ -1416,7 +1413,7 @@ fn handover_model() -> (Option<String>, Option<String>) {
 /// [`handover_model`]'s choice (`None`: Claude Code's default): the local
 /// provider's hand-over model (`handover`, "" for the default), else the
 /// setting's model when it isn't a local one ("" for the default too), else
-/// `haiku`.
+/// `haiku`. Both only when they can be asked now ([`usable`]).
 fn handover_of(
     handover: Option<String>,
     setting: Option<String>,
@@ -1913,13 +1910,7 @@ mod tests {
     }
 
     fn asked(provider: &str, escalated: bool, index: Option<u64>) -> flow::Asked {
-        flow::Asked {
-            provider: provider.to_owned(),
-            claude: false,
-            escalated,
-            question: "q".into(),
-            index,
-        }
+        flow::Asked { provider: provider.to_owned(), escalated, question: "q".into(), index }
     }
 
     const CODEX: &str = "hal.codex";
@@ -2020,8 +2011,18 @@ mod tests {
         assert_eq!(provider_of(None, &providers), CLAUDE);
         // Bedrock's ids have colons too.
         assert_eq!(provider_of(Some("anthropic.claude-v1:0"), &providers), CLAUDE);
-        assert!(is_plugin_model("hal.gone:x", &providers));
-        assert!(!is_plugin_model("anthropic.claude-v1:0", &providers));
+        // A provider that isn't loaded is still not Claude Code.
+        assert_eq!(provider_of(Some("hal.gone:x"), &providers), "hal.gone");
+        let offered = [ModelInfo {
+            value: "hal.codex:luna".into(),
+            display_name: "Luna".into(),
+            description: String::new(),
+            effort_levels: Vec::new(),
+        }];
+        assert!(usable("hal.codex:luna", &offered, &providers));
+        assert!(!usable("hal.codex:other", &offered, &providers));
+        assert!(!usable("hal.gone:x", &offered, &providers));
+        assert!(usable("claude-opus-5-5", &[], &providers), "Claude's list may not be in yet");
     }
 
     #[test]

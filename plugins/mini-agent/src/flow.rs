@@ -7,7 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use hal_sdk::{json::Persist, models::CLAUDE, persist};
+use hal_sdk::{
+    json::{Persist, Value},
+    models::CLAUDE,
+    persist,
+};
 
 /// The local provider plugin; its models' values start `hal.local:`.
 pub const LOCAL: &str = "hal.local";
@@ -21,10 +25,9 @@ pub fn is_local(model: Option<&str>) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     /// The provider whose thread it went to (`hal.local`, `hal.claude`…).
+    /// Saved before providers as `claude` (true or false), which
+    /// [`restore`] reads.
     pub provider: String,
-    /// From before providers: it went to the day's Claude thread (else the
-    /// local one). Read into `provider` ([`restore`]).
-    pub claude: bool,
     /// A local model's escalation, not a question the user typed there.
     pub escalated: bool,
     /// What was asked, to show until the thread has it.
@@ -33,22 +36,19 @@ pub struct Asked {
     /// sent. `None` from before this was kept: see [`Day::nth`].
     pub index: Option<u64>,
 }
-persist!(Asked { provider, claude, escalated, question, index });
+persist!(Asked { provider, escalated, question, index });
 
 /// A day's threads, and its questions in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Day {
-    /// Its threads, by provider.
+    /// Its threads, by provider. Saved before providers as `local` and
+    /// `claude`, which [`restore`] reads.
     pub threads: BTreeMap<String, String>,
-    /// From before providers: its local and Claude threads, read into
-    /// `threads` ([`restore`]).
-    pub local: Option<String>,
-    pub claude: Option<String>,
     pub asked: Vec<Asked>,
     /// The local model's escalate calls already sent on (tool ids).
     pub forwarded: Vec<String>,
 }
-persist!(Day { threads, local, claude, asked, forwarded });
+persist!(Day { threads, asked, forwarded });
 
 impl Day {
     /// A provider's thread.
@@ -80,33 +80,32 @@ impl Day {
             },
         )
     }
+}
 
-    /// Fold what a day from before providers kept into `threads` and each
-    /// question's `provider`.
-    pub fn upgrade(mut self) -> Self {
-        if let Some(local) = self.local.take() {
-            self.threads.entry(LOCAL.to_owned()).or_insert(local);
+/// A day as saved, read with what a day saved before providers kept: its
+/// `local` and `claude` threads, and each question's `claude`.
+fn read_day(saved: &Value) -> Option<Day> {
+    let mut day = Day::from_json(saved)?;
+    for (provider, key) in [(LOCAL, "local"), (CLAUDE, "claude")] {
+        if let Some(thread) = saved.get(key).and_then(Value::as_str) {
+            day.threads.entry(provider.to_owned()).or_insert_with(|| thread.to_owned());
         }
-        if let Some(claude) = self.claude.take() {
-            self.threads.entry(CLAUDE.to_owned()).or_insert(claude);
-        }
-        for asked in &mut self.asked {
-            if asked.provider.is_empty() {
-                asked.provider = if asked.claude { CLAUDE } else { LOCAL }.to_owned();
-            }
-            asked.claude = false;
-        }
-        self
     }
+    let asked = saved.get("asked").and_then(Value::as_array);
+    for (asked, saved) in day.asked.iter_mut().zip(asked.into_iter().flatten()) {
+        if asked.provider.is_empty() {
+            let claude = saved.get("claude").and_then(Value::as_bool).unwrap_or(false);
+            asked.provider = if claude { CLAUDE } else { LOCAL }.to_owned();
+        }
+    }
+    Some(day)
 }
 
 /// Days read back from `host::kv`, tolerating anything unreadable.
 pub fn restore(saved: Option<String>) -> BTreeMap<String, Day> {
-    let days: BTreeMap<String, Day> = saved
-        .and_then(|s| hal_sdk::json::Value::parse(&s))
-        .and_then(|v| Persist::from_json(&v))
-        .unwrap_or_default();
-    days.into_iter().map(|(key, day)| (key, day.upgrade())).collect()
+    let saved = saved.and_then(|s| Value::parse(&s));
+    let days = saved.as_ref().and_then(Value::as_object).into_iter().flatten();
+    days.filter_map(|(key, day)| Some((key.clone(), read_day(day)?))).collect()
 }
 
 #[cfg(test)]
@@ -156,8 +155,11 @@ mod tests {
         let day = &restore(Some(saved.into()))["2026-11-24"];
         assert_eq!(day.thread(LOCAL).map(String::as_str), Some("l"));
         assert_eq!(day.thread(CLAUDE).map(String::as_str), Some("c"));
-        assert_eq!((day.local.as_ref(), day.claude.as_ref()), (None, None));
         let providers: Vec<&str> = day.asked.iter().map(|a| a.provider.as_str()).collect();
         assert_eq!(providers, [LOCAL, CLAUDE]);
+        // Saved again, it reads the same, without the old keys.
+        let again = Persist::to_json(&restore(Some(saved.into()))).to_string();
+        assert!(!again.contains("\"claude\""), "{again}");
+        assert_eq!(restore(Some(again))["2026-11-24"], *day);
     }
 }

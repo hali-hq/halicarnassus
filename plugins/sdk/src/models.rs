@@ -36,6 +36,16 @@ impl Providers {
         self.0.iter().find(|(p, _)| p == id).map(|(id, name)| (id.as_str(), name.as_str()))
     }
 
+    /// The provider plugin a model value is for, loaded or not: the id it's
+    /// qualified with, when that's a loaded provider's or a built-in's
+    /// (`hal.…`). A model of a provider that isn't running now still isn't
+    /// Claude Code's. `None` for Claude Code's values, which aren't
+    /// qualified (Bedrock's `anthropic.…-v1:0` has a colon, but no plugin id).
+    pub fn provider_id<'v>(&self, value: &'v str) -> Option<&'v str> {
+        let (id, _) = value.split_once(':')?;
+        (self.0.iter().any(|(p, _)| p == id) || id.starts_with("hal.")).then_some(id)
+    }
+
     /// A provider plugin's name, by id.
     pub fn name(&self, id: &str) -> Option<&str> {
         self.0.iter().find(|(p, _)| p == id).map(|(_, name)| name.as_str())
@@ -172,6 +182,15 @@ mod tests {
         assert_eq!(id("Opus 5.5", "anything"), "claude-opus-5-5");
         // A description about something else doesn't count.
         assert_eq!(id("Opus", "Sonnet 5.5 · …"), "opus");
+    }
+
+    #[test]
+    fn provider_ids_hold_for_plugins_not_loaded() {
+        let providers = Providers::new([("user.llm".to_owned(), "LLM".to_owned())]);
+        assert_eq!(providers.provider_id("user.llm:x"), Some("user.llm"));
+        assert_eq!(providers.provider_id("hal.codex:gpt-5.5"), Some("hal.codex"));
+        assert_eq!(providers.provider_id("anthropic.claude-v1:0"), None);
+        assert_eq!(providers.provider_id("claude-haiku-5-5"), None);
     }
 
     #[test]

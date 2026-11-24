@@ -93,8 +93,11 @@ const START_SERVER: &str = "start-server";
 const STOP_SERVER: &str = "stop-server";
 const RESTART_SERVER: &str = "restart-server";
 const NEXT_CONTEXT: &str = "next-context";
-/// Start a thread that finds the best model for this Mac ([`find`]).
+/// Start a thread that finds the best model for this Mac ([`find`]); also
+/// the timer that ends the wait for it.
 const FIND_BEST: &str = "find-best";
+/// How long to wait for that thread to be the active one.
+const FIND_WAIT_MS: u32 = 3_000;
 /// `host::kv`: the context length (tokens) a server we start gets. Unset: 16k.
 const CONTEXT_KEY: &str = "context-length";
 /// `session`: the context length the server we started runs with.
@@ -160,22 +163,32 @@ impl Local {
 
     /// Open a new thread (in the project you're in, as ⌘N does) to put
     /// [`find::prompt`] in its composer once it's active: the user reads it
-    /// and sends it. Thread changes are listened to only meanwhile.
+    /// and sends it. Thread changes are listened to only meanwhile: until
+    /// the next thread is active, or [`FIND_WAIT_MS`] (no project, so no new
+    /// thread).
     fn find_best(&mut self) {
         let context = self.ollama.is_some().then(Self::context);
         self.finding = Some(find::prompt(&Self::url(), context));
         Self::subscribe(true);
+        host::set_timer(FIND_WAIT_MS, FIND_BEST);
         host::new_thread(None);
     }
 
-    /// The new thread is active: fill its composer, once.
+    /// A thread is active: the new one, if it's empty (else another got in
+    /// first, and nothing's filled). Either way, the wait is over.
     fn found_thread(&mut self, thread: &str) {
-        if !host::thread_items(thread).is_empty() {
-            return;
-        }
         let Some(prompt) = self.finding.take() else { return };
         Self::subscribe(false);
-        host::call_plugin(COMPOSER, "insert", &[prompt]);
+        if host::thread_items(thread).is_empty() {
+            host::call_plugin(COMPOSER, "insert", &[prompt]);
+        }
+    }
+
+    /// No thread became active in time: stop waiting.
+    fn find_timed_out(&mut self) {
+        if self.finding.take().is_some() {
+            Self::subscribe(false);
+        }
     }
 
     /// Our interests: models always (Settings lists them); threads only
@@ -764,9 +777,10 @@ fn tell_hand_over_model(plugin: &str) {
 fn hand_over_model() -> Option<String> {
     let saved = host::kv_get(CLAUDE_MODEL_KEY).filter(|m| !m.is_empty())?;
     let models = host::models();
-    // Claude Code's list may not be in yet; its models' values aren't qualified.
+    // Claude Code's list may not be in yet; its models' values aren't
+    // qualified. A provider plugin's must be offered now (not turned off or gone).
     let offered = models.iter().any(|m| m.value == saved)
-        || models::Providers::load().plugin_of(&saved).is_none();
+        || models::Providers::load().provider_id(&saved).is_none();
     offered.then_some(saved)
 }
 
@@ -957,6 +971,7 @@ impl Plugin for Local {
                 host::kv_set(CONTEXT_KEY, Some(&next.to_string()));
             }
             UiEvent::Timer(t) if t.starts_with(server::POLL) => self.starting_tick(&t),
+            UiEvent::Timer(t) if t == FIND_BEST => self.find_timed_out(),
             UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
                 host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
             }
