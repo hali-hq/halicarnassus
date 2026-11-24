@@ -196,10 +196,12 @@ pub fn floating(thread: &str, picked: &str) -> El {
         .child(body(thread, picked))
 }
 
-/// Token usage's summary of a thread, mounted in the Session section.
-const USAGE_SUMMARY: &str = "hal.usage/summary";
+/// Where a plugin extends the Session section with a summary of the
+/// thread's cost (Token usage, `hal.usage`, does): mounted in place of the
+/// Cost row, with props `{"thread": …}`.
+pub const SESSION_POINT: &str = "hal.conversation/session";
 
-/// The Session section: model, session, cost (from Token usage), folder.
+/// The Session section: model, session, cost, folder.
 pub fn session(info: &ThreadInfo) -> El {
     let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
@@ -236,8 +238,14 @@ pub fn session(info: &ThreadInfo) -> El {
                 None => div().text_color("text-faint").child("Not started yet"),
             },
         ))
-        // Cost, what the cache saved and the subagents' share, with a button
-        // to the timeline: Token usage's (`hal.usage`) to work out and draw.
-        .child(mount(Ref::panel(USAGE_SUMMARY), "usage-summary", thread_props(&info.id)).h_auto())
+        // Cost, what the cache saved and the subagents' share: a plugin's
+        // to work out and draw if one extends the point, else the plain cost.
+        .child(match host::extensions(SESSION_POINT).first() {
+            Some(cost) => {
+                mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
+                    .h_auto()
+            }
+            None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+        })
         .child(row("Folder", faint_mono(info.cwd.clone())))
 }

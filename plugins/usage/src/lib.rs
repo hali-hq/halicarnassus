@@ -10,13 +10,16 @@
 //!   pane on the thread. The conversation's drawer mounts it in its Session
 //!   section.
 //!
+//! The conversation mounts the summary only while this plugin extends its
+//! [`SESSION`] point; without it, Session shows its own Cost row.
+//!
 //! The figures come from `host::token_usage` and the transcript (user
 //! messages, `turn-end` costs, `/compact` notes); [`model`] works them out.
 //! They're worked out again only when the thread's transcript grows or a
 //! turn starts or ends, so a streaming thread draws the same nodes, and the
 //! host draws nothing, until a request lands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -40,15 +43,19 @@ const SUMMARY: &str = "summary";
 const PANE_TITLE: &str = "Token usage";
 const LAYOUTS: &str = "hal.layouts";
 const CONVERSATION: &str = "hal.conversation";
+/// The conversation's Session section mounts what extends this point.
+const SESSION: &str = "hal.conversation/session";
 /// Where the units choice is kept (set when tokens).
 const UNITS_KEY: &str = "units-tokens";
 /// How Claude Code frames a subagent's report it hands back as a user message.
 const HANDBACK: &str = "[Subagent hand-back]";
+/// Said wherever the fixture's made-up usage is shown.
+const FAKE_NOTE: &str = "Made-up usage (fixture)";
 /// How wide a squeezed idle gap is (px).
 const GAP_PX: f64 = 28.;
 
 /// Keys taken while a pane has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 14] = [
+const KEYS: [(&str, &str, &[&str]); 20] = [
     ("prev", "Token usage: Previous bar", &["left", "h"]),
     ("next", "Token usage: Next bar", &["right", "l"]),
     ("first", "Token usage: First bar", &["home"]),
@@ -63,7 +70,17 @@ const KEYS: [(&str, &str, &[&str]); 14] = [
     ("units", "Token usage: Show dollars or tokens", &["t"]),
     ("follow", "Token usage: Follow the thread you're in", &["f"]),
     ("this-thread", "Token usage: Stay on this thread", &["p"]),
+    ("prev-marker", "Token usage: Previous marker (message, compaction, model)", &[","]),
+    ("next-marker", "Token usage: Next marker (message, compaction, model)", &["."]),
+    ("menu", "Token usage: Pick the thread", &["m"]),
+    // Only while the thread menu is open (see `MENU_ONLY`).
+    ("menu-up", "Token usage: Previous thread in the menu", &["up", "k"]),
+    ("menu-down", "Token usage: Next thread in the menu", &["down", "j"]),
+    ("close-menu", "Token usage: Close the menu", &["escape"]),
 ];
+/// Keys taken only while a pane's thread menu is open: otherwise the arrows
+/// scroll the pane, as in any view.
+const MENU_ONLY: [&str; 3] = ["menu-up", "menu-down", "close-menu"];
 
 /// A thread's usage, worked out, and what it was worked out from.
 #[derive(Default)]
@@ -76,19 +93,23 @@ struct ThreadData {
     axis: Option<Axis>,
     /// Made-up usage (see [`fixture`]), from this time.
     fixture: Option<u64>,
-    /// Bumped whenever `usage` is worked out again (panes cache their chart by it).
+    /// What's shown is the fixture's.
+    fake: bool,
+    /// Set whenever `usage` is worked out again ([`next_version`]).
     version: u64,
 }
 
 /// What a thread's usage was worked out from, in brief: the transcript's
-/// length and its last item, whether a turn runs, and the token log's
-/// revision (usage lands with no item changing).
+/// length and its last item (and its revision, for in-place updates),
+/// whether a turn runs, the token log's revision (usage lands with no item
+/// changing), and whether the fixture is on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     items: usize,
-    last_item: u64,
+    last_item: (u64, u64),
     running: bool,
     revision: u64,
+    fixture: bool,
 }
 
 /// An item, as far as usage goes.
@@ -113,6 +134,11 @@ struct UsagePlugin {
     focus_next: bool,
     /// What the catalog lists now: (reference, title, detail) each.
     published: Option<Vec<(String, String, String)>>,
+    /// The pane command's key, as shown (none until read; cleared when keys change).
+    open_key: Option<String>,
+    /// Made-up usage for threads the host has none for (`fixture on`): a
+    /// dev switch, kept in memory only, so a reload turns it off.
+    fixture: bool,
 }
 
 impl Plugin for UsagePlugin {
@@ -133,6 +159,14 @@ impl Plugin for UsagePlugin {
 
     fn init(&mut self, _previous: Option<String>) {
         self.tokens = host::kv_get(UNITS_KEY).is_some();
+        host::extend(&[Extension {
+            point: SESSION.into(),
+            panel: SUMMARY.into(),
+            title: PANE_TITLE.into(),
+            icon: "columns".into(),
+            summary: String::new(),
+            order: 0,
+        }]);
         self.publish();
         self.declare(None);
     }
@@ -147,7 +181,7 @@ impl Plugin for UsagePlugin {
             // A dev switch: made-up usage for threads the host has none for.
             ("fixture", [on]) => {
                 let on = on == "on";
-                host::kv_set(fixture::FLAG, on.then_some("on"));
+                self.fixture = on;
                 self.threads.clear();
                 host::request_render();
                 Ok(format!("Fixture {}.", if on { "on" } else { "off" }))
@@ -186,8 +220,12 @@ impl Plugin for UsagePlugin {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ViewsChanged => {
-                let views = host::views();
-                self.panes.retain(|id, _| views.iter().any(|v| v.id == *id));
+                let views: HashSet<u64> = host::views().into_iter().map(|v| v.id).collect();
+                // A closed pane's scene would stay in the host's memory.
+                for id in self.panes.keys().filter(|id| !views.contains(id)) {
+                    host::clear_vector_scene(&pane::scene_name(*id));
+                }
+                self.panes.retain(|id, _| views.contains(id));
                 self.forget_threads();
                 self.publish();
                 self.declare(None);
@@ -197,6 +235,7 @@ impl Plugin for UsagePlugin {
             }
             HostEvent::KeybindingsChanged => {
                 self.keys = None;
+                self.open_key = None;
                 host::request_render();
             }
             _ => {}
@@ -248,11 +287,13 @@ impl UsagePlugin {
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         // `token-usage` copies the whole log: read it only when its
         // revision moved (or the transcript did).
+        let fixture_on = self.fixture;
         let stamp = Stamp {
             items: keys.len(),
-            last_item: keys.last().map_or(0, |k| k.id),
+            last_item: keys.last().map_or((0, 0), |k| (k.id, k.rev)),
             running,
             revision: host::token_usage_revision(thread),
+            fixture: fixture_on,
         };
         let data = self.threads.entry(thread.to_owned()).or_default();
         if data.stamp == Some(stamp) {
@@ -300,10 +341,8 @@ impl UsagePlugin {
             }
         }
         let mut recorded = host::token_usage(thread);
-        if recorded.requests.is_empty()
-            && recorded.turns.is_empty()
-            && host::kv_get(fixture::FLAG).is_some()
-        {
+        data.fake = fixture_on && recorded.requests.is_empty() && recorded.turns.is_empty();
+        if data.fake {
             let t0 = *data
                 .fixture
                 .get_or_insert_with(|| host::now().saturating_sub(3 * 3600).saturating_mul(1000));
@@ -314,7 +353,7 @@ impl UsagePlugin {
         }
         let input = input_from(&recorded, &ends, users);
         data.usage = model::build(&input);
-        data.version += 1;
+        data.version = next_version();
         data.axis = (!data.usage.is_empty()).then(|| Axis::new(&data.usage, GAP_PX));
         data
     }
@@ -353,8 +392,9 @@ impl UsagePlugin {
     /// The summary in the drawer's Session section.
     fn summary(&mut self, thread: &str) -> El {
         let total = host::thread(thread).map_or(0., |t| t.total_cost);
-        let key = command_key("open-pane");
-        let usage = &self.data(thread).usage;
+        let key = self.open_key.get_or_insert_with(|| command_key("open-pane")).clone();
+        let data = self.data(thread);
+        let (usage, fake) = (&data.usage, data.fake);
         let row = |label: &str, value: El| {
             div()
                 .flex_row()
@@ -366,7 +406,8 @@ impl UsagePlugin {
         let mut cost = div().flex_col().gap(2.).child(sel_text(format_cost(total)));
         let mut cache = Vec::new();
         if usage.has_cache {
-            if let Some(saved) = usage.main.saved {
+            // Subagents' included, as in the pane.
+            if let Some(saved) = usage.saved() {
                 cache.push(format!("saved {} by cache", signed_cost(saved)));
             }
             if let Some(rate) = usage.main.tokens.hit_rate() {
@@ -400,6 +441,7 @@ impl UsagePlugin {
             .flex_col()
             .gap(10.)
             .text_xs()
+            .when(fake, |d| d.child(row("", div().text_color("warning").child(FAKE_NOTE))))
             .child(row("Cost", cost))
             .when_some(sub, |d, sub| {
                 d.child(row("Subagents", div().text_color("text-muted").child(sub)))
@@ -504,12 +546,18 @@ impl UsagePlugin {
             .map_or(&[], |(_, k)| k.as_slice())
     }
 
+    /// Read our keys and claim them (the menu's only while a menu is open).
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
+            let menu = self.panes.values().any(|p| p.menu);
             let keys: Vec<_> =
                 KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
             host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+                &keys
+                    .iter()
+                    .filter(|(name, _)| menu || !MENU_ONLY.contains(name))
+                    .flat_map(|(_, k)| k.iter().cloned())
+                    .collect::<Vec<_>>(),
             );
             self.keys = Some(keys);
         }
@@ -544,6 +592,14 @@ impl UsagePlugin {
         host::kv_set(UNITS_KEY, on.then_some("on"));
         host::request_render();
     }
+}
+
+/// A version no thread's data has had: panes cache their chart by it, and
+/// a thread's data can be dropped and worked out afresh (the fixture
+/// switched), so a per-thread count would repeat.
+fn next_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The thread a view shows.
@@ -601,16 +657,18 @@ fn input_from(
             })
             .collect()
     };
+    let by_item: HashMap<u64, &TurnTokens> = recorded.turns.iter().map(|t| (t.item, t)).collect();
+    let end_items: HashSet<u64> = ends.iter().map(|(item, ..)| *item).collect();
     let mut turns: Vec<TurnIn> = ends
         .iter()
-        .map(|&(item, at_ms, cost)| match recorded.turns.iter().find(|t| t.item == item) {
+        .map(|&(item, at_ms, cost)| match by_item.get(&item) {
             Some(turn) => TurnIn { item, at_ms: Some(turn.at_ms), cost, models: models(turn) },
             None => TurnIn { item, at_ms, cost, models: Vec::new() },
         })
         .collect();
     // Recorded turns whose item isn't among the ends (the fixture's).
     for turn in &recorded.turns {
-        if !ends.iter().any(|(item, ..)| *item == turn.item) {
+        if !end_items.contains(&turn.item) {
             turns.push(TurnIn {
                 item: turn.item,
                 at_ms: Some(turn.at_ms),

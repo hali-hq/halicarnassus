@@ -2,15 +2,13 @@
 //! turns of 1–10 requests, a subagent, a two-hour idle gap after which the
 //! cache is written again, a `/compact` and a model switch.
 //!
-//! Only used when the host has nothing for a thread *and* the dev flag is
-//! set (`hal call usage fixture on`, kept in [`FLAG`]); never otherwise.
+//! Only used when the host has nothing for a thread *and* the dev switch is
+//! on (`hal call hal.usage fixture on`, kept in memory, so a reload turns it
+//! off); never otherwise. Panes and the summary say it's made up.
 
 use hal_sdk::{ModelTokens, RequestTokens, ThreadTokenUsage, TurnTokens};
 
 use crate::model::UserIn;
-
-/// The `kv` key that turns the fixture on.
-pub const FLAG: &str = "dev-fixture";
 
 const MIN: u64 = 60_000;
 

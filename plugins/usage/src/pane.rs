@@ -49,6 +49,8 @@ const PAD: f64 = 6.;
 const TICK_PX: f64 = 120.;
 /// How far each zoom step goes.
 const ZOOM: f64 = 1.5;
+/// The closest zoom: px per second of activity.
+const MAX_PPS: f64 = 200.;
 /// Threads listed in the menu.
 const MENU_THREADS: usize = 15;
 /// Colors of the stacked parts: read, written, uncached input, output,
@@ -119,8 +121,12 @@ pub struct PaneView {
     launched: bool,
     /// The thread drawn last: another one starts over.
     thread: Option<String>,
-    /// The header's menu is open.
-    menu: bool,
+    /// The header's menu is open, and the row its highlight is on.
+    pub menu: bool,
+    menu_at: usize,
+    /// The marker picked with the marker keys (an index into the usage's
+    /// markers); picking a bar drops it.
+    marker: Option<usize>,
     /// Pixels per active second; none to fit the whole thread.
     pps: Option<f64>,
     /// How far the window is scrolled (px).
@@ -138,7 +144,21 @@ pub struct PaneView {
 
 /// What a pane's chart depends on: the data's version, dollars or tokens,
 /// width, zoom, scroll, selection and what's expanded.
-type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, u64);
+type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, Option<usize>, u64);
+
+/// The vector scene of pane `view`'s lines.
+pub fn scene_name(view: u64) -> String {
+    format!("lines-{view}")
+}
+
+/// A row of the thread menu.
+struct MenuEntry {
+    label: String,
+    hint: String,
+    to: Source,
+    checked: bool,
+    tip: Option<String>,
+}
 
 impl PaneView {
     fn pps(&self, axis: &Axis) -> f64 {
@@ -158,6 +178,53 @@ impl PaneView {
     /// The bars as shown now.
     fn bars(&self, usage: &Usage) -> Vec<Bar> {
         model::bars(usage, &|t| self.expanded.contains(&t))
+    }
+
+    /// Pick the next (or previous) marker: from the one picked, else from
+    /// the selected bar's time.
+    fn step_marker(&mut self, usage: &Usage, axis: &Axis, bars: &[Bar], forward: bool) {
+        let n = usage.markers.len();
+        if n == 0 {
+            return;
+        }
+        let from = self.marker.or_else(|| {
+            let bar = self.selected.and_then(|s| bars.iter().find(|b| b.id == s))?;
+            let after = usage.markers.partition_point(|m| m.at_ms <= bar.to_ms);
+            Some(if forward { after.saturating_sub(1) } else { after })
+        });
+        self.marker = Some(match (from, forward) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(m), true) => (m + 1).min(n - 1),
+            (Some(m), false) => m.saturating_sub(1),
+        });
+        self.reveal_marker(usage, axis);
+    }
+
+    /// Zoom by `factor`, keeping the selection (else the middle) where it
+    /// is on screen; out no further than fitting, in no closer than [`MAX_PPS`].
+    fn zoom(&mut self, axis: &Axis, bars: &[Bar], factor: f64) {
+        let pps = self.pps(axis);
+        let anchor = self
+            .selected
+            .and_then(|s| bars.iter().find(|b| b.id == s))
+            .map_or_else(|| axis.ms_at(self.offset + self.width / 2. - PAD, pps), |b| b.to_ms);
+        let screen = axis.x(anchor, pps) + PAD - self.offset;
+        let fit = axis.fit(self.width - 2. * PAD);
+        let next = (pps * factor).clamp(fit, MAX_PPS.max(fit));
+        self.pps = if next <= fit * 1.0001 { None } else { Some(next) };
+        self.offset = axis.x(anchor, self.pps(axis)) + PAD - screen;
+        self.clamp(axis);
+    }
+
+    /// Scroll so the picked marker is in view.
+    fn reveal_marker(&mut self, usage: &Usage, axis: &Axis) {
+        let Some(marker) = self.marker.and_then(|m| usage.markers.get(m)) else { return };
+        let x = axis.x(marker.at_ms, self.pps(axis)) + PAD;
+        if x < self.offset + 20. || x > self.offset + self.width - 20. {
+            self.offset = x - self.width / 2.;
+        }
+        self.clamp(axis);
     }
 
     /// Scroll so the selected bar is in view.
@@ -183,6 +250,7 @@ struct Labels {
     fit: String,
     follow: String,
     this_thread: String,
+    menu: String,
     hints: String,
 }
 
@@ -209,7 +277,7 @@ impl UsagePlugin {
             source = Source::Follow;
         }
         pane.source = source.clone();
-        let menu = pane.menu;
+        let menu = pane.menu.then_some(pane.menu_at);
         if std::mem::take(&mut self.focus_next) {
             host::focus_view_itself(view.id);
         }
@@ -255,14 +323,17 @@ impl UsagePlugin {
             fit: key("fit"),
             follow: key("follow"),
             this_thread: key("this-thread"),
+            menu: key("menu"),
             hints: [
                 format!("{}{} bars", key("prev"), key("next")),
+                format!("{}{} markers", key("prev-marker"), key("next-marker")),
                 format!("{} expand", key("expand")),
                 format!("{} go to message", key("goto")),
                 format!("{}{} zoom", key("zoom-in"), key("zoom-out")),
                 format!("{} fit", key("fit")),
                 format!("{} $/tokens", key("units")),
                 format!("{} follow", key("follow")),
+                format!("{} threads", key("menu")),
             ]
             .join("  ·  "),
         }
@@ -273,7 +344,7 @@ impl UsagePlugin {
         view: u64,
         source: &Source,
         thread: Option<&str>,
-        menu: bool,
+        menu: Option<usize>,
         labels: &Labels,
     ) -> El {
         let title = thread
@@ -294,14 +365,15 @@ impl UsagePlugin {
             .text_color("text")
             .hover(|s| s.bg("surface-hover"))
             .on_click(action("menu", ""))
+            .tooltip(format!("Pick the thread ({})", labels.menu))
             .child(icon("columns").size(14.).text_color("accent"))
             .child(div().max_w(280.).min_w_0().truncate().medium().child(title))
             .when(*source == Source::Follow, |d| {
                 d.child(text("following").text_xs().text_color("accent"))
             })
             .child(icon("chevron-down").size(12.).text_color("text-faint"));
-        if menu {
-            picker = picker.child(thread_menu(source, thread, labels));
+        if let Some(at) = menu {
+            picker = picker.child(thread_menu(&menu_entries(source, thread, labels), at));
         }
         let units = |label: &str, on: bool| {
             div()
@@ -377,16 +449,24 @@ impl UsagePlugin {
         pane.width = width.max(100.);
         let usage = &data.usage;
         let mut col = div().flex_col().gap(10.).p(12.).text_xs();
+        if data.fake {
+            col = col.child(div().text_color("warning").child(crate::FAKE_NOTE));
+        }
         col = col.child(totals(usage));
         if let Some(note) = note(usage) {
             col = col.child(div().text_color("text-faint").child(note));
         }
         let Some(axis) = &data.axis else {
-            return col.child(
-                div()
-                    .text_color("text-muted")
-                    .child("Nothing yet: the thread hasn't used any tokens."),
-            );
+            // Nothing to draw: let the host drop the lines' scene.
+            if pane.chart.take().is_some() {
+                host::clear_vector_scene(&scene_name(view.id));
+            }
+            let why = if usage.timeless > 0 {
+                "Its turns are from before the app recorded when they ended: only their cost is known."
+            } else {
+                "Nothing yet: the thread hasn't used any tokens."
+            };
+            return col.child(div().text_color("text-muted").child(why));
         };
         pane.clamp(axis);
         let key: ChartKey = (
@@ -396,12 +476,13 @@ impl UsagePlugin {
             pane.pps.map(f64::to_bits),
             pane.offset.to_bits(),
             pane.selected,
+            pane.marker,
             pane.expanded_rev,
         );
         let chart = match &pane.chart {
             Some((built, chart)) if *built == key => chart.clone(),
             _ => {
-                let chart = chart(usage, axis, pane, self.tokens, &format!("lines-{}", view.id));
+                let chart = chart(usage, axis, pane, self.tokens, &scene_name(view.id));
                 pane.chart = Some((key, chart.clone()));
                 chart
             }
@@ -413,15 +494,19 @@ impl UsagePlugin {
     pub(crate) fn pane_action(&mut self, view: u64, name: &str, arg: &str) {
         match name {
             "focus" => host::focus_view_itself(view),
+            // The menu's keys are taken only while it's open.
             "menu" => {
                 if let Some(pane) = self.panes.get_mut(&view) {
                     pane.menu = !pane.menu;
+                    pane.menu_at = 0;
                 }
+                self.keys = None;
             }
             "close-menu" => {
                 if let Some(pane) = self.panes.get_mut(&view) {
                     pane.menu = false;
                 }
+                self.keys = None;
             }
             "source" => self.switch(view, &Source::parse(arg)),
             // "bar:<turn>|<request or ->": select it; again, expand or collapse it.
@@ -434,6 +519,7 @@ impl UsagePlugin {
                     self.pane_key(view, "expand");
                 } else if let Some(pane) = self.panes.get_mut(&view) {
                     pane.selected = Some(id);
+                    pane.marker = None;
                 }
                 host::focus_view_itself(view);
             }
@@ -452,6 +538,9 @@ impl UsagePlugin {
 
     /// One of `KEYS` in pane `view`.
     pub(crate) fn pane_key(&mut self, view: u64, name: &str) {
+        if self.menu_key(view, name) {
+            return;
+        }
         match name {
             "units" => return self.set_tokens(!self.tokens),
             "follow" => return self.switch(view, &Source::Follow),
@@ -472,6 +561,7 @@ impl UsagePlugin {
         let pick = |pane: &mut PaneView, ix: usize| {
             if let Some(bar) = bars.get(ix) {
                 pane.selected = Some(bar.id);
+                pane.marker = None;
             }
         };
         match name {
@@ -495,7 +585,16 @@ impl UsagePlugin {
                     pane.selected = Some(BarId { turn: sel.turn, request: None });
                 }
             }
+            "prev-marker" | "next-marker" => {
+                pane.step_marker(usage, axis, &bars, name == "next-marker");
+                host::request_render();
+                return;
+            }
             "goto" => {
+                if let Some(item) = pane.marker.and_then(|m| usage.markers.get(m)?.item) {
+                    reveal(&thread, item);
+                    return;
+                }
                 let Some(sel) = pane.selected else { return };
                 let Some(turn) = usage.turns.get(sel.turn) else { return };
                 let item = match sel.request {
@@ -508,20 +607,7 @@ impl UsagePlugin {
                 return;
             }
             "zoom-in" | "zoom-out" => {
-                let pps = pane.pps(axis);
-                let factor = if name == "zoom-in" { ZOOM } else { 1. / ZOOM };
-                // Keep the selection (else the middle) where it is on screen.
-                let anchor =
-                    pane.selected.and_then(|s| bars.iter().find(|b| b.id == s)).map_or_else(
-                        || axis.ms_at(pane.offset + pane.width / 2. - PAD, pps),
-                        |b| b.to_ms,
-                    );
-                let screen = axis.x(anchor, pps) + PAD - pane.offset;
-                let fit = axis.fit(pane.width - 2. * PAD);
-                let next = (pps * factor).max(fit);
-                pane.pps = if next <= fit * 1.0001 { None } else { Some(next) };
-                pane.offset = axis.x(anchor, pane.pps(axis)) + PAD - screen;
-                pane.clamp(axis);
+                pane.zoom(axis, &bars, if name == "zoom-in" { ZOOM } else { 1. / ZOOM });
                 host::request_render();
                 return;
             }
@@ -544,10 +630,48 @@ impl UsagePlugin {
         host::request_render();
     }
 
+    /// The thread menu's keys: open it, move through it, pick, close.
+    /// `false` when the key isn't the menu's (it's closed).
+    fn menu_key(&mut self, view: u64, name: &str) -> bool {
+        let Some(pane) = self.panes.get_mut(&view) else { return false };
+        if name == "menu" {
+            pane.menu = !pane.menu;
+            pane.menu_at = 0;
+            self.keys = None;
+            host::request_render();
+            return true;
+        }
+        if !pane.menu {
+            return false;
+        }
+        let source = pane.source.clone();
+        let thread = source.thread();
+        let entries = menu_entries(&source, thread.as_deref(), &self.labels());
+        let Some(pane) = self.panes.get_mut(&view) else { return false };
+        match name {
+            "menu-down" | "next" => {
+                pane.menu_at = (pane.menu_at + 1).min(entries.len().saturating_sub(1))
+            }
+            "menu-up" | "prev" => pane.menu_at = pane.menu_at.saturating_sub(1),
+            "expand" => {
+                if let Some(entry) = entries.get(pane.menu_at) {
+                    let to = entry.to.clone();
+                    self.switch(view, &to);
+                }
+            }
+            "close-menu" => pane.menu = false,
+            _ => return false,
+        }
+        self.keys = None;
+        host::request_render();
+        true
+    }
+
     /// Have pane `view` show `to` instead.
     fn switch(&mut self, view: u64, to: &Source) {
         let Some(pane) = self.panes.get_mut(&view) else { return };
         pane.menu = false;
+        self.keys = None;
         let to = to.reference();
         if pane.reference != to {
             host::call_plugin(LAYOUTS, "show-instead", &[pane.reference.clone(), to]);
@@ -582,7 +706,47 @@ fn visible_item(thread: &str, item: u64) -> u64 {
         .unwrap_or(item)
 }
 
-fn thread_menu(source: &Source, thread: Option<&str>, labels: &Labels) -> El {
+/// The thread menu's rows: follow, stay (while following), recent threads.
+fn menu_entries(source: &Source, thread: Option<&str>, labels: &Labels) -> Vec<MenuEntry> {
+    let mut out = vec![MenuEntry {
+        label: "Follow the thread you're in".into(),
+        hint: labels.follow.clone(),
+        to: Source::Follow,
+        checked: *source == Source::Follow,
+        tip: None,
+    }];
+    if let Some(thread) = thread.filter(|_| *source == Source::Follow) {
+        out.push(MenuEntry {
+            label: "Stay on this thread".into(),
+            hint: labels.this_thread.clone(),
+            to: Source::Thread(thread.to_owned()),
+            checked: false,
+            tip: None,
+        });
+    }
+    let mut threads = host::threads();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let now = host::now();
+    out.extend(threads.into_iter().take(MENU_THREADS).map(|t| {
+        let to = Source::Thread(t.id);
+        MenuEntry {
+            label: t.title.filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into()),
+            hint: util::short_age(now.saturating_sub(t.updated_at)),
+            checked: *source == to,
+            to,
+            tip: Some(t.cwd),
+        }
+    }));
+    out
+}
+
+/// The menu, its row `at` highlighted.
+fn thread_menu(entries: &[MenuEntry], at: usize) -> El {
+    let rows = entries.iter().enumerate().map(|(i, e)| {
+        menu_item(&e.label, &e.hint, e.checked, action("source", e.to.id()))
+            .when(i == at, |d| d.bg("surface-hover"))
+            .when_some(e.tip.clone(), El::tooltip)
+    });
     let mut menu = overlay(OverlayAnchor::BelowLeft)
         .on_click_outside(action("close-menu", ""))
         .mt(4.)
@@ -596,40 +760,17 @@ fn thread_menu(source: &Source, thread: Option<&str>, labels: &Labels) -> El {
         .border_color("border-strong")
         .shadow()
         .flex_col()
-        .text_sm()
-        .child(menu_item(
-            "Follow the thread you're in",
-            &labels.follow,
-            *source == Source::Follow,
-            action("source", FOLLOW),
-        ));
-    if let Some(thread) = thread.filter(|_| *source == Source::Follow) {
-        menu = menu.child(menu_item(
-            "Stay on this thread",
-            &labels.this_thread,
-            false,
-            action("source", thread),
-        ));
+        .text_sm();
+    let mut rows = rows.collect::<Vec<_>>().into_iter();
+    // Follow (and stay), then a heading, then the threads.
+    let fixed = entries.iter().take_while(|e| e.tip.is_none()).count();
+    for row in rows.by_ref().take(fixed) {
+        menu = menu.child(row);
     }
-    let mut threads = host::threads();
-    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    menu = menu.child(
+    menu.child(
         div().px(8.).pt(8.).pb(3.).text_xs().medium().text_color("text-faint").child("Threads"),
-    );
-    for t in threads.into_iter().take(MENU_THREADS) {
-        let title = t.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
-        let to = Source::Thread(t.id.clone());
-        menu = menu.child(
-            menu_item(
-                &title,
-                &util::short_age(host::now().saturating_sub(t.updated_at)),
-                *source == to,
-                action("source", &t.id),
-            )
-            .tooltip(t.cwd),
-        );
-    }
-    menu
+    )
+    .children(rows)
 }
 
 /// A menu row: its label, a faint hint on the right, and a tick when it's
@@ -729,15 +870,18 @@ fn note(usage: &Usage) -> Option<String> {
     if usage.is_empty() && usage.timeless == 0 {
         return None;
     }
+    // Before the app recorded usage (24 Nov), or a provider that doesn't
+    // report it (Codex).
     if usage.none_recorded() {
         return Some(
-            "No usage recorded before 24 Nov: the bars show each turn's cost from the transcript."
+            "No usage recorded (turns from before 24 Nov, or a provider that doesn't report \
+             it): the bars show each turn's cost from the transcript."
                 .into(),
         );
     }
     (usage.unrecorded > 0).then(|| {
         format!(
-            "{} earlier turn{} from before 24 Nov {} only a cost.",
+            "{} turn{} {} only a cost (from before 24 Nov, or no usage reported).",
             usage.unrecorded,
             if usage.unrecorded == 1 { "" } else { "s" },
             if usage.unrecorded == 1 { "has" } else { "have" }
@@ -896,9 +1040,10 @@ impl Window<'_> {
     fn markers(&self) -> impl Iterator<Item = El> + '_ {
         // One marker per few px: zoomed out, the rest would draw on top.
         let mut last_x = f64::NEG_INFINITY;
-        self.usage.markers.iter().filter_map(move |marker| {
+        self.usage.markers.iter().enumerate().filter_map(move |(i, marker)| {
             let x = self.sx(marker.at_ms);
-            if !self.visible(x - 6., x + 6.) || x - last_x < 4. {
+            let picked = self.pane.marker == Some(i);
+            if !self.visible(x - 6., x + 6.) || (x - last_x < 4. && !picked) {
                 return None;
             }
             last_x = x;
@@ -919,6 +1064,8 @@ impl Window<'_> {
                 }
             };
             let m = place(x - 6., 2., 12., 14.)
+                .rounded(3.)
+                .when(picked, |d| d.bg(faded("accent", 0.3)))
                 .tooltip(tip)
                 .child(icon(name).size(12.).text_color(color));
             Some(match marker.item {
@@ -1128,7 +1275,7 @@ fn lines(
         .collect();
     let mut shapes = Vec::new();
     for (points, color) in
-        [(clip(&ctx, width as f32), "info"), (clip(&cum, width as f32), "accent")]
+        [(thin(clip(&ctx, width as f32)), "info"), (thin(clip(&cum, width as f32)), "accent")]
     {
         if points.len() > 1 {
             shapes.push(VectorPath::polyline(points).stroke(color, 1.5).into());
@@ -1143,6 +1290,20 @@ fn lines(
         if sum > 0. { format!("cost so far, {}", format_cost(sum)) } else { String::new() },
     );
     (shapes, legend)
+}
+
+/// One point per pixel column (the last in it), and always the first: a
+/// long thread zoomed out has many requests to a column.
+fn thin(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(points.len().min(4096));
+    for p in points {
+        let n = out.len();
+        match out.last_mut() {
+            Some(last) if n > 1 && last.0.floor() == p.0.floor() => *last = p,
+            _ => out.push(p),
+        }
+    }
+    out
 }
 
 /// The points in the window, plus one either side so the line reaches the edges.
@@ -1199,6 +1360,25 @@ fn details(usage: &Usage, pane: &PaneView, labels: &Labels) -> El {
                 .child(PART_NAMES[i])
         }),
     );
+    if let Some(marker) = pane.marker.and_then(|m| usage.markers.get(m)) {
+        let offset = host::utc_offset();
+        let what = match &marker.kind {
+            MarkerKind::User(text) => {
+                format!("Message: {}", text.lines().next().unwrap_or_default())
+            }
+            MarkerKind::Compaction { before: Some(b), after: Some(a) } => {
+                format!("Compacted: {} → {}", format_tokens(*b), format_tokens(*a))
+            }
+            MarkerKind::Compaction { .. } => "Compacted".into(),
+            MarkerKind::ModelSwitch { from, to } => format!("Model: {from} → {to}"),
+        };
+        return div()
+            .flex_col()
+            .gap(6.)
+            .child(legend)
+            .child(sel_text(format!("{} · {what}", clock(marker.at_ms, offset))).truncate())
+            .child(div().text_color("text-faint").child(format!("{} go to it", labels.goto)));
+    }
     let Some(sel) = pane.selected else {
         return div().flex_col().gap(6.).child(legend).child(
             div().text_color("text-faint").child("Pick a bar (click, or ← →) to see what it used."),
