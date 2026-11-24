@@ -764,7 +764,7 @@ impl PluginView {
                 };
             }
             t::NodeKind::Spinner => {
-                el = el.child(spinner(("spin", ix)));
+                el = el.child(spinner());
             }
             t::NodeKind::TextInput(spec) => {
                 let input = inputs::get_or_create(&self.plugin, spec, self.drawn(), cx);
