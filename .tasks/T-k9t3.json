@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795544928,
+  "description": "Since T-9iyr, a plugin's views render only when something it declared changes. Settings › Plugins shows when each plugin was built (\"built 5 min ago\", plugins/plugin-manager/src/lib.rs around line 826), and nothing makes it render as time passes, so the ages freeze while the window is open. Fix: a slow timer while the Plugins tab renders (a minute, or 10 s while an age is under a minute), with a unique token, as the sidebar's ages timer does.",
+  "id": "T-k9t3",
+  "labels": [
+    "bug",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Plugin manager: \"built N ago\" goes stale",
+  "updated": 1795544928
+}

@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795544921,
+  "description": "Follow-up to T-9iyr. Interests are declared per plugin, so when one thread streams, every view of a plugin that listed that thread's items renders again: with three conversation panes and one thread streaming, all three conversation views (and their headers) call `render` every frame, plus each Changes and Agents summary in the drawers. Measured on 2026-11-24 with two threads streaming: after T-9iyr, conversation, changes and agents were the only plugins still rendering (about 3,000 render calls in 10 s, ~2.3% of the main thread).\n\nIdea: let a declaration (or part of it) apply to one view, e.g. `subscribe` called during a view's `render` scopes its thread interests to that view, or an `interest` record gains an optional view id. The host already knows each view (`PluginView`), so `interests::changed_since` could take the view. Needs a design pass: how a plugin-wide declaration and per-view ones combine, and how the debug read check works per view.",
+  "id": "T-ss6o",
+  "labels": [
+    "performance",
+    "host"
+  ],
+  "priority": 4,
+  "size": "l",
+  "status": "backlog",
+  "title": "Interests per view: a streaming thread redraws only its own panes",
+  "updated": 1795544921
+}

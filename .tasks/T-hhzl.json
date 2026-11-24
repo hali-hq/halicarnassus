@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795544923,
+  "description": "Follow-up to T-9iyr (review note). The composer's `subscribe` (plugins/composer/src/lib.rs) calls `host::views()` on every render, `pane_of` calls it again, and it calls `host::thread(t)` for every composer on screen to decide which threads' items it needs: O(n²) `ThreadInfo`s per render with n composers. It renders on every `threads` change and its 1 s tick while a thread runs. Conversation and agents were changed to keep their on-screen threads in plugin state, refreshed on `ViewsChanged` / `ActiveThreadChanged`; do the same here, and call `host::thread` only for the rendering view's thread.",
+  "id": "T-hhzl",
+  "labels": [
+    "performance",
+    "composer"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Composer reads views() and every shown thread on each render",
+  "updated": 1795544923
+}

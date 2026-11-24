@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795544926,
+  "description": "Since T-9iyr, a plugin's views render only when something it declared changes, not on every change anywhere. The mini-agent's days section (plugins/mini-agent/src/lib.rs, around `render_days`) labels the current day \"Today\", and nothing makes it render at midnight, so after midnight yesterday's conversation keeps saying \"Today\" until something else changes. Fix: arm a timer for the next local midnight (`host::utc_offset`) while the section renders, with a unique token (`timer_token`), as the sidebar's ages timer does.",
+  "id": "T-p4ge",
+  "labels": [
+    "bug",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Mini-agent: \"Today\" doesn't roll over at midnight",
+  "updated": 1795544926
+}
