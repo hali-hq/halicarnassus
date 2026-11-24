@@ -42,6 +42,8 @@ const LAYOUTS: &str = "hal.layouts";
 const CONVERSATION: &str = "hal.conversation";
 /// Where the units choice is kept (set when tokens).
 const UNITS_KEY: &str = "units-tokens";
+/// How Claude Code frames a subagent's report it hands back as a user message.
+const HANDBACK: &str = "[Subagent hand-back]";
 /// How wide a squeezed idle gap is (px).
 const GAP_PX: f64 = 28.;
 
@@ -66,14 +68,27 @@ const KEYS: [(&str, &str, &[&str]); 14] = [
 /// A thread's usage, worked out, and what it was worked out from.
 #[derive(Default)]
 struct ThreadData {
-    /// (items, last item, running): when this changes, work it out again.
-    stamp: Option<(usize, u64, bool)>,
+    /// When this changes, work it out again.
+    stamp: Option<Stamp>,
     /// What the transcript's items are, read once each.
     seen: HashMap<u64, Seen>,
     usage: Usage,
     axis: Option<Axis>,
     /// Made-up usage (see [`fixture`]), from this time.
     fixture: Option<u64>,
+}
+
+/// What a thread's usage was worked out from, in brief: the transcript's
+/// length and its last item, whether a turn runs, and what was recorded
+/// (counts, and the last request's tokens, which can grow after it lands).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    items: usize,
+    last_item: u64,
+    running: bool,
+    requests: usize,
+    turns: usize,
+    last_request: Option<(u64, u64, u64, u64, u64)>,
 }
 
 /// An item, as far as usage goes.
@@ -229,7 +244,20 @@ impl UsagePlugin {
     fn data(&mut self, thread: &str) -> &ThreadData {
         let keys = host::thread_items(thread);
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let stamp = (keys.len(), keys.last().map_or(0, |k| k.id), running);
+        // Usage changes with no item changing (a request's tokens land
+        // after its item), so what was recorded is part of the stamp.
+        let recorded = host::token_usage(thread);
+        let last = recorded.requests.last().map(|r| {
+            (r.at_ms, r.input, r.output, r.cache_read, r.cache_written_5m + r.cache_written_1h)
+        });
+        let stamp = Stamp {
+            items: keys.len(),
+            last_item: keys.last().map_or(0, |k| k.id),
+            running,
+            requests: recorded.requests.len(),
+            turns: recorded.turns.len(),
+            last_request: last,
+        };
         let data = self.threads.entry(thread.to_owned()).or_default();
         if data.stamp == Some(stamp) {
             return data;
@@ -240,6 +268,8 @@ impl UsagePlugin {
                 continue;
             }
             let seen = match host::thread_item(thread, key.id) {
+                // A subagent's report handed back to Claude isn't the user's.
+                Some(Item::User((text, _))) if text.starts_with(HANDBACK) => Seen::Other,
                 Some(Item::User((text, _))) => match host::item_time(thread, key.id) {
                     Some(at) => {
                         Seen::User(UserIn { item: key.id, at_ms: at * 1000, text, compact: None })
@@ -268,7 +298,7 @@ impl UsagePlugin {
                 _ => {}
             }
         }
-        let mut recorded = host::token_usage(thread);
+        let mut recorded = recorded;
         if recorded.requests.is_empty()
             && recorded.turns.is_empty()
             && host::kv_get(fixture::FLAG).is_some()

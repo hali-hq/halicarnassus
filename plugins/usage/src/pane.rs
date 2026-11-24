@@ -534,11 +534,27 @@ impl UsagePlugin {
 
 /// Scroll the conversation to an item, showing the thread if it isn't.
 fn reveal(thread: &str, item: u64) {
+    let item = visible_item(thread, item);
     let reference = Ref::thread(thread).as_string();
     if !shown(&reference) {
         host::open(&reference, Placement::Auto);
     }
     host::call_plugin(crate::CONVERSATION, "reveal", &[thread.to_owned(), item.to_string()]);
+}
+
+/// The item to show for `item`: a request's first item can be empty
+/// (redacted) thinking, which the transcript doesn't show, so the next one.
+fn visible_item(thread: &str, item: u64) -> u64 {
+    let empty = |id: u64| matches!(host::thread_item(thread, id), Some(Item::Thinking((text, ..))) if text.trim().is_empty());
+    if !empty(item) {
+        return item;
+    }
+    host::thread_items(thread)
+        .into_iter()
+        .map(|k| k.id)
+        .skip_while(|id| *id != item)
+        .find(|id| !empty(*id))
+        .unwrap_or(item)
 }
 
 fn thread_menu(source: &Source, thread: Option<&str>, labels: &Labels) -> El {
