@@ -12,8 +12,13 @@
 //! and shows the thread's diff view (Files' Show diff does).
 //!
 //! The list can be grouped by folder (`g`, or the tick under it): a heading
-//! per folder, its files by name under it. Keys and the diff view's
-//! previous/next follow the order shown. The choice is saved for every thread.
+//! per folder, its files by name under it. Grouped, it can show a tree instead
+//! (`shift-g`, or the "Tree" tick beside): folders in folders, as a file
+//! explorer shows them (see [`rows`]). A click, or `←`/`→`, folds and unfolds
+//! a folder, and the arrows walk its rows. Keys and the diff view's
+//! previous/next follow the order shown, unfolding the file's folders. The
+//! choices are saved for every thread; what's folded lasts as long as the
+//! plugin runs.
 //!
 //! The Changes pane ([`pane`], `hal.changes.pane:…`) shows the same out of
 //! the conversation: a checkout's changes, the list on one side and the
@@ -34,9 +39,11 @@ use hal_sdk::{
 
 mod git;
 mod pane;
+mod rows;
 
 use git::{DiffLine, LineKind, Mode, Scan};
 use pane::{PaneView, Source};
+use rows::{Layout, Row};
 
 const ID: &str = "hal.changes";
 /// Where the conversation mounts its drawer's sections.
@@ -64,10 +71,14 @@ const STALE_SECS: u64 = 10;
 const MAX_DIFF_LINES: usize = 20_000;
 /// Where the group-by-folder choice is kept (set when on).
 const GROUPED_KEY: &str = "group-by-folder";
+/// Where the tree choice is kept (set when on); grouped only.
+const TREE_KEY: &str = "tree-view";
+/// How far the tree's rows step in per folder (a chevron and its gap).
+const INDENT: f32 = 16.;
 
 /// Keys taken while one of the views has the keyboard: (name, title, defaults).
-/// The last four only do something in the pane.
-const KEYS: [(&str, &str, &[&str]); 12] = [
+/// Folding only does something in the tree; the last four only in the pane.
+const KEYS: [(&str, &str, &[&str]); 15] = [
     ("next", "Changes: Next file", &["down", "j"]),
     ("prev", "Changes: Previous file", &["up", "k"]),
     ("open", "Changes: Show the file's diff", &["enter"]),
@@ -76,6 +87,9 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
     ("open-file", "Changes: Open the file", &["o"]),
     ("refresh", "Changes: Ask git again", &["r"]),
     ("group", "Changes: Group by folder", &["g"]),
+    ("tree", "Changes: Show folders as a tree", &["shift-g"]),
+    ("fold", "Changes: Fold the folder, or go to the one it's in", &["left", "h"]),
+    ("unfold", "Changes: Unfold the folder, or go into it", &["right", "l"]),
     ("follow", "Changes pane: Follow the workspace you're in", &["f"]),
     ("this-thread", "Changes pane: Show the thread you're in", &["t"]),
     ("next-worktree", "Changes pane: Show the next worktree", &["w"]),
@@ -104,6 +118,10 @@ struct Subject {
     read: HashSet<u64>,
     /// The file picked (in the section, or the pane), whose diff is shown.
     selected: Option<String>,
+    /// The tree's folders folded (paths from the top).
+    collapsed: HashSet<String>,
+    /// The tree folder the highlight is on, rather than the picked file.
+    cursor: Option<String>,
 }
 
 /// Whether a view is (or stands in for) the Changes pane. The drawer's
@@ -153,6 +171,8 @@ struct Changes {
     published: Option<Vec<(String, String, Option<String>)>>,
     /// The list is grouped by folder.
     grouped: bool,
+    /// Grouped, it's a tree.
+    tree: bool,
     /// The panes on screen, by view id.
     panes: HashMap<u64, PaneView>,
     /// Shares of the pane's list and diff.
@@ -196,6 +216,7 @@ impl Plugin for Changes {
             }
         }
         self.grouped = host::kv_get(GROUPED_KEY).is_some();
+        self.tree = host::kv_get(TREE_KEY).is_some();
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: SECTION.into(),
@@ -648,14 +669,29 @@ impl Changes {
         }
     }
 
-    /// The files' indices in the order the list shows them.
-    fn order(&self, thread: &str) -> Vec<usize> {
-        let files = self.files(thread);
-        let mut order: Vec<usize> = (0..files.len()).collect();
-        if self.grouped {
-            order.sort_by_key(|&ix| split_path(&files[ix].path));
+    /// How the list is laid out now.
+    fn layout(&self) -> Layout {
+        match (self.grouped, self.tree) {
+            (false, _) => Layout::Flat,
+            (true, false) => Layout::Grouped,
+            (true, true) => Layout::Tree,
         }
-        order
+    }
+
+    fn paths(&self, subject: &str) -> Vec<&str> {
+        self.files(subject).iter().map(|f| f.path.as_str()).collect()
+    }
+
+    /// The list's rows, as shown (folded folders without what's in them).
+    fn rows(&self, subject: &str) -> Vec<Row> {
+        let none = HashSet::new();
+        let collapsed = self.subjects.get(subject).map_or(&none, |s| &s.collapsed);
+        rows::rows(&self.paths(subject), self.layout(), collapsed)
+    }
+
+    /// The files' indices in the order the list shows them (folded or not).
+    fn order(&self, thread: &str) -> Vec<usize> {
+        rows::order(&self.paths(thread), self.layout())
     }
 
     /// The picked file, if it's still among the changes, else the first shown.
@@ -667,32 +703,35 @@ impl Changes {
             .or_else(|| self.order(thread).first().copied())
     }
 
-    /// The file `step` places from the picked one in the list's order, and
-    /// the row that shows it in the list (folder headings count).
-    fn neighbour(&self, thread: &str, step: isize) -> Option<(usize, u32)> {
+    /// The row of `rows` the highlight is on: the tree folder it was moved
+    /// to, else the picked file's, else (folded away) the folder it's in.
+    fn at(&self, subject: &str, rows: &[Row]) -> Option<usize> {
+        let cursor = self.subjects.get(subject).and_then(|s| s.cursor.as_deref());
+        if let Some(folder) = cursor.filter(|_| self.layout() == Layout::Tree)
+            && let Some(at) = rows.iter().position(|r| r.folder() == Some(folder))
+        {
+            return Some(at);
+        }
+        let ix = self.selected(subject)?;
+        rows.iter().position(|r| matches!(r, Row::File { ix: i, .. } if *i == ix)).or_else(|| {
+            let path = &self.files(subject)[ix].path;
+            rows.iter().rposition(|r| r.folder().is_some_and(|f| rows::holds(f, path)))
+        })
+    }
+
+    /// The file `step` places from the picked one in the list's order.
+    fn neighbour(&self, thread: &str, step: isize) -> Option<usize> {
         let here = self.selected(thread)?;
         let order = self.order(thread);
         let at = order.iter().position(|&ix| ix == here)?;
         let next = at.checked_add_signed(step).filter(|at| *at < order.len())?;
-        Some((order[next], self.row_of(thread, &order, next)))
-    }
-
-    /// The list's row showing the `at`-th file shown: after, when grouped,
-    /// the headings of its folder and those above.
-    fn row_of(&self, thread: &str, order: &[usize], at: usize) -> u32 {
-        let files = self.files(thread);
-        let headings = if self.grouped {
-            let dir = |i: usize| split_path(&files[order[i]].path).0;
-            1 + (1..=at).filter(|&i| dir(i) != dir(i - 1)).count()
-        } else {
-            0
-        };
-        u32::try_from(headings + at).unwrap_or(u32::MAX)
+        Some(order[next])
     }
 
     /// Scroll the list of the view in use to `row` of its files (the
     /// section's has a summary line above them; each pane has a list of its own).
-    fn reveal(&self, row: u32) {
+    fn reveal(&self, row: usize) {
+        let row = u32::try_from(row).unwrap_or(u32::MAX);
         match &self.view {
             Some((view, surface, _)) if surface == PANE => {
                 host::scroll_to_child(&pane::rows_id(*view), row);
@@ -701,23 +740,136 @@ impl Changes {
         }
     }
 
-    fn set_grouped(&mut self, on: bool) {
-        self.grouped = on;
-        host::kv_set(GROUPED_KEY, on.then_some("on"));
-        if let Some((_, _, thread)) = &self.view
-            && let Some((_, row)) = self.neighbour(thread, 0)
+    /// Scroll the view in use to its highlighted row.
+    fn reveal_highlight(&self) {
+        if let Some((_, _, subject)) = &self.view
+            && let Some(row) = self.at(subject, &self.rows(subject))
         {
             self.reveal(row);
         }
+    }
+
+    fn set_grouped(&mut self, on: bool) {
+        self.grouped = on;
+        host::kv_set(GROUPED_KEY, on.then_some("on"));
+        self.reveal_highlight();
         host::request_render();
     }
 
+    /// Show the tree (grouping too, if it's off), or headings again.
+    fn set_tree(&mut self, on: bool) {
+        self.tree = on;
+        host::kv_set(TREE_KEY, on.then_some("on"));
+        if on && !self.grouped {
+            self.grouped = true;
+            host::kv_set(GROUPED_KEY, Some("on"));
+        }
+        self.reveal_highlight();
+        host::request_render();
+    }
+
+    /// Fold or unfold (`open`; `None` toggles) a tree folder of `subject`,
+    /// and put the highlight on it.
+    fn fold(&mut self, subject: &str, folder: &str, open: Option<bool>) {
+        let Some(state) = self.subjects.get_mut(subject) else { return };
+        let open = open.unwrap_or_else(|| state.collapsed.contains(folder));
+        if open {
+            state.collapsed.remove(folder);
+        } else {
+            state.collapsed.insert(folder.to_owned());
+        }
+        state.cursor = Some(folder.to_owned());
+        self.reveal_highlight();
+        host::request_render();
+    }
+
+    /// Enter on a tree folder folds or unfolds it; `false` when the
+    /// highlight isn't on one.
+    fn toggle_highlighted(&mut self, subject: &str) -> bool {
+        let rows = self.rows(subject);
+        let Some(folder) = self.at(subject, &rows).and_then(|at| rows[at].folder()) else {
+            return false;
+        };
+        self.fold(subject, folder, None);
+        true
+    }
+
+    /// Move the highlight `step` rows (headings don't count; tree folders
+    /// do). A file it lands on is picked, its diff loaded if `load`.
+    fn walk(&mut self, subject: &str, step: isize, load: bool) {
+        let rows = self.rows(subject);
+        let mut next = match self.at(subject, &rows) {
+            Some(at) => at.checked_add_signed(step),
+            None => Some(0),
+        };
+        while let Some(n) = next
+            && let Some(Row::Heading { .. }) = rows.get(n)
+        {
+            next = n.checked_add_signed(step.signum());
+        }
+        let Some(n) = next.filter(|n| *n < rows.len()) else { return };
+        self.highlight(subject, &rows[n], load);
+        self.reveal(n);
+    }
+
+    /// Put the highlight on `row`: pick a file (loading its diff if `load`),
+    /// or move to a tree folder.
+    fn highlight(&mut self, subject: &str, row: &Row, load: bool) {
+        match row {
+            Row::File { ix, .. } if load => {
+                self.select(subject, *ix);
+                self.publish();
+            }
+            Row::File { ix, .. } => {
+                let path = self.files(subject)[*ix].path.clone();
+                if let Some(state) = self.subjects.get_mut(subject) {
+                    state.selected = Some(path);
+                    state.cursor = None;
+                }
+            }
+            Row::Folder(folder) => {
+                if let Some(state) = self.subjects.get_mut(subject) {
+                    state.cursor = Some(folder.path.clone());
+                }
+            }
+            Row::Heading { .. } => {}
+        }
+    }
+
+    /// `←` (`open` false) and `→` in the tree: fold the folder, or go to the
+    /// one it's in; unfold it, or go to what's first in it.
+    fn fold_key(&mut self, subject: &str, open: bool, load: bool) {
+        if self.layout() != Layout::Tree {
+            return;
+        }
+        let rows = self.rows(subject);
+        let Some(at) = self.at(subject, &rows) else { return };
+        match (&rows[at], open) {
+            (Row::Folder(folder), _) if folder.open != open => {
+                self.fold(subject, &folder.path, Some(open));
+            }
+            (Row::Folder(_), true) => self.walk(subject, 1, load),
+            (row, false) => {
+                let depth = row.depth();
+                let parent =
+                    rows[..at].iter().rposition(|r| r.folder().is_some() && r.depth() + 1 == depth);
+                if let Some(parent) = parent {
+                    self.highlight(subject, &rows[parent], load);
+                    self.reveal(parent);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Pick a file, and load its diff now if it isn't (a click or a key,
-    /// not `render`).
+    /// not `render`), unfolding the tree's folders it's in.
     fn select(&mut self, thread: &str, ix: usize) {
         let Some(path) = self.files(thread).get(ix).map(|f| f.path.clone()) else { return };
         if let Some(state) = self.subjects.get_mut(thread) {
             state.selected = Some(path.clone());
+            state.cursor = None;
+            state.collapsed.retain(|folder| !rows::holds(folder, &path));
         }
         let key = (thread.to_owned(), path.clone());
         let loading =
@@ -820,14 +972,23 @@ impl Changes {
                 host::open(&Source::Thread(arg.to_owned()).reference(), Placement::Beside);
             }
             "group" => self.set_grouped(!self.grouped),
+            "tree" => self.set_tree(!self.tree),
+            // "fold:<subject>\n<folder>": a click on a tree folder.
+            "fold" => {
+                if let Some((subject, folder)) = arg.split_once('\n') {
+                    self.fold(subject, folder, None);
+                }
+            }
             _ => {}
         }
     }
 
+    /// The diff of the file `step` places from the picked one (folders
+    /// it's in unfold).
     fn step(&mut self, subject: &str, step: isize) {
-        if let Some((next, row)) = self.neighbour(subject, step) {
+        if let Some(next) = self.neighbour(subject, step) {
             self.select(subject, next);
-            self.reveal(row);
+            self.reveal_highlight();
             self.publish();
         }
     }
@@ -844,6 +1005,13 @@ impl Changes {
             let path = format!("{}/{}", scan.top, file.path);
             host::open(&Ref::file(path).as_string(), Placement::Beside);
         }
+    }
+
+    /// "←→ fold", for the hint lines while the list is a tree.
+    fn fold_hint(&self) -> Option<String> {
+        (self.layout() == Layout::Tree).then(|| {
+            format!("{}{} fold", key_label(self.keys_of("fold")), key_label(self.keys_of("unfold")))
+        })
     }
 
     fn keys_of(&self, name: &str) -> &[String] {
@@ -882,23 +1050,21 @@ impl Changes {
             ("refresh", _) => self.action(None, &format!("refresh:{subject}")),
             ("next-file", _) | ("next", DIFF) => self.step(&subject, 1),
             ("prev-file", _) | ("prev", DIFF) => self.step(&subject, -1),
-            ("next", _) => self.move_selection(&subject, 1),
-            ("prev", _) => self.move_selection(&subject, -1),
+            ("next", _) => self.walk(&subject, 1, false),
+            ("prev", _) => self.walk(&subject, -1, false),
+            ("open", SECTION) => {
+                if !self.toggle_highlighted(&subject) {
+                    self.open(&subject);
+                }
+            }
             ("open", _) => self.open(&subject),
             ("open-file", _) => self.open_file(&subject),
             ("group", _) => self.set_grouped(!self.grouped),
+            ("tree", _) => self.set_tree(!self.tree),
+            ("fold", SECTION) => self.fold_key(&subject, false, false),
+            ("unfold", SECTION) => self.fold_key(&subject, true, false),
             _ => {}
         }
-    }
-
-    /// The section's highlight, without loading a diff.
-    fn move_selection(&mut self, thread: &str, step: isize) {
-        let Some((next, row)) = self.neighbour(thread, step) else { return };
-        let path = self.files(thread)[next].path.clone();
-        if let Some(state) = self.subjects.get_mut(thread) {
-            state.selected = Some(path);
-        }
-        self.reveal(row);
     }
 }
 
@@ -935,33 +1101,32 @@ impl Changes {
     }
 
     /// The changed files' rows in the order shown, under folder headings
-    /// when grouped; a click on file `ix` does `click(ix)`.
+    /// or in a tree when grouped; a click on file `ix` does `click(ix)`.
     fn file_rows(&self, subject: &str, scan: &Scan, click: impl Fn(usize) -> String) -> Vec<El> {
-        let selected = self.selected(subject);
-        let mut per_folder: HashMap<&str, usize> = HashMap::new();
-        if self.grouped {
-            for f in &scan.files {
-                *per_folder.entry(split_path(&f.path).0).or_default() += 1;
-            }
-        }
-        let mut rows = Vec::new();
-        let mut folder = None;
-        for ix in self.order(subject) {
-            let file = &scan.files[ix];
-            if self.grouped {
-                let dir = split_path(&file.path).0;
-                if folder != Some(dir) {
-                    folder = Some(dir);
-                    let n = per_folder.get(dir).copied().unwrap_or_default();
-                    rows.push(folder_row(
-                        if dir.is_empty() { file_name(&scan.top) } else { dir },
-                        n,
-                    ));
+        let layout = self.layout();
+        let rows = self.rows(subject);
+        let at = self.at(subject, &rows);
+        let rows = rows.into_iter().enumerate().map(|(i, row)| {
+            let on = Some(i) == at;
+            match row {
+                Row::Heading { dir, files } => {
+                    folder_row(if dir.is_empty() { file_name(&scan.top) } else { &dir }, files)
+                }
+                Row::Folder(folder) => {
+                    let click = action("fold", format!("{subject}\n{}", folder.path));
+                    tree_folder_row(click, &folder, on)
+                }
+                Row::File { ix, depth } => {
+                    let indent = match layout {
+                        Layout::Flat => None,
+                        Layout::Grouped => Some(12.),
+                        Layout::Tree => Some(indent(depth + 1)),
+                    };
+                    file_row(click(ix), &scan.files[ix], on, indent)
                 }
             }
-            rows.push(file_row(click(ix), file, Some(ix) == selected, self.grouped));
-        }
-        rows
+        });
+        rows.collect()
     }
 
     fn section(&mut self, view: &ViewInfo, thread: &str) -> El {
@@ -1019,7 +1184,18 @@ impl Changes {
                 rows
             }
         };
-        let hints = [
+        div()
+            .size_full()
+            .flex_col()
+            .on_click(action("focus", view.id))
+            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().pb(6.).children(rows))
+            .child(self.section_footer(thread, running))
+    }
+
+    /// The section's keys, a spinner while git runs, and its ticks and buttons.
+    fn section_footer(&self, thread: &str, running: bool) -> El {
+        let mut hints: Vec<String> = self.fold_hint().into_iter().collect();
+        hints.extend([
             format!(
                 "{}{} select",
                 key_label(self.keys_of("prev")),
@@ -1027,42 +1203,33 @@ impl Changes {
             ),
             format!("{} diff", key_label(self.keys_of("open"))),
             format!("{} refresh", key_label(self.keys_of("refresh"))),
-        ];
+        ]);
         let group_tip = format!("Group by folder ({})", key_label(self.keys_of("group")));
+        let tree_tip = format!("Show folders as a tree ({})", key_label(self.keys_of("tree")));
         div()
-            .size_full()
-            .flex_col()
-            .on_click(action("focus", view.id))
-            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().pb(6.).children(rows))
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(12.)
+            .py(4.)
+            .border_t(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .child(div().flex_1().min_w_0().truncate().child(hints.join("  ·  ")))
+            .when(running, |d| d.child(spinner()))
+            .child(tick("Folders", self.grouped).tooltip(group_tip).on_click(action("group", "")))
+            .when(self.grouped, |d| {
+                d.child(tick("Tree", self.tree).tooltip(tree_tip).on_click(action("tree", "")))
+            })
             .child(
-                div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(div().flex_1().min_w_0().truncate().child(hints.join("  ·  ")))
-                    .when(running, |d| d.child(spinner()))
-                    .child(
-                        tick("Folders", self.grouped)
-                            .tooltip(group_tip)
-                            .on_click(action("group", "")),
-                    )
-                    .child(
-                        icon_button("refresh")
-                            .tooltip("Ask git again")
-                            .on_click(action("refresh", thread)),
-                    )
-                    .child(
-                        icon_button("panel-right")
-                            .tooltip("Show the branch's changes in a pane")
-                            .on_click(action("open-pane", thread)),
-                    ),
+                icon_button("refresh").tooltip("Ask git again").on_click(action("refresh", thread)),
+            )
+            .child(
+                icon_button("panel-right")
+                    .tooltip("Show the branch's changes in a pane")
+                    .on_click(action("open-pane", thread)),
             )
     }
 
@@ -1200,14 +1367,47 @@ fn folder_row(dir: &str, files: usize) -> El {
         .child(text(files.to_string()).text_color("text-faint"))
 }
 
-/// A file's row, which does `click`; `grouped` leaves its folder to the
-/// heading above.
-fn file_row(click: String, file: &git::FileChange, selected: bool, grouped: bool) -> El {
-    let (dir, name) = split_path(&file.path);
-    let dir = if grouped { "" } else { dir };
+/// A folder's row in the tree, which does `click` (folds or unfolds it).
+fn tree_folder_row(click: String, folder: &rows::Folder, highlighted: bool) -> El {
+    let open = folder.open;
     div()
         .mx(6.)
-        .when(grouped, |d| d.ml(18.))
+        .ml(6. + indent(folder.depth))
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(8.)
+        .py(4.)
+        .rounded(6.)
+        .text_sm()
+        .text_color("text-muted")
+        .when(highlighted, |d| d.bg("surface-hover").text_color("text"))
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip(folder.path.clone())
+        .on_click(click)
+        .child(
+            icon(if open { "chevron-down" } else { "chevron-right" })
+                .size(12.)
+                .text_color("text-faint"),
+        )
+        .child(icon(if open { "folder-open" } else { "folder" }).size(13.).text_color("text-faint"))
+        .child(div().flex_1().min_w_0().ml(2.).truncate().child(folder.label.clone()))
+        .child(text(folder.files.to_string()).text_xs().text_color("text-faint"))
+}
+
+/// How far a tree row `depth` folders in steps in.
+fn indent(depth: usize) -> f32 {
+    INDENT * f32::from(u16::try_from(depth).unwrap_or(u16::MAX))
+}
+
+/// A file's row, which does `click`. `indent` (grouped) leaves its folder to
+/// the heading or tree folder above, and steps it in that far.
+fn file_row(click: String, file: &git::FileChange, selected: bool, indent: Option<f32>) -> El {
+    let (dir, name) = split_path(&file.path);
+    let dir = if indent.is_some() { "" } else { dir };
+    div()
+        .mx(6.)
+        .when_some(indent, |d, indent| d.ml(6. + indent))
         .flex_row()
         .items_center()
         .gap(8.)
@@ -1370,6 +1570,8 @@ fn key_label(keys: &[String]) -> String {
         Some("down") => "↓".into(),
         Some("up") => "↑".into(),
         Some("enter") => "↩".into(),
+        Some("left") => "←".into(),
+        Some("right") => "→".into(),
         Some(other) => other.to_owned(),
         None => String::new(),
     }
