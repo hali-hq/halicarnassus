@@ -63,6 +63,11 @@ pub trait Env {
     fn kill(&mut self, process: &str);
     /// Hand the conversation to Claude; what to tell the model it came to.
     fn escalate(&mut self, sess: &Sess, reason: &str) -> Result<String, String>;
+    /// What the model hand-overs go to is called, for what the user reads
+    /// ("Handed to Claude: …").
+    fn hand_over_name(&self) -> String {
+        "Claude".into()
+    }
     /// Whether escalating waits for the user to confirm.
     fn confirm_escalation(&self) -> bool;
     /// A model call couldn't reach the server.
@@ -276,7 +281,8 @@ impl Sess {
         if turn.steps > MAX_STEPS {
             let text = format!(
                 "I stopped after {MAX_STEPS} steps without an answer. Try asking more narrowly, \
-                 or hand it to Claude."
+                 or hand it to {}.",
+                env.hand_over_name()
             );
             return self.end(env, id, Some(text), false);
         }
@@ -475,17 +481,20 @@ impl Sess {
         }
         turn.calls.clear();
         if turn.repeats >= MAX_REPEATS && turn.escalated.is_none() {
-            let text = "I kept going round in circles, so I stopped. Try asking more narrowly, or \
-                        hand it to Claude."
-                .to_owned();
+            let text = format!(
+                "I kept going round in circles, so I stopped. Try asking more narrowly, or hand \
+                 it to {}.",
+                env.hand_over_name()
+            );
             return self.end(env, id, Some(text), false);
         }
         match turn.escalated.clone() {
             Some(reason) => {
+                let to = env.hand_over_name();
                 let text = if turn.to_parent {
-                    format!("Handed to Claude: {reason}")
+                    format!("Handed to {to}: {reason}")
                 } else {
-                    format!("Handed this to Claude in a new thread: {reason}")
+                    format!("Handed this to {to} in a new thread: {reason}")
                 };
                 self.next_message += 1;
                 let message_id = format!("{}-{}", self.session_id, self.next_message);
@@ -520,15 +529,16 @@ impl Sess {
         }
         if let Some(plugin) = owner {
             return Some(Started::Done {
-                content: format!("Handed to {plugin}, which asks Claude."),
+                content: format!("Handed to {plugin}, which asks {}.", env.hand_over_name()),
                 is_error: false,
             });
         }
-        // In plan mode, always: the Claude thread starts in that mode too, but
+        // In plan mode, always: the new thread starts in that mode too, but
         // on a reason the model wrote, so the user sees it first.
         let confirm = env.confirm_escalation() || self.mode() == PermissionMode::Plan;
         if confirm && !self.allowed.iter().any(|t| t == tools::ESCALATE) {
-            self.ask(env, id, call, Some(format!("Ask Claude: {reason}")));
+            let to = env.hand_over_name();
+            self.ask(env, id, call, Some(format!("Ask {to}: {reason}")));
             return None;
         }
         Some(self.hand_over(env, reason))

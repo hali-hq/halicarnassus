@@ -16,7 +16,9 @@
 //!   running one (`turn/steer`). Approvals are permission cards. Permission
 //!   modes map onto Codex's approval policy and sandbox (`rpc::policy`).
 //! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`),
-//!   whose calls Codex makes without asking (`default_tools_approval_mode`).
+//!   whose calls Codex makes without asking (`default_tools_approval_mode`),
+//!   unless the thread's rules ask before `hal` commands: then each call is
+//!   a permission card ([`hal_approval`]).
 //!
 //! What we know about each session (the Codex thread, the turn, requests in
 //! flight, approvals waiting) is in session storage, with the offset of the
@@ -220,12 +222,33 @@ fn command(config: &StartRequest) -> Vec<String> {
         ("env", toml_table(&mcp.env)),
         // Its calls go through without asking, as in Claude threads: a
         // worker reporting back with `hal thread send` shouldn't wait for
-        // the user. (Codex asks for every MCP tool call otherwise.)
-        ("default_tools_approval_mode", string("approve").to_string()),
+        // the user. Unless the thread's rules ask before `hal` commands
+        // (the mini-agent's do): then every call is a permission card, as
+        // the `hal` ask rule makes it in Claude Code, for the thread's
+        // owner to answer.
+        ("default_tools_approval_mode", string(hal_approval(&config.hal.rules)).to_string()),
     ] {
         cmd.extend(["-c".to_owned(), format!("{key}.{field}={value}")]);
     }
     cmd
+}
+
+/// Codex's approval mode for the `hal` MCP server: `prompt` (ask before
+/// every call) when one of the thread's ask rules covers `hal` commands,
+/// else `approve`. Codex can't ask for some commands and not others, so a
+/// rule for some (`hal(thread send)`) asks for all: the thread's owner (or
+/// the user) answers the rest.
+fn hal_approval(rules: &agent::Rules) -> &'static str {
+    let covers_hal = |rule: &str| {
+        let rule = rule.trim();
+        let tool = rule.split('(').next().unwrap_or(rule);
+        matches!(tool, "hal" | "mcp__hal__hal")
+            || rule.strip_prefix("Bash(").is_some_and(|cmd| {
+                let program = cmd.split([' ', ':', ')']).next().unwrap_or_default();
+                program == "hal" || program.ends_with("/hal")
+            })
+    };
+    if rules.ask.iter().any(|r| covers_hal(r)) { "prompt" } else { "approve" }
 }
 
 impl Codex {
@@ -1021,6 +1044,24 @@ mod tests {
         assert!(!s.starting_thread());
         s.pending.insert("2".into(), "thread".into());
         assert!(s.starting_thread());
+    }
+
+    #[test]
+    fn hal_ask_rules_make_codex_ask_before_hal_calls() {
+        let ask = |rules: &[&str]| {
+            hal_approval(&agent::Rules {
+                ask: rules.iter().map(|r| (*r).to_owned()).collect(),
+                ..agent::Rules::default()
+            })
+        };
+        assert_eq!(ask(&[]), "approve");
+        assert_eq!(ask(&["Bash(git push:*)", "Edit"]), "approve");
+        assert_eq!(ask(&["hal"]), "prompt");
+        assert_eq!(ask(&["mcp__hal__hal"]), "prompt");
+        assert_eq!(ask(&["hal(thread send)"]), "prompt");
+        assert_eq!(ask(&["Bash(hal thread send:*)"]), "prompt");
+        assert_eq!(ask(&["Bash(/Applications/X.app/Contents/MacOS/hal call:*)"]), "prompt");
+        assert_eq!(ask(&["halt"]), "approve");
     }
 
     #[test]
