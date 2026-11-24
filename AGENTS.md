@@ -134,7 +134,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
    tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait.
-2. Commit the work on its branch.
+2. Commit the work on its branch, rustfmt-clean: `cargo fmt` at the root and
+   `cargo fmt --all` in `plugins/` (one `rustfmt.toml` covers both).
 3. Merge it into `main` with `--no-ff`. A session in a worktree (ticked "Worktree" when it
    started, or entered one since) can't run git in the main checkout: Claude Code refuses
    until the session leaves. That's not a sandbox. Call `ExitWorktree` with `keep` (load it
