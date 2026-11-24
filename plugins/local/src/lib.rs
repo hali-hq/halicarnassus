@@ -1,7 +1,7 @@
 //! Local models as an agent provider (`hal.local`): threads run on a small
 //! model served on this Mac (Ollama, LM Studio, llama.cpp, an MLX server:
 //! any OpenAI-compatible URL), so quick questions never leave the machine,
-//! and anything bigger goes to Claude. See `sdk::agent` for the contract,
+//! and anything bigger goes to a bigger model. See `sdk::agent` for the contract,
 //! T-odye for the decisions.
 //!
 //! - **Not Claude Code.** Its 25–35k-token prompt costs a small model
@@ -11,17 +11,20 @@
 //!   and seven typed tools ([`tools`]).
 //! - **Tools:** read files and folders, search, read threads, list and show
 //!   tasks; filing a task and messaging a thread ask first, as permission
-//!   cards. No editing and no shell: those are Claude's (`escalate`).
-//! - **Escalation:** `escalate(reason)` starts a Claude thread in the same
+//!   cards. No editing and no shell: those are a bigger model's (`escalate`).
+//! - **Escalation:** `escalate(reason)` starts a thread in the same
 //!   folder, nested under this one, seeded with the conversation and the
-//!   reason, and opens it in the pane. Settings choose whether that happens
+//!   reason, and opens it in the pane, on the hand-over model Settings
+//!   choose (any provider's; Claude Code's default unless set). Settings choose whether that happens
 //!   at once (the default) or after the user confirms on a card. A thread a
 //!   plugin started (the mini-agent's) leaves escalating to that plugin: the
 //!   call shows in its transcript and the turn ends.
 //! - **Server:** Settings › Providers › Local models: the URL (Ollama's by
-//!   default), what answers there, and its models for the picker. The
-//!   recommended model is Qwen3.5-4B's multi-token prediction build
-//!   (`qwen3.5:4b-mtp-q4_K_M`); it can start Ollama when it's installed.
+//!   default), what answers there, and its models for the picker. No model
+//!   is built in: the default is the one Settings name, else the first
+//!   served, and listed first. "Find the best model…" opens a thread that
+//!   works out which suits this Mac ([`find`]). It can start Ollama when
+//!   it's installed.
 //! - **Transport:** the host's HTTP ([`transport::Http`]), behind a small
 //!   interface; tests replay recorded Ollama responses.
 //!
@@ -29,6 +32,7 @@
 //! carries on; a model call that was streaming is asked again.
 
 mod chat;
+mod find;
 mod jobs;
 mod json;
 mod prompt;
@@ -63,23 +67,22 @@ const SETTINGS: &str = "settings";
 const COMPOSER: &str = "hal.composer";
 /// `host::kv`: the server's base URL (`…/v1`). Unset: Ollama's.
 const URL_KEY: &str = "url";
-/// `host::kv`: `confirm` to ask before handing over to Claude. Unset: at once.
+/// `host::kv`: `confirm` to ask before handing over. Unset: at once.
 const ESCALATE_KEY: &str = "escalate";
-/// `host::kv`: the Claude model escalations start on. Unset: Claude Code's default.
+/// `host::kv`: the model escalations start on, any provider's but ours
+/// (`hal.codex:…` for Codex's). Unset: Claude Code's default. (Named from
+/// when only Claude's were offered.)
 const CLAUDE_MODEL_KEY: &str = "claude-model";
+/// `host::kv`: the model threads use when they name none (a served model's
+/// id). Unset, or no longer served: the first the server lists. Threads and
+/// the mini-agent see it first in our model list.
+const DEFAULT_MODEL_KEY: &str = "default-model";
 /// `host::kv`: threads whose parent plugin handles their escalations, newest
 /// last (`hal call local escalate-to-parent <thread>`).
 const TO_PARENT_KEY: &str = "escalate-to-parent";
 /// Threads kept in [`TO_PARENT_KEY`], at most.
 const TO_PARENT_KEPT: usize = 64;
 const DEFAULT_URL: &str = "http://localhost:11434/v1";
-/// The model to use when a thread names none, if the server has it: Qwen3.5
-/// 4B's multi-token prediction build. With thinking (the mini-agent's), it's
-/// as accurate as the plain build and its slow answers take ~6 s, not ~17 s
-/// (scripts/local-models, 2026-11-24).
-pub const RECOMMENDED: &str = "qwen3.5:4b-mtp-q4_K_M";
-/// Next best when [`RECOMMENDED`] isn't served.
-const ALSO_GOOD: &str = "qwen3.5:4b";
 const URL_INPUT: &str = "local-url";
 /// `UiEvent::Action`s the transport sends: the model list, a session's call.
 const MODELS_TAG: &str = "models";
@@ -90,6 +93,11 @@ const START_SERVER: &str = "start-server";
 const STOP_SERVER: &str = "stop-server";
 const RESTART_SERVER: &str = "restart-server";
 const NEXT_CONTEXT: &str = "next-context";
+/// Start a thread that finds the best model for this Mac ([`find`]); also
+/// the timer that ends the wait for it.
+const FIND_BEST: &str = "find-best";
+/// How long to wait for that thread to be the active one.
+const FIND_WAIT_MS: u32 = 3_000;
 /// `host::kv`: the context length (tokens) a server we start gets. Unset: 16k.
 const CONTEXT_KEY: &str = "context-length";
 /// `session`: the context length the server we started runs with.
@@ -128,6 +136,9 @@ struct Local {
     stopping: bool,
     /// The user pressed Restart: start again once it has stopped.
     restarting: bool,
+    /// "Find the best model…" opened a new thread: its prompt, for that
+    /// thread's composer once it's the active one.
+    finding: Option<String>,
 }
 
 impl Local {
@@ -139,11 +150,62 @@ impl Local {
         host::kv_get(ESCALATE_KEY).is_some_and(|v| v == "confirm")
     }
 
-    /// The model a thread runs on when it names none.
+    /// The model a thread runs on when it names none: the setting's, else
+    /// the first served ("" while none is known).
     fn default_model(&self) -> String {
+        let saved = host::kv_get(DEFAULT_MODEL_KEY);
         match &self.status {
-            Some(Status::Ready(models)) => pick_default(models),
-            _ => RECOMMENDED.into(),
+            Some(Status::Ready(models)) => pick_default(models, saved.as_deref()),
+            _ => saved,
+        }
+        .unwrap_or_default()
+    }
+
+    /// Open a new thread (in the project you're in, as ⌘N does) to put
+    /// [`find::prompt`] in its composer once it's active: the user reads it
+    /// and sends it. Thread changes are listened to only meanwhile: until
+    /// the next thread is active, or [`FIND_WAIT_MS`] (no project, so no new
+    /// thread).
+    fn find_best(&mut self) {
+        let context = self.ollama.is_some().then(Self::context);
+        self.finding = Some(find::prompt(&Self::url(), context));
+        Self::subscribe(true);
+        host::set_timer(FIND_WAIT_MS, FIND_BEST);
+        host::new_thread(None);
+    }
+
+    /// A thread is active: the new one, if it's empty (else another got in
+    /// first, and nothing's filled). Either way, the wait is over.
+    fn found_thread(&mut self, thread: &str) {
+        let Some(prompt) = self.finding.take() else { return };
+        Self::subscribe(false);
+        if host::thread_items(thread).is_empty() {
+            host::call_plugin(COMPOSER, "insert", &[prompt]);
+        }
+    }
+
+    /// No thread became active in time: stop waiting.
+    fn find_timed_out(&mut self) {
+        if self.finding.take().is_some() {
+            Self::subscribe(false);
+        }
+    }
+
+    /// Our interests: models always (Settings lists them); threads only
+    /// while waiting for the thread [`Self::find_best`] opened.
+    fn subscribe(threads: bool) {
+        let mut interests = vec![Interest::all(Topic::Models)];
+        if threads {
+            interests.push(Interest::all(Topic::Threads));
+        }
+        interests::subscribe(&interests);
+    }
+
+    /// Make `id` the default model, and offer the list again with it first.
+    fn set_default_model(&mut self, id: &str) {
+        host::kv_set(DEFAULT_MODEL_KEY, Some(id).filter(|m| !m.is_empty()));
+        if let Some(status @ Status::Ready(_)) = self.status.clone() {
+            self.report(status);
         }
     }
 
@@ -191,7 +253,8 @@ impl Local {
             )),
             _ => match chat::model_ids(&body) {
                 Some(ids) if ids.is_empty() => Status::Unavailable(format!(
-                    "The server at {url} has no models yet. With Ollama: `ollama pull {RECOMMENDED}`."
+                    "The server at {url} has no models yet. Settings › Providers › Local models \
+                     can start a thread that finds the best one for this Mac."
                 )),
                 Some(ids) => Status::Ready(ids),
                 None => Status::Unavailable(format!(
@@ -313,7 +376,12 @@ impl Local {
             Status::Unavailable(why) => (Vec::new(), why.clone()),
         };
         let available = !ids.is_empty();
-        let models = ids.iter().map(|id| model(id)).collect();
+        // The default first: the picker, and the mini-agent, take it from there.
+        let default = pick_default(&ids, host::kv_get(DEFAULT_MODEL_KEY).as_deref());
+        let models = default_first(&ids, default.as_deref())
+            .into_iter()
+            .map(|id| model(id, default.as_deref() == Some(id)))
+            .collect();
         // Echoes: the loop says when it reads each message, so one sent mid-turn
         // joins the transcript where the model took it in.
         let info = ProviderInfo { name: NAME.into(), available, note, models, echoes: true };
@@ -484,21 +552,27 @@ fn message_text(content: &[Value]) -> String {
     text.join("\n\n")
 }
 
-/// The model threads use when they name none: [`RECOMMENDED`], else
-/// [`ALSO_GOOD`], else the first the server lists.
-fn pick_default(models: &[String]) -> String {
-    [RECOMMENDED, ALSO_GOOD]
-        .iter()
-        .find(|m| models.iter().any(|served| served == *m))
-        .map(|m| (*m).to_owned())
+/// The model threads use when they name none: `saved` (the setting) if
+/// it's served, else the first the server lists.
+fn pick_default(models: &[String], saved: Option<&str>) -> Option<String> {
+    saved
+        .filter(|s| models.iter().any(|m| m == s))
+        .map(str::to_owned)
         .or_else(|| models.first().cloned())
-        .unwrap_or_else(|| RECOMMENDED.into())
+}
+
+/// `models` with `default` moved to the front.
+fn default_first<'m>(models: &'m [String], default: Option<&str>) -> Vec<&'m String> {
+    let (first, rest): (Vec<&String>, Vec<&String>) =
+        models.iter().partition(|m| Some(m.as_str()) == default);
+    first.into_iter().chain(rest).collect()
 }
 
 /// A model as the picker lists it: `qwen3.5:4b` as "Qwen3.5 4B",
 /// `qwen3.5:4b-mtp-q4_K_M` as "Qwen3.5 4B MTP (Q4_K_M)": the tag's words
 /// spaced out, its quantization in brackets so two builds stay apart.
-fn model(id: &str) -> agent::Model {
+/// `default`: it's the one threads get when they name none.
+fn model(id: &str, default: bool) -> agent::Model {
     let (name, tag) = id.split_once(':').unwrap_or((id, ""));
     let mut chars = name.chars();
     let name: String =
@@ -518,11 +592,10 @@ fn model(id: &str) -> agent::Model {
         format!(" ({})", quants.iter().map(|w| w.to_uppercase()).collect::<Vec<_>>().join(" "))
     };
     let tag = format!("{words}{quants}");
-    let recommended = if id == RECOMMENDED { " · recommended" } else { "" };
     agent::Model {
         value: id.to_owned(),
         display_name: format!("{name}{tag}"),
-        description: format!("On this Mac{recommended}"),
+        description: if default { "On this Mac · default" } else { "On this Mac" }.to_owned(),
         effort_levels: vec![chat::THINKING.to_owned(), chat::QUICK.to_owned()],
     }
 }
@@ -604,10 +677,10 @@ impl Env for HostEnv<'_> {
 
     fn escalate(&mut self, sess: &Sess, reason: &str) -> Result<String, String> {
         let items = transcript::recent_items(&sess.thread, 30);
-        let model = sess.model.clone().unwrap_or_else(|| RECOMMENDED.into());
+        let model = sess.model.clone().unwrap_or_else(|| self.default_model.clone());
         let seed = transcript::seed(reason, &model, &transcript::entries(&items, 12_000));
         let options = ThreadOptions {
-            model: Some(host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_else(|| "default".into())),
+            model: Some(hand_over_model().unwrap_or_else(|| "default".into())),
             // As the local thread's: escalating mustn't loosen it.
             mode: sess.mode,
             effort: None,
@@ -618,7 +691,12 @@ impl Env for HostEnv<'_> {
         };
         let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
         host::open(&Ref::thread(&thread).as_string(), Placement::Replace);
-        Ok(format!("Started Claude thread {thread} with the conversation and the reason."))
+        let to = self.hand_over_name();
+        Ok(format!("Started a thread on {to} ({thread}) with the conversation and the reason."))
+    }
+
+    fn hand_over_name(&self) -> String {
+        hand_over_name()
     }
 
     fn confirm_escalation(&self) -> bool {
@@ -686,12 +764,34 @@ fn remember_thread(mut threads: Vec<String>, thread: &str) -> Vec<String> {
     threads
 }
 
-/// Tell `plugin` which Claude model hand-overs use (`hand-over-model
-/// <value>`, "" for Claude Code's default), so the escalations it handles go
+/// Tell `plugin` which model hand-overs use (`hand-over-model <value>`, ""
+/// for Claude Code's default), so the escalations it handles go
 /// to the one chosen in Settings › Providers › Local models.
 fn tell_hand_over_model(plugin: &str) {
-    let model = host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_default();
+    let model = hand_over_model().unwrap_or_default();
     host::call_plugin(plugin, "hand-over-model", &[model]);
+}
+
+/// The model hand-overs start on: the setting's, while it's offered (a
+/// provider turned off takes its models away). `None`: Claude Code's default.
+fn hand_over_model() -> Option<String> {
+    let saved = host::kv_get(CLAUDE_MODEL_KEY).filter(|m| !m.is_empty())?;
+    let models = host::models();
+    // Claude Code's list may not be in yet; its models' values aren't
+    // qualified. A provider plugin's must be offered now (not turned off or gone).
+    let offered = models.iter().any(|m| m.value == saved)
+        || models::Providers::load().provider_id(&saved).is_none();
+    offered.then_some(saved)
+}
+
+/// The hand-over model's name ("Claude" for Claude Code's default).
+fn hand_over_name() -> String {
+    match hand_over_model() {
+        Some(value) => {
+            models::selected_model_name(Some(&value), &host::models(), &models::Providers::load()).1
+        }
+        None => "Claude".into(),
+    }
 }
 
 /// The hand-over model changed: tell every plugin that handles escalations.
@@ -738,9 +838,7 @@ fn clock(now: u64, utc_offset: i32) -> String {
 impl Plugin for Local {
     fn manifest(&self) -> Manifest {
         manifest(ID, NAME)
-            .description(
-                "Runs threads on small models served on this Mac, handing bigger work to Claude",
-            )
+            .description("Runs threads on small models served on this Mac, handing bigger work on")
             .capability("agent-provider")
             .capability("local-network")
             .capability("process")
@@ -758,21 +856,28 @@ impl Plugin for Local {
                 "local qwen gemma hide show model list picker",
             )
             .setting(
+                "default-model",
+                "Default local model",
+                "local default model qwen gemma threads mini-agent",
+            )
+            .setting(
+                "find",
+                "Finding the best model for this Mac",
+                "local best model benchmark download pull recommend",
+            )
+            .setting(
                 "escalation",
-                "Handing over to Claude",
-                "local escalate claude ask confirm automatic",
+                "Handing over",
+                "local escalate hand over claude codex ask confirm automatic",
             )
             .setting(
                 "claude-model",
-                "Claude model for hand-overs",
-                "local escalate claude model opus sonnet",
+                "Model for hand-overs",
+                "local escalate hand over claude codex model opus sonnet",
             )
             .command(LOOK, "Local models: Look for models again", None)
-            .command(
-                TOGGLE_CONFIRM,
-                "Local models: Ask before handing over to Claude (on/off)",
-                None,
-            )
+            .command(FIND_BEST, "Local models: Find the best model for this Mac", None)
+            .command(TOGGLE_CONFIRM, "Local models: Ask before handing over (on/off)", None)
             .command(START_SERVER, "Local models: Start Ollama", None)
             .command(STOP_SERVER, "Local models: Stop the Ollama Halicarnassus started", None)
             .command(RESTART_SERVER, "Local models: Restart the Ollama Halicarnassus started", None)
@@ -784,7 +889,7 @@ impl Plugin for Local {
         // Its views are its Settings tab, which lists the models (the
         // picker's and Claude's); it hears about its own processes whatever
         // it lists, and its model calls come as its own actions.
-        interests::subscribe(&[Interest::all(Topic::Models)]);
+        Self::subscribe(false);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "cpu", 2)]);
         self.look();
@@ -846,6 +951,8 @@ impl Plugin for Local {
                 ("escalate", how) => {
                     host::kv_set(ESCALATE_KEY, (how == "confirm").then_some("confirm"))
                 }
+                ("default-model", id) => self.set_default_model(id),
+                (FIND_BEST, _) => self.find_best(),
                 ("claude-model", value) => {
                     host::kv_set(CLAUDE_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
                     tell_parents();
@@ -853,6 +960,7 @@ impl Plugin for Local {
                 _ => {}
             },
             UiEvent::Command(c) if c == LOOK => self.look_again(),
+            UiEvent::Command(c) if c == FIND_BEST => self.find_best(),
             UiEvent::Command(c) if c == START_SERVER => self.start_server(),
             UiEvent::Command(c) if c == STOP_SERVER => self.stop_server(),
             UiEvent::Command(c) if c == RESTART_SERVER => self.restart_server(),
@@ -863,6 +971,7 @@ impl Plugin for Local {
                 host::kv_set(CONTEXT_KEY, Some(&next.to_string()));
             }
             UiEvent::Timer(t) if t.starts_with(server::POLL) => self.starting_tick(&t),
+            UiEvent::Timer(t) if t == FIND_BEST => self.find_timed_out(),
             UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
                 host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
             }
@@ -880,12 +989,18 @@ impl Plugin for Local {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if let HostEvent::ProcessExited((id, code)) = event {
-            if id == server::SERVER || id == server::FIND {
-                self.server_process_ended(&id, code);
-            } else {
-                self.job_done(&id, code);
+        match event {
+            HostEvent::ProcessExited((id, code)) => {
+                if id == server::SERVER || id == server::FIND {
+                    self.server_process_ended(&id, code);
+                } else {
+                    self.job_done(&id, code);
+                }
             }
+            HostEvent::ActiveThreadChanged(Some(thread)) if self.finding.is_some() => {
+                self.found_thread(&thread);
+            }
+            _ => {}
         }
     }
 
@@ -917,6 +1032,20 @@ impl Plugin for Local {
                 ]);
                 return Ok(out.to_string());
             }
+            // `hal call local set-default <model>`: the model threads use
+            // when they name none (the "find the best model" thread ends so).
+            None if method == "set-default" => {
+                let id = args.first().map(|a| a.trim()).ok_or("set-default <model>")?;
+                let served = self.served().unwrap_or_default();
+                if !served.iter().any(|m| m == id) {
+                    return Err(format!(
+                        "The server doesn't list {id}; it has: {}.",
+                        if served.is_empty() { "nothing yet".into() } else { served.join(", ") }
+                    ));
+                }
+                self.set_default_model(id);
+                return Ok(format!("Threads on local models now default to {id}."));
+            }
             None if method == "escalate-to-parent" => {
                 let thread = args.first().ok_or("escalate-to-parent <thread>")?;
                 return escalate_to_parent(thread, caller);
@@ -942,19 +1071,25 @@ impl Local {
     fn settings(&self, hl: Option<&str>) -> El {
         let url = Self::url();
         let confirm = Self::confirm();
-        let claude_model = host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_default();
+        let hand_over = hand_over_model().unwrap_or_default();
         let providers = models::Providers::load();
-        let claude: Vec<ModelInfo> = host::models()
+        // Every provider's models but ours, by provider (Claude Code's first).
+        let mut others: Vec<ModelInfo> = host::models()
             .into_iter()
-            .filter(|m| m.value != "default" && providers.plugin_of(&m.value).is_none())
+            .filter(|m| {
+                m.value != "default" && providers.plugin_of(&m.value).is_none_or(|(id, _)| id != ID)
+            })
             .collect();
-        let mut claude_rows = vec![
-            choice(claude_model.is_empty(), action("claude-model", ""))
+        others.sort_by_key(|m| providers.plugin_of(&m.value).is_some());
+        let mut hand_over_rows = vec![
+            choice(hand_over.is_empty(), action("claude-model", ""))
                 .child(text("Claude Code's default").text_sm()),
         ];
-        claude_rows.extend(claude.iter().map(|m| {
-            choice(claude_model == m.value, action("claude-model", &m.value))
+        hand_over_rows.extend(others.iter().map(|m| {
+            let provider = providers.plugin_of(&m.value).map_or("Claude", |(_, name)| name);
+            choice(hand_over == m.value, action("claude-model", &m.value))
                 .child(text(m.display_name.clone()).text_sm())
+                .child(text(provider).text_xs().text_color("text-muted"))
         }));
         div()
             .size_full()
@@ -967,8 +1102,7 @@ impl Local {
                 "Run threads on small models served on this Mac: Ollama, LM Studio, llama.cpp or \
                  an MLX server, at any OpenAI-compatible URL. They answer quick questions about \
                  your threads, files and tasks without leaving the machine, and hand anything \
-                 bigger to Claude. Qwen3.5 4B's MTP build is the one to start with \
-                 (`ollama pull qwen3.5:4b-mtp-q4_K_M`, about 5 GB in memory).",
+                 bigger to a bigger model.",
             ))
             .child(
                 div()
@@ -992,16 +1126,18 @@ impl Local {
             )
             .child(self.status_row(&url))
             .when(self.ollama.is_some(), |d| d.child(Self::context_row(hl == Some("context"))))
+            .when_some(self.served(), |d, served| d.child(self.default_row(&served, hl)))
+            .child(Self::find_row(hl == Some("find")))
             .when(matches!(&self.status, Some(Status::Ready(m)) if !m.is_empty()), |d| {
                 let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
             })
             .child(div().h(6.))
-            .child(settings_heading("Handing over to Claude", hl == Some("escalation")))
+            .child(settings_heading("Handing over", hl == Some("escalation")))
             .child(note(
                 "When a request needs real work (code changes, running things, a long \
-                 investigation), the local model hands it to Claude: a new Claude thread in the \
+                 investigation), the local model hands it to a bigger one: a new thread in the \
                  same folder, with the conversation and the reason, opens in its place.",
             ))
             .child(
@@ -1020,8 +1156,54 @@ impl Local {
                     ),
             )
             .child(div().h(6.))
-            .child(settings_heading("Claude model for hand-overs", hl == Some("claude-model")))
-            .child(div().flex_col().gap(4.).children(claude_rows))
+            .child(settings_heading("Model for hand-overs", hl == Some("claude-model")))
+            .child(div().flex_col().gap(4.).children(hand_over_rows))
+    }
+
+    /// The models the server lists, once it has answered with some.
+    fn served(&self) -> Option<Vec<String>> {
+        match &self.status {
+            Some(Status::Ready(ids)) if !ids.is_empty() => Some(ids.clone()),
+            _ => None,
+        }
+    }
+
+    /// Which served model threads (and the mini-agent) use when they name none.
+    fn default_row(&self, served: &[String], hl: Option<&str>) -> El {
+        let default = self.default_model();
+        let rows = served.iter().map(|id| {
+            choice(*id == default, action("default-model", id))
+                .child(text(model(id, false).display_name).text_sm())
+                .child(text(id.clone()).text_xs().text_color("text-muted"))
+        });
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(div().h(6.))
+            .child(settings_heading("Default model", hl == Some("default-model")))
+            .child(note(
+                "What threads run on when they name no model, and what the mini-agent uses \
+                 when it's set to automatic.",
+            ))
+            .child(div().flex_col().gap(4.).children(rows))
+    }
+
+    /// Start a thread that works out which model suits this Mac best.
+    fn find_row(highlighted: bool) -> El {
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(div().h(6.))
+            .child(settings_heading("Finding the best model for this Mac", highlighted))
+            .child(note(
+                "Which small model is best depends on the Mac: its memory, its chip, what else \
+                 runs. This opens a new thread with a prompt that has it look at this Mac, pick \
+                 models that fit, try them on the questions local threads get (speed, memory, \
+                 right answers, handing over) and set the winner as the default. It runs on \
+                 your usual model, and asks before downloading or deleting as your permissions \
+                 say.",
+            ))
+            .child(div().flex_row().child(button("Find the best model…").on_click(FIND_BEST)))
     }
 
     /// The context length for an Ollama we start: 8k, 16k or 32k, and a
@@ -1182,28 +1364,32 @@ mod tests {
 
     #[test]
     fn models_get_readable_names() {
-        let m = model("qwen3.5:4b-mtp-q4_K_M");
+        let name = |id| model(id, false).display_name;
+        let m = model("qwen3.5:4b-mtp-q4_K_M", true);
         assert_eq!(m.display_name, "Qwen3.5 4B MTP (Q4_K_M)");
-        assert!(m.description.contains("recommended"));
-        let plain = model("qwen3.5:4b");
-        assert_eq!(plain.display_name, "Qwen3.5 4B");
-        assert!(!plain.description.contains("recommended"));
-        assert_eq!(model("qwen3.5:4b-q8_0").display_name, "Qwen3.5 4B (Q8_0)");
-        assert_eq!(model("gemma4:e4b-it-qat").display_name, "Gemma4 E4B IT QAT");
-        assert_eq!(model("gemma4:e4b-nvfp4").display_name, "Gemma4 E4B (NVFP4)");
-        assert_eq!(model("gemma4:latest").display_name, "Gemma4");
+        assert!(m.description.contains("default"));
+        assert!(!model("qwen3.5:4b", false).description.contains("default"));
+        assert_eq!(name("qwen3.5:4b"), "Qwen3.5 4B");
+        assert_eq!(name("qwen3.5:4b-q8_0"), "Qwen3.5 4B (Q8_0)");
+        assert_eq!(name("gemma4:e4b-it-qat"), "Gemma4 E4B IT QAT");
+        assert_eq!(name("gemma4:e4b-nvfp4"), "Gemma4 E4B (NVFP4)");
+        assert_eq!(name("gemma4:latest"), "Gemma4");
         // A multi-byte character right after a "q" mustn't panic.
-        assert_eq!(model("x:qé-1b").display_name, "X QÉ 1B");
-        assert_eq!(model("llama").display_name, "Llama");
+        assert_eq!(name("x:qé-1b"), "X QÉ 1B");
+        assert_eq!(name("llama"), "Llama");
     }
 
     #[test]
-    fn the_default_model_prefers_the_mtp_build() {
+    fn the_default_model_is_the_setting_while_its_served() {
         let served = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(pick_default(&served(&["gemma4:e4b", "qwen3.5:4b", RECOMMENDED])), RECOMMENDED);
-        assert_eq!(pick_default(&served(&["gemma4:e4b", "qwen3.5:4b"])), "qwen3.5:4b");
-        assert_eq!(pick_default(&served(&["gemma4:e4b"])), "gemma4:e4b");
-        assert_eq!(pick_default(&[]), RECOMMENDED);
+        let models = served(&["gemma4:e4b", "qwen3.5:4b"]);
+        assert_eq!(pick_default(&models, Some("qwen3.5:4b")).as_deref(), Some("qwen3.5:4b"));
+        assert_eq!(pick_default(&models, Some("gone:1b")).as_deref(), Some("gemma4:e4b"));
+        assert_eq!(pick_default(&models, None).as_deref(), Some("gemma4:e4b"));
+        assert_eq!(pick_default(&[], Some("qwen3.5:4b")), None);
+        let order: Vec<&String> = default_first(&models, Some("qwen3.5:4b"));
+        assert_eq!(order, [&models[1], &models[0]]);
+        assert_eq!(default_first(&models, None), [&models[0], &models[1]]);
     }
 
     #[test]
