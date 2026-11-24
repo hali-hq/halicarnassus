@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1795541400,
+  "description": "A plugin's `call` gets `Caller { thread, cwd }`. `thread` is None for `host::call_plugin` and Some for a thread's `hal call`, but it comes from the `HAL_THREAD` env var the CLI finds (src/bin/hal/main.rs:247), so a thread with Bash can run `env -u HAL_THREAD hal call …` and pass as a plugin. hal.local relies on this for methods only a plugin may call (`escalate-to-parent`, the mini-agent's `hand-over-model`); the impact today is low (silencing a plugin thread's escalations, picking the hand-over model). Fix: an additive WIT field or function giving the calling plugin's id for `call_plugin` calls, set by the host, so a method can require a specific caller. Found in T-odye's review.",
+  "id": "T-z0jy",
+  "labels": [
+    "host",
+    "security"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "Plugin call: tell the host which plugin is calling, not just which thread",
+  "updated": 1795541400
+}
