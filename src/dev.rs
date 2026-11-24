@@ -24,6 +24,13 @@
 //!   `HAL_APPROVE_AT`, `HAL_INTERRUPT_AT` and `HAL_EXPAND_TOOLS_AT` start over,
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
+//! - `HAL_FLOAT=1`                     open the window in the screen's bottom right corner,
+//!   floating above other apps' windows without taking the keyboard: a test
+//!   instance keeps drawing (a covered window draws nothing) while the user
+//!   goes on typing elsewhere, for measuring frames
+//! - `HAL_NO_VIEW_CACHE=1`             draw every plugin view on every frame, as before
+//!   views were cached (see `plugins::view::fill`): a view that draws stale only
+//!   with caching is missing an invalidation
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
@@ -48,6 +55,30 @@ use crate::{
     plugins::{self, root::Root},
 };
 
+/// `HAL_FLOAT`: the window floats in a corner without taking the keyboard.
+pub fn float() -> bool {
+    std::env::var_os("HAL_FLOAT").is_some_and(|v| v == "1")
+}
+
+/// `HAL_FLOAT`: raise the window above other apps' windows (AppKit's
+/// floating level) without activating the app.
+fn float_window(window: WindowHandle<Root>, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = window.update(cx, |_, window, _| {
+        if let Some(ns_window) =
+            crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
+        {
+            // AppKit's NSFloatingWindowLevel.
+            ns_window.setLevel(3);
+            ns_window.orderFrontRegardless();
+        }
+    }) {
+        log!("[dev] HAL_FLOAT: couldn't raise the window: {err}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, cx);
+}
+
 /// `HAL_ASSUME_FOCUSED`: the window counts as focused for the modifier hint.
 pub fn assume_focused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -69,6 +100,9 @@ fn with_active(
 }
 
 pub fn install(window: WindowHandle<Root>, cx: &mut App) {
+    if float() {
+        float_window(window, cx);
+    }
     if let Ok(model) = std::env::var("HAL_MODEL") {
         with_active(cx, |t, cx| t.set_model(Some(model), cx));
     }
@@ -313,11 +347,15 @@ pub fn render_window(
     window: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Result<image::RgbaImage, String> {
-    // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
-    // capture uses the last drawn frame.
+    // Draw a frame first: macOS doesn't redraw hidden windows, and the
+    // capture uses the last drawn frame. A frame like any other, not a
+    // refresh: views that didn't change are reused, so the picture is what
+    // the window shows, stale views included. Views whose plugins changed
+    // what they draw catch up first: a covered window gets no frames, so the
+    // check that runs before each one hasn't.
+    cx.update(|cx| plugins::root::catch_up(window, cx));
     window
         .update(cx, |_, window, cx| {
-            window.refresh();
             window.draw(cx).clear(cx);
             window.render_to_image()
         })

@@ -63,22 +63,51 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 
 ### Plugin views
 
-- **`registry::bump_epoch` re-renders every plugin view on screen.** Each one calls its
-  plugin's `render` in WebAssembly, then rebuilds its elements. So does a host-event
-  `broadcast`, which also calls every plugin's `on-host-event`.
-  - Don't bump or broadcast for a change nothing draws.
-  - Never bump in a loop or per delta.
-- **Where the time goes:** in a profile of the app with threads working, about 40% of each
-  frame was plugin `render` calls, and the rest was layout, prepaint and building elements.
-  Both shrink only if fewer views rebuild.
+- **How a plugin view redraws.** A plugin view's content is its plugin's node tree.
+  - **On an epoch bump:** `registry::bump_epoch` (from an event a plugin handled, a
+    host-event `broadcast`, app state changing) doesn't redraw anything by itself. Just
+    before the next frame (`Root::epoch_moved`, `view::redraw_changed`), each view drawn in
+    the last frame calls its plugin's `render` in WebAssembly again. Only views whose nodes
+    changed are notified. When none did, no frame is drawn.
+  - **Cached slots:** slots in a box the layout sizes (`view::fill`) are GPUI cached views.
+    A pane that didn't change costs nothing in a frame where another pane did. The layout
+    itself isn't cached, because of the nesting rule below.
+- **What a view draws from outside its nodes must invalidate it itself.** The theme, glass
+  (`backdrop-blur`), web pages (`webview-show`), drag and drop, scroll requests and plugin
+  loads all refresh the window when they change. Anything new of this kind (a global read in
+  `PluginView::build`, a registry lookup, a thread-local) needs the same, or cached views
+  show it stale.
+  - **must fix:** a new input to `build` with no invalidation.
+- **Don't bump or broadcast for a change nothing draws.** Every bump still costs each
+  on-screen plugin a `render` call. Every broadcast also calls every plugin's
+  `on-host-event`. Never bump in a loop or per delta.
+- **Where the time goes:** in a profile with threads working, about 40% of each frame was
+  plugin `render` calls before views were cached. Now most of a quiet frame's cost is those
+  calls (task T-o2y4's phase 2 is about skipping them).
+- **Telling whether caching caused a bug:** `HAL_NO_VIEW_CACHE=1` draws every view on
+  every frame, as before caching. A bug that goes away with it is a missing invalidation.
 
 ### Cached views
 
 - **`entity.cached(style)` or `AnyView::from(entity).cached(style)` reuses the view's last
   layout and paint** until the entity is notified (or the window refreshes). GPUI then skips
   that subtree's render, layout, prepaint and paint.
+- **Don't cache a view whose children are cached.** Notifying a view marks every view
+  above it dirty. When GPUI renders a dirty cached view again, it does so as a refresh, so
+  every cached view inside it renders again too. Cache the leaves that change on their own
+  (panes), not the containers around them (the layout).
 - **A cached view needs a definite size from `style`.** It isn't measured from its content,
-  so a view that fits its content can't be cached.
+  so a view sized by its content can't be cached: it would collapse. `view::sized_in`
+  decides this for slots, working down from the views mounted in a sized box (the
+  window, a pane). A box is sized when:
+  - it has a set width and height in px;
+  - it fills a sized box;
+  - it's a split's cell;
+  - it grows along a sized flex box that stretches it across, with its minimum on that
+    axis zeroed (`flex-1 min-h-0` in a column, as layouts put panes).
+
+  A slot in a sized box is cached. The composer under a transcript and a pane's header are
+  sized by their content and stay uncached.
 - **Everything a cached view draws must notify it when it changes.** Reading a global,
   another entity, or app state in `render` without observing it gives stale output once the
   view is cached. When you cache a view, list what its render reads, and make sure each of
@@ -96,8 +125,14 @@ on every display refresh (see `docs/history/2026-11-24.md`).
 ## Measuring
 
 Measure before and after any change to rendering or invalidation, and put the numbers in the
-history entry. Do it on a test instance (`HAL_DATA_DIR=/tmp/<name>`), with its window **in
-front**: a covered window draws nothing and would measure as perfect.
+history entry. Do it on a test instance (`HAL_DATA_DIR=/tmp/<name>`) launched with
+`HAL_FLOAT=1`. Its window floats in the screen's corner above other apps without taking
+the keyboard, so it keeps drawing while the user works. A covered window draws nothing and
+would measure as perfect, and bringing a window to the front steals the user's keystrokes.
+For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
+
+- **Screenshots show what the window shows.** `hal screenshot` draws a normal frame, with
+  unchanged views reused, so a view drawn stale shows up stale in it too.
 
 - **Draws per second:** launch with `ZED_MEASUREMENTS=1`. GPUI prints `frame duration: …` to
   stderr for every frame it draws. Count the lines over 10 seconds and look at their times.

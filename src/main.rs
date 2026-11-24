@@ -89,6 +89,8 @@ fn main() {
         let restored = handoff::window();
         let (bounds, display_id, focus) = match restored {
             Some(w) => (w.bounds, w.display, w.active),
+            // A test window out of the way, that leaves the keyboard alone.
+            None if dev::float() => (WindowBounds::Windowed(corner_bounds(cx)), None, false),
             None => (
                 WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(840.)), cx)),
                 None,
@@ -124,6 +126,19 @@ fn main() {
         }
         dev::install(window, cx);
     });
+}
+
+/// The default window size in the main display's bottom right corner
+/// (`HAL_FLOAT`).
+fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
+    let window = size(px(1280.), px(840.));
+    match cx.primary_display() {
+        Some(display) => {
+            let screen = display.bounds();
+            Bounds::new(screen.bottom_right() - gpui::point(window.width, window.height), window)
+        }
+        None => Bounds::centered(None, window, cx),
+    }
 }
 
 /// A project passed on the command line (`halicarnassus [path]`).

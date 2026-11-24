@@ -1623,11 +1623,15 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
-            Effect::ListDrops(targets) => cx.update_global::<PluginRegistry, _>(|registry, _| {
-                for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-                    entry.list_drops.clone_from(&targets);
-                }
-            }),
+            Effect::ListDrops(targets) => {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+                        entry.list_drops.clone_from(&targets);
+                    }
+                });
+                // Drop targets take their list's axis as they're drawn.
+                cx.refresh_windows();
+            }
             Effect::DividerClicks(action) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
@@ -1775,7 +1779,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 #[cfg(target_os = "macos")]
                 crate::ui::backdrop::set_blur(radius);
                 let _ = radius;
-                bump_epoch(cx);
+                // Not in any plugin's nodes: the root and the glass read it as they draw.
+                cx.refresh_windows();
             }
             Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
             Effect::WebviewShow(id, handle) => super::view::set_webview(plugin_id, id, handle, cx),

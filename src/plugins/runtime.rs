@@ -23,6 +23,9 @@ pub mod wit {
     wasmtime::component::bindgen!({
         path: "plugins/sdk/wit",
         world: "plugin",
+        // A view compares the nodes a render returns with the last ones, and
+        // redraws only if they differ.
+        additional_derives: [PartialEq],
     });
 }
 

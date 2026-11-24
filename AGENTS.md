@@ -128,8 +128,9 @@ So waste turns into lag, not just into heat.
   `project.md`).
 - **Measure when you touch rendering or invalidation.** That covers render code, `notify`,
   `refresh`, timers, animations, the epoch and broadcasts, in the host or in a plugin.
-  Count draws and sample the main thread before and after, on a test instance whose window
-  is in front (a covered window draws nothing). Put the numbers in the history entry.
+  Count draws and sample the main thread before and after, on a test instance launched with
+  `HAL_FLOAT=1`. Its window stays visible without taking the user's keyboard; a covered
+  window draws nothing. Put the numbers in the history entry.
   `.claude/skills/rust-review/gpui-performance.md` explains how GPUI frames work, how to
   measure, and what reviews flag.
 

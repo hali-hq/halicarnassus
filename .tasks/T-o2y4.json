@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Claimed for phase 1, branch `worktree-cached-views`.",
       "thread": "Input lag on external monitor"
+    },
+    {
+      "at": 1795530902,
+      "by": "Paulius Imbrasas",
+      "text": "Phase 1 landed on branch `worktree-cached-views`. Panes are GPUI cached views (`view::fill`, when `view::sized_in` says their box is sized by the layout); the layout itself isn't, since GPUI re-renders everything inside a cached view it renders. An epoch bump runs one check before the next frame that re-renders views' plugins and notifies only those whose nodes changed (`view::redraw_changed`, `Root::epoch_moved`). `screen` collects views, focusables and popups by walking the view tree after each frame. Web pages of reused views stay put. New hooks: `HAL_NO_VIEW_CACHE`, `HAL_FLOAT`; `HAL_TRACE_VIEWS` logs drawn views. Measured on a floating test window (sidebar, conversation, Files, Task Manager), caching off vs on: full draws in 10 s 327 to 12 idle, 408 to 33 with a tool running, 355 to 312 streaming; main thread in frames 14.3% to 9.3%, 17.7% to 7.5%, 22.1% to 14.6%; streaming frames 5.2 ms to 3.0 ms on average. Phase 2 is T-9iyr, phase 3 T-gz1o.",
+      "thread": "Input lag on external monitor"
     }
   ],
   "created": 1795526927,
@@ -15,7 +21,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "in-progress",
+  "status": "done",
   "title": "Redraw only the views that changed (cached plugin views)",
-  "updated": 1795526927
+  "updated": 1795530902
 }
