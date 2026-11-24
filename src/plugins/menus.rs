@@ -137,10 +137,8 @@ pub fn set(plugin_id: &str, mut menus: Vec<h::Menu>, cx: &mut App) {
         menu.items.truncate(MAX_ITEMS);
         for item in &mut menu.items {
             match item {
-                h::MenuItem::Command(c) => {
-                    c.id = clip(&c.id);
-                    c.title = c.title.as_deref().map(clip);
-                }
+                // Not the id: clipped, it would name no command.
+                h::MenuItem::Command(c) => c.title = c.title.as_deref().map(clip),
                 h::MenuItem::System(name) if System::parse(name).is_none() => {
                     let name = clip(name);
                     plugin_log!(plugin_id, "[menus] {plugin_id}: no system menu item “{name}”");
