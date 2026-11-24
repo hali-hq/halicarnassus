@@ -1587,7 +1587,7 @@ impl Thread {
     fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
         let echoed = take_echoed(&mut self.written, text);
         if echoed.is_empty() {
-            log!("[thread {}] an echo, with nothing written to echo", self.id);
+            log!("[thread {}] an echo of nothing it wrote", self.id);
         }
         for id in echoed.into_iter().filter_map(|w| w.id) {
             self.deliver(id);
@@ -2738,51 +2738,64 @@ struct Written {
     text: Option<String>,
 }
 
-/// Take the messages `echo` echoes from `written`, oldest first:
+/// Take the messages `echo` echoes from `written`, oldest first. The CLI
+/// reads what we write in order, and echoes each input it reads; inputs it
+/// reads at once it merges into one, texts joined with newlines (with one
+/// another, or with its own: a task notification). So it takes the run of
+/// consecutive messages starting earliest whose texts, joined so, are:
 ///
-/// - the oldest run of consecutive messages whose texts, joined with
-///   newlines, are the echo: one message, or several the CLI read at once
-///   and merged into one input;
-/// - else the oldest run that ends such a merged echo, the start of which
-///   came back on its own (the CLI echoes a merged input's members but the
-///   last one separately, then the whole);
-/// - else the oldest message, as all were matched before echoes were
-///   matched by text (its text may be unknown, handed over by an older
-///   build, or the CLI may have echoed it differently).
+/// - the echo itself, or else
+/// - in the echo, on whole lines: merged with something else, or the end
+///   of a merged input whose start came back on its own (the longest such
+///   run from that start).
 ///
-/// Empty only when nothing was written.
+/// Failing that, the oldest message if its text isn't known (handed over by
+/// an older build, which matched by position); otherwise nothing: an echo
+/// of nothing we wrote.
 fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Vec<Written> {
     let echo = echo.trim();
-    let run = echoed_run(written, |joined| joined == echo)
-        .or_else(|| {
-            echoed_run(written, |joined| {
-                echo.strip_suffix(joined).is_some_and(|rest| rest.ends_with('\n'))
-            })
-        })
-        .unwrap_or(0..written.len().min(1));
+    let run = (0..written.len())
+        .find_map(|start| echoed_run(written, start, echo))
+        .or_else(|| written.front().is_some_and(|w| w.text.is_none()).then_some(0..1))
+        .unwrap_or_default();
     written.drain(run).collect()
 }
 
-/// The oldest run of consecutive messages in `written` with known texts
-/// that, joined with newlines, `matches`.
+/// The run of messages from `start` that `echo` echoes (see
+/// [`take_echoed`]): the one that is the echo, else the longest that's in
+/// it on whole lines. Only messages with known texts.
 fn echoed_run(
     written: &VecDeque<Written>,
-    matches: impl Fn(&str) -> bool,
+    start: usize,
+    echo: &str,
 ) -> Option<std::ops::Range<usize>> {
-    (0..written.len()).find_map(|start| {
-        let mut joined = String::new();
-        for (end, w) in written.iter().enumerate().skip(start) {
-            let text = w.text.as_deref()?.trim();
-            if end > start {
-                joined.push('\n');
-            }
-            joined.push_str(text);
-            if matches(&joined) {
-                return Some(start..end + 1);
-            }
+    let mut joined = String::new();
+    let mut within = None;
+    for (end, w) in written.iter().enumerate().skip(start) {
+        let Some(text) = w.text.as_deref() else { break };
+        if end > start {
+            joined.push('\n');
         }
-        None
-    })
+        joined.push_str(text.trim());
+        if joined == echo {
+            return Some(start..end + 1);
+        }
+        if on_whole_lines(echo, &joined) {
+            within = Some(start..end + 1);
+        }
+    }
+    within
+}
+
+/// `part` is in `text` as whole lines.
+fn on_whole_lines(text: &str, part: &str) -> bool {
+    !part.is_empty()
+        && text.match_indices(part).any(|(at, _)| {
+            let before = text.get(..at).unwrap_or_default();
+            let after = text.get(at + part.len()..).unwrap_or_default();
+            (before.is_empty() || before.ends_with('\n'))
+                && (after.is_empty() || after.starts_with('\n'))
+        })
 }
 
 /// [`Thread::written`] from a handoff's ids and texts. Texts that don't pair
@@ -2873,9 +2886,10 @@ mod tests {
     }
 
     #[test]
-    fn an_echo_that_matches_nothing_takes_the_oldest() {
+    fn an_echo_of_nothing_we_wrote_takes_nothing() {
         let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
-        assert_eq!(take(&mut queue, "said differently"), [Some(1)]);
+        assert!(take(&mut queue, "a hook's context").is_empty());
+        assert_eq!(queue.len(), 2);
         assert_eq!(take(&mut queue, "b"), [Some(2)]);
     }
 
@@ -2899,9 +2913,24 @@ mod tests {
         assert_eq!(take(&mut queue, "a"), [Some(1)]);
         assert_eq!(take(&mut queue, "a\nb"), [Some(2)]);
         assert!(queue.is_empty());
-        // Only on a line boundary: "xb" doesn't end with message "b".
+        // Only on whole lines: "xb" doesn't hold message "b".
         let mut queue = written(&[(Some(1), Some("first")), (Some(2), Some("b"))]);
-        assert_eq!(take(&mut queue, "xb"), [Some(1)]);
+        assert!(take(&mut queue, "xb").is_empty());
+        // Merged with a task notification, either way round.
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "<task-notification>x</task-notification>\na"), [Some(1)]);
+        assert_eq!(take(&mut queue, "b\n<task-notification>y</task-notification>"), [Some(2)]);
+    }
+
+    #[test]
+    fn echoes_take_the_run_the_cli_read_first() {
+        // "a" and "b" merged: "a" alone, then "a\nb", which is also a later
+        // message's text exactly. The CLI read "b" (in order), not that one.
+        let mut queue =
+            written(&[(Some(1), Some("a")), (Some(2), Some("b")), (Some(3), Some("a\nb"))]);
+        assert_eq!(take(&mut queue, "a"), [Some(1)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(2)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(3)]);
     }
 
     #[test]
