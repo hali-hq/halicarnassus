@@ -29,6 +29,19 @@ else
   echo "MODE edited"
   if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
   echo "BASE $base HEAD"
+  # Only edits inside this checkout: git rejects the whole list over one
+  # outside it (a script in /tmp). `top` is a physical path, so try a path's
+  # folder resolved too, for checkouts reached through a symlink.
+  n=$#
+  for f do
+    case "$f" in
+      "$top"/*) set -- "$@" "$f" ;;
+      *) d=$(cd "${f%/*}" 2>/dev/null && pwd -P) && case "$d/" in
+           "$top"/*) set -- "$@" "$d/${f##*/}" ;;
+         esac ;;
+    esac
+  done
+  shift "$n"
   [ $# -eq 0 ] && { echo "TOP $top"; exit 0; }
 fi
 echo "TOP $top"
@@ -291,6 +304,56 @@ mod tests {
         assert!(scan.files.is_empty());
         assert_eq!(parse_scan("NOGIT\n"), Ok(None));
         assert!(parse_scan("fatal: something\n").is_err());
+    }
+
+    /// Runs [`SCAN`] for real, in a fresh repo on its main branch (so "edited" mode).
+    #[test]
+    fn edits_outside_the_checkout_are_left_out() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("hal-changes-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        let outside = std::env::temp_dir().join("hal-changes-outside.txt");
+        let scan = |edited: &[&std::path::Path]| {
+            let out = Command::new("sh")
+                .args(["-c", SCAN, "sh"])
+                .args(edited)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            let scan = parse_scan(&String::from_utf8_lossy(&out.stdout)).unwrap().unwrap();
+            scan.files.into_iter().map(|f| f.path).collect::<Vec<_>>()
+        };
+        assert_eq!(scan(&[&repo.join("a.txt"), &outside]), ["a.txt"]);
+        // Nothing left inside: no files, not every change in the checkout.
+        assert!(scan(&[&outside]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

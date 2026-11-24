@@ -26,12 +26,16 @@ pub struct Mention<'a> {
     pub kind: MentionKind<'a>,
 }
 
-/// Every mention in `text`, in order. An `@` only starts one at the start of
-/// a word (so `a@b.com` isn't one), and punctuation right after it (`@a.rs,`)
-/// isn't part of it.
+/// Every mention in `text`, in order and never overlapping. An `@` only
+/// starts one at the start of a word (so `a@b.com` isn't one), and not inside
+/// a quoted mention (`@"a @b.md"` is one); punctuation right after it
+/// (`@a.rs,`) isn't part of it.
 pub fn parse(text: &str) -> Vec<Mention<'_>> {
-    let mut found = Vec::new();
+    let mut found: Vec<Mention<'_>> = Vec::new();
     for (at, _) in text.match_indices('@') {
+        if found.last().is_some_and(|m| at < m.range.end) {
+            continue;
+        }
         if !text[..at].chars().next_back().is_none_or(char::is_whitespace) {
             continue;
         }
@@ -237,6 +241,18 @@ mod tests {
         assert_eq!(
             kinds("@a\n@b"),
             [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]
+        );
+    }
+
+    #[test]
+    fn an_at_inside_a_quoted_mention_is_part_of_it() {
+        let text = "see @\"notes @home.md\" and @b.md";
+        assert_eq!(
+            kinds(text),
+            [
+                ("@\"notes @home.md\"", MentionKind::File("notes @home.md")),
+                ("@b.md", MentionKind::File("b.md")),
+            ]
         );
     }
 

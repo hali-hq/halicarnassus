@@ -505,7 +505,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.clamp_offset(range.start)..self.clamp_offset(range.end);
+        let range = clamp_range(&self.content, range);
         self.will_edit(&range, text);
         self.content.replace_range(range.clone(), text);
         self.adjust_spans(&range, text.len());
@@ -1004,11 +1004,7 @@ impl TextInput {
 
     /// Layouts can lag the content by a frame; never hand out an invalid offset.
     fn clamp_offset(&self, offset: usize) -> usize {
-        let mut offset = offset.min(self.content.len());
-        while !self.content.is_char_boundary(offset) {
-            offset -= 1;
-        }
-        offset
+        clamp_to_boundary(&self.content, offset)
     }
 
     fn line_start(&self, offset: usize) -> usize {
@@ -1725,9 +1721,39 @@ impl Element for InputElement {
     }
 }
 
+/// `offset`, moved back to a char boundary inside `text`.
+fn clamp_to_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// `range` made safe to edit `text` with: both ends on char boundaries inside it, in order.
+/// Plugins pass ranges (`replace-input-range`), and a reversed one would panic in
+/// `String::replace_range`.
+fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let (start, end) = (clamp_to_boundary(text, range.start), clamp_to_boundary(text, range.end));
+    start.min(end)..start.max(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::reversed_empty_ranges, reason = "reversed ranges are what's under test")]
+    fn ranges_from_plugins_are_clamped_and_ordered() {
+        let text = "héllo"; // é is two bytes: 1..3
+        assert_eq!(clamp_range(text, 1..3), 1..3);
+        assert_eq!(clamp_range(text, 5..2), 1..5);
+        assert_eq!(clamp_range(text, 2..99), 1..6);
+        assert_eq!(clamp_range(text, 99..0), 0..6);
+        let mut edited = text.to_owned();
+        edited.replace_range(clamp_range(text, 4..1), "x");
+        assert_eq!(edited, "hxlo");
+    }
 
     fn span(range: Range<usize>) -> Span {
         Span { range, action: "open".into(), label: String::new() }

@@ -502,7 +502,7 @@ fn hand_over_and_exec(
         }
     }
     for proc in &handoff.processes {
-        for fd in [Some(proc.out_fd), Some(proc.in_fd), proc.master_fd].into_iter().flatten() {
+        for fd in [Some(proc.out_fd), proc.in_fd, proc.master_fd].into_iter().flatten() {
             crate::claude::session::set_cloexec(fd, true);
         }
     }

@@ -23,7 +23,7 @@
 //! A `*` right after a word lets that word go on: `hal(thread se*)` covers
 //! `thread send`, as `Bash(hal thread se*)` does in Claude Code.
 //!
-//! `thread ls`/`rm` count as `thread list`/`delete`, and a plugin in `call`
+//! `thread ls`/`rm`/`mv` count as `thread list`/`delete`/`move`, and a plugin in `call`
 //! counts by its full id, so a rule can't be dodged by another spelling.
 
 use crate::thread::PermissionRules;
@@ -201,11 +201,9 @@ pub fn without_options_end(args: &[String]) -> Vec<String> {
 fn canonical(command: &[String], resolve: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut command = without_options_end(command);
     match command.as_mut_slice() {
-        [first, sub, ..] if first == "thread" => match sub.as_str() {
-            "ls" => *sub = "list".to_owned(),
-            "rm" => *sub = "delete".to_owned(),
-            _ => {}
-        },
+        [first, sub, ..] if first == "thread" => {
+            *sub = super::cli_thread::subcommand(sub).to_owned();
+        }
         [first, plugin, ..] if first == "call" => {
             if let Some(id) = resolve(plugin) {
                 *plugin = id;
@@ -367,6 +365,8 @@ mod tests {
         assert!(matches!(decide_for(&r, "call tasks done T-1"), Some(Decision::Deny(_))));
         let r = rules(&[], &["hal(call tasks)"], &[]);
         assert!(matches!(decide_for(&r, "call hal.tasks list"), Some(Decision::Deny(_))));
+        let r = rules(&[], &["hal(thread move)"], &[]);
+        assert!(matches!(decide_for(&r, "thread mv ab --project x"), Some(Decision::Deny(_))));
     }
 
     #[test]
