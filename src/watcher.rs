@@ -49,6 +49,9 @@ const MAX_WAIT: Duration = Duration::from_secs(1);
 /// How long FSEvents gathers events before handing them over (the first after
 /// a quiet spell comes at once).
 const LATENCY: Duration = Duration::from_millis(50);
+/// A project forgets the ignore decisions it cached past this many folders
+/// (a project at `~` sees changes all over).
+const MAX_CACHED_DIRS: usize = 20_000;
 
 pub type WatchId = u64;
 
@@ -68,10 +71,13 @@ pub struct Change {
     /// or a folder above it, when it was moved or removed. For a project:
     /// not its git folder (that's [`Change::git`]).
     pub paths: Vec<PathBuf>,
+    /// Some of `paths` were created, removed or renamed, not only written.
+    pub names: bool,
     /// The project's repository state moved: a commit, a checkout, staging,
     /// a branch moving, a worktree added or removed.
     pub git: bool,
-    /// Events were dropped: what's watched may have changed anywhere.
+    /// Events were dropped, or a project's ignore rules changed: what's
+    /// watched may have changed anywhere.
     pub rescan: bool,
 }
 
@@ -82,18 +88,19 @@ impl Change {
 
     /// Fold a later change into this one.
     pub fn merge(&mut self, later: Change) {
-        for path in later.paths {
-            if !self.paths.contains(&path) {
-                self.paths.push(path);
-            }
-        }
+        // Sorted, not searched: two bursts can hold thousands of paths each.
+        self.paths.extend(later.paths);
+        self.paths.sort_unstable();
+        self.paths.dedup();
+        self.names |= later.names;
         self.git |= later.git;
         self.rescan |= later.rescan;
     }
 }
 
 /// Called on the main thread with each change, or once with an error if the
-/// watch couldn't start (the path, or a project's folder, isn't there).
+/// watch couldn't start (the path, or a project's folder, isn't there); the
+/// watch is gone then.
 pub type Handler = Rc<dyn Fn(Result<Change, String>, &mut App)>;
 
 #[derive(Default)]
@@ -145,8 +152,12 @@ fn deliver(batch: Vec<Out>, cx: &mut App) {
             Out::Changed(id, change) => (id, Ok(change)),
             Out::Failed(id, err) => (id, Err(err)),
         };
-        // Cloned out: a handler may watch or unwatch.
-        let handler = cx.try_global::<Handlers>().and_then(|h| h.0.get(&id)).cloned();
+        // Cloned out: a handler may watch or unwatch. A watch that failed
+        // is over: its handler goes.
+        let handler = match &result {
+            Ok(_) => cx.try_global::<Handlers>().and_then(|h| h.0.get(&id)).cloned(),
+            Err(_) => cx.default_global::<Handlers>().0.remove(&id),
+        };
         if let Some(handler) = handler {
             handler(result, cx);
         }
@@ -154,16 +165,14 @@ fn deliver(batch: Vec<Out>, cx: &mut App) {
 }
 
 /// Watch `path`; `handler` hears about changes until [`unwatch`]. Returns at
-/// once: the native watch starts on the watcher's thread.
-pub fn watch(path: &Path, scope: Scope, handler: Handler, cx: &mut App) -> WatchId {
+/// once: the native watch starts on the watcher's thread, and if it can't,
+/// `handler` hears why. Fails only if the watcher isn't running.
+pub fn watch(path: &Path, scope: Scope, handler: Handler, cx: &mut App) -> Result<WatchId, String> {
+    let tx = TO_WORKER.get().ok_or("the file watcher isn't running")?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let Some(tx) = TO_WORKER.get() else {
-        handler(Err("the file watcher isn't running".into()), cx);
-        return id;
-    };
     cx.default_global::<Handlers>().0.insert(id, handler);
     let _ = tx.send(Msg::Watch(id, path.to_owned(), scope));
-    id
+    Ok(id)
 }
 
 pub fn unwatch(id: WatchId, cx: &mut App) {
@@ -276,8 +285,9 @@ impl Worker {
             return;
         }
         let structural = match event.kind {
-            EventKind::Create(_) | EventKind::Remove(_) => true,
-            EventKind::Modify(ModifyKind::Name(_)) => true,
+            EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(_)) => true,
             EventKind::Modify(ModifyKind::Metadata(_)) | EventKind::Access(_) => {
                 // Permissions, times and xattrs say nothing about contents.
                 return;
@@ -301,8 +311,14 @@ impl Worker {
         let mut batch = Vec::new();
         for (id, sub) in &mut self.subs {
             let mut change = sub.filter(&pending);
-            change.rescan = rescan_all
-                || rescan.iter().any(|p| p.starts_with(&sub.path) || sub.path.starts_with(p));
+            // A project against every folder it watches: a worktree's git
+            // folder is outside it. (A path's root may be far above it.)
+            let lost = |watched: &PathBuf| {
+                rescan.iter().any(|p| p.starts_with(watched) || watched.starts_with(p))
+            };
+            change.rescan |= rescan_all
+                || lost(&sub.path)
+                || (sub.project.is_some() && sub.roots.iter().any(lost));
             if !change.is_empty() {
                 batch.push(Out::Changed(*id, change));
             }
@@ -423,19 +439,28 @@ impl Sub {
                 for (path, &structural) in pending {
                     if path.starts_with(&self.path) || (structural && self.path.starts_with(path)) {
                         change.paths.push(path.clone());
+                        change.names |= structural;
                     }
                 }
             }
             Some(project) => {
-                // A changed ignore file changes what's ignored.
+                // Read the ignore files again when one changed: files may
+                // have become ignored, or not, without any event of their
+                // own, so the project looks at everything again.
                 if pending.keys().any(|p| project.is_ignore_file(p)) {
+                    project.forget_ignores();
+                    change.rescan = true;
+                } else if project.dirs.len() > MAX_CACHED_DIRS {
                     project.forget_ignores();
                 }
                 for (path, &structural) in pending {
                     match project.classify(path, structural) {
                         Kind::Skip => {}
                         Kind::Git => change.git = true,
-                        Kind::Tree => change.paths.push(path.clone()),
+                        Kind::Tree => {
+                            change.paths.push(path.clone());
+                            change.names |= structural;
+                        }
                     }
                 }
             }
@@ -478,10 +503,12 @@ struct Project {
     common_dir: Option<PathBuf>,
     /// Where ignore files start to count: the repository's top, else the root.
     top: PathBuf,
-    /// Ignore files per folder, most important first.
-    matchers: HashMap<PathBuf, Arc<Vec<Gitignore>>>,
-    /// `info/exclude`, then git's global excludes.
-    repo_wide: Arc<Vec<Gitignore>>,
+    /// Each folder's ignore files, as read so far.
+    rules: HashMap<PathBuf, Arc<DirRules>>,
+    /// The repository's `info/exclude`.
+    exclude: Option<Gitignore>,
+    /// Git's global excludes (`core.excludesFile`).
+    global: Option<Gitignore>,
     /// Folders known to be ignored (or not), themselves or by a parent.
     dirs: HashMap<PathBuf, bool>,
 }
@@ -513,8 +540,9 @@ impl Project {
             git_dir,
             common_dir,
             top,
-            matchers: HashMap::new(),
-            repo_wide: Arc::default(),
+            rules: HashMap::new(),
+            exclude: None,
+            global: None,
             dirs: HashMap::new(),
         };
         project.forget_ignores();
@@ -526,20 +554,17 @@ impl Project {
     }
 
     fn forget_ignores(&mut self) {
-        self.matchers.clear();
+        self.rules.clear();
         self.dirs.clear();
-        let mut repo_wide = Vec::new();
+        self.exclude = None;
+        self.global = None;
         if let Some(common) = &self.common_dir {
             let mut builder = GitignoreBuilder::new(&self.top);
-            if builder.add(common.join("info/exclude")).is_none()
-                && let Ok(exclude) = builder.build()
-            {
-                repo_wide.push(exclude);
+            if builder.add(common.join("info/exclude")).is_none() {
+                self.exclude = builder.build().ok();
             }
-            let (global, _) = GitignoreBuilder::new(&self.top).build_global();
-            repo_wide.push(global);
+            self.global = Some(GitignoreBuilder::new(&self.top).build_global().0);
         }
-        self.repo_wide = Arc::new(repo_wide);
     }
 
     fn is_ignore_file(&self, path: &Path) -> bool {
@@ -593,63 +618,82 @@ impl Project {
         if let Some(&known) = self.dirs.get(dir) {
             return known;
         }
-        let ignored =
-            dir.parent().is_some_and(|parent| self.dir_ignored(parent)) || self.matches(dir, true);
+        // Under an ignored folder: not worth remembering (`target/` alone
+        // makes thousands of folders).
+        if dir.parent().is_some_and(|parent| self.dir_ignored(parent)) {
+            return true;
+        }
+        let ignored = self.matches(dir, true);
         self.dirs.insert(dir.to_owned(), ignored);
         ignored
     }
 
-    /// What the ignore files say about `path` itself, the nearest first.
+    /// What the ignore files say about `path` itself, as the index's walker
+    /// reads them: `.ignore` files beat `.gitignore` ones at any level, the
+    /// nearest first, then `info/exclude` and the global excludes. A nested
+    /// repository's rules stop at its top.
     fn matches(&mut self, path: &Path, is_dir: bool) -> bool {
-        let dirs: Vec<PathBuf> = path
-            .ancestors()
-            .skip(1)
-            .take_while(|dir| dir.starts_with(&self.top))
-            .map(Path::to_owned)
-            .collect();
-        for dir in dirs {
-            for matcher in self.matchers_in(&dir).iter() {
-                match matcher.matched(path, is_dir) {
-                    Match::None => {}
-                    Match::Ignore(_) => return true,
-                    Match::Whitelist(_) => return false,
-                }
+        let mut rules = Vec::new();
+        let mut nested = false;
+        let top = self.top.clone();
+        for dir in path.ancestors().skip(1).take_while(|dir| dir.starts_with(&top)) {
+            let found = self.rules_in(dir);
+            let repo = found.repo;
+            rules.push(found);
+            if repo && dir != top {
+                nested = true;
+                break;
             }
         }
-        for matcher in self.repo_wide.iter() {
-            match matcher.matched(path, is_dir) {
-                Match::None => {}
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-            }
-        }
-        false
+        let decided = |matcher: &Gitignore| match matcher.matched(path, is_dir) {
+            Match::None => None,
+            Match::Ignore(_) => Some(true),
+            Match::Whitelist(_) => Some(false),
+        };
+        let ignores = rules.iter().filter_map(|r| r.ignore.as_ref());
+        let gitignores = rules.iter().filter_map(|r| r.gitignore.as_ref());
+        let exclude = self.exclude.as_ref().filter(|_| !nested);
+        ignores
+            .chain(gitignores)
+            .chain(exclude)
+            .chain(self.global.as_ref())
+            .find_map(decided)
+            .unwrap_or(false)
     }
 
-    /// The ignore files in `dir`: `.ignore` beats `.gitignore`, which only
-    /// counts in a repository (as for the index's walker).
-    fn matchers_in(&mut self, dir: &Path) -> Arc<Vec<Gitignore>> {
-        if let Some(found) = self.matchers.get(dir) {
+    /// The ignore files in `dir`. `.gitignore` only counts in a repository,
+    /// as for the index's walker.
+    fn rules_in(&mut self, dir: &Path) -> Arc<DirRules> {
+        if let Some(found) = self.rules.get(dir) {
             return found.clone();
         }
-        let names: &[&str] = if self.in_git() { &[".ignore", ".gitignore"] } else { &[".ignore"] };
-        let mut found = Vec::new();
-        for name in names {
+        let read = |name: &str| {
             let file = dir.join(name);
             if !file.is_file() {
-                continue;
+                return None;
             }
             let mut builder = GitignoreBuilder::new(dir);
-            if builder.add(&file).is_none()
-                && let Ok(matcher) = builder.build()
-            {
-                found.push(matcher);
+            if builder.add(&file).is_some() {
+                return None;
             }
-        }
-        let found = Arc::new(found);
-        self.matchers.insert(dir.to_owned(), found.clone());
+            builder.build().ok()
+        };
+        let found = Arc::new(DirRules {
+            ignore: read(".ignore"),
+            gitignore: if self.in_git() { read(".gitignore") } else { None },
+            repo: dir.join(".git").exists(),
+        });
+        self.rules.insert(dir.to_owned(), found.clone());
         found
     }
+}
+
+/// One folder's ignore files.
+struct DirRules {
+    ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+    /// It's a repository's top (it has a `.git`).
+    repo: bool,
 }
 
 /// Whether a change at `rel` in a git folder moves the repository's state.
@@ -728,6 +772,44 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "out/\n").unwrap();
         let change = sub.filter(&pending(&[(&root.join(".gitignore"), true), (&file, false)]));
         assert_eq!(change.paths, [root.join(".gitignore")]);
+        assert!(change.rescan, "what the index holds changed without events of its own");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignore_files_beat_gitignores_and_rules_stop_at_a_nested_repository() {
+        let root = scratch("precedence");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/lib/.git")).unwrap();
+        // The root's `.ignore` keeps what the nearer `.gitignore` drops.
+        std::fs::write(root.join(".ignore"), "!keep.log\n").unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "*.log\n").unwrap();
+        // The outer repository's rules don't reach into the nested one.
+        std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        let mut sub = Sub::new(&root, Scope::Project).unwrap();
+        let change = sub.filter(&pending(&[
+            (&root.join("sub/keep.log"), false),
+            (&root.join("sub/drop.log"), false),
+            (&root.join("x.tmp"), false),
+            (&root.join("vendor/lib/y.tmp"), false),
+        ]));
+        assert_eq!(change.paths, [root.join("sub/keep.log"), root.join("vendor/lib/y.tmp")]);
+        // What the index's walker keeps, the same way.
+        for file in ["sub/keep.log", "sub/drop.log", "x.tmp", "vendor/lib/y.tmp"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let mut walked: Vec<PathBuf> = ignore::WalkBuilder::new(&root)
+            .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| e.into_path())
+            .filter(|p| p.file_name().is_some_and(|n| n != ".ignore" && n != ".gitignore"))
+            .collect();
+        walked.sort();
+        assert_eq!(walked, change.paths);
         let _ = std::fs::remove_dir_all(&root);
     }
 

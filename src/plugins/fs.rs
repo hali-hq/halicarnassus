@@ -180,8 +180,18 @@ pub fn set_watch(plugin: &str, path: PathBuf, on: bool, cx: &mut App) {
             let (owner, watched) = key.clone();
             let handler: watcher::Handler =
                 Rc::new(move |change, cx| changed(&owner, &watched, change, cx));
-            let id = watcher::watch(&key.1, Scope::Path, handler, cx);
-            cx.default_global::<Watches>().0.insert(key, Watching { id, missed: false });
+            match watcher::watch(&key.1, Scope::Path, handler, cx) {
+                Ok(id) => {
+                    cx.default_global::<Watches>().0.insert(key, Watching { id, missed: false });
+                }
+                Err(err) => {
+                    plugin_log!(
+                        plugin,
+                        "[plugins] {plugin}: can't watch {}: {err}",
+                        key.1.display()
+                    );
+                }
+            }
         }
         (false, Some(id)) => {
             watcher::unwatch(id, cx);

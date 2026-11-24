@@ -5,9 +5,12 @@
 //! ([`ensure`]), then kept up to date from file events ([`crate::watcher`]):
 //! what changed is applied to the list off the main thread, and plugins
 //! hear `files-changed` with the project's folder, for that and for its
-//! repository's state moving (a commit, a checkout, staging). Only if the
-//! folder can't be watched does the index fall back to walking it again
-//! once it's [`REINDEX_AFTER`] old.
+//! repository's state moving (a commit, a checkout, staging). The home
+//! folder and `/` aren't watched (something in them changes all the time),
+//! nor is a folder whose watch failed: their index is walked again when
+//! asked for once it's [`REINDEX_AFTER`] old, as before file events. A
+//! folder with more than [`MAX_FILES`] files is watched, but its index holds
+//! only part of it, so files coming or going there mean walking it again.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -45,6 +48,11 @@ pub struct ProjectInfo {
     watch: Watch,
     /// Changes heard while `indexing`: applied once it's done.
     pending: Option<Change>,
+    /// The folder with symlinks resolved, as file events name it (`/tmp` is
+    /// `/private/tmp`). Found by the first walk.
+    canonical: Option<PathBuf>,
+    /// The walk stopped at [`MAX_FILES`]: the index is only part of the folder.
+    capped: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +60,10 @@ enum Watch {
     #[default]
     Off,
     On,
-    /// The folder couldn't be watched: the index is walked again when stale.
-    Failed,
+    /// Not watched: the home folder or `/` (changes all over, most of them
+    /// past what the index holds), or the watch failed. The index is walked
+    /// again when asked for and stale, as before file events.
+    Polled,
 }
 
 #[derive(Default)]
@@ -75,7 +85,7 @@ pub fn ensure(path: &Path, cx: &mut App) {
             !info.indexing
                 && info
                     .indexed_at
-                    .is_none_or(|at| info.watch == Watch::Failed && at.elapsed() > REINDEX_AFTER),
+                    .is_none_or(|at| info.watch == Watch::Polled && at.elapsed() > REINDEX_AFTER),
             !info.probed,
         ),
         None => (true, true),
@@ -90,21 +100,27 @@ pub fn ensure(path: &Path, cx: &mut App) {
 
     if needs_index {
         info.indexing = true;
+        // Watch before the walk: what changes while it runs is applied after it.
+        let start_watch = info.watch == Watch::Off && !too_broad(path);
         if info.watch == Watch::Off {
-            // Before the walk: what changes while it runs is applied after it.
-            info.watch = Watch::On;
+            info.watch = if start_watch { Watch::On } else { Watch::Polled };
+        }
+        if start_watch {
             let root = path.to_owned();
             let handler: watcher::Handler = Rc::new(move |change, cx| changed(&root, change, cx));
-            watcher::watch(path, Scope::Project, handler, cx);
+            if let Err(err) = watcher::watch(path, Scope::Project, handler, cx) {
+                watch_failed(path, &err, cx);
+            }
         }
         let root = path.to_owned();
         let task = cx.background_spawn(async move {
             let files = index_files(&root);
-            (root, files)
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+            (root, Outcome { files: Some(files), canonical: Some(canonical), relevant: false })
         });
         cx.spawn(async move |cx| {
-            let (root, files) = task.await;
-            cx.update(|cx| indexed(&root, Some(files), cx));
+            let (root, outcome) = task.await;
+            cx.update(|cx| indexed(&root, outcome, cx));
         })
         .detach();
     }
@@ -187,13 +203,7 @@ pub fn skill_commands(info: &ProjectInfo) -> Vec<CommandInfo> {
 fn changed(root: &Path, change: Result<Change, String>, cx: &mut App) {
     let change = match change {
         Ok(change) => change,
-        Err(err) => {
-            log!("[project] can't watch {}; re-indexing it when asked: {err}", root.display());
-            if let Some(info) = cx.default_global::<Projects>().0.get_mut(root) {
-                info.watch = Watch::Failed;
-            }
-            return;
-        }
+        Err(err) => return watch_failed(root, &err, cx),
     };
     let Some(info) = cx.default_global::<Projects>().0.get_mut(root) else { return };
     if info.indexing {
@@ -203,37 +213,61 @@ fn changed(root: &Path, change: Result<Change, String>, cx: &mut App) {
     update(root, change, cx);
 }
 
+/// The home folder and `/` aren't watched: something changes in them all
+/// the time, mostly in what the index can't hold (`~/Library`).
+fn too_broad(path: &Path) -> bool {
+    path.parent().is_none() || std::env::var_os("HOME").is_some_and(|home| path == home)
+}
+
+fn watch_failed(root: &Path, err: &str, cx: &mut App) {
+    log!("[project] can't watch {}; re-indexing it when asked: {err}", root.display());
+    if let Some(info) = cx.default_global::<Projects>().0.get_mut(root) {
+        info.watch = Watch::Polled;
+    }
+}
+
+/// What a walk or an update found.
+struct Outcome {
+    /// The new list; `None` when no file came or went.
+    files: Option<Vec<String>>,
+    /// From a walk: the folder with symlinks resolved.
+    canonical: Option<PathBuf>,
+    /// Something plugins see changed besides the list: a listed file was
+    /// written, or the repository's state moved.
+    relevant: bool,
+}
+
 /// Apply `change` to the index off the main thread.
 fn update(root: &Path, change: Change, cx: &mut App) {
     let Some(info) = cx.default_global::<Projects>().0.get_mut(root) else { return };
     info.indexing = true;
     let files = info.files.clone();
+    let capped = info.capped;
+    let canonical = info.canonical.clone().unwrap_or_else(|| root.to_owned());
+    let task = cx.background_spawn(async move { apply(&canonical, &files, capped, &change) });
     let root = root.to_owned();
-    let task = cx.background_spawn(async move {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let files = apply(&canonical, &files, &change);
-        (root, files)
-    });
     cx.spawn(async move |cx| {
-        let (root, files) = task.await;
-        cx.update(|cx| indexed(&root, files, cx));
+        let outcome = task.await;
+        cx.update(|cx| indexed(&root, outcome, cx));
     })
     .detach();
 }
 
-/// A walk or an update finished: `files` is the new list, `None` when no
-/// file came or went (only contents changed, or the repository's state).
-/// Plugins hear about it unless a walk found what the index had, and
-/// changes that came meanwhile are applied next.
-fn indexed(root: &Path, files: Option<Vec<String>>, cx: &mut App) {
+/// A walk or an update finished. Plugins hear about it if the list changed,
+/// a listed file was written or the repository's state moved (and after the
+/// first walk); then changes that came meanwhile are applied.
+fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
     let mut pending = None;
-    let mut announce = true;
+    let mut announce = outcome.relevant;
     cx.update_global::<Projects, _>(|projects, _| {
         let info = projects.0.entry(root.to_owned()).or_default();
-        if let Some(files) = files {
-            // A walk of an unwatched folder that found nothing new.
-            announce = info.indexed_at.is_none() || *info.files != files;
+        if let Some(files) = outcome.files {
+            announce |= info.indexed_at.is_none() || *info.files != files;
+            info.capped = files.len() >= MAX_FILES;
             info.files = Arc::new(files);
+        }
+        if outcome.canonical.is_some() {
+            info.canonical = outcome.canonical;
         }
         info.indexed_at = Some(Instant::now());
         info.indexing = false;
@@ -248,14 +282,33 @@ fn indexed(root: &Path, files: Option<Vec<String>>, cx: &mut App) {
     }
 }
 
-/// The index `files` of `root` (canonical) after `change`, or `None` if no
-/// file came or went. New folders are walked; lost events, or the root or a
-/// folder above it moving, mean walking everything again.
-fn apply(root: &Path, files: &[String], change: &Change) -> Option<Vec<String>> {
-    if change.rescan || change.paths.iter().any(|p| root.starts_with(p)) {
+/// The index `files` of `root` (canonical) after `change`. New folders are
+/// walked; lost events, the ignore rules or the root moving mean walking
+/// everything again. A `capped` index holds only part of the folder, so a
+/// file coming or going there walks it again too (still capped, but the
+/// same part), and a file it doesn't list being written changes nothing.
+fn apply(root: &Path, files: &[String], capped: bool, change: &Change) -> Outcome {
+    let rel_of = |path: &Path| {
+        let rel = path.strip_prefix(root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    };
+    let written =
+        change.paths.iter().any(|p| rel_of(p).is_some_and(|rel| files.binary_search(&rel).is_ok()));
+    let relevant = change.git || written;
+    if change.rescan || (capped && change.names) || change.paths.iter().any(|p| root.starts_with(p))
+    {
         let fresh = index_files(root);
-        return (fresh != files).then_some(fresh);
+        return Outcome { files: (fresh != files).then_some(fresh), canonical: None, relevant };
     }
+    if capped {
+        return Outcome { files: None, canonical: None, relevant };
+    }
+    Outcome { files: apply_names(root, files, change), canonical: None, relevant }
+}
+
+/// [`apply`] for an index that holds the whole folder: the new list, or
+/// `None` if no file came or went.
+fn apply_names(root: &Path, files: &[String], change: &Change) -> Option<Vec<String>> {
     // Whether the index has anything starting with `prefix` (it's sorted).
     let holds = |prefix: &str| {
         let ix = files.partition_point(|f| f.as_str() < prefix);
@@ -401,8 +454,9 @@ mod tests {
             [".gitignore", "README.md", "src/main.rs", "src/old/a.rs", "src/old/b.rs"]
         );
 
-        // Written: nothing came or went.
-        assert_eq!(apply(&root, &files, &change(&[root.join("src/main.rs")])), None);
+        // Written: nothing came or went, but plugins hear about it.
+        let written = apply(&root, &files, false, &change(&[root.join("src/main.rs")]));
+        assert!(written.files.is_none() && written.relevant);
 
         // A file added, a file removed, a folder moved, an ignored folder made.
         std::fs::write(root.join("src/new.rs"), "x").unwrap();
@@ -410,26 +464,48 @@ mod tests {
         std::fs::rename(root.join("src/old"), root.join("src/moved")).unwrap();
         std::fs::create_dir_all(root.join("out")).unwrap();
         std::fs::write(root.join("out/bin"), "x").unwrap();
-        let next = apply(
-            &root,
-            &files,
-            &change(&[
+        let moved = Change {
+            names: true,
+            ..change(&[
                 root.join("src/new.rs"),
                 root.join("README.md"),
                 root.join("src/old"),
                 root.join("src/moved"),
-            ]),
-        )
-        .unwrap();
+            ])
+        };
+        let next = apply(&root, &files, false, &moved).files.unwrap();
         assert_eq!(
             next,
             [".gitignore", "src/main.rs", "src/moved/a.rs", "src/moved/b.rs", "src/new.rs"]
         );
         assert_eq!(next, index_files(&root), "the same as walking again");
 
+        // A file made and gone within one burst: nothing to tell.
+        let fleeting = apply(&root, &next, false, &change(&[root.join("src/tmp.rs")]));
+        assert!(fleeting.files.is_none() && !fleeting.relevant);
+
         // The root going means walking it: nothing's left.
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(apply(&root, &next, &change(&[root.clone()])), Some(Vec::new()));
+        let gone = apply(&root, &next, false, &change(std::slice::from_ref(&root)));
+        assert_eq!(gone.files, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_capped_index_walks_again_for_names_and_ignores_unlisted_writes() {
+        let root = scratch("capped");
+        std::fs::write(root.join("a.rs"), "x").unwrap();
+        std::fs::write(root.join("b.rs"), "x").unwrap();
+        // As if the walk had stopped after `a.rs`.
+        let files = vec!["a.rs".to_owned()];
+        let unlisted = apply(&root, &files, true, &change(&[root.join("b.rs")]));
+        assert!(unlisted.files.is_none() && !unlisted.relevant, "a file it doesn't list");
+        let listed = apply(&root, &files, true, &change(&[root.join("a.rs")]));
+        assert!(listed.files.is_none() && listed.relevant, "a file it lists");
+        std::fs::write(root.join("c.rs"), "x").unwrap();
+        let named = Change { names: true, ..change(&[root.join("c.rs")]) };
+        let walked = apply(&root, &files, true, &named);
+        assert_eq!(walked.files.unwrap(), ["a.rs", "b.rs", "c.rs"], "walked again");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -459,7 +459,8 @@ impl Pane {
                 sh.jobs.insert(id, (job, self.key.clone(), root));
             }
             // Waiting for the user (asked again on `plugins-changed`), or
-            // declined; anything else is tried again later.
+            // declined; anything else (git missing) is tried again at the
+            // next `files-changed`, turn or Refresh, not on every render.
             Err(_) => {
                 sh.git_blocked = !matches!(host::capability("process"), CapabilityState::Allowed);
             }
