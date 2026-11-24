@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795542258,
+  "description": "The Changes panel (`plugins/changes`) asks `git` again for every checkout on screen once its scan is 10 s old (`STALE_SECS`), so changes made outside a thread show up. Since T-kzmu the host says `files-changed(root)` when files in an indexed folder change or its repository's state moves (commit, checkout, staging, branch moving). Listen to that instead (the checkout's folder must be indexed: `search_files` on it, as Files does) and drop the 10 s rescan, keeping the edit-driven settle timer if still useful. Measure idle epochs and `git` runs before and after with Changes open.",
+  "id": "T-80xj",
+  "labels": [
+    "performance"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Changes panel: refresh on files-changed, not a 10 s rescan",
+  "updated": 1795542258
+}

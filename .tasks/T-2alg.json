@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795542265,
+  "description": "The Git history panel (`plugins/git-history`) refreshes only when a thread's turn finishes (`TurnFinished` → `REFRESH_MS` timer), so commits, checkouts or rebases made in a terminal or another app don't show until then. Since T-kzmu the host sends `files-changed(root)` when a repository's state moves (HEAD, index, refs, packed-refs, worktrees). Refresh on that for the repositories it shows (their folder must be indexed: `search_files` on it, as Files does). Note `files-changed` also fires for plain file edits; refreshing the commit graph on those is wasted work, so consider whether the event should say whether git state moved (an additive field or a separate event) before wiring it up.",
+  "id": "T-2alg",
+  "labels": [
+    "performance"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Git history: refresh on files-changed, not only after a turn",
+  "updated": 1795542265
+}

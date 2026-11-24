@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1795542275,
+  "description": "`project::ensure` sends the watch to the watcher's thread and starts the first walk at the same time. FSEvents starts from \"now\" when the stream is created, so a change made in a folder the walk has already read, in the few tens of milliseconds before the stream starts, is never applied, until the next change there or a rescan. Fix: start the walk once the watcher says the watch is up (an ack from `Worker::add`), or walk again once after it.",
+  "id": "T-35tt",
+  "labels": [],
+  "priority": 4,
+  "size": "xs",
+  "status": "backlog",
+  "title": "Project index: a change during the first walk's first moments can be missed",
+  "updated": 1795542275
+}

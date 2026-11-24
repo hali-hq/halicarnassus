@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795542268,
+  "description": "`manager::watch` (`src/plugins/manager.rs`, `WATCH_EVERY` 700 ms) rescans the plugin folders on a timer for new or edited plugins (live reload, unpublished changes). Move it onto the app's file watcher (`src/watcher.rs`, `Scope::Path` or a scope that skips `target/`), as T-kzmu planned for later. Keep what the rescan decides (new plugin, edited source, live reload) and measure idle CPU before and after.",
+  "id": "T-n1kp",
+  "labels": [
+    "performance"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "todo",
+  "title": "Plugin folders: watch with the file watcher, not a 700 ms rescan",
+  "updated": 1795542268
+}

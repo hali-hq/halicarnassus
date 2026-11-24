@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1795542278,
+  "description": "`src/watcher.rs` uses only `notify`'s portable API (`RecommendedWatcher`), so it would run on inotify on Linux and `ReadDirectoryChangesW` on Windows, but only FSEvents on macOS has run (tests and measurements). inotify needs one watch per folder, so a big project can hit `fs.inotify.max_user_watches`; `notify` reports `MaxFilesWatch`, which the watcher logs and turns into a rescan of every watch. That path is untried. If the app ever targets Linux: run the watcher tests there, and fall back to the polled index (`Watch::Polled`) when the limit is hit.",
+  "id": "T-5x1h",
+  "labels": [],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "File watcher on Linux: untested, inotify watch limits",
+  "updated": 1795542278
+}

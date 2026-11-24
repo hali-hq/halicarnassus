@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1795542273,
+  "description": "The project index doesn't watch the home folder or `/` (`project::too_broad`): `~/Library` churns all the time and most of it is past the index's 30,000-file cap, so a watch would update the index every second. Those projects are re-walked when asked for and over 15 s old, as before T-kzmu, but Files no longer asks on a timer, so it refreshes only after a turn, on Refresh or on plugin changes. An option: watch them anyway and drop events outside the part the index holds, or keep a slow host-side re-walk while a pane shows them.",
+  "id": "T-46hz",
+  "labels": [],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "Files: a project at ~ or / only refreshes after a turn or Refresh",
+  "updated": 1795542273
+}
