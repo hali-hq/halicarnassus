@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Also left from T-5ocz: webview snapshots still run TIFFRepresentation + imageRepWithData + a full copy of the bitmap on the main thread (src/ui/webview.rs ~1376-1403); only the per-pixel conversion moved off. Copying straight from the CGImage needs objc2-core-graphics CGImage/CGDataProvider features and care with byte order and premultiplied alpha, checked on screen.",
       "thread": "Code Cleanup and Review"
+    },
+    {
+      "at": 1795500998,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-async-attachments, merged 9ebf98a, after three independent review rounds. New additive host function import-attachments(input, paths): images import in the background and every call gets one input-attachments event (empty if nothing imported), failures post a notification; the composer shows a pending chip per call, keeps drop order, and holds Enter until the images are in (only for real input: hal-driven Enter is refused first; editing the draft cancels the hold); pasted images store in the background too. prepare_resume runs in the background with later sends queued behind it. Echoes are matched by text (earliest run in reading order, merged inputs on whole lines; unknown echoes take nothing). Webview snapshots copy from the CGImage off the main thread (falling back to TIFF for other layouts or sizes).",
+      "thread": "Code Cleanup and Review"
     }
   ],
   "created": 1795491825,
@@ -15,7 +21,7 @@
   ],
   "priority": 4,
   "size": "m",
-  "status": "backlog",
+  "status": "done",
   "title": "Leftovers from T-5ocz/T-8qvs: async attachments and resume, echo matching",
-  "updated": 1795493033
+  "updated": 1795500998
 }
