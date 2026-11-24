@@ -1318,13 +1318,19 @@ fn haiku(models: &[ModelInfo]) -> Option<String> {
         .map(|m| m.value.clone())
 }
 
-/// The local model to use unasked: Qwen3.5 4B if it's served, else the
-/// first one.
+/// Local models to use unasked, best first: Qwen3.5 4B's multi-token
+/// prediction build, which keeps thinking's slow answers to ~6 s (against
+/// ~17 s for the plain build, as accurate; measured 2026-11-24), then the
+/// plain build.
+const LOCAL_PREFERRED: [&str; 2] = [":qwen3.5:4b-mtp-q4_K_M", ":qwen3.5:4b"];
+
+/// The local model to use unasked: the first of [`LOCAL_PREFERRED`] that's
+/// served, else the first local model.
 fn local_default(models: &[ModelInfo]) -> Option<String> {
     let local: Vec<&ModelInfo> = models.iter().filter(|m| flow::is_local(Some(&m.value))).collect();
-    local
+    LOCAL_PREFERRED
         .iter()
-        .find(|m| m.value.ends_with(":qwen3.5:4b"))
+        .find_map(|suffix| local.iter().find(|m| m.value.ends_with(suffix)))
         .or_else(|| local.first())
         .map(|m| m.value.clone())
 }
@@ -1949,5 +1955,26 @@ mod tests {
             "/Applications/Halicarnassus.app/Contents/MacOS/hal"
         );
         assert_eq!(hal_cli("/src/target/debug/halicarnassus"), "/src/target/debug/hal");
+    }
+
+    #[test]
+    fn the_mtp_build_is_preferred_locally() {
+        let info = |value: &str| ModelInfo {
+            value: value.into(),
+            display_name: value.into(),
+            description: String::new(),
+            effort_levels: Vec::new(),
+        };
+        let claude = info("claude-haiku-5-5");
+        let plain = info("hal.local:qwen3.5:4b");
+        let mtp = info("hal.local:qwen3.5:4b-mtp-q4_K_M");
+        let other = info("hal.local:gemma4:e4b");
+        let pick = |models: &[&ModelInfo]| {
+            local_default(&models.iter().map(|m| (*m).clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(pick(&[&claude, &other, &plain, &mtp]).as_deref(), Some(mtp.value.as_str()));
+        assert_eq!(pick(&[&other, &plain]).as_deref(), Some(plain.value.as_str()));
+        assert_eq!(pick(&[&claude, &other]).as_deref(), Some(other.value.as_str()));
+        assert_eq!(pick(&[&claude]), None);
     }
 }

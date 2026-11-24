@@ -20,7 +20,8 @@
 //!   call shows in its transcript and the turn ends.
 //! - **Server:** Settings › Providers › Local models: the URL (Ollama's by
 //!   default), what answers there, and its models for the picker. The
-//!   recommended model is Qwen3.5-4B (`qwen3.5:4b`).
+//!   recommended model is Qwen3.5-4B's multi-token prediction build
+//!   (`qwen3.5:4b-mtp-q4_K_M`); it can start Ollama when it's installed.
 //! - **Transport:** the host's HTTP ([`transport::Http`]), behind a small
 //!   interface; tests replay recorded Ollama responses.
 //!
@@ -72,8 +73,13 @@ const TO_PARENT_KEY: &str = "escalate-to-parent";
 /// Threads kept in [`TO_PARENT_KEY`], at most.
 const TO_PARENT_KEPT: usize = 64;
 const DEFAULT_URL: &str = "http://localhost:11434/v1";
-/// The model to use when a thread names none, if the server has it.
-pub const RECOMMENDED: &str = "qwen3.5:4b";
+/// The model to use when a thread names none, if the server has it: Qwen3.5
+/// 4B's multi-token prediction build. With thinking (the mini-agent's), it's
+/// as accurate as the plain build and its slow answers take ~6 s, not ~17 s
+/// (scripts/local-models, 2026-11-24).
+pub const RECOMMENDED: &str = "qwen3.5:4b-mtp-q4_K_M";
+/// Next best when [`RECOMMENDED`] isn't served.
+const ALSO_GOOD: &str = "qwen3.5:4b";
 const URL_INPUT: &str = "local-url";
 /// `UiEvent::Action`s the transport sends: the model list, a session's call.
 const MODELS_TAG: &str = "models";
@@ -82,6 +88,12 @@ const LOOK: &str = "look";
 const TOGGLE_CONFIRM: &str = "toggle-confirm";
 const START_SERVER: &str = "start-server";
 const STOP_SERVER: &str = "stop-server";
+const RESTART_SERVER: &str = "restart-server";
+const NEXT_CONTEXT: &str = "next-context";
+/// `host::kv`: the context length (tokens) a server we start gets. Unset: 16k.
+const CONTEXT_KEY: &str = "context-length";
+/// `session`: the context length the server we started runs with.
+const RUNNING_CONTEXT: &str = "running-context";
 
 /// What answers at the server's URL, as Settings shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +126,8 @@ struct Local {
     server_note: Option<String>,
     /// The user pressed Stop: its ending needs no explaining.
     stopping: bool,
+    /// The user pressed Restart: start again once it has stopped.
+    restarting: bool,
 }
 
 impl Local {
@@ -128,9 +142,7 @@ impl Local {
     /// The model a thread runs on when it names none.
     fn default_model(&self) -> String {
         match &self.status {
-            Some(Status::Ready(models)) if !models.iter().any(|m| m == RECOMMENDED) => {
-                models.first().cloned().unwrap_or_else(|| RECOMMENDED.into())
-            }
+            Some(Status::Ready(models)) => pick_default(models),
             _ => RECOMMENDED.into(),
         }
     }
@@ -213,6 +225,26 @@ impl Local {
         }
     }
 
+    /// Settings' Restart: stop the server we started; it starts again once
+    /// it has stopped ([`Self::server_process_ended`]), with the context
+    /// length set now.
+    fn restart_server(&mut self) {
+        if process::is_running(server::SERVER) {
+            self.restarting = true;
+            self.stop_server();
+        }
+    }
+
+    /// The context length a server we start gets (Settings).
+    fn context() -> u32 {
+        server::context(host::kv_get(CONTEXT_KEY).as_deref())
+    }
+
+    /// The context length the server we started is running with, if we know.
+    fn running_context() -> Option<u32> {
+        session::get(RUNNING_CONTEXT).and_then(|s| s.parse().ok())
+    }
+
     /// Settings' Start: run `ollama serve` at our URL, then look until it
     /// answers.
     fn start_server(&mut self) {
@@ -221,8 +253,10 @@ impl Local {
             return;
         }
         self.server_note = None;
-        match server::start(&binary, &Self::url()) {
+        let context = Self::context();
+        match server::start(&binary, &Self::url(), context) {
             Ok(()) => {
+                session::set(RUNNING_CONTEXT, &context.to_string());
                 let token = timer_token(server::POLL);
                 host::set_timer(server::POLL_MS, &token);
                 self.starting = Some((token, server::POLL_TRIES));
@@ -255,7 +289,11 @@ impl Local {
             self.ollama = server::found(code);
         } else {
             self.starting = None;
+            session::remove(RUNNING_CONTEXT);
             self.server_note = server::exit_note(code, std::mem::take(&mut self.stopping));
+            if std::mem::take(&mut self.restarting) {
+                return self.start_server();
+            }
             self.look();
         }
     }
@@ -446,17 +484,40 @@ fn message_text(content: &[Value]) -> String {
     text.join("\n\n")
 }
 
-/// A model as the picker lists it: `qwen3.5:4b` as "Qwen3.5 4B".
+/// The model threads use when they name none: [`RECOMMENDED`], else
+/// [`ALSO_GOOD`], else the first the server lists.
+fn pick_default(models: &[String]) -> String {
+    [RECOMMENDED, ALSO_GOOD]
+        .iter()
+        .find(|m| models.iter().any(|served| served == *m))
+        .map(|m| (*m).to_owned())
+        .or_else(|| models.first().cloned())
+        .unwrap_or_else(|| RECOMMENDED.into())
+}
+
+/// A model as the picker lists it: `qwen3.5:4b` as "Qwen3.5 4B",
+/// `qwen3.5:4b-mtp-q4_K_M` as "Qwen3.5 4B MTP (Q4_K_M)": the tag's words
+/// spaced out, its quantization in brackets so two builds stay apart.
 fn model(id: &str) -> agent::Model {
     let (name, tag) = id.split_once(':').unwrap_or((id, ""));
     let mut chars = name.chars();
     let name: String =
         chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-    let tag = if tag.is_empty() || tag == "latest" {
+    let quant = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        let mut chars = w.chars();
+        (chars.next() == Some('q') && chars.next().is_some_and(|c| c.is_ascii_digit()))
+            || ["fp16", "bf16", "fp8", "nvfp4", "mxfp4", "mxfp8", "mlx"].contains(&w.as_str())
+    };
+    let (quants, words): (Vec<&str>, Vec<&str>) =
+        tag.split('-').filter(|w| !w.is_empty() && *w != "latest").partition(|w| quant(w));
+    let words: String = words.iter().map(|w| format!(" {}", w.to_uppercase())).collect();
+    let quants = if quants.is_empty() {
         String::new()
     } else {
-        format!(" {}", tag.to_uppercase())
+        format!(" ({})", quants.iter().map(|w| w.to_uppercase()).collect::<Vec<_>>().join(" "))
     };
+    let tag = format!("{words}{quants}");
     let recommended = if id == RECOMMENDED { " · recommended" } else { "" };
     agent::Model {
         value: id.to_owned(),
@@ -687,6 +748,11 @@ impl Plugin for Local {
             .settings(SETTINGS, NAME, "cpu")
             .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
             .setting(
+                "context",
+                "Ollama's context length",
+                "local ollama context length tokens memory ram 8k 16k 32k",
+            )
+            .setting(
                 "models",
                 "Models in the picker",
                 "local qwen gemma hide show model list picker",
@@ -709,6 +775,8 @@ impl Plugin for Local {
             )
             .command(START_SERVER, "Local models: Start Ollama", None)
             .command(STOP_SERVER, "Local models: Stop the Ollama Halicarnassus started", None)
+            .command(RESTART_SERVER, "Local models: Restart the Ollama Halicarnassus started", None)
+            .command(NEXT_CONTEXT, "Local models: Ollama's context length (8k, 16k, 32k)", None)
             .build()
     }
 
@@ -768,6 +836,8 @@ impl Plugin for Local {
                 (LOOK, _) => self.look_again(),
                 (START_SERVER, _) => self.start_server(),
                 (STOP_SERVER, _) => self.stop_server(),
+                (RESTART_SERVER, _) => self.restart_server(),
+                ("context", n) => host::kv_set(CONTEXT_KEY, Some(n)),
                 ("use-url", _) => {
                     let draft = self.url_draft.clone();
                     self.set_url(&draft);
@@ -785,6 +855,13 @@ impl Plugin for Local {
             UiEvent::Command(c) if c == LOOK => self.look_again(),
             UiEvent::Command(c) if c == START_SERVER => self.start_server(),
             UiEvent::Command(c) if c == STOP_SERVER => self.stop_server(),
+            UiEvent::Command(c) if c == RESTART_SERVER => self.restart_server(),
+            UiEvent::Command(c) if c == NEXT_CONTEXT => {
+                let now = Self::context();
+                let at = server::CONTEXTS.iter().position(|n| *n == now).unwrap_or(0);
+                let next = server::CONTEXTS[(at + 1) % server::CONTEXTS.len()];
+                host::kv_set(CONTEXT_KEY, Some(&next.to_string()));
+            }
             UiEvent::Timer(t) if t.starts_with(server::POLL) => self.starting_tick(&t),
             UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
                 host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
@@ -890,8 +967,8 @@ impl Local {
                 "Run threads on small models served on this Mac: Ollama, LM Studio, llama.cpp or \
                  an MLX server, at any OpenAI-compatible URL. They answer quick questions about \
                  your threads, files and tasks without leaving the machine, and hand anything \
-                 bigger to Claude. Qwen3.5 4B is the one to start with \
-                 (`ollama pull qwen3.5:4b`, about 5 GB in memory).",
+                 bigger to Claude. Qwen3.5 4B's MTP build is the one to start with \
+                 (`ollama pull qwen3.5:4b-mtp-q4_K_M`, about 5 GB in memory).",
             ))
             .child(
                 div()
@@ -914,6 +991,7 @@ impl Local {
                     }),
             )
             .child(self.status_row(&url))
+            .when(self.ollama.is_some(), |d| d.child(Self::context_row(hl == Some("context"))))
             .when(matches!(&self.status, Some(Status::Ready(m)) if !m.is_empty()), |d| {
                 let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
@@ -944,6 +1022,61 @@ impl Local {
             .child(div().h(6.))
             .child(settings_heading("Claude model for hand-overs", hl == Some("claude-model")))
             .child(div().flex_col().gap(4.).children(claude_rows))
+    }
+
+    /// The context length for an Ollama we start: 8k, 16k or 32k, and a
+    /// Restart when the one we started runs with another.
+    fn context_row(highlighted: bool) -> El {
+        let chosen = Self::context();
+        let ours = process::is_running(server::SERVER);
+        // An Ollama we started before this setting existed runs with
+        // Ollama's own default.
+        let running = ours.then(|| Self::running_context().unwrap_or(32768));
+        let chip = |tokens: u32| {
+            let on = tokens == chosen;
+            div()
+                .px(10.)
+                .py(4.)
+                .rounded(8.)
+                .text_sm()
+                .border_1()
+                .border_color(if on { "accent" } else { "border" })
+                .text_color(if on { "accent" } else { "text-muted" })
+                .when(on, |d| d.bg("accent-soft"))
+                .hover(|s| s.bg("surface-hover"))
+                .on_click(action("context", tokens))
+                .child(server::context_label(tokens))
+        };
+        let differs = running.is_some_and(|r| r != chosen);
+        div()
+            .flex_col()
+            .gap(4.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(
+                        text("Context when Halicarnassus starts Ollama")
+                            .text_sm()
+                            .text_color(if highlighted { "accent" } else { "text" })
+                            .mr(6.),
+                    )
+                    .children(server::CONTEXTS.iter().map(|n| chip(*n)))
+                    .child(div().flex_1())
+                    .when(differs, |d| d.child(button("Restart").on_click(RESTART_SERVER))),
+            )
+            .child(note(&match running {
+                Some(r) if differs => format!(
+                    "It's running with {}: Restart to use {}.",
+                    server::context_label(r),
+                    server::context_label(chosen)
+                ),
+                _ => "How much conversation a model holds at once. Memory grows with it; our \
+                      prompts are 2–4k tokens, so 16k leaves room, and long threads get \
+                      compacted sooner. An Ollama you start yourself keeps its own setting."
+                    .to_owned(),
+            }))
     }
 
     fn status_row(&self, url: &str) -> El {
@@ -1049,11 +1182,28 @@ mod tests {
 
     #[test]
     fn models_get_readable_names() {
-        let m = model("qwen3.5:4b");
-        assert_eq!(m.display_name, "Qwen3.5 4B");
+        let m = model("qwen3.5:4b-mtp-q4_K_M");
+        assert_eq!(m.display_name, "Qwen3.5 4B MTP (Q4_K_M)");
         assert!(m.description.contains("recommended"));
+        let plain = model("qwen3.5:4b");
+        assert_eq!(plain.display_name, "Qwen3.5 4B");
+        assert!(!plain.description.contains("recommended"));
+        assert_eq!(model("qwen3.5:4b-q8_0").display_name, "Qwen3.5 4B (Q8_0)");
+        assert_eq!(model("gemma4:e4b-it-qat").display_name, "Gemma4 E4B IT QAT");
+        assert_eq!(model("gemma4:e4b-nvfp4").display_name, "Gemma4 E4B (NVFP4)");
         assert_eq!(model("gemma4:latest").display_name, "Gemma4");
+        // A multi-byte character right after a "q" mustn't panic.
+        assert_eq!(model("x:qé-1b").display_name, "X QÉ 1B");
         assert_eq!(model("llama").display_name, "Llama");
+    }
+
+    #[test]
+    fn the_default_model_prefers_the_mtp_build() {
+        let served = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(pick_default(&served(&["gemma4:e4b", "qwen3.5:4b", RECOMMENDED])), RECOMMENDED);
+        assert_eq!(pick_default(&served(&["gemma4:e4b", "qwen3.5:4b"])), "qwen3.5:4b");
+        assert_eq!(pick_default(&served(&["gemma4:e4b"])), "gemma4:e4b");
+        assert_eq!(pick_default(&[]), RECOMMENDED);
     }
 
     #[test]

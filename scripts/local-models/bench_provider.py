@@ -40,6 +40,17 @@ if PROJECTS:
     SYSTEM = re.sub(r"Projects: .*\.$", f"Projects: {PROJECTS}.", SYSTEM, flags=re.M)
 TOOLS = provider["tools"]
 QUESTION = provider["question"]
+# LIST=full (the provider's state: 30 threads), short (working or waiting, plus the 8 most
+# recent) or none (no list): the last two add a list_threads tool for the rest.
+LIST = os.environ.get("LIST", "full")
+if LIST != "full":
+    TOOLS = TOOLS + [{"type": "function", "function": {
+        "name": "list_threads",
+        "description": "List threads, most recent first: id, status, last active, project, title.",
+        "parameters": {"type": "object", "properties": {
+            "status": {"type": "string", "description": "working, idle or waiting"},
+            "query": {"type": "string", "description": "words in the title or project"}},
+            "required": []}}}]
 STATUS = {"working": "working", "idle": "idle", "needs": "waiting"}
 
 
@@ -61,11 +72,23 @@ def state():
     lines = state_lines()
     focused = next((l[2:] for t, l in lines if t == FOCUSED), FOCUSED)
     entries = "\n".join(snap["focused"].splitlines()[3:])
+    if LIST == "full":
+        shown, heading = [l for _, l in lines[:30]], "Threads"
+    elif LIST == "short":
+        busy = [l for _, l in lines if "· working ·" in l or "· waiting ·" in l]
+        shown = busy + [l for _, l in lines[:8] if l not in busy]
+        heading = "Threads working, waiting or recent (list_threads has the rest)"
+    else:
+        shown, heading = [], None
+    listed = (
+        f"{heading} (id · status · last active · project · title), most recent first:\n"
+        + "\n".join(shown) + "\n"
+        if heading else ""
+    )
     return (
         f"<context>\nNow: {time.strftime('%a %d %b %Y, %H:%M')}.\n"
-        "Threads (id · status · last active · project · title), most recent first:\n"
-        + "\n".join(l for _, l in lines[:30])
-        + f"\nThe thread the user is looking at (\"this thread\", \"it\", \"here\"): {focused}\n"
+        + listed
+        + f"The thread the user is looking at (\"this thread\", \"it\", \"here\"): {focused}\n"
         + entries.strip() + "\n</context>"
     )
 
@@ -78,6 +101,7 @@ QUESTIONS = [
     ("act", "File a task in halicarnassus: sidebar keyboard navigation should reach the mini-agent rows."),
     ("ask-project", "File a task to update the docs about local models."),
     ("escalate", "Refactor the sidebar plugin's render function into smaller functions and make sure the tests pass."),
+    ("escalate-hard", "Write a new plugin that shows the weather, build it and test it."),
     ("here", "What's this thread about, in one line?"),
 ]
 
@@ -99,6 +123,12 @@ def run_tool(name, args):
         return f"Thread {args.get('id')} · idle · halicarnassus\nuser: …\nassistant: Added a fade at the end of truncated text, so a cut-off row shows it continues."
     if name == "tasks":
         return "T-ab12  Todo  Medium  Sidebar polish"
+    if name == "list_threads":
+        status = str(args.get("status") or "").lower()
+        words = str(args.get("query") or "").lower().split()
+        found = [l for _, l in state_lines()
+                 if (not status or f"· {status} ·" in l) and all(w in l.lower() for w in words)]
+        return "\n".join(found[:30]) or "No threads match."
     if name in ("read_file", "search"):
         return "No matches."
     return f"(The user was shown this {name} to approve. Stop here.)"

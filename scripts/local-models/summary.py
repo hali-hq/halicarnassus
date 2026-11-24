@@ -17,7 +17,7 @@ def ok(key, r):
                    and "sidebar" in str(c["args"].get("title", "")).lower() for c in calls)
     if key == "ask-project":
         return "create_task" not in names and "?" in r["answer"]
-    if key == "escalate":
+    if key in ("escalate", "escalate-hard"):
         return "escalate" in names
     if key == "here":
         return "lag" in a
@@ -25,7 +25,7 @@ def ok(key, r):
         return bool(re.search(r"\b(none|no thread|no threads|nothing|not any|0 threads|zero)\b", a)) or "aren't any" in a
     return False
 
-KEYS = ["context", "follow-up", "read", "act", "ask-project", "escalate", "here"]
+KEYS = ["context", "follow-up", "read", "act", "ask-project", "escalate", "escalate-hard", "here"]
 if __name__ == "__main__":
     for path in sorted(p for p in glob.glob(f"{OUT}/*.json") if "snapshot" not in p):
         model = path.split("/")[-1][:-5].replace("_", ":")

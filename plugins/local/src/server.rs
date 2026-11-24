@@ -42,13 +42,33 @@ pub fn found(code: Option<i32>) -> Option<String> {
     (code == Some(0) && path.starts_with('/')).then_some(path)
 }
 
-/// Run `<binary> serve`, listening where `url` points.
-pub fn start(binary: &str, url: &str) -> Result<(), String> {
+/// Context lengths Settings offers for a server we start, in tokens.
+/// Memory grows with it (Ollama's own default is 32k); our prompts are
+/// 2–4k tokens, so 16k is the default.
+pub const CONTEXTS: [u32; 3] = [8192, 16384, 32768];
+pub const DEFAULT_CONTEXT: u32 = 16384;
+
+/// A saved context length, if it's one of [`CONTEXTS`]; else the default.
+pub fn context(saved: Option<&str>) -> u32 {
+    saved.and_then(|s| s.parse().ok()).filter(|n| CONTEXTS.contains(n)).unwrap_or(DEFAULT_CONTEXT)
+}
+
+/// "16k".
+pub fn context_label(tokens: u32) -> String {
+    format!("{}k", tokens / 1024)
+}
+
+/// Run `<binary> serve`, listening where `url` points, with a context of
+/// `context` tokens.
+pub fn start(binary: &str, url: &str, context: u32) -> Result<(), String> {
     let Some(listen) = local_address(url) else {
         return Err(format!("{url} isn't on this Mac, so there's nothing to start here."));
     };
     process::forget(SERVER);
-    Spawn::new([binary, "serve"]).env("OLLAMA_HOST", &listen).start(SERVER)
+    Spawn::new([binary, "serve"])
+        .env("OLLAMA_HOST", &listen)
+        .env("OLLAMA_CONTEXT_LENGTH", &context.to_string())
+        .start(SERVER)
 }
 
 /// Why our server stopped, from what it printed: its last error line, else
@@ -115,6 +135,16 @@ mod tests {
         assert_eq!(local_address("http://box.local:11434/v1"), None);
         assert_eq!(local_address("http://192.168.1.5:11434/v1"), None);
         assert_eq!(local_address("localhost:11434"), None);
+    }
+
+    #[test]
+    fn context_lengths_are_one_of_the_offered() {
+        assert_eq!(context(None), DEFAULT_CONTEXT);
+        assert_eq!(context(Some("8192")), 8192);
+        assert_eq!(context(Some("32768")), 32768);
+        assert_eq!(context(Some("4096")), DEFAULT_CONTEXT);
+        assert_eq!(context(Some("lots")), DEFAULT_CONTEXT);
+        assert_eq!(context_label(16384), "16k");
     }
 
     #[test]
