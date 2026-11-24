@@ -44,6 +44,9 @@
 //!   `<feed>/releases/latest` (GitHub's JSON, no token) 3 seconds after start, so
 //!   checking and installing an update can be tried against a local server (`updater`)
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_SUPPORT_DIR=/tmp/x`          look for both copies' data folders (and the data
+//!   folder choice) in /tmp/x instead of ~/Library/Application Support, to try the
+//!   data folder switch (`data_folder`) without touching the real ones
 //! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
 //!   characters as typed, `{keystroke}` in GPUI notation for special keys

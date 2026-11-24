@@ -7,8 +7,12 @@
 //! A release build updates itself from GitHub releases (the host's updater):
 //! the card says whether a newer release is out and installs it, and Settings
 //! picks the channel. A copy built from source shows neither.
+//!
+//! Settings also switches the data folder: this copy's own or the other
+//! copy's (Halicarnassus ↔ Halicarnassium), to carry on its threads. The
+//! host relaunches the app for that, once the user confirms here.
 
-use hal_sdk::host::{AppDetails, AppUpdates};
+use hal_sdk::host::{AppDetails, AppUpdates, DataFolderInfo};
 use hal_sdk::interests::{Interest, Topic};
 use hal_sdk::*;
 
@@ -24,6 +28,73 @@ struct About {
     /// The `set-timer` token that resets the copy button, while it says
     /// "Copied".
     copied: Option<String>,
+    /// A data folder switch waiting for the user to confirm the relaunch:
+    /// "own" or "other".
+    switching: Option<String>,
+    /// Why the last switch didn't happen.
+    switch_error: Option<String>,
+}
+
+/// Settings' data folder choice: this copy's own, or the other copy's, with
+/// the relaunch to confirm and why a switch was refused.
+fn data_folder_row(
+    folders: &DataFolderInfo,
+    app: &str,
+    switching: Option<&str>,
+    error: Option<&str>,
+) -> El {
+    let label = text("Data folder").text_sm().text_color("text-muted").w(96.).flex_none();
+    if folders.current == "custom" {
+        return div().flex_row().gap(12.).child(label).child(
+            text("Set by HAL_DATA_DIR: a switch can't change it.")
+                .text_sm()
+                .text_color("text-faint"),
+        );
+    }
+    let choice = |name: &str, title: String, folder: &str| {
+        let button = if folders.current == name { primary_button(title) } else { button(title) };
+        button.on_click(format!("data:{name}")).tooltip(folder.to_owned())
+    };
+    let other = &folders.other_name;
+    let confirm = switching.map(|to| {
+        let whose = if to == "own" { "its own data".to_owned() } else { format!("{other}'s data") };
+        div()
+            .flex_col()
+            .gap(8.)
+            .p(10.)
+            .rounded(8.)
+            .bg("surface")
+            .border(1.)
+            .border_color("border")
+            .child(
+                text(format!(
+                    "Relaunch {app} on {whose}? Turns in progress and terminals stop; threads \
+                     resume when you message them. {other} mustn't be using that folder."
+                ))
+                .text_sm(),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .gap(8.)
+                    .child(primary_button("Relaunch").on_click("data-relaunch"))
+                    .child(ghost_button("Cancel").on_click("data-cancel")),
+            )
+    });
+    div()
+        .flex_col()
+        .gap(8.)
+        .child(
+            div().flex_row().items_center().gap(12.).child(label).child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(choice("own", format!("{app}'s own"), &folders.own_folder))
+                    .child(choice("other", format!("{other}'s"), &folders.other_folder)),
+            ),
+        )
+        .when_some(confirm, |d, c| d.child(c))
+        .when_some(error, |d, e| d.child(text(e.to_owned()).text_xs().text_color("warning")))
 }
 
 /// What the card shows, as label and value rows.
@@ -209,6 +280,14 @@ impl About {
             .when_some(update_row(&updates), |d, row| d.child(row))
             .child(table)
             .when(in_settings, |d| d.when_some(channel_row(&updates), |d, row| d.child(row)))
+            .when(in_settings, |d| {
+                d.child(data_folder_row(
+                    &host::data_folders(),
+                    &host::app_name(),
+                    self.switching.as_deref(),
+                    self.switch_error.as_deref(),
+                ))
+            })
             .child(footer)
     }
 }
@@ -227,7 +306,9 @@ impl Plugin for About {
             .settings(SETTINGS, "About", "info")
             .setting("version", "Version and build", "about version build commit update")
             .setting("updates", "Updates", "update release channel install check")
+            .setting("data-folder", "Data folder", "data folder threads switch halicarnassium")
             .command("open", "About Halicarnassus", None)
+            .command("data-folder", "Data Folder…", None)
             .command("check-updates", "Check for Updates", None)
             .command("install-update", "Install Update", None)
             .build()
@@ -251,6 +332,22 @@ impl Plugin for About {
         match event {
             UiEvent::Command(c) if c == "open" => {
                 host::open_modal(&format!("hal.about/{CARD}"), "{}")
+            }
+            UiEvent::Command(c) if c == "data-folder" => {
+                open_settings(Some(&format!("hal.about/{SETTINGS}")))
+            }
+            // Picking the other folder asks first: the switch relaunches.
+            UiEvent::Action(a) if a.starts_with("data:") => {
+                let to = a.trim_start_matches("data:");
+                self.switch_error = None;
+                self.switching = (host::data_folders().current != to).then(|| to.to_owned());
+            }
+            UiEvent::Action(a) if a == "data-cancel" => self.switching = None,
+            UiEvent::Action(a) if a == "data-relaunch" => {
+                if let Some(to) = self.switching.take() {
+                    // On success the app quits; a refusal says why here.
+                    self.switch_error = host::set_data_folder(&to).err();
+                }
             }
             UiEvent::Action(a) if a == "copy" => {
                 let info = host::app_info();

@@ -2762,6 +2762,26 @@ interface host {
     /// Pick the app icon (see `app-icon`). Built-ins only.
     set-app-icon: func(name: string) -> result<_, string>;
 
+    /// Which data folder this copy uses (see `set-data-folder`).
+    record data-folder-info {
+        /// "own", "other" (the other copy's), or "custom" (`HAL_DATA_DIR`
+        /// sets it, as for a test instance; then it can't switch).
+        current: string,
+        /// This copy's own folder, and the other copy's.
+        own-folder: string,
+        other-folder: string,
+        /// The other copy: "Halicarnassus" (a release) or "Halicarnassium"
+        /// (built from source).
+        other-name: string,
+    }
+
+    data-folders: func() -> data-folder-info;
+    /// Use `choice`'s folder ("own" or "other") from now on, which relaunches
+    /// the app for real: turns in progress and terminals stop; threads resume
+    /// when messaged. Fails, changing nothing, while another copy runs on that
+    /// folder. Choosing the folder in use does nothing. Built-ins only.
+    set-data-folder: func(choice: string) -> result<_, string>;
+
     // ---- Interests: what you care about ----------------------------------------
 
     /// A kind of change to the app's state. Each function that reads app

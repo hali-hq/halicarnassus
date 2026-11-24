@@ -1360,6 +1360,24 @@ impl Host for HostState {
     fn app_name(&mut self) -> String {
         crate::locations::APP_NAME.to_owned()
     }
+    fn data_folders(&mut self) -> h::DataFolderInfo {
+        use crate::locations::DataChoice;
+        h::DataFolderInfo {
+            current: crate::data_folder::name(crate::data_folder::current()).to_owned(),
+            own_folder: DataChoice::Own.folder().display().to_string(),
+            other_folder: DataChoice::Other.folder().display().to_string(),
+            other_name: crate::locations::OTHER_APP_NAME.to_owned(),
+        }
+    }
+    fn set_data_folder(&mut self, choice: String) -> Result<(), String> {
+        // A relaunch stops every turn in progress: the user's call.
+        self.builtin_only("switch the data folder")?;
+        let choice = crate::data_folder::parse(&choice)?;
+        if crate::data_folder::choose(choice)? {
+            self.effects.push(Effect::Relaunch);
+        }
+        Ok(())
+    }
     fn app_icon(&mut self) -> String {
         crate::settings::AppIcon::current().name().to_owned()
     }

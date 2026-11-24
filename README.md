@@ -362,6 +362,17 @@ with `scripts/render-icon.swift` and `scripts/blueprint-icon.swift`). In-app ico
 for the size they're drawn at, because GPUI shrinks images without mipmaps and fine lines
 alias.
 
+**Settings → About → Data folder** lets either copy use the other's data folder instead of its
+own, to carry on its threads. For example, Halicarnassium can use Halicarnassus's threads,
+settings and plugins. The choice is a file beside the folders
+(`~/Library/Application Support/<app name>.data-folder`, read by the `hal` CLI too). Switching
+relaunches the app for real, because live sessions belong to the folder they started in: turns
+in progress and terminals stop, and threads resume when messaged. Two copies never run on one
+folder at once. The copy answering on the folder's socket has it, so a switch to a folder in use
+is refused, and a launch onto one shows an alert and quits before touching anything
+(`src/data_folder.rs`, `refuse_if_data_folder_in_use` in `main.rs`). `HAL_SUPPORT_DIR` moves
+both folders somewhere else, for testing the switch.
+
 ## Layout
 
 ```
