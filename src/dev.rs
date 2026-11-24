@@ -31,6 +31,9 @@
 //! - `HAL_NO_VIEW_CACHE=1`             draw every plugin view on every frame, as before
 //!   views were cached (see `plugins::view::fill`): a view that draws stale only
 //!   with caching is missing an invalidation
+//! - `HAL_TRACE_EPOCH=1`               log each render epoch with the line that bumped it,
+//!   the plugin events and host events delivered, and the effects that asked for a
+//!   re-render: where work comes from while the app should be idle
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:

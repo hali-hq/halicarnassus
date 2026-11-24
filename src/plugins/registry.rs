@@ -334,9 +334,20 @@ fn action_has_prefix(action: &str, prefix: &str) -> bool {
     action.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
+#[track_caller]
 pub fn bump_epoch(cx: &mut App) {
     let next = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0) + 1;
+    if trace_epoch() {
+        eprintln!("[epoch] {next} from {}", std::panic::Location::caller());
+    }
     cx.set_global(RenderEpoch(next));
+}
+
+/// `HAL_TRACE_EPOCH=1`: log every render epoch with where it came from, and
+/// the plugin events and host events behind them (see `src/dev.rs`).
+pub fn trace_epoch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HAL_TRACE_EPOCH").is_some_and(|v| v == "1"))
 }
 
 impl PluginRegistry {
@@ -1180,6 +1191,9 @@ pub fn call_method(
 
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
+    if trace_epoch() {
+        eprintln!("[epoch] event for {plugin_id}: {event:?}");
+    }
     if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
@@ -1187,6 +1201,9 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
 }
 
 pub fn broadcast(event: t::HostEvent, cx: &mut App) {
+    if trace_epoch() {
+        eprintln!("[epoch] host event: {event:?}");
+    }
     let ids: Vec<String> = {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
@@ -1481,6 +1498,11 @@ fn rerenders(effect: &Effect) -> bool {
             // again itself when the answer is new.
             | Effect::SetMenus(_)
             | Effect::RefreshHostChanges
+            // Files asks for its project on every render: nothing when it's
+            // indexed already, and an index finishing redraws by itself. As
+            // a new epoch it rendered Files again, which asked again, ~30
+            // times a second for as long as a Files pane was open.
+            | Effect::EnsureProject(_)
             // Read when a drag starts, never drawn: a layout sets its cards
             // as panes resize, every frame of a window resize.
             | Effect::DragCards(_)
@@ -1493,6 +1515,14 @@ fn rerenders(effect: &Effect) -> bool {
 
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let rerender = effects.iter().any(rerenders);
+    if rerender && trace_epoch() {
+        let kinds: Vec<String> = effects
+            .iter()
+            .filter(|e| rerenders(e))
+            .map(|e| format!("{e:?}").chars().take(60).collect())
+            .collect();
+        eprintln!("[epoch] effects from {plugin_id}: {kinds:?}");
+    }
     let state = app_state::get(cx);
     for effect in effects {
         match effect {
