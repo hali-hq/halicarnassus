@@ -14,8 +14,10 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -36,35 +38,80 @@ const WATCH_EVERY: Duration = Duration::from_millis(700);
 
 // ---- Restarting in place (see `crate::handoff`) ------------------------------------
 
-/// `save_state` of each plugin from before a restart in place, by manifest id.
+/// Plugins' `save_state` from before a restart in place (see [`collect_states`]).
 /// Each is given to the plugin's first build that loads.
-static HANDED_OVER_STATE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, String>>,
-> = std::sync::LazyLock::new(Default::default);
-
-pub fn set_handed_over_state(states: std::collections::HashMap<String, String>) {
-    *HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = states;
+#[derive(Default)]
+pub struct HandedOverStates {
+    /// By plugin source ([`source_key`]), so a built-in and the user's copy
+    /// of it, which share a manifest id, each get their own back. `None`:
+    /// the build before this one handed them over by id only.
+    pub by_source: Option<HashMap<String, String>>,
+    /// By manifest id: the state of the plugin serving that id. Builds
+    /// before `by_source` hand over (and read) only this.
+    pub by_id: HashMap<String, String>,
 }
 
-/// Every running plugin's `save_state`, by manifest id.
-pub fn collect_states(cx: &mut App) -> std::collections::HashMap<String, String> {
-    let instances: Vec<_> = cx
-        .global::<PluginRegistry>()
+impl HandedOverStates {
+    /// What the plugin from `source` with manifest id `id` saved. `hidden`:
+    /// it's a built-in the user's copy of it hides, so by id the state is
+    /// the copy's, not its own.
+    fn take(&mut self, source: &str, id: &str, hidden: bool) -> Option<String> {
+        match &mut self.by_source {
+            Some(by_source) => by_source.remove(source),
+            None if hidden => None,
+            None => self.by_id.remove(id),
+        }
+    }
+}
+
+static HANDED_OVER_STATE: LazyLock<Mutex<HandedOverStates>> = LazyLock::new(Default::default);
+
+pub fn set_handed_over_state(states: HandedOverStates) {
+    *HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner) = states;
+}
+
+/// Names a plugin by where it comes from, for handing its state over
+/// (crate keys are unique per origin).
+fn source_key(origin: Origin, key: &str) -> String {
+    let origin = match origin {
+        Origin::Builtin => "builtin",
+        Origin::User => "user",
+        Origin::Project => "project",
+    };
+    format!("{origin}/{key}")
+}
+
+/// Every running plugin's `save_state`.
+pub fn collect_states(cx: &mut App) -> HandedOverStates {
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<UiConfig>();
+    let instances: Vec<_> = registry
         .entries
         .iter()
-        .filter_map(|e| Some((e.manifest.as_ref()?.id.clone(), e.instance.clone()?)))
+        .filter_map(|e| {
+            let id = e.id()?.to_owned();
+            let serving = registry
+                .active(&id, config)
+                .is_some_and(|a| a.key == e.key && a.origin == e.origin);
+            Some((source_key(e.origin, &e.key), id, serving, e.instance.clone()?))
+        })
         .collect();
-    let mut states = std::collections::HashMap::new();
-    for (id, instance) in instances {
+    let mut by_source = HashMap::new();
+    let mut by_id = HashMap::new();
+    for (source, id, serving, instance) in instances {
         let Ok(mut instance) = instance.try_borrow_mut() else { continue };
         if instance.poisoned().is_some() {
             continue;
         }
         if let Ok(Some(state)) = instance.call(cx, |p, s| p.call_save_state(s)) {
-            states.insert(id, state);
+            // The one serving the id wins (a disabled plugin serves none).
+            if serving || !by_id.contains_key(&id) {
+                by_id.insert(id, state.clone());
+            }
+            by_source.insert(source, state);
         }
     }
-    states
+    HandedOverStates { by_source: Some(by_source), by_id }
 }
 
 // ---- Locations -------------------------------------------------------------------
@@ -611,6 +658,7 @@ pub fn start(cx: &mut App) {
             load(&key, origin, cx).await;
         }
         cx.update(|cx| {
+            release_held_effects(cx);
             cx.update_global::<PluginRegistry, _>(|r, _| r.ready = true);
             crate::processes::grants::drop_legacy(cx);
             registry::plugins_changed(cx);
@@ -902,18 +950,32 @@ fn swap_in(
     crate::log::alias(key, &manifest.id);
     // Grants kept by id in older `ui.json`s, before `init` may need them.
     crate::processes::grants::adopt_legacy(&manifest.id, origin, key, cx);
+    // A built-in the user's copy of it hides (they share the id): `Some(true)`
+    // once the copy has loaded, `Some(false)` while it hasn't (at launch it
+    // loads after the built-in, and it may not load at all).
+    let copy_loaded = cx.global::<PluginRegistry>().copy_loaded(key, origin);
     if old.is_none() {
         // First load after a restart in place: what the plugin saved before it.
-        previous = HANDED_OVER_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&manifest.id);
+        previous = HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner).take(
+            &source_key(origin, key),
+            &manifest.id,
+            copy_loaded.is_some(),
+        );
     }
     if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }
-    let effects = std::mem::take(&mut instance.state().effects);
+    let mut effects = std::mem::take(&mut instance.state().effects);
     let plugin_id = manifest.id.clone();
+    // What a hidden built-in's `init` asks for would act for its copy, as
+    // effects go by id. Dropped once the copy runs; at launch, held until
+    // every plugin has loaded (see `release_held_effects`).
+    let mut held = Vec::new();
+    match copy_loaded {
+        Some(true) => effects.clear(),
+        Some(false) if !cx.global::<PluginRegistry>().ready => held = std::mem::take(&mut effects),
+        _ => {}
+    }
     cx.update_global::<PluginRegistry, _>(|registry, _| {
         if let Some(entry) =
             registry.entries.iter_mut().find(|e| e.key == key && e.origin == origin)
@@ -937,12 +999,16 @@ fn swap_in(
             entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();
+            entry.held_effects = held;
         }
     });
     plugin_log!(plugin_id, "[plugins] loaded {plugin_id} ({key})");
-    // The new build sets its own (in `init`, applied below).
-    super::hint::forget(&plugin_id, cx);
-    super::notifications::forget(&plugin_id, cx);
+    // The new build sets its own (in `init`, applied below). A hidden
+    // built-in's would be its copy's.
+    if copy_loaded != Some(true) {
+        super::hint::forget(&plugin_id, cx);
+        super::notifications::forget(&plugin_id, cx);
+    }
     if !effects.is_empty() {
         registry::apply_effects(&plugin_id, effects, cx);
     }
@@ -963,6 +1029,33 @@ fn check_id(id: &str) -> Result<(), String> {
         Err(format!("The plugin's id “{id}” can't have slashes or spaces in it. {fix}"))
     } else {
         Ok(())
+    }
+}
+
+/// At launch, once every plugin has loaded: what built-ins' `init`s asked for
+/// while the user's copies of them were loading goes ahead unless the copy
+/// loaded and hides the built-in. A copy that didn't load, or that loaded
+/// with an id of its own (so isn't a copy after all), leaves the built-in
+/// serving its id.
+fn release_held_effects(cx: &mut App) {
+    let released = cx.update_global::<PluginRegistry, _>(|registry, _| {
+        let serving: Vec<bool> =
+            registry.entries.iter().map(|e| !registry.hidden_by_copy(&e.key, e.origin)).collect();
+        registry
+            .entries
+            .iter_mut()
+            .zip(serving)
+            .filter_map(|(e, serving)| {
+                let effects = std::mem::take(&mut e.held_effects);
+                if !serving || effects.is_empty() {
+                    return None;
+                }
+                Some((e.id()?.to_owned(), effects))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, effects) in released {
+        registry::apply_effects(&id, effects, cx);
     }
 }
 
@@ -1791,6 +1884,34 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handed_over_state_goes_to_its_own_plugin() {
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let builtin = source_key(Origin::Builtin, "sidebar");
+        let copy = source_key(Origin::User, "sidebar");
+        assert_ne!(builtin, copy);
+
+        // This build's handoff: by source, so the hidden built-in (which loads
+        // first) doesn't take its copy's state.
+        let mut states = HandedOverStates {
+            by_source: Some(map(&[("builtin/sidebar", "hidden"), ("user/sidebar", "mine")])),
+            by_id: map(&[("hal.sidebar", "mine")]),
+        };
+        assert_eq!(states.take(&builtin, "hal.sidebar", true).as_deref(), Some("hidden"));
+        assert_eq!(states.take(&copy, "hal.sidebar", false).as_deref(), Some("mine"));
+        assert_eq!(states.take(&copy, "hal.sidebar", false), None, "given once");
+
+        // An older build's: by id only, and it's the copy's.
+        let mut states =
+            HandedOverStates { by_source: None, by_id: map(&[("hal.sidebar", "mine")]) };
+        assert_eq!(states.take(&builtin, "hal.sidebar", true), None);
+        assert_eq!(states.take(&copy, "hal.sidebar", false).as_deref(), Some("mine"));
+        let mut states = HandedOverStates { by_source: None, by_id: map(&[("hal.files", "x")]) };
+        assert_eq!(states.take("builtin/files", "hal.files", false).as_deref(), Some("x"));
+    }
 
     #[test]
     fn reads_capabilities_from_a_plugins_source() {

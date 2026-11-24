@@ -89,6 +89,9 @@ pub struct PluginEntry {
     /// The error the last `hal build` was told about. The Plugins panel
     /// shows it; the corner doesn't toast it (see [`PluginEntry::problem`]).
     pub quiet_error: Option<String>,
+    /// For a built-in: what its `init` asked for at launch while the user's
+    /// copy of it was still loading (see `manager::swap_in`).
+    pub held_effects: Vec<super::runtime::Effect>,
 }
 
 /// Which build an instance came from (see the WIT's `plugin-build`).
@@ -162,6 +165,7 @@ impl PluginEntry {
             quiet_builds: 0,
             last_build_failed: false,
             quiet_error: None,
+            held_effects: Vec::new(),
         }
     }
 
@@ -377,6 +381,25 @@ impl PluginRegistry {
             .iter()
             .filter(|e| e.origin == Origin::User && e.key == builtin.key)
             .find(|e| self.builtin_of(e).is_some())
+    }
+
+    /// For the built-in crate `key` (`origin` is `Builtin`) that the user has
+    /// a copy of: whether the copy has loaded, and so hides the built-in
+    /// ([`Self::active`] picks it). `None` for anything else.
+    pub fn copy_loaded(&self, key: &str, origin: Origin) -> Option<bool> {
+        if origin != Origin::Builtin {
+            return None;
+        }
+        let builtin = self.entries.iter().find(|e| e.origin == Origin::Builtin && e.key == key)?;
+        self.copy_of(builtin).map(|copy| copy.instance.is_some())
+    }
+
+    /// Whether crate `key` from `origin` is a built-in hidden behind the
+    /// user's copy of it, which has loaded: what its `init` asks for would act
+    /// for the copy. A copy that turns out to have an id of its own doesn't
+    /// hide it.
+    pub fn hidden_by_copy(&self, key: &str, origin: Origin) -> bool {
+        self.copy_loaded(key, origin) == Some(true)
     }
 
     /// The plugin `id` names, for commands (`hal build`, `hal grant`,
@@ -1877,6 +1900,36 @@ pub(crate) mod tests {
 
     pub(crate) fn registry(entries: Vec<PluginEntry>) -> PluginRegistry {
         PluginRegistry { entries, ..Default::default() }
+    }
+
+    #[test]
+    fn a_builtin_knows_when_its_copy_hides_it() {
+        let r = registry(vec![
+            entry("sidebar", Origin::Builtin, "hal.sidebar"),
+            entry("sidebar", Origin::User, "hal.sidebar"),
+            entry("files", Origin::Builtin, "hal.files"),
+            // Same crate name, an id of its own: not a copy.
+            entry("terminal", Origin::Builtin, "hal.terminal"),
+            entry("terminal", Origin::User, "user.terminal"),
+        ]);
+        // Not loaded (no instance): the built-in serves its id for now.
+        assert_eq!(r.copy_loaded("sidebar", Origin::Builtin), Some(false));
+        assert_eq!(r.copy_loaded("sidebar", Origin::User), None);
+        assert_eq!(r.copy_loaded("files", Origin::Builtin), None);
+        assert_eq!(r.copy_loaded("terminal", Origin::Builtin), None);
+    }
+
+    #[test]
+    fn a_copy_with_an_id_of_its_own_doesnt_hide_the_builtin() {
+        // At launch the built-in's `init` effects are held while the user's
+        // plugin of the same crate name loads; once that has loaded with an
+        // id of its own, the built-in still serves its id and they go ahead.
+        let r = registry(vec![
+            entry("notes", Origin::Builtin, "hal.notes"),
+            entry("notes", Origin::User, "user.notes"),
+        ]);
+        assert!(!r.hidden_by_copy("notes", Origin::Builtin));
+        assert!(!r.hidden_by_copy("notes", Origin::User));
     }
 
     #[test]

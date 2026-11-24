@@ -109,6 +109,12 @@ pub struct SessionFds {
     pub stderr: RawFd,
 }
 
+impl SessionFds {
+    pub fn all(self) -> [RawFd; 3] {
+        [self.stdin, self.stdout, self.stderr]
+    }
+}
+
 /// A live session, as handed to the next build of the app.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct SessionHandoff {
@@ -287,9 +293,12 @@ impl ClaudeSession {
     }
 
     /// Stop reading output (between reads). See [`ClaudeSession::is_quiet`].
+    /// Pausing again leaves a parked reader parked.
     pub fn pause(&self) {
-        self.reader.parked.store(false, Ordering::Release);
-        self.reader.pause.store(true, Ordering::Release);
+        if !self.reader.pause.load(Ordering::Acquire) {
+            self.reader.parked.store(false, Ordering::Release);
+            self.reader.pause.store(true, Ordering::Release);
+        }
     }
 
     pub fn resume(&self) {
@@ -314,7 +323,7 @@ impl ClaudeSession {
     /// dropped afterwards (that would kill the process): forget it.
     pub fn handoff(&self) -> SessionHandoff {
         use base64::Engine as _;
-        for fd in [self.fds.stdin, self.fds.stdout, self.fds.stderr] {
+        for fd in self.fds.all() {
             set_cloexec(fd, false);
         }
         let partial = self.reader.partial.lock().map(|p| p.clone()).unwrap_or_default();

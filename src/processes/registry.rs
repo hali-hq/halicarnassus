@@ -118,6 +118,13 @@ pub struct ProcHandoff {
     pub reaped: Option<Option<i32>>,
 }
 
+impl ProcHandoff {
+    /// The descriptors it hands over.
+    pub fn fds(&self) -> impl Iterator<Item = RawFd> {
+        [Some(self.out_fd), self.in_fd, self.master_fd].into_iter().flatten()
+    }
+}
+
 struct Output {
     ring: Ring,
     titles: TitleScanner,
@@ -328,7 +335,8 @@ impl Registry {
 
     pub fn pause_readers(&self, pause: bool) {
         for proc in self.procs.lock().unwrap().values() {
-            if pause {
+            // Pausing again leaves a parked reader parked.
+            if pause && !proc.shared.pause.load(Ordering::Acquire) {
                 proc.shared.parked.store(false, Ordering::Release);
             }
             proc.shared.pause.store(pause, Ordering::Release);
@@ -355,12 +363,6 @@ impl Registry {
             // Stdin goes along only while it's open: once `input` is `None` the writer may
             // have closed it, and its number may be someone else's.
             let in_fd = proc.input.lock().unwrap().is_some().then_some(proc.in_fd);
-            let mut fds = vec![proc.out_fd.as_raw_fd()];
-            fds.extend(in_fd);
-            fds.extend(proc.master.as_ref().map(|m| m.as_raw_fd()));
-            for fd in fds {
-                crate::claude::session::set_cloexec(fd, false);
-            }
             out.push(ProcHandoff {
                 plugin: plugin.clone(),
                 id: id.clone(),
@@ -378,6 +380,11 @@ impl Registry {
                 exit: o.exit,
                 reaped: *proc.shared.reaped_code.lock().unwrap(),
             });
+        }
+        // Only once nothing can fail: an error above leaves every descriptor
+        // close-on-exec, as if this hadn't been called.
+        for fd in out.iter().flat_map(ProcHandoff::fds) {
+            crate::claude::session::set_cloexec(fd, false);
         }
         Ok(out)
     }
@@ -618,10 +625,7 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
             h.master_fd.map(|fd| OwnedFd::from_raw_fd(fd)),
         )
     };
-    let mut fds = vec![h.out_fd];
-    fds.extend(h.in_fd);
-    fds.extend(h.master_fd);
-    for fd in fds {
+    for fd in h.fds() {
         crate::claude::session::set_cloexec(fd, true);
     }
     let mut ring = Ring::new(BUFFER_BYTES);
@@ -1075,5 +1079,45 @@ mod tests {
         assert!(r.spawn("p", "n", o).is_err());
         assert!(r.spawn("p", "", opts(&["true"], None)).is_err());
         assert!(r.list("p").is_empty());
+    }
+
+    fn cloexec(fd: RawFd) -> bool {
+        // SAFETY: plain fcntl on a descriptor the test owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0, "fd {fd} isn't open");
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn pausing_again_keeps_readers_parked_and_failed_handoffs_keep_fds_private() {
+        let (r, _) = registry();
+        r.spawn("p", "cat", opts(&["cat"], None)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        r.pause_readers(true);
+        while !r.readers_parked() {
+            assert!(Instant::now() < deadline, "reader didn't pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A restart pauses again right before it hands over.
+        r.pause_readers(true);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(r.readers_parked(), "pausing twice unparked the reader");
+
+        let dir = std::env::temp_dir().join(format!("hal-handoff-fds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fds: Vec<RawFd> = r.handoff(&dir).unwrap().iter().flat_map(ProcHandoff::fds).collect();
+        assert_eq!(fds.len(), 2, "stdout and stdin");
+        assert!(fds.iter().all(|&fd| !cloexec(fd)), "handed over: inheritable");
+        // As `crate::handoff` does when the restart fails.
+        for &fd in &fds {
+            crate::claude::session::set_cloexec(fd, true);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Can't save the output: nothing is made inheritable.
+        assert!(r.handoff(&dir).is_err());
+        assert!(fds.iter().all(|&fd| cloexec(fd)), "a failed handoff leaked descriptors");
+
+        r.pause_readers(false);
+        r.kill_plugin("p");
     }
 }
