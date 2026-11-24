@@ -384,7 +384,10 @@ HAL_RUN="10:hal.palette/open" HAL_SCREENSHOTS="8:/tmp/a.png,12:/tmp/b.png" HAL_E
 ```
 
 Also `HAL_INSTALL_TOOLCHAIN_AT` (with `HAL_NO_SYSTEM_RUST=1` to ignore your own Rust), `HAL_EFFORT`, `HAL_MODE`, `HAL_LAYOUT`, `HAL_INPUT` (set a plugin input's text),
-`HAL_CUSTOMIZE`, `HAL_CREATE`, `HAL_APPROVE_AT`, `HAL_EXPAND_TOOLS_AT`, `HAL_INTERRUPT_AT`, `HAL_TRACE_VIEWS`. Set
+`HAL_CUSTOMIZE`, `HAL_CREATE`, `HAL_APPROVE_AT`, `HAL_EXPAND_TOOLS_AT`, `HAL_INTERRUPT_AT`, `HAL_TRACE_VIEWS`,
+`HAL_FLOAT` (the window floats in a corner without taking the keyboard, so it keeps drawing
+while you work elsewhere) and `HAL_NO_VIEW_CACHE` (draw every view on every frame, to tell
+a missing invalidation from other bugs). Set
 `HAL_DATA_DIR` to keep test runs (and their plugin folder) away from your real data.
 `HAL_AS_INSTALLED=1` makes a bundle built on this machine behave like a downloaded one (built-ins
 come from the bundle and Customize copies them), for testing updates: run a copy of the bundle,

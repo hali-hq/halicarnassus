@@ -350,6 +350,9 @@ pub struct PluginView {
     /// Never takes the keyboard or becomes the focused view, even when
     /// pressed (the modifier hint, which goes away on any press).
     pub passive: bool,
+    /// Drawn in a box whose size the layout sets (the window, a pane): the
+    /// views its own slots mount in boxes it sizes can be cached.
+    pub sized: bool,
     view_id: u64,
     /// What it is and where it's mounted, as `screen` lists it: made once,
     /// handed over on every frame.
@@ -426,10 +429,51 @@ struct Slot {
 struct Inherited {
     color: Option<Hsla>,
     hover: Option<(SharedString, Hsla)>,
-    /// The box the node is in gets its size from the layout, not from what
-    /// it holds (see [`sized_by_layout`]): a slot that fills it can be drawn
-    /// as a cached view.
+    /// The box the node is in, as far as its size goes (see [`sized_in`]).
+    around: Around,
+}
+
+/// The box a node is laid out in, as far as whether the node's own size is
+/// set by the layout (rather than by what it holds) goes.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Around {
+    /// Its width and height are set by the layout, not by its content.
     sized: bool,
+    /// How it lays out its children.
+    flow: Flow,
+    /// It stretches its children across its flow (`items-stretch`, the
+    /// default), so their cross size is its own.
+    stretch: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+enum Flow {
+    /// Not a flex box: children stack, as wide as it is.
+    #[default]
+    Block,
+    Row,
+    Column,
+}
+
+impl Around {
+    /// A box whose size the layout sets, laying out its children by `styles`.
+    fn of(sized: bool, styles: &[t::Style]) -> Self {
+        use t::{Align as A, Style as S};
+        let flow = styles.iter().rev().find_map(|s| match s {
+            S::FlexRow => Some(Flow::Row),
+            S::FlexCol => Some(Flow::Column),
+            _ => None,
+        });
+        let items = styles.iter().rev().find_map(|s| match s {
+            S::Items(a) => Some(*a),
+            _ => None,
+        });
+        Around {
+            sized,
+            flow: flow.unwrap_or_default(),
+            stretch: matches!(items, None | Some(A::Stretch)),
+        }
+    }
 }
 
 /// Where a view is mounted, and for what.
@@ -470,6 +514,7 @@ impl PluginView {
             reference: mount.reference,
             fit_height: false,
             passive: false,
+            sized: false,
             view_id,
             tree: None,
             rendered: None,
@@ -510,13 +555,8 @@ impl PluginView {
     }
 
     /// The view as of now: its record and size.
-    fn drawn(&self) -> screen::DrawnView {
+    pub(super) fn drawn(&self) -> screen::DrawnView {
         screen::DrawnView { record: self.record.clone(), size: self.size }
-    }
-
-    /// What `screen` lists for this view: its record and size.
-    pub(super) fn drawn_as(&self) -> screen::DrawnView {
-        self.drawn()
     }
 
     /// The focusable widgets its last render drew, in tree order.
@@ -551,7 +591,7 @@ impl PluginView {
         if self.rendered == Some((epoch, generation, self.size)) {
             return false;
         }
-        if std::env::var_os("HAL_TRACE_VIEWS").is_some() {
+        if trace_views() {
             eprintln!(
                 "[view] {}/{} render epoch={epoch} gen={generation}",
                 self.plugin, self.surface
@@ -725,10 +765,11 @@ impl PluginView {
         }) {
             inherited.color = Some(color);
         }
-        // Whether this node's own box is sized by the layout; its children
-        // hear it about this node instead.
-        let sized = inherited.sized || sized_by_layout(&node.style);
-        inherited.sized = sized_by_layout(&node.style);
+        // A slot fills the box it's in: whether that box's size is set by
+        // the layout decides whether the view in it can be cached.
+        let slot_sized = inherited.around.sized && !matches!(node.kind, t::NodeKind::Overlay(_));
+        let sized = sized_in(inherited.around, &node.style);
+        inherited.around = Around::of(sized, &node.style);
 
         match &node.kind {
             t::NodeKind::Icon(name) => return self.build_icon(tree, ix, pos, name, &inherited, cx),
@@ -871,7 +912,7 @@ impl PluginView {
                 // `h-auto` on a slot: as tall as what it shows (a panel in a
                 // scrolling column), not filling the box it's in.
                 let fit = node.style.iter().any(|s| matches!(s, t::Style::H(t::Length::Auto)));
-                el = el.child(self.build_slot(spec, fit, sized, cx));
+                el = el.child(self.build_slot(spec, fit, slot_sized || sized, cx));
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
@@ -1645,8 +1686,11 @@ impl PluginView {
                 view
             }
         };
-        if view.read(cx).fit_height != fit {
-            view.update(cx, |view, _| view.fit_height = fit);
+        if view.read(cx).fit_height != fit || view.read(cx).sized != sized {
+            view.update(cx, |view, _| {
+                view.fit_height = fit;
+                view.sized = sized;
+            });
         }
         self.mounted_slots.push(view.clone());
         if fit {
@@ -1749,7 +1793,8 @@ impl PluginView {
                     .border_color(theme::divider());
             }
             // A cell's size is its share of the split, whatever it holds.
-            let in_cell = Inherited { sized: true, ..inherited.clone() };
+            let cell_box = Around { sized: true, flow: Flow::Column, stretch: true };
+            let in_cell = Inherited { around: cell_box, ..inherited.clone() };
             el = el.child(cell.child(self.build(
                 tree,
                 child as usize,
@@ -2271,6 +2316,9 @@ impl Render for PluginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
         self.rendered_in = screen::frame(cx);
+        if trace_views() {
+            eprintln!("[view] {}/{} drawn frame={}", self.plugin, self.surface, self.rendered_in);
+        }
         // List rows, built while laying out, add theirs after this.
         self.focusables.clear();
         self.popups.clear();
@@ -2296,7 +2344,14 @@ impl Render for PluginView {
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
             (None, Some(tree)) => {
                 let mut sel = SelCtx::new(self.selection.clone(), 0);
-                self.build(&tree, tree.root(), 0, &mut sel, &Inherited::default(), window, cx)
+                // The view's own box fills what it's drawn in, a column.
+                let around = Around {
+                    sized: self.sized && !self.fit_height,
+                    flow: Flow::Column,
+                    stretch: true,
+                };
+                let inherited = Inherited { around, ..Inherited::default() };
+                self.build(&tree, tree.root(), 0, &mut sel, &inherited, window, cx)
             }
             (None, None) => div().into_any_element(),
         };
@@ -2371,21 +2426,61 @@ impl Render for PluginView {
 
 // ---- Redrawing only what changed ------------------------------------------------------
 
-/// Whether a box with these styles gets its size from the layout rather
-/// than from what it holds: it grows into the space it's given (`flex-1`)
-/// with its content's size not holding it open (`min-h-0` or `min-w-0`), as
-/// layouts put panes, or it has a set width and height. A cached view in it
-/// is laid out from its box alone; in a box sized by its content (the
-/// composer under a transcript) it would collapse.
-fn sized_by_layout(styles: &[t::Style]) -> bool {
-    use t::{Length as L, Style as S};
-    let set = |l: &L| matches!(l, L::Px(_) | L::Fraction(_));
+/// Whether a node with these styles, in the box `around`, gets its width and
+/// height from the layout rather than from what it holds. GPUI lays a cached
+/// view out from its box alone, so only a slot in such a box can be cached;
+/// in a box sized by its content (the composer under a transcript, a pane's
+/// header) it would collapse. Sized:
+/// - a set width and height in px;
+/// - in a sized box: filling it (`size-full`, or other fractions or px);
+/// - in a sized flex box that stretches it across: growing along it (`flex-1`)
+///   with its content not holding it open on that axis (`min-h-0` in a
+///   column, `min-w-0` in a row), as layouts put panes.
+fn sized_in(around: Around, styles: &[t::Style]) -> bool {
+    use t::{Align as A, Length as L, Style as S};
+    let last_w = styles.iter().rev().find_map(|s| match s {
+        S::W(l) => Some(l),
+        _ => None,
+    });
+    let last_h = styles.iter().rev().find_map(|s| match s {
+        S::H(l) => Some(l),
+        _ => None,
+    });
+    let px = |l: Option<&L>| matches!(l, Some(L::Px(_)));
+    let set = |l: Option<&L>| matches!(l, Some(L::Px(_) | L::Fraction(_)));
+    if px(last_w) && px(last_h) {
+        return true;
+    }
+    if !around.sized {
+        return false;
+    }
+    if set(last_w) && set(last_h) {
+        return true;
+    }
     let zero = |l: &L| matches!(l, L::Px(v) if *v == 0.);
     let grows = styles.iter().any(|s| matches!(s, S::Grow(n) if *n > 0.));
-    let unheld = styles.iter().any(|s| matches!(s, S::MinH(l) | S::MinW(l) if zero(l)));
-    let width = styles.iter().any(|s| matches!(s, S::W(l) if set(l)));
-    let height = styles.iter().any(|s| matches!(s, S::H(l) if set(l)));
-    (grows && unheld) || (width && height)
+    let unheld = |row: bool| {
+        styles.iter().any(|s| match s {
+            S::MinW(l) if row => zero(l),
+            S::MinH(l) if !row => zero(l),
+            _ => false,
+        })
+    };
+    let stretched =
+        around.stretch && styles.iter().all(|s| !matches!(s, S::SelfAlign(a) if *a != A::Stretch));
+    let along = match around.flow {
+        Flow::Row => unheld(true),
+        Flow::Column => unheld(false),
+        Flow::Block => false,
+    };
+    grows && along && stretched
+}
+
+/// `HAL_TRACE_VIEWS=1`: log each plugin render ("render") and each time GPUI
+/// draws a view rather than reusing it ("drawn").
+fn trace_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HAL_TRACE_VIEWS").is_some())
 }
 
 /// `HAL_NO_VIEW_CACHE=1`: draw every view on every frame, as builds before
@@ -2992,6 +3087,60 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod sizing {
+        use super::super::{Around, Flow, sized_in, t};
+        use t::{Align as A, Length as L, Style as S};
+
+        const COLUMN: Around = Around { sized: true, flow: Flow::Column, stretch: true };
+        const ROW: Around = Around { sized: true, flow: Flow::Row, stretch: true };
+
+        #[test]
+        fn a_pane_growing_in_a_column_is_sized() {
+            // The tiling layout's pane content: `flex-1 min-h-0` in the pane's column.
+            let pane = [S::Grow(1.), S::MinH(L::Px(0.))];
+            assert!(sized_in(COLUMN, &pane));
+            assert!(sized_in(ROW, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+        }
+
+        #[test]
+        fn growing_without_its_axis_unheld_is_not() {
+            // `min-w-0` in a column leaves the height to the content.
+            assert!(!sized_in(COLUMN, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+            assert!(!sized_in(COLUMN, &[S::Grow(1.)]));
+        }
+
+        #[test]
+        fn a_box_that_doesnt_stretch_leaves_the_cross_size_to_the_content() {
+            // A pane header: a row that grows, in a row with `items-start`.
+            let start = Around { stretch: false, ..ROW };
+            assert!(!sized_in(start, &[S::Grow(1.), S::MinW(L::Px(0.))]));
+            let header = [S::Grow(1.), S::MinW(L::Px(0.)), S::SelfAlign(A::Center)];
+            assert!(!sized_in(ROW, &header));
+        }
+
+        #[test]
+        fn nothing_in_a_box_sized_by_its_content_is_sized_but_px() {
+            let loose = Around { sized: false, ..COLUMN };
+            assert!(!sized_in(loose, &[S::Grow(1.), S::MinH(L::Px(0.))]));
+            assert!(!sized_in(loose, &[S::W(L::Fraction(1.)), S::H(L::Fraction(1.))]));
+            assert!(sized_in(loose, &[S::W(L::Px(300.)), S::H(L::Px(200.))]));
+        }
+
+        #[test]
+        fn filling_a_sized_box_is_sized() {
+            assert!(sized_in(COLUMN, &[S::W(L::Fraction(1.)), S::H(L::Fraction(1.))]));
+            // The last width counts: `h-auto` after `size-full` fits the content.
+            let fit = [S::W(L::Fraction(1.)), S::H(L::Fraction(1.)), S::H(L::Auto)];
+            assert!(!sized_in(COLUMN, &fit));
+        }
+
+        #[test]
+        fn a_block_box_sizes_no_grower() {
+            let block = Around { flow: Flow::Block, ..COLUMN };
+            assert!(!sized_in(block, &[S::Grow(1.), S::MinH(L::Px(0.))]));
+        }
+    }
 
     fn keys(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()

@@ -132,7 +132,6 @@ fn main() {
     });
 }
 
-/// A project passed on the command line (`halicarnassus [path]`).
 /// The default window size in the main display's bottom right corner
 /// (`HAL_FLOAT`).
 fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
@@ -146,6 +145,7 @@ fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
     }
 }
 
+/// A project passed on the command line (`halicarnassus [path]`).
 fn explicit_project() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::args().nth(1)?).canonicalize().ok()?;
     path.is_dir().then_some(path)

@@ -283,7 +283,7 @@ fn collect_frame(cx: &App) -> Frame {
     let mut frame = Frame::default();
     for view in drawn_views(cx) {
         let view = view.read(cx);
-        let drawn = view.drawn_as();
+        let drawn = view.drawn();
         let id = drawn.record.id;
         frame.views.push(drawn.record.clone());
         frame.own.insert(id, (gpui::Focusable::focus_handle(view, cx), drawn));

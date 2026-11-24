@@ -28,6 +28,9 @@
 //!   floating above other apps' windows without taking the keyboard: a test
 //!   instance keeps drawing (a covered window draws nothing) while the user
 //!   goes on typing elsewhere, for measuring frames
+//! - `HAL_NO_VIEW_CACHE=1`             draw every plugin view on every frame, as before
+//!   views were cached (see `plugins::view::fill`): a view that draws stale only
+//!   with caching is missing an invalidation
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
@@ -61,7 +64,7 @@ pub fn float() -> bool {
 /// floating level) without activating the app.
 fn float_window(window: WindowHandle<Root>, cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let _ = window.update(cx, |_, window, _| {
+    if let Err(err) = window.update(cx, |_, window, _| {
         if let Some(ns_window) =
             crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
         {
@@ -69,7 +72,9 @@ fn float_window(window: WindowHandle<Root>, cx: &mut App) {
             ns_window.setLevel(3);
             ns_window.orderFrontRegardless();
         }
-    });
+    }) {
+        log!("[dev] HAL_FLOAT: couldn't raise the window: {err}");
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, cx);
 }
@@ -335,7 +340,10 @@ pub fn render_window(
     // Draw a frame first: macOS doesn't redraw hidden windows, and the
     // capture uses the last drawn frame. A frame like any other, not a
     // refresh: views that didn't change are reused, so the picture is what
-    // the window shows, stale views included.
+    // the window shows, stale views included. Views whose plugins changed
+    // what they draw catch up first: a covered window gets no frames, so the
+    // check that runs before each one hasn't.
+    cx.update(|cx| plugins::root::catch_up(window, cx));
     window
         .update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);

@@ -198,14 +198,20 @@ impl Root {
             let Some(root) = root.upgrade() else { return };
             root.update(cx, |root, cx| {
                 root.check_pending = false;
-                // Before plugins are ready, the root draws their builds' progress.
-                let key = RootKey::now(cx);
-                if !key.ready || root.drawn_key.as_ref() != Some(&key) {
-                    cx.notify();
-                }
+                root.catch_up(cx);
             });
             super::view::redraw_changed(cx);
         });
+    }
+
+    /// Redraw the root if what it draws from the registry changed since it
+    /// last rendered. Before plugins are ready, it draws their builds'
+    /// progress, so it always redraws.
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        let key = RootKey::now(cx);
+        if !key.ready || self.drawn_key.as_ref() != Some(&key) {
+            cx.notify();
+        }
     }
 
     fn sync_views(&mut self, cx: &mut Context<Self>) {
@@ -215,7 +221,11 @@ impl Root {
                 let (plugin, surface) = registry::split_qualified(&name)?;
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
                 let view = cx.new(|cx| {
-                    PluginView::new(plugin, surface, Mount::top("layout", "{}".into()), cx)
+                    let mut view =
+                        PluginView::new(plugin, surface, Mount::top("layout", "{}".into()), cx);
+                    // It fills the window.
+                    view.sized = true;
+                    view
                 });
                 Some((name, view))
             });
@@ -910,7 +920,10 @@ impl Render for Root {
             self.render_splash(cx)
         } else if let Some((_, view)) = &self.layout {
             super::screen::drew_top(view, cx);
-            super::view::fill(view)
+            // Not cached itself: GPUI renders everything inside a cached view
+            // again whenever it renders it, so the panes inside are reused
+            // only if the layout isn't. It's cheap to build; its panes aren't.
+            view.clone().into_any_element()
         } else {
             self.render_rescue(cx)
         };
@@ -1182,4 +1195,14 @@ fn modal_layer(
     )
     .priority(3)
     .into_any_element()
+}
+
+/// Bring the window up to date with what plugins draw now, rather than at
+/// the next frame: before drawing a frame outside the frame loop (a
+/// screenshot of a window that's covered, which gets no frames).
+pub fn catch_up(window: gpui::AnyWindowHandle, cx: &mut App) {
+    if let Some(root) = window.downcast::<Root>().and_then(|w| w.entity(cx).ok()) {
+        root.update(cx, |root, cx| root.catch_up(cx));
+    }
+    super::view::redraw_changed(cx);
 }
