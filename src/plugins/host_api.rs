@@ -1052,6 +1052,18 @@ impl Host for HostState {
         crate::processes::grants::state(self, &name)
     }
 
+    fn refuse_hal_input(&mut self, doing: String) -> bool {
+        if !crate::processes::grants::driven_by_hal() {
+            return false;
+        }
+        let id = &self.plugin_id;
+        super::drive::refused(
+            id,
+            format!("Input from `hal` can't make {id} {doing}: only the user can, in the window."),
+        );
+        true
+    }
+
     // ---- Processes (src/processes) -------------------------------------------------
 
     fn process_spawn(&mut self, id: String, opts: t::SpawnOptions) -> Result<(), String> {

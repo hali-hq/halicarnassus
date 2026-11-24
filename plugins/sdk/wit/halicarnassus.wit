@@ -2154,6 +2154,15 @@ interface host {
     /// user itself.
     capability: func(name: string) -> capability-state;
 
+    /// Refuse to `doing` (as in "change the shell new terminals start") if
+    /// input from `hal` set it off rather than the user: a thread driving
+    /// the UI with `hal click`, `keys`, `input`, `run`… Returns whether it
+    /// refused; if so, your log says why and the `hal` command fails with
+    /// it. For changes that would let a thread get around its own rules
+    /// later, such as saving a setting that names a program to run. Never
+    /// refuses in test instances started with `HAL_GRANT_ALL=1`.
+    refuse-hal-input: func(doing: string) -> bool;
+
     // ---- Processes (needs the "process" capability) -----------------------------
     // Processes belong to your plugin, not to the running build: they keep
     // running across hot reloads and crashes. After `init`, call `processes`

@@ -16,6 +16,10 @@
 //! - Every host function checks the "process" capability: the plugin's
 //!   manifest must ask for it and the user must have allowed it (asked once
 //!   per plugin with an in-app card, saved in `ui.json`; see `grants.rs`).
+//! - Nothing `hal` input sets off starts or writes to a process
+//!   ([`refuse_driven`]), but agent providers' CLIs: typed into a terminal,
+//!   or started from a setting it changed, it would run commands a thread's
+//!   Bash rules may not allow.
 
 pub mod grants;
 mod registry;
@@ -156,6 +160,11 @@ fn gate(host: &mut HostState, ask: bool) -> Result<(), String> {
 }
 
 pub fn spawn(host: &mut HostState, id: String, opts: t::SpawnOptions) -> Result<(), String> {
+    // Before the gate, so `hal` input doesn't put the approval card up for
+    // a program it may not start anyway.
+    if !is_agent_provider(host) {
+        refuse_driven(&host.plugin_id, SPAWN_REFUSAL)?;
+    }
     gate(host, true)?;
     global().spawn(&host.plugin_id, &id, opts)
 }
@@ -190,7 +199,44 @@ pub fn read(
 
 pub fn write(host: &mut HostState, id: &str, data: Vec<u8>) -> Result<(), String> {
     gate(host, false)?;
+    if !is_agent_provider(host) {
+        refuse_driven(&host.plugin_id, WRITE_REFUSAL)?;
+    }
     global().write(&host.plugin_id, id, &data)
+}
+
+/// Whether the calling plugin is an agent provider, which `hal` input still
+/// lets start and write to its agent's CLI: that keeps the thread's rules,
+/// and what `hal` may send a thread is checked before it gets there
+/// (`{escape}` in the composer interrupts a turn by writing to it).
+fn is_agent_provider(host: &HostState) -> bool {
+    host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY)
+}
+
+/// Why a plugin's process write was [refused](refuse_driven).
+const WRITE_REFUSAL: &str = "Input from `hal` can't make plugins write to their processes: \
+     a shell would run it as a command, whatever the thread's Bash rules say. Only the user's \
+     own input can, in the window.";
+
+/// Why a plugin's spawn was [refused](refuse_driven).
+const SPAWN_REFUSAL: &str = "Input from `hal` can't make plugins start programs: they would \
+     run whatever the thread's Bash rules say. Only the user's own input can, in the window.";
+
+/// Why a terminal didn't take what `hal` typed, pasted or clicked into it.
+const TERMINAL_REFUSAL: &str = "Input from `hal` doesn't reach terminals: the shell would run \
+     it as a command, whatever the thread's Bash rules say. Only the user can type into a \
+     terminal, in the window.";
+
+/// Refuse a write to a process while `hal` input is handled
+/// ([`grants::driven_by_hal`]): `hal keys` typing `git push{enter}` into a
+/// terminal would get around the thread's Bash rules. The error is also
+/// noted for the `hal` command ([`crate::plugins::drive::refused`]), which
+/// fails with it, as a keystroke handler can't return it.
+fn refuse_driven(plugin: &str, why: &str) -> Result<(), String> {
+    if grants::driven_by_hal() {
+        return Err(crate::plugins::drive::refused(plugin, why.to_owned()));
+    }
+    Ok(())
 }
 
 pub fn close_stdin(host: &mut HostState, id: &str) {
@@ -277,7 +323,16 @@ pub fn read_native(
     global().read(plugin, id, offset, max_bytes)
 }
 
+/// Input for a process from the terminal element: keys, pastes, mouse
+/// reports. Refused while `hal` input is handled ([`refuse_driven`]).
 pub fn write_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<(), String> {
+    refuse_driven(plugin, TERMINAL_REFUSAL)?;
+    global().write(plugin, id, data)
+}
+
+/// The terminal element's answers to queries in a process's own output
+/// (cursor position, device attributes): not input, so never refused.
+pub fn answer_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<(), String> {
     global().write(plugin, id, data)
 }
 
