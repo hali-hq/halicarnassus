@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795532813,
+      "by": "Paulius Imbrasas",
+      "text": "Before starting this: the ~30 epochs a second seen while idle were two render loops, now fixed (merge 4e006d7). Files' render asked for EnsureProject, which counted as a change, and Changes re-armed a 0 ms timer while waiting for permission to run git. Idle with Files and Task Manager open is now ~3 epochs a second and the main thread ~0.9% busy. So the render calls this task would skip mostly cost while something really changes (a reply streaming, timers); measure that case first. `HAL_TRACE_EPOCH=1` shows where epochs come from.",
+      "thread": "Input lag on external monitor"
+    }
+  ],
   "created": 1795530902,
   "description": "Phase 2 of T-o2y4. With views cached (phase 1), most of what's left of a quiet frame is plugins' `render` calls: on every render-epoch bump, each view on screen calls its plugin's `render` in wasm again to see whether its nodes changed (`view::redraw_changed`). With a Task Manager pane open and nothing else happening, that was about 6% of the main thread (2026-11-24), and the same while a reply streams.\n\nSkip the call for a view whose plugin can't have changed what it draws: track per plugin whether it handled anything (an event, a timer, a host event, a `call`) since its views last rendered, and which host state its render read (threads, thread items, views, catalog...), so a change to one thread's items doesn't re-render plugins that never read it.\n\nAlso narrow host-event broadcasts: every streamed chunk (batched to one per 16 ms) calls every plugin's `on-host-event` with `thread-items-changed`, whether it cares or not. A plugin could say which events it wants (a manifest field), which is a contract change: additive, so old plugins keep getting everything.\n\nMeasure before and after as `.claude/skills/rust-review/gpui-performance.md` says (`HAL_FLOAT=1`, `ZED_MEASUREMENTS=1`, `sample`).",
   "id": "T-9iyr",
@@ -10,5 +17,5 @@
   "size": "l",
   "status": "todo",
   "title": "Skip plugin renders and host events a plugin can't care about",
-  "updated": 1795530902
+  "updated": 1795532813
 }
