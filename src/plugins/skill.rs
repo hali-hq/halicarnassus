@@ -535,8 +535,10 @@ can show web pages, drawn by the system's WebKit:
 
 With the "local-network" capability (built-ins and your copies of them have it without asking),
 a plugin can make HTTP(S) requests, streamed, to servers on this Mac and the local network
-(Ollama, LM Studio, a dev server): `localhost`, loopback, private and link-local addresses, and
-names that resolve to them. Anything else fails with an error saying so. Use `hal_sdk::http`:
+(Ollama, LM Studio, a dev server): loopback, private and link-local addresses, `localhost`, and
+names whose lookup stays local (`nas`, `*.local`, `*.lan`, `*.home.arpa`, `*.internal`) that
+resolve to such an address. Other names are refused without a lookup (use the address).
+Use `hal_sdk::http`:
 
 - `http::post(url).json(&value).send("chat")?` (or `get`, `request(method, url)`, with
   `.header`, `.bearer`, `.body`, `.timeout_ms`) starts it off the main thread and returns a

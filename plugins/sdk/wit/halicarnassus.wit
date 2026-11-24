@@ -2554,16 +2554,19 @@ interface host {
     webview-download-forget: func(id: u32);
 
     // ---- HTTP to local servers (needs "local-network") --------------------------
-    // Requests to servers on this Mac or the local network: localhost,
-    // loopback, private (10/8, 172.16/12, 192.168/16, fc00::/7) and
-    // link-local (169.254/16, fe80::/10) addresses, by IP or by any name
-    // that resolves to one (`*.local`, a LAN name). A name is checked by the
-    // addresses it resolves to, and only those are connected to, so DNS
-    // can't point a "local" name elsewhere; redirects are checked the same
-    // way. Anything else fails with an error saying so. HTTPS trusts what
-    // macOS trusts (its keychain, company CAs). Requests belong to your
-    // plugin id: they carry on across hot reloads and crashes, but not
-    // across the app restarting (their handles then read `none`).
+    // Requests to servers on this Mac or the local network: loopback,
+    // private (10/8, 172.16/12, 192.168/16, fc00::/7) and link-local
+    // (169.254/16, fe80::/10) addresses. A host is one of those addresses,
+    // `localhost` (or `*.localhost`), or a name whose lookup stays on the
+    // local network: a single label (`nas`), `*.local`, `*.lan`,
+    // `*.home.arpa` or `*.internal`, resolving to such an address (only
+    // those are connected to). Any other name is refused without being
+    // looked up, as a lookup could reach the internet; redirects are checked
+    // the same way. Refusals are an error saying so. The servers themselves
+    // may reach further (a proxy, a relay). HTTPS trusts what macOS trusts
+    // (its keychain, company CAs). Requests belong to your plugin id: they
+    // carry on across hot reloads and crashes, but not across the app
+    // restarting (their handles then read `none`).
 
     /// A request for `http-request`.
     record http-spec {
