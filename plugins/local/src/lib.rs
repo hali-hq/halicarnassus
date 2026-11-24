@@ -1,0 +1,701 @@
+//! Local models as an agent provider (`hal.local`): threads run on a small
+//! model served on this Mac (Ollama, LM Studio, llama.cpp, an MLX server:
+//! any OpenAI-compatible URL), so quick questions never leave the machine,
+//! and anything bigger goes to Claude. See `sdk::agent` for the contract,
+//! T-odye for the decisions.
+//!
+//! - **Not Claude Code.** Its 25–35k-token prompt costs a small model
+//!   seconds to minutes. The loop is our own ([`turns`]): a short system
+//!   prompt, the app's state in front of each question ([`prompt`]), the
+//!   conversation read back from the thread's transcript ([`transcript`]),
+//!   and seven typed tools ([`tools`]).
+//! - **Tools:** read files and folders, search, read threads, list and show
+//!   tasks; filing a task and messaging a thread ask first, as permission
+//!   cards. No editing and no shell: those are Claude's (`escalate`).
+//! - **Escalation:** `escalate(reason)` starts a Claude thread in the same
+//!   folder, nested under this one, seeded with the conversation and the
+//!   reason, and opens it in the pane. Settings choose whether that happens
+//!   at once (the default) or after the user confirms on a card. A thread a
+//!   plugin started (the mini-agent's) leaves escalating to that plugin: the
+//!   call shows in its transcript and the turn ends.
+//! - **Server:** Settings › Providers › Local models: the URL (Ollama's by
+//!   default), what answers there, and its models for the picker. The
+//!   recommended model is Qwen3.5-4B (`qwen3.5:4b`).
+//! - **Transport:** the host's HTTP ([`transport::Http`]), behind a small
+//!   interface; tests replay recorded Ollama responses.
+//!
+//! Sessions live in session storage, so a hot reload or a restart in place
+//! carries on; a model call that was streaming is asked again.
+
+mod chat;
+mod jobs;
+mod json;
+mod prompt;
+mod tools;
+mod transcript;
+mod transport;
+mod turns;
+
+use std::collections::BTreeMap;
+
+use hal_sdk::{
+    agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
+    json::Value,
+    process,
+    *,
+};
+
+use crate::{
+    tools::{Call, Job},
+    transport::{Http, Transport},
+    turns::{Env, Sess, Started},
+};
+
+const ID: &str = "hal.local";
+const NAME: &str = "Local models";
+const SESSIONS: &str = "sessions";
+/// Our Settings section, a tab in Settings › Providers.
+const SETTINGS: &str = "settings";
+/// The composer: its `models` panel lists our models to tick or untick.
+const COMPOSER: &str = "hal.composer";
+/// `host::kv`: the server's base URL (`…/v1`). Unset: Ollama's.
+const URL_KEY: &str = "url";
+/// `host::kv`: `confirm` to ask before handing over to Claude. Unset: at once.
+const ESCALATE_KEY: &str = "escalate";
+/// `host::kv`: the Claude model escalations start on. Unset: Claude Code's default.
+const CLAUDE_MODEL_KEY: &str = "claude-model";
+const DEFAULT_URL: &str = "http://localhost:11434/v1";
+/// The model to use when a thread names none, if the server has it.
+pub const RECOMMENDED: &str = "qwen3.5:4b";
+const URL_INPUT: &str = "local-url";
+/// `UiEvent::Action`s the transport sends: the model list, a session's call.
+const MODELS_TAG: &str = "models";
+const CHAT_TAG: &str = "chat:";
+const LOOK: &str = "look";
+const TOGGLE_CONFIRM: &str = "toggle-confirm";
+
+/// What answers at the server's URL, as Settings shows it.
+#[derive(Clone, Debug, PartialEq)]
+enum Status {
+    Looking,
+    /// It listed these models.
+    Ready(Vec<String>),
+    /// Why there's nothing to use.
+    Unavailable(String),
+}
+
+#[derive(Default)]
+struct Local {
+    sessions: BTreeMap<String, Sess>,
+    http: Http,
+    /// The model list request, and its body so far.
+    probe: Option<(u32, String)>,
+    status: Option<Status>,
+    /// What's typed in the URL field.
+    url_draft: String,
+}
+
+impl Local {
+    fn url() -> String {
+        host::kv_get(URL_KEY).filter(|u| !u.trim().is_empty()).unwrap_or_else(|| DEFAULT_URL.into())
+    }
+
+    fn confirm() -> bool {
+        host::kv_get(ESCALATE_KEY).is_some_and(|v| v == "confirm")
+    }
+
+    /// The model a thread runs on when it names none.
+    fn default_model(&self) -> String {
+        match &self.status {
+            Some(Status::Ready(models)) if !models.iter().any(|m| m == RECOMMENDED) => {
+                models.first().cloned().unwrap_or_else(|| RECOMMENDED.into())
+            }
+            _ => RECOMMENDED.into(),
+        }
+    }
+
+    fn save(&self) {
+        session::save(SESSIONS, &self.sessions);
+    }
+
+    // ---- Models ---------------------------------------------------------------------
+
+    /// Ask the server for its models (again).
+    fn look(&mut self) {
+        if let Some((handle, _)) = self.probe.take() {
+            self.http.forget(handle);
+        }
+        self.report(Status::Looking);
+        let url = format!("{}/models", Self::url());
+        match self.http.start(&url, None, MODELS_TAG) {
+            Ok(handle) => self.probe = Some((handle, String::new())),
+            Err(err) => self.report(Status::Unavailable(format!("Couldn't ask {url}: {err}"))),
+        }
+    }
+
+    fn probe_news(&mut self) {
+        let Some((handle, body)) = &mut self.probe else { return };
+        let handle = *handle;
+        let Some(poll) = self.http.poll(handle) else {
+            self.probe = None;
+            return self.look();
+        };
+        body.push_str(&String::from_utf8_lossy(&poll.body));
+        if !poll.done {
+            return;
+        }
+        let body = std::mem::take(body);
+        self.probe = None;
+        self.http.forget(handle);
+        let url = Self::url();
+        let status = match (poll.error, poll.status) {
+            (Some(err), _) => Status::Unavailable(format!("Nothing answers at {url}: {err}")),
+            (None, Some(s)) if s >= 400 => Status::Unavailable(format!(
+                "{url} answered, but not with models: {}",
+                hal_sdk::http::status_error(s, &body)
+            )),
+            _ => match chat::model_ids(&body) {
+                Some(ids) if ids.is_empty() => Status::Unavailable(format!(
+                    "The server at {url} has no models yet. With Ollama: `ollama pull {RECOMMENDED}`."
+                )),
+                Some(ids) => Status::Ready(ids),
+                None => Status::Unavailable(format!(
+                    "{url} answered, but not as an OpenAI-compatible server (…/v1/models)."
+                )),
+            },
+        };
+        self.report(status);
+    }
+
+    /// Tell the host what we offer now.
+    fn report(&mut self, status: Status) {
+        let (available, note, models) = match &status {
+            Status::Looking => (false, format!("Looking for a model server at {}…", Self::url()), vec![]),
+            Status::Ready(ids) => (true, String::new(), ids.iter().map(|id| model(id)).collect()),
+            Status::Unavailable(why) => (false, why.clone(), vec![]),
+        };
+        let info = ProviderInfo { name: NAME.into(), available, note, models, echoes: false };
+        if let Err(err) = agent::provide(&info) {
+            host::log(&format!("[local] {err}"));
+        }
+        self.status = Some(status);
+    }
+
+    fn set_url(&mut self, url: &str) {
+        let url = url.trim().trim_end_matches('/');
+        let url = if url.is_empty() || url == DEFAULT_URL { None } else { Some(url) };
+        host::kv_set(URL_KEY, url);
+        self.url_draft.clear();
+        host::set_input_text(URL_INPUT, "");
+        self.look();
+    }
+
+    // ---- Sessions -------------------------------------------------------------------
+
+    /// Run `f` on session `id` with the app around it, then save.
+    fn with_session(&mut self, id: &str, f: impl FnOnce(&mut Sess, &mut HostEnv<'_>, &str)) {
+        let Some(mut sess) = self.sessions.remove(id) else { return };
+        let default_model = self.default_model();
+        let mut env = HostEnv { http: &mut self.http, url: Self::url(), lost_server: false };
+        f(&mut sess, &mut env, &default_model);
+        let lost = env.lost_server;
+        self.sessions.insert(id.to_owned(), sess);
+        self.save();
+        // A call found nothing at the URL: say so in Settings and the picker.
+        if lost && !matches!(self.status, Some(Status::Looking)) {
+            self.look();
+        }
+    }
+
+    fn start(&mut self, id: &str, config: &StartRequest) {
+        let parent = host::thread(&config.hal.thread).and_then(|t| t.parent);
+        let parent_plugin = match parent {
+            Some(ThreadParent::Plugin(plugin)) => Some(plugin),
+            _ => None,
+        };
+        self.sessions.insert(id.to_owned(), turns::new_session(id, config, parent_plugin));
+        self.save();
+        if !matches!(self.status, Some(Status::Ready(_)) | Some(Status::Looking)) {
+            self.look();
+        }
+    }
+
+    fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
+        if !self.sessions.contains_key(id) {
+            return Err("There's no such session.".into());
+        }
+        let mut result = Ok(());
+        self.with_session(id, |sess, env, model| match command {
+            Command::Send { content } => sess.send(env, id, message_text(&content), model),
+            Command::Interrupt => sess.interrupt(env, id),
+            Command::SetModel { model } => sess.model = Some(model),
+            Command::SetEffort { effort } => sess.effort = effort,
+            Command::SetMode { mode } => sess.mode = Some(mode),
+            Command::ContextUsage => env.emit(id, &[Event::ContextUsageUnsupported]),
+            Command::StopTask { .. } => result = Err("Local models don't run background tasks.".into()),
+            Command::Allow { request, remember, .. } => {
+                result = sess.answer(env, id, &request, true, remember, model);
+            }
+            Command::Deny { request } => result = sess.answer(env, id, &request, false, false, model),
+        });
+        result
+    }
+
+    fn stop(&mut self, id: &str) {
+        if let Some(mut sess) = self.sessions.remove(id) {
+            let mut env = HostEnv { http: &mut self.http, url: Self::url(), lost_server: false };
+            if let Some(turn) = sess.turn.take() {
+                if let Some(handle) = turn.request {
+                    env.http.forget(handle);
+                }
+                for process in turn.calls.iter().filter_map(|c| c.process.as_ref()) {
+                    env.kill(process);
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// A job's process ended: hand its output to the session waiting on it.
+    fn job_done(&mut self, process: &str, code: Option<i32>) {
+        let owner = self
+            .sessions
+            .iter()
+            .find(|(_, s)| s.processes().iter().any(|p| p == process))
+            .map(|(id, _)| id.clone());
+        let Some(id) = owner else {
+            // A job of a session that's gone.
+            process::forget(process);
+            return;
+        };
+        self.with_session(&id, |sess, env, model| {
+            let job = sess
+                .turn
+                .as_ref()
+                .and_then(|t| t.calls.iter().find(|c| c.process.as_deref() == Some(process)))
+                .and_then(|c| Call::parse(&c.name, &c.arguments).ok())
+                .and_then(|call| env.resolve(sess, &call).ok());
+            let (content, is_error) = jobs::finish(process, code, job.as_ref());
+            sess.process_done(env, &id, process, content, is_error, model);
+        });
+    }
+}
+
+/// The text of a message's content blocks (images can't be read here).
+fn message_text(content: &[Value]) -> String {
+    let mut text = Vec::new();
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => text.extend(block.get("text").and_then(Value::as_str).map(str::to_owned)),
+            Some("image") => text.push("(An image was attached, which you can't see.)".into()),
+            _ => {}
+        }
+    }
+    text.join("\n\n")
+}
+
+/// A model as the picker lists it: `qwen3.5:4b` as "Qwen3.5 4B".
+fn model(id: &str) -> agent::Model {
+    let (name, tag) = id.split_once(':').unwrap_or((id, ""));
+    let mut chars = name.chars();
+    let name: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let tag = if tag.is_empty() || tag == "latest" { String::new() } else { format!(" {}", tag.to_uppercase()) };
+    let recommended = if id == RECOMMENDED { " · recommended" } else { "" };
+    agent::Model {
+        value: id.to_owned(),
+        display_name: format!("{name}{tag}"),
+        description: format!("On this Mac{recommended}. Effort turns thinking on."),
+        effort_levels: ["low", "medium", "high"].map(str::to_owned).to_vec(),
+    }
+}
+
+/// The app, for a session's loop.
+struct HostEnv<'a> {
+    http: &'a mut Http,
+    /// The server's base URL.
+    url: String,
+    /// A call found nothing at the URL.
+    lost_server: bool,
+}
+
+impl HostEnv<'_> {
+    /// The session's folder isn't a project (the mini-agent's home).
+    fn no_project(sess: &Sess) -> bool {
+        sess.cwd == host::app_info().data_dir || jobs::project_of(&sess.cwd, &jobs::projects()).is_none()
+    }
+}
+
+impl Env for HostEnv<'_> {
+    fn emit(&mut self, session: &str, events: &[Event]) {
+        if events.is_empty() {
+            return;
+        }
+        let lost = events.iter().any(|e| {
+            matches!(e, Event::Result(r) if r.result.as_deref().is_some_and(|t| t.starts_with("Nothing answered at")))
+        });
+        self.lost_server |= lost;
+        if let Err(err) = agent::emit(session, events) {
+            host::log(&format!("[local] events for {session}: {err}"));
+        }
+    }
+
+    fn transport(&mut self) -> &mut dyn Transport {
+        self.http
+    }
+
+    fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.url)
+    }
+
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn context(&mut self, sess: &Sess, focused: Option<&str>) -> (String, String) {
+        let projects = jobs::projects();
+        let no_project = Self::no_project(sess);
+        let setting = prompt::Setting {
+            cwd: sess.cwd.clone(),
+            project: if no_project { None } else { jobs::project_of(&sess.cwd, &projects) },
+            projects: projects.clone(),
+            instructions: sess.instructions.clone(),
+        };
+        let threads = jobs::thread_lines(sess, &projects);
+        let focused = focused.and_then(|id| jobs::focused(id, &projects));
+        let now = clock(host::now(), host::utc_offset());
+        let state = prompt::state(&now, &threads, focused.as_ref().map(|(t, e)| (t, e.as_str())));
+        (prompt::system(&setting), state)
+    }
+
+    fn history(&mut self, sess: &Sess) -> Vec<Value> {
+        transcript::history(&transcript::recent_items(&sess.thread, 80))
+    }
+
+    fn resolve(&mut self, sess: &Sess, call: &Call) -> Result<Job, String> {
+        jobs::resolve(sess, call, Self::no_project(sess))
+    }
+
+    fn run(&mut self, sess: &Sess, key: &str, job: &Job) -> Started {
+        jobs::run(sess, &format!("{}-{key}", sess.session_id), job)
+    }
+
+    fn kill(&mut self, process: &str) {
+        process::kill(process);
+    }
+
+    fn escalate(&mut self, sess: &Sess, reason: &str) -> Result<String, String> {
+        let items = transcript::recent_items(&sess.thread, 30);
+        let model = sess.model.clone().unwrap_or_else(|| RECOMMENDED.into());
+        let seed = transcript::seed(reason, &model, &transcript::entries(&items, 12_000));
+        let options = ThreadOptions {
+            model: Some(host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_else(|| "default".into())),
+            mode: None,
+            effort: None,
+            title: None,
+            instructions: None,
+            rules: PermissionRules { allow: vec![], deny: vec![], ask: vec![] },
+            parent: Some(sess.thread.clone()),
+        };
+        let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
+        host::open(&Ref::thread(&thread).as_string(), Placement::Replace);
+        Ok(format!("Started Claude thread {thread} with the conversation and the reason."))
+    }
+
+    fn confirm_escalation(&self) -> bool {
+        Local::confirm()
+    }
+}
+
+/// "Tue 24 Nov 2026, 10:31" for unix seconds `now` in the local zone.
+fn clock(now: u64, utc_offset: i32) -> String {
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let secs = i64::try_from(now).unwrap_or(i64::MAX) + i64::from(utc_offset);
+    let days = secs.div_euclid(86_400);
+    let minutes = secs.rem_euclid(86_400) / 60;
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let weekday = usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
+    let month_name = usize::try_from(month - 1).ok().and_then(|m| MONTHS.get(m)).unwrap_or(&"");
+    format!(
+        "{} {day} {month_name} {year}, {:02}:{:02}",
+        WEEKDAYS[weekday % 7],
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+impl Plugin for Local {
+    fn manifest(&self) -> Manifest {
+        manifest(ID, NAME)
+            .description("Runs threads on small models served on this Mac, handing bigger work to Claude")
+            .capability("agent-provider")
+            .capability("local-network")
+            .capability("process")
+            .capability("read-files")
+            .capability("threads")
+            .settings(SETTINGS, NAME, "cpu")
+            .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
+            .setting("models", "Models in the picker", "local qwen gemma hide show model list picker")
+            .setting("escalation", "Handing over to Claude", "local escalate claude ask confirm automatic")
+            .setting("claude-model", "Claude model for hand-overs", "local escalate claude model opus sonnet")
+            .command(LOOK, "Local models: Look for models again", None)
+            .command(TOGGLE_CONFIRM, "Local models: Ask before handing over to Claude (on/off)", None)
+            .build()
+    }
+
+    fn init(&mut self, _previous: Option<String>) {
+        self.sessions = session::load(SESSIONS).unwrap_or_default();
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, "cpu", 2)]);
+        self.look();
+        // What happened while no instance was running: jobs that ended, and
+        // model calls whose streaming state went with the last instance.
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        for id in ids {
+            self.with_session(&id, |sess, env, model| sess.resume(env, &id, model));
+        }
+        for info in process::list() {
+            if info.running {
+                continue;
+            }
+            self.job_done(&info.id, info.exit_code);
+        }
+    }
+
+    fn render(&mut self, view: &ViewInfo) -> El {
+        match view.surface.as_str() {
+            SETTINGS => self.settings(highlighted_setting(view).as_deref()),
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::Action(a) if a == MODELS_TAG => self.probe_news(),
+            UiEvent::Action(a) if a.starts_with(CHAT_TAG) => {
+                let id = &a[CHAT_TAG.len()..];
+                let handle = self.sessions.get(id).and_then(|s| s.turn.as_ref()?.request);
+                if let Some(handle) = handle {
+                    self.with_session(id, |sess, env, model| sess.on_response(env, id, handle, model));
+                }
+            }
+            UiEvent::Action(a) => match a.split_once(':').unwrap_or((a.as_str(), "")) {
+                (LOOK, _) => self.look(),
+                ("use-url", _) => {
+                    let draft = self.url_draft.clone();
+                    self.set_url(&draft);
+                }
+                ("default-url", _) => self.set_url(""),
+                ("escalate", how) => host::kv_set(ESCALATE_KEY, (how == "confirm").then_some("confirm")),
+                ("claude-model", value) => {
+                    host::kv_set(CLAUDE_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
+                }
+                _ => {}
+            },
+            UiEvent::Command(c) if c == LOOK => self.look(),
+            UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
+                host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
+            }
+            UiEvent::InputChanged(state) if state.id == URL_INPUT => self.url_draft = state.text,
+            UiEvent::InputSubmit(state) if state.id == URL_INPUT => self.set_url(&state.text),
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::ProcessExited((id, code)) = event {
+            self.job_done(&id, code);
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        match Request::parse(method, &args) {
+            Some(Ok(Request::Start { session, config })) => self.start(&session, &config),
+            Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
+            Some(Ok(Request::Stop { session })) => self.stop(&session),
+            Some(Err(err)) => return Err(err),
+            // `hal call local refresh`: ask the server for its models again.
+            None if method == "refresh" => self.look(),
+            None if method == "status" => {
+                return Ok(match &self.status {
+                    Some(Status::Ready(models)) => format!("Ready at {}: {}", Self::url(), models.join(", ")),
+                    Some(Status::Unavailable(why)) => why.clone(),
+                    Some(Status::Looking) | None => "Looking…".into(),
+                });
+            }
+            None => return Err(format!("There's no method `{method}`.")),
+        }
+        Ok(String::new())
+    }
+}
+
+// ---- Settings › Providers › Local models ----------------------------------------------
+
+impl Local {
+    fn settings(&self, hl: Option<&str>) -> El {
+        let url = Self::url();
+        let confirm = Self::confirm();
+        let claude_model = host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_default();
+        let providers = models::Providers::load();
+        let claude: Vec<ModelInfo> = host::models()
+            .into_iter()
+            .filter(|m| m.value != "default" && providers.plugin_of(&m.value).is_none())
+            .collect();
+        let mut claude_rows = vec![choice(claude_model.is_empty(), action("claude-model", ""))
+            .child(text("Claude Code's default").text_sm())];
+        claude_rows.extend(claude.iter().map(|m| {
+            choice(claude_model == m.value, action("claude-model", &m.value))
+                .child(text(m.display_name.clone()).text_sm())
+        }));
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Model server", hl == Some("server")))
+            .child(note(
+                "Run threads on small models served on this Mac: Ollama, LM Studio, llama.cpp or \
+                 an MLX server, at any OpenAI-compatible URL. They answer quick questions about \
+                 your threads, files and tasks without leaving the machine, and hand anything \
+                 bigger to Claude. Qwen3.5 4B is the one to start with \
+                 (`ollama pull qwen3.5:4b`, about 5 GB in memory).",
+            ))
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(div().flex_1().min_w_0().child(field(
+                        text_input(URL_INPUT, format!("{url}  (type another, ↵ to use it)")).max_lines(1),
+                    )))
+                    .child(
+                        primary_button("Use")
+                            .when(self.url_draft.trim().is_empty(), |d| d.opacity(0.5))
+                            .on_click("use-url"),
+                    )
+                    .when(url != DEFAULT_URL, |d| d.child(button("Ollama's").on_click("default-url"))),
+            )
+            .child(self.status_row(&url))
+            .when(matches!(&self.status, Some(Status::Ready(m)) if !m.is_empty()), |d| {
+                let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
+                d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
+            })
+            .child(div().h(6.))
+            .child(settings_heading("Handing over to Claude", hl == Some("escalation")))
+            .child(note(
+                "When a request needs real work (code changes, running things, a long \
+                 investigation), the local model hands it to Claude: a new Claude thread in the \
+                 same folder, with the conversation and the reason, opens in its place.",
+            ))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(choice(!confirm, action("escalate", "auto")).flex_1().child(text("At once").text_sm()))
+                    .child(
+                        choice(confirm, action("escalate", "confirm"))
+                            .flex_1()
+                            .child(text("Ask me first").text_sm()),
+                    ),
+            )
+            .child(div().h(6.))
+            .child(settings_heading("Claude model for hand-overs", hl == Some("claude-model")))
+            .child(div().flex_col().gap(4.).children(claude_rows))
+    }
+
+    fn status_row(&self, url: &str) -> El {
+        let (glyph, color, said) = match &self.status {
+            Some(Status::Looking) | None => ("refresh", "text-muted", format!("Looking at {url}…")),
+            Some(Status::Ready(models)) => {
+                let n = models.len();
+                let count = if n == 1 { "1 model".to_owned() } else { format!("{n} models") };
+                ("check", "success", format!("Ready at {url}: {count}"))
+            }
+            Some(Status::Unavailable(why)) => ("alert", "danger", why.clone()),
+        };
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(icon(glyph).size(14.).text_color(color))
+            .child(text(said).flex_1().min_w_0().text_sm())
+            .when(!matches!(self.status, Some(Status::Looking)), |d| d.child(button("Look again").on_click(LOOK)))
+    }
+}
+
+/// One of a row of options, ticked when `on` (as Settings draws its own).
+fn choice(on: bool, act: String) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .border_1()
+        .border_color(if on { "accent" } else { "border" })
+        .when(on, |d| d.bg("accent-soft"))
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+}
+
+fn field(input: El) -> El {
+    div()
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .text_sm()
+        .child(input)
+}
+
+fn note(body: &str) -> El {
+    text(body).text_xs().text_color("text-muted")
+}
+
+export_plugin!(Local);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_get_readable_names() {
+        let m = model("qwen3.5:4b");
+        assert_eq!(m.display_name, "Qwen3.5 4B");
+        assert!(m.description.contains("recommended"));
+        assert_eq!(model("gemma4:latest").display_name, "Gemma4");
+        assert_eq!(model("llama").display_name, "Llama");
+    }
+
+    #[test]
+    fn the_clock_reads_local_time() {
+        // 2026-11-24 16:31 UTC, six hours behind.
+        assert_eq!(clock(1_795_537_860, -6 * 3600), "Tue 24 Nov 2026, 10:31");
+    }
+
+    #[test]
+    fn message_text_joins_blocks() {
+        let content = [
+            Value::parse(r#"{"type":"text","text":"a"}"#).unwrap(),
+            Value::parse(r#"{"type":"image","source":{}}"#).unwrap(),
+        ];
+        assert_eq!(message_text(&content), "a\n\n(An image was attached, which you can't see.)");
+    }
+}

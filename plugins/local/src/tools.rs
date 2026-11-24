@@ -1,0 +1,283 @@
+//! The model's tools: few and typed, so a small model picks the right one.
+//!
+//! Each call is read ([`Call::parse`]), resolved against the app (projects,
+//! thread ids: [`Job`]), shown in the transcript under the name the app
+//! already draws well ([`Job::display`]: `Read`, `Grep`, the `hal` tool, a
+//! `hal call tasks` command line), then run. Reads run at once; actions
+//! (filing a task, messaging a thread) ask the user first, as permission
+//! cards. There's no editing and no shell: those need Claude (`escalate`).
+
+use hal_sdk::json::Value;
+
+use crate::json::{object, string};
+
+/// A tool call as the model made it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Call {
+    ReadFile { path: String, offset: u64 },
+    Search { query: String, path: Option<String> },
+    ReadThread { id: String, last: u32 },
+    Tasks { project: Option<String>, id: Option<String> },
+    CreateTask { project: Option<String>, title: String, description: String },
+    SendToThread { id: String, text: String },
+    Escalate { reason: String },
+}
+
+pub const ESCALATE: &str = "escalate";
+
+impl Call {
+    /// Read a call; the error goes back to the model.
+    pub fn parse(name: &str, arguments: &str) -> Result<Call, String> {
+        let args = if arguments.trim().is_empty() {
+            Value::Object(Default::default())
+        } else {
+            Value::parse(arguments)
+                .ok_or_else(|| format!("The arguments to {name} weren't valid JSON."))?
+        };
+        let text = |key: &str| {
+            args.get(key).and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+        };
+        let need = |key: &str| text(key).ok_or_else(|| format!("{name} needs `{key}`."));
+        let number = |key: &str| {
+            args.get(key).and_then(|v| match v {
+                Value::Number(n) => Some(*n),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            })
+        };
+        Ok(match name {
+            "read_file" => Call::ReadFile {
+                path: need("path")?,
+                offset: number("offset").map_or(0, |n| n.max(0.) as u64),
+            },
+            "search" => Call::Search { query: need("query")?, path: text("path") },
+            "read_thread" => Call::ReadThread {
+                id: need("id")?,
+                last: number("last").map_or(6, |n| n.clamp(1., 40.) as u32),
+            },
+            "tasks" => Call::Tasks { project: text("project"), id: text("id") },
+            "create_task" => Call::CreateTask {
+                project: text("project"),
+                title: need("title")?,
+                description: text("description").unwrap_or_default(),
+            },
+            "send_to_thread" => Call::SendToThread { id: need("id")?, text: need("text")? },
+            ESCALATE => Call::Escalate {
+                reason: text("reason").unwrap_or_else(|| "It needs a bigger model.".into()),
+            },
+            _ => return Err(format!("There's no tool called {name}.")),
+        })
+    }
+}
+
+/// A call resolved against the app: what will run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// A file or folder (absolute), from line `offset`.
+    Read { path: String, offset: u64 },
+    /// Text in files under `dir`.
+    Search { query: String, dir: String },
+    ReadThread { id: String, last: u32 },
+    /// `hal call tasks list`, or `show <id>`, in `dir`.
+    Tasks { dir: String, id: Option<String> },
+    CreateTask { dir: String, title: String, description: String },
+    Send { thread: String, text: String },
+    Escalate { reason: String },
+}
+
+impl Job {
+    /// Changes something: the user allows it first.
+    pub fn acts(&self) -> bool {
+        matches!(self, Job::CreateTask { .. } | Job::Send { .. })
+    }
+
+    /// The command line of a `hal call tasks` job: `cli` and its arguments.
+    pub fn tasks_args(&self) -> Option<Vec<String>> {
+        let words: Vec<&str> = match self {
+            Job::Tasks { id: None, .. } => vec!["call", "tasks", "list"],
+            Job::Tasks { id: Some(id), .. } => vec!["call", "tasks", "show", id],
+            Job::CreateTask { title, description, .. } if description.is_empty() => {
+                vec!["call", "tasks", "create", title]
+            }
+            Job::CreateTask { title, description, .. } => {
+                vec!["call", "tasks", "create", title, "--description", description]
+            }
+            _ => return None,
+        };
+        Some(words.into_iter().map(str::to_owned).collect())
+    }
+
+    /// How the transcript shows it: a tool name the app knows and its input.
+    /// Tasks show as the shell command they amount to (`cd <dir> && hal call
+    /// tasks …`), which the mini-agent's cards already describe.
+    pub fn display(&self) -> (String, Value) {
+        let hal = |args: Vec<String>| {
+            let args = args.iter().map(|a| string(a)).collect();
+            ("mcp__hal__hal".to_owned(), object([("args", Value::Array(args))]))
+        };
+        match self {
+            Job::Read { path, .. } => ("Read".into(), object([("file_path", string(path))])),
+            Job::Search { query, dir } => {
+                ("Grep".into(), object([("pattern", string(query)), ("path", string(dir))]))
+            }
+            Job::ReadThread { id, last } => {
+                hal(vec!["thread".into(), "show".into(), id.clone(), "--last".into(), last.to_string()])
+            }
+            Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
+                let words = self.tasks_args().unwrap_or_default();
+                let words: Vec<String> = words.iter().map(|w| shell_word(w)).collect();
+                let command = format!("cd {} && hal {}", shell_word(dir), words.join(" "));
+                ("Bash".into(), object([("command", string(&command))]))
+            }
+            Job::Send { thread, text } => {
+                hal(vec!["thread".into(), "send".into(), thread.clone(), text.clone()])
+            }
+            Job::Escalate { reason } => (ESCALATE.into(), object([("reason", string(reason))])),
+        }
+    }
+}
+
+/// `word` as the shell would need it: as is when it's plain, else in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%".contains(c));
+    if plain { word.to_owned() } else { format!("'{}'", word.replace('\'', "'\\''")) }
+}
+
+/// The tools, as the request's `tools`.
+pub fn definitions() -> Value {
+    let s = || object([("type", string("string"))]);
+    let n = || object([("type", string("integer"))]);
+    let tool = |name: &str, description: &str, props: Vec<(&str, Value)>, required: &[&str]| {
+        let props = Value::Object(props.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+        let required = required.iter().map(|r| string(r)).collect();
+        object([
+            ("type", string("function")),
+            (
+                "function",
+                object([
+                    ("name", string(name)),
+                    ("description", string(description)),
+                    (
+                        "parameters",
+                        object([
+                            ("type", string("object")),
+                            ("properties", props),
+                            ("required", Value::Array(required)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+    };
+    Value::Array(vec![
+        tool(
+            "read_file",
+            "Read a file (numbered lines), or list a folder. Paths may be relative to your folder.",
+            vec![("path", s()), ("offset", n())],
+            &["path"],
+        ),
+        tool(
+            "search",
+            "Find text in files under a folder (default: your folder).",
+            vec![("query", s()), ("path", s())],
+            &["query"],
+        ),
+        tool(
+            "read_thread",
+            "Read a thread's latest transcript entries.",
+            vec![("id", s()), ("last", n())],
+            &["id"],
+        ),
+        tool(
+            "tasks",
+            "List a project's open tasks, or show one task by id.",
+            vec![("project", s()), ("id", s())],
+            &["project"],
+        ),
+        tool(
+            "create_task",
+            "File a task in a project's tracker (the user approves first).",
+            vec![("project", s()), ("title", s()), ("description", s())],
+            &["project", "title"],
+        ),
+        tool(
+            "send_to_thread",
+            "Send a message to a thread (the user approves first).",
+            vec![("id", s()), ("text", s())],
+            &["id", "text"],
+        ),
+        tool(
+            ESCALATE,
+            "Hand the request to Claude, a bigger model, when it needs real work or you can't \
+             answer confidently.",
+            vec![("reason", s())],
+            &["reason"],
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_read_their_arguments() {
+        assert_eq!(
+            Call::parse("read_file", r#"{"path":"README.md","offset":"20"}"#),
+            Ok(Call::ReadFile { path: "README.md".into(), offset: 20 })
+        );
+        assert_eq!(
+            Call::parse("read_thread", r#"{"id":"ab12","last":500}"#),
+            Ok(Call::ReadThread { id: "ab12".into(), last: 40 })
+        );
+        assert_eq!(
+            Call::parse("create_task", r#"{"project":" ","title":"T"}"#),
+            Ok(Call::CreateTask { project: None, title: "T".into(), description: String::new() })
+        );
+        assert!(Call::parse("send_to_thread", r#"{"id":"x"}"#).unwrap_err().contains("`text`"));
+        assert!(Call::parse("rm", "{}").is_err());
+        assert!(Call::parse("read_file", "{nope").is_err());
+    }
+
+    #[test]
+    fn jobs_show_as_tools_the_app_knows() {
+        let job = Job::CreateTask {
+            dir: "/p/my app".into(),
+            title: "Fix it".into(),
+            description: "It's broken".into(),
+        };
+        let (name, input) = job.display();
+        assert_eq!(name, "Bash");
+        assert_eq!(
+            input.get("command").and_then(Value::as_str),
+            Some("cd '/p/my app' && hal call tasks create 'Fix it' --description 'It'\\''s broken'")
+        );
+        assert!(job.acts());
+        let send = Job::Send { thread: "t1".into(), text: "hi".into() };
+        assert_eq!(send.display().0, "mcp__hal__hal");
+        assert!(!Job::Read { path: "/a".into(), offset: 0 }.acts());
+    }
+
+    #[test]
+    fn every_tool_parses_from_its_definition() {
+        let defs = definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("function")?.get("name")?.as_str())
+            .collect();
+        assert_eq!(names.len(), 7);
+        for name in names {
+            // Unknown names fail; known ones fail only for missing fields.
+            if let Err(err) = Call::parse(name, "{}") {
+                assert!(err.contains("needs"), "{name}: {err}");
+            }
+        }
+    }
+}

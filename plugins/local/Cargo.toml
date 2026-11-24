@@ -1,0 +1,12 @@
+[package]
+name = "local"
+description = "Local models as an agent provider: threads run on a small model served on this Mac, handing bigger work to Claude"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
