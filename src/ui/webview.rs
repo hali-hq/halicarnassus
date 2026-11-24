@@ -1549,9 +1549,13 @@ fn capture(image: &NSImage) -> Option<Captured> {
 /// made a snapshot from, handed back as is.
 fn cg_image(image: &NSImage) -> Option<Retained<CGImage>> {
     // Its biggest bitmap's size in pixels: a null rect would ask for its
-    // size in points, which on a Retina screen is half that.
+    // size in points, which can be fewer pixels than the bitmap has.
     let reps = image.representations();
-    let (w, h) = reps.iter().map(|rep| (rep.pixelsWide(), rep.pixelsHigh())).max()?;
+    let (w, h) = reps
+        .iter()
+        .map(|rep| (rep.pixelsWide(), rep.pixelsHigh()))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .max()?;
     let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w as f64, h as f64));
     // SAFETY: `rect` is a valid rect for the call; no context or hints.
     unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }
