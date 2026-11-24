@@ -1734,8 +1734,17 @@ interface host {
     /// Show a folder picker titled `prompt` (the button's label); the folder
     /// arrives as `ui-event::files-picked(token, [path])`, none if cancelled.
     pick-folder: func(token: string, prompt: string);
-    /// Copy a file into app storage as an attachment (images only).
+    /// Copy a file into app storage as an attachment (images only). It
+    /// blocks the app while a large image is downscaled: prefer
+    /// `import-attachments`.
     import-attachment: func(path: string) -> result<attachment, string>;
+    /// Copy image files into app storage as attachments in the background,
+    /// downscaling ones too large to send. They arrive together, in order, as
+    /// `ui-event::input-attachments(input, attachments)`; `input` is any id
+    /// you like (an input's, for the event to come with its view). Files
+    /// that can't be imported are logged and left out; if none can, no
+    /// event comes.
+    import-attachments: func(input: string, paths: list<string>);
 
     // ---- UI ------------------------------------------------------------------
     focus-input: func(id: string);

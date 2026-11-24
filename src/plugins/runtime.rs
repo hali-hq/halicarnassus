@@ -95,6 +95,8 @@ pub enum Effect {
     },
     ToggleExpanded(String, u64),
     PickFiles(String, bool),
+    /// `import-attachments`: input id, paths.
+    ImportAttachments(String, Vec<String>),
     /// `pick-folder`: token, prompt.
     PickFolder(String, String),
     InstallToolchain,

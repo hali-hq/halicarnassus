@@ -1536,6 +1536,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 })
                 .detach();
             }
+            Effect::ImportAttachments(input, paths) => {
+                let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
+                super::inputs::import_in_background(plugin_id, &input, paths, cx);
+            }
             Effect::PickFolder(token, prompt) => {
                 let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: false,

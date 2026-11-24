@@ -948,20 +948,13 @@ impl Composer {
     }
 
     /// Dropped files: images become attachments, anything else an `@mention`.
+    /// The host imports the images in the background (large ones are
+    /// downscaled); they arrive as `input-attachments`.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
-        let st = self.threads.entry(thread.to_owned()).or_default();
-        let mut others = Vec::new();
-        for path in paths {
-            if is_image(&path) {
-                match host::import_attachment(&path) {
-                    Ok(att) => {
-                        st.attachments.push(att.into());
-                        continue;
-                    }
-                    Err(err) => host::log(&format!("couldn't attach {path}: {err}")),
-                }
-            }
-            others.push(path);
+        let (images, others): (Vec<String>, Vec<String>) =
+            paths.into_iter().partition(|path| is_image(path));
+        if !images.is_empty() {
+            host::import_attachments(&input_id(thread), &images);
         }
         self.mention_paths(thread, &others);
         host::focus_input(&input_id(thread));
