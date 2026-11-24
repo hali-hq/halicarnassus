@@ -142,6 +142,11 @@ pub struct ThreadSnapshot {
     /// saved: the folder it was in before (`cwd` is the worktree's).
     #[serde(default)]
     pub worktree_pending: Option<PathBuf>,
+    /// The outbox id of the message that was waiting for the session's
+    /// transcript to be brought over when this was saved (see
+    /// `Thread::prepare_resume`).
+    #[serde(default)]
+    pub resume_pending: Option<u64>,
     /// The worktree Claude Code makes when the first session starts.
     #[serde(default)]
     pub worktree: Option<String>,
@@ -186,6 +191,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub imported: Option<&'a ImportOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_pending: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_pending: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Tasks::is_empty")]

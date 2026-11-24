@@ -108,8 +108,10 @@ struct Composer {
     project_query: String,
     /// The highlighted row of that menu.
     project_picked: usize,
+    /// The id of the next `import-attachments` call (see [`Imports`]).
+    next_import: u64,
 }
-persist!(Composer { threads, worktree });
+persist!(Composer { threads, worktree, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
 /// use, not in `init`: the host only knows our manifest (so our keys) once
@@ -214,6 +216,11 @@ impl Keys {
 struct ThreadState {
     /// Images waiting to be sent with the next message.
     attachments: Vec<Att>,
+    /// Images the host is still importing for it.
+    imports: Imports,
+    /// Sent (queued: `true`) before they were all in: it goes once they
+    /// are, unless the draft is edited first.
+    send_when_imported: Option<bool>,
     /// Mirror of the host input (from `input-changed`).
     text: String,
     cursor: usize,
@@ -238,7 +245,57 @@ struct ThreadState {
     span_retries: u32,
     span_retry_pending: bool,
 }
-persist!(ThreadState { attachments, text, cursor });
+persist!(ThreadState { attachments, text, cursor, imports, send_when_imported });
+
+/// The `import-attachments` calls made for a draft and not yet attached,
+/// oldest first: each call's id and, once it's back, what it brought.
+/// Calls can finish in any order; their images join the draft in the order
+/// they were dropped.
+#[derive(Default)]
+struct Imports(Vec<ImportCall>);
+
+/// One `import-attachments` call (see [`Imports`]).
+#[derive(Default)]
+struct ImportCall {
+    id: u64,
+    /// What it brought, once it's back.
+    back: Option<Vec<Att>>,
+}
+persist!(ImportCall { id, back });
+
+impl json::Persist for Imports {
+    fn to_json(&self) -> json::Value {
+        json::Persist::to_json(&self.0)
+    }
+    fn from_json(value: &json::Value) -> Option<Self> {
+        <Vec<ImportCall> as json::Persist>::from_json(value).map(Imports)
+    }
+}
+
+impl Imports {
+    fn start(&mut self, id: u64) {
+        self.0.push(ImportCall { id, back: None });
+    }
+
+    /// Call `id` is back with `atts`: what can join the draft now (none
+    /// while an earlier call is still out). One we don't know of: all of
+    /// it, at once.
+    fn finish(&mut self, id: u64, atts: Vec<Att>) -> Vec<Att> {
+        let Some(call) = self.0.iter_mut().find(|c| c.id == id) else { return atts };
+        call.back = Some(atts);
+        let done = self.0.iter().take_while(|c| c.back.is_some()).count();
+        self.0.drain(..done).filter_map(|c| c.back).flatten().collect()
+    }
+
+    /// Calls still out.
+    fn pending(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 #[derive(Clone, Default)]
 struct Att {
@@ -546,6 +603,11 @@ impl Composer {
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
                 let st = self.threads.entry(thread.to_owned()).or_default();
+                // An edit takes back a send waiting for images: it would
+                // send something else than what Enter was pressed on.
+                if st.text != state.text {
+                    st.send_when_imported = None;
+                }
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
                 st.span_retries = 0;
@@ -605,7 +667,21 @@ impl Composer {
                 }
             }
             UiEvent::InputAttachments((id, attachments)) => {
-                if let Some(thread) = id.strip_prefix("composer:") {
+                // Ours: "import:<n>:<thread>" (see `attach_paths`).
+                if let Some((n, thread)) =
+                    id.strip_prefix("import:").and_then(|r| r.split_once(':'))
+                    && let Ok(n) = n.parse::<u64>()
+                {
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    let ready =
+                        st.imports.finish(n, attachments.into_iter().map(Att::from).collect());
+                    st.attachments.extend(ready);
+                    if st.imports.is_empty()
+                        && let Some(queue) = st.send_when_imported.take()
+                    {
+                        self.submit(thread, queue);
+                    }
+                } else if let Some(thread) = id.strip_prefix("composer:") {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.attachments.extend(attachments.into_iter().map(Att::from));
                 }
@@ -900,14 +976,21 @@ impl Composer {
     /// Send what's in the input. While Claude works it steers (read at its
     /// next step), or with `queue` waits for the turn to end.
     fn submit(&mut self, thread: &str, queue: bool) {
-        let st = self.threads.entry(thread.to_owned()).or_default();
-        if st.text.trim().is_empty() && st.attachments.is_empty() {
-            return;
-        }
         // Not while it may not send (as for `hal` input, which the app doesn't
-        // let send as the user): keep the draft, and don't start a worktree.
+        // let send as the user): keep the draft, and don't start a worktree
+        // or hold it for images still coming in.
         if !matches!(host::capability("threads"), CapabilityState::Allowed) {
             host::log("not sending: this plugin may not drive threads right now");
+            return;
+        }
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        // Images still coming in: send once they're all in (an edit first
+        // takes it back; see `InputChanged`).
+        if !st.imports.is_empty() {
+            st.send_when_imported = Some(queue);
+            return;
+        }
+        if st.text.trim().is_empty() && st.attachments.is_empty() {
             return;
         }
         let mut text = std::mem::take(&mut st.text);
@@ -948,20 +1031,17 @@ impl Composer {
     }
 
     /// Dropped files: images become attachments, anything else an `@mention`.
+    /// The host imports the images in the background (large ones are
+    /// downscaled); they arrive as `input-attachments` for
+    /// "import:<n>:<thread>", and show as pending until then.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
-        let st = self.threads.entry(thread.to_owned()).or_default();
-        let mut others = Vec::new();
-        for path in paths {
-            if is_image(&path) {
-                match host::import_attachment(&path) {
-                    Ok(att) => {
-                        st.attachments.push(att.into());
-                        continue;
-                    }
-                    Err(err) => host::log(&format!("couldn't attach {path}: {err}")),
-                }
-            }
-            others.push(path);
+        let (images, others): (Vec<String>, Vec<String>) =
+            paths.into_iter().partition(|path| is_image(path));
+        if !images.is_empty() {
+            let n = self.next_import;
+            self.next_import += 1;
+            self.threads.entry(thread.to_owned()).or_default().imports.start(n);
+            host::import_attachments(&format!("import:{n}:{thread}"), &images);
         }
         self.mention_paths(thread, &others);
         host::focus_input(&input_id(thread));
@@ -1616,7 +1696,8 @@ impl Composer {
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
         let running = info.status == ThreadStatus::Running;
-        let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
+        let has_content =
+            !st.text.trim().is_empty() || !st.attachments.is_empty() || !st.imports.is_empty();
         let fresh = is_fresh(info);
         let worktree_ok = fresh && can_use_worktree(info);
         // The first message of a thread waiting for its worktree shows in the
@@ -1785,7 +1866,9 @@ impl Composer {
             .on_drop(action("drop", thread))
             .on_click(action("focus", thread))
             .cursor_text()
-            .when(!st.attachments.is_empty(), |d| d.child(attachments(thread, st)))
+            .when(!st.attachments.is_empty() || !st.imports.is_empty(), |d| {
+                d.child(attachments(thread, st))
+            })
             .child(div().px(4.).text_color("text").line_height(1.5).child(
                 text_input(input_id(thread), PLACEHOLDER).intercept(&intercept).max_lines(12),
             ))
@@ -2076,8 +2159,12 @@ fn waiting_on_question(thread: &str) -> bool {
 }
 
 fn attachments(thread: &str, st: &ThreadState) -> El {
-    div().flex_row().flex_wrap().gap(8.).px(4.).children(st.attachments.iter().enumerate().map(
-        |(i, att)| {
+    div()
+        .flex_row()
+        .flex_wrap()
+        .gap(8.)
+        .px(4.)
+        .children(st.attachments.iter().enumerate().map(|(i, att)| {
             let hovered = st.hovered_attachment == Some(i);
             div()
                 .id(format!("attachment-{thread}-{i}"))
@@ -2109,8 +2196,30 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
                             .child(icon("x").size(10.).text_color("text")),
                     )
                 })
-        },
-    ))
+        }))
+        .children((0..st.imports.pending()).map(|i| {
+            // Still being imported.
+            div()
+                .id(format!("importing-{thread}-{i}"))
+                .size(56.)
+                .rounded(8.)
+                .border_1()
+                .border_color("border-strong")
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .tooltip("Attaching…")
+                .child(spinner())
+        }))
+        .when(st.send_when_imported.is_some() && !st.imports.is_empty(), |d| {
+            d.child(
+                div()
+                    .self_center()
+                    .text_xs()
+                    .text_color("text-muted")
+                    .child("Sends once attached · edit to cancel"),
+            )
+        })
 }
 
 fn completion_popup(thread: &str, c: &Completion) -> El {
@@ -2747,6 +2856,49 @@ export_plugin!(Composer);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn att(name: &str) -> Att {
+        Att { path: format!("/a/{name}"), media_type: "image/png".into(), name: name.into() }
+    }
+
+    fn names(atts: &[Att]) -> Vec<&str> {
+        atts.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn imports_join_the_draft_in_the_order_they_were_dropped() {
+        let mut imports = Imports::default();
+        imports.start(1);
+        imports.start(2);
+        // The second drop is back first: it waits for the first.
+        assert!(imports.finish(2, vec![att("b")]).is_empty());
+        assert_eq!(imports.pending(), 2);
+        assert_eq!(names(&imports.finish(1, vec![att("a")])), ["a", "b"]);
+        assert!(imports.is_empty());
+        // None made it: done all the same.
+        imports.start(3);
+        assert!(imports.finish(3, Vec::new()).is_empty());
+        assert!(imports.is_empty());
+        // One we don't know of: attached as it comes.
+        assert_eq!(names(&imports.finish(9, vec![att("c")])), ["c"]);
+    }
+
+    #[test]
+    fn imports_and_a_held_send_outlive_a_reload() {
+        use json::Persist as _;
+        let mut st = ThreadState::default();
+        st.imports.start(4);
+        st.imports.start(5);
+        assert!(st.imports.finish(5, vec![att("b")]).is_empty());
+        st.send_when_imported = Some(true);
+        let mut back = ThreadState::from_json(&st.to_json()).expect("a thread state");
+        assert_eq!(back.send_when_imported, Some(true));
+        assert_eq!(back.imports.pending(), 2);
+        assert_eq!(names(&back.imports.finish(4, vec![att("a")])), ["a", "b"]);
+        let composer = Composer { next_import: 6, ..Composer::default() };
+        let back = Composer::from_json(&composer.to_json()).expect("a composer");
+        assert_eq!(back.next_import, 6);
+    }
 
     #[test]
     fn mentionables_match_token_then_title_words() {
