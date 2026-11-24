@@ -22,21 +22,24 @@ OUT = os.environ.get("BENCH_DIR", "/tmp/local-llm-provider")
 SNAP = os.path.join(os.environ.get("SNAPSHOT_DIR", "/tmp/local-llm"), "snapshot.json")
 URL = os.environ.get("CHAT_URL", "http://localhost:11434/v1/chat/completions")
 THINK = os.environ.get("THINK") == "1"
-# The projects of the snapshot (the provider lists the running app's).
-PROJECTS = os.environ.get(
-    "PROJECTS",
-    "halicarnassus = /Users/pi/git/halicarnassus, api = /Users/pi/git/example-api, "
-    "example-app = /Users/pi/git/example-app",
-)
 FOCUSED = "dad8f392"
+
+snap = json.load(open(SNAP))
+# The snapshot's projects, as bench.py reads them: BENCH_PROJECTS=name=path,…,
+# else the snapshot's own; else the running app's, as the provider lists them.
+if os.environ.get("BENCH_PROJECTS"):
+    _pairs = [p.split("=", 1) for p in os.environ["BENCH_PROJECTS"].split(",")]
+    PROJECTS = ", ".join(f"{n.strip()} = {p.strip()}" for n, p in _pairs)
+else:
+    PROJECTS = ", ".join(f"{n} = {p}" for n, p in snap.get("projects", {}).items())
 
 provider = json.loads(subprocess.run([HAL, "call", "local", "prompt"], capture_output=True,
                                      text=True, check=True).stdout)
-SYSTEM = re.sub(r"Projects: .*\.$", f"Projects: {PROJECTS}.", provider["system"], flags=re.M)
+SYSTEM = provider["system"]
+if PROJECTS:
+    SYSTEM = re.sub(r"Projects: .*\.$", f"Projects: {PROJECTS}.", SYSTEM, flags=re.M)
 TOOLS = provider["tools"]
 QUESTION = provider["question"]
-
-snap = json.load(open(SNAP))
 STATUS = {"working": "working", "idle": "idle", "needs": "waiting"}
 
 

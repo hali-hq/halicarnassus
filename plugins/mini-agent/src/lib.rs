@@ -53,6 +53,10 @@ const BODY: &str = "mini-agent-body";
 /// `host::kv`: the days' threads, `{"2026-11-24": "<thread id>"}`: each
 /// day's first, which the sidebar lists.
 const DAYS_KEY: &str = "days";
+/// `host::kv`: the Claude model `hal.local` hands over to (its Settings),
+/// which it tells us (`hand-over-model <value>`): escalations go to it. ""
+/// for Claude Code's default; unset until it says.
+const HANDOVER_KEY: &str = "hand-over-model";
 /// `host::kv`: each day's threads by kind and its questions in order
 /// ([`flow::Day`]).
 const FLOW_KEY: &str = "flow";
@@ -262,6 +266,20 @@ impl Plugin for MiniAgent {
             UiEvent::InputKey((state, key)) if state.id == INPUT => self.key(&key),
             UiEvent::Action(a) => self.action(&a),
             _ => {}
+        }
+    }
+
+    /// `hand-over-model <value>`: from `hal.local` (a plugin, never a
+    /// thread), the Claude model its escalations go to.
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        match method {
+            "hand-over-model" if caller.thread.is_none() => {
+                let model = args.first().cloned().unwrap_or_default();
+                host::kv_set(HANDOVER_KEY, Some(&model));
+                Ok(String::new())
+            }
+            "hand-over-model" => Err("Only the local models provider says this.".into()),
+            _ => Err(format!("There's no method `{method}`.")),
         }
     }
 
@@ -489,7 +507,10 @@ impl MiniAgent {
                 }
             }
             "allow" | "skip" => {
-                if let Some(card) = self.card().filter(|c| c.tool == arg) {
+                // Any card shown: a day's two threads can each have one.
+                let shown = self.window_exchanges(self.shown).0;
+                if let Some(card) = shown.into_iter().filter_map(|e| e.card).find(|c| c.tool == arg)
+                {
                     host::answer_permission(&card.thread, &card.tool, name == "allow", false);
                 }
             }
@@ -619,10 +640,11 @@ impl MiniAgent {
             instructions: Some(instructions),
             rules: PermissionRules {
                 deny: DENY.iter().map(|r| (*r).to_owned()).collect(),
-                // Every `hal` command stops at a prompt: `policy` lets reads
-                // through and shows the rest as cards. (The local provider
-                // asks for its actions itself.)
-                ask: vec!["hal".into()],
+                // Claude: every `hal` command stops at a prompt, `policy`
+                // lets reads through and shows the rest as cards. The local
+                // provider asks for its actions itself, and honours rules, so
+                // this would make its every read ask.
+                ask: if claude { vec!["hal".into()] } else { Vec::new() },
                 allow: Vec::new(),
             },
             parent: None,
@@ -636,24 +658,14 @@ impl MiniAgent {
         let key = self.window_day();
         let Some(local) = self.day(&key).local else { return };
         let (recent, _) = self.exchanges(&local, 2);
-        for exchange in recent {
-            for (tool, reason) in &exchange.escalations {
-                if self.day(&key).forwarded.contains(tool) {
-                    continue;
-                }
-                // Noted first, so nothing sends it twice.
-                let mut noted = self.day(&key);
-                noted.forwarded.push(tool.clone());
-                self.put_day(&key, noted);
-                let message = format!(
-                    "{}{}\n\n(A small local model handed this question to you: {reason})",
-                    exchange.context.as_ref().map(|c| format!("{c}\n")).unwrap_or_default(),
-                    exchange.question
-                );
-                let (model, effort) = claude_model();
-                if let Err(why) = self.ask(&message, &exchange.question, model, effort, true) {
-                    self.error = Some(format!("Couldn't ask Claude: {why}"));
-                }
+        for (tool, message, question) in to_forward(&recent, &self.day(&key).forwarded) {
+            // Noted first, so nothing sends it twice.
+            let mut noted = self.day(&key);
+            noted.forwarded.push(tool);
+            self.put_day(&key, noted);
+            let (model, effort) = claude_model();
+            if let Err(why) = self.ask(&message, &question, model, effort, true) {
+                self.error = Some(format!("Couldn't ask Claude: {why}"));
             }
         }
     }
@@ -895,40 +907,43 @@ answers about the user's threads.{earlier}",
             }
             return (exchanges, earlier);
         }
-        // Each thread's exchanges, all of them (a day's are few), and which
-        // of them each question is.
-        let mut all: [Vec<Exchange>; 2] = Default::default();
+        // Each thread's exchanges from the first one shown, and which of
+        // them each question is.
+        let (start, first) = window_range(&day, count);
+        let mut lists: [(usize, Vec<Exchange>); 2] = Default::default();
         for (claude, list) in [(false, 0), (true, 1)] {
-            if let Some(thread) = day.thread(claude).cloned() {
-                let mut exchanges = self.exchanges(&thread, usize::MAX).0;
-                exchanges.retain(|e| !e.question.is_empty());
+            if let (Some(thread), Some(from)) = (day.thread(claude).cloned(), first[list]) {
+                let mut exchanges = self.exchanges_from(&thread, from);
                 if let Some(last) = exchanges.last_mut() {
                     last.busy = busy(&thread) && !last.ended;
                 }
-                all[list] = exchanges;
+                lists[list] = (from, exchanges);
             }
         }
-        let mut start = day.asked.len().saturating_sub(count);
-        // Claude's answer to an escalation shows with the exchange that
-        // escalated.
-        while start > 0 && day.asked[start].escalated {
-            start -= 1;
+        (arrange(&day, start, lists), start > 0)
+    }
+
+    /// `thread`'s exchanges from its `first` question (counting from 0) on.
+    /// Every item's part is looked up (cached by revision), but only those
+    /// from there on are copied and grouped.
+    fn exchanges_from(&mut self, thread: &str, first: usize) -> Vec<Exchange> {
+        let cache = self.parts.entry(thread.to_owned()).or_default();
+        let mut parts = Vec::new();
+        let mut questions = 0;
+        for key in host::thread_items(thread) {
+            if !matches!(cache.by_item.get(&key.id), Some((rev, _)) if *rev == key.rev) {
+                let Some(item) = host::thread_item(thread, key.id) else { continue };
+                cache.by_item.insert(key.id, (key.rev, to_part(item, &self.cli, thread)));
+            }
+            let Some((_, part)) = cache.by_item.get(&key.id) else { continue };
+            if matches!(part, Part::Question(..)) {
+                questions += 1;
+            }
+            if questions > first {
+                parts.push(part.clone());
+            }
         }
-        let mut out = Vec::new();
-        for (ix, asked) in day.asked.iter().enumerate().skip(start) {
-            let nth =
-                asked.index.and_then(|i| usize::try_from(i).ok()).unwrap_or_else(|| day.nth(ix));
-            let list = &mut all[usize::from(asked.claude)];
-            let mut exchange = match list.get_mut(nth) {
-                Some(exchange) => std::mem::take(exchange),
-                None => {
-                    Exchange { question: asked.question.clone(), busy: true, ..Exchange::default() }
-                }
-            };
-            exchange.escalated = asked.escalated;
-            out.push(exchange);
-        }
-        (out, start > 0)
+        group(parts)
     }
 
     /// The last `count` exchanges of `thread`, oldest first, and whether
@@ -1161,6 +1176,70 @@ answers about the user's threads.{earlier}",
     }
 }
 
+/// Which of `day`'s questions the window shows for `count`: from `start`
+/// (back to the exchange an escalation answers), and the first exchange each
+/// thread (local, Claude) is needed from.
+fn window_range(day: &flow::Day, count: usize) -> (usize, [Option<usize>; 2]) {
+    let mut start = day.asked.len().saturating_sub(count);
+    // Claude's answer to an escalation shows with the exchange that escalated.
+    while start > 0 && day.asked.get(start).is_some_and(|a| a.escalated) {
+        start -= 1;
+    }
+    let mut first = [None, None];
+    for ix in start..day.asked.len() {
+        let list = usize::from(day.asked[ix].claude);
+        let nth = nth_of(day, ix);
+        first[list] = Some(first[list].map_or(nth, |f: usize| f.min(nth)));
+    }
+    (start, first)
+}
+
+/// Which of its thread's exchanges question `ix` is.
+fn nth_of(day: &flow::Day, ix: usize) -> usize {
+    day.asked[ix].index.and_then(|i| usize::try_from(i).ok()).unwrap_or_else(|| day.nth(ix))
+}
+
+/// The window's exchanges, in the order asked, from `day`'s question
+/// `start` on: each from its thread's list (local, Claude: the index of the
+/// list's first exchange, and the list), or as asked if it isn't in yet.
+fn arrange(day: &flow::Day, start: usize, mut lists: [(usize, Vec<Exchange>); 2]) -> Vec<Exchange> {
+    let mut out = Vec::new();
+    for ix in start..day.asked.len() {
+        let asked = &day.asked[ix];
+        let (from, list) = &mut lists[usize::from(asked.claude)];
+        let found = nth_of(day, ix).checked_sub(*from).and_then(|at| list.get_mut(at));
+        let mut exchange = match found {
+            Some(exchange) => std::mem::take(exchange),
+            None => {
+                Exchange { question: asked.question.clone(), busy: true, ..Exchange::default() }
+            }
+        };
+        exchange.escalated = asked.escalated;
+        out.push(exchange);
+    }
+    out
+}
+
+/// The local model's escalations in `exchanges` not yet `forwarded`: (tool
+/// id, the message for Claude, the question).
+fn to_forward(exchanges: &[Exchange], forwarded: &[String]) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for exchange in exchanges {
+        for (tool, reason) in &exchange.escalations {
+            if forwarded.contains(tool) || out.iter().any(|(t, ..)| t == tool) {
+                continue;
+            }
+            let message = format!(
+                "{}{}\n\n(A small local model handed this question to you: {reason})",
+                exchange.context.as_ref().map(|c| format!("{c}\n")).unwrap_or_default(),
+                exchange.question
+            );
+            out.push((tool.clone(), message, exchange.question.clone()));
+        }
+    }
+    out
+}
+
 // ---- Settings -------------------------------------------------------------------
 
 /// The models the mini-agent runs on: Claude Code's (without "default") and
@@ -1238,9 +1317,27 @@ fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
 fn claude_model() -> (Option<String>, Option<String>) {
     let models = choices();
     let model =
-        setting_model(&models).filter(|m| !flow::is_local(Some(m))).or_else(|| haiku(&models));
+        claude_model_of(host::kv_get(HANDOVER_KEY), host::kv_get(MODEL_KEY), haiku(&models));
     let effort = setting_effort(model.as_deref(), &models);
     (model, effort)
+}
+
+/// [`claude_model`]'s choice (`None`: Claude Code's default): the local
+/// provider's hand-over model (`handover`, "" for the default), else the
+/// setting's model when it's a Claude one ("" for the default too), else
+/// `haiku`.
+fn claude_model_of(
+    handover: Option<String>,
+    setting: Option<String>,
+    haiku: Option<String>,
+) -> Option<String> {
+    match (handover, setting) {
+        (Some(model), _) => Some(model).filter(|m| !m.is_empty()),
+        (None, Some(model)) if !flow::is_local(Some(&model)) => {
+            Some(model).filter(|m| !m.is_empty())
+        }
+        _ => haiku,
+    }
 }
 
 /// What the local provider says about itself, when it isn't ready.
@@ -1411,8 +1508,13 @@ fn to_part(item: Item, cli: &str, thread: &str) -> Part {
                 PermissionState::Denied => skipped = Some(what()),
                 PermissionState::None | PermissionState::Allowed => {}
             }
+            // Only one the provider left to us ("Handed to …"), not one it
+            // handed to a Claude thread of its own.
             let escalate = (call.name == ESCALATE_TOOL
-                && call.output.as_ref().is_some_and(|o| !o.is_error))
+                && call
+                    .output
+                    .as_ref()
+                    .is_some_and(|o| !o.is_error && o.content.starts_with("Handed to")))
             .then(|| {
                 let reason = json::Value::parse(&call.input)
                     .and_then(|v| v.get("reason")?.as_str().map(str::to_owned))
@@ -1706,6 +1808,73 @@ export_plugin!(MiniAgent);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exchange(question: &str) -> Exchange {
+        Exchange { question: question.into(), ..Exchange::default() }
+    }
+
+    fn asked(claude: bool, escalated: bool, index: Option<u64>) -> flow::Asked {
+        flow::Asked { claude, escalated, question: "q".into(), index }
+    }
+
+    #[test]
+    fn the_window_shows_questions_in_the_order_asked() {
+        // Local q0, Claude q0, local q1 (escalated to Claude q1), local q2.
+        let day = flow::Day {
+            asked: vec![
+                asked(false, false, Some(0)),
+                asked(true, false, Some(0)),
+                asked(false, false, Some(1)),
+                asked(true, true, Some(1)),
+                asked(false, false, Some(2)),
+            ],
+            ..flow::Day::default()
+        };
+        let (start, first) = window_range(&day, 2);
+        // The last two, and the exchange the escalation answers.
+        assert_eq!((start, first), (2, [Some(1), Some(1)]));
+        let local = (1, vec![exchange("l1"), exchange("l2")]);
+        let claude = (1, vec![exchange("c1")]);
+        let shown: Vec<(String, bool)> = arrange(&day, start, [local, claude])
+            .into_iter()
+            .map(|e| (e.question, e.escalated))
+            .collect();
+        assert_eq!(shown, [("l1".into(), false), ("c1".into(), true), ("l2".into(), false)]);
+    }
+
+    #[test]
+    fn a_question_not_in_its_thread_yet_shows_as_asked() {
+        let day = flow::Day { asked: vec![asked(false, false, Some(3))], ..flow::Day::default() };
+        let shown = arrange(&day, 0, [(3, Vec::new()), (0, Vec::new())]);
+        assert_eq!(shown[0].question, "q");
+        assert!(shown[0].busy);
+    }
+
+    #[test]
+    fn escalations_are_forwarded_once() {
+        let mut e = exchange("refactor it");
+        e.context = Some(format!("{CONTEXT_TAG} id=\"t\" />"));
+        e.escalations = vec![("e1".into(), "big".into()), ("e1".into(), "big".into())];
+        let out = to_forward(std::slice::from_ref(&e), &[]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.starts_with("<focused-thread id=\"t\" />\nrefactor it"), "{}", out[0].1);
+        assert!(out[0].1.ends_with("handed this question to you: big)"));
+        assert!(to_forward(&[e], &["e1".into()]).is_empty());
+    }
+
+    #[test]
+    fn escalations_use_the_hand_over_model() {
+        let haiku = || Some("claude-haiku".to_owned());
+        let of = |h: Option<&str>, s: Option<&str>| {
+            claude_model_of(h.map(str::to_owned), s.map(str::to_owned), haiku())
+        };
+        assert_eq!(of(Some("claude-opus"), Some("hal.local:q")), Some("claude-opus".into()));
+        assert_eq!(of(Some(""), None), None, "Claude Code's default");
+        assert_eq!(of(None, Some("claude-sonnet")), Some("claude-sonnet".into()));
+        assert_eq!(of(None, Some("")), None, "Claude Code's default, not Haiku");
+        assert_eq!(of(None, Some("hal.local:q")), haiku());
+        assert_eq!(of(None, None), haiku());
+    }
 
     #[test]
     fn questions_lose_their_context_line() {

@@ -25,6 +25,20 @@ _snap = json.load(open(SNAP))
 threads, focused = _snap["threads"], _snap["focused"]
 THINK = os.environ.get("THINK") == "1"
 
+def projects():
+    """The snapshot's projects, `name=path,…`: from BENCH_PROJECTS, else the
+    snapshot's own list (kept there on its first run), else the projects its
+    threads name, with no folders."""
+    if os.environ.get("BENCH_PROJECTS"):
+        pairs = (p.split("=", 1) for p in os.environ["BENCH_PROJECTS"].split(","))
+        return {name.strip(): path.strip() for name, path in pairs}
+    if "projects" in _snap:
+        return _snap["projects"]
+    names = {line.split()[3] for line in threads.splitlines() if len(line.split()) > 3}
+    return {name: name for name in sorted(names)}
+
+PROJECTS = projects()
+
 SYSTEM = f"""You are Hal's mini-agent. Halicarnassus ("Hal") is a desktop app where the user runs coding-agent threads, one per conversation, grouped by project. You answer quick questions about Hal and its threads, and do small chores.
 
 Rules:
@@ -34,7 +48,7 @@ Rules:
 - Actions (create_task, send_to_thread) are shown to the user to approve; just call them.
 - Requests that need real work (writing or changing code, refactoring, debugging, running tests, design, long investigation) are not yours: call the escalate tool. Don't answer them in text and don't ask questions first; escalating hands the whole request to a bigger model.
 
-Projects: halicarnassus = /Users/pi/git/halicarnassus, api = /Users/pi/git/example-api, example-app = /Users/pi/git/example-app.
+Projects: {", ".join(f"{name} = {path}" for name, path in PROJECTS.items())}.
 
 A thread's status is one of: "working" (running a turn now), "idle" (done, nothing needed), or "waiting" (needs the user: a question or a permission). "Waiting for me" means status "waiting"; if no thread has it, say none are.
 
@@ -78,9 +92,6 @@ def chat(model, messages):
         out = json.load(r)
     out["_wall"] = time.time() - t
     return out
-
-PROJECTS = {"halicarnassus": "/Users/pi/git/halicarnassus", "api": "/Users/pi/git/example-api",
-            "example-app": "/Users/pi/git/example-app"}
 
 def run_tool(call):
     name, args = call["function"]["name"], call["function"].get("arguments", {})

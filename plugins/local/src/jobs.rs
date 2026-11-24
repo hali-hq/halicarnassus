@@ -360,9 +360,7 @@ fn search_result(
         lines.insert(0, format!("Files named like it: {}", files.join(", ")));
     }
     if left_out > 0 {
-        lines.push(format!(
-            "(Left out, by this thread's rules: {left_out}.)"
-        ));
+        lines.push(format!("(Left out, by this thread's rules: {left_out}.)"));
     }
     match code {
         // 1: nothing found; 2: some files couldn't be read (with -s, quietly).
@@ -481,11 +479,7 @@ mod tests {
         let wide = (1..=300).map(|_| "x".repeat(250)).collect::<Vec<_>>().join("\n");
         let out = number_lines(&wide, 0, false);
         assert!(out.len() <= RESULT_CHARS, "{}", out.len());
-        assert!(
-            out.ends_with("of 300; more: read again with offset 22)"),
-            "{}",
-            &out[out.len() - 60..]
-        );
+        assert!(out.ends_with("of 300; more: read again with offset 22)"), "{out}");
         assert_eq!(number_lines("a\nb", 9, false), "The file has 2 lines.");
         assert_eq!(number_lines("", u64::MAX, false), "(an empty file)");
         assert_eq!(number_lines("a", u64::MAX, false), "The file has 1 lines.");

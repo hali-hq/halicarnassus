@@ -23,3 +23,7 @@ Ollama server (`ollama serve`) with the models pulled.
 The checks in `summary.py` name threads of the snapshot they were written against
 (`117cf503` working, `8db3cc65` "Truncated text fade hint", the focused thread about input
 lag). With a new snapshot, update them.
+
+The snapshot's projects (name and folder, for the prompt and `list_tasks`) come from
+`BENCH_PROJECTS=name=/path,name=/path`, else a `projects` object in `snapshot.json`, else the
+project names its threads show (without folders).

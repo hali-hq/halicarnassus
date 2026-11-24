@@ -194,8 +194,10 @@ pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) ->
         list.iter()
             .find(|rule| {
                 tools.iter().any(|tool| match parse_path(rule, tool) {
-                    Some(None) => true,
-                    Some(Some(pattern)) => covers(&pattern_segments(&pattern, cwd, home), &target),
+                    Some(PathRule::Every) => true,
+                    Some(PathRule::Pattern(pattern)) => {
+                        covers(&pattern_segments(&pattern, cwd, home), &target)
+                    }
                     None => false,
                 })
             })
@@ -204,15 +206,25 @@ pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) ->
     verdict(rules, path, first)
 }
 
-/// A rule for `tool`: `Some(None)` for the bare tool (every path),
-/// `Some(Some(pattern))` for `Tool(pattern)`.
-fn parse_path(rule: &str, tool: &str) -> Option<Option<String>> {
+/// What a path rule for one tool covers.
+enum PathRule {
+    /// The bare tool (`Read`), or a pattern of everything (`Read(**)`).
+    Every,
+    /// `Read(pattern)`.
+    Pattern(String),
+}
+
+/// `rule` as one for `tool`, if it is.
+fn parse_path(rule: &str, tool: &str) -> Option<PathRule> {
     let rule = rule.trim();
     if rule == tool {
-        return Some(None);
+        return Some(PathRule::Every);
     }
     let inner = rule.strip_prefix(tool)?.strip_prefix('(')?.strip_suffix(')')?.trim();
-    Some(Some(inner.to_owned()).filter(|p| !p.is_empty() && p != "*" && p != "**"))
+    Some(match inner {
+        "" | "*" | "**" => PathRule::Every,
+        pattern => PathRule::Pattern(pattern.to_owned()),
+    })
 }
 
 fn segments(path: &str) -> Vec<String> {
