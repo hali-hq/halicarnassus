@@ -1,18 +1,25 @@
 //! Calls of the `hal` tool (`mcp__hal__hal`), drawn as what they do rather
-//! than as an MCP call with a JSON list: **Tasks · list**, **Thread · send
-//! d7faea42**, **Build · hal.layouts**, with the rest of the words after it.
-//! Any plugin method is "<Plugin> · <method>".
+//! than as an MCP call with a JSON list: **Halicarnassus · Tasks · list**,
+//! **Halicarnassus · Thread · send d7faea42**, **Halicarnassus · Build ·
+//! hal.layouts**, with the rest of the words after it. Any plugin method is
+//! "Halicarnassus · <Plugin> · <method>". Every row has the app icon and the
+//! app's name first, so it reads as the app's own command, not a built-in tool.
 
 use hal_sdk::json::Value;
 
 /// The tool's name as Claude Code reports it.
 pub const TOOL: &str = "mcp__hal__hal";
 
+/// The icon every call's row has: the app's own.
+pub const ICON: &str = "halicarnassus";
+
+/// What every call's title starts with.
+pub const APP: &str = "Halicarnassus";
+
 /// How a call reads in its row.
 #[derive(Debug, PartialEq)]
 pub struct HalCall {
-    pub icon: &'static str,
-    /// "Thread · send d7faea42".
+    /// "Halicarnassus · Thread · send d7faea42".
     pub title: String,
     /// The words the title doesn't show: options, a message's text.
     pub detail: String,
@@ -56,10 +63,9 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
         (Some("call"), Some(plugin)) => {
             let name = plugin_name(plugin)
                 .unwrap_or_else(|| capitalize(plugin.rsplit('.').next().unwrap_or(plugin)));
-            let icon = if plugin.ends_with("tasks") { "list" } else { "puzzle" };
             match word(2) {
-                Some(method) => call(icon, &format!("{name} · {method}"), &rest(3)),
-                None => call(icon, &name, ""),
+                Some(method) => call(&format!("{name} · {method}"), &rest(3)),
+                None => call(&name, ""),
             }
         }
         (Some("thread"), Some(sub)) => {
@@ -67,13 +73,6 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
                 "ls" => "list",
                 "rm" => "delete",
                 sub => sub,
-            };
-            let icon = match sub {
-                "fork" => "fork",
-                "archive" => "archive",
-                "unarchive" => "unarchive",
-                "delete" => "trash",
-                _ => "message",
             };
             // The thread it's about, if any: its first word that isn't an option.
             let target = TAKES_A_THREAD
@@ -88,23 +87,19 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
                         .filter(|&(i, w)| i + 2 != at && w != "--")
                         .map(|(_, w)| w.as_str())
                         .collect();
-                    call(
-                        icon,
-                        &format!("Thread · {sub} {}", short_id(&words[at])),
-                        &others.join(" "),
-                    )
+                    call(&format!("Thread · {sub} {}", short_id(&words[at])), &others.join(" "))
                 }
-                None => call(icon, &format!("Thread · {sub}"), &rest(2)),
+                None => call(&format!("Thread · {sub}"), &rest(2)),
             }
         }
         (Some(command), target) => {
-            let (title, icon) = command_title(command);
+            let title = command_title(command);
             match target.filter(|t| !t.starts_with('-')) {
-                Some(target) => call(icon, &format!("{title} · {target}"), &rest(2)),
-                None => call(icon, &title, &rest(1)),
+                Some(target) => call(&format!("{title} · {target}"), &rest(2)),
+                None => call(&title, &rest(1)),
             }
         }
-        (None, _) => call("tool", "Halicarnassus", ""),
+        (None, _) => HalCall { title: APP.to_owned(), detail: String::new() },
     }
 }
 
@@ -119,8 +114,12 @@ pub fn describe_in_app(words: &[String]) -> HalCall {
     })
 }
 
-fn call(icon: &'static str, title: &str, detail: &str) -> HalCall {
-    HalCall { icon, title: one_line(title, TITLE_MAX), detail: one_line(detail, DETAIL_MAX) }
+/// A row titled "Halicarnassus · `title`".
+fn call(title: &str, detail: &str) -> HalCall {
+    HalCall {
+        title: format!("{APP} · {}", one_line(title, TITLE_MAX)),
+        detail: one_line(detail, DETAIL_MAX),
+    }
 }
 
 /// Characters a row shows of its title and of its detail: words are any text
@@ -138,35 +137,16 @@ fn one_line(text: &str, max: usize) -> String {
     line
 }
 
-/// A command's name in a row, and its icon.
-fn command_title(command: &str) -> (String, &'static str) {
-    let (title, icon) = match command {
-        "thread" => ("Thread", "message"),
-        "call" => ("Call", "puzzle"),
-        "build" => ("Build", "code"),
-        "status" => ("Status", "puzzle"),
-        "panels" => ("Panels", "layout"),
-        "layout" => ("Layout", "layout"),
-        "open" => ("Open", "layout"),
-        "views" => ("Views", "columns"),
-        "new" => ("New plugin", "plus"),
-        "customize" => ("Customize", "pencil"),
-        "merge" => ("Merge", "fork"),
-        "reset" => ("Reset", "refresh"),
-        "restart" => ("Restart", "refresh"),
-        "whoami" => ("Who am I", "help"),
-        "help" | "--help" | "-h" => ("Help", "help"),
-        "commands" => ("Commands", "command"),
-        "run" => ("Run", "command"),
-        "screenshot" => ("Screenshot", "file"),
-        "ui" => ("UI", "search"),
-        "click" | "keys" | "input" | "focus" | "mouse" | "modifiers" => ("", "command"),
-        "grant" | "revoke" => ("", "shield"),
-        "processes" => ("Processes", "terminal"),
-        _ => ("", "tool"),
+/// A command's name in a row: the command, capitalized, but for a few.
+fn command_title(command: &str) -> String {
+    let title = match command {
+        "new" => "New plugin",
+        "whoami" => "Who am I",
+        "help" | "--help" | "-h" => "Help",
+        "ui" => "UI",
+        _ => return capitalize(command),
     };
-    let title = if title.is_empty() { capitalize(command) } else { title.to_owned() };
-    (title, icon)
+    title.to_owned()
 }
 
 fn capitalize(word: &str) -> String {
@@ -193,22 +173,30 @@ mod tests {
         (plugin == "tasks" || plugin == "halicarnassus.tasks").then(|| "Tasks".to_owned())
     }
 
-    fn row(words: &str) -> (String, String, &'static str) {
+    /// The row's title after the app's name, which every one starts with,
+    /// and its detail.
+    fn row(words: &str) -> (String, String) {
         let call = describe(&w(words), &names);
-        (call.title, call.detail, call.icon)
+        let title = call.title.strip_prefix("Halicarnassus · ").expect("the app's name first");
+        (title.to_owned(), call.detail)
+    }
+
+    #[test]
+    fn every_row_names_the_app() {
+        assert_eq!(describe(&w("help"), &names).title, "Halicarnassus · Help");
+        assert_eq!(describe(&w("log -n 200"), &names).title, "Halicarnassus · Log");
+        assert_eq!(describe(&w("call tasks list"), &names).title, "Halicarnassus · Tasks · list");
+        assert_eq!(describe(&[], &names).title, "Halicarnassus");
     }
 
     #[test]
     fn plugin_methods_read_as_plugin_and_method() {
         assert_eq!(
             row("call tasks list --sort size"),
-            ("Tasks · list".into(), "--sort size".into(), "list")
+            ("Tasks · list".into(), "--sort size".into())
         );
-        assert_eq!(
-            row("call halicarnassus.tasks show T-1"),
-            ("Tasks · show".into(), "T-1".into(), "list")
-        );
-        assert_eq!(row("call me.clock now"), ("Clock · now".into(), String::new(), "puzzle"));
+        assert_eq!(row("call halicarnassus.tasks show T-1"), ("Tasks · show".into(), "T-1".into()));
+        assert_eq!(row("call me.clock now"), ("Clock · now".into(), String::new()));
         assert_eq!(row("call tasks").0, "Tasks");
     }
 
@@ -217,29 +205,28 @@ mod tests {
         let full = "d7faea42-0000-4000-8000-000000000000";
         assert_eq!(
             row(&format!("thread send {full} --queue all done")),
-            ("Thread · send d7faea42".into(), "--queue all done".into(), "message")
+            ("Thread · send d7faea42".into(), "--queue all done".into())
         );
         assert_eq!(row("thread send --queue d7fa -- --x").0, "Thread · send d7fa");
         assert_eq!(row("thread send --queue d7fa -- --x").1, "--queue --x");
         assert_eq!(row("thread rm ab12").0, "Thread · delete ab12");
-        assert_eq!(row("thread ls"), ("Thread · list".into(), String::new(), "message"));
+        assert_eq!(row("thread ls"), ("Thread · list".into(), String::new()));
         assert_eq!(row("thread new --title W go").0, "Thread · new");
         assert_eq!(row("thread new --title W go").1, "--title W go");
-        assert_eq!(row("thread fork ab12").2, "fork");
     }
 
     #[test]
     fn other_commands_read_as_command_and_target() {
-        assert_eq!(row("build hal.layouts"), ("Build · hal.layouts".into(), String::new(), "code"));
+        assert_eq!(row("build hal.layouts"), ("Build · hal.layouts".into(), String::new()));
         assert_eq!(
             row("open file:/a.rs --beside"),
-            ("Open · file:/a.rs".into(), "--beside".into(), "layout")
+            ("Open · file:/a.rs".into(), "--beside".into())
         );
         assert_eq!(row("whoami").0, "Who am I");
-        assert_eq!(row("ui --text").0, "UI");
-        assert_eq!(row("ui --text").1, "--text");
-        assert_eq!(row("mouse click 10 20"), ("Mouse · click".into(), "10 20".into(), "command"));
-        assert_eq!(describe(&[], &names).title, "Halicarnassus");
+        assert_eq!(row("new my-panel").0, "New plugin · my-panel");
+        assert_eq!(row("ui --text"), ("UI".into(), "--text".into()));
+        assert_eq!(row("log -n 200"), ("Log".into(), "-n 200".into()));
+        assert_eq!(row("mouse click 10 20"), ("Mouse · click".into(), "10 20".into()));
     }
 
     #[test]
@@ -252,7 +239,7 @@ mod tests {
         assert_eq!(call.detail.chars().count(), DETAIL_MAX + 1);
         assert!(call.detail.ends_with('…'));
         let call = describe(&["build".into(), "x".repeat(500)], &names);
-        assert_eq!(call.title.chars().count(), TITLE_MAX + 1);
+        assert_eq!(call.title.chars().count(), "Halicarnassus · ".chars().count() + TITLE_MAX + 1);
     }
 
     #[test]
