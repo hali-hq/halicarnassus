@@ -85,7 +85,8 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
                  rewrites this file. -->\n\n`hal` here is the `hal` tool (`mcp__hal__hal`; load it with \
                  ToolSearch `select:mcp__hal__hal`), which talks to the running app and takes a command's \
                  words as a list: `hal call {id} <method> [args…]` is `{{\"args\": [\"call\", \"{id}\", \
-                 \"<method>\", …]}}`, and runs this plugin's methods. From a shell it's `{hal}`.\n\n{}\n",
+                 \"<method>\", …]}}`, and runs this plugin's methods. Use the tool, not a shell; the CLI \
+                 `{hal}` is for scripts and other instances.\n\n{}\n",
                 serde_json::to_string(&description).unwrap_or_default(),
                 manifest.id,
                 skill.body.trim(),
