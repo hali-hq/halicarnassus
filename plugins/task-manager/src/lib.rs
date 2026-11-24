@@ -258,12 +258,6 @@ impl Plugin for TaskManager {
     }
 }
 
-/// A timer token no other instance has used.
-fn fresh_token(name: &str) -> String {
-    use std::hash::BuildHasher;
-    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
-}
-
 impl TaskManager {
     /// Read the figures now, keeping the previous reading for CPU rates.
     fn refresh(&mut self) {
@@ -278,7 +272,7 @@ impl TaskManager {
     /// Read again in a second, while the panel is on screen (it renders).
     fn tick(&mut self) {
         if self.ticking.is_none() {
-            let token = fresh_token("tick");
+            let token = timer_token("tick");
             host::set_timer(TICK_MS, &token);
             self.ticking = Some(token);
         }

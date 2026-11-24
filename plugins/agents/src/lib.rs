@@ -75,12 +75,6 @@ struct Agents {
     ticking: Option<String>,
 }
 
-/// A timer token no other instance has used.
-fn fresh_token(name: &str) -> String {
-    use std::hash::BuildHasher;
-    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
-}
-
 /// A call with what the host knows of its task.
 struct Agent {
     call: Call,
@@ -136,7 +130,7 @@ impl Plugin for Agents {
         };
         let agents = self.agents(&thread);
         if agents.iter().any(|a| a.status == Status::Running) && self.ticking.is_none() {
-            let token = fresh_token("tick");
+            let token = timer_token("tick");
             host::set_timer(TICK_MS, &token);
             self.ticking = Some(token);
         }

@@ -217,9 +217,7 @@ impl Logs {
     }
 
     fn arm(&mut self) {
-        use std::hash::BuildHasher;
-        let n = std::collections::hash_map::RandomState::new().hash_one(());
-        let token = format!("{TICK}:{n:x}");
+        let token = timer_token(TICK);
         host::set_timer(TICK_MS, &token);
         self.ticking = Some(token);
     }

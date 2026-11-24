@@ -42,12 +42,6 @@ struct Background {
     ticking: Option<String>,
 }
 
-/// A timer token no other instance has used.
-fn fresh_token(name: &str) -> String {
-    use std::hash::BuildHasher;
-    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
-}
-
 impl Plugin for Background {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Background")
@@ -118,7 +112,7 @@ impl Background {
     /// Render again in a second, so running times count up.
     fn tick(&mut self) {
         if self.ticking.is_none() {
-            let token = fresh_token("tick");
+            let token = timer_token("tick");
             host::set_timer(TICK_MS, &token);
             self.ticking = Some(token);
         }
@@ -451,13 +445,6 @@ export_plugin!(Background);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tick_tokens_differ_per_arm() {
-        let (a, b) = (fresh_token("tick"), fresh_token("tick"));
-        assert!(a.starts_with("tick:") && b.starts_with("tick:"));
-        assert_ne!(a, b);
-    }
 
     #[test]
     fn formats() {

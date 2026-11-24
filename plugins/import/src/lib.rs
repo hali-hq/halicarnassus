@@ -106,12 +106,6 @@ struct Import {
     error: Option<String>,
 }
 
-/// A timer token no other instance has used.
-fn fresh_token(name: &str) -> String {
-    use std::hash::BuildHasher;
-    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
-}
-
 impl Import {
     // ---- The importer ----------------------------------------------------------------
 
@@ -134,7 +128,7 @@ impl Import {
 
     fn arm_scan(&mut self) {
         if self.scan_timer.is_none() {
-            let token = fresh_token("scan");
+            let token = timer_token("scan");
             host::set_timer(0, &token);
             self.scan_timer = Some(token);
         }
@@ -142,7 +136,7 @@ impl Import {
 
     fn arm_load(&mut self) {
         if self.load_timer.is_none() {
-            let token = fresh_token("load");
+            let token = timer_token("load");
             host::set_timer(0, &token);
             self.load_timer = Some(token);
         }

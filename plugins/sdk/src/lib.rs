@@ -618,6 +618,22 @@ pub fn settings_heading(label: &str, highlighted: bool) -> El {
     text(label).text_xs().semibold().text_color(if highlighted { "accent" } else { "text-faint" })
 }
 
+/// A timer token no other plugin instance has used: `"<name>:<random hex>"`.
+///
+/// Timers outlive a reload, so a chain an earlier instance armed with a fixed
+/// token would fire into the new one and the chains would double up. Arm with
+/// a fresh token, keep it, and in `on_timer` act only on the one you kept:
+///
+/// ```ignore
+/// let token = timer_token("tick");
+/// host::set_timer(1000, &token);
+/// self.ticking = Some(token);
+/// ```
+pub fn timer_token(name: &str) -> String {
+    use std::hash::BuildHasher;
+    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
+}
+
 /// Whether any view on screen shows this reference (see [`host::views`]),
 /// e.g. to make a "toggle" command `open` or `close` it.
 pub fn shown(reference: &str) -> bool {
@@ -632,4 +648,16 @@ pub fn view_thread(view: &ViewInfo) -> Option<String> {
         .or_else(|| prop(view, "thread"))
         .filter(|t| !t.is_empty())
         .or_else(host::active_thread)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_tokens_differ_per_arm() {
+        let (a, b) = (timer_token("tick"), timer_token("tick"));
+        assert!(a.starts_with("tick:") && b.starts_with("tick:"));
+        assert_ne!(a, b);
+    }
 }
