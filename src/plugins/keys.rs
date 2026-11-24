@@ -205,7 +205,11 @@ pub fn captured(keys: &str, cx: &mut App) -> bool {
         return false;
     };
     let loaded = super::registry::instance(&plugin, cx).is_some();
-    if !loaded || since.elapsed() > CAPTURE_TIMEOUT {
+    // `hal` can't record shortcuts: Settings saves one from a timer, later,
+    // outside the input's marked update (see `drive`), with a built-in's
+    // rights. A key bound that way would run whatever it's bound to as if
+    // the user pressed it.
+    if !loaded || since.elapsed() > CAPTURE_TIMEOUT || crate::processes::grants::driven_by_hal() {
         end_capture(cx);
         return false;
     }

@@ -904,6 +904,12 @@ impl Composer {
         if st.text.trim().is_empty() && st.attachments.is_empty() {
             return;
         }
+        // Not while it may not send (as for `hal` input, which the app doesn't
+        // let send as the user): keep the draft, and don't start a worktree.
+        if !matches!(host::capability("threads"), CapabilityState::Allowed) {
+            host::log("not sending: this plugin may not drive threads right now");
+            return;
+        }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
         let mut contexts: Vec<String> = mentioned_threads(&text, &mentions, thread)

@@ -372,8 +372,8 @@ impl ManifestBuilder {
     /// `host::webview_open`) and `"threads"` (drive Claude threads:
     /// `host::send(_with)`, `queue_message`, `start_thread(_with)`,
     /// `answer_permission`, `answer_question`, `delete_thread`,
-    /// `create_plugin`, and `set_mode` or `set_new_thread_defaults` to a mode
-    /// other than `Ask`/`Plan`). Built-ins and your copies of them have
+    /// `create_plugin`, `move_to_new_worktree`, and `set_mode` or
+    /// `set_new_thread_defaults` to a mode other than `Ask`/`Plan`). Built-ins and your copies of them have
     /// "threads" and "web" without asking. `set_claude_config_dir` needs
     /// `"process"`, except for built-ins.
     ///

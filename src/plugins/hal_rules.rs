@@ -39,7 +39,9 @@ pub const TOOL: &str = "mcp__hal__hal";
 /// what's left out below or a thread may not do: it can't answer approval
 /// cards, and while it's handled built-ins lose their rights to drive
 /// threads (send messages as the user, answer prompts, loosen a mode) and
-/// the calls only they may make (see `drive`). Left out on purpose, so they still
+/// the calls only they may make (see `drive`). Timers such a change arms run
+/// later with full rights, and `call` isn't input: a plugin's methods run
+/// with its usual rights, a built-in's too. Left out on purpose, so they still
 /// need the user or auto mode's check: `grant`/`revoke` (process access is the
 /// user's call), `reset`/`merge` (move or overwrite plugin copies),
 /// `place`/`layout`/`new`/`customize` (change the user's window or plugins) and

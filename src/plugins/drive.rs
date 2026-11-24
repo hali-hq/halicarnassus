@@ -14,7 +14,17 @@
 //!   (sending messages, answering prompts, loosening a thread's mode) and the
 //!   calls only built-ins may make. Clicking the composer's mode menu with
 //!   `hal click` can't put a thread in full access, nor `hal input` and
-//!   `{enter}` send a message as the user.
+//!   `{enter}` send a message as the user. Nor can `hal keys` record a
+//!   shortcut in Settings (`keys::captured`), which it saves from a timer.
+//!
+//! What it doesn't cover:
+//!
+//! - Timers and tasks a `hal`-driven change starts run later, unmarked, as
+//!   the app's: e.g. the `/compact` idle-compact sends after `hal` moved its
+//!   slider. Marking them would mark self-rearming timers for good.
+//! - `hal call <plugin> <method>` isn't input: plugins' methods run with
+//!   their usual rights, built-ins' too (`hal call hal.import import …`
+//!   creates threads with "threads", but sends them nothing).
 
 use std::{cell::Cell, rc::Rc};
 

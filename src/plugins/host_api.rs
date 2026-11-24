@@ -430,6 +430,8 @@ impl Host for HostState {
         self.effects.push(Effect::OpenFolder);
     }
     fn move_to_new_worktree(&mut self, thread: String, text: String) -> Result<String, String> {
+        // Makes a git worktree and branch, and names them with a model.
+        self.drive_threads("move Claude threads into new worktrees")?;
         let cx = self.app();
         let entity = app_state::get(cx)
             .read(cx)

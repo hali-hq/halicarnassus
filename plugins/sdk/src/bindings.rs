@@ -14278,7 +14278,8 @@ pub mod hal {
             /// for another agent git makes it in the background and the thread
             /// moves into it once it's done. Returns the folder the worktree goes in
             /// (`<main checkout>/.claude/worktrees`). Errors if the thread has
-            /// started already or isn't in a git repository.
+            /// started already or isn't in a git repository. Needs the "threads"
+            /// capability.
             #[allow(async_fn_in_trait)]
             pub fn move_to_new_worktree(
                 thread: &str,

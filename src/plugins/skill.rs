@@ -543,8 +543,8 @@ returns (watch the path to know when). Paths are absolute.
 Sending messages (`host::send`, `queue_message`), answering prompts (`answer_permission`,
 `answer_question`), loosening a thread's mode (`set_mode`, or the new-thread default in
 `set_new_thread_defaults`, to anything but `Ask`/`Plan`), deleting threads (`delete_thread`) and
-starting threads (`start_thread`, `create_plugin`) need the "threads" capability, approved by the
-user like "process". Without it the calls that return nothing do nothing;
+starting threads (`start_thread`, `create_plugin`, `move_to_new_worktree`) need the "threads"
+capability, approved by the user like "process". Without it the calls that return nothing do nothing;
 `host::capability("threads")` says why. Built-ins and the user's copies of them have it without
 asking. `set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
 built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `reset_plugin`,
