@@ -102,6 +102,13 @@ const FIND_WAIT_MS: u32 = 3_000;
 const CONTEXT_KEY: &str = "context-length";
 /// `session`: the context length the server we started runs with.
 const RUNNING_CONTEXT: &str = "running-context";
+/// `host::kv`: `on` when Halicarnassus runs Ollama ([`Local::managed`]).
+/// Unset: the user runs it (Start is a one-off).
+const MANAGED_KEY: &str = "managed";
+/// Switch between Halicarnassus running Ollama and the user running it.
+const TOGGLE_MANAGED: &str = "toggle-managed";
+/// Timer tokens start with this while a managed Ollama waits to start again.
+const RETRY: &str = "server-retry";
 
 /// What answers at the server's URL, as Settings shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +143,14 @@ struct Local {
     stopping: bool,
     /// The user pressed Restart: start again once it has stopped.
     restarting: bool,
+    /// Managed: times in a row our Ollama stopped soon after it started
+    /// ([`server::retry_delay`]); it isn't started again after
+    /// [`server::MAX_FAILURES`] until the user looks again.
+    failures: u32,
+    /// When our Ollama last started (Unix seconds).
+    started_at: u64,
+    /// Managed: the timer before starting it again.
+    retry: Option<String>,
     /// "Find the best model…" opened a new thread: its prompt, for that
     /// thread's composer once it's the active one.
     finding: Option<String>,
@@ -267,11 +282,14 @@ impl Local {
             self.starting = None;
         }
         self.report(status);
+        self.keep_running();
     }
 
     /// Look again, and for an installed Ollama too (it may have been
     /// installed since).
     fn look_again(&mut self) {
+        // Managed and given up on: try again.
+        self.failures = 0;
         if let Err(err) = server::find() {
             host::log(&format!("[local] looking for ollama: {err}"));
         }
@@ -280,7 +298,74 @@ impl Local {
 
     // ---- Starting a server (Settings) ---------------------------------------------
 
-    /// Settings' Stop, for the server we started.
+    /// Halicarnassus runs Ollama: starts it at launch and whenever nothing
+    /// answers, and (as for any process it owns) stops it on quit. A server
+    /// someone else runs at the URL is left alone. Unset: the user runs it.
+    fn managed() -> bool {
+        host::kv_get(MANAGED_KEY).is_some_and(|v| v == "on")
+    }
+
+    /// Choose who runs Ollama. Managed starts it now if nothing answers;
+    /// unmanaged stops ours (decided with the user).
+    fn set_managed(&mut self, on: bool) {
+        host::kv_set(MANAGED_KEY, on.then_some("on"));
+        self.failures = 0;
+        self.retry = None;
+        if on {
+            self.server_note = None;
+            self.keep_running();
+        } else {
+            self.stop_server();
+        }
+    }
+
+    /// Managed: start Ollama when nothing answers at our URL (on this Mac)
+    /// and ours isn't running or starting. After it stopped on its own, wait
+    /// a little longer each time; give up after a few quick stops in a row.
+    fn keep_running(&mut self) {
+        let wanted = Self::managed()
+            && self.down
+            && self.ollama.is_some()
+            && self.starting.is_none()
+            && self.retry.is_none()
+            && !process::is_running(server::SERVER)
+            && server::local_address(&Self::url()).is_some();
+        if !wanted {
+            return;
+        }
+        match server::retry_delay(self.failures) {
+            Some(0) => self.start_server(),
+            Some(ms) => {
+                let token = timer_token(RETRY);
+                host::set_timer(ms, &token);
+                self.retry = Some(token);
+            }
+            None => {}
+        }
+    }
+
+    /// The wait before starting a managed Ollama again is over.
+    fn retry_tick(&mut self, token: &str) {
+        if self.retry.as_deref() != Some(token) {
+            return;
+        }
+        self.retry = None;
+        if Self::managed() && !process::is_running(server::SERVER) {
+            self.start_server();
+        }
+    }
+
+    /// Stop, from Settings or ⌘K. Managed, it would only start again: it
+    /// means "I run it myself" then, which stops ours.
+    fn user_stop(&mut self) {
+        if Self::managed() {
+            self.set_managed(false);
+        } else {
+            self.stop_server();
+        }
+    }
+
+    /// Stop the server we started.
     fn stop_server(&mut self) {
         if process::is_running(server::SERVER) {
             self.stopping = true;
@@ -319,6 +404,7 @@ impl Local {
         let context = Self::context();
         match server::start(&binary, &Self::url(), context) {
             Ok(()) => {
+                self.started_at = host::now();
                 session::set(RUNNING_CONTEXT, &context.to_string());
                 let token = timer_token(server::POLL);
                 host::set_timer(server::POLL_MS, &token);
@@ -350,12 +436,20 @@ impl Local {
     fn server_process_ended(&mut self, id: &str, code: Option<i32>) {
         if id == server::FIND {
             self.ollama = server::found(code);
+            self.keep_running();
         } else {
             self.starting = None;
             session::remove(RUNNING_CONTEXT);
-            self.server_note = server::exit_note(code, std::mem::take(&mut self.stopping));
+            let by_user = std::mem::take(&mut self.stopping);
+            self.server_note = server::exit_note(code, by_user);
             if std::mem::take(&mut self.restarting) {
                 return self.start_server();
+            }
+            if !by_user && Self::managed() {
+                // It stopped on its own: started again once the look finds
+                // nothing there ([`Self::keep_running`]).
+                let ran = host::now().saturating_sub(self.started_at);
+                self.failures = if ran < server::QUICK_STOP_SECS { self.failures + 1 } else { 1 };
             }
             self.look();
         }
@@ -846,6 +940,11 @@ impl Plugin for Local {
             .settings(SETTINGS, NAME, "cpu")
             .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
             .setting(
+                "managed",
+                "Who runs Ollama",
+                "local ollama run start stop managed automatic launch quit keep running",
+            )
+            .setting(
                 "context",
                 "Ollama's context length",
                 "local ollama context length tokens memory ram 8k 16k 32k",
@@ -879,6 +978,7 @@ impl Plugin for Local {
             .command(FIND_BEST, "Local models: Find the best model for this Mac", None)
             .command(TOGGLE_CONFIRM, "Local models: Ask before handing over (on/off)", None)
             .command(START_SERVER, "Local models: Start Ollama", None)
+            .command(TOGGLE_MANAGED, "Local models: Let Halicarnassus run Ollama (on/off)", None)
             .command(STOP_SERVER, "Local models: Stop the Ollama Halicarnassus started", None)
             .command(RESTART_SERVER, "Local models: Restart the Ollama Halicarnassus started", None)
             .command(NEXT_CONTEXT, "Local models: Ollama's context length (8k, 16k, 32k)", None)
@@ -940,9 +1040,10 @@ impl Plugin for Local {
             UiEvent::Action(a) => match a.split_once(':').unwrap_or((a.as_str(), "")) {
                 (LOOK, _) => self.look_again(),
                 (START_SERVER, _) => self.start_server(),
-                (STOP_SERVER, _) => self.stop_server(),
+                (STOP_SERVER, _) => self.user_stop(),
                 (RESTART_SERVER, _) => self.restart_server(),
                 ("context", n) => host::kv_set(CONTEXT_KEY, Some(n)),
+                ("managed", on) => self.set_managed(on == "on"),
                 ("use-url", _) => {
                     let draft = self.url_draft.clone();
                     self.set_url(&draft);
@@ -962,7 +1063,7 @@ impl Plugin for Local {
             UiEvent::Command(c) if c == LOOK => self.look_again(),
             UiEvent::Command(c) if c == FIND_BEST => self.find_best(),
             UiEvent::Command(c) if c == START_SERVER => self.start_server(),
-            UiEvent::Command(c) if c == STOP_SERVER => self.stop_server(),
+            UiEvent::Command(c) if c == STOP_SERVER => self.user_stop(),
             UiEvent::Command(c) if c == RESTART_SERVER => self.restart_server(),
             UiEvent::Command(c) if c == NEXT_CONTEXT => {
                 let now = Self::context();
@@ -972,6 +1073,8 @@ impl Plugin for Local {
             }
             UiEvent::Timer(t) if t.starts_with(server::POLL) => self.starting_tick(&t),
             UiEvent::Timer(t) if t == FIND_BEST => self.find_timed_out(),
+            UiEvent::Timer(t) if t.starts_with(RETRY) => self.retry_tick(&t),
+            UiEvent::Command(c) if c == TOGGLE_MANAGED => self.set_managed(!Self::managed()),
             UiEvent::Command(c) if c == TOGGLE_CONFIRM => {
                 host::kv_set(ESCALATE_KEY, (!Self::confirm()).then_some("confirm"));
             }
@@ -1128,6 +1231,9 @@ impl Local {
                     }),
             )
             .child(self.status_row(&url))
+            .when(self.ollama.is_some() && server::local_address(&url).is_some(), |d| {
+                d.child(Self::managed_row(hl == Some("managed")))
+            })
             .when(self.ollama.is_some(), |d| d.child(Self::context_row(hl == Some("context"))))
             .when_some(self.served(), |d, served| d.child(self.default_row(&served, hl)))
             .child(Self::find_row(hl == Some("find")))
@@ -1209,6 +1315,43 @@ impl Local {
             .child(div().flex_row().child(button("Find the best model…").on_click(FIND_BEST)))
     }
 
+    /// Who runs Ollama: Halicarnassus (started at launch and whenever it
+    /// stops, stopped on quit) or the user.
+    fn managed_row(highlighted: bool) -> El {
+        let managed = Self::managed();
+        div()
+            .flex_col()
+            .gap(6.)
+            .child(text("Who runs Ollama").text_sm().text_color(if highlighted {
+                "accent"
+            } else {
+                "text"
+            }))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        choice(managed, action("managed", "on"))
+                            .flex_1()
+                            .child(text("Halicarnassus runs it").text_sm()),
+                    )
+                    .child(
+                        choice(!managed, action("managed", "off"))
+                            .flex_1()
+                            .child(text("I run it myself").text_sm()),
+                    ),
+            )
+            .child(note(if managed {
+                "Started when Halicarnassus starts and whenever nothing answers, stopped when \
+                 you quit. Idle, it holds no model: one loads on first use and unloads after \
+                 a few minutes."
+            } else {
+                "Start it yourself (Ollama's app, `ollama serve`), or with Start above until \
+                 you stop it or quit Halicarnassus."
+            }))
+    }
+
     /// The context length for an Ollama we start: 8k, 16k or 32k, and a
     /// Restart when the one we started runs with another.
     fn context_row(highlighted: bool) -> El {
@@ -1275,12 +1418,18 @@ impl Local {
             Some(Status::Unavailable(why)) => ("alert", "danger", why.clone()),
         };
         let ours = process::is_running(server::SERVER);
+        let managed = Self::managed();
         // Offer to start Ollama when it's installed, nothing answers, and the
-        // URL is on this Mac.
-        let can_start =
-            !ours && self.down && self.ollama.is_some() && server::local_address(url).is_some();
+        // URL is on this Mac (managed, it starts by itself).
+        let can_start = !managed
+            && !ours
+            && self.down
+            && self.ollama.is_some()
+            && server::local_address(url).is_some();
         let (glyph, color, said) = if self.starting.is_some() {
             ("refresh", "text-muted", format!("Starting Ollama at {url}…"))
+        } else if self.retry.is_some() {
+            ("refresh", "text-muted", "Ollama stopped; starting it again shortly…".to_owned())
         } else {
             (glyph, color, said)
         };
@@ -1291,11 +1440,26 @@ impl Local {
             .child(icon(glyph).size(14.).text_color(color))
             .child(text(said).flex_1().min_w_0().text_sm())
             .when(can_start, |d| d.child(primary_button("Start Ollama").on_click(START_SERVER)))
-            .when(ours, |d| d.child(button("Stop").on_click(STOP_SERVER)))
+            .when(ours && !managed, |d| d.child(button("Stop").on_click(STOP_SERVER)))
             .when(!matches!(self.status, Some(Status::Looking)) && self.starting.is_none(), |d| {
                 d.child(button("Look again").on_click(LOOK))
             });
-        let footnote = if ours {
+        let gave_up = managed && server::retry_delay(self.failures).is_none();
+        let footnote = if gave_up {
+            Some(
+                "Ollama kept stopping right after it started, so Halicarnassus stopped starting \
+                 it. Look again tries again.",
+            )
+        } else if managed && ours {
+            Some(
+                "Halicarnassus runs this Ollama: it starts it again if it stops, and stops it when you quit.",
+            )
+        } else if managed && matches!(self.status, Some(Status::Ready(_))) {
+            Some(
+                "This server wasn't started by Halicarnassus, so it's left alone. If it stops, \
+                 Halicarnassus starts Ollama.",
+            )
+        } else if ours {
             Some("Halicarnassus started this Ollama; it stops when you press Stop or quit the app.")
         } else if can_start {
             Some("Ollama is installed: Start runs it until you stop it or quit Halicarnassus.")

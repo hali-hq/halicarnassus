@@ -1,7 +1,9 @@
-//! Starting a model server from Settings: when Ollama is installed but
-//! nothing answers at a local URL, Settings offers to run `ollama serve` as
-//! a process Halicarnassus owns. It stops when the user presses Stop or quits
-//! the app, and is never started without a click (decided with the user).
+//! Starting a model server: when Ollama is installed but nothing answers at
+//! a local URL, `ollama serve` runs as a process Halicarnassus owns, which
+//! stops when the app quits. Either the user starts it from Settings (and
+//! stops it there), or they let Halicarnassus run it ("managed"): started at
+//! launch and whenever nothing answers, with [`retry_delay`] between quick
+//! stops (decided with the user).
 
 use hal_sdk::process::{self, Output, Spawn};
 
@@ -40,6 +42,23 @@ pub fn found(code: Option<i32>) -> Option<String> {
     process::forget(FIND);
     let path = path.lines().next().unwrap_or_default().trim().to_owned();
     (code == Some(0) && path.starts_with('/')).then_some(path)
+}
+
+/// A managed server that stops within this long of starting counts as a
+/// quick stop, which [`retry_delay`] waits longer after.
+pub const QUICK_STOP_SECS: u64 = 60;
+/// Quick stops in a row after which a managed server isn't started again
+/// until the user looks again.
+pub const MAX_FAILURES: u32 = 5;
+
+/// How long to wait before starting a managed server that has stopped
+/// `failures` times in a row (0: at once), or `None` to give up.
+pub fn retry_delay(failures: u32) -> Option<u32> {
+    match failures {
+        0 => Some(0),
+        n if n >= MAX_FAILURES => None,
+        n => Some([2_000, 5_000, 15_000, 30_000][(n as usize - 1).min(3)]),
+    }
 }
 
 /// Context lengths Settings offers for a server we start, in tokens.
@@ -135,6 +154,13 @@ mod tests {
         assert_eq!(local_address("http://box.local:11434/v1"), None);
         assert_eq!(local_address("http://192.168.1.5:11434/v1"), None);
         assert_eq!(local_address("localhost:11434"), None);
+    }
+
+    #[test]
+    fn a_managed_server_is_started_again_more_slowly_then_not_at_all() {
+        let delays: Vec<Option<u32>> = (0..=MAX_FAILURES).map(retry_delay).collect();
+        assert_eq!(delays, [Some(0), Some(2_000), Some(5_000), Some(15_000), Some(30_000), None]);
+        assert_eq!(retry_delay(40), None);
     }
 
     #[test]
