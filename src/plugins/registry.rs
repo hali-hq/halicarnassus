@@ -1410,6 +1410,9 @@ fn rerenders(effect: &Effect) -> bool {
             | Effect::OpenUrl(_)
             | Effect::SetTimer(..)
             | Effect::Screenshot(..)
+            // The approval card is the root's (it observes the requests); a
+            // plugin without the capability asks again each time it renders.
+            | Effect::RequestCapability(..)
     )
 }
 
