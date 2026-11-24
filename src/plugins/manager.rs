@@ -1283,7 +1283,7 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
         if !shared {
             super::screen::forget_plugin(id, cx);
             // Watches go by id: a built-in going on under it keeps them.
-            super::fs::unwatch_plugin(id);
+            super::fs::unwatch_plugin(id, cx);
             crate::textfiles::close_plugin(id);
             #[cfg(target_os = "macos")]
             crate::ui::webview::close_plugin(id);
@@ -1754,7 +1754,7 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
         crate::processes::kill_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);
         if !shared {
-            super::fs::unwatch_plugin(&plugin_id);
+            super::fs::unwatch_plugin(&plugin_id, cx);
         }
     }
     registry::plugins_changed(cx);

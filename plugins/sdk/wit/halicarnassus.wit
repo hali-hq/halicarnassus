@@ -645,7 +645,9 @@ interface types {
         catalog-changed,
         /// Something you `watch` changed: a file written, created or
         /// removed, or anything inside a watched folder. Carries the watched
-        /// path. Checked about twice a second.
+        /// path. From the OS's file events: a burst of changes arrives as
+        /// one, about 150 ms after it settles (at most a second apart while
+        /// changes keep coming).
         path-changed(string),
         /// The user changed a keybinding: re-read your keys (`keys-for`).
         keybindings-changed,
@@ -668,6 +670,14 @@ interface types {
         /// (`set-mentionables`): re-read them with `mentionables` if you
         /// draw them (chips for the mentions in sent messages, say).
         mentionables-changed,
+        /// A project folder the host indexes (one passed to `search-files`)
+        /// changed: files in it were created, removed, renamed or written,
+        /// its repository's state moved (a commit, a checkout, staging, a
+        /// branch moving, a worktree added or removed), or its first index
+        /// is ready. Carries the folder, as passed to `search-files`, whose
+        /// results are up to date by now. What git ignores doesn't count.
+        /// A burst of changes arrives as one, about 150 ms after it settles.
+        files-changed(string),
     }
 
     /// See `host-event::thread-input`.

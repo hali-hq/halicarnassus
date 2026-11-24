@@ -273,7 +273,6 @@ pub fn init(cx: &mut App) {
 
     recent::init(cx);
     crate::processes::init(cx);
-    fs::init(cx);
     toolchain::init(cx);
     skill::write(cx);
     cli::start(cx);

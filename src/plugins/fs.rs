@@ -5,38 +5,33 @@
 //! see `crate::textfiles`), writing needs "write-files". Both are approved by
 //! the user once per plugin (`crate::processes::grants`).
 //!
-//! Watching is polling: every [`WATCH_EVERY`], each watched path's signature
-//! (size and modification time of the file, or of everything under a folder)
-//! is recomputed off the main thread, and the owner gets `path-changed` when
-//! it differs. That's plenty for the small folders plugins keep data in, and
-//! it needs no native file-event API.
+//! Watching is on the app's file watcher ([`crate::watcher`], the OS's file
+//! events): the owner gets `path-changed` once per burst of changes at the
+//! path or under it. Nothing polls.
 
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    rc::Rc,
 };
 
-use gpui::{App, AppContext as _};
+use gpui::{App, Global};
 
 use super::{
     config::UiConfig,
     registry,
     runtime::{Effect, HostState, t},
 };
-use crate::processes::grants;
+use crate::{
+    processes::grants,
+    watcher::{self, Change, Scope},
+};
 
 /// The capability writing needs.
 pub const WRITE: &str = "write-files";
 /// The biggest file `read-file` returns.
 const MAX_READ: u64 = 16 << 20;
-/// How often watched paths are checked.
-const WATCH_EVERY: Duration = Duration::from_millis(500);
-/// A watched folder stops being walked past this many entries.
-const MAX_WALK: usize = 20_000;
 
 fn gate_read(host: &mut HostState) -> Result<(), String> {
     grants::gate(host, crate::textfiles::CAPABILITY, "read files", true)
@@ -155,127 +150,109 @@ pub fn screenshot(host: &mut HostState, path: &str, max_width: u32) -> Result<()
 
 // ---- Watching ------------------------------------------------------------------------
 
-/// (plugin id, path) → the signature it had when last checked; `None` until
-/// the first check (which never counts as a change).
-type Watches = HashMap<(String, PathBuf), Option<u64>>;
+/// Each plugin's watches: (plugin id, path) → its watch.
+#[derive(Default)]
+struct Watches(HashMap<(String, PathBuf), Watching>);
 
-fn watches() -> &'static Mutex<Watches> {
-    static WATCHES: OnceLock<Mutex<Watches>> = OnceLock::new();
-    WATCHES.get_or_init(Mutex::default)
+impl Global for Watches {}
+
+struct Watching {
+    id: watcher::WatchId,
+    /// It changed while the plugin was disabled: tell it once it's enabled.
+    missed: bool,
 }
 
 pub fn watch(host: &mut HostState, path: &str, on: bool) -> Result<(), String> {
     let path = absolute(path)?;
-    let key = (host.plugin_id.clone(), path);
-    if !on {
-        watches().lock().unwrap().remove(&key);
-        return Ok(());
+    if on {
+        gate_read(host)?;
     }
-    gate_read(host)?;
-    // The first signature is taken by the watch loop, off the main thread: a
-    // big folder takes a while to walk.
-    watches().lock().unwrap().entry(key).or_insert(None);
+    host.effects.push(Effect::Watch(path, on));
     Ok(())
+}
+
+/// Start or stop `plugin`'s watch of `path` (its `watch` call, applied).
+pub fn set_watch(plugin: &str, path: PathBuf, on: bool, cx: &mut App) {
+    let key = (plugin.to_owned(), path);
+    let watching = cx.try_global::<Watches>().and_then(|w| w.0.get(&key)).map(|w| w.id);
+    match (on, watching) {
+        (true, None) => {
+            let (owner, watched) = key.clone();
+            let handler: watcher::Handler =
+                Rc::new(move |change, cx| changed(&owner, &watched, change, cx));
+            let id = watcher::watch(&key.1, Scope::Path, handler, cx);
+            cx.default_global::<Watches>().0.insert(key, Watching { id, missed: false });
+        }
+        (false, Some(id)) => {
+            watcher::unwatch(id, cx);
+            cx.global_mut::<Watches>().0.remove(&key);
+        }
+        _ => {}
+    }
+}
+
+fn changed(plugin: &str, path: &Path, change: Result<Change, String>, cx: &mut App) {
+    let key = (plugin.to_owned(), path.to_owned());
+    if let Err(err) = change {
+        plugin_log!(plugin, "[plugins] {plugin}: can't watch {}: {err}", path.display());
+        if let Some(watches) = cx.try_global::<Watches>()
+            && watches.0.contains_key(&key)
+        {
+            cx.global_mut::<Watches>().0.remove(&key);
+        }
+        return;
+    }
+    // A disabled plugin hears nothing. Its watches stay: enabling it again
+    // doesn't run its `init` again, so it's told then ([`plugin_enabled`]).
+    let disabled = cx.try_global::<UiConfig>().is_some_and(|c| c.disabled.contains(plugin));
+    if disabled {
+        if let Some(watching) = cx.default_global::<Watches>().0.get_mut(&key) {
+            watching.missed = true;
+        }
+        return;
+    }
+    tell(plugin, path, cx);
+}
+
+fn tell(plugin: &str, path: &Path, cx: &mut App) {
+    let event = t::HostEvent::PathChanged(path.to_string_lossy().into_owned());
+    let _ = registry::call(plugin, cx, |p, s| p.call_on_host_event(s, &event));
+    registry::bump_epoch(cx);
+}
+
+/// `plugin` was enabled again: tell it what changed meanwhile.
+pub fn plugin_enabled(plugin: &str, cx: &mut App) {
+    let Some(watches) = cx.try_global::<Watches>() else { return };
+    let missed: Vec<PathBuf> = watches
+        .0
+        .iter()
+        .filter(|((p, _), w)| p == plugin && w.missed)
+        .map(|((_, path), _)| path.clone())
+        .collect();
+    for path in missed {
+        if let Some(watching) =
+            cx.global_mut::<Watches>().0.get_mut(&(plugin.to_owned(), path.clone()))
+        {
+            watching.missed = false;
+        }
+        tell(plugin, &path, cx);
+    }
 }
 
 /// Stop every watch of `plugin`: its read access was declined, or no plugin
 /// has its id any more.
-pub fn unwatch_plugin(plugin: &str) {
-    watches().lock().unwrap().retain(|(p, _), _| p != plugin);
-}
-
-/// Start checking watched paths.
-pub fn init(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(WATCH_EVERY).await;
-            // A disabled plugin gets no events, so its paths aren't walked.
-            // Its watches stay: enabling it again doesn't run its `init`
-            // again, and the first check after that reports what changed.
-            let disabled = cx.update(|cx| {
-                cx.try_global::<UiConfig>().map(|c| c.disabled.clone()).unwrap_or_default()
-            });
-            let paths: Vec<(String, PathBuf)> = watches()
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|(plugin, _)| !disabled.contains(plugin))
-                .cloned()
-                .collect();
-            if paths.is_empty() {
-                continue;
-            }
-            let changed: Vec<(String, PathBuf)> = cx
-                .background_spawn(async move {
-                    let now: Vec<_> = paths
-                        .into_iter()
-                        .map(|key| {
-                            let sig = signature(&key.1);
-                            (key, sig)
-                        })
-                        .collect();
-                    let mut watches = watches().lock().unwrap();
-                    now.into_iter()
-                        .filter_map(|(key, sig)| {
-                            // Unwatched meanwhile: drop it.
-                            let old = watches.get_mut(&key)?;
-                            let changed = old.is_some_and(|old| old != sig);
-                            *old = Some(sig);
-                            changed.then_some(key)
-                        })
-                        .collect()
-                })
-                .await;
-            if changed.is_empty() {
-                continue;
-            }
-            cx.update(|cx| {
-                for (plugin, path) in changed {
-                    let event = t::HostEvent::PathChanged(path.to_string_lossy().into_owned());
-                    let _ = registry::call(&plugin, cx, |p, s| p.call_on_host_event(s, &event));
-                }
-                registry::bump_epoch(cx);
-            });
-        }
-    })
-    .detach();
-}
-
-/// A hash of what's at `path`: the file's size and modification time, or
-/// those of everything under a folder (names included, so renames count).
-fn signature(path: &Path) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut seen = 0;
-    walk(path, Path::new(""), &mut hasher, &mut seen);
-    hasher.finish()
-}
-
-fn walk(path: &Path, rel: &Path, hasher: &mut impl Hasher, seen: &mut usize) {
-    *seen += 1;
-    if *seen > MAX_WALK {
-        return;
+pub fn unwatch_plugin(plugin: &str, cx: &mut App) {
+    let Some(watches) = cx.try_global::<Watches>() else { return };
+    let ids: Vec<_> = watches
+        .0
+        .iter()
+        .filter(|((p, _), _)| p == plugin)
+        .map(|(key, w)| (key.clone(), w.id))
+        .collect();
+    for (key, id) in ids {
+        watcher::unwatch(id, cx);
+        cx.global_mut::<Watches>().0.remove(&key);
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        rel.hash(hasher);
-        "missing".hash(hasher);
-        return;
-    };
-    rel.hash(hasher);
-    meta.len().hash(hasher);
-    meta.modified().ok().map(millis).hash(hasher);
-    if !meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-    names.sort();
-    for name in names {
-        walk(&path.join(&name), &rel.join(&name), hasher, seen);
-    }
-}
-
-fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -299,22 +276,6 @@ mod tests {
         let names: Vec<_> =
             std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["c.json"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn signature_changes_with_contents_and_names_only() {
-        let dir = scratch("sig");
-        std::fs::write(dir.join("x"), "1").unwrap();
-        let first = signature(&dir);
-        assert_eq!(signature(&dir), first, "nothing changed");
-        std::fs::write(dir.join("x"), "22").unwrap();
-        let resized = signature(&dir);
-        assert_ne!(resized, first, "a file changed size");
-        std::fs::rename(dir.join("x"), dir.join("y")).unwrap();
-        assert_ne!(signature(&dir), resized, "a file was renamed");
-        let missing = dir.join("nope");
-        assert_eq!(signature(&missing), signature(&missing), "a missing path is stable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

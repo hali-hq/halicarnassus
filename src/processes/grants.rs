@@ -421,7 +421,7 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
             }
             if declined(crate::textfiles::CAPABILITY) {
                 crate::textfiles::close_plugin(&id);
-                crate::plugins::fs::unwatch_plugin(&id);
+                crate::plugins::fs::unwatch_plugin(&id, cx);
             }
         }
     }
