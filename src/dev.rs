@@ -281,8 +281,17 @@ pub async fn render_with_pages(
     window: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Result<image::RgbaImage, String> {
-    #[allow(unused_mut, reason = "only macOS paints pages in")]
     let mut image = render_window(window, cx)?;
+    paste_pages(window, &mut image, cx).await;
+    Ok(image)
+}
+
+/// Paint the web pages on screen into `image`, a render of `window`.
+pub async fn paste_pages(
+    window: gpui::AnyWindowHandle,
+    image: &mut image::RgbaImage,
+    cx: &mut AsyncApp,
+) {
     #[cfg(target_os = "macos")]
     {
         let width =
@@ -290,11 +299,12 @@ pub async fn render_with_pages(
         let pages = cx.update(|_| crate::ui::webview::capture_pages());
         for (bounds, visible, picture) in pages {
             if let Ok(Some(picture)) = picture.await {
-                crate::ui::webview::paste_page(&mut image, width, bounds, visible, &picture);
+                crate::ui::webview::paste_page(image, width, bounds, visible, &picture);
             }
         }
     }
-    Ok(image)
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, image, cx);
 }
 
 /// Draw a fresh frame of `window` and return it. Main thread only.

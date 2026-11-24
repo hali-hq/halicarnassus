@@ -25,6 +25,8 @@
 
 mod curtain;
 
+pub use curtain::{pill_laid_out as restart_pill_laid_out, pill_shown as restart_pill_shown};
+
 use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
