@@ -81,6 +81,15 @@ actions!(
     ]
 );
 
+/// A plugin command run from the menu bar when it's bound only in its
+/// plugin's views (`scope-commands`): nothing is bound to this action, so
+/// the menu shows no shortcut that macOS would fire anywhere.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = hal)]
+pub struct RunMenuCommand {
+    pub id: String,
+}
+
 /// A context no element has: bindings in it never match a keystroke, but
 /// the menu bar still shows them as an item's shortcut.
 const MENU_ONLY: &str = "HalMenuOnly";
@@ -117,7 +126,11 @@ pub fn bind_base_keys(cx: &mut App) {
                 "hal/hide-others" => KeyBinding::new(k, HideOthers, None),
                 "hal/minimize" => KeyBinding::new(k, Minimize, None),
                 "hal/fullscreen" => KeyBinding::new(k, ToggleFullScreen, None),
-                _ => KeyBinding::new(k, RestartInPlace, None),
+                "hal/restart" => KeyBinding::new(k, RestartInPlace, None),
+                other => {
+                    log!("[plugins] no action for the app's key {other}");
+                    continue;
+                }
             });
         }
     }
@@ -144,6 +157,7 @@ pub fn init(cx: &mut App) {
         }
     });
     cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
+    cx.on_action(|action: &RunMenuCommand, cx| registry::run_command(&action.id, cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -159,7 +173,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(move |_: &Zoom, cx| zoom(cx));
     cx.on_action(move |_: &ToggleFullScreen, cx| fullscreen(cx));
     bind_base_keys(cx);
-    menus::rebuild(cx);
+    menus::refresh(cx);
 
     // Inputs can claim keys (enter/up/down while a popup is open) before
     // key bindings see them.

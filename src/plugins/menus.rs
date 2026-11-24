@@ -4,17 +4,23 @@
 //! what each command says now (its title, whether it's on) and hands GPUI
 //! the bar.
 //!
-//! GPUI reads each item's shortcut from the keymap when the bar is set, so
-//! the bar is set again whenever the keys are bound again (`rebuild`, from
-//! `registry::rebind_keys`). Commands' titles and ticks change more often
-//! (`set-command-state`); `refresh` sets the bar only when what it shows
-//! changed, since macOS rebuilds every menu each time.
+//! The bar is set only when what it shows changes: macOS rebuilds every
+//! menu each time, and GPUI keeps every item's action for good. GPUI reads
+//! each item's shortcut from the keymap when the bar is set, so the
+//! shortcuts are part of what's compared: a command's first key, and the
+//! app's own keys. Changes come in bursts (a plugin sets several command
+//! states at once), so `refresh_soon` waits for the burst to end.
+//!
+//! A command bound only while its plugin's view has the keyboard
+//! (`scope-commands`) gets no shortcut in the menu: macOS would fire the
+//! menu item on that key anywhere.
 
 use gpui::{App, BorrowAppContext as _, Global, Menu, MenuItem, OsAction, SystemMenuType};
 
 use super::{
-    RunPluginCommand,
+    RunMenuCommand, RunPluginCommand,
     config::UiConfig,
+    keys,
     registry::PluginRegistry,
     runtime::{t, wit::hal::plugin::host as h},
 };
@@ -28,7 +34,15 @@ const MAX_TITLE: usize = 80;
 /// A line of a menu, resolved: what the bar shows.
 #[derive(Clone, Debug, PartialEq)]
 enum Line {
-    Command { id: String, title: String, on: bool },
+    Command {
+        id: String,
+        title: String,
+        on: bool,
+        /// What GPUI shows as its shortcut: its first key. None for a
+        /// scoped command, which gets an action nothing is bound to.
+        keys: Option<String>,
+        scoped: bool,
+    },
     Separator,
     System(System),
 }
@@ -91,7 +105,7 @@ impl System {
             }
             Self::Minimize => MenuItem::action("Minimize", Minimize),
             Self::Zoom => MenuItem::action("Zoom", Zoom),
-            Self::FullScreen => MenuItem::action("Enter Full Screen", ToggleFullScreen),
+            Self::FullScreen => MenuItem::action("Toggle Full Screen", ToggleFullScreen),
         }
     }
 }
@@ -107,8 +121,10 @@ struct Resolved {
 #[derive(Default)]
 struct Shown {
     bar: Option<Vec<Resolved>>,
-    /// Set it again even if unchanged (see `rebuild`).
-    stale: bool,
+    /// The app's own keys then (hide, quit…), which its items show.
+    host_keys: Vec<Vec<String>>,
+    /// A `refresh` is coming (`refresh_soon`).
+    pending: bool,
 }
 
 impl Global for Shown {}
@@ -117,12 +133,19 @@ impl Global for Shown {}
 pub fn set(plugin_id: &str, mut menus: Vec<h::Menu>, cx: &mut App) {
     menus.truncate(MAX_MENUS);
     for menu in &mut menus {
+        menu.title = clip(&menu.title);
         menu.items.truncate(MAX_ITEMS);
-        for item in &menu.items {
-            if let h::MenuItem::System(name) = item
-                && System::parse(name).is_none()
-            {
-                plugin_log!(plugin_id, "[menus] {plugin_id}: no system menu item “{name}”");
+        for item in &mut menu.items {
+            match item {
+                h::MenuItem::Command(c) => {
+                    c.id = clip(&c.id);
+                    c.title = c.title.as_deref().map(clip);
+                }
+                h::MenuItem::System(name) if System::parse(name).is_none() => {
+                    let name = clip(name);
+                    plugin_log!(plugin_id, "[menus] {plugin_id}: no system menu item “{name}”");
+                }
+                h::MenuItem::System(_) | h::MenuItem::Separator => {}
             }
         }
     }
@@ -131,26 +154,42 @@ pub fn set(plugin_id: &str, mut menus: Vec<h::Menu>, cx: &mut App) {
             entry.menus.clone_from(&menus);
         }
     });
-    refresh(cx);
+    refresh_soon(cx);
 }
 
-/// Set the bar again even if it shows the same: the keys were bound again,
-/// and GPUI only reads shortcuts when the bar is set.
-pub fn rebuild(cx: &mut App) {
-    cx.default_global::<Shown>().stale = true;
-    refresh(cx);
+/// `refresh` once the changes being made now are done (several effects in a
+/// row, the keys being bound again).
+pub fn refresh_soon(cx: &mut App) {
+    let shown = cx.default_global::<Shown>();
+    if shown.pending {
+        return;
+    }
+    shown.pending = true;
+    cx.defer(|cx| {
+        cx.default_global::<Shown>().pending = false;
+        refresh(cx);
+    });
 }
 
 /// Set the bar if what it shows changed.
 pub fn refresh(cx: &mut App) {
-    let (plugin_menus, commands) = {
+    let (plugin_menus, commands, scoped, host_keys) = {
         let config = cx.global::<UiConfig>();
         let registry = cx.global::<PluginRegistry>();
-        (registry.menus_with(config), registry.commands_with(config))
+        let host_keys: Vec<Vec<String>> = keys::HOST_KEYS
+            .iter()
+            .map(|(id, _, default)| keys::effective(id, &[(*default).to_owned()], config))
+            .collect();
+        (
+            registry.menus_with(config),
+            registry.commands_with(config),
+            registry.scoped_commands(),
+            host_keys,
+        )
     };
-    let bar = resolve(&plugin_menus, &commands);
+    let bar = resolve(&plugin_menus, &commands, &scoped);
     let shown = cx.default_global::<Shown>();
-    if !shown.stale && shown.bar.as_ref() == Some(&bar) {
+    if shown.bar.as_ref() == Some(&bar) && shown.host_keys == host_keys {
         return;
     }
     // Ticks and titles change often (the sidebar shown or not); the log
@@ -166,21 +205,30 @@ pub fn refresh(cx: &mut App) {
     }
     cx.set_menus(bar.iter().map(|menu| {
         Menu::new(menu.title.clone()).items(menu.lines.iter().map(|line| match line {
-            Line::Command { id, title, on } => {
+            Line::Command { id, title, on, scoped: false, .. } => {
                 MenuItem::action(title.clone(), RunPluginCommand { id: id.clone() }).checked(*on)
+            }
+            Line::Command { id, title, on, scoped: true, .. } => {
+                MenuItem::action(title.clone(), RunMenuCommand { id: id.clone() }).checked(*on)
             }
             Line::Separator => MenuItem::separator(),
             Line::System(system) => system.item(),
         }))
     }));
-    *cx.default_global::<Shown>() = Shown { bar: Some(bar), stale: false };
+    let shown = cx.default_global::<Shown>();
+    shown.bar = Some(bar);
+    shown.host_keys = host_keys;
 }
 
 /// The bar from every plugin's menus (in load order)
 /// and the commands there are now. Commands nobody has and system items
 /// this build doesn't know are left out. With no menus at all, the app's
 /// own bare bar.
-fn resolve(plugin_menus: &[Vec<h::Menu>], commands: &[t::CommandRef]) -> Vec<Resolved> {
+fn resolve(
+    plugin_menus: &[Vec<h::Menu>],
+    commands: &[t::CommandRef],
+    scoped: &[String],
+) -> Vec<Resolved> {
     let mut bar: Vec<Resolved> = Vec::new();
     for menus in plugin_menus {
         for menu in menus {
@@ -199,7 +247,14 @@ fn resolve(plugin_menus: &[Vec<h::Menu>], commands: &[t::CommandRef]) -> Vec<Res
                         if title.is_empty() {
                             continue;
                         }
-                        Line::Command { id: c.id.clone(), title, on: command.on == Some(true) }
+                        let scoped = scoped.contains(&c.id);
+                        Line::Command {
+                            id: c.id.clone(),
+                            title,
+                            on: command.on == Some(true),
+                            keys: if scoped { None } else { command.keys.clone() },
+                            scoped,
+                        }
                     }
                     h::MenuItem::Separator => Line::Separator,
                     h::MenuItem::System(name) => match System::parse(name) {
@@ -315,7 +370,7 @@ mod tests {
 
     #[test]
     fn no_menus_shows_the_apps_own() {
-        let bar = resolve(&[], &[]);
+        let bar = resolve(&[], &[], &[]);
         assert_eq!(titles(&bar), ["Halicarnassus", "Edit", "Window"]);
     }
 
@@ -324,12 +379,24 @@ mod tests {
         let commands =
             [command("a/one", "A: One", None), command("a/focus", "Exit focus mode", Some(true))];
         let menus = vec![vec![menu("View", vec![run("a/one", Some("One")), run("a/focus", None)])]];
-        let bar = resolve(&menus, &commands);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(
             bar[0].lines,
             [
-                Line::Command { id: "a/one".into(), title: "One".into(), on: false },
-                Line::Command { id: "a/focus".into(), title: "Exit focus mode".into(), on: true },
+                Line::Command {
+                    id: "a/one".into(),
+                    title: "One".into(),
+                    on: false,
+                    keys: None,
+                    scoped: false
+                },
+                Line::Command {
+                    id: "a/focus".into(),
+                    title: "Exit focus mode".into(),
+                    on: true,
+                    keys: None,
+                    scoped: false
+                },
             ]
         );
     }
@@ -348,10 +415,16 @@ mod tests {
                 h::MenuItem::Separator,
             ],
         )]];
-        let bar = resolve(&menus, &commands);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(
             bar[0].lines,
-            [Line::Command { id: "a/one".into(), title: "One".into(), on: false }]
+            [Line::Command {
+                id: "a/one".into(),
+                title: "One".into(),
+                on: false,
+                keys: None,
+                scoped: false
+            }]
         );
     }
 
@@ -366,7 +439,7 @@ mod tests {
             ],
             vec![menu("Tools", vec![run("b/two", None)]), menu("Extra", vec![run("b/two", None)])],
         ];
-        let bar = resolve(&menus, &commands);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(titles(&bar), ["App", "Tools", "Extra", "Help"]);
         assert_eq!(bar[1].lines.len(), 3, "joined with a separator: {:?}", bar[1].lines);
         assert_eq!(bar[1].lines[1], Line::Separator);
@@ -379,7 +452,7 @@ mod tests {
             menu("Empty", vec![run("gone/x", None), h::MenuItem::Separator]),
             menu("  ", vec![h::MenuItem::System("copy".into())]),
         ]];
-        let bar = resolve(&menus, &[]);
+        let bar = resolve(&menus, &[], &[]);
         assert_eq!(titles(&bar), ["App"]);
     }
 
@@ -388,5 +461,34 @@ mod tests {
         assert_eq!(clip(" Two\nlines "), "Two");
         let long = "x".repeat(200);
         assert_eq!(clip(&long).chars().count(), MAX_TITLE + 1);
+    }
+
+    #[test]
+    fn scoped_commands_show_no_shortcut() {
+        let mut one = command("a/one", "One", None);
+        one.keys = Some("cmd-f".into());
+        let mut two = command("a/two", "Two", None);
+        two.keys = Some("cmd-g".into());
+        let menus = vec![vec![menu("Edit", vec![run("a/one", None), run("a/two", None)])]];
+        let bar = resolve(&menus, &[one, two], &["a/one".to_owned()]);
+        assert_eq!(
+            bar[0].lines,
+            [
+                Line::Command {
+                    id: "a/one".into(),
+                    title: "One".into(),
+                    on: false,
+                    keys: None,
+                    scoped: true
+                },
+                Line::Command {
+                    id: "a/two".into(),
+                    title: "Two".into(),
+                    on: false,
+                    keys: Some("cmd-g".into()),
+                    scoped: false
+                },
+            ]
+        );
     }
 }

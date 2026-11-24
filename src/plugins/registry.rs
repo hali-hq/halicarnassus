@@ -1235,8 +1235,8 @@ pub fn rebind_keys(cx: &mut App) {
         }
     }
     cx.bind_keys(bindings);
-    // The bar's shortcuts are read from the keymap when it's set.
-    super::menus::rebuild(cx);
+    // The bar shows the keys too.
+    super::menus::refresh_soon(cx);
 }
 
 /// Keep the panels `plugin_id` mounts in other plugins' views, replacing
@@ -1434,6 +1434,10 @@ fn rerenders(effect: &Effect) -> bool {
             | Effect::OpenUrl(_)
             | Effect::SetTimer(..)
             | Effect::Screenshot(..)
+            // The menu bar isn't in the window; `host-changes` draws views
+            // again itself when the answer is new.
+            | Effect::SetMenus(_)
+            | Effect::RefreshHostChanges
             // The approval card is the root's (it observes the requests); a
             // plugin without the capability asks again each time it renders.
             | Effect::RequestCapability(..)
@@ -1610,7 +1614,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     }
                 });
                 // The menu bar shows commands' titles and ticks too.
-                super::menus::refresh(cx);
+                super::menus::refresh_soon(cx);
             }
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
