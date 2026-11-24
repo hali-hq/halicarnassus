@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795499166,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-terminal-hal-keys, merged d9bc842: every path from hal input to a terminal's PTY (keys, IME text, ⌘V paste, mouse reports, alt-scroll) goes through processes::write_native, which refuses while driven_by_hal(); plugin process writes refuse too except agent providers; the terminal's automatic answers to its program use an ungated path that only sends fixed replies. All hal input commands fail with the refusal; a refused hal mouse still sends every step so no button is left held. The composer-draft point was already fixed in cc07c7c.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
   "created": 1795492331,
   "description": "Found while fixing T-bcjr. `hal keys` is pre-approved, and typing into a focused native terminal pane (src/ui/terminal.rs) runs shell commands. A thread whose Bash rules deny something (say `Bash(git push:*)`) can open a terminal and type it. The T-bcjr privilege strip (built-ins lose trust while hal drives the UI) doesn't cover it, because the terminal's input path writes to the PTY in the host, not through a gated host call. Options: refuse `hal keys`/`hal input` into a terminal pane (drive knows what has focus), or route it through the same driven_by_hal() check before the PTY write. Decide what UI tests of the terminal still need.\n\nAlso from T-bcjr: after a refused send (hal-driven), the composer still clears its input, because `send` returns `()` and the composer can't tell. Low impact (only under hal).",
   "id": "T-hlr7",
@@ -8,7 +15,7 @@
   ],
   "priority": 2,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "hal keys into a terminal pane gets around a thread's Bash rules",
-  "updated": 1795492331
+  "updated": 1795499166
 }

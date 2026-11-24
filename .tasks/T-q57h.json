@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795499173,
+  "description": "Seen once by the T-hlr7 worker during a full `cargo test`; passed 4/4 alone and on rerun. It's from the stdin writer thread added in T-5ocz (src/claude/session.rs): the test likely depends on the writer noticing the failed write before the next send. Make it deterministic (wait for the writer's state rather than timing).",
+  "id": "T-q57h",
+  "labels": [
+    "tests"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Flaky test: claude::session writer_tests::a_failed_write_fails_the_next",
+  "updated": 1795499173
+}
