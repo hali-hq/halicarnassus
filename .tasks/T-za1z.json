@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490016,
+  "description": "From the 2026-11-23 code review (report-only findings, not yet fixed).\n\n- **Unparseable threads drop out of the index**: `restore` skips a thread when `load_thread` returns `None` (`src/app_state.rs:200`), and `collect_save` rebuilds the index from memory, so one unknown `ItemKind`/`Sender`/`PermissionMode` variant (an older build on a data dir a newer one wrote) unlists it for good. A corrupt `index.json` becomes `Index::default()` silently and the next save overwrites every project list (`src/store.rs:187`); `settings.json` the same (`src/settings.rs:63`). Carry unreadable ids through, log, and move a corrupt file aside instead of overwriting it.\n- **One temp name for concurrent saves**: `write_atomic` always uses `<id>.json.tmp` (`src/store.rs:242`); the debounced background save and `save_now`/quit flush on the main thread can interleave into a file that won't parse. Use unique temp names and serialize writes. `take_persist_dirty()` clears the flag before the write, so a failed save is never retried.\n- **`ui.json` and plugin kv**: `src/plugins/config.rs:48-82` writes non-atomically, ignores write errors, and a parse error resets grants, trust, keybindings (or a plugin's storage) to defaults, saved over the file on the next change. Use `store::write_atomic`, log failures, keep a backup on parse failure.\n- After a restart, a shorter transcript on disk makes adopted `block_items` indices invalid: `self.items[ix]` at `src/thread.rs:2401/2414/2586` would panic. Bounds-check.",
+  "id": "T-za1z",
+  "labels": [
+    "persistence"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "Thread and config persistence can silently lose data",
+  "updated": 1795490016
+}

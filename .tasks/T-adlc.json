@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490040,
+  "description": "From the 2026-11-23 code review (`plugins/codex/src/lib.rs`).\n\n- After `thread/start` or `thread/resume` fails, `sess.thread` stays `None` and every later `send` is queued and returns `Ok`: the user types, nothing runs, no error (251-256, 440-451). Return `Err` (or mark the session failed) when there's no thread and no `thread` request pending.\n- `Interrupt` only acts on a real turn id (317-324). With `turn == Some(\"\")` (turn/start not answered yet) or input queued before the thread exists, Stop does nothing and the turn runs in full. Remember a pending interrupt and send it when the id arrives, or drop the queued input.\n- Any `turn/steer` error starts a new turn (431-437), even when the turn is still running.",
+  "id": "T-adlc",
+  "labels": [
+    "codex"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Codex: failed thread start drops messages silently; Stop ignored while a turn starts",
+  "updated": 1795490040
+}

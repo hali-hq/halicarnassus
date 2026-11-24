@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490061,
+  "description": "From the 2026-11-23 code review.\n\n- Toolchain `detect()` runs `rustc` (via the rustup proxy) inside `cx.update` after install/uninstall (`src/plugins/toolchain.rs:222, 325`).\n- `import_attachment` decodes and Lanczos-resizes images on the main thread inside a plugin call (`host_api.rs:575` → `attachments.rs:72-81`), which also counts against the caller's 1.5 s budget.\n- Messages with images are written to Claude's stdin with a blocking `write_all` (`src/claude/session.rs:381-388`): a stalled CLI freezes the window.\n- `config_dir::prepare_resume` scans and may copy a transcript from `start_session` (`src/thread.rs:1834`).\n- Covered-page snapshots convert TIFF → pixels per pixel in WebKit's completion block (`src/ui/webview.rs:1293-1336`).",
+  "id": "T-5ocz",
+  "labels": [
+    "performance"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "todo",
+  "title": "Blocking work on the main thread",
+  "updated": 1795490061
+}

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490025,
+  "description": "From the 2026-11-23 code review.\n\n- **Pre-approved `hal keys` / `hal mouse` / `click` can answer the app's own approval cards** (`src/plugins/hal_rules.rs:42`). `hal keys {cmd-enter}` reaches `root::approval_key` (`src/plugins/mod.rs:127`, `root.rs:724`) and answers Allow; `hal mouse click` on the button works too. So a thread can run `hal log --disk 480` or approve a plugin's \"process\"/\"write-files\" without asking, and `hal input` + `hal keys {enter}` gets around leaving out `thread send`. Fix: ignore synthetic input from `drive` while `PendingApprovals` is non-empty, or flag hal-dispatched keys so `approval_key` skips them.\n- **Host functions with no capability check** (`src/plugins/host_api.rs`): `set_new_thread_defaults` (~972) accepts mode `full-access`, which `set_mode` (546-553) gates behind \"threads\"; `set_claude_config_dir` (~946) lets a plugin without \"process\" point Claude at a folder whose `settings.json` hooks then run; `delete_thread`, `reset_plugin`, `set_plugin_enabled`, `remove_toolchain`, `set_keybinding` are open too. Require `is_trusted_builtin()` or a capability.",
+  "id": "T-bcjr",
+  "labels": [
+    "security"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "hal permission holes: synthetic input can answer approval cards; ungated host functions",
+  "updated": 1795490025
+}

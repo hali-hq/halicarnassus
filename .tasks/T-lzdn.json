@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490053,
+  "description": "From the 2026-11-23 code review.\n\n- **Tasks: old claims are never dropped** (`.halicarnassus/plugins/tasks/src/cli.rs:379-389`): `.tasks/.claims.json` holds 27 claims, 26 for closed issues. Reopen one and it shows in progress, isn't `ready`, and `claim` is refused. Drop claims whose issue is closed in the main checkout.\n- **Layouts: the sidebar can end up in two panes** (picker lists it while shown, `picker.rs:545`; `place(SIDEBAR, Beside)` in `open.rs:53`; `put --replace`). Both get slot `sidebar` and one view is drawn twice. Treat it as a singleton.\n- **Browser: one failed page open breaks every pane** until reload (`plugins/browser/src/lib.rs:594, 620, 264`): clear `self.error` on `PluginsChanged` like `waiting`.\n- **Timer chains multiply after reload/rescan**: import's `list()` arms a scan timer even while scanning (`plugins/import/src/lib.rs:120`); agents, background, task-manager and the plugin-manager log re-arm on render, so a reload leaves two chains; idle-compact's `generation = host::now()` can repeat within a second.\n- Layouts: one unparseable tile drops a whole workspace and `active` then picks the wrong one (`tiling/persist.rs:106`, `workspaces.rs:790-812`); threads deleted while off screen stay published.",
+  "id": "T-lzdn",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Small plugin bugs: stale task claims, sidebar in two panes, sticky browser error, timer chains",
+  "updated": 1795490053
+}

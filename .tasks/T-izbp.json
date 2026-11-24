@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795490048,
+  "description": "From the 2026-11-23 code review.\n\n- Composer's `mentioned_threads` (`plugins/composer/src/lib.rs:1396-1417`) has its own `@thread:` parser that keeps trailing punctuation: in \"see @thread:fix-the-build.\" the chip shows, but on send the token `fix-the-build.` matches nothing and the thread's context is silently left out. Use `mention::parse` and `MentionKind::Thread`. \"slug → newest thread with that title\" is written three times (composer `update_spans`, `mentioned_threads`, conversation `resolve_mention`): one SDK helper.\n- `model_name`/`model_id`/`family_version`/`pretty_model_id` are copied between `plugins/conversation/src/lib.rs:2593-2675` and `plugins/composer/src/lib.rs:3184-3295` and have drifted (no `plugin_provider` check, no description fallback): the drawer can show a made-up id for a plugin provider's model. Move them into the SDK.\n- Composer's `thread_context` (1494-1532) reads every item of a mentioned thread to keep the last 40k chars: walk backwards and stop at the budget.\n- Conversation `drafts` for questions answered elsewhere or in deleted threads are never pruned.",
+  "id": "T-izbp",
+  "labels": [
+    "composer"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Composer and Conversation: move shared mention and model-name helpers into the SDK",
+  "updated": 1795490048
+}
