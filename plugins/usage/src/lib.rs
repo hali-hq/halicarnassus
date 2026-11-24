@@ -76,19 +76,19 @@ struct ThreadData {
     axis: Option<Axis>,
     /// Made-up usage (see [`fixture`]), from this time.
     fixture: Option<u64>,
+    /// Bumped whenever `usage` is worked out again (panes cache their chart by it).
+    version: u64,
 }
 
 /// What a thread's usage was worked out from, in brief: the transcript's
-/// length and its last item, whether a turn runs, and what was recorded
-/// (counts, and the last request's tokens, which can grow after it lands).
+/// length and its last item, whether a turn runs, and the token log's
+/// revision (usage lands with no item changing).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     items: usize,
     last_item: u64,
     running: bool,
-    requests: usize,
-    turns: usize,
-    last_request: Option<(u64, u64, u64, u64, u64)>,
+    revision: u64,
 }
 
 /// An item, as far as usage goes.
@@ -246,19 +246,13 @@ impl UsagePlugin {
     fn data(&mut self, thread: &str) -> &ThreadData {
         let keys = host::thread_items(thread);
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        // Usage changes with no item changing (a request's tokens land
-        // after its item), so what was recorded is part of the stamp.
-        let recorded = host::token_usage(thread);
-        let last = recorded.requests.last().map(|r| {
-            (r.at_ms, r.input, r.output, r.cache_read, r.cache_written_5m + r.cache_written_1h)
-        });
+        // `token-usage` copies the whole log: read it only when its
+        // revision moved (or the transcript did).
         let stamp = Stamp {
             items: keys.len(),
             last_item: keys.last().map_or(0, |k| k.id),
             running,
-            requests: recorded.requests.len(),
-            turns: recorded.turns.len(),
-            last_request: last,
+            revision: host::token_usage_revision(thread),
         };
         let data = self.threads.entry(thread.to_owned()).or_default();
         if data.stamp == Some(stamp) {
@@ -305,7 +299,7 @@ impl UsagePlugin {
                 _ => {}
             }
         }
-        let mut recorded = recorded;
+        let mut recorded = host::token_usage(thread);
         if recorded.requests.is_empty()
             && recorded.turns.is_empty()
             && host::kv_get(fixture::FLAG).is_some()
@@ -320,6 +314,7 @@ impl UsagePlugin {
         }
         let input = input_from(&recorded, &ends, users);
         data.usage = model::build(&input);
+        data.version += 1;
         data.axis = (!data.usage.is_empty()).then(|| Axis::new(&data.usage, GAP_PX));
         data
     }

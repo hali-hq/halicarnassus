@@ -566,7 +566,9 @@ fn turn_start<'a>(
     let after = prev_end.unwrap_or(0);
     let first = requests.first().map(|r| r.at_ms);
     let until = first.unwrap_or(end_ms);
-    let user = users.iter().rev().find(|u| u.at_ms > after && u.at_ms <= until);
+    // Users are by time: the last one up to `until`, if it's after `after`.
+    let upto = users.partition_point(|u| u.at_ms <= until);
+    let user = upto.checked_sub(1).map(|i| &users[i]).filter(|u| u.at_ms > after);
     let start_ms = user
         .map(|u| u.at_ms)
         .or(first)
@@ -653,18 +655,26 @@ pub struct Axis {
     /// Squeezed gaps, by time.
     pub gaps: Vec<(u64, u64)>,
     pub gap_px: f64,
+    /// Time skipped by the gaps before each one (ms), so a time's place is
+    /// a binary search away: a long thread has hundreds of gaps and
+    /// thousands of points to place on every chart drawn.
+    skipped_before: Vec<u64>,
 }
 
 impl Axis {
     pub fn new(usage: &Usage, gap_px: f64) -> Axis {
         let start_ms = usage.turns.iter().map(|t| t.start_ms).min().unwrap_or(0);
         let end_ms = usage.turns.iter().map(|t| t.end_ms).max().unwrap_or(start_ms);
-        Axis {
-            start_ms,
-            end_ms,
-            gaps: usage.gaps.iter().map(|g| (g.from_ms, g.to_ms)).collect(),
-            gap_px,
-        }
+        let gaps: Vec<(u64, u64)> = usage.gaps.iter().map(|g| (g.from_ms, g.to_ms)).collect();
+        let skipped_before = gaps
+            .iter()
+            .scan(0, |sum, (from, to)| {
+                let before = *sum;
+                *sum += to - from;
+                Some(before)
+            })
+            .collect();
+        Axis { start_ms, end_ms, gaps, gap_px, skipped_before }
     }
 
     /// Seconds of real time shown (gaps left out).
@@ -675,19 +685,18 @@ impl Axis {
     /// (active seconds before `ms`, gaps before it, fractional inside one).
     fn secs_at(&self, ms: u64) -> (f64, f64) {
         let ms = ms.clamp(self.start_ms, self.end_ms.max(self.start_ms));
-        let mut skipped = 0u64;
-        let mut gaps = 0.;
-        for &(from, to) in &self.gaps {
-            if ms >= to {
-                skipped += to - from;
-                gaps += 1.;
-            } else if ms > from {
-                skipped += ms - from;
-                gaps += (ms - from) as f64 / (to - from) as f64;
-                break;
-            } else {
-                break;
-            }
+        // The gaps over by `ms`, then the one it may be inside.
+        let done = self.gaps.partition_point(|&(_, to)| to <= ms);
+        let mut skipped = self.skipped_before.get(done).copied().unwrap_or_else(|| {
+            self.skipped_before.last().copied().unwrap_or(0)
+                + self.gaps.last().map_or(0, |(from, to)| to - from)
+        });
+        let mut gaps = done as f64;
+        if let Some(&(from, to)) = self.gaps.get(done)
+            && ms > from
+        {
+            skipped += ms - from;
+            gaps += (ms - from) as f64 / (to - from) as f64;
         }
         ((ms - self.start_ms - skipped) as f64 / 1000., gaps)
     }
@@ -949,6 +958,24 @@ mod tests {
         assert!(axis.ms_at(100., 1.).abs_diff(100_000) <= 500);
         let fit = axis.fit(520.);
         assert!(close(axis.width(fit), 520.));
+    }
+
+    #[test]
+    fn times_place_across_several_gaps() {
+        let axis = Axis {
+            start_ms: 0,
+            end_ms: 100_000,
+            gaps: vec![(10_000, 30_000), (40_000, 90_000)],
+            gap_px: 10.,
+            skipped_before: vec![0, 20_000],
+        };
+        // Before, inside, between and after the gaps.
+        assert!(close(axis.x(5_000, 1.), 5.));
+        assert!(close(axis.x(20_000, 1.), 10. + 5.));
+        assert!(close(axis.x(35_000, 1.), 15. + 10.));
+        assert!(close(axis.x(65_000, 1.), 20. + 15.));
+        assert!(close(axis.x(100_000, 1.), 30. + 20.));
+        assert!(close(axis.active_secs(), 30.));
     }
 
     #[test]

@@ -129,7 +129,16 @@ pub struct PaneView {
     expanded: HashSet<usize>,
     /// The chart's width, as last drawn.
     width: f64,
+    /// Bumped whenever `expanded` changes.
+    expanded_rev: u64,
+    /// The chart as last built, and what it was built from: a thread
+    /// streaming renders the pane often with nothing new to show.
+    chart: Option<(ChartKey, El)>,
 }
+
+/// What a pane's chart depends on: the data's version, dollars or tokens,
+/// width, zoom, scroll, selection and what's expanded.
+type ChartKey = (u64, bool, u64, Option<u64>, u64, Option<BarId>, u64);
 
 impl PaneView {
     fn pps(&self, axis: &Axis) -> f64 {
@@ -380,8 +389,23 @@ impl UsagePlugin {
             );
         };
         pane.clamp(axis);
-        let scene = format!("lines-{}", view.id);
-        let chart = chart(usage, axis, pane, self.tokens, &scene);
+        let key: ChartKey = (
+            data.version,
+            self.tokens,
+            pane.width.to_bits(),
+            pane.pps.map(f64::to_bits),
+            pane.offset.to_bits(),
+            pane.selected,
+            pane.expanded_rev,
+        );
+        let chart = match &pane.chart {
+            Some((built, chart)) if *built == key => chart.clone(),
+            _ => {
+                let chart = chart(usage, axis, pane, self.tokens, &format!("lines-{}", view.id));
+                pane.chart = Some((key, chart.clone()));
+                chart
+            }
+        };
         col.child(chart).child(details(usage, pane, labels))
     }
 
@@ -459,6 +483,7 @@ impl UsagePlugin {
             "last" => pick(pane, bars.len().saturating_sub(1)),
             "expand" => {
                 let Some(sel) = pane.selected else { return };
+                pane.expanded_rev += 1;
                 if !pane.expanded.remove(&sel.turn) {
                     pane.expanded.insert(sel.turn);
                     // Onto its first request, if it has any.
@@ -798,12 +823,29 @@ impl Window<'_> {
             .map(|b| parts(self.usage, b.id, self.tokens).iter().sum::<f64>())
             .fold(0., f64::max)
             .max(f64::MIN_POSITIVE);
-        let mut out = Vec::new();
+        // Bars that would overlap (zoomed out on a long thread) are thinned
+        // to the tallest of each run, or the selected one: nobody sees the
+        // others, and a long thread at fit would draw thousands.
+        let mut shown: Vec<(&Bar, f64, f64, f64)> = Vec::new();
         for bar in &bars {
             let (left, w) = self.span(bar.from_ms, bar.to_ms);
             if !self.visible(left, left + w) {
                 continue;
             }
+            let total: f64 = parts(self.usage, bar.id, self.tokens).iter().sum();
+            let selected = self.pane.selected == Some(bar.id);
+            match shown.last_mut() {
+                Some(last) if left < last.1 + last.2 - 0.5 => {
+                    let last_selected = self.pane.selected == Some(last.0.id);
+                    if selected || (!last_selected && total > last.3) {
+                        *last = (bar, left, w, total);
+                    }
+                }
+                _ => shown.push((bar, left, w, total)),
+            }
+        }
+        let mut out = Vec::new();
+        for (bar, left, w, _) in shown {
             let p = parts(self.usage, bar.id, self.tokens);
             let selected = self.pane.selected == Some(bar.id);
             let request = bar.id.request.map_or_else(|| "-".to_owned(), |r| r.to_string());
@@ -852,11 +894,14 @@ impl Window<'_> {
 
     /// User messages, compactions and model switches.
     fn markers(&self) -> impl Iterator<Item = El> + '_ {
+        // One marker per few px: zoomed out, the rest would draw on top.
+        let mut last_x = f64::NEG_INFINITY;
         self.usage.markers.iter().filter_map(move |marker| {
             let x = self.sx(marker.at_ms);
-            if !self.visible(x - 6., x + 6.) {
+            if !self.visible(x - 6., x + 6.) || x - last_x < 4. {
                 return None;
             }
+            last_x = x;
             let (name, color, tip) = match &marker.kind {
                 MarkerKind::User(text) => ("message", "text-muted", util::truncate_lines(text, 8)),
                 MarkerKind::Compaction { before, after } => (
