@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Landed on branch worktree-plugin-logs (commit 93cf7c1 + merge of main). Plugin output (stdout, stderr, host::log) and the host's lines about each plugin go to per-plugin rings; every host eprintln! is now log!/plugin_log! into the app log (src/log.rs, src/plugins/output.rs). hal log [id] [-n] [--follow], the tail in hal status <id>, hal log --disk [minutes|off] behind the approval card (auto-off, 8 h max). Settings › Plugins: Logs card and a Log button per plugin opening a pane (plugins/plugin-manager/src/log.rs). WIT: log-lines, log-to-disk, log-file, set-log-to-disk. Skill, hal help, README updated.",
       "thread": "T-7nb2: plugin logs (hal log)"
+    },
+    {
+      "at": 1795479040,
+      "by": "Paulius Imbrasas",
+      "text": "Independent rust-review after the merge (the worker's own review isn't enough on its own). Two should-fix bugs fixed on branch log-review-fixes (6dbffa6), merged into main. First: a failed app.log write turned disk logging off unseen, and `hal log --disk` claimed the user had refused. It's now reported in the log and by `hal log --disk`. Second: `--follow`'s cursor re-dumped the log after `-n 0` and went quiet after a relaunch. Also: the log file is created 0600 and the card says it stays until deleted, set-log-to-disk is gated by the instance's origin rather than its id, the import plugin's failures go to its own log, and host lines are cut at 16 KB (not 4 KB) so compiler errors fit. Left as they are: one disk write per line (disk logging is off by default) and the unconfirmed `d` key in Log panes.",
+      "thread": "T-kf6o: Publish plugin changes explicitly instead of reloading on every save"
     }
   ],
   "created": 1795474981,
@@ -18,5 +24,5 @@
   "size": "m",
   "status": "done",
   "title": "Let Claude read plugin logs (hal log)",
-  "updated": 1795477516
+  "updated": 1795479040
 }
