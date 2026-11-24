@@ -27,9 +27,7 @@ pub(super) struct Ctx {
     /// Each pane's width in px, as the window is now (none before the
     /// layout knows its own width).
     pub(super) widths: Vec<(u32, f32)>,
-    /// Panes float apart as rounded islands (see [`Chrome`]).
-    pub(super) islands: bool,
-    /// Focus mode: the tab strip has no fill or line under it.
+    /// Focus mode: no pane header, so the tab strip asks "Close this pane?".
     pub(super) bare: bool,
     /// ⌃ is held: the panes ⌃-digit goes to, in order, each showing its
     /// digit. Empty otherwise.
@@ -96,7 +94,7 @@ impl Tiling {
     /// The layout, `width` px wide (0 until it's known). `titlebar`: its
     /// top row doubles as the window's title bar (nothing is drawn above it).
     /// `numbered`: ⌃ is held, so each pane shows the digit that goes to it.
-    pub fn render(&self, width: f32, titlebar: bool, chrome: Chrome, numbered: bool) -> El {
+    pub fn render(&self, width: f32, titlebar: bool, numbered: bool) -> El {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
             catalog: host::catalog(),
@@ -109,7 +107,6 @@ impl Tiling {
             focused: self.command_pane(),
             ghost: None,
             widths: Vec::new(),
-            islands: chrome == Chrome::Islands,
             bare: false,
             numbered: Vec::new(),
         };
@@ -143,12 +140,12 @@ impl Tiling {
                 .collect();
         }
         // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
-        let resizing = if chosen.is_none() { self.resize_overlay(width, cx.islands) } else { None };
-        // Islands: half the gap around the layout, and half around each pane.
+        let resizing = if chosen.is_none() { self.resize_overlay(width) } else { None };
+        // Half the gap around the layout, and half around each pane.
         div()
             .size_full()
             .relative()
-            .when(cx.islands, |d| d.p(ISLAND_GAP / 2.))
+            .p(ISLAND_GAP / 2.)
             .child(self.tile(tree, titlebar, true, &cx))
             .when_some(resizing, |d, overlay| d.child(overlay))
     }
@@ -190,9 +187,10 @@ impl Tiling {
             .size_full()
             .flex_col()
             .relative()
-            .when(cx.islands, |d| {
-                d.rounded(ISLAND_RADIUS).border_1().border_color(frame).overflow_hidden()
-            })
+            .rounded(ISLAND_RADIUS)
+            .border_1()
+            .border_color(frame)
+            .overflow_hidden()
             .when(sidebarish, |d| d.bg("sidebar-bg"))
             .drop_target(action("tile-drop", id))
             .reference_drop_target(action("tile-drop", id))
@@ -203,17 +201,20 @@ impl Tiling {
             .child(if pane.show.is_empty() {
                 self.empty_pane(pane, cx)
             } else {
-                // Island panes tell what they show, so it can frame its
-                // insides to match (the conversation's drawer, a card).
-                let props = if cx.islands { ISLAND_PROPS } else { "{}" };
-                div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), props))
+                // Tell what it shows that it's in an island, so it can
+                // frame its insides to match (the conversation's drawer, a card).
+                div().flex_1().min_h_0().child(mount(
+                    pane.show.as_str(),
+                    slot_of(pane),
+                    ISLAND_PROPS,
+                ))
             })
             // The pane being moved, in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
             });
-        if cx.islands { div().size_full().p(ISLAND_GAP / 2.).child(el) } else { el }
+        div().size_full().p(ISLAND_GAP / 2.).child(el)
     }
 
     /// A pane's tabs: click one to show it, right-click for its menu (its
@@ -230,10 +231,7 @@ impl Tiling {
             .gap(2.)
             .pl(if top && left { TRAFFIC_LIGHTS_W } else { 6. })
             .pr(6.)
-            // Islands: no line under it, and no fill over the frame's corners.
-            .when(!cx.islands && !cx.bare, |d| {
-                d.bg("sidebar-bg").border_b(1.).border_color("border")
-            })
+            // No line under it, and no fill over the frame's corners.
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .reference_drop_target(action("tab-strip", id));
@@ -349,7 +347,6 @@ impl Tiling {
     pub(super) fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let height = if top { TITLEBAR_H } else { PANE_HEADER_H };
-        let focused = cx.panes > 1 && cx.focused == id;
         let thread = pane.show.strip_prefix("thread:");
         // Drag a pane by its header to move it, as you'd move a window by its
         // title bar. In the top row, where the header is the window's title
@@ -453,9 +450,6 @@ impl Tiling {
                 10.
             })
             .pr(if sliver { 2. } else { 8. })
-            .when(!cx.islands, |d| {
-                d.border_b(1.).border_color(if focused { "accent" } else { "border" })
-            })
             .when(top, |d| d.window_drag())
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
