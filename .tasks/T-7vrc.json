@@ -10,6 +10,12 @@
       "by": "Paulius Imbrasas",
       "text": "Claimed: building it as a new built-in plugin (`plugins/mini-agent`, `hal.mini-agent`) in worktree `.claude/worktrees/mini-agent`.",
       "thread": "Review task T-7vrc thoughts"
+    },
+    {
+      "at": 1795532505,
+      "by": "Paulius Imbrasas",
+      "text": "Built as the built-in plugin hal.mini-agent (plugins/mini-agent), merged 206f3f3. ⌘⇧K opens a compact window; one Claude Code thread per local day in the app's data dir (Haiku 5.5, low effort by default; Settings › Mini-agent). Reads run unasked (policy.rs), anything else is an action card (↵ allow, esc skip). ⌥M: another Claude model for the next question; ⌘↵: hand off to a normal thread in a chosen project. The sidebar gained the hal.sidebar/sections extension point: the mini-agent's days list above the projects, and its threads leave the project lists. Reviewed by an independent agent (a shell bypass in the read policy found and fixed); tested on a test instance.",
+      "thread": "Review task T-7vrc thoughts"
     }
   ],
   "created": 1795529983,
@@ -18,7 +24,7 @@
   "labels": [],
   "priority": 0,
   "size": "m",
-  "status": "in-progress",
+  "status": "done",
   "title": "Mini-agent: use a tiny cheap model (chooseable) to ask questions about Hal, ongoing threads in it, etc.",
-  "updated": 1795530718
+  "updated": 1795532505
 }
