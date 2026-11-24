@@ -392,8 +392,13 @@ impl Plugin for Conversation {
                 if input.pending {
                     self.take_keyboard(&input.thread, input.item);
                 } else {
-                    // Settled, here or elsewhere (`hal`, another window).
-                    self.drafts.remove(&format!("{}|{}", input.thread, input.item));
+                    // Settled, here or elsewhere (`hal`, another window). The host
+                    // also reports a question as not pending once it's more than 50
+                    // items back, so check the item itself before dropping the draft.
+                    let slot = format!("{}|{}", input.thread, input.item);
+                    if !question_pending(&slot) {
+                        self.drafts.remove(&slot);
+                    }
                 }
                 self.sync_keyboard();
             }
