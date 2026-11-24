@@ -805,8 +805,7 @@ impl Browser {
             title: "New web page".into(),
             icon: Some("globe".into()),
             detail: Some("Browser".into()),
-            busy: false,
-            status: None,
+            ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
             .chain(now.iter().map(|(reference, title, loading)| {
@@ -819,11 +818,11 @@ impl Browser {
                         .get(reference)
                         .map(|p| p.url.clone())
                         .filter(|u| !u.starts_with(BLANK)),
-                    busy: false,
                     status: loading.then(|| EntryStatus {
                         kind: StatusKind::Working,
                         label: "Loading".into(),
                     }),
+                    ..Default::default()
                 }
             }))
             .collect();

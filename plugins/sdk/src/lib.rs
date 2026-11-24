@@ -66,10 +66,28 @@
 //! - [`host::kv_get`]/[`host::kv_set`]: written to disk; survives restarts.
 //!   Use it for settings.
 
+//! ## Records you hand the host
+//!
+//! The contract grows by adding fields to its records. Build the ones you
+//! pass in ([`NotificationSpec`], [`SendOptions`], [`CatalogEntry`],
+//! [`CommandState`], [`BackdropSpec`], [`MentionSource`], [`Mentionable`],
+//! [`SpawnOptions`], [`ThreadOptions`]) with `..Default::default()`, so a new
+//! field doesn't stop your plugin building:
+//!
+//! ```ignore
+//! host::notify(&NotificationSpec {
+//!     title: "Build failed".into(),
+//!     level: NotificationLevel::Error,
+//!     ..Default::default()
+//! })?;
+//! ```
+
+#![warn(missing_docs)]
+
 // The bindings `wit_bindgen::generate!` would produce, pre-generated (see
 // gen/) so plugins don't need the proc macro.
 #[doc(hidden)]
-#[allow(clippy::all, dead_code, unused_imports)]
+#[allow(clippy::all, dead_code, unused_imports, missing_docs)]
 #[rustfmt::skip]
 #[path = "bindings.rs"]
 pub mod bindings;
@@ -77,8 +95,13 @@ pub mod bindings;
 #[doc(hidden)]
 pub mod rt;
 
+// Not yet documented throughout (`missing_docs`): el, agent, import. Drop
+// their allows once they are.
+#[allow(missing_docs)]
 pub mod agent;
+#[allow(missing_docs)]
 mod el;
+#[allow(missing_docs)]
 pub mod import;
 pub mod json;
 pub mod mention;
@@ -96,6 +119,7 @@ pub use reference::Ref;
 /// Implement this for your plugin type (which must also be `Default`) and
 /// register it with [`export_plugin!`].
 pub trait Plugin: Default + 'static {
+    /// What the plugin provides (see [`manifest`]). Asked once per load.
     fn manifest(&self) -> Manifest;
 
     /// Called once after loading. `previous` is what [`Plugin::save_state`]
@@ -119,6 +143,8 @@ pub trait Plugin: Default + 'static {
         let _ = (view, event);
     }
 
+    /// App state changed (threads, plugins, settings…): see [`HostEvent`].
+    /// Your views re-render after it either way.
     fn on_host_event(&mut self, event: HostEvent) {
         let _ = event;
     }
@@ -223,6 +249,8 @@ pub fn manifest(id: &str, name: &str) -> ManifestBuilder {
     })
 }
 
+/// Builds a [`Manifest`]; start with [`manifest`], finish with
+/// [`ManifestBuilder::build`].
 pub struct ManifestBuilder(Manifest);
 
 impl ManifestBuilder {
@@ -231,6 +259,7 @@ impl ManifestBuilder {
         self.0.version = version.into();
         self
     }
+    /// One line on what the plugin does, shown in Settings › Plugins.
     pub fn description(mut self, description: &str) -> Self {
         self.0.description = description.into();
         self
@@ -340,10 +369,17 @@ impl ManifestBuilder {
     /// [`process`]), `"read-files"` (open text files of any size with
     /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
     /// `read_folder`, `watch`), `"write-files"` (`host::write_file`,
-    /// `copy_file`, `remove_file`, `screenshot`) and `"threads"` (drive
-    /// Claude threads: `host::send(_with)`, `queue_message`, `start_thread(_with)`,
+    /// `copy_file`, `remove_file`, `screenshot`), `"web"` (open web pages:
+    /// `host::webview_open`) and `"threads"` (drive Claude threads:
+    /// `host::send(_with)`, `queue_message`, `start_thread(_with)`,
     /// `answer_permission`, `answer_question`, and `set_mode` to anything
-    /// but `Ask`/`Plan`).
+    /// but `Ask`/`Plan`). Built-ins and your copies of them have "threads"
+    /// and "web" without asking.
+    ///
+    /// Two more say what your plugin is and need no approval:
+    /// `"agent-provider"` (it runs threads on an agent CLI; see [`agent`])
+    /// and `"importer"` (it brings in threads from another app; see
+    /// [`import`]).
     pub fn capability(mut self, capability: &str) -> Self {
         if !self.0.capabilities.iter().any(|c| c == capability) {
             self.0.capabilities.push(capability.into());
@@ -368,6 +404,7 @@ impl ManifestBuilder {
         self.0.app_wide = true;
         self
     }
+    /// The finished manifest, for [`Plugin::manifest`].
     pub fn build(self) -> Manifest {
         self.0
     }
@@ -397,6 +434,102 @@ impl Default for PermissionRules {
     }
 }
 
+// The records a plugin builds and hands to the host get `Default`, so build
+// them as `Record { field: …, ..Default::default() }`. A new WIT field (the
+// additive way the contract grows) then gets its default instead of breaking
+// every plugin that wrote the struct out in full.
+
+/// An `info` notification with nothing set:
+/// `NotificationSpec { title: …, ..Default::default() }`.
+impl Default for NotificationSpec {
+    fn default() -> Self {
+        NotificationSpec {
+            key: String::new(),
+            kind: String::new(),
+            level: NotificationLevel::Info,
+            title: String::new(),
+            body: None,
+            open: None,
+            actions: Vec::new(),
+            sticky: false,
+        }
+    }
+}
+
+/// Sent as `send` would: for the user, not quiet, no meta.
+impl Default for SendOptions {
+    fn default() -> Self {
+        SendOptions { as_plugin: false, quiet: false, meta: Vec::new() }
+    }
+}
+
+/// `CatalogEntry { reference: …, title: …, ..Default::default() }`: no icon,
+/// detail or status, not busy.
+impl Default for CatalogEntry {
+    fn default() -> Self {
+        CatalogEntry {
+            reference: String::new(),
+            title: String::new(),
+            icon: None,
+            detail: None,
+            busy: false,
+            status: None,
+        }
+    }
+}
+
+/// The manifest's title, not a toggle.
+impl Default for CommandState {
+    fn default() -> Self {
+        CommandState { title: None, on: None }
+    }
+}
+
+/// Square glass with no rim, cutout or hint card.
+impl Default for BackdropSpec {
+    fn default() -> Self {
+        BackdropSpec { radius: 0.0, rim: None, cutout: None, title: None, hints: Vec::new() }
+    }
+}
+
+/// Offered everywhere, chips not clickable, no items.
+impl Default for MentionSource {
+    fn default() -> Self {
+        MentionSource {
+            plugin: String::new(),
+            kind: String::new(),
+            name: String::new(),
+            icon: String::new(),
+            folders: Vec::new(),
+            open_method: String::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
+/// One with only what's set: `Mentionable { token: …, title: …,
+/// ..Default::default() }`.
+impl Default for Mentionable {
+    fn default() -> Self {
+        Mentionable {
+            token: String::new(),
+            title: String::new(),
+            detail: String::new(),
+            label: String::new(),
+            icon: String::new(),
+            context: String::new(),
+        }
+    }
+}
+
+/// The user's login shell, piped, in their home folder (see
+/// [`process::Spawn`], which builds these for you).
+impl Default for SpawnOptions {
+    fn default() -> Self {
+        SpawnOptions { command: Vec::new(), cwd: String::new(), env: Vec::new(), pty: None }
+    }
+}
+
 /// Read a string field from a view's JSON props (`{"thread": "…"}`).
 pub fn prop(view: &ViewInfo, key: &str) -> Option<String> {
     match json::Value::parse(&view.props)?.get(key)? {
@@ -406,7 +539,7 @@ pub fn prop(view: &ViewInfo, key: &str) -> Option<String> {
     }
 }
 
-/// Build JSON props for a [`slot`]: `props(&[("thread", id)])`.
+/// Build JSON props for a [`mount`]: `props(&[("thread", id)])`.
 pub fn props(pairs: &[(&str, &str)]) -> String {
     json::Value::Object(
         pairs

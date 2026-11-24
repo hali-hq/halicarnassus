@@ -23,6 +23,7 @@ pub enum MentionKind<'a> {
 pub struct Mention<'a> {
     /// Byte range of the whole mention, `@` and any quotes included.
     pub range: Range<usize>,
+    /// What it mentions.
     pub kind: MentionKind<'a>,
 }
 
@@ -87,16 +88,20 @@ pub fn tagged(path: &str) -> Option<(&str, &str)> {
 /// isn't loaded yet or no longer offers them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SentMention {
-    /// The mention's kind and token: `@<kind>:<token>`.
+    /// The mention's kind: `@<kind>:<token>`.
     pub kind: String,
+    /// The mention's token: `@<kind>:<token>`.
     pub token: String,
     /// The plugin offering it, by id.
     pub plugin: String,
     /// The plugin's `open-method` when it was sent. Empty: none (or a block
     /// written before they carried it).
     pub open_method: String,
+    /// The item's title then (`mentionable.title`).
     pub title: String,
+    /// Its chip's text then (`mentionable.label`). Empty: the mention's text.
     pub label: String,
+    /// Its chip's icon then (`mentionable.icon`, else the source's).
     pub icon: String,
 }
 

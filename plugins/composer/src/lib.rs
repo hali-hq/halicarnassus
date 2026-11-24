@@ -2751,10 +2751,7 @@ mod tests {
         let m = |token: &str, title: &str| Mentionable {
             token: token.into(),
             title: title.into(),
-            detail: String::new(),
-            label: String::new(),
-            icon: String::new(),
-            context: String::new(),
+            ..Default::default()
         };
         let task = m("T-ab12", "Fix the popup title");
         assert_eq!(mentionable_score("", &task), Some(0));
@@ -3022,14 +3019,12 @@ fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
     let spec = NotificationSpec {
         key: format!("{NEW_MODEL}{id}"),
         kind: "models.new".into(),
-        level: NotificationLevel::Info,
         title: format!("New model: {}", m.display_name),
         body: Some(format!(
             "{about}It's in the model picker. Click to see the models in Settings › Providers › {tab}."
         )),
-        open: None,
-        actions: Vec::new(),
         sticky: true,
+        ..Default::default()
     };
     if let Err(err) = host::notify(&spec) {
         host::log(&format!("couldn't announce {id}: {err}"));

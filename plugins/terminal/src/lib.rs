@@ -301,8 +301,7 @@ impl Terminal {
             title: "New terminal".into(),
             icon: Some("terminal".into()),
             detail: Some("Terminal".into()),
-            busy: false,
-            status: None,
+            ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
             .chain(now.iter().zip(&self.tabs).map(|((id, title, exited), tab)| CatalogEntry {

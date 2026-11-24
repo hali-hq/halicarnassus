@@ -552,7 +552,9 @@ interface types {
     }
 
     variant ui-event {
-        /// A handler fired (click, click-outside, right-click, hover).
+        /// A handler fired (click, click-outside, right-click, hover,
+        /// cmd-click, or a `link` on a markdown node, with the link's URL
+        /// after the action).
         action(string),
         /// `drop-files` handler: (action, paths).
         files-dropped(tuple<string, list<string>>),
@@ -755,8 +757,10 @@ interface types {
         /// and "threads" (drive Claude threads:
         /// `send`, `queue-message`, `send-queued`, `start-thread`, `answer-permission`,
         /// `answer-question`, and `set-mode` to anything but `ask`/`plan`).
-        /// "agent-provider" says the plugin runs threads on an agent CLI
-        /// (`agent-provide`, `agent-emit`); it needs no approval.
+        /// Two more say what the plugin is, and need no approval:
+        /// "agent-provider" (it runs threads on an agent CLI: `agent-provide`,
+        /// `agent-emit`) and "importer" (it brings threads in from another
+        /// app: `import-offer`, `import-deliver`).
         /// Built-ins (and your copies of them) don't need to be approved
         /// for "threads" or "web".
         capabilities: list<string>,
@@ -1332,6 +1336,7 @@ interface types {
     record spawn-options {
         /// Program and arguments, e.g. ["git", "status"]. Empty = the user's login shell.
         command: list<string>,
+        /// The folder to run it in. Empty: the user's home folder.
         cwd: string,
         /// Added to (and overriding) the app's environment.
         env: list<tuple<string, string>>,

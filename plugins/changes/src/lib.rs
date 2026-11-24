@@ -484,8 +484,7 @@ impl Changes {
                 title: format!("Diff · {}", file_name(path)),
                 icon: Some("pencil".into()),
                 detail: host::thread(thread).and_then(|t| t.title),
-                busy: false,
-                status: None,
+                ..Default::default()
             })
             .collect();
         host::publish_catalog(&entries);

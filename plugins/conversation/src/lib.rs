@@ -2736,16 +2736,16 @@ mod tests {
             detail: "Done".into(),
             label: "T-1 Fix".into(),
             icon: "circle-check".into(),
-            context: String::new(),
+            ..Default::default()
         };
         let source = |plugin: &str, items: Vec<Mentionable>| MentionSource {
             plugin: plugin.into(),
             kind: "task".into(),
             name: "Tasks".into(),
             icon: "check".into(),
-            folders: Vec::new(),
             open_method: "show".into(),
             items,
+            ..Default::default()
         };
         let md = |live: &[MentionSource]| {
             mentions_markdown("Do @task:T-1.", |m| match m {
@@ -2783,11 +2783,8 @@ mod tests {
         let live = |plugin: &str, open: &str| MentionSource {
             plugin: plugin.into(),
             kind: "task".into(),
-            name: String::new(),
-            icon: String::new(),
-            folders: Vec::new(),
             open_method: open.into(),
-            items: Vec::new(),
+            ..Default::default()
         };
         let opener = |live: &[MentionSource], trusted| mention_opener("task", &sent, live, trusted);
         // The plugin's own method wins over what the message names.

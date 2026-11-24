@@ -485,12 +485,9 @@ fn notify_info(title: &str, body: &str) {
     let spec = NotificationSpec {
         key: format!("{ID}:info"),
         kind: "info".into(),
-        level: NotificationLevel::Info,
         title: title.into(),
         body: Some(body.into()),
-        open: None,
-        actions: Vec::new(),
-        sticky: false,
+        ..Default::default()
     };
     // Only fails when too many come at once; this one isn't needed then.
     if let Err(err) = host::notify(&spec) {
@@ -796,8 +793,7 @@ impl History {
             title: TITLE.into(),
             icon: Some("git-branch".into()),
             detail: Some("The repository of the workspace you're in".into()),
-            busy: false,
-            status: None,
+            ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
             .chain(dirs.iter().map(|dir| CatalogEntry {
@@ -805,8 +801,7 @@ impl History {
                 title: format!("History · {}", file_name(dir)),
                 icon: Some("git-branch".into()),
                 detail: Some(dir.clone()),
-                busy: false,
-                status: None,
+                ..Default::default()
             }))
             .collect();
         host::publish_catalog(&entries);
