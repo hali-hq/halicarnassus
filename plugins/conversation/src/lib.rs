@@ -2763,29 +2763,18 @@ impl Conversation {
     }
 }
 
-/// How tall the fade at the transcript's top is (px), and in how many bands:
-/// half a px each, a device pixel on a Retina display, so each step is a
-/// few percent and no band shows. (2 px bands of 9 steps looked striped; the
-/// host's `shadow` is a faint black that vanishes on a dark theme.)
+/// How tall the fade at the transcript's top is (px).
 const TOP_FADE_H: f32 = 20.;
-const TOP_FADE_STEPS: u16 = 40;
 
 /// The transcript's top edge fades into the pane, so text scrolls away
-/// under the header instead of being cut off by a hard line. The contract
-/// has no gradients, so it's thin bands of the pane's color, each fainter
-/// than the one above. Nothing animates: it's a few dozen quads, drawn only
-/// when the transcript is. It takes no events, so clicks, selection and the
-/// wheel reach the transcript under it.
+/// under the header instead of being cut off by a hard line: one quad with
+/// a gradient from the pane's color to clear. It takes no events, so
+/// clicks, selection and the wheel reach the transcript under it.
 fn top_fade() -> El {
-    let band = TOP_FADE_H / f32::from(TOP_FADE_STEPS);
-    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).flex_col().children(
-        (0..TOP_FADE_STEPS).map(|step| {
-            // Opaque at the header, clear at the bottom, easing in and out
-            // (smoothstep) so neither end shows an edge.
-            let t = (f32::from(step) + 0.5) / f32::from(TOP_FADE_STEPS);
-            let opacity = 1. - t * t * (3. - 2. * t);
-            div().h(band).flex_none().bg(faded("app-bg", opacity))
-        }),
+    div().absolute().top(0.).left(0.).right(0.).h(TOP_FADE_H).bg_gradient(
+        180.,
+        "app-bg",
+        faded("app-bg", 0.),
     )
 }
 

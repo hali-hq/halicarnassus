@@ -25,8 +25,8 @@
 
 use crate::{
     Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Handler, InputSpec, Justify, Length,
-    ListSpec, Node, NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style, TerminalSpec, TextSpec,
-    Weight,
+    LinearGradient, ListSpec, Node, NodeKind, OverlayAnchor, SlotSpec, SplitSpec, Style,
+    TerminalSpec, TextSpec, Weight,
 };
 
 /// An element: one node of a view, with its children.
@@ -783,6 +783,20 @@ pub trait Styled: Sized {
     /// Background color (a theme token, [`rgba`] or [`faded`]).
     fn bg(self, color: impl Into<Color>) -> Self {
         self.with(Style::Bg(color.into()))
+    }
+    /// Background that blends from `start` to `end` across the whole box,
+    /// running at `angle` degrees as in CSS (0 up, 90 right, 180 down).
+    /// `bg_gradient(180., "app-bg", faded("app-bg", 0.))` fades the pane's
+    /// color out downwards. For a blend over part of the box, pass a
+    /// [`LinearGradient`] to `with(Style::BgGradient(..))`.
+    fn bg_gradient(self, angle: f32, start: impl Into<Color>, end: impl Into<Color>) -> Self {
+        self.with(Style::BgGradient(LinearGradient {
+            angle,
+            start: start.into(),
+            start_at: 0.,
+            end: end.into(),
+            end_at: 1.,
+        }))
     }
     /// Border on all sides, `px` wide.
     fn border(self, px: f32) -> Self {
