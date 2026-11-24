@@ -583,7 +583,7 @@ impl Host for HostState {
             .map_err(|e| format!("{e:#}"))
     }
     fn import_attachments(&mut self, input: String, paths: Vec<String>) {
-        self.effects.push(Effect::ImportAttachments(input, paths));
+        self.effects.push(Effect::ImportAttachments(input, paths, self.plugin_name.clone()));
     }
 
     // ---- UI ----------------------------------------------------------------------

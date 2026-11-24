@@ -15462,10 +15462,12 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Copy image files into app storage as attachments in the background,
             /// downscaling ones too large to send. They arrive together, in order, as
-            /// `ui-event::input-attachments(input, attachments)`; `input` is any id
-            /// you like (an input's, for the event to come with its view). Files
-            /// that can't be imported are logged and left out; if none can, no
-            /// event comes.
+            /// one `ui-event::input-attachments(input, attachments)` per call, even
+            /// when none could be imported (an empty list): so you know it's done.
+            /// `input` is any id you like: an input's, for the event to come with
+            /// its view, or one of your own to tell calls apart (calls can finish in
+            /// any order). Files that can't be imported are left out, and the host
+            /// tells the user why in a notification from you.
             #[allow(async_fn_in_trait)]
             pub fn import_attachments(input: &str, paths: &[_rt::String]) -> () {
                 unsafe {
