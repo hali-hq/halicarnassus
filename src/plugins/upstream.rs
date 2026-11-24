@@ -103,10 +103,14 @@ pub fn read_files(dir: &Path) -> Files {
             if skipped(&name) {
                 continue;
             }
+            // Symlinks are left out: followed, a loop would never end, and
+            // one to elsewhere would merge (and write) outside the plugin.
+            let Ok(kind) = entry.file_type() else { continue };
             let path = entry.path();
-            if path.is_dir() {
+            if kind.is_dir() {
                 walk(root, &path, out);
-            } else if let Ok(bytes) = std::fs::read(&path)
+            } else if kind.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 out.insert(rel.to_owned(), bytes);
@@ -148,7 +152,8 @@ fn remove_empty_dirs(dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() && !skipped(&name) {
+        // Not through symlinks (see `read_files`).
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !skipped(&name) {
             remove_empty_dirs(&path);
             let _ = std::fs::remove_dir(&path); // only succeeds when empty
         }
@@ -557,5 +562,28 @@ mod tests {
         assert!(!dir.join("src/old").exists());
         assert!(dir.join("Cargo.lock").exists() && dir.join("target/out").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_and_write_files_leave_symlinks_alone() {
+        let dir = std::env::temp_dir().join(format!("hal-upstream-links-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "lib").unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        // A loop (src/loop → src) and links out of the plugin.
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("src/loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), dir.join("src/secret")).unwrap();
+        assert_eq!(read_files(&dir), files(&[("src/lib.rs", "lib")]));
+        write_files(&dir, &files(&[("src/lib.rs", "new")])).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(outside.join("secret")).unwrap(), "s");
+        assert!(dir.join("out").symlink_metadata().is_ok(), "links stay");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }
