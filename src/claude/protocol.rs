@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use super::session::CONTEXT_USAGE_REQUEST;
 use crate::agent::protocol::{
-    AgentEvent, BlockKind, CacheUsage, CommandInfo, ContentBlock, ContextCategory, ContextKind, ContextUsage, Delta,
-    ModelInfo, PeerMessage, PermissionMode, PermissionRequest, TaskBrief, TaskEvent, ToolResult, TurnResult,
+    AgentEvent, BlockKind, CacheUsage, CommandInfo, ContentBlock, ContextCategory, ContextKind,
+    ContextUsage, Delta, ModelInfo, PeerMessage, PermissionMode, PermissionRequest, TaskBrief,
+    TaskEvent, ToolResult, TurnResult,
 };
 
 /// The CLI's name for a permission mode (`--permission-mode`, `set_permission_mode`).
@@ -62,10 +63,9 @@ fn parse_task(subtype: &str, msg: &Value) -> Option<TaskEvent> {
                 })
                 .collect(),
         },
-        "task_updated" => TaskEvent::Status {
-            id: id()?,
-            status: str_field(msg.get("patch")?, "status")?,
-        },
+        "task_updated" => {
+            TaskEvent::Status { id: id()?, status: str_field(msg.get("patch")?, "status")? }
+        }
         "task_notification" => TaskEvent::Ended {
             id: id()?,
             tool_use_id,
@@ -158,10 +158,7 @@ fn user_text(content: &Value) -> Option<String> {
 pub fn parse_line(line: &str) -> Option<AgentEvent> {
     let msg: Value = serde_json::from_str(line).ok()?;
     let ty = msg.get("type")?.as_str()?;
-    let parent = msg
-        .get("parent_tool_use_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let parent = msg.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_owned);
 
     match ty {
         "system" => match msg.get("subtype").and_then(Value::as_str) {
@@ -210,18 +207,44 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
         // one of ours, so not an echo of what we wrote.
         "user"
             if parent.is_none()
-                && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("peer") =>
+                && msg.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str)
+                    == Some("peer") =>
         {
             parse_peer(&msg).map(AgentEvent::PeerMessage)
         }
 
+        // A message the CLI made itself (a task notification, a hook's
+        // context: it replays those with `isSynthetic`): not one we wrote,
+        // so not an echo. Echoes are matched to what we wrote by text.
+        // (What we write is echoed as written, a slash command too, not as
+        // its expansion; `isSynthetic` only when the input itself is meta,
+        // which ours never is: CLI 2.1.330, `replayMerged` and queued input.)
+        "user"
+            if parent.is_none()
+                && msg.get("isSynthetic").and_then(Value::as_bool) == Some(true)
+                && msg.get("message")?.get("content").is_some_and(|c| {
+                    c.is_string()
+                        || c.as_array().is_some_and(|blocks| {
+                            blocks.iter().all(|b| {
+                                b.get("type").and_then(Value::as_str) != Some("tool_result")
+                            })
+                        })
+                }) =>
+        {
+            None
+        }
+
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
-        "user" if parent.is_none() && msg.get("message")?.get("content").is_some_and(|c| {
-            c.as_array().is_some_and(|blocks| {
-                !blocks.is_empty()
-                    && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) != Some("tool_result"))
-            }) || c.is_string()
-        }) =>
+        "user"
+            if parent.is_none()
+                && msg.get("message")?.get("content").is_some_and(|c| {
+                    c.as_array().is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|b| {
+                                b.get("type").and_then(Value::as_str) != Some("tool_result")
+                            })
+                    }) || c.is_string()
+                }) =>
         {
             let text = user_text(msg.get("message")?.get("content")?)?;
             Some(AgentEvent::UserEcho { text })
@@ -236,17 +259,12 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
                     Some(ToolResult {
                         tool_use_id: str_field(block, "tool_use_id")?,
                         content: flatten_tool_result(block.get("content")),
-                        is_error: block
-                            .get("is_error")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                     })
                 })
                 .collect();
-            (!results.is_empty()).then_some(AgentEvent::ToolResults {
-                parent_tool_use_id: parent,
-                results,
-            })
+            (!results.is_empty())
+                .then_some(AgentEvent::ToolResults { parent_tool_use_id: parent, results })
         }
 
         "control_request" => {
@@ -268,9 +286,9 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
             }))
         }
 
-        "control_cancel_request" => Some(AgentEvent::PermissionWithdrawn {
-            request_id: str_field(&msg, "request_id")?,
-        }),
+        "control_cancel_request" => {
+            Some(AgentEvent::PermissionWithdrawn { request_id: str_field(&msg, "request_id")? })
+        }
 
         "control_response" => {
             let response = msg.get("response")?;
@@ -350,9 +368,7 @@ pub fn parse_line(line: &str) -> Option<AgentEvent> {
                 result: str_field(&msg, "result"),
                 cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
                 duration_ms: msg.get("duration_ms").and_then(Value::as_u64),
-                output_tokens: usage
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_u64),
+                output_tokens: usage.and_then(|u| u.get("output_tokens")).and_then(Value::as_u64),
             }))
         }
 
@@ -396,9 +412,7 @@ fn parse_context_usage(payload: &Value) -> Option<ContextUsage> {
             ]
             .into_iter()
             .filter_map(|(key, label)| {
-                u64_field(b, key)
-                    .filter(|&t| t > 0)
-                    .map(|t| (label.to_owned(), t))
+                u64_field(b, key).filter(|&t| t > 0).map(|t| (label.to_owned(), t))
             })
             .collect()
         })
@@ -430,10 +444,7 @@ fn parse_stream_event(event: &Value) -> Option<AgentEvent> {
                 },
                 _ => BlockKind::Other,
             };
-            Some(AgentEvent::BlockStart {
-                index: index()?,
-                kind,
-            })
+            Some(AgentEvent::BlockStart { index: index()?, kind })
         }
         "content_block_delta" => {
             let delta = event.get("delta")?;
@@ -443,10 +454,7 @@ fn parse_stream_event(event: &Value) -> Option<AgentEvent> {
                 "input_json_delta" => Delta::InputJson(str_field(delta, "partial_json")?),
                 _ => return None,
             };
-            Some(AgentEvent::BlockDelta {
-                index: index()?,
-                delta,
-            })
+            Some(AgentEvent::BlockDelta { index: index()?, delta })
         }
         "content_block_stop" => Some(AgentEvent::BlockStop { index: index()? }),
         _ => None,
@@ -456,9 +464,9 @@ fn parse_stream_event(event: &Value) -> Option<AgentEvent> {
 fn parse_content_block(block: &Value) -> Option<ContentBlock> {
     match block.get("type")?.as_str()? {
         "text" => Some(ContentBlock::Text { text: str_field(block, "text")? }),
-        "thinking" => Some(ContentBlock::Thinking {
-            text: str_field(block, "thinking").unwrap_or_default(),
-        }),
+        "thinking" => {
+            Some(ContentBlock::Thinking { text: str_field(block, "thinking").unwrap_or_default() })
+        }
         "tool_use" | "server_tool_use" => Some(ContentBlock::ToolUse {
             id: str_field(block, "id")?,
             name: str_field(block, "name")?,
@@ -513,7 +521,11 @@ pub fn control_request(request_id: &str, request: Value) -> Value {
     json!({ "type": "control_request", "request_id": request_id, "request": request })
 }
 
-pub fn permission_allow(request_id: &str, input: &Value, updated_permissions: Option<&[Value]>) -> Value {
+pub fn permission_allow(
+    request_id: &str,
+    input: &Value,
+    updated_permissions: Option<&[Value]>,
+) -> Value {
     let mut response = json!({ "behavior": "allow", "updatedInput": input });
     if let Some(perms) = updated_permissions {
         response["updatedPermissions"] = Value::Array(perms.to_vec());
@@ -543,7 +555,9 @@ mod tests {
     fn parses_skills() {
         let init = r#"{"type":"system","subtype":"init","session_id":"s","skills":["dataviz","halicarnassus:tasks"]}"#;
         match parse_line(init) {
-            Some(AgentEvent::SessionInfo { skills, .. }) => assert_eq!(skills, ["dataviz", "halicarnassus:tasks"]),
+            Some(AgentEvent::SessionInfo { skills, .. }) => {
+                assert_eq!(skills, ["dataviz", "halicarnassus:tasks"])
+            }
             other => panic!("{other:?}"),
         }
         let reload = r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"skills":[{"name":"run","description":"d"},{"description":"no name"}]}}}"#;
@@ -569,10 +583,7 @@ mod tests {
     fn parses_text_delta() {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hi"}},"parent_tool_use_id":null}"#;
         match parse_line(line) {
-            Some(AgentEvent::BlockDelta {
-                index: 2,
-                delta: Delta::Text(t),
-            }) => assert_eq!(t, "hi"),
+            Some(AgentEvent::BlockDelta { index: 2, delta: Delta::Text(t) }) => assert_eq!(t, "hi"),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -587,7 +598,9 @@ mod tests {
     #[test]
     fn subagent_handbacks_name_their_task() {
         let line = r#"{"type":"user","message":{"role":"user","content":"x"},"parent_tool_use_id":null,"origin":{"kind":"peer","from":"a06aba","senderTaskId":"a06aba","name":"Explore","body":"[Subagent hand-back] … The report follows:\n  There are 2 files.","handback":true,"handbackReportText":"There are 2 files.","handbackToolUseId":"toolu_1"}}"#;
-        let Some(AgentEvent::PeerMessage(peer)) = parse_line(line) else { panic!("not a peer message") };
+        let Some(AgentEvent::PeerMessage(peer)) = parse_line(line) else {
+            panic!("not a peer message")
+        };
         assert_eq!(peer.handback, Some(("a06aba".into(), "There are 2 files.".into())));
     }
 
@@ -613,7 +626,13 @@ mod tests {
 
     #[test]
     fn envelope_bodies() {
-        assert_eq!(envelope_body("x <cross-session-message from=\"a\">\nhi\nthere\n</cross-session-message> y").as_deref(), Some("hi\nthere"));
+        assert_eq!(
+            envelope_body(
+                "x <cross-session-message from=\"a\">\nhi\nthere\n</cross-session-message> y"
+            )
+            .as_deref(),
+            Some("hi\nthere")
+        );
         assert_eq!(envelope_body("<cross-session-message from=\"a\">unclosed"), None);
         assert_eq!(envelope_body("plain"), None);
     }
@@ -623,6 +642,13 @@ mod tests {
         // A message of ours echoed back (`--replay-user-messages`) isn't a tool result.
         let echo = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"parent_tool_use_id":null}"#;
         assert!(matches!(parse_line(echo), Some(AgentEvent::UserEcho { text }) if text == "hi"));
+        // One the CLI made itself isn't an echo of ours (it'd be matched to
+        // the oldest message we wrote).
+        let synthetic = r#"{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"},"parent_tool_use_id":null,"isReplay":true,"isSynthetic":true}"#;
+        assert!(parse_line(synthetic).is_none());
+        // A tool's result stays one, synthetic or not.
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]},"parent_tool_use_id":null,"isSynthetic":true}"#;
+        assert!(matches!(parse_line(result), Some(AgentEvent::ToolResults { .. })));
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"is_error":true}]}}"#;
         let Some(AgentEvent::ToolResults { results, .. }) = parse_line(line) else {
             panic!("expected tool results");
@@ -676,7 +702,8 @@ mod tests {
     #[test]
     fn reads_a_compact_boundary() {
         let line = r#"{"type":"system","subtype":"compact_boundary","session_id":"s","uuid":"u","compact_metadata":{"trigger":"manual","pre_tokens":22819,"post_tokens":6164,"duration_ms":3795}}"#;
-        let Some(AgentEvent::Compacted { trigger, pre_tokens, post_tokens }) = parse_line(line) else {
+        let Some(AgentEvent::Compacted { trigger, pre_tokens, post_tokens }) = parse_line(line)
+        else {
             panic!("expected a compact boundary");
         };
         assert_eq!(trigger.as_deref(), Some("manual"));
@@ -693,7 +720,9 @@ mod tests {
         assert!(cache.used());
         // Older CLIs: only the total written, at the 5-minute lifetime.
         let old = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"cache_creation_input_tokens":10,"cache_read_input_tokens":0}}}"#;
-        let Some(AgentEvent::Assistant { cache: Some(cache), .. }) = parse_line(old) else { panic!() };
+        let Some(AgentEvent::Assistant { cache: Some(cache), .. }) = parse_line(old) else {
+            panic!()
+        };
         assert_eq!(cache.written_5m, 10);
     }
 
@@ -717,14 +746,26 @@ mod tests {
         );
         let running = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Sleep then echo"}]}"#;
         let Some(TaskEvent::Background { tasks }) = task(running) else { panic!() };
-        assert_eq!(tasks, [TaskBrief { id: "b1".into(), kind: "local_bash".into(), description: "Sleep then echo".into() }]);
+        assert_eq!(
+            tasks,
+            [TaskBrief {
+                id: "b1".into(),
+                kind: "local_bash".into(),
+                description: "Sleep then echo".into()
+            }]
+        );
         let updated = r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"killed","end_time":1795387245059}}"#;
         assert_eq!(
             task(updated),
             Some(TaskEvent::Status { id: "b1".into(), status: "killed".into() })
         );
         // A patch without a status (say, a new description) isn't news.
-        assert_eq!(task(r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"end_time":1}}"#), None);
+        assert_eq!(
+            task(
+                r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"end_time":1}}"#
+            ),
+            None
+        );
         let ended = r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_1","status":"stopped","output_file":"/tmp/b1.output","summary":"Sleep then echo"}"#;
         assert_eq!(
             task(ended),

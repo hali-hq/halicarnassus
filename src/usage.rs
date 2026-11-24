@@ -62,10 +62,7 @@ struct Shared {
     asked: Option<Instant>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared {
-    latest: None,
-    asked: None,
-});
+static SHARED: Mutex<Shared> = Mutex::new(Shared { latest: None, asked: None });
 static SAMPLER: OnceLock<Option<Thread>> = OnceLock::new();
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
@@ -95,7 +92,7 @@ pub fn latest() -> Arc<Sample> {
         std::thread::Builder::new()
             .name("usage-sampler".into())
             .spawn(run_sampler)
-            .inspect_err(|err| eprintln!("[usage] can't start the sampler: {err}"))
+            .inspect_err(|err| log!("[usage] can't start the sampler: {err}"))
             .ok()
             .map(|handle| handle.thread().clone())
     });
@@ -139,11 +136,7 @@ pub fn sample() -> Sample {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let pid = std::process::id();
-    Sample {
-        at_ms,
-        app: sys::app_sample(pid),
-        processes: sys::descendants(pid),
-    }
+    Sample { at_ms, app: sys::app_sample(pid), processes: sys::descendants(pid) }
 }
 
 /// What the system says: macOS's process and VM calls.
@@ -161,21 +154,31 @@ mod sys {
         let regions = regions();
         let vm = task_vm_info();
         // GPU memory the process owns: what's mapped (IOAccelerator regions) and
-        // what isn't (textures, buffers), as the kernel tags it. The window's
-        // buffers (IOSurface) are counted apart.
+        // what isn't (textures, buffers), as the kernel tags it.
         let gpu = vm.map_or(0, |vm| {
-            let footprint = { vm.ledger_tag_graphics_footprint };
-            let compressed = { vm.ledger_tag_graphics_footprint_compressed };
-            u64::try_from(footprint.saturating_add(compressed)).unwrap_or(0)
+            ledger(vm.ledger_tag_graphics_footprint, vm.ledger_tag_graphics_footprint_compressed)
+        });
+        // The window's frame buffers: IOSurfaces the process owns, which the
+        // kernel counts as purgeable memory that's in use (as it does the odd
+        // purgeable cache, which this takes in too). Not from the regions,
+        // which also hold surfaces other processes own (WebKit's layers, which
+        // its GPU process pays for) and surfaces the system may empty at will.
+        let surfaces = vm.map_or(0, |vm| {
+            ledger(vm.ledger_purgeable_nonvolatile, vm.ledger_purgeable_novolatile_compressed)
         });
         AppSample {
             footprint: rusage.map_or(0, |r| r.footprint),
             footprint_peak: rusage.map_or(0, |r| r.footprint_peak),
             cpu_ns: rusage.map_or(0, |r| r.cpu_ns),
-            graphics: regions.surfaces + gpu.max(regions.accelerator),
+            graphics: surfaces + gpu.max(regions.accelerator),
             heap: regions.heap,
             heap_in_use: heap_in_use(),
         }
+    }
+
+    /// A ledger's resident and compressed bytes.
+    fn ledger(resident: i64, compressed: i64) -> u64 {
+        u64::try_from(resident.saturating_add(compressed)).unwrap_or(0)
     }
 
     /// The app's descendants, breadth first, so each parent comes before its children.
@@ -240,7 +243,10 @@ mod sys {
         let info = unsafe { info.assume_init() };
         Some(Rusage {
             footprint: info.ri_phys_footprint,
-            footprint_peak: info.ri_lifetime_max_phys_footprint,
+            // The kernel updates its lifetime maximum lazily, so the current footprint
+            // can be read above it for a moment while memory grows. The peak is never
+            // below the present.
+            footprint_peak: info.ri_lifetime_max_phys_footprint.max(info.ri_phys_footprint),
             cpu_ns: mach_ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         })
     }
@@ -296,13 +302,7 @@ mod sys {
         let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         // SAFETY: `info` has room for a `proc_bsdinfo`, the size passed.
         let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
         };
         if written != size {
             return None;
@@ -359,15 +359,13 @@ mod sys {
 
     #[derive(Default)]
     struct Regions {
-        /// IOSurface: the window's frame buffers, shared with the window server.
-        surfaces: u64,
         /// IOAccelerator: GPU memory mapped into the process.
         accelerator: u64,
         heap: u64,
     }
 
-    /// Dirty (and compressed) bytes in this process's IOSurface/IOAccelerator
-    /// and malloc regions, less what's reusable. Submaps (the shared dyld cache) are skipped.
+    /// Dirty (and compressed) bytes in this process's IOAccelerator and malloc
+    /// regions, less what's reusable. Submaps (the shared dyld cache) are skipped.
     fn regions() -> Regions {
         use mach2::{vm_region::vm_region_submap_info_64, vm_statistics as tag};
         let page = u64::try_from(page_size()).unwrap_or(16384);
@@ -404,7 +402,6 @@ mod sys {
                     u64::from(info.pages_dirtied).saturating_sub(u64::from(info.pages_reusable));
                 let bytes = (dirty + u64::from(info.pages_swapped_out)) * page;
                 match info.user_tag {
-                    tag::VM_MEMORY_IOSURFACE => out.surfaces += bytes,
                     tag::VM_MEMORY_IOACCELERATOR => out.accelerator += bytes,
                     tag::VM_MEMORY_MALLOC..=tag::VM_MEMORY_MALLOC_LARGE_REUSED
                     | tag::VM_MEMORY_MALLOC_NANO
@@ -464,17 +461,14 @@ mod tests {
         let sample = sample();
         let app = sample.app;
         assert!(app.footprint > 1 << 20, "footprint {}", app.footprint);
-        assert!(app.footprint_peak >= app.footprint);
+        assert!(app.footprint_peak >= app.footprint, "peak {}", app.footprint_peak);
         assert!(app.heap > 0 && app.heap_in_use > 0);
         assert!(app.cpu_ns > 0);
     }
 
     #[test]
     fn children_are_listed_with_their_parent() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
         let pid = child.id();
         let sample = sample();
         let found = sample.processes.iter().find(|p| p.pid == pid).cloned();

@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795496289,
+      "by": "Paulius Imbrasas",
+      "text": "Done on worktree-sdk-docs-timer-token, merged 1779546: hal_sdk::timer_token(name) (\"<name>:<random hex>\", documented: timers outlive a reload) replaces the fresh_token copies in agents, background, task-manager, import and plugin-manager's log; token format unchanged.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795491252,
+  "description": "The T-lzdn fix (timer chains multiplying after a reload) gave agents, background, task-manager, plugin-manager's log and import each a copy of a `fresh_token` helper (a random per-arm timer token), because the SDK was being edited in parallel. Move it into `plugins/sdk` (e.g. next to `set_timer`) and use it from those plugins.",
+  "id": "T-m82o",
+  "labels": [
+    "sdk"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "done",
+  "title": "Move the timer fresh_token helper into the SDK",
+  "updated": 1795496289
+}

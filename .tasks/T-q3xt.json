@@ -1,11 +1,18 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795447902,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch worktree-text-blocks plus a review fix: fenced code blocks in conversations scroll sideways. They already had overflow_x_scroll, but their text was stretched to the block's width, so there was nothing to scroll; it's now sized to its longest line (flex_none, min_w_full, nowrap). restrict_scroll_to_axis keeps a vertical wheel over a code block scrolling the conversation, not the block. src/ui/markdown.rs (render_code). Tables wrap in their cells, so they were fine.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795395102,
   "description": "",
   "id": "T-q3xt",
   "labels": [],
   "priority": 0,
-  "status": "todo",
+  "status": "done",
   "title": "Text blocks in conversations aren't horizontally scrollable or wrapped",
-  "updated": 1795395102
+  "updated": 1795447902
 }

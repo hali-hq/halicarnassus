@@ -24,11 +24,12 @@ pub fn pretty_keys(keys: &str) -> String {
             };
             // In the order macOS shows them: ⌃⌥⇧⌘.
             let mods: Vec<&str> = mods.split('-').filter(|m| !m.is_empty()).collect();
-            let mut out: String = [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
-                .iter()
-                .filter(|(name, _)| mods.contains(name))
-                .map(|(_, symbol)| *symbol)
-                .collect();
+            let mut out: String =
+                [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
+                    .iter()
+                    .filter(|(name, _)| mods.contains(name))
+                    .map(|(_, symbol)| *symbol)
+                    .collect();
             out.push_str(&match key {
                 "escape" => "Esc".to_owned(),
                 "enter" => "↩".to_owned(),
@@ -152,6 +153,19 @@ pub fn live_threads(threads: &[crate::ThreadSummary], now: u64) -> Vec<String> {
     live.into_iter().map(|t| crate::Ref::thread(t.id.as_str()).as_string()).collect()
 }
 
+/// How long ago `then` was at `now` (both Unix seconds, `host::now`):
+/// "just now", "40 s ago", "3 min ago", "2 h ago", "1 day ago", "5 days ago".
+pub fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..5 => "just now".into(),
+        s @ 5..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86400 => "1 day ago".into(),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
 /// What to add to a [`fuzzy_score`] for an entry of this [`recency`], so
 /// recently used entries win close matches: about one well-placed character
 /// for the latest, fading to nothing at [`RECENT_DEPTH`].
@@ -186,6 +200,17 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ago_reads_like_speech() {
+        assert_eq!(ago(100, 100), "just now");
+        assert_eq!(ago(200, 100), "just now");
+        assert_eq!(ago(100, 140), "40 s ago");
+        assert_eq!(ago(0, 180), "3 min ago");
+        assert_eq!(ago(0, 7200), "2 h ago");
+        assert_eq!(ago(0, 90_000), "1 day ago");
+        assert_eq!(ago(0, 5 * 86400), "5 days ago");
+    }
 
     #[test]
     fn recency_puts_where_you_are_first_then_the_recent_list() {
@@ -223,6 +248,9 @@ mod tests {
             thread("asking", Idle, true, 3 * LIVE_FOR_SECS),
             thread("fresh", Idle, false, LIVE_FOR_SECS - 1),
         ];
-        assert_eq!(live_threads(&threads, now), ["thread:new", "thread:fresh", "thread:working", "thread:asking"]);
+        assert_eq!(
+            live_threads(&threads, now),
+            ["thread:new", "thread:fresh", "thread:working", "thread:asking"]
+        );
     }
 }

@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -16,18 +16,105 @@ use gpui::{
 use crate::{
     agent::PermissionMode,
     git,
-    store::{self, ArchivedEntry, Index, ProjectEntry, SaveBatch},
-    thread::{PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus},
+    import::{self, ImportOrigin},
+    plugins::{notifications, runtime::t},
+    store::{self, ArchivedEntry, Index, ProjectEntry, Retry, SaveBatch, SaveError, ThreadWrite},
+    thread::{
+        ImportedThread, ItemKind, PermissionRules, Thread, ThreadEvent, ThreadParent, ThreadStatus,
+    },
 };
 
 /// How often idle sessions are looked for.
 const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long after a change it's saved (more changes in the meantime join it).
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+/// How long after a failed save it's first tried again; it doubles after
+/// each failure in a row, up to `SAVE_RETRY_MAX`.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+/// The notification saying saves fail, withdrawn once they work again.
+const SAVE_FAILED_KEY: &str = "store.save-failed";
 
 pub struct Project {
     pub path: PathBuf,
     pub name: SharedString,
     /// In the user's order: new threads go first (see [`AppState::move_thread`]).
     pub threads: Vec<Entity<Thread>>,
+    /// Its threads whose files this build couldn't read (a newer build's,
+    /// say). Not shown, but kept in the index, in their places.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// A thread whose file couldn't be read, kept in its project's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub id: String,
+    /// The id after it in the list, to keep its place. `None`: it was last.
+    pub before: Option<String>,
+}
+
+/// Put an archived thread's failed write back in `writes`, unless a newer
+/// copy is there: one archived since (no `seq` yet) or one that failed in a
+/// later batch.
+fn requeue_archived(writes: &mut Vec<ThreadWrite>, failed: ThreadWrite) {
+    match writes.iter_mut().find(|w| w.id == failed.id) {
+        None => writes.push(failed),
+        Some(queued) => {
+            if queued.seq.is_some_and(|queued| failed.seq.is_some_and(|seq| seq > queued)) {
+                *queued = failed;
+            }
+        }
+    }
+}
+
+/// The newest of thread `id`'s copies `queued` or `in_flight` (see
+/// [`AppState::archived_copy`]): the one latest in the order of writes, and
+/// a queued one without a place yet is newer than any.
+fn newest_copy<'a>(
+    id: &str,
+    queued: &'a [ThreadWrite],
+    in_flight: &'a [(u64, ThreadWrite)],
+) -> Option<&'a ThreadWrite> {
+    queued
+        .iter()
+        .chain(in_flight.iter().map(|(_, write)| write))
+        .filter(|w| w.id == id)
+        .max_by_key(|w| w.seq.unwrap_or(u64::MAX))
+}
+
+/// The unreadable threads among a project's `kept` ones (id, whether it's
+/// unreadable), in order, each before the next one kept.
+fn unreadable_among(kept: &[(&str, bool)]) -> Vec<Unreadable> {
+    kept.iter()
+        .enumerate()
+        .filter(|(_, (_, unreadable))| *unreadable)
+        .map(|(ix, (id, _))| Unreadable {
+            id: (*id).to_owned(),
+            before: kept.get(ix + 1).map(|(next, _)| (*next).to_owned()),
+        })
+        .collect()
+}
+
+/// Put the `unreadable` threads back among a project's `ids`, each before
+/// the thread it was before (if that's still there; otherwise last).
+fn place_unreadable(ids: &mut Vec<String>, unreadable: &[Unreadable]) {
+    // Where the ones placed last go: after the others, before the ones
+    // placed last already (placing goes last first).
+    let mut tail = ids.len();
+    // Last first, so one before another unreadable one finds it in place.
+    for thread in unreadable.iter().rev() {
+        let found =
+            thread.before.as_ref().and_then(|before| ids.iter().position(|id| id == before));
+        match found {
+            Some(at) => {
+                ids.insert(at, thread.id.clone());
+                if at < tail {
+                    tail += 1;
+                }
+            }
+            None => ids.insert(tail, thread.id.clone()),
+        }
+    }
 }
 
 /// Coarse notifications for plugins (`on-host-event`).
@@ -98,8 +185,21 @@ pub struct AppState {
     deleted: Vec<String>,
     /// Threads archived since the last save, written out with it: they're no
     /// longer in a project, so the save wouldn't see them otherwise.
-    archived_writes: Vec<(String, Vec<u8>)>,
+    archived_writes: Vec<ThreadWrite>,
+    /// Copies of the `archived_writes` a batch is writing now, with the
+    /// batch's `seq` (each copy's own place set), until it's done: until
+    /// then they may be the only copy (see [`AppState::archived_copy`]).
+    archiving: Vec<(u64, ThreadWrite)>,
     save_task: Option<Task<()>>,
+    /// Live threads a save couldn't write, until `retry_task` puts them back
+    /// in line (see [`AppState::save_failed`]). Archived ones go straight
+    /// back to `archived_writes`.
+    unsaved: Vec<String>,
+    /// Puts `unsaved` back in line at `retry_at`.
+    retry_task: Option<Task<()>>,
+    retry_at: Option<Instant>,
+    /// Paces those retries while saves keep failing.
+    save_retry: Retry,
     /// Permission mode new threads start in: the last one the user picked
     /// (never Plan), defaulting to Auto.
     last_mode: PermissionMode,
@@ -134,7 +234,12 @@ impl AppState {
             archived: Vec::new(),
             deleted: Vec::new(),
             archived_writes: Vec::new(),
+            archiving: Vec::new(),
             save_task: None,
+            unsaved: Vec::new(),
+            retry_task: None,
+            retry_at: None,
+            save_retry: Retry::new(SAVE_RETRY, SAVE_RETRY_MAX),
             last_mode: PermissionMode::Auto,
             revs: HashMap::new(),
             next_rev: 1,
@@ -151,7 +256,7 @@ impl AppState {
         let quit = cx.on_app_quit(|this, cx| {
             // Flush synchronously; the app is about to exit.
             if let Err(err) = this.collect_save(true, &[], cx).write() {
-                eprintln!("[store] save on quit failed: {err:#}");
+                log!("[store] save on quit failed: {err}");
             }
             // Nothing drops the threads on the way out, so end their `claude`
             // processes here, or they'd carry on without the app.
@@ -166,7 +271,7 @@ impl AppState {
         }
         this.restore(&index, cx);
         this.archived = index.archived;
-        crate::handoff::discard_unclaimed_threads();
+        crate::handoff::discard_unclaimed();
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
         match (explicit_project, restored) {
@@ -194,10 +299,19 @@ impl AppState {
                 }
             };
             let mut threads = Vec::new();
+            // The ids kept (no file: dropped), and whether each is unreadable.
+            let mut kept: Vec<(&str, bool)> = Vec::new();
             for id in &entry.threads {
-                let Some(snapshot) = store::load_thread(id) else {
-                    continue;
+                let snapshot = match store::load_thread(id) {
+                    Ok(Some(snapshot)) => snapshot,
+                    Ok(None) => continue,
+                    // Keep it listed, or the next save would drop it for good.
+                    Err(_) => {
+                        kept.push((id, true));
+                        continue;
+                    }
                 };
+                kept.push((id, false));
                 // A restart in place hands over the thread's live process.
                 let thread = match crate::handoff::take_thread(id) {
                     Some(handoff) => cx.new(|cx| {
@@ -210,22 +324,28 @@ impl AppState {
                 self.register_thread(&thread, cx);
                 threads.push(thread);
             }
+            let unreadable = unreadable_among(&kept);
             match fold_into {
-                Some(main) => folded.push((main, threads)),
+                Some(main) => folded.push((main, threads, unreadable)),
                 None => self.projects.push(Project {
                     name: project_name(&entry.path),
                     path: entry.path.clone(),
                     threads,
+                    unreadable,
                 }),
             }
         }
-        for (main, threads) in folded {
+        for (main, threads, unreadable) in folded {
             match self.projects.iter_mut().find(|p| same_path(&p.path, &main)) {
-                Some(project) => project.threads.extend(threads),
+                Some(project) => {
+                    project.threads.extend(threads);
+                    project.unreadable.extend(unreadable);
+                }
                 None => self.projects.push(Project {
                     name: project_name(&main),
                     path: main,
                     threads,
+                    unreadable,
                 }),
             }
         }
@@ -260,17 +380,16 @@ impl AppState {
     /// Wire a thread in: track item revisions and turn transitions, save soon
     /// after anything happens.
     fn register_thread(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) {
-        self._subscriptions
-            .push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
-                // Plan is a one-off step, not a default to start threads in.
-                if let ThreadEvent::ModeChosen(mode) = event
-                    && *mode != PermissionMode::Plan
-                {
-                    this.last_mode = *mode;
-                }
-                this.schedule_save(cx);
-                cx.notify();
-            }));
+        self._subscriptions.push(cx.subscribe(thread, |this, _, event: &ThreadEvent, cx| {
+            // Plan is a one-off step, not a default to start threads in.
+            if let ThreadEvent::ModeChosen(mode) = event
+                && *mode != PermissionMode::Plan
+            {
+                this.last_mode = *mode;
+            }
+            this.schedule_save(cx);
+            cx.notify();
+        }));
         self._subscriptions.push(cx.observe(thread, |this, thread, cx| {
             this.sync_revs(&thread, cx);
             this.schedule_save(cx);
@@ -316,8 +435,12 @@ impl AppState {
                         pending,
                     })
                 };
-                events.extend(entry.pending.iter().filter(|p| !pending.contains(p)).map(|p| change(p, false)));
-                events.extend(pending.iter().filter(|p| !entry.pending.contains(p)).map(|p| change(p, true)));
+                events.extend(
+                    entry.pending.iter().filter(|p| !pending.contains(p)).map(|p| change(p, false)),
+                );
+                events.extend(
+                    pending.iter().filter(|p| !entry.pending.contains(p)).map(|p| change(p, true)),
+                );
             }
             entry.pending = pending;
         }
@@ -325,16 +448,16 @@ impl AppState {
 
         let previous = entry.status.replace(status.clone());
         match (&previous, &status) {
-            (Some(ThreadStatus::Idle), ThreadStatus::Running) => events.push(AppEvent::TurnStarted(id.clone())),
-            (Some(ThreadStatus::Running), ThreadStatus::Idle) => events.push(AppEvent::TurnFinished(id.clone())),
+            (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
+                events.push(AppEvent::TurnStarted(id.clone()))
+            }
+            (Some(ThreadStatus::Running), ThreadStatus::Idle) => {
+                events.push(AppEvent::TurnFinished(id.clone()))
+            }
             _ => {}
         }
         if !first_sync && (previous.as_ref() != Some(&status) || had_input != needs_input) {
-            events.push(AppEvent::StatusChanged {
-                thread: id.clone(),
-                status,
-                needs_input,
-            });
+            events.push(AppEvent::StatusChanged { thread: id.clone(), status, needs_input });
         }
         if items_changed && !first_sync {
             events.push(AppEvent::ItemsChanged(id, len as u64));
@@ -380,7 +503,12 @@ impl AppState {
 
     /// Like `new_thread`, for a pane of its own: an untouched thread is only
     /// reused if it isn't one of `on_screen` (ids of threads a view shows).
-    pub fn new_pane_thread(&mut self, cwd: Option<PathBuf>, on_screen: &[String], cx: &mut Context<Self>) {
+    pub fn new_pane_thread(
+        &mut self,
+        cwd: Option<PathBuf>,
+        on_screen: &[String],
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = cwd.or_else(|| self.default_folder()) {
             let path = self.live_folder(path);
             let ix = self.ensure_project(path.clone());
@@ -415,9 +543,9 @@ impl AppState {
             .position(|p| p.path == path)
             .or_else(|| self.projects.iter().position(|p| same_path(&p.path, &path)))
             .or_else(|| {
-                candidates
-                    .iter()
-                    .find_map(|candidate| self.projects.iter().position(|p| same_path(&p.path, candidate)))
+                candidates.iter().find_map(|candidate| {
+                    self.projects.iter().position(|p| same_path(&p.path, candidate))
+                })
             });
         // A worktree of a repository not open yet: its main checkout.
         let path = candidates.last().cloned().unwrap_or(path);
@@ -430,6 +558,7 @@ impl AppState {
                         name: project_name(&path),
                         path,
                         threads: Vec::new(),
+                        unreadable: Vec::new(),
                     },
                 );
                 0
@@ -533,9 +662,9 @@ impl AppState {
     ) -> Result<Entity<Thread>, String> {
         let name = name.trim();
         git::check_worktree_name(name)?;
-        let main = git::checkout(from)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", from.display()))?;
+        let main = git::checkout(from).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", from.display())
+        })?;
         let path = git::worktree_path(&main, name);
         if path.exists() {
             return Err(format!("{} already exists.", path.display()));
@@ -577,7 +706,8 @@ impl AppState {
         if let Some(id) = id {
             new.id = id;
         }
-        new.title = setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
+        new.title =
+            setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
         new.rules = rules;
         new.parent = setup.parent;
@@ -593,7 +723,12 @@ impl AppState {
     /// A new thread from `id`'s conversation so far: a copy of its transcript,
     /// whose first message starts a new Claude session from the original's
     /// (`--fork-session`). It goes right below the original.
-    pub fn fork_thread(&mut self, id: &str, activate: bool, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+    pub fn fork_thread(
+        &mut self,
+        id: &str,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         let parent = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let (bytes, title) = {
             let p = parent.read(cx);
@@ -601,12 +736,15 @@ impl AppState {
                 return Err("It's still working; fork it once the turn ends.".into());
             }
             if p.session_id.is_none() {
-                return Err("There's nothing to fork yet: it has no conversation with Claude.".into());
+                return Err(
+                    "There's nothing to fork yet: it has no conversation with Claude.".into()
+                );
             }
             let bytes = store::encode_thread(&p.snapshot()).map_err(|err| format!("{err:#}"))?;
             (bytes, p.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string))
         };
-        let mut snapshot: store::ThreadSnapshot = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        let mut snapshot: store::ThreadSnapshot =
+            serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
         let now = store::now_unix();
         snapshot.id = uuid::Uuid::new_v4().to_string();
         snapshot.title = Some(format!("{title} (fork)"));
@@ -615,6 +753,8 @@ impl AppState {
         snapshot.total_cost = 0.;
         snapshot.outbox.clear();
         snapshot.fork_pending = true;
+        // The original stands for the import; a fork is a thread of its own.
+        snapshot.imported = None;
         let fork = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&fork, cx);
         let project = self.projects.iter_mut().find(|p| p.threads.contains(&parent));
@@ -634,11 +774,80 @@ impl AppState {
         Ok(fork)
     }
 
+    /// A thread from a conversation an importer delivered (see
+    /// `crate::import`), in its folder's project. It's old work, so it goes
+    /// where its last activity puts it among the project's threads rather
+    /// than on top. Returns its id.
+    pub fn import_thread(
+        &mut self,
+        origin: ImportOrigin,
+        conversation: import::Conversation,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let mut notes = Vec::new();
+        let cwd = if conversation.cwd.is_dir() {
+            conversation.cwd.clone()
+        } else {
+            let instead = conversation
+                .project
+                .clone()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.live_folder(conversation.cwd.clone()));
+            if !instead.is_dir() {
+                return Err(format!(
+                    "{} is gone, and there's no folder to carry on in.",
+                    conversation.cwd.display()
+                ));
+            }
+            notes.push(format!(
+                "This conversation ran in {}, which is gone, so it carries on in {}.",
+                conversation.cwd.display(),
+                instead.display()
+            ));
+            instead
+        };
+        let ix = self.ensure_project(cwd.clone());
+        let (_, _, mode) = self.new_thread_settings(cx);
+        let now = store::now_unix();
+        let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
+        let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
+        let mut items = import::items(conversation.items, &cwd);
+        items.extend(notes.into_iter().map(|text| ItemKind::Notice { text, error: false }));
+        let thread = cx.new(|_| {
+            Thread::imported(ImportedThread {
+                title: conversation.title.filter(|t| !t.trim().is_empty()),
+                model: conversation.model.filter(|m| !m.trim().is_empty()),
+                effort: conversation.effort.filter(|e| !e.trim().is_empty()),
+                mode,
+                provider: conversation.provider.filter(|p| !p.is_empty()),
+                session: conversation.session.filter(|s| !s.is_empty()),
+                claude_config_dir: conversation.claude_config_dir,
+                created_at,
+                updated_at,
+                origin,
+                items,
+                cwd,
+            })
+        });
+        self.register_thread(&thread, cx);
+        let at = self.projects[ix]
+            .threads
+            .iter()
+            .position(|t| t.read(cx).updated_at <= updated_at)
+            .unwrap_or(self.projects[ix].threads.len());
+        self.projects[ix].threads.insert(at, thread.clone());
+        let id = thread.read(cx).id.clone();
+        cx.emit(AppEvent::ThreadCreated(id.clone()));
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(id)
+    }
+
     /// Delete a thread for good, live or archived: its file goes too.
     pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ix) = self.archived.iter().position(|a| a.id == id) {
             self.archived.remove(ix);
-            self.archived_writes.retain(|(w, _)| w != id);
+            self.archived_writes.retain(|w| w.id != id);
             self.deleted.push(id.to_owned());
             self.schedule_save(cx);
             cx.notify();
@@ -663,13 +872,17 @@ impl AppState {
             if t.items.is_empty() && t.plugin_source.is_none() {
                 None
             } else {
-                let bytes = store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
+                let bytes =
+                    store::encode_thread(&t.snapshot()).map_err(|err| format!("{err:#}"))?;
                 Some((bytes, archived_entry(t, self.project_of(&thread))))
             }
         };
         self.detach_thread(id, cx);
         if let Some((bytes, entry)) = entry {
-            self.archived_writes.push((id.to_owned(), bytes));
+            // Newer than any copy a failed save left to try again.
+            self.unsaved.retain(|w| w != id);
+            self.archived_writes.retain(|w| w.id != id);
+            self.archived_writes.push(ThreadWrite::new(id.to_owned(), bytes));
             self.archived.insert(0, entry);
         }
         self.schedule_save(cx);
@@ -678,20 +891,28 @@ impl AppState {
     }
 
     /// Bring an archived thread back into its project, and show it.
-    pub fn unarchive_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Entity<Thread>, String> {
+    pub fn unarchive_thread(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         let ix = self
             .archived
             .iter()
             .position(|a| a.id == id)
             .ok_or_else(|| format!("No archived thread {id}."))?;
-        // Archived moments ago: the file may not be written yet.
-        let snapshot = match self.archived_writes.iter().position(|(w, _)| w == id) {
-            Some(w) => {
-                let (_, bytes) = self.archived_writes.remove(w);
-                serde_json::from_slice(&bytes).map_err(|err| err.to_string())?
-            }
-            None => store::load_thread(id).ok_or_else(|| format!("Couldn't read thread {id}'s file."))?,
+        // Archived moments ago, or its save failed: the file may not have
+        // its newest copy yet.
+        let snapshot = match self.archived_copy(id) {
+            Some(write) => serde_json::from_slice(&write.bytes).map_err(|err| err.to_string())?,
+            None => match store::load_thread(id) {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Err(format!("Thread {id} has no file.")),
+                Err(err) => return Err(format!("Couldn't read thread {id}'s file: {err}")),
+            },
         };
+        // Live again: saved from what it holds from now on.
+        self.archived_writes.retain(|w| w.id != id);
         let entry = self.archived.remove(ix);
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
@@ -719,7 +940,8 @@ impl AppState {
     }
 
     /// Move a thread to position `to` in its project's list (past the end:
-    /// last). Threads stay in their project: it's their folder.
+    /// last). Threads stay in their project here: it's their folder (see
+    /// [`AppState::move_thread_to_folder`]).
     pub fn move_thread(&mut self, id: &str, to: usize, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(id, cx) else {
             return;
@@ -734,6 +956,100 @@ impl AppState {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// Move thread `id` to work in `folder` (a full path), which puts it in
+    /// that folder's project (added if need be), at the top. A folder in
+    /// the same project (a worktree of it) leaves it where it is in the
+    /// list. The subthreads it started that work where it did go with it.
+    /// See [`Thread::move_to_folder`]. Errors, moving nothing, if any of
+    /// them can't move now.
+    pub fn move_thread_to_folder(
+        &mut self,
+        id: &str,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        // Every check first, so either all of them move or none does.
+        let (movers, folder) = self.check_move(id, folder, cx)?;
+        for thread in &movers {
+            thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx));
+        }
+        let from_path = movers
+            .first()
+            .and_then(|first| self.projects.iter().find(|p| p.threads.contains(first)))
+            .map(|p| p.path.clone());
+        let to = self.ensure_project(folder);
+        if from_path.as_ref() != Some(&self.projects[to].path) {
+            for project in &mut self.projects {
+                project.threads.retain(|t| !movers.contains(t));
+            }
+            self.projects[to].threads.splice(0..0, movers);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// What [`AppState::move_thread_to_folder`] would move (the thread, then
+    /// its subthreads in its folder, in list order), and the folder, or why
+    /// it can't. Changes nothing.
+    pub fn check_move(
+        &self,
+        id: &str,
+        folder: &Path,
+        cx: &App,
+    ) -> Result<(Vec<Entity<Thread>>, PathBuf), String> {
+        if !folder.is_absolute() {
+            return Err(format!("Use a full path ({} isn't one).", folder.display()));
+        }
+        // Tidy (`/a/./b/` is `/a/b`); `..` needs the file system.
+        let folder: PathBuf = match folder
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            true => folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?,
+            false => folder.components().collect(),
+        };
+        let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.threads.contains(&thread))
+            .ok_or("The thread isn't in any project.")?;
+        let here = &thread.read(cx).cwd;
+        // `/tmp/x` is `/private/tmp/x`.
+        if same_path(here, &folder) {
+            return Err(format!("It's in {} already.", here.display()));
+        }
+        let listed: Vec<(&str, Option<&str>, &Path)> = project
+            .threads
+            .iter()
+            .map(|t| {
+                let t = t.read(cx);
+                let parent = match &t.parent {
+                    Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
+                    _ => None,
+                };
+                (t.id.as_str(), parent, t.cwd.as_path())
+            })
+            .collect();
+        // In list order, as they were.
+        let movers: Vec<Entity<Thread>> = moving_together(&thread.read(cx).id, &listed)
+            .into_iter()
+            .map(|ix| project.threads[ix].clone())
+            .collect();
+        for t in &movers {
+            let t = t.read(cx);
+            t.can_move_to(&folder).map_err(|err| match t.id == id {
+                true => err,
+                false => format!(
+                    "Its subthread \"{}\" can't move: {err}",
+                    t.title.as_deref().unwrap_or("untitled")
+                ),
+            })?;
+        }
+        Ok((movers, folder))
     }
 
     /// The project path a live thread belongs to.
@@ -847,38 +1163,187 @@ impl AppState {
             return;
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(750)).await;
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
+                // This drops (cancels) the task we're in once this returns,
+                // so the write gets a task of its own.
                 this.save_task = None;
                 let batch = this.collect_save(false, &[], cx);
-                if !batch.is_empty() {
-                    cx.background_spawn(async move {
-                        if let Err(err) = batch.write() {
-                            eprintln!("[store] save failed: {err:#}");
-                        }
-                    })
-                    .detach();
+                if batch.is_empty() {
+                    return;
                 }
+                let seq = batch.seq();
+                cx.spawn(async move |this, cx| {
+                    let written = cx.background_spawn(async move { batch.write() }).await;
+                    this.update(cx, |this, cx| this.batch_done(seq, written, cx)).ok();
+                })
+                .detach();
             })
             .ok();
         }));
+    }
+
+    /// Batch `seq` is written (or not): its archived copies are on disk now,
+    /// or back in `archived_writes`.
+    fn batch_done(&mut self, seq: u64, written: Result<(), SaveError>, cx: &mut Context<Self>) {
+        self.archiving.retain(|(batch, _)| *batch != seq);
+        match written {
+            Ok(()) => self.saved(cx),
+            Err(err) => self.save_failed(err, cx),
+        }
+    }
+
+    /// The newest copy of archived thread `id` that may not be on disk:
+    /// queued (`archived_writes`) or being written (`archiving`). `None` if
+    /// there's none, or the file is newer (a later write superseded it).
+    fn archived_copy(&self, id: &str) -> Option<&ThreadWrite> {
+        newest_copy(id, &self.archived_writes, &self.archiving).filter(|w| !w.superseded())
+    }
+
+    /// A save went through. If saves had been failing: with nothing waiting
+    /// to be tried again, they work again; otherwise try those now.
+    fn saved(&mut self, cx: &mut Context<Self>) {
+        if !self.unsaved.is_empty() || self.retry_task.is_some() {
+            // Others went through, so whatever stopped those may be gone
+            // (space freed): try them soon rather than at the end of a long
+            // wait, but no sooner than a short one after the last failure.
+            let wait = self.save_retry.until_settled(Instant::now());
+            self.schedule_retry(wait, cx);
+            return;
+        }
+        if self.save_retry.succeeded() {
+            log!("[store] saving works again");
+            notifications::withdraw(notifications::HAL, SAVE_FAILED_KEY, cx);
+        }
+    }
+
+    /// Keep what a save couldn't write and try it again later, waiting
+    /// longer after each failure in a row (`save_retry`). A thread's dirty
+    /// flag was cleared when its bytes were collected, so without this its
+    /// changes would wait for its next change. The first failure is shown
+    /// to the user; after that only a new error is logged.
+    fn save_failed(&mut self, failed: SaveError, cx: &mut Context<Self>) {
+        let first = self.save_retry.failures() == 0;
+        let cause = failed.error.root_cause().to_string();
+        if self.save_retry.failed(&cause, Instant::now()) {
+            let wait = self.save_retry.delay().as_secs();
+            log!("[store] save failed, trying again in {wait} s: {failed}");
+        }
+        if first {
+            let spec = t::NotificationSpec {
+                key: SAVE_FAILED_KEY.to_owned(),
+                kind: "store.save-failed".to_owned(),
+                level: t::NotificationLevel::Error,
+                title: "Couldn't save threads".to_owned(),
+                body: Some(format!("{cause}. Trying again; changes are kept until then.")),
+                open: None,
+                actions: Vec::new(),
+                sticky: true,
+            };
+            notifications::notify(
+                notifications::next_id(),
+                notifications::HAL,
+                "Halicarnassus",
+                spec,
+                cx,
+            );
+        }
+        self.keep_unsaved(failed.threads, cx);
+        // The index needs no keeping: it's in every batch.
+        let wait = self.save_retry.delay();
+        self.schedule_retry(wait, cx);
+    }
+
+    /// Hold on to the threads a save couldn't write. A live one waits in
+    /// `unsaved` and is encoded again when retried (it may have changed by
+    /// then). An archived one's bytes are all there is of it: they go
+    /// straight back to `archived_writes`, where unarchiving and every save
+    /// (`save_now` too) find them; the next save tries them again, in their
+    /// old place in the order of writes (`ThreadWrite::seq`), so not over a
+    /// newer copy written meanwhile.
+    fn keep_unsaved(&mut self, failed: Vec<ThreadWrite>, cx: &App) {
+        for write in failed {
+            if self.thread(&write.id, cx).is_some() {
+                if !self.unsaved.contains(&write.id) {
+                    self.unsaved.push(write.id);
+                }
+            } else if self.archived.iter().any(|a| a.id == write.id) && !write.superseded() {
+                requeue_archived(&mut self.archived_writes, write);
+            }
+            // Otherwise it's been deleted since, or a later write (of a
+            // newer copy) replaced it.
+        }
+    }
+
+    /// Retry what's unsaved in `wait`, unless a retry comes sooner already.
+    fn schedule_retry(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let at = Instant::now() + wait;
+        if self.retry_task.is_some() && self.retry_at.is_some_and(|due| due <= at) {
+            return;
+        }
+        self.retry_at = Some(at);
+        self.retry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.retry_task = None;
+                this.retry_at = None;
+                this.retry_unsaved(cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Put the live threads that failed to save back in line for the next
+    /// save, and schedule it (it also writes what's in `archived_writes`).
+    fn retry_unsaved(&mut self, cx: &mut Context<Self>) {
+        for id in std::mem::take(&mut self.unsaved) {
+            // Gone (deleted, archived with its bytes) since: nothing to do.
+            if let Some(thread) = self.thread(&id, cx) {
+                thread.update(cx, |t, _| t.mark_persist_dirty());
+            }
+        }
+        self.schedule_save(cx);
     }
 
     /// Save everything now, synchronously, before a restart in place. Empty
     /// threads in `keep` (on screen, or active) are saved too, so the new
     /// build has them, under the same ids, for the drafts it hands back.
     pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
-        self.collect_save(true, keep, cx).write()
+        let batch = self.collect_save(true, keep, cx);
+        let seq = batch.seq();
+        let written = batch.write();
+        let result = written.as_ref().map_err(|err| anyhow::anyhow!("{err}")).copied();
+        self.batch_done(seq, written, cx);
+        result
     }
 
     /// Serialize the index and every changed thread (all threads if `all`).
     /// Empty threads are left out, except plugin threads and those in `keep`.
     fn collect_save(&mut self, all: bool, keep: &[String], cx: &mut App) -> SaveBatch {
-        let mut batch = SaveBatch {
-            deleted: std::mem::take(&mut self.deleted),
-            threads: std::mem::take(&mut self.archived_writes),
-            ..Default::default()
-        };
+        let mut batch = SaveBatch::start();
+        let seq = batch.seq();
+        batch.deleted = std::mem::take(&mut self.deleted);
+        // Archived threads' bytes stay reachable while this batch writes
+        // them (unarchiving, a failed write: see `archived_copy`)...
+        let archived = std::mem::take(&mut self.archived_writes);
+        if all {
+            // ...and a final save (restart, quit) writes those of batches
+            // still writing, which the exit may cut short: in their places,
+            // so not over a newer copy.
+            let fresh = |id: &str| archived.iter().any(|w| w.id == id);
+            let in_flight = self.archiving.iter().map(|(_, w)| w);
+            batch.threads.extend(
+                in_flight
+                    .filter(|w| !fresh(&w.id) && self.archived.iter().any(|a| a.id == w.id))
+                    .cloned(),
+            );
+        }
+        self.archiving.extend(
+            archived
+                .iter()
+                .map(|w| (seq, ThreadWrite { seq: Some(w.seq.unwrap_or(seq)), ..w.clone() })),
+        );
+        batch.threads.extend(archived);
         let mut index = Index::default();
         for project in &self.projects {
             let mut ids = Vec::new();
@@ -899,19 +1364,22 @@ impl AppState {
                         return;
                     }
                     ids.push(thread.id.clone());
-                    if (thread.take_persist_dirty() || all)
-                        && let Ok(bytes) = store::encode_thread(&thread.snapshot())
-                    {
-                        batch.threads.push((thread.id.clone(), bytes));
+                    if thread.take_persist_dirty() || all {
+                        match store::encode_thread(&thread.snapshot()) {
+                            Ok(bytes) => {
+                                batch.threads.push(ThreadWrite::new(thread.id.clone(), bytes))
+                            }
+                            Err(err) => {
+                                log!("[store] couldn't encode thread {}: {err:#}", thread.id)
+                            }
+                        }
                     }
                 });
                 orphans.extend(orphan);
             }
             batch.deleted.extend(orphans);
-            index.projects.push(ProjectEntry {
-                path: project.path.clone(),
-                threads: ids,
-            });
+            place_unreadable(&mut ids, &project.unreadable);
+            index.projects.push(ProjectEntry { path: project.path.clone(), threads: ids });
         }
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.manual_order = true;
@@ -920,6 +1388,27 @@ impl AppState {
         batch.index = store::encode_index(&index).ok();
         batch
     }
+}
+
+/// Which of a project's `threads` (id, parent thread, cwd) move with `id`:
+/// it and the subthreads it started (theirs too) that work in its folder.
+/// Indexes into `threads`, in their order.
+fn moving_together(id: &str, threads: &[(&str, Option<&str>, &Path)]) -> Vec<usize> {
+    let Some(cwd) = threads.iter().find(|t| t.0 == id).map(|t| t.2) else {
+        return Vec::new();
+    };
+    let mut ids = vec![id];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (child, parent, dir) in threads {
+            if parent.is_some_and(|p| ids.contains(&p)) && *dir == cwd && !ids.contains(child) {
+                ids.push(child);
+                grew = true;
+            }
+        }
+    }
+    (0..threads.len()).filter(|&ix| ids.contains(&threads[ix].0)).collect()
 }
 
 /// Move `items[from]` to `to` (clamped to the last place). Whether it moved.
@@ -1013,9 +1502,7 @@ fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
 /// checkout.
 fn gone_worktree_main(path: &Path) -> Option<PathBuf> {
     let main = path.ancestors().find(|a| a.ends_with(".claude/worktrees"))?.parent()?.parent()?;
-    git::checkout(main)
-        .filter(|c| c.root == main && !c.is_linked())
-        .map(|_| main.to_path_buf())
+    git::checkout(main).filter(|c| c.root == main && !c.is_linked()).map(|_| main.to_path_buf())
 }
 
 /// Where the project for `path` would be if `path` is in a linked git
@@ -1052,6 +1539,80 @@ fn same_path(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unreadable_threads_go_before_the_next_thread_kept() {
+        // b and d had no file: dropped, so not what the others go before.
+        let kept = [("a", false), ("u1", true), ("c", false), ("u2", true), ("u3", true)];
+        let before = |id: &str, before: Option<&str>| Unreadable {
+            id: id.into(),
+            before: before.map(Into::into),
+        };
+        assert_eq!(
+            unreadable_among(&kept),
+            [before("u1", Some("c")), before("u2", Some("u3")), before("u3", None)]
+        );
+    }
+
+    #[test]
+    fn unarchiving_takes_the_newest_copy_queued_or_in_flight() {
+        let write = |id: &str, bytes: &str, seq: Option<u64>| ThreadWrite {
+            id: id.into(),
+            bytes: bytes.into(),
+            seq,
+        };
+        // A failed v1 (batch 5) back in the queue; v2 being written (batch 6).
+        let queued = [write("a", "v1", Some(5)), write("b", "b", None)];
+        let in_flight = [(6, write("a", "v2", Some(6))), (6, write("c", "c", Some(6)))];
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v2");
+        assert_eq!(newest_copy("c", &queued, &in_flight).unwrap().bytes, b"c");
+        assert_eq!(newest_copy("x", &queued, &in_flight), None);
+        // Archived again since: newer than anything with a place.
+        let queued = [write("a", "v3", None)];
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v3");
+    }
+
+    #[test]
+    fn a_failed_archived_write_goes_back_unless_a_newer_one_is_queued() {
+        let write = |bytes: &str, seq: Option<u64>| ThreadWrite {
+            id: "a".into(),
+            bytes: bytes.into(),
+            seq,
+        };
+        let mut writes = Vec::new();
+        requeue_archived(&mut writes, write("v1", Some(3)));
+        assert_eq!(writes, [write("v1", Some(3))]);
+        // An older failure doesn't replace it; a later one does.
+        requeue_archived(&mut writes, write("v0", Some(2)));
+        assert_eq!(writes, [write("v1", Some(3))]);
+        requeue_archived(&mut writes, write("v2", Some(5)));
+        assert_eq!(writes, [write("v2", Some(5))]);
+        // Archived again since: that copy is the newest.
+        let mut writes = vec![write("fresh", None)];
+        requeue_archived(&mut writes, write("v2", Some(5)));
+        assert_eq!(writes, [write("fresh", None)]);
+    }
+
+    #[test]
+    fn unreadable_threads_keep_their_places() {
+        let placed = |ids: &[&str], unreadable: &[(&str, Option<&str>)]| {
+            let mut ids: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+            let unreadable: Vec<Unreadable> = unreadable
+                .iter()
+                .map(|&(id, before)| Unreadable { id: id.into(), before: before.map(Into::into) })
+                .collect();
+            place_unreadable(&mut ids, &unreadable);
+            ids
+        };
+        // Index: u1 a u2 u3 b u4.
+        let unreadable = [("u1", Some("a")), ("u2", Some("u3")), ("u3", Some("b")), ("u4", None)];
+        assert_eq!(placed(&["a", "b"], &unreadable), ["u1", "a", "u2", "u3", "b", "u4"]);
+        // A new thread first, the others moved around.
+        assert_eq!(placed(&["n", "b", "a"], &unreadable), ["n", "u2", "u3", "b", "u1", "a", "u4"]);
+        // The ones they were before are gone: last, in their order.
+        assert_eq!(placed(&["c"], &unreadable), ["c", "u1", "u2", "u3", "u4"]);
+        assert_eq!(placed(&[], &[("u1", Some("x")), ("u2", Some("y"))]), ["u1", "u2"]);
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")
             .args(args)
@@ -1078,6 +1639,23 @@ mod tests {
     }
 
     #[test]
+    fn subthreads_in_its_folder_move_with_it() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let threads = [
+            ("kid", Some("top"), a),
+            ("top", None, a),
+            ("elsewhere", Some("top"), b),
+            ("grandkid", Some("kid"), a),
+            ("other", None, a),
+            ("under-elsewhere", Some("elsewhere"), a),
+        ];
+        assert_eq!(moving_together("top", &threads), [0, 1, 3]);
+        assert_eq!(moving_together("kid", &threads), [0, 3]);
+        assert_eq!(moving_together("other", &threads), [4]);
+        assert!(moving_together("gone", &threads).is_empty());
+    }
+
+    #[test]
     fn children_keep_their_parents_rules() {
         let mut deny = vec!["Bash(rm:*)".to_owned()];
         inherit(&mut deny, &["Bash(git push:*)".to_owned(), "Bash(rm:*)".to_owned()]);
@@ -1090,13 +1668,29 @@ mod tests {
         let main = tmp.join("repo");
         std::fs::create_dir_all(main.join("sub")).unwrap();
         git(&main, &["init", "-q"]);
-        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
         let wt = main.join(".claude/worktrees/w");
         git(&main, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
         let main_c = main.canonicalize().unwrap();
 
         assert_eq!(worktree_project_candidates(&wt), vec![main_c.clone()]);
-        assert_eq!(worktree_project_candidates(&wt.join("sub")), vec![main_c.join("sub"), main_c.clone()]);
+        assert_eq!(
+            worktree_project_candidates(&wt.join("sub")),
+            vec![main_c.join("sub"), main_c.clone()]
+        );
         // The main checkout and folders outside git aren't worktrees.
         assert!(worktree_project_candidates(&main).is_empty());
         assert!(worktree_project_candidates(&main.join("sub")).is_empty());

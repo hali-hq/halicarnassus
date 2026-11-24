@@ -18,54 +18,68 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// A JSON value. `Display` writes it compactly; [`Value::parse`] reads it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
+    /// `null`.
     #[default]
     Null,
+    /// `true` or `false`.
     Bool(bool),
+    /// Any number (JSON has one kind; see [`Persist`] for integers).
     Number(f64),
+    /// A string, unescaped.
     String(String),
+    /// `[…]`.
     Array(Vec<Value>),
+    /// `{…}`, its keys sorted.
     Object(BTreeMap<String, Value>),
 }
 
 impl Value {
+    /// An object's field. None if it has no such key or isn't an object.
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Object(map) => map.get(key),
             _ => None,
         }
     }
+    /// The string, if it is one.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(s) => Some(s),
             _ => None,
         }
     }
+    /// The number, if it is one.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Number(n) => Some(*n),
             _ => None,
         }
     }
+    /// The bool, if it is one.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
             _ => None,
         }
     }
+    /// The items, if it's an array.
     pub fn as_array(&self) -> Option<&Vec<Value>> {
         match self {
             Value::Array(a) => Some(a),
             _ => None,
         }
     }
+    /// The fields, if it's an object.
     pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
         match self {
             Value::Object(o) => Some(o),
             _ => None,
         }
     }
+    /// Whether it's `null`.
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
@@ -105,12 +119,11 @@ impl Value {
         out
     }
 
-    /// Parse JSON text.
+    /// Parse JSON text. None if it isn't JSON, or nests arrays and objects
+    /// more than [`MAX_DEPTH`] deep. A lone UTF-16 surrogate escape
+    /// (`\ud800` with no low half after it) becomes U+FFFD.
     pub fn parse(text: &str) -> Option<Value> {
-        let mut p = Parser {
-            s: text.as_bytes(),
-            i: 0,
-        };
+        let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
         let value = p.value()?;
         p.ws();
         (p.i == p.s.len()).then_some(value)
@@ -172,9 +185,15 @@ fn write_string(f: &mut std::fmt::Formatter<'_>, s: &str) -> std::fmt::Result {
     f.write_str("\"")
 }
 
+/// How deep [`Value::parse`] lets arrays and objects nest: deeper text is
+/// refused rather than recursing until the stack overflows.
+pub const MAX_DEPTH: usize = 512;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    /// Arrays and objects open around the current value.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -200,62 +219,71 @@ impl Parser<'_> {
             b't' => self.eat("true").then_some(Value::Bool(true)),
             b'f' => self.eat("false").then_some(Value::Bool(false)),
             b'"' => self.string().map(Value::String),
-            b'[' => {
-                self.i += 1;
-                let mut items = Vec::new();
-                self.ws();
-                if self.eat("]") {
-                    return Some(Value::Array(items));
+            b'[' | b'{' => {
+                if self.depth >= MAX_DEPTH {
+                    return None;
                 }
-                loop {
-                    items.push(self.value()?);
-                    self.ws();
-                    if self.eat("]") {
-                        return Some(Value::Array(items));
-                    }
-                    if !self.eat(",") {
-                        return None;
-                    }
-                }
-            }
-            b'{' => {
-                self.i += 1;
-                let mut map = BTreeMap::new();
-                self.ws();
-                if self.eat("}") {
-                    return Some(Value::Object(map));
-                }
-                loop {
-                    self.ws();
-                    let key = self.string()?;
-                    self.ws();
-                    if !self.eat(":") {
-                        return None;
-                    }
-                    map.insert(key, self.value()?);
-                    self.ws();
-                    if self.eat("}") {
-                        return Some(Value::Object(map));
-                    }
-                    if !self.eat(",") {
-                        return None;
-                    }
-                }
+                self.depth += 1;
+                let value = if self.s[self.i] == b'[' { self.array() } else { self.object() };
+                self.depth -= 1;
+                value
             }
             _ => self.number(),
         }
     }
 
+    fn array(&mut self) -> Option<Value> {
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.eat("]") {
+            return Some(Value::Array(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            if self.eat("]") {
+                return Some(Value::Array(items));
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+
+    fn object(&mut self) -> Option<Value> {
+        self.i += 1;
+        let mut map = BTreeMap::new();
+        self.ws();
+        if self.eat("}") {
+            return Some(Value::Object(map));
+        }
+        loop {
+            self.ws();
+            let key = self.string()?;
+            self.ws();
+            if !self.eat(":") {
+                return None;
+            }
+            map.insert(key, self.value()?);
+            self.ws();
+            if self.eat("}") {
+                return Some(Value::Object(map));
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+
     fn number(&mut self) -> Option<Value> {
         let start = self.i;
-        while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        while self.i < self.s.len()
+            && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        {
             self.i += 1;
         }
-        std::str::from_utf8(&self.s[start..self.i])
-            .ok()?
-            .parse()
-            .ok()
-            .map(Value::Number)
+        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok().map(Value::Number)
     }
 
     fn string(&mut self) -> Option<String> {
@@ -289,10 +317,13 @@ impl Parser<'_> {
                         b'f' => out.push('\u{c}'),
                         b'u' => {
                             let mut code = self.hex4()?;
-                            // Surrogate pair.
-                            if (0xd800..0xdc00).contains(&code) && self.eat("\\u") {
-                                let low = self.hex4()?;
-                                code = 0x10000 + ((code - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff);
+                            // A surrogate pair, only when a low half follows:
+                            // any other escape after a lone high half is its
+                            // own character.
+                            if (0xd800..0xdc00).contains(&code)
+                                && let Some(low) = self.low_surrogate()
+                            {
+                                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
                             }
                             out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
@@ -301,6 +332,15 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    /// A `\uDC00`–`\uDFFF` escape next, consumed; nothing consumed if not.
+    fn low_surrogate(&mut self) -> Option<u32> {
+        let rest = self.s.get(self.i..self.i + 6)?;
+        let hex = std::str::from_utf8(rest.strip_prefix(b"\\u")?).ok()?;
+        let low = u32::from_str_radix(hex, 16).ok().filter(|c| (0xdc00..0xe000).contains(c))?;
+        self.i += 6;
+        Some(low)
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -315,8 +355,15 @@ impl Parser<'_> {
 /// Convert to and from a JSON [`Value`]. Implemented for common types; use
 /// [`persist!`](crate::persist) / [`persist_enum!`](crate::persist_enum) for
 /// your own.
+///
+/// Numbers go through `f64`, as JSON numbers do: a `u64`, `i64`, `usize` or
+/// `isize` beyond ±2^53 comes back rounded, and reading one saturates at the
+/// type's bounds (a negative number reads as 0 for unsigned types). Store
+/// bigger ones (ids, hashes, nanosecond times) as strings.
 pub trait Persist: Sized {
+    /// Write it as JSON.
     fn to_json(&self) -> Value;
+    /// Read it back. None if `value` isn't the right shape.
     fn from_json(value: &Value) -> Option<Self>;
 }
 
@@ -497,14 +544,30 @@ mod tests {
 
     #[test]
     fn persists_structs() {
-        let state = State {
-            name: "x".into(),
-            tags: vec!["a".into()],
-            count: 3,
-            pinned: None,
-            skipped: 9,
-        };
+        let state =
+            State { name: "x".into(), tags: vec!["a".into()], count: 3, pinned: None, skipped: 9 };
         let back = State::from_json(&Value::parse(&state.to_json().to_string()).unwrap()).unwrap();
         assert_eq!(back, State { skipped: 0, ..state });
+    }
+
+    #[test]
+    fn joins_only_real_surrogate_pairs() {
+        let s = |text: &str| Value::parse(text).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(s(r#""😀""#), "😀");
+        // A lone high half doesn't swallow the escape after it.
+        assert_eq!(s(r#""\ud83dA""#), "\u{fffd}A");
+        assert_eq!(s(r#""\ud83d\n""#), "\u{fffd}\n");
+        assert_eq!(s(r#""\ud83d""#), "\u{fffd}");
+        assert_eq!(s(r#""\ude00""#), "\u{fffd}");
+    }
+
+    #[test]
+    fn refuses_nesting_past_the_limit() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(Value::parse(&nested(MAX_DEPTH)).is_some());
+        assert!(Value::parse(&nested(MAX_DEPTH + 1)).is_none());
+        assert!(Value::parse(&"{\"a\":".repeat(100_000)).is_none());
+        let objects = format!("{}1{}", "{\"a\":".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH));
+        assert!(Value::parse(&objects).is_some());
     }
 }

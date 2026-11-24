@@ -106,7 +106,11 @@ fn down_from_beside_a_pane_goes_under_it_then_out_to_the_edge() {
 #[test]
 fn left_and_right_step_through_each_panes_halves() {
     let mut t = two_panes_and_a_ghost();
-    for spot in [beside(10, Axis::Horizontal, true), beside(3, Axis::Horizontal, false), beside(3, Axis::Horizontal, true)] {
+    for spot in [
+        beside(10, Axis::Horizontal, true),
+        beside(3, Axis::Horizontal, false),
+        beside(3, Axis::Horizontal, true),
+    ] {
         assert!(t.move_ghost(Dir::Left));
         assert_eq!(t.ghost, spot);
     }
@@ -178,7 +182,10 @@ fn moving_a_pane_keeps_it_and_its_history() {
     assert_eq!(r(10), [0.33, 0., 1., 0.5]);
     assert_eq!(r(3), [0.33, 0.5, 1., 1.]);
     let p = t.root.pane(3).unwrap();
-    assert_eq!((p.show.as_str(), p.back.as_slice()), ("thread:t9", ["thread:t3".to_owned()].as_slice()));
+    assert_eq!(
+        (p.show.as_str(), p.back.as_slice()),
+        ("thread:t9", ["thread:t3".to_owned()].as_slice())
+    );
     assert_eq!(t.focused, 3);
 }
 
@@ -311,7 +318,11 @@ fn escape_after_any_moves_leaves_the_panes_exactly() {
         if seed % 2 == 0 {
             assert!(t.lift());
         } else {
-            t.ghost = Some(Spot::Beside { target: t.command_pane(), axis: Axis::Horizontal, before: false });
+            t.ghost = Some(Spot::Beside {
+                target: t.command_pane(),
+                axis: Axis::Horizontal,
+                before: false,
+            });
         }
         for dir in walk(seed, 30) {
             t.move_ghost(dir);
@@ -334,7 +345,11 @@ fn enter_gives_exactly_the_preview() {
             if moving {
                 assert!(t.lift());
             } else {
-                t.ghost = Some(Spot::Beside { target: t.command_pane(), axis: Axis::Horizontal, before: false });
+                t.ghost = Some(Spot::Beside {
+                    target: t.command_pane(),
+                    axis: Axis::Horizontal,
+                    before: false,
+                });
             }
             for dir in walk(seed + 100, seed as usize % 9) {
                 t.move_ghost(dir);
@@ -442,7 +457,11 @@ fn every_arrow_and_its_opposite_come_back_to_the_start() {
                     t.ghost = away_spot;
                     t.stepped = None;
                     assert!(t.move_ghost(opposite(dir)));
-                    assert!(t.is_home(t.ghost.unwrap()), "pane {pane} {dir:?} by geometry: {:?}", t.ghost);
+                    assert!(
+                        t.is_home(t.ghost.unwrap()),
+                        "pane {pane} {dir:?} by geometry: {:?}",
+                        t.ghost
+                    );
                 }
             }
         }

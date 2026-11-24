@@ -41,9 +41,7 @@ pub fn run() {
 /// if it decided anything.
 fn decision(reply: &str) -> Option<Value> {
     let reply: Value = serde_json::from_str(reply).ok()?;
-    let decision = reply["decision"]
-        .as_str()
-        .filter(|d| matches!(*d, "allow" | "ask" | "deny"))?;
+    let decision = reply["decision"].as_str().filter(|d| matches!(*d, "allow" | "ask" | "deny"))?;
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",

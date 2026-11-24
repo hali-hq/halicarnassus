@@ -3,7 +3,11 @@ use super::*;
 fn item(reference: &str, title: &str) -> CatalogItem {
     CatalogItem {
         plugin: "hal".into(),
-        entry: CatalogEntry { reference: reference.into(), title: title.into(), icon: None, detail: None, busy: false, status: None },
+        entry: CatalogEntry {
+            reference: reference.into(),
+            title: title.into(),
+            ..Default::default()
+        },
     }
 }
 
@@ -23,16 +27,22 @@ fn visited<'a>(recent: &'a [String], active: Option<&'a str>) -> Ranking<'a> {
 
 #[test]
 fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
-    let mut catalog: Vec<CatalogItem> = (0..40).map(|n| item(&format!("thread:t{n}"), &format!("Thread {n}"))).collect();
+    let mut catalog: Vec<CatalogItem> =
+        (0..40).map(|n| item(&format!("thread:t{n}"), &format!("Thread {n}"))).collect();
     catalog.push(item("panel:hal.composer/composer", "Composer"));
     catalog.push(item("panel:hal.files/files", "Files"));
     catalog.push(item("terminal:term-1", "zsh"));
     catalog.push(item("terminal:term-2", "zsh"));
     // Went to term-2, then t5, then Files; t3 is active.
-    let recent: Vec<String> = ["panel:hal.files/files", "thread:t5", "terminal:term-2", "gone:x"].map(String::from).into();
+    let recent: Vec<String> = ["panel:hal.files/files", "thread:t5", "terminal:term-2", "gone:x"]
+        .map(String::from)
+        .into();
     let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")));
     let all = refs(&rows);
-    assert_eq!(&all[..5], ["new", "thread:t3", "panel:hal.files/files", "thread:t5", "terminal:term-2"]);
+    assert_eq!(
+        &all[..5],
+        ["new", "thread:t3", "panel:hal.files/files", "thread:t5", "terminal:term-2"]
+    );
     assert_eq!(rows[1].section, Section::Recent);
     // Then what's left: the terminal, then 30 conversations (not the recent ones).
     assert_eq!(all[5], "terminal:term-1");
@@ -40,39 +50,59 @@ fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
     assert_eq!(all.len(), 6 + SHOWN_CONVERSATIONS);
     assert!(!all[6..].contains(&"thread:t3") && !all[6..].contains(&"thread:t5"));
     // Searching looks through everything; recent wins a close call.
-    assert_eq!(refs(&picker_items(&catalog, "thread 39", &visited(&recent, None)))[0], "thread:t39");
-    assert_eq!(refs(&picker_items(&catalog, "zsh", &visited(&recent, None)))[..2], ["terminal:term-2", "terminal:term-1"]);
+    assert_eq!(
+        refs(&picker_items(&catalog, "thread 39", &visited(&recent, None)))[0],
+        "thread:t39"
+    );
+    assert_eq!(
+        refs(&picker_items(&catalog, "zsh", &visited(&recent, None)))[..2],
+        ["terminal:term-2", "terminal:term-1"]
+    );
     assert_eq!(refs(&picker_items(&catalog, "new thr", &visited(&recent, None)))[0], "new");
     assert!(picker_items(&catalog, "composer", &visited(&recent, None)).is_empty());
 }
 
 #[test]
 fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
-    let catalog: Vec<CatalogItem> = ["thread:a", "thread:b", "thread:c", "thread:d", "thread:e", "panel:hal.files/files"]
-        .into_iter()
-        .map(|r| item(r, r))
-        .collect();
+    let catalog: Vec<CatalogItem> =
+        ["thread:a", "thread:b", "thread:c", "thread:d", "thread:e", "panel:hal.files/files"]
+            .into_iter()
+            .map(|r| item(r, r))
+            .collect();
     // Went to Files, then a, then b; d and e are live (e started last);
     // a and e are shown in a pane already.
-    let recent: Vec<String> = ["panel:hal.files/files", "thread:a", "thread:b"].map(String::from).into();
+    let recent: Vec<String> =
+        ["panel:hal.files/files", "thread:a", "thread:b"].map(String::from).into();
     let live: Vec<String> = ["thread:e", "thread:d"].map(String::from).into();
     let open: Vec<String> = ["thread:a", "thread:e"].map(String::from).into();
     let ranking = Ranking { recent: &recent, active: Some("thread:a"), live: &live, open: &open };
     let rows = picker_items(&catalog, "", &ranking);
     // What's open is still listed with its kind, to go to.
-    assert_eq!(refs(&rows), ["new", "thread:d", "panel:hal.files/files", "thread:b", "thread:a", "thread:c", "thread:e"]);
-    assert_eq!(rows.iter().map(|r| r.section).collect::<Vec<_>>()[..4], [
-        Section::Actions,
-        Section::Live,
-        Section::Recent,
-        Section::Recent,
-    ]);
+    assert_eq!(
+        refs(&rows),
+        [
+            "new",
+            "thread:d",
+            "panel:hal.files/files",
+            "thread:b",
+            "thread:a",
+            "thread:c",
+            "thread:e"
+        ]
+    );
+    assert_eq!(
+        rows.iter().map(|r| r.section).collect::<Vec<_>>()[..4],
+        [Section::Actions, Section::Live, Section::Recent, Section::Recent,]
+    );
     assert!(rows[4..].iter().all(|r| r.section == Section::Conversations));
     // A live thread you were in lately is listed once, as live.
     let live: Vec<String> = vec!["thread:b".into()];
     let ranking = Ranking { recent: &recent, active: None, live: &live, open: &[] };
     let rows = picker_items(&catalog, "", &ranking);
-    assert_eq!(refs(&rows)[..5], ["new", "thread:b", "panel:hal.files/files", "thread:a", "thread:c"]);
+    assert_eq!(
+        refs(&rows)[..5],
+        ["new", "thread:b", "panel:hal.files/files", "thread:a", "thread:c"]
+    );
     assert_eq!(rows[1].section, Section::Live);
     // Searching ranks a live thread like a recent one, open or not.
     let live: Vec<String> = vec!["thread:e".into()];
@@ -81,35 +111,22 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
 }
 
 #[test]
-fn picking_what_another_pane_shows_goes_there() {
+fn picking_what_another_pane_shows_shows_it_here_too() {
     let mut t = Tiling::default();
     let mut next = t.next_id;
-    t.root.pane_mut(3).unwrap().show = "thread:a".into();
-    t.root.insert(3, Pane::new(10, "terminal:x"), Axis::Horizontal, false, &mut next);
-    t.root.insert(10, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+    t.root.pane_mut(3).unwrap().show = "panel:hal.files/files".into();
+    t.root.insert(3, Pane::new(10, ""), Axis::Horizontal, false, &mut next);
     t.next_id = next;
-    // From the new, empty pane: it closes and the pane showing it is focused.
-    assert_eq!(t.jump_from(11, "thread:a"), Jump::Here(3));
-    assert!(t.root.pane(11).is_none());
-    assert_eq!(t.command_pane(), 3);
-    // From a pane that shows something: it stays as it was.
-    assert_eq!(t.jump_from(10, "thread:a"), Jump::Here(3));
-    assert_eq!(t.root.pane(10).unwrap().show, "terminal:x");
-    // From a new tab: the tab closes, and the pane's other tab showing it
-    // comes to the front.
-    t.root.pane_mut(10).unwrap().add_tab("");
-    assert_eq!(t.jump_from(10, "terminal:x"), Jump::Here(10));
-    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
-    // Another workspace shows it: the workspaces go there.
     t.elsewhere = vec!["thread:z".into()];
+    // The new, empty pane shows it as well, and has focus; the other is untouched.
+    assert!(t.put_in(10, "panel:hal.files/files"));
+    assert_eq!(t.root.pane(10).unwrap().show, "panel:hal.files/files");
+    assert_eq!(t.root.pane(3).unwrap().show, "panel:hal.files/files");
+    assert_eq!(t.command_pane(), 10);
+    // Likewise for what another workspace shows: no switching there.
     t.root.pane_mut(10).unwrap().add_tab("");
-    assert_eq!(t.jump_from(10, "thread:z"), Jump::Elsewhere { closed: true });
-    assert_eq!(t.take_jump().as_deref(), Some("thread:z"));
-    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["terminal:x"]);
-    // What the pane shows itself, or nothing else does: shown right there.
-    assert_eq!(t.jump_from(10, "terminal:x"), Jump::No);
-    assert_eq!(t.jump_from(10, "thread:new"), Jump::No);
-    assert_eq!(t.take_jump(), None);
+    assert!(t.put_in(10, "thread:z"));
+    assert_eq!(t.root.pane(10).unwrap().tab_shows(), ["panel:hal.files/files", "thread:z"]);
 }
 
 #[test]
@@ -143,10 +160,16 @@ fn picker_rows_count_the_section_headings() {
     ];
     let recent = vec!["thread:b".to_owned()];
     let rows = picker_items(&catalog, "", &visited(&recent, None));
-    assert_eq!(refs(&rows), ["new", "thread:b", "panel:hal.files/files", "terminal:t1", "thread:a"]);
+    assert_eq!(
+        refs(&rows),
+        ["new", "thread:b", "panel:hal.files/files", "terminal:t1", "thread:a"]
+    );
     // New (no heading), Recent: [heading, B], Panels: [heading, Files],
     // Open: [heading, zsh], Conversations: [heading, A].
-    assert_eq!((0..5).map(|ix| picker_row(&rows, ix, false)).collect::<Vec<_>>(), vec![0, 1, 3, 5, 7]);
+    assert_eq!(
+        (0..5).map(|ix| picker_row(&rows, ix, false)).collect::<Vec<_>>(),
+        vec![0, 1, 3, 5, 7]
+    );
     assert_eq!(picker_row(&rows, 3, true), 3);
 }
 
@@ -158,9 +181,44 @@ fn picker_fields_name_their_pane() {
 
 #[test]
 fn titles_never_show_bare_ids() {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 1, focused: 0, ghost: None, widths: Vec::new(), islands: false };
+    let cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        open: Vec::new(),
+        panes: 1,
+        focused: 0,
+        ghost: None,
+        widths: Vec::new(),
+        islands: false,
+        bare: false,
+        numbered: Vec::new(),
+    };
     assert_eq!(cx.title("terminal:term-2"), "Terminal");
     assert_eq!(cx.title("file:/a/b/c.rs"), "c.rs");
     assert_eq!(cx.title("panel:hal.files/files"), "files");
     assert_eq!(cx.title("me.todo:42"), "todo");
+}
+
+#[test]
+fn threads_say_when_they_were_last_active() {
+    let thread = |id: &str, status, updated_at| ThreadSummary {
+        id: id.into(),
+        title: None,
+        cwd: "/p".into(),
+        status,
+        updated_at,
+        needs_input: false,
+        plugin_source: None,
+        parent: None,
+    };
+    let threads =
+        [thread("a", ThreadStatus::Idle, 1_000), thread("b", ThreadStatus::Running, 1_000)];
+    assert_eq!(last_active(&threads, "thread:a", 1_300).as_deref(), Some("5 min ago"));
+    // Working now: its status says so.
+    assert_eq!(last_active(&threads, "thread:b", 1_300), None);
+    assert_eq!(last_active(&threads, "thread:c", 1_300), None);
+    assert_eq!(last_active(&threads, "panel:hal.files/files", 1_300), None);
 }

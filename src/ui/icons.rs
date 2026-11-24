@@ -61,6 +61,8 @@ pub enum Icon {
     Sidebar,
     /// A panel on the right: the conversation's drawer.
     PanelRight,
+    /// A panel with lines of text: the conversation's drawer button.
+    Details,
     Columns,
     Rows,
     Grip,
@@ -116,6 +118,7 @@ impl Icon {
             Icon::Command => "command",
             Icon::Sidebar => "sidebar",
             Icon::PanelRight => "panel-right",
+            Icon::Details => "details",
             Icon::Columns => "columns",
             Icon::Rows => "rows",
             Icon::Grip => "grip",
@@ -180,16 +183,16 @@ impl Icon {
             Icon::Paperclip => {
                 r#"<path d="M20.5 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>"#
             }
-            Icon::Slash => r#"<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M14.5 7.5l-5 9"/>"#,
+            Icon::Slash => {
+                r#"<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M14.5 7.5l-5 9"/>"#
+            }
             Icon::Trash => {
                 r#"<path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5.5M14 11v5.5"/>"#
             }
             Icon::Help => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.7-2.5 2.2-2.5 3.9M12 17h.01"/>"#
             }
-            Icon::Info => {
-                r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-5M12 8h.01"/>"#
-            }
+            Icon::Info => r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-5M12 8h.01"/>"#,
             Icon::Puzzle => {
                 r#"<path d="M10 3.5a2 2 0 0 1 4 0V5h4a1 1 0 0 1 1 1v4h-1.5a2 2 0 0 0 0 4H19v4a1 1 0 0 1-1 1h-4v-1.5a2 2 0 0 0-4 0V19H6a1 1 0 0 1-1-1v-4h1.5a2 2 0 0 0 0-4H5V6a1 1 0 0 1 1-1h4z"/>"#
             }
@@ -208,6 +211,9 @@ impl Icon {
             Icon::PanelRight => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"#
             }
+            Icon::Details => {
+                r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8.5h10M7 12h10M7 15.5h10"/>"#
+            }
             Icon::Columns => {
                 r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#
             }
@@ -220,9 +226,7 @@ impl Icon {
             Icon::Grip => {
                 r#"<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/>"#
             }
-            Icon::Code => {
-                r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"#
-            }
+            Icon::Code => r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"#,
             Icon::Archive => {
                 r#"<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>"#
             }
@@ -250,7 +254,9 @@ impl Icon {
             Icon::CircleHalf => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="black"/>"#
             }
-            Icon::CircleCheck => r#"<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>"#,
+            Icon::CircleCheck => {
+                r#"<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>"#
+            }
             Icon::CircleX => r#"<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>"#,
             Icon::Glow => {
                 r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
@@ -271,7 +277,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 49] = [
+    const ALL: [Icon; 50] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -305,6 +311,7 @@ impl Icon {
         Icon::Command,
         Icon::Sidebar,
         Icon::PanelRight,
+        Icon::Details,
         Icon::Columns,
         Icon::Rows,
         Icon::Grip,
@@ -329,10 +336,7 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        let Some(name) = path
-            .strip_prefix("icons/")
-            .and_then(|p| p.strip_suffix(".svg"))
-        else {
+        let Some(name) = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg")) else {
             return Ok(None);
         };
         Ok(Icon::ALL.iter().find(|i| i.name() == name).map(|icon| {
@@ -347,10 +351,6 @@ impl AssetSource for Assets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(Icon::ALL
-            .iter()
-            .map(|i| i.path())
-            .filter(|p| p.starts_with(path))
-            .collect())
+        Ok(Icon::ALL.iter().map(|i| i.path()).filter(|p| p.starts_with(path)).collect())
     }
 }

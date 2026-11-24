@@ -1,5 +1,30 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795478615,
+      "by": "Paulius Imbrasas",
+      "text": "Plan: replace exec-in-place with a handover to a fresh process. The old build writes the handoff as now, then spawns the new build with the session/process descriptors and the hal socket inherited. The new build loads, draws its window, says ready over a pipe; only then does the old window go and the old process exit. If the new one dies or times out, the old resumes (as on a failed exec). Fixes the ⌘-Tab bounce too (fresh LaunchServices check-in).\n\nExperiment (2026-11-23): a claude -p stream-json session and a codex app-server, each mid-turn running a 5 s shell command, survived their parent exiting and a second process taking their pipes: parent became launchd, the turn finished and streamed to the new holder, a second turn worked, closing stdin ended them cleanly. So neither checks its parent.\n\nCosts: processes started before a handover are no longer the app's children, so no waitpid: exit is detected by kqueue/EOF and their exit code is lost (doesn't matter for agent sessions; terminals lose it). live.rs's leftover rule (ppid == 1 means the app is gone) must change to check the owning app pid instead. Branch worktree-handover-instead-of-restart.",
+      "thread": "Handover instead of restart"
+    },
+    {
+      "at": 1795479696,
+      "by": "Paulius Imbrasas",
+      "text": "Stopped on blockers (2026-11-23), waiting for the user's call.\n\n1. Keeping exit codes means the old pid must stay alive as the parent (a reaper; macOS has no subreaper). A spike app that exec'd into a plain program kept its LaunchServices record (type Foreground, even after setActivationPolicy(.prohibited) it's BackgroundOnly but still the bundle's running instance). With that ghost alive, `open` of the app (Dock/Spotlight/Finder) targeted the ghost: error -600 and the window-less ghost came to the front; the real instance was ignored.\n2. Fix verified in the spike: the reaper image is its own background-only helper .app (separate bundle id) that checks in with NSApplication; LaunchServices then moves the pid's record to the helper and `open` reaches the real app. Cost: a nested helper bundle built and signed by bundle.sh.\n3. Unverified risk: TCC (privacy permissions) attributes children to their responsible process. Sessions started before a handover would have the reaper helper (different bundle) as responsible process, or a dead pid if the old process just exits. Prompts or denials for Desktop/Documents etc. could then be attributed to the helper instead of Halicarnassus. Testing it means triggering real privacy prompts.\n4. The new app must be spawned with responsibility disclaimed (private responsibility_spawnattrs_setdisclaim) and via a trampoline so the reaper isn't its parent.",
+      "thread": "Handover instead of restart"
+    },
+    {
+      "at": 1795487516,
+      "by": "Paulius Imbrasas",
+      "text": "Went with option A (user's choice): restart in place stays an exec; a helper covers the window. hal-curtain (src/bin/hal-curtain.rs, bundled in Contents/Helpers so LaunchServices doesn't count it as the app; activation policy Prohibited so it never becomes the front app) shows a snapshot of the window, rendered by the app (raw RGBA, Display P3 like GPUI's layer), at the same frame: floating level when the app was in front, otherwise just above the old window, with the new window ordered under it. The new build closes its stdin after its first real frame + 50 ms; it fades over 140 ms; it gives up after 10 s on its own. Falls back to the Restarting… screen when there's no helper, the window is full screen or hidden. Measured (window-list probe every 4 ms): no moment without a window at that frame; release: curtain up 129 ms, lifted 553 ms after exec. Branch worktree-handover-instead-of-restart, not merged; waiting for the user to look at it.",
+      "thread": "Handover instead of restart"
+    },
+    {
+      "at": 1795487893,
+      "by": "Paulius Imbrasas",
+      "text": "Restart in place no longer flashes the window. Before the exec, the app renders its window and hal-curtain (src/bin/hal-curtain.rs; Contents/Helpers in the bundle) shows that picture at the same frame; the new build opens its window under it and, once it has drawn a real frame, closes the helper's stdin so the picture fades out (src/handoff/curtain.rs, wired in src/handoff.rs, src/main.rs, src/plugins/root.rs). Falls back to the Restarting… screen with no helper or a full-screen/hidden window. The exec stays, so processes and permissions are untouched; the ⌘-Tab bounce (needs a fresh process) remains separate. Merged to main in 8f8e045.",
+      "thread": "Handover instead of restart"
+    }
+  ],
   "created": 1795310495,
   "description": "Restarting in place (hal restart, install.sh) is still a full-screen flash. Something should stay visible while the new build takes over.",
   "id": "T-nht0",
@@ -7,8 +32,8 @@
     "host"
   ],
   "priority": 0,
-  "size": "m",
-  "status": "todo",
+  "size": "l",
+  "status": "done",
   "title": "Restart in place shouldn't flash the whole window",
-  "updated": 1795318980
+  "updated": 1795487893
 }

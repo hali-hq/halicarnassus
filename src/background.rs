@@ -149,7 +149,13 @@ impl Tasks {
 
     /// Change task `id` (made with `kind` and `description` if it's new).
     /// Whether that changed anything.
-    fn update(&mut self, id: &str, kind: &str, description: &str, f: impl FnOnce(&mut BackgroundTask)) -> bool {
+    fn update(
+        &mut self,
+        id: &str,
+        kind: &str,
+        description: &str,
+        f: impl FnOnce(&mut BackgroundTask),
+    ) -> bool {
         match self.0.iter_mut().find(|t| t.id == id) {
             Some(task) => {
                 let before = task.clone();
@@ -157,7 +163,8 @@ impl Tasks {
                 *task != before
             }
             None => {
-                let mut task = BackgroundTask::new(id.to_owned(), kind.to_owned(), description.to_owned());
+                let mut task =
+                    BackgroundTask::new(id.to_owned(), kind.to_owned(), description.to_owned());
                 f(&mut task);
                 self.0.push(task);
                 true
@@ -168,18 +175,14 @@ impl Tasks {
     /// Take in what the CLI reported. Returns whether anything changed.
     pub fn apply(&mut self, event: TaskEvent) -> bool {
         let changed = match event {
-            TaskEvent::Started {
-                id,
-                tool_use_id,
-                description,
-                kind,
-                background,
-            } => self.update(&id, &kind, &description, |task| {
-                if tool_use_id.is_some() {
-                    task.tool_use_id = tool_use_id;
-                }
-                task.background |= background;
-            }),
+            TaskEvent::Started { id, tool_use_id, description, kind, background } => {
+                self.update(&id, &kind, &description, |task| {
+                    if tool_use_id.is_some() {
+                        task.tool_use_id = tool_use_id;
+                    }
+                    task.background |= background;
+                })
+            }
             TaskEvent::Background { tasks: running } => {
                 let mut changed = false;
                 for brief in &running {
@@ -193,7 +196,10 @@ impl Tasks {
                 // The list is the truth: one missing from it has ended, even
                 // if its notification hasn't come (it says how, when it does).
                 for task in &mut self.0 {
-                    if task.background && task.is_running() && !running.iter().any(|b| b.id == task.id) {
+                    if task.background
+                        && task.is_running()
+                        && !running.iter().any(|b| b.id == task.id)
+                    {
                         task.end(TaskStatus::Completed);
                         changed = true;
                     }
@@ -208,40 +214,28 @@ impl Tasks {
                         ended => task.end(ended),
                     })
             }
-            TaskEvent::Ended {
-                id,
-                tool_use_id,
-                status,
-                output_file,
-                summary,
-            } => self.update(&id, "", "", |task| {
-                if task.tool_use_id.is_none() {
-                    task.tool_use_id = tool_use_id;
-                }
-                task.end(TaskStatus::from_cli(&status));
-                if let Some(file) = output_file {
-                    task.output_file = Some(file.into());
-                }
-                if summary.is_some() {
-                    task.summary = summary;
-                }
-            }),
-            TaskEvent::Progress {
-                id,
-                tool_use_id,
-                tokens,
-                tool_uses,
-                last_tool,
-            } => self.update(&id, "local_agent", "", |task| {
-                if task.tool_use_id.is_none() {
-                    task.tool_use_id = tool_use_id;
-                }
-                task.progress = Some(TaskProgress {
-                    tokens,
-                    tool_uses,
-                    last_tool,
-                });
-            }),
+            TaskEvent::Ended { id, tool_use_id, status, output_file, summary } => {
+                self.update(&id, "", "", |task| {
+                    if task.tool_use_id.is_none() {
+                        task.tool_use_id = tool_use_id;
+                    }
+                    task.end(TaskStatus::from_cli(&status));
+                    if let Some(file) = output_file {
+                        task.output_file = Some(file.into());
+                    }
+                    if summary.is_some() {
+                        task.summary = summary;
+                    }
+                })
+            }
+            TaskEvent::Progress { id, tool_use_id, tokens, tool_uses, last_tool } => {
+                self.update(&id, "local_agent", "", |task| {
+                    if task.tool_use_id.is_none() {
+                        task.tool_use_id = tool_use_id;
+                    }
+                    task.progress = Some(TaskProgress { tokens, tool_uses, last_tool });
+                })
+            }
         };
         self.trim();
         changed
@@ -404,7 +398,10 @@ mod tests {
 
         let result = "Command running in background with ID: b1. Output is being written to: /tmp/x/tasks/b1.output. You will be notified when it completes.";
         assert!(tasks.tool_result("toolu_b1", result));
-        assert_eq!(tasks.get("b1").unwrap().output_file.as_deref(), Some(std::path::Path::new("/tmp/x/tasks/b1.output")));
+        assert_eq!(
+            tasks.get("b1").unwrap().output_file.as_deref(),
+            Some(std::path::Path::new("/tmp/x/tasks/b1.output"))
+        );
 
         assert!(tasks.apply(TaskEvent::Status { id: "b1".into(), status: "killed".into() }));
         tasks.apply(TaskEvent::Ended {

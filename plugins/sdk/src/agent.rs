@@ -46,13 +46,7 @@ use crate::{
     persist, persist_enum,
 };
 
-persist_enum!(PermissionMode {
-    Auto,
-    Ask,
-    AcceptEdits,
-    Plan,
-    FullAccess
-});
+persist_enum!(PermissionMode { Auto, Ask, AcceptEdits, Plan, FullAccess });
 
 // ---- What you provide ---------------------------------------------------------------
 
@@ -65,34 +59,28 @@ pub struct ProviderInfo {
     pub available: bool,
     /// Why it isn't available, or anything else the user should know.
     pub note: String,
+    /// The models it offers, with your own (unqualified) values.
     pub models: Vec<Model>,
     /// Your agents echo each user message as they read it
     /// ([`Event::UserEcho`]): a message sent mid-turn then joins the
     /// transcript where the agent took it in, not when it was sent.
     pub echoes: bool,
 }
-persist!(ProviderInfo {
-    name,
-    available,
-    note,
-    models, echoes });
+persist!(ProviderInfo { name, available, note, models, echoes });
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     /// Your own value for it (the app adds `<your id>:` in front).
     pub value: String,
+    /// Its name in the model picker.
     pub display_name: String,
+    /// A line about it under the name in the picker.
     pub description: String,
     /// Effort levels it accepts, e.g. `["low", "medium", "high"]`; empty if none.
     pub effort_levels: Vec<String>,
 }
-persist!(Model {
-    value,
-    display_name,
-    description,
-    effort_levels
-});
+persist!(Model { value, display_name, description, effort_levels });
 
 /// Say what you offer. Call it in `init` and whenever it changes.
 pub fn provide(info: &ProviderInfo) -> Result<(), String> {
@@ -106,45 +94,44 @@ pub fn provide(info: &ProviderInfo) -> Result<(), String> {
 pub enum Request {
     /// `agent.start`: start (or resume) an agent for a thread.
     Start {
+        /// The id the host gives this agent; later requests and your
+        /// [`emit`]s name it.
         session: String,
+        /// How to start it.
         config: StartRequest,
     },
     /// `agent.command`: something for the agent to do.
-    Command { session: String, command: Command },
+    Command {
+        /// The agent it's for.
+        session: String,
+        /// What to do.
+        command: Command,
+    },
     /// `agent.stop`: the thread is done with this agent; end it.
-    Stop { session: String },
+    Stop {
+        /// The agent to end.
+        session: String,
+    },
 }
 
 impl Request {
     /// Read a `call`: `None` if it isn't an `agent.*` method, an error if
     /// its arguments don't make sense.
     pub fn parse(method: &str, args: &[String]) -> Option<Result<Request, String>> {
-        let session = || {
-            args.first()
-                .cloned()
-                .ok_or_else(|| format!("{method}: no session"))
-        };
+        let session = || args.first().cloned().ok_or_else(|| format!("{method}: no session"));
         let json = || {
-            let text = args
-                .get(1)
-                .ok_or_else(|| format!("{method}: no argument"))?;
+            let text = args.get(1).ok_or_else(|| format!("{method}: no argument"))?;
             Value::parse(text).ok_or_else(|| format!("{method}: not JSON"))
         };
         Some(match method {
             "agent.start" => (|| {
                 let config =
                     StartRequest::from_json(&json()?).ok_or("agent.start: not a start request")?;
-                Ok(Request::Start {
-                    session: session()?,
-                    config,
-                })
+                Ok(Request::Start { session: session()?, config })
             })(),
             "agent.command" => (|| {
                 let command = Command::from_json(&json()?).ok_or("agent.command: not a command")?;
-                Ok(Request::Command {
-                    session: session()?,
-                    command,
-                })
+                Ok(Request::Command { session: session()?, command })
             })(),
             "agent.stop" => session().map(|session| Request::Stop { session }),
             _ => return None,
@@ -159,7 +146,9 @@ pub struct StartRequest {
     pub cwd: String,
     /// One of your model values; `None`: your default.
     pub model: Option<String>,
+    /// One of the model's effort levels; `None`: your default.
     pub effort: Option<String>,
+    /// How much the agent may do without asking.
     pub permission_mode: PermissionMode,
     /// Resume this session (the `session_id` you reported in [`Event::SessionInfo`]).
     pub resume: Option<String>,
@@ -221,33 +210,31 @@ pub struct HalTools {
     /// that are safe to run unasked, and hooks for the `hal` tool.
     pub claude_settings: Option<String>,
 }
-persist!(HalTools {
-    thread,
-    mcp,
-    rules,
-    skills_dir, claude_settings });
+persist!(HalTools { thread, mcp, rules, skills_dir, claude_settings });
 
 /// An MCP server run over stdio.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct McpServer {
+    /// The server's name, as the agent's tools see it (`mcp__<name>__…`).
     pub name: String,
+    /// The program to run.
     pub command: String,
+    /// Its arguments.
     pub args: Vec<String>,
+    /// Extra environment for it.
     pub env: BTreeMap<String, String>,
 }
-persist!(McpServer {
-    name,
-    command,
-    args,
-    env
-});
+persist!(McpServer { name, command, args, env });
 
 /// Permission rules, e.g. `Bash(git push:*)` (as in
 /// [`PermissionRules`](crate::PermissionRules)).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rules {
+    /// Run without asking.
     pub allow: Vec<String>,
+    /// Never run.
     pub deny: Vec<String>,
+    /// Always ask first.
     pub ask: Vec<String>,
 }
 persist!(Rules { allow, deny, ask });
@@ -259,23 +246,29 @@ pub enum Command {
     /// `{"type":"text","text":…}` and
     /// `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`.
     Send {
+        /// The content blocks.
         content: Vec<Value>,
     },
     /// Stop the running turn.
     Interrupt,
     /// Stop one of the tasks you reported ([`Event::Task`]).
     StopTask {
+        /// The task's id, as you reported it.
         task_id: String,
     },
     /// One of your model values, or `default`.
     SetModel {
+        /// The model value.
         model: String,
     },
     /// `None`: your default.
     SetEffort {
+        /// One of the model's effort levels.
         effort: Option<String>,
     },
+    /// Change how much the agent may do without asking.
     SetMode {
+        /// The new mode.
         mode: PermissionMode,
     },
     /// Report [`Event::ContextUsage`] (or [`Event::ContextUsageUnsupported`]).
@@ -283,11 +276,16 @@ pub enum Command {
     /// Let the tool run: with `input` in place of what it asked for (say, a
     /// question's answers), and your suggested rules kept if `remember`.
     Allow {
+        /// The request, as you reported it.
         request: PermissionRequest,
+        /// The tool's input to use instead; `None`: as it asked.
         input: Option<Value>,
+        /// Keep the request's `suggestions` as rules.
         remember: bool,
     },
+    /// Don't let the tool run.
     Deny {
+        /// The request, as you reported it.
         request: PermissionRequest,
     },
 }
@@ -297,34 +295,19 @@ impl Command {
         let str_field = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
         let request = || PermissionRequest::from_json(value.get("request")?);
         Some(match value.get("type")?.as_str()? {
-            "send" => Command::Send {
-                content: Vec::from_json(value.get("content")?)?,
-            },
+            "send" => Command::Send { content: Vec::from_json(value.get("content")?)? },
             "interrupt" => Command::Interrupt,
-            "stop_task" => Command::StopTask {
-                task_id: str_field("task_id")?,
-            },
-            "set_model" => Command::SetModel {
-                model: str_field("model")?,
-            },
-            "set_effort" => Command::SetEffort {
-                effort: str_field("effort"),
-            },
-            "set_mode" => Command::SetMode {
-                mode: PermissionMode::from_json(value.get("mode")?)?,
-            },
+            "stop_task" => Command::StopTask { task_id: str_field("task_id")? },
+            "set_model" => Command::SetModel { model: str_field("model")? },
+            "set_effort" => Command::SetEffort { effort: str_field("effort") },
+            "set_mode" => Command::SetMode { mode: PermissionMode::from_json(value.get("mode")?)? },
             "context_usage" => Command::ContextUsage,
             "allow" => Command::Allow {
                 request: request()?,
                 input: value.get("input").filter(|v| !v.is_null()).cloned(),
-                remember: value
-                    .get("remember")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                remember: value.get("remember").and_then(Value::as_bool).unwrap_or(false),
             },
-            "deny" => Command::Deny {
-                request: request()?,
-            },
+            "deny" => Command::Deny { request: request()? },
             _ => return None,
         })
     }
@@ -344,61 +327,89 @@ pub fn emit(session: &str, events: &[Event]) -> Result<(), String> {
 pub enum Event {
     /// Ready: what it offers here (models also go to [`provide`]).
     Initialized {
+        /// The models it offers.
         models: Vec<Model>,
+        /// Its slash commands and skills.
         commands: Vec<CommandInfo>,
+        /// The agent CLI's version, if it says.
         version: Option<String>,
     },
     /// The conversation was compacted: on request (`manual`) or by itself (`auto`).
     Compacted {
+        /// `manual` or `auto`, if known.
         trigger: Option<String>,
+        /// The context's size before compacting, in tokens.
         pre_tokens: Option<u64>,
+        /// The context's size after compacting, in tokens.
         post_tokens: Option<u64>,
     },
     /// Where the session stands, at the start of each turn. `session_id` is
     /// what [`StartRequest::resume`] gets back.
     SessionInfo {
+        /// What to resume it by later.
         session_id: String,
+        /// The folder the session runs in.
         cwd: Option<String>,
+        /// The model it runs on (one of your values).
         model: Option<String>,
+        /// Its permission mode, if the agent has one.
         permission_mode: Option<PermissionMode>,
+        /// The skills the user can run as `/name`.
         skills: Vec<String>,
     },
+    /// The skills' names, when asked for again.
     Skills {
+        /// The names, without the `/`.
         names: Vec<String>,
     },
     /// An assistant message starts streaming.
     MessageStart {
+        /// Your id for the message; [`Event::Assistant`] repeats it.
         message_id: String,
     },
     /// A content block of it starts (`index` counts within the message).
     BlockStart {
+        /// Its position in the message, from 0.
         index: u64,
+        /// What it holds.
         kind: BlockKind,
     },
+    /// More of a streamed content block.
     BlockDelta {
+        /// The block's index, as in [`Event::BlockStart`].
         index: u64,
+        /// The new text.
         delta: Delta,
     },
+    /// A streamed content block is complete.
     BlockStop {
+        /// The block's index, as in [`Event::BlockStart`].
         index: u64,
     },
     /// The whole message, which replaces what streamed. Without streaming,
     /// send just this.
     Assistant {
+        /// Your id for the message (as in [`Event::MessageStart`]).
         message_id: String,
         /// Set when a subagent (that tool call) wrote it.
         parent_tool_use_id: Option<String>,
+        /// Its content.
         blocks: Vec<ContentBlock>,
+        /// How the request used the prompt cache, if known.
         cache: Option<CacheUsage>,
     },
     /// The agent read one of the user's messages: its text.
     UserEcho {
+        /// The message's text.
         text: String,
     },
+    /// Another session's message, which the agent took in on its own.
     PeerMessage(PeerMessage),
     /// Tool calls finished.
     ToolResults {
+        /// Set when a subagent (that tool call) made the calls.
         parent_tool_use_id: Option<String>,
+        /// One per finished call.
         results: Vec<ToolResult>,
     },
     /// Ask the user before a tool runs; answered with [`Command::Allow`] or
@@ -406,27 +417,39 @@ pub enum Event {
     PermissionRequest(PermissionRequest),
     /// Never mind that request (the turn was interrupted, say).
     PermissionWithdrawn {
+        /// The `request_id` of the [`Event::PermissionRequest`].
         request_id: String,
     },
+    /// The agent can't report context usage: the app goes without the meter.
     ContextUsageUnsupported,
     /// A command didn't work: which (its `type`), and why.
     CommandFailed {
+        /// The command's `type`, e.g. `set_model`.
         command: String,
+        /// Why, for the user.
         error: String,
     },
+    /// How full the context window is (answers [`Command::ContextUsage`]).
     ContextUsage(ContextUsage),
+    /// Work the agent runs beside the conversation (background commands,
+    /// subagents, …).
     Task(TaskEvent),
     /// The turn is over.
     Result(TurnResult),
     /// A line the agent wrote to stderr (shown if it exits unexpectedly).
     Stderr {
+        /// The line, without its newline.
         line: String,
     },
     /// The agent's process started: its id (for the task manager, and to
     /// tell which thread a peer message came from).
-    ProcessStarted { pid: i32 },
+    ProcessStarted {
+        /// The process id.
+        pid: i32,
+    },
     /// The agent's process ended.
     Exited {
+        /// Its exit code; `None` if a signal ended it or it isn't known.
         code: Option<i32>,
     },
 }
@@ -449,11 +472,7 @@ impl Event {
     /// Its JSON, as `agent-emit` takes it.
     pub fn to_json(&self) -> Value {
         let (ty, fields) = match self {
-            Event::Initialized {
-                models,
-                commands,
-                version,
-            } => (
+            Event::Initialized { models, commands, version } => (
                 "initialized",
                 object([
                     ("models", models.to_json()),
@@ -461,11 +480,7 @@ impl Event {
                     ("version", version.to_json()),
                 ]),
             ),
-            Event::Compacted {
-                trigger,
-                pre_tokens,
-                post_tokens,
-            } => (
+            Event::Compacted { trigger, pre_tokens, post_tokens } => (
                 "compacted",
                 object([
                     ("trigger", trigger.to_json()),
@@ -473,13 +488,7 @@ impl Event {
                     ("post_tokens", post_tokens.to_json()),
                 ]),
             ),
-            Event::SessionInfo {
-                session_id,
-                cwd,
-                model,
-                permission_mode,
-                skills,
-            } => (
+            Event::SessionInfo { session_id, cwd, model, permission_mode, skills } => (
                 "session_info",
                 object([
                     ("session_id", session_id.to_json()),
@@ -490,42 +499,28 @@ impl Event {
                 ]),
             ),
             Event::Skills { names } => ("skills", object([("names", names.to_json())])),
-            Event::MessageStart { message_id } => (
-                "message_start",
-                object([("message_id", message_id.to_json())]),
-            ),
-            Event::BlockStart { index, kind } => (
-                "block_start",
-                object([("index", index.to_json()), ("kind", kind.to_json())]),
-            ),
-            Event::BlockDelta { index, delta } => (
-                "block_delta",
-                object([("index", index.to_json()), ("delta", delta.to_json())]),
-            ),
+            Event::MessageStart { message_id } => {
+                ("message_start", object([("message_id", message_id.to_json())]))
+            }
+            Event::BlockStart { index, kind } => {
+                ("block_start", object([("index", index.to_json()), ("kind", kind.to_json())]))
+            }
+            Event::BlockDelta { index, delta } => {
+                ("block_delta", object([("index", index.to_json()), ("delta", delta.to_json())]))
+            }
             Event::BlockStop { index } => ("block_stop", object([("index", index.to_json())])),
-            Event::Assistant {
-                message_id,
-                parent_tool_use_id,
-                blocks,
-                cache,
-            } => (
+            Event::Assistant { message_id, parent_tool_use_id, blocks, cache } => (
                 "assistant",
                 object([
                     ("message_id", message_id.to_json()),
                     ("parent_tool_use_id", parent_tool_use_id.to_json()),
-                    (
-                        "blocks",
-                        Value::Array(blocks.iter().map(ContentBlock::to_json).collect()),
-                    ),
+                    ("blocks", Value::Array(blocks.iter().map(ContentBlock::to_json).collect())),
                     ("cache", cache.to_json()),
                 ]),
             ),
             Event::UserEcho { text } => ("user_echo", object([("text", text.to_json())])),
             Event::PeerMessage(peer) => ("peer_message", peer.to_json()),
-            Event::ToolResults {
-                parent_tool_use_id,
-                results,
-            } => (
+            Event::ToolResults { parent_tool_use_id, results } => (
                 "tool_results",
                 object([
                     ("parent_tool_use_id", parent_tool_use_id.to_json()),
@@ -533,10 +528,9 @@ impl Event {
                 ]),
             ),
             Event::PermissionRequest(request) => ("permission_request", request.to_json()),
-            Event::PermissionWithdrawn { request_id } => (
-                "permission_withdrawn",
-                object([("request_id", request_id.to_json())]),
-            ),
+            Event::PermissionWithdrawn { request_id } => {
+                ("permission_withdrawn", object([("request_id", request_id.to_json())]))
+            }
             Event::ContextUsageUnsupported => ("context_usage_unsupported", object([])),
             Event::CommandFailed { command, error } => (
                 "command_failed",
@@ -556,26 +550,30 @@ impl Event {
 /// A slash command or skill the agent accepts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandInfo {
+    /// Its name, without the `/`.
     pub name: String,
+    /// What it does.
     pub description: String,
+    /// What arguments it takes, e.g. `<file>`; empty if none.
     pub argument_hint: String,
 }
-persist!(CommandInfo {
-    name,
-    description,
-    argument_hint
-});
+persist!(CommandInfo { name, description, argument_hint });
 
 /// What a streamed content block holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockKind {
+    /// Text.
     Text,
+    /// The agent's thinking.
     Thinking,
     /// A tool call, whose input streams as [`Delta::InputJson`].
     ToolUse {
+        /// Your id for the call; [`ToolResult::tool_use_id`] refers to it.
         id: String,
+        /// The tool's name.
         name: String,
     },
+    /// Anything else.
     Other,
 }
 
@@ -584,11 +582,9 @@ impl BlockKind {
         match self {
             BlockKind::Text => tagged("type", "text", object([])),
             BlockKind::Thinking => tagged("type", "thinking", object([])),
-            BlockKind::ToolUse { id, name } => tagged(
-                "type",
-                "tool_use",
-                object([("id", id.to_json()), ("name", name.to_json())]),
-            ),
+            BlockKind::ToolUse { id, name } => {
+                tagged("type", "tool_use", object([("id", id.to_json()), ("name", name.to_json())]))
+            }
             BlockKind::Other => tagged("type", "other", object([])),
         }
     }
@@ -597,7 +593,9 @@ impl BlockKind {
 /// More of a streamed content block.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delta {
+    /// More text.
     Text(String),
+    /// More thinking.
     Thinking(String),
     /// More of a tool call's input, as JSON text.
     InputJson(String),
@@ -610,28 +608,32 @@ impl Delta {
             Delta::Thinking(text) => ("thinking", text),
             Delta::InputJson(text) => ("input_json", text),
         };
-        object([
-            ("type", Value::String(ty.to_owned())),
-            ("text", text.to_json()),
-        ])
+        object([("type", Value::String(ty.to_owned())), ("text", text.to_json())])
     }
 }
 
 /// A content block of a whole assistant message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentBlock {
+    /// Text.
     Text {
+        /// The text, as Markdown.
         text: String,
     },
+    /// The agent's thinking.
     Thinking {
+        /// The thinking text.
         text: String,
     },
     /// A tool call. Show what it does with names the app knows where they
     /// fit (`Bash {command}`, `Read {file_path}`, `Edit`, `Write`,
     /// `WebSearch`, `mcp__<server>__<tool>`).
     ToolUse {
+        /// Your id for the call; [`ToolResult::tool_use_id`] refers to it.
         id: String,
+        /// The tool's name.
         name: String,
+        /// The tool's input (a JSON object).
         input: Value,
     },
 }
@@ -648,11 +650,7 @@ impl ContentBlock {
             ContentBlock::ToolUse { id, name, input } => tagged(
                 "type",
                 "tool_use",
-                object([
-                    ("id", id.to_json()),
-                    ("name", name.to_json()),
-                    ("input", input.clone()),
-                ]),
+                object([("id", id.to_json()), ("name", name.to_json()), ("input", input.clone())]),
             ),
         }
     }
@@ -661,100 +659,91 @@ impl ContentBlock {
 /// How a tool call came out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolResult {
+    /// The call it's for ([`ContentBlock::ToolUse`]'s `id`).
     pub tool_use_id: String,
+    /// What the tool returned, as text.
     pub content: String,
+    /// The call failed.
     pub is_error: bool,
 }
-persist!(ToolResult {
-    tool_use_id,
-    content,
-    is_error
-});
+persist!(ToolResult { tool_use_id, content, is_error });
 
 /// The agent asks before using a tool.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PermissionRequest {
     /// Your id for the request; it comes back with the answer.
     pub request_id: String,
+    /// The tool's name.
     pub tool_name: String,
+    /// The tool's input (a JSON object).
     pub input: Value,
+    /// What the call does, in a line, if the agent says.
     pub description: Option<String>,
     /// The tool call it's about, if you reported one.
     pub tool_use_id: Option<String>,
     /// Rules to keep if the user picks "always allow" (yours to define).
     pub suggestions: Vec<Value>,
 }
-persist!(PermissionRequest {
-    request_id,
-    tool_name,
-    input,
-    description,
-    tool_use_id,
-    suggestions
-});
+persist!(PermissionRequest { request_id, tool_name, input, description, tool_use_id, suggestions });
 
 /// How a turn ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnResult {
+    /// The turn failed.
     pub is_error: bool,
     /// How it ended, e.g. `success`, `error_during_execution` (interrupted).
     pub subtype: String,
+    /// The agent's final text, or the error.
     pub result: Option<String>,
     /// What the agent has cost so far, in US dollars: a running total since
     /// its process started, not this turn's share.
     pub cost_usd: Option<f64>,
+    /// How long the turn took, in milliseconds.
     pub duration_ms: Option<u64>,
+    /// Tokens the turn generated.
     pub output_tokens: Option<u64>,
 }
-persist!(TurnResult {
-    is_error,
-    subtype,
-    result,
-    cost_usd,
-    duration_ms,
-    output_tokens
-});
+persist!(TurnResult { is_error, subtype, result, cost_usd, duration_ms, output_tokens });
 
 /// How full the context window is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextUsage {
+    /// Used, buffer and free slices, in the agent's order.
     pub categories: Vec<ContextCategory>,
     /// What's inside the messages: (label, tokens).
     pub message_parts: Vec<(String, u64)>,
+    /// Tokens in use.
     pub total_tokens: u64,
+    /// The window's size, in tokens.
     pub max_tokens: u64,
     /// Compaction starts at this many tokens (`None`: never on its own).
     pub auto_compact_at: Option<u64>,
 }
-persist!(ContextUsage {
-    categories,
-    message_parts,
-    total_tokens,
-    max_tokens,
-    auto_compact_at
-});
+persist!(ContextUsage { categories, message_parts, total_tokens, max_tokens, auto_compact_at });
 
 /// One slice of the context window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextCategory {
+    /// Stable id, e.g. `system_prompt`, `messages`, `free_space`.
     pub id: String,
+    /// What to call it, e.g. `Messages`.
     pub name: String,
+    /// Its size, in tokens.
     pub tokens: u64,
+    /// Used, buffer or free.
     pub kind: ContextKind,
 }
-persist!(ContextCategory {
-    id,
-    name,
-    tokens,
-    kind
-});
+persist!(ContextCategory { id, name, tokens, kind });
 
+/// What a [`ContextCategory`] is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContextKind {
+    /// Occupies the window (system prompt, tools, messages, …).
     #[default]
     Used,
     /// Kept free for compaction.
     Buffer,
+    /// Still free.
     Free,
 }
 persist_enum!(ContextKind { Used, Buffer, Free });
@@ -763,33 +752,55 @@ persist_enum!(ContextKind { Used, Buffer, Free });
 /// subagent, ….
 #[derive(Clone, Debug, PartialEq)]
 pub enum TaskEvent {
+    /// A task started.
     Started {
+        /// Your id for it; the other task events and [`Command::StopTask`] use it.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// What it does, in a line.
         description: String,
+        /// The agent's word for it, e.g. `local_bash`, `local_agent`.
         kind: String,
+        /// Started in the background (`false`: the turn waits for it).
         background: bool,
     },
     /// Every task running in the background now.
     Background {
+        /// The tasks.
         tasks: Vec<TaskBrief>,
     },
+    /// A task's status changed.
     Status {
+        /// The task's id.
         id: String,
+        /// The agent's word for its status, e.g. `killed`.
         status: String,
     },
+    /// A task ended.
     Ended {
+        /// The task's id.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// `completed`, `failed`, `stopped`, ….
         status: String,
+        /// A file holding its output, if there is one.
         output_file: Option<String>,
+        /// What it came to, in a line or two.
         summary: Option<String>,
     },
+    /// How far along a task is (subagents).
     Progress {
+        /// The task's id.
         id: String,
+        /// The tool call that started it.
         tool_use_id: Option<String>,
+        /// Tokens it has used so far.
         tokens: Option<u64>,
+        /// Tool calls it has made so far.
         tool_uses: Option<u64>,
+        /// The tool it used last.
         last_tool: Option<String>,
     },
 }
@@ -797,13 +808,7 @@ pub enum TaskEvent {
 impl TaskEvent {
     fn to_json(&self) -> Value {
         let (ty, fields) = match self {
-            TaskEvent::Started {
-                id,
-                tool_use_id,
-                description,
-                kind,
-                background,
-            } => (
+            TaskEvent::Started { id, tool_use_id, description, kind, background } => (
                 "started",
                 object([
                     ("id", id.to_json()),
@@ -814,17 +819,10 @@ impl TaskEvent {
                 ]),
             ),
             TaskEvent::Background { tasks } => ("background", object([("tasks", tasks.to_json())])),
-            TaskEvent::Status { id, status } => (
-                "status",
-                object([("id", id.to_json()), ("status", status.to_json())]),
-            ),
-            TaskEvent::Ended {
-                id,
-                tool_use_id,
-                status,
-                output_file,
-                summary,
-            } => (
+            TaskEvent::Status { id, status } => {
+                ("status", object([("id", id.to_json()), ("status", status.to_json())]))
+            }
+            TaskEvent::Ended { id, tool_use_id, status, output_file, summary } => (
                 "ended",
                 object([
                     ("id", id.to_json()),
@@ -834,13 +832,7 @@ impl TaskEvent {
                     ("summary", summary.to_json()),
                 ]),
             ),
-            TaskEvent::Progress {
-                id,
-                tool_use_id,
-                tokens,
-                tool_uses,
-                last_tool,
-            } => (
+            TaskEvent::Progress { id, tool_use_id, tokens, tool_uses, last_tool } => (
                 "progress",
                 object([
                     ("id", id.to_json()),
@@ -858,46 +850,42 @@ impl TaskEvent {
 /// A task in the background ([`TaskEvent::Background`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskBrief {
+    /// Its id, as in [`TaskEvent::Started`].
     pub id: String,
+    /// The agent's word for it, e.g. `local_bash`.
     pub kind: String,
+    /// What it does, in a line.
     pub description: String,
 }
-persist!(TaskBrief {
-    id,
-    kind,
-    description
-});
+persist!(TaskBrief { id, kind, description });
 
 /// How a request used the prompt cache, in tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CacheUsage {
+    /// Read from the cache.
     pub read: u64,
+    /// Written with the 5-minute lifetime.
     pub written_5m: u64,
+    /// Written with the 1-hour lifetime.
     pub written_1h: u64,
 }
-persist!(CacheUsage {
-    read,
-    written_5m,
-    written_1h
-});
+persist!(CacheUsage { read, written_5m, written_1h });
 
 /// A message from another session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerMessage {
+    /// The sender's process id, when the agent checked it's a local session.
     pub pid: Option<i32>,
+    /// The sender's address, e.g. `uds:/tmp/cc-socks/<pid>.sock`.
     pub from: String,
+    /// The name the sender goes by, if it said.
     pub name: Option<String>,
+    /// The message.
     pub body: String,
     /// A subagent handing its report back: (task id, report).
     pub handback: Option<(String, String)>,
 }
-persist!(PeerMessage {
-    pid,
-    from,
-    name,
-    body,
-    handback
-});
+persist!(PeerMessage { pid, from, name, body, handback });
 
 #[cfg(test)]
 mod tests {
@@ -941,31 +929,15 @@ mod tests {
                 permission_mode: Some(PermissionMode::FullAccess),
                 skills: vec!["k".into()],
             },
-            Event::Skills {
-                names: vec!["k".into()],
-            },
-            Event::MessageStart {
-                message_id: "m1".into(),
-            },
-            Event::BlockStart {
-                index: 0,
-                kind: BlockKind::Text,
-            },
+            Event::Skills { names: vec!["k".into()] },
+            Event::MessageStart { message_id: "m1".into() },
+            Event::BlockStart { index: 0, kind: BlockKind::Text },
             Event::BlockStart {
                 index: 1,
-                kind: BlockKind::ToolUse {
-                    id: "t".into(),
-                    name: "Bash".into(),
-                },
+                kind: BlockKind::ToolUse { id: "t".into(), name: "Bash".into() },
             },
-            Event::BlockDelta {
-                index: 0,
-                delta: Delta::Text("hi".into()),
-            },
-            Event::BlockDelta {
-                index: 1,
-                delta: Delta::InputJson("{".into()),
-            },
+            Event::BlockDelta { index: 0, delta: Delta::Text("hi".into()) },
+            Event::BlockDelta { index: 1, delta: Delta::InputJson("{".into()) },
             Event::BlockStop { index: 0 },
             Event::Assistant {
                 message_id: "m1".into(),
@@ -979,15 +951,9 @@ mod tests {
                         input: Value::parse(r#"{"command":"ls"}"#).unwrap(),
                     },
                 ],
-                cache: Some(CacheUsage {
-                    read: 1,
-                    written_5m: 2,
-                    written_1h: 3,
-                }),
+                cache: Some(CacheUsage { read: 1, written_5m: 2, written_1h: 3 }),
             },
-            Event::UserEcho {
-                text: "hello".into(),
-            },
+            Event::UserEcho { text: "hello".into() },
             Event::PeerMessage(PeerMessage {
                 pid: Some(7),
                 from: "uds:x".into(),
@@ -1004,14 +970,9 @@ mod tests {
                 }],
             },
             Event::PermissionRequest(request),
-            Event::PermissionWithdrawn {
-                request_id: "r".into(),
-            },
+            Event::PermissionWithdrawn { request_id: "r".into() },
             Event::ContextUsageUnsupported,
-            Event::CommandFailed {
-                command: "set_model".into(),
-                error: "no".into(),
-            },
+            Event::CommandFailed { command: "set_model".into(), error: "no".into() },
             Event::ContextUsage(ContextUsage {
                 categories: vec![ContextCategory {
                     id: "messages".into(),
@@ -1038,10 +999,7 @@ mod tests {
                     description: "d".into(),
                 }],
             }),
-            Event::Task(TaskEvent::Status {
-                id: "b".into(),
-                status: "killed".into(),
-            }),
+            Event::Task(TaskEvent::Status { id: "b".into(), status: "killed".into() }),
             Event::Task(TaskEvent::Ended {
                 id: "b".into(),
                 tool_use_id: None,
@@ -1064,9 +1022,7 @@ mod tests {
                 duration_ms: Some(1200),
                 output_tokens: Some(9),
             }),
-            Event::Stderr {
-                line: "warn".into(),
-            },
+            Event::Stderr { line: "warn".into() },
             Event::ProcessStarted { pid: 42 },
             Event::Exited { code: Some(1) },
         ]
@@ -1086,12 +1042,8 @@ mod tests {
     #[test]
     fn reads_the_hosts_commands() {
         let commands = Value::parse(include_str!("../tests/agent-commands.json")).unwrap();
-        let commands: Vec<Command> = commands
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| Command::from_json(c).unwrap())
-            .collect();
+        let commands: Vec<Command> =
+            commands.as_array().unwrap().iter().map(|c| Command::from_json(c).unwrap()).collect();
         let request = PermissionRequest {
             request_id: "r".into(),
             tool_name: "AskUserQuestion".into(),
@@ -1107,14 +1059,10 @@ mod tests {
                     content: vec![Value::parse(r#"{"type":"text","text":"hi"}"#).unwrap()]
                 },
                 Command::Interrupt,
-                Command::StopTask {
-                    task_id: "b".into()
-                },
+                Command::StopTask { task_id: "b".into() },
                 Command::SetModel { model: "m".into() },
                 Command::SetEffort { effort: None },
-                Command::SetMode {
-                    mode: PermissionMode::AcceptEdits
-                },
+                Command::SetMode { mode: PermissionMode::AcceptEdits },
                 Command::ContextUsage,
                 Command::Allow {
                     request: request.clone(),
@@ -1128,10 +1076,7 @@ mod tests {
 
     #[test]
     fn reads_the_hosts_start_request() {
-        let args = vec![
-            "s1".to_owned(),
-            include_str!("../tests/agent-start.json").to_owned(),
-        ];
+        let args = vec!["s1".to_owned(), include_str!("../tests/agent-start.json").to_owned()];
         let Some(Ok(Request::Start { session, config })) = Request::parse("agent.start", &args)
         else {
             panic!("not a start request");
@@ -1145,9 +1090,6 @@ mod tests {
         assert_eq!(config.hal.rules.deny, ["Bash(rm:*)"]);
         assert!(config.hal.rules.allow.is_empty(), "left out when empty");
         assert_eq!(Request::parse("other", &args), None);
-        assert!(matches!(
-            Request::parse("agent.command", &args[..1]),
-            Some(Err(_))
-        ));
+        assert!(matches!(Request::parse("agent.command", &args[..1]), Some(Err(_))));
     }
 }

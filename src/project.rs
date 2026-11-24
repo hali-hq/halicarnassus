@@ -10,11 +10,7 @@ use std::{
 
 use gpui::{App, AppContext as _, BorrowAppContext as _, Global};
 
-use crate::{
-    agent::CommandInfo,
-    claude::session,
-    thread::ModelCatalog,
-};
+use crate::{agent::CommandInfo, claude::session, thread::ModelCatalog};
 
 const MAX_FILES: usize = 30_000;
 const REINDEX_AFTER: Duration = Duration::from_secs(15);
@@ -46,10 +42,7 @@ pub fn ensure(path: &Path, cx: &mut App) {
     // observers (the chat views), so only touch it when there's work to start.
     let (needs_index, needs_probe) = match info(path, cx) {
         Some(info) => (
-            !info.indexing
-                && info
-                    .indexed_at
-                    .is_none_or(|at| at.elapsed() > REINDEX_AFTER),
+            !info.indexing && info.indexed_at.is_none_or(|at| at.elapsed() > REINDEX_AFTER),
             !info.probed,
         ),
         None => (true, true),
@@ -57,11 +50,7 @@ pub fn ensure(path: &Path, cx: &mut App) {
     if !needs_index && !needs_probe {
         return;
     }
-    let info = cx
-        .default_global::<Projects>()
-        .0
-        .entry(path.to_owned())
-        .or_default();
+    let info = cx.default_global::<Projects>().0.entry(path.to_owned()).or_default();
     if needs_index {
         info.indexing = true;
     }
@@ -228,6 +217,9 @@ mod tests {
         let b = fuzzy_score("calc", "src/c/a/l/c.txt").unwrap();
         assert!(a > b);
         assert!(fuzzy_score("xyz", "src/calc.py").is_none());
-        assert!(fuzzy_score("thread", "src/thread.rs").unwrap() > fuzzy_score("thread", "src/ui/text_input_head.rs").unwrap_or(i32::MIN));
+        assert!(
+            fuzzy_score("thread", "src/thread.rs").unwrap()
+                > fuzzy_score("thread", "src/ui/text_input_head.rs").unwrap_or(i32::MIN)
+        );
     }
 }

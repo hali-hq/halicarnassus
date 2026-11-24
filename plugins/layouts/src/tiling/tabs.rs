@@ -100,6 +100,11 @@ impl Tiling {
     /// shows it already, that one comes to the front. Returns whether the
     /// tree changed.
     pub fn open_in_tab(&mut self, reference: &str) -> bool {
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
+        {
+            return changed;
+        }
         let Some(pane) = self.target_pane() else { return self.open(reference, Placement::Beside) };
         let Some(p) = self.root.pane_mut(pane) else { return false };
         match p.tab_showing(reference) {
@@ -117,7 +122,9 @@ impl Tiling {
     /// `reference` in a new tab of `pane` (the tab that shows it already
     /// comes to the front; an empty pane just shows it).
     pub(super) fn put_in_tab(&mut self, pane: u32, reference: &str) -> Result<u32, String> {
-        let Some(p) = self.root.pane_mut(pane) else { return Err(format!("There's no pane-{pane} here.")) };
+        let Some(p) = self.root.pane_mut(pane) else {
+            return Err(format!("There's no pane-{pane} here."));
+        };
         match p.tab_showing(reference) {
             Some(ix) => {
                 p.switch_tab(ix);
@@ -133,6 +140,11 @@ impl Tiling {
     pub(super) fn drop_tab(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
         if Ref::parse(reference).is_none() {
             return false;
+        }
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
+        {
+            return changed;
         }
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.add_tab(reference);
@@ -261,7 +273,12 @@ impl Tiling {
     /// The tab menu's name field changed, or got a key it intercepts
     /// (`key`). `None` if `input` isn't that field; else whether the tree
     /// changed.
-    pub(super) fn tab_menu_input(&mut self, input: &str, text: &str, key: Option<&str>) -> Option<bool> {
+    pub(super) fn tab_menu_input(
+        &mut self,
+        input: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Option<bool> {
         let pane = self.tab_menu.as_ref().map(|m| m.pane)?;
         if input != tab_name_input(pane) {
             return None;

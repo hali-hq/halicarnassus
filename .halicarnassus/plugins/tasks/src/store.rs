@@ -19,7 +19,9 @@ const GITIGNORE: &str = "# Who's working on what right now: local, not shared.\n
 pub fn normalize_id(raw: &str) -> String {
     let raw = raw.trim();
     match raw.get(..2) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("t-") => format!("T-{}", raw[2..].to_ascii_lowercase()),
+        Some(prefix) if prefix.eq_ignore_ascii_case("t-") => {
+            format!("T-{}", raw[2..].to_ascii_lowercase())
+        }
         _ => raw.to_owned(),
     }
 }
@@ -34,7 +36,8 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 5] = [Status::InProgress, Status::Todo, Status::Backlog, Status::Done, Status::Canceled];
+    pub const ALL: [Status; 5] =
+        [Status::InProgress, Status::Todo, Status::Backlog, Status::Done, Status::Canceled];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -199,7 +202,9 @@ impl Sort {
     pub fn compare(self, a: &Issue, b: &Issue) -> std::cmp::Ordering {
         let newest = b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id));
         match self {
-            Sort::Priority => priority_rank(a.priority).cmp(&priority_rank(b.priority)).then(newest),
+            Sort::Priority => {
+                priority_rank(a.priority).cmp(&priority_rank(b.priority)).then(newest)
+            }
             Sort::Size => size_rank(a.size)
                 .cmp(&size_rank(b.size))
                 .then_with(|| priority_rank(a.priority).cmp(&priority_rank(b.priority)))
@@ -274,7 +279,10 @@ impl Issue {
         }
         // Left out when empty, so files from before it existed don't change.
         if !self.blocked_by.is_empty() {
-            map.insert("blocked-by".into(), Value::Array(self.blocked_by.iter().map(|b| s(b)).collect()));
+            map.insert(
+                "blocked-by".into(),
+                Value::Array(self.blocked_by.iter().map(|b| s(b)).collect()),
+            );
         }
         map.insert("created".into(), n(self.created));
         map.insert("updated".into(), n(self.updated));
@@ -301,7 +309,8 @@ impl Issue {
     }
 
     fn from_json(v: &Value) -> Option<Issue> {
-        let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let str_of =
+            |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
         let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.) as u64;
         let strings = |v: &Value, k: &str| -> Vec<String> {
             v.get(k)
@@ -316,7 +325,11 @@ impl Issue {
         Some(Issue {
             id,
             title: str_of(v, "title"),
-            status: v.get("status").and_then(Value::as_str).and_then(Status::parse).unwrap_or(Status::Todo),
+            status: v
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(Status::parse)
+                .unwrap_or(Status::Todo),
             priority: u8::try_from(num(v, "priority").min(4)).unwrap_or(0),
             size: v.get("size").and_then(Value::as_str).and_then(parse_size).unwrap_or(0),
             labels: strings(v, "labels"),
@@ -399,7 +412,9 @@ pub fn locate(cwd: &str) -> Place {
                         .lines()
                         .find_map(|l| l.strip_prefix("gitdir:"))
                         .map(str::trim)
-                        .and_then(|gitdir| gitdir.split_once("/.git/worktrees/").map(|(main, _)| main.to_owned()))
+                        .and_then(|gitdir| {
+                            gitdir.split_once("/.git/worktrees/").map(|(main, _)| main.to_owned())
+                        })
                         .unwrap_or_else(|| dir.clone());
                     return Place { checkout: dir, main };
                 }
@@ -438,9 +453,15 @@ pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
         }
         let path = format!("{dir}/{}", entry.name);
         match host::read_file(&path) {
-            Ok(bytes) => match Value::parse(&String::from_utf8_lossy(&bytes)).as_ref().and_then(Issue::from_json) {
+            Ok(bytes) => match Value::parse(&String::from_utf8_lossy(&bytes))
+                .as_ref()
+                .and_then(Issue::from_json)
+            {
                 Some(issue) => issues.push(issue),
-                None => errors.push(format!("{}: not a valid issue (bad JSON, or a merge conflict?)", entry.name)),
+                None => errors.push(format!(
+                    "{}: not a valid issue (bad JSON, or a merge conflict?)",
+                    entry.name
+                )),
             },
             Err(err) => errors.push(err),
         }
@@ -450,7 +471,8 @@ pub fn load_all(dir: &str) -> (Vec<Issue>, Vec<String>) {
 }
 
 pub fn load(dir: &str, id: &str) -> Result<Issue, String> {
-    let bytes = host::read_file(&issue_path(dir, id)).map_err(|_| format!("There's no issue {id} in {dir}."))?;
+    let bytes = host::read_file(&issue_path(dir, id))
+        .map_err(|_| format!("There's no issue {id} in {dir}."))?;
     Value::parse(&String::from_utf8_lossy(&bytes))
         .as_ref()
         .and_then(Issue::from_json)
@@ -490,7 +512,37 @@ pub fn file_stamp() -> String {
 
 // ---- Claims ---------------------------------------------------------------------------
 
+/// The claims, less those on issues closed in the main checkout since they
+/// were claimed (dropped from the file too). A claim finished on a branch
+/// stays until the branch merges and closes the issue there; one left
+/// behind (closed by hand, or before claims were released) would otherwise
+/// keep a reopened issue in progress, not ready, and refuse anyone else's
+/// claim. A claim newer than the closing is kept: the issue was reopened
+/// on a branch, and main hasn't seen that yet.
 pub fn load_claims(place: &Place) -> BTreeMap<String, Claim> {
+    let mut claims = read_claims(place);
+    let main = place.main_tasks();
+    let stale = drop_closed(&mut claims, |id| {
+        load(&main, id).ok().filter(|i| i.status.closed()).map(|i| i.updated)
+    });
+    if stale && let Err(err) = save_claims(place, &claims) {
+        host::log(&format!("[tasks] dropping old claims: {err}"));
+    }
+    claims
+}
+
+/// Drop the claims on issues closed (`closed_at`: when, if they are) no
+/// earlier than they were claimed; whether any were.
+fn drop_closed(
+    claims: &mut BTreeMap<String, Claim>,
+    closed_at: impl Fn(&str) -> Option<u64>,
+) -> bool {
+    let before = claims.len();
+    claims.retain(|id, claim| closed_at(id).is_none_or(|at| at < claim.at));
+    claims.len() != before
+}
+
+fn read_claims(place: &Place) -> BTreeMap<String, Claim> {
     let Ok(bytes) = host::read_file(&format!("{}/{CLAIMS}", place.main_tasks())) else {
         return BTreeMap::new();
     };
@@ -538,12 +590,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claims_on_closed_issues_are_dropped() {
+        let claim = |finished| Claim { thread: "t".into(), at: 1, finished };
+        let mut claims = BTreeMap::from([
+            ("T-open".to_owned(), claim(false)),
+            ("T-done".to_owned(), claim(true)),
+            ("T-gone".to_owned(), claim(false)),
+        ]);
+        assert!(drop_closed(&mut claims, |id| (id == "T-done").then_some(1)));
+        assert_eq!(claims.keys().collect::<Vec<_>>(), ["T-gone", "T-open"]);
+        assert!(!drop_closed(&mut claims, |_| None));
+        // Claimed after main's copy was closed: reopened on a branch.
+        assert!(!drop_closed(&mut claims, |id| (id == "T-open").then_some(0)));
+        assert!(claims.contains_key("T-open"));
+    }
+
+    #[test]
     fn hand_typed_blocker_ids_are_normalized() {
-        let v = Value::parse(r#"{"id": "T-aaaa", "title": "A", "blocked-by": ["t-BBBB", " T-cccc "]}"#).unwrap();
+        let v =
+            Value::parse(r#"{"id": "T-aaaa", "title": "A", "blocked-by": ["t-BBBB", " T-cccc "]}"#)
+                .unwrap();
         let issue = Issue::from_json(&v).unwrap();
         assert_eq!(issue.blocked_by, ["T-bbbb", "T-cccc"]);
         // Left out of the file when empty, so older files round-trip unchanged.
-        let plain = Issue::from_json(&Value::parse(r#"{"id": "T-dddd", "title": "D"}"#).unwrap()).unwrap();
+        let plain =
+            Issue::from_json(&Value::parse(r#"{"id": "T-dddd", "title": "D"}"#).unwrap()).unwrap();
         assert!(plain.blocked_by.is_empty());
         assert!(!plain.to_json().to_string().contains("blocked-by"));
     }
@@ -567,22 +638,32 @@ mod tests {
         let issue = Issue::from_json(&v).unwrap();
         assert_eq!(issue.size, 5);
         assert!(issue.to_json().to_string().contains(r#""size":"xl""#));
-        let plain = Issue::from_json(&Value::parse(r#"{"id": "T-bbbb", "title": "B"}"#).unwrap()).unwrap();
+        let plain =
+            Issue::from_json(&Value::parse(r#"{"id": "T-bbbb", "title": "B"}"#).unwrap()).unwrap();
         assert_eq!(plain.size, 0);
         assert!(!plain.to_json().to_string().contains("size"));
         // Unknown sizes read as none rather than failing the whole file.
-        let odd = Issue::from_json(&Value::parse(r#"{"id": "T-cccc", "size": "huge"}"#).unwrap()).unwrap();
+        let odd = Issue::from_json(&Value::parse(r#"{"id": "T-cccc", "size": "huge"}"#).unwrap())
+            .unwrap();
         assert_eq!(odd.size, 0);
     }
 
     fn issue(id: &str, priority: u8, size: u8, created: u64) -> Issue {
-        let v = Value::parse(&format!(r#"{{"id": "{id}", "priority": {priority}, "created": {created}}}"#)).unwrap();
+        let v = Value::parse(&format!(
+            r#"{{"id": "{id}", "priority": {priority}, "created": {created}}}"#
+        ))
+        .unwrap();
         Issue { size, ..Issue::from_json(&v).unwrap() }
     }
 
     #[test]
     fn sorts_put_unset_values_last() {
-        let issues = [issue("T-a", 0, 3, 1), issue("T-b", 2, 0, 2), issue("T-c", 1, 5, 3), issue("T-d", 2, 1, 4)];
+        let issues = [
+            issue("T-a", 0, 3, 1),
+            issue("T-b", 2, 0, 2),
+            issue("T-c", 1, 5, 3),
+            issue("T-d", 2, 1, 4),
+        ];
         let order = |sort: Sort| {
             let mut v: Vec<&Issue> = issues.iter().collect();
             v.sort_by(|a, b| sort.compare(a, b));

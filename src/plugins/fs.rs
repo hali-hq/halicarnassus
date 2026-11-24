@@ -23,6 +23,7 @@ use std::{
 use gpui::{App, AppContext as _};
 
 use super::{
+    config::UiConfig,
     registry,
     runtime::{Effect, HostState, t},
 };
@@ -69,6 +70,25 @@ pub fn read_file(host: &mut HostState, path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
+/// Up to `max_bytes` (capped at [`MAX_READ`]) of a file from byte `offset`:
+/// fewer at its end, none past it.
+pub fn read_file_range(
+    host: &mut HostState,
+    path: &str,
+    offset: u64,
+    max_bytes: u32,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    gate_read(host)?;
+    let path = absolute(path)?;
+    let fail = |err: std::io::Error| format!("{}: {err}", path.display());
+    let mut file = std::fs::File::open(&path).map_err(fail)?;
+    file.seek(SeekFrom::Start(offset)).map_err(fail)?;
+    let mut data = Vec::new();
+    file.take(u64::from(max_bytes).min(MAX_READ)).read_to_end(&mut data).map_err(fail)?;
+    Ok(data)
+}
+
 pub fn write_file(host: &mut HostState, path: &str, data: &[u8]) -> Result<(), String> {
     gate_write(host)?;
     let path = absolute(path)?;
@@ -82,7 +102,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("{}: no parent folder.", path.display()))?;
     std::fs::create_dir_all(dir).map_err(describe)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per write: two threads may write the same file at once (the
+    // compiled-plugin cache, see `compile_cache`).
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let written = std::fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(data)?;
         file.sync_all()
@@ -115,12 +139,10 @@ pub fn copy_file(host: &mut HostState, src: &str, dst: &str) -> Result<(), Strin
 pub fn remove_file(host: &mut HostState, path: &str) -> Result<(), String> {
     gate_write(host)?;
     let path = absolute(path)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let removed = if meta.is_dir() {
-        std::fs::remove_dir(&path)
-    } else {
-        std::fs::remove_file(&path)
-    };
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let removed =
+        if meta.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
     removed.map_err(|err| format!("{}: {err}", path.display()))
 }
 
@@ -156,7 +178,8 @@ pub fn watch(host: &mut HostState, path: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop every watch of `plugin` (its read access was declined).
+/// Stop every watch of `plugin`: its read access was declined, or no plugin
+/// has its id any more.
 pub fn unwatch_plugin(plugin: &str) {
     watches().lock().unwrap().retain(|(p, _), _| p != plugin);
 }
@@ -166,7 +189,19 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(WATCH_EVERY).await;
-            let paths: Vec<(String, PathBuf)> = watches().lock().unwrap().keys().cloned().collect();
+            // A disabled plugin gets no events, so its paths aren't walked.
+            // Its watches stay: enabling it again doesn't run its `init`
+            // again, and the first check after that reports what changed.
+            let disabled = cx.update(|cx| {
+                cx.try_global::<UiConfig>().map(|c| c.disabled.clone()).unwrap_or_default()
+            });
+            let paths: Vec<(String, PathBuf)> = watches()
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(plugin, _)| !disabled.contains(plugin))
+                .cloned()
+                .collect();
             if paths.is_empty() {
                 continue;
             }
@@ -240,8 +275,7 @@ fn walk(path: &Path, rel: &Path, hasher: &mut impl Hasher, seen: &mut usize) {
 }
 
 fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -262,7 +296,8 @@ mod tests {
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        let names: Vec<_> = std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> =
+            std::fs::read_dir(dir.join("a/b")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["c.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

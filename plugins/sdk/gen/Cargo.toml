@@ -2,6 +2,9 @@
 #   cargo run --manifest-path plugins/sdk/gen/Cargo.toml
 # The SDK checks the output in so plugin builds need no proc macros or build
 # scripts — and so no Mac linker (Xcode) at all.
+# Bumping wit-bindgen? Compare src/rt.rs (vendored from 0.63's `rt` module)
+# with the new version's, and recheck its SAFETY comments against how the new
+# generated code calls it.
 [package]
 name = "hal-sdk-gen"
 version = "0.1.0"

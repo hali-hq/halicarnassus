@@ -2,10 +2,46 @@
 //! (`hal ui`), click elements (`hal click`), type (`hal keys`), and set or focus
 //! inputs (`hal input`, `hal focus`). Everything goes through the same paths
 //! as real input, so plugins can't tell the difference.
+//!
+//! The app can, and it doesn't let `hal` do through its own UI what a thread
+//! may not do itself ([`synthetic`]):
+//!
+//! - The approval cards ("May this plugin run programs?") wait for the user.
+//!   While one is up, the commands that could answer it (`click`, `keys`,
+//!   `input`, `focus`, `mouse` but its scroll) refuse, and the card ignores
+//!   what `hal` sends, so `hal keys {cmd-enter}` doesn't answer it.
+//! - Built-in plugins lose what they may do for the user: driving threads
+//!   (sending messages, answering prompts, loosening a thread's mode) and the
+//!   calls only built-ins may make. Clicking the composer's mode menu with
+//!   `hal click` can't put a thread in full access, nor `hal input` and
+//!   `{enter}` send a message as the user. Nor can `hal keys` record a
+//!   shortcut in Settings (`keys::captured`), which it saves from a timer.
+//! - Nothing it sets off starts or writes to a process
+//!   (`processes::spawn`, `processes::write`, `processes::write_native`):
+//!   typed into a terminal, `touch x{enter}` would run a command the
+//!   thread's Bash rules may not allow. Keys, pastes, mouse reports and
+//!   scrolls a terminal would send its program are refused, and the command
+//!   fails with why ([`input`]). Agent providers still start and write to
+//!   their CLIs (interrupting a turn with `{escape}`).
+//! - Plugins refuse changes that would let a thread get around its rules
+//!   later with `host.refuse-hal-input` ([`refused`]): the terminal's shell
+//!   setting, which names the program new terminals start.
+//!
+//! What it doesn't cover:
+//!
+//! - Timers and tasks a `hal`-driven change starts run later, unmarked, as
+//!   the app's: e.g. the `/compact` idle-compact sends after `hal` moved its
+//!   slider. Marking them would mark self-rearming timers for good.
+//! - `hal call <plugin> <method>` isn't input: plugins' methods run with
+//!   their usual rights, built-ins' too (`hal call hal.import import …`
+//!   creates threads with "threads", but sends them nothing).
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
-use gpui::{AnyWindowHandle, App, Entity, Focusable as _, WindowHandle};
+use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Focusable as _, WindowHandle};
 
 use super::{
     inputs,
@@ -16,6 +52,94 @@ use super::{
 
 /// Labels and texts in `hal ui` are cut to this many characters.
 const LABEL_MAX: usize = 70;
+
+thread_local! {
+    /// Set while a `hal` input command runs ([`update`]).
+    static SYNTHETIC: Cell<bool> = const { Cell::new(false) };
+    /// The first refusal ([`refused`]) of what the `hal` input command
+    /// being handled set off, for [`input`] to answer with.
+    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Whether what's being handled now comes from `hal` input rather than the
+/// user's: the approval card doesn't answer it, and built-ins act with no
+/// more rights than any plugin (see `processes::grants`).
+pub fn synthetic() -> bool {
+    SYNTHETIC.get()
+}
+
+/// Why a built-in won't `doing` (as in "send messages to Claude threads")
+/// now: it's `hal` input, not the user, that asks.
+pub fn refusal(doing: &str) -> String {
+    format!(
+        "Input from `hal` can't make the app's own plugins {doing}: only the user can, in the window."
+    )
+}
+
+/// Note that `err` refused something `hal` input set off where the error
+/// can't reach `hal` (a keystroke's handler returns nothing), so [`input`]
+/// fails the command with it. Logged for `plugin`, once per command (a
+/// refused `hal keys` is a refusal per key). Returns `err`.
+pub fn refused(plugin: &str, err: String) -> String {
+    REFUSED.with_borrow_mut(|first| {
+        if first.is_none() {
+            plugin_log!(plugin, "[plugin {plugin}] {err}");
+            *first = Some(err.clone());
+        }
+    });
+    err
+}
+
+/// [`update`] for a command that answers `hal`: it fails if anything it
+/// set off was [`refused`], even where `f` itself got on fine (`hal keys`
+/// sends its keystrokes whether or not a terminal takes them).
+pub fn input(
+    cx: &AsyncApp,
+    f: impl FnOnce(&mut App) -> Result<String, String>,
+) -> Result<String, String> {
+    REFUSED.take();
+    let reply = update(cx, f);
+    match (REFUSED.take(), reply) {
+        (None, reply) => reply,
+        (Some(err), Ok(done) | Err(done)) => Err(format!("{done}\n{err}")),
+    }
+}
+
+/// Run one `hal` input command, `f`, in an app update of its own with
+/// [`synthetic`] set. GPUI runs what the input sets off before the update
+/// returns: the handlers it reaches, the events they emit, the work they
+/// defer and the plugin effects applied then. So all of that counts as
+/// `hal`'s, and nothing stays marked after. (Tasks and timers it starts run
+/// later, unmarked.)
+pub fn update<R>(cx: &AsyncApp, f: impl FnOnce(&mut App) -> R) -> R {
+    as_synthetic(|| cx.update(f))
+}
+
+/// Run `f` with [`synthetic`] set, as it was again afterwards.
+fn as_synthetic<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the flag back even if `f` unwinds.
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNTHETIC.set(self.0);
+        }
+    }
+    let _reset = Reset(SYNTHETIC.replace(true));
+    f()
+}
+
+/// Refuse input while an approval card is up: it covers the window, and
+/// only the user may answer it.
+fn no_approval_waiting(cx: &App) -> Result<(), String> {
+    let waiting = cx
+        .try_global::<crate::processes::grants::PendingApprovals>()
+        .is_some_and(|p| !p.0.is_empty());
+    if waiting {
+        Err("An approval card is waiting for the user to answer it. Input from `hal` waits until they have.".into())
+    } else {
+        Ok(())
+    }
+}
 
 fn root_window(cx: &App) -> Option<WindowHandle<Root>> {
     cx.windows().into_iter().find_map(|w| w.downcast::<Root>())
@@ -28,7 +152,7 @@ fn any_window(cx: &App) -> Option<AnyWindowHandle> {
 
 /// Every mounted plugin view, depth first: the layout, the panels in its
 /// slots (and theirs), then the modal.
-fn all_views(cx: &mut App) -> Vec<Entity<PluginView>> {
+pub(crate) fn all_views(cx: &App) -> Vec<Entity<PluginView>> {
     let Some(window) = root_window(cx) else {
         return Vec::new();
     };
@@ -77,9 +201,7 @@ fn targets(trees: &[Rc<Tree>], with_text: bool) -> Vec<Target> {
 fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     let Some(node) = nodes.get(ix) else { return };
     match &node.kind {
-        t::NodeKind::TextInput(spec) => out.push(Target::Input {
-            id: spec.id.clone(),
-        }),
+        t::NodeKind::TextInput(spec) => out.push(Target::Input { id: spec.id.clone() }),
         t::NodeKind::Text(spec) if with_text => out.push(Target::Text(spec.content.clone())),
         t::NodeKind::Markdown(md) if with_text => out.push(Target::Text(md.clone())),
         t::NodeKind::FileView(spec) => out.push(Target::FileView(spec.file)),
@@ -88,13 +210,12 @@ fn walk(nodes: &[t::Node], ix: usize, with_text: bool, out: &mut Vec<Target>) {
     for handler in &node.on {
         match handler.event {
             // `hal click` fires the action itself, so a ⌘-click is one more target.
-            t::EventKind::Click | t::EventKind::CmdClick => out.push(Target::Click {
-                action: handler.action.clone(),
-                label: label(nodes, ix),
-            }),
-            t::EventKind::ClickOutside => out.push(Target::Outside {
-                action: handler.action.clone(),
-            }),
+            t::EventKind::Click | t::EventKind::CmdClick => {
+                out.push(Target::Click { action: handler.action.clone(), label: label(nodes, ix) })
+            }
+            t::EventKind::ClickOutside => {
+                out.push(Target::Outside { action: handler.action.clone() })
+            }
             _ => {}
         }
     }
@@ -231,7 +352,9 @@ fn file_view_lines(
         return vec![format!("  file   {handle}  (not drawn yet)")];
     };
     let focused = match (window, crate::ui::file_view::focus_handle(plugin, handle, cx)) {
-        (Some(window), Some(focus)) => window.update(cx, |_, window, _| focus.is_focused(window)).unwrap_or(false),
+        (Some(window), Some(focus)) => {
+            window.update(cx, |_, window, _| focus.is_focused(window)).unwrap_or(false)
+        }
         _ => false,
     };
     let mut lines = vec![format!(
@@ -250,6 +373,7 @@ fn file_view_lines(
 /// `hal click <action> [plugin]`: an exact action, or else the one action
 /// containing it.
 pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     // Best match wins: the exact action, else actions it starts (up to a `:`),
     // else actions containing it.
     let mut exact: Vec<(Entity<PluginView>, String, String)> = Vec::new();
@@ -271,10 +395,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
             };
             if a == action {
                 exact.push((view.clone(), a, label));
-            } else if a
-                .strip_prefix(action)
-                .is_some_and(|rest| rest.starts_with(':'))
-            {
+            } else if a.strip_prefix(action).is_some_and(|rest| rest.starts_with(':')) {
                 prefix.push((view.clone(), a, label));
             } else if a.contains(action) {
                 partial.push((view.clone(), a, label));
@@ -283,10 +404,8 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
     }
     // The same action can appear more than once (e.g. a row and its button); one
     // fire is what a click does.
-    let candidates = [exact, prefix, partial]
-        .into_iter()
-        .find(|c| !c.is_empty())
-        .unwrap_or_default();
+    let candidates =
+        [exact, prefix, partial].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
     let mut distinct: Vec<&(Entity<PluginView>, String, String)> = Vec::new();
     for c in &candidates {
         if !distinct.iter().any(|d| d.0 == c.0 && d.1 == c.1) {
@@ -311,10 +430,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
                 .iter()
                 .map(|(v, a, label)| format!("  {a:<36} {label}  ({})", view_name(v.read(cx))))
                 .collect();
-            Err(format!(
-                "`{action}` matches several actions; pick one:\n{}",
-                list.join("\n")
-            ))
+            Err(format!("`{action}` matches several actions; pick one:\n{}", list.join("\n")))
         }
     }
 }
@@ -326,6 +442,7 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
     if keystrokes.is_empty() {
         return Err("No keys given.".into());
     }
+    no_approval_waiting(cx)?;
     let window = any_window(cx).ok_or("There's no window to type into.")?;
     let count = keystrokes.len();
     window
@@ -335,10 +452,7 @@ pub fn keys(spec: &str, cx: &mut App) -> Result<String, String> {
             }
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
-    Ok(format!(
-        "Sent {count} keystroke{}.",
-        if count == 1 { "" } else { "s" }
-    ))
+    Ok(format!("Sent {count} keystroke{}.", if count == 1 { "" } else { "s" }))
 }
 
 /// `hal modifiers <spec>`: hold modifier keys, as a real modifiers-changed
@@ -353,22 +467,30 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
             "shift" => modifiers.shift = true,
             "cmd" | "command" | "platform" => modifiers.platform = true,
             "fn" | "function" => modifiers.function = true,
-            other => return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn).")),
+            other => {
+                return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn)."));
+            }
         }
     }
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
-    let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
+    let event =
+        PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, ..Default::default() });
     window
         .update(cx, |_, window, cx| {
             window.dispatch_event(event, cx);
         })
         .map_err(|e| format!("The window is gone: {e}"))?;
-    Ok(if modifiers.modified() { format!("Holding {spec}.") } else { "Released the modifiers.".into() })
+    Ok(if modifiers.modified() {
+        format!("Holding {spec}.")
+    } else {
+        "Released the modifiers.".into()
+    })
 }
 
 /// `hal input <plugin> <input-id> <text>`: replace an input's text (the plugin
 /// gets `input-changed`, as if it had been typed).
 pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
     inputs::set_text(plugin, id, text, cx);
     Ok(format!("Set {plugin} input {id}."))
@@ -376,6 +498,7 @@ pub fn set_input(plugin: &str, id: &str, text: &str, cx: &mut App) -> Result<Str
 
 /// `hal focus <plugin> <input-id>`.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) -> Result<String, String> {
+    no_approval_waiting(cx)?;
     inputs::entity(plugin, id, cx).ok_or_else(|| no_input(plugin, id))?;
     inputs::focus(plugin, id, cx);
     Ok(format!("Focused {plugin} input {id}."))
@@ -394,8 +517,20 @@ fn no_input(plugin: &str, id: &str) -> String {
 /// hit testing, so it exercises what a real mouse does: focus, clicks that
 /// need the press and release on the same element, drags and drops. Keys
 /// `hal modifiers` holds are held for it too.
-pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, cx: &mut App) -> Result<String, String> {
-    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
+pub fn mouse(
+    kind: &str,
+    x: f32,
+    y: f32,
+    pressed: bool,
+    cmd: bool,
+    right: bool,
+    cx: &mut App,
+) -> Result<String, String> {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        px,
+    };
+    no_approval_waiting(cx)?;
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
     // What `hal modifiers` holds comes along, as with a real mouse.
@@ -410,7 +545,9 @@ pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, 
             click_count: 1,
             first_mouse: false,
         }),
-        "up" => PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }),
+        "up" => {
+            PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 })
+        }
         "move" => PlatformInput::MouseMove(MouseMoveEvent {
             position,
             pressed_button: pressed.then_some(MouseButton::Left),
@@ -426,6 +563,27 @@ pub fn mouse(kind: &str, x: f32, y: f32, pressed: bool, cmd: bool, right: bool, 
     Ok(format!("{kind} at {x},{y}"))
 }
 
+/// Send the window a real scroll at (`x`, `y`) in window points: `dy` points
+/// of a trackpad's precise scroll (positive moves the content down, so the
+/// view goes up, as when the fingers move down).
+pub fn scroll(x: f32, y: f32, dy: f32, cx: &mut App) -> Result<String, String> {
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+    let window = any_window(cx).ok_or("There's no window to send it to.")?;
+    let event = PlatformInput::Scroll(ScrollEvent {
+        position: point(px(x), px(y)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers: window.update(cx, |_, window, _| window.modifiers()).unwrap_or_default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .map_err(|e| format!("The window is gone: {e}"))?;
+    Ok(format!("scroll {dy} at {x},{y}"))
+}
+
 pub fn settle(cx: &mut App) {
     if let Some(window) = any_window(cx) {
         // A closed window just has nothing to draw.
@@ -435,5 +593,112 @@ pub fn settle(cx: &mut App) {
                 window.draw(cx).clear(cx);
             })
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AppContext as _;
+
+    use super::*;
+
+    #[test]
+    fn synthetic_only_while_dispatching() {
+        assert!(!synthetic());
+        let inside = as_synthetic(|| {
+            // A nested dispatch ending doesn't clear the outer one's flag.
+            as_synthetic(|| assert!(synthetic()));
+            synthetic()
+        });
+        assert!(inside);
+        assert!(!synthetic());
+    }
+
+    struct Emitter;
+    impl gpui::EventEmitter<()> for Emitter {}
+
+    /// What the input sets off runs inside the update, so it's `hal`'s: a
+    /// text input's submit event, a deferred plugin call, its effects.
+    #[test]
+    fn update_marks_what_the_input_defers_and_emits() {
+        let app = gpui::TestAppContext::single();
+        let deferred = Rc::new(Cell::new(None));
+        let emitted = Rc::new(Cell::new(None));
+        let emitter = app.update(|cx| {
+            let emitter = cx.new(|_| Emitter);
+            let emitted = emitted.clone();
+            cx.subscribe(&emitter, move |_, _: &(), _| emitted.set(Some(synthetic()))).detach();
+            emitter
+        });
+        update(&app.to_async(), |cx| {
+            let deferred = deferred.clone();
+            // Deferred from deferred work too, as `apply_effects` is.
+            cx.defer(move |cx| cx.defer(move |_| deferred.set(Some(synthetic()))));
+            emitter.update(cx, |_, cx| cx.emit(()));
+        });
+        assert_eq!(deferred.get(), Some(true));
+        assert_eq!(emitted.get(), Some(true));
+        assert!(!synthetic());
+
+        // The user's own input, after: nothing lingers.
+        app.update(|cx| {
+            let deferred = deferred.clone();
+            cx.defer(move |_| deferred.set(Some(synthetic())));
+            emitter.update(cx, |_, cx| cx.emit(()));
+        });
+        assert_eq!(deferred.get(), Some(false));
+        assert_eq!(emitted.get(), Some(false));
+    }
+
+    /// What a `hal` command sets off and gets refused fails the command,
+    /// once, and doesn't linger into the next.
+    #[test]
+    fn input_fails_with_what_it_set_off_and_had_refused() {
+        let app = gpui::TestAppContext::single();
+        let cx = app.to_async();
+        let reply = input(&cx, |cx| {
+            cx.defer(|_| {
+                refused("p", "first".into());
+                refused("p", "second".into());
+            });
+            Ok("Sent 2 keystrokes.".into())
+        });
+        assert_eq!(reply, Err("Sent 2 keystrokes.\nfirst".into()));
+        assert_eq!(input(&cx, |_| Ok("Clicked.".into())), Ok("Clicked.".into()));
+    }
+
+    /// `hal keys` into a terminal: the keystroke handler's write to its
+    /// process is refused before it reaches the process, and the command
+    /// says so. The user's own typing (not synthetic) goes on to the
+    /// registry, which here has no such process.
+    #[test]
+    fn terminal_writes_refused_while_driven() {
+        if std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1") {
+            return;
+        }
+        let app = gpui::TestAppContext::single();
+        let cx = app.to_async();
+        let mut written = None;
+        let reply = input(&cx, |cx| {
+            written = Some(crate::processes::write_native("p", "nope", b"touch x\r", cx));
+            Ok("Sent 8 keystrokes.".into())
+        });
+        let Some(Err(err)) = written else { panic!("the write went through: {written:?}") };
+        assert!(err.contains("doesn't reach terminals"), "{err}");
+        assert_eq!(reply, Err(format!("Sent 8 keystrokes.\n{err}")));
+        let own = app.update(|cx| crate::processes::write_native("p", "nope", b"ls\r", cx));
+        assert!(own.is_err_and(|e| e.contains("no process")));
+        // A terminal's answer to its program's query isn't input.
+        let answer = app.update(|cx| {
+            as_synthetic(|| crate::processes::answer_native("p", "nope", b"\x1b[1;1R", cx))
+        });
+        assert!(answer.is_err_and(|e| e.contains("no process")));
+    }
+
+    #[test]
+    fn synthetic_resets_after_a_panic() {
+        let caught = std::panic::catch_unwind(|| as_synthetic(|| panic!("dispatch failed")));
+        assert!(caught.is_err());
+        assert!(!synthetic());
     }
 }

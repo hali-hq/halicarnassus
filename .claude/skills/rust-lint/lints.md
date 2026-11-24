@@ -29,7 +29,7 @@ Every tier turns off `needless_pass_by_ref_mut` and `future_not_send`:
   - **Fine:** `let _ = tx.send(..)` where the receiver may already be gone, and cleanup on a
     best-effort path (removing a temp file, killing a process that may have exited).
   - **Not fine:** dropping the error from anything that persists user data or reports status.
-    Log it with the module's `eprintln!("[tag] …: {err}")`, or return it.
+    Log it with the module's `log!("[tag] …: {err}")` (or `plugin_log!`), or return it.
 - **`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`:** tests are
   exempt (through this skill's `clippy.toml`).
   - **Host:** a panic takes down the whole window and every running thread.

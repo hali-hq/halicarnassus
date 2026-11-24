@@ -64,20 +64,12 @@ pub fn checkout(dir: &Path) -> Option<Checkout> {
     let (branch, commit) = match head.strip_prefix("ref:") {
         Some(name) => {
             let name = name.trim();
-            (
-                Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()),
-                None,
-            )
+            (Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()), None)
         }
         None if !head.is_empty() => (None, Some(head.chars().take(7).collect())),
         None => (None, None),
     };
-    Some(Checkout {
-        root: root.to_path_buf(),
-        branch,
-        commit,
-        main,
-    })
+    Some(Checkout { root: root.to_path_buf(), branch, commit, main })
 }
 
 /// Where a new worktree called `name` of the repository with main checkout
@@ -171,7 +163,8 @@ fn branch_exists(main: &Path, name: &str) -> bool {
     git.join(&full).exists()
         || std::fs::read_to_string(git.join("packed-refs")).is_ok_and(|refs| {
             refs.lines().filter_map(|l| l.split_once(' ')).any(|(_, r)| {
-                r.strip_prefix(full.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                r.strip_prefix(full.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             })
         })
 }
@@ -207,15 +200,10 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("{} already exists.", path.display()));
     }
     let git = |args: &[&str]| git_in(main).args(args).output();
-    let exists = git(&[
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        &format!("refs/heads/{name}"),
-    ])
-    .map_err(|e| format!("Couldn't run git: {e}"))?
-    .status
-    .success();
+    let exists = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")])
+        .map_err(|e| format!("Couldn't run git: {e}"))?
+        .status
+        .success();
     let path_arg = path.to_string_lossy();
     let args: Vec<&str> = if exists {
         vec!["worktree", "add", &path_arg, name]
@@ -265,7 +253,7 @@ pub fn exclude_worktrees(main: &Path) {
     if let Some(dir) = exclude.parent()
         && let Err(err) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&exclude, text))
     {
-        eprintln!("[git] couldn't update {}: {err}", exclude.display());
+        log!("[git] couldn't update {}: {err}", exclude.display());
     }
 }
 
@@ -274,13 +262,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status()
-            .unwrap()
-            .success();
+        let ok = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success();
         assert!(ok, "git {args:?}");
     }
 
@@ -383,11 +365,17 @@ mod tests {
 
     #[test]
     fn names_from_messages() {
-        assert_eq!(name_from("Fix the sidebar's scroll jump, please"), "fix-the-sidebars-scroll-jump");
+        assert_eq!(
+            name_from("Fix the sidebar's scroll jump, please"),
+            "fix-the-sidebars-scroll-jump"
+        );
         assert_eq!(name_from("Let’s go"), "lets-go");
         assert_eq!(name_from("' ' '"), "thread");
         assert_eq!(name_from("  ✨ "), "thread");
-        assert_eq!(name_from("Supercalifragilisticexpialidocious-and-more words"), "supercalifragilisticexpialidocio");
+        assert_eq!(
+            name_from("Supercalifragilisticexpialidocious-and-more words"),
+            "supercalifragilisticexpialidocio"
+        );
         assert!(check_worktree_name(&name_from("a/b: c?")).is_ok());
         assert_eq!(
             name_from_title("Compact Thread Before Cache Expiry").as_deref(),
@@ -397,7 +385,10 @@ mod tests {
             name_from_title("Name new worktrees from the generated thread title").as_deref(),
             Some("name-new-worktrees-from-the-generated")
         );
-        assert_eq!(name_from_title("Fix T-llbb: don't wait").as_deref(), Some("fix-t-llbb-dont-wait"));
+        assert_eq!(
+            name_from_title("Fix T-llbb: don't wait").as_deref(),
+            Some("fix-t-llbb-dont-wait")
+        );
         assert_eq!(name_from_title("Тема"), None);
 
         let (_tmp, main) = repo();

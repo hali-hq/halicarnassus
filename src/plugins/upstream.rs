@@ -103,10 +103,14 @@ pub fn read_files(dir: &Path) -> Files {
             if skipped(&name) {
                 continue;
             }
+            // Symlinks are left out: followed, a loop would never end, and
+            // one to elsewhere would merge (and write) outside the plugin.
+            let Ok(kind) = entry.file_type() else { continue };
             let path = entry.path();
-            if path.is_dir() {
+            if kind.is_dir() {
                 walk(root, &path, out);
-            } else if let Ok(bytes) = std::fs::read(&path)
+            } else if kind.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 out.insert(rel.to_owned(), bytes);
@@ -148,7 +152,8 @@ fn remove_empty_dirs(dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() && !skipped(&name) {
+        // Not through symlinks (see `read_files`).
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !skipped(&name) {
             remove_empty_dirs(&path);
             let _ = std::fs::remove_dir(&path); // only succeeds when empty
         }
@@ -261,7 +266,7 @@ pub fn sync_sdk() -> anyhow::Result<()> {
     if read_files(&to) != files {
         std::fs::create_dir_all(&to)?;
         write_files(&to, &files)?;
-        eprintln!("[plugins] refreshed the plugin SDK in {}", to.display());
+        log!("[plugins] refreshed the plugin SDK in {}", to.display());
     }
     Ok(())
 }
@@ -277,11 +282,7 @@ pub struct Merged {
 /// that side; files both changed are merged line by line, with diff3-style
 /// conflict markers where the changes overlap.
 pub fn merge_trees(base: &Files, ours: &Files, theirs: &Files) -> Merged {
-    let paths: BTreeSet<&PathBuf> = base
-        .keys()
-        .chain(ours.keys())
-        .chain(theirs.keys())
-        .collect();
+    let paths: BTreeSet<&PathBuf> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
     let mut files = Files::new();
     let mut conflicts = Vec::new();
     for path in paths {
@@ -296,11 +297,7 @@ pub fn merge_trees(base: &Files, ours: &Files, theirs: &Files) -> Merged {
                 (Some(o), Some(t)) => {
                     let empty = Vec::new();
                     let b = b.unwrap_or(&empty);
-                    match (
-                        std::str::from_utf8(b),
-                        std::str::from_utf8(o),
-                        std::str::from_utf8(t),
-                    ) {
+                    match (std::str::from_utf8(b), std::str::from_utf8(o), std::str::from_utf8(t)) {
                         (Ok(b), Ok(o), Ok(t)) => match diffy::merge(b, o, t) {
                             Ok(merged) => Some(merged.into_bytes()),
                             Err(marked) => {
@@ -355,12 +352,7 @@ fn plan(key: &str, ours_dir: &Path, builtin_dir: &Path) -> Option<Plan> {
     let theirs = as_user_copy(theirs_raw.clone(), &sdk);
     let ours = read_files(ours_dir);
     let merged = merge_trees(&base, &ours, &theirs);
-    Some(Plan {
-        base,
-        ours,
-        theirs_raw,
-        merged,
-    })
+    Some(Plan { base, ours, theirs_raw, merged })
 }
 
 fn set_base(key: &str, files: &Files) -> std::io::Result<()> {
@@ -386,7 +378,7 @@ pub fn check(
         return match record_base(key, builtin_dir) {
             Ok(()) => Outcome::Adopted,
             Err(err) => {
-                eprintln!("[plugins] couldn't record the base of {key}: {err}");
+                plugin_log!(key, "[plugins] couldn't record the base of {key}: {err}");
                 Outcome::UpToDate
             }
         };
@@ -422,12 +414,7 @@ pub fn check(
                 if let Ok(lock) = std::fs::read(ours_dir.join("Cargo.lock")) {
                     let _ = std::fs::write(staging.join("Cargo.lock"), lock);
                 }
-                manager::run_cargo(
-                    toolchain,
-                    &staging.join("Cargo.toml"),
-                    &merge_target_dir(),
-                    &[],
-                )
+                manager::run_cargo(toolchain, &staging.join("Cargo.toml"), &merge_target_dir(), &[])
             });
         let _ = std::fs::remove_dir_all(&staging);
         if let Err(err) = built {
@@ -467,10 +454,7 @@ pub fn hand_off(key: &str, ours_dir: &Path, builtin_dir: &Path) -> anyhow::Resul
     write_files(&old, &plan.base)?;
     write_files(ours_dir, &plan.merged.files)?;
     set_base(key, &plan.theirs_raw)?;
-    Ok(Handoff {
-        conflicts: plan.merged.conflicts,
-        backup,
-    })
+    Ok(Handoff { conflicts: plan.merged.conflicts, backup })
 }
 
 /// Move the base recorded for `key` into the backups folder (it no longer
@@ -504,21 +488,14 @@ mod tests {
     use super::*;
 
     fn files(pairs: &[(&str, &str)]) -> Files {
-        pairs
-            .iter()
-            .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
-            .collect()
+        pairs.iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())).collect()
     }
 
     #[test]
     fn takes_whichever_side_changed() {
         let base = files(&[("a.rs", "1\n"), ("b.rs", "1\n"), ("gone.rs", "x\n")]);
-        let ours = files(&[
-            ("a.rs", "ours\n"),
-            ("b.rs", "1\n"),
-            ("gone.rs", "x\n"),
-            ("mine.rs", "m\n"),
-        ]);
+        let ours =
+            files(&[("a.rs", "ours\n"), ("b.rs", "1\n"), ("gone.rs", "x\n"), ("mine.rs", "m\n")]);
         let theirs = files(&[("a.rs", "1\n"), ("b.rs", "theirs\n"), ("new.rs", "n\n")]);
         let merged = merge_trees(&base, &ours, &theirs);
         assert!(merged.conflicts.is_empty());
@@ -540,10 +517,7 @@ mod tests {
         let theirs = files(&[("lib.rs", "a\nb\nc\nd\ne\nf\nG\n")]);
         let clean = merge_trees(&base, &ours, &theirs);
         assert!(clean.conflicts.is_empty());
-        assert_eq!(
-            clean.files[&PathBuf::from("lib.rs")],
-            b"A\nb\nc\nd\ne\nf\nG\n"
-        );
+        assert_eq!(clean.files[&PathBuf::from("lib.rs")], b"A\nb\nc\nd\ne\nf\nG\n");
 
         let theirs = files(&[("lib.rs", "Z\nb\nc\nd\ne\nf\ng\n")]);
         let conflicted = merge_trees(&base, &ours, &theirs);
@@ -588,5 +562,28 @@ mod tests {
         assert!(!dir.join("src/old").exists());
         assert!(dir.join("Cargo.lock").exists() && dir.join("target/out").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_and_write_files_leave_symlinks_alone() {
+        let dir = std::env::temp_dir().join(format!("hal-upstream-links-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "lib").unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        // A loop (src/loop → src) and links out of the plugin.
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("src/loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), dir.join("src/secret")).unwrap();
+        assert_eq!(read_files(&dir), files(&[("src/lib.rs", "lib")]));
+        write_files(&dir, &files(&[("src/lib.rs", "new")])).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(outside.join("secret")).unwrap(), "s");
+        assert!(dir.join("out").symlink_metadata().is_ok(), "links stay");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

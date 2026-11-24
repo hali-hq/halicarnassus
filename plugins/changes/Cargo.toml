@@ -1,6 +1,6 @@
 [package]
 name = "changes"
-description = "What a thread changed, with diffs, in the conversation's drawer"
+description = "What a thread or branch changed, with diffs: in the conversation's drawer, or in a pane of its own"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

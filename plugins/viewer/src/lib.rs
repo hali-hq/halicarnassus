@@ -80,33 +80,13 @@ const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
     ("bottom", "Viewer: Last line", &["cmd-down", "end"]),
     ("select-up", "Viewer: Select up a line", &["shift-up"]),
     ("select-down", "Viewer: Select down a line", &["shift-down"]),
-    (
-        "select-page-up",
-        "Viewer: Select a page up",
-        &["shift-pageup"],
-    ),
-    (
-        "select-page-down",
-        "Viewer: Select a page down",
-        &["shift-pagedown"],
-    ),
-    (
-        "select-top",
-        "Viewer: Select to the first line",
-        &["cmd-shift-up", "shift-home"],
-    ),
-    (
-        "select-bottom",
-        "Viewer: Select to the last line",
-        &["cmd-shift-down", "shift-end"],
-    ),
+    ("select-page-up", "Viewer: Select a page up", &["shift-pageup"]),
+    ("select-page-down", "Viewer: Select a page down", &["shift-pagedown"]),
+    ("select-top", "Viewer: Select to the first line", &["cmd-shift-up", "shift-home"]),
+    ("select-bottom", "Viewer: Select to the last line", &["cmd-shift-down", "shift-end"]),
     ("select-all", "Viewer: Select all lines", &["cmd-a"]),
     ("copy", "Viewer: Copy the selected lines", &["cmd-c"]),
-    (
-        "clear-selection",
-        "Viewer: Clear the selection",
-        &["escape"],
-    ),
+    ("clear-selection", "Viewer: Clear the selection", &["escape"]),
     ("scroll-left", "Viewer: Scroll left", &["left"]),
     ("scroll-right", "Viewer: Scroll right", &["right"]),
 ];
@@ -164,24 +144,14 @@ impl Plugin for Viewer {
             .command("language", "Viewer: Set the language…", None)
             .command("toggle-wrap", "Viewer: Toggle soft wrap", Some("alt-z"))
             .command("find-next", "Viewer: Next match", Some("cmd-g"))
-            .command(
-                "find-previous",
-                "Viewer: Previous match",
-                Some("cmd-shift-g"),
-            )
+            .command("find-previous", "Viewer: Previous match", Some("cmd-shift-g"))
             .command("mention", "Viewer: Mention the file in the composer", None)
             .command("copy-path", "Viewer: Copy the file's path", None)
-            .command(
-                "open-default",
-                "Viewer: Open the file with its default app",
-                None,
-            )
+            .command("open-default", "Viewer: Open the file with its default app", None)
             .capability("read-files");
         VIEW_KEYS
             .iter()
-            .fold(manifest, |m, (name, title, defaults)| {
-                m.key(name, title, defaults)
-            })
+            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
             .build()
     }
 
@@ -225,10 +195,7 @@ impl Plugin for Viewer {
             self.refreshing = true;
             host::set_timer(REFRESH_MS, REFRESH);
         }
-        if self
-            .lang_menu
-            .as_ref()
-            .is_some_and(|(v, _, _)| *v == view.id)
+        if self.lang_menu.as_ref().is_some_and(|(v, _, _)| *v == view.id)
             && std::mem::take(&mut self.lang_focus)
         {
             host::focus_input(&input_id(LANG, view.id));
@@ -247,9 +214,7 @@ impl Plugin for Viewer {
                 self.wrap,
             ))
             .when(goto, |d| d.child(goto_bar(view.id)))
-            .when(find, |d| {
-                d.child(find_bar(view.id, found.as_ref(), self.case_sensitive))
-            })
+            .when(find, |d| d.child(find_bar(view.id, found.as_ref(), self.case_sensitive)))
             .child(self.body(&path, handle, info.as_ref(), error.as_deref()))
     }
 
@@ -396,11 +361,8 @@ impl Viewer {
     /// The viewer a command acts on: the focused view if it's one of ours,
     /// else the only one of ours on screen.
     fn command_target(&self) -> Option<u64> {
-        let ours: Vec<u64> = host::views()
-            .into_iter()
-            .filter(|v| v.plugin == ID)
-            .map(|v| v.id)
-            .collect();
+        let ours: Vec<u64> =
+            host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         if let Some(id) = host::focused_view().filter(|id| ours.contains(id)) {
             return Some(id);
         }
@@ -427,30 +389,21 @@ impl Viewer {
         if let Some(path) = self.views.get(&id) {
             return Some(path.clone());
         }
-        let view = host::views()
-            .into_iter()
-            .find(|v| v.id == id && v.plugin == ID)?;
+        let view = host::views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
         let path = Ref::parse(&view.reference)?.id_of(Ref::FILE)?.to_owned();
         self.views.insert(id, path.clone());
         Some(path)
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {
-        self.views
-            .get(&view)
-            .and_then(|path| self.files.get(path))
-            .copied()
+        self.views.get(&view).and_then(|path| self.files.get(path)).copied()
     }
 
     /// Hand the file view's keys, as the user has them bound, to the host.
     fn send_keys(&mut self) {
         let mut keys = Vec::new();
         for (name, _, _) in VIEW_KEYS {
-            keys.extend(
-                host::keys_for(name)
-                    .into_iter()
-                    .map(|key| (key, name.to_owned())),
-            );
+            keys.extend(host::keys_for(name).into_iter().map(|key| (key, name.to_owned())));
         }
         // Before the first render `keys-for` has nothing: try again then.
         self.keys_sent = !keys.is_empty();
@@ -479,11 +432,7 @@ impl Viewer {
     fn language_menu(&mut self, id: u64) -> Option<El> {
         let (view, filter, at) = self.lang_menu.clone().filter(|(v, _, _)| *v == id)?;
         let entries = self.language_entries(&filter);
-        let mut list = div()
-            .id(format!("lang-list:{view}"))
-            .max_h(320.)
-            .scroll_y()
-            .flex_col();
+        let mut list = div().id(format!("lang-list:{view}")).max_h(320.).scroll_y().flex_col();
         for (ix, name) in entries.iter().enumerate() {
             list = list.child(
                 div()
@@ -499,13 +448,8 @@ impl Viewer {
             );
         }
         if entries.is_empty() {
-            list = list.child(
-                div()
-                    .px(8.)
-                    .py(4.)
-                    .text_color("text-faint")
-                    .child("No such language"),
-            );
+            list =
+                list.child(div().px(8.).py(4.).text_color("text-faint").child("No such language"));
         }
         Some(
             overlay(OverlayAnchor::BelowRight)
@@ -619,9 +563,7 @@ impl Viewer {
     fn jump_to_first_matches(&mut self) {
         let waiting: Vec<u64> = self.find_jump.iter().copied().collect();
         for id in waiting {
-            let found = self
-                .handle_of(id)
-                .and_then(|h| Some((h, host::file_find_state(h)?)));
+            let found = self.handle_of(id).and_then(|h| Some((h, host::file_find_state(h)?)));
             match found {
                 Some((handle, found)) if found.matches > 0 => {
                     host::file_find_next(handle, true);
@@ -707,22 +649,14 @@ impl Viewer {
                 Some(("Open with default app", "open-default")),
             ),
             (Some(info), None) => {
-                let view = div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(file_view(handle.unwrap_or_default()));
+                let view = div().flex_1().min_h_0().child(file_view(handle.unwrap_or_default()));
                 match &info.error {
                     Some(err) => div()
                         .flex_1()
                         .min_h_0()
                         .flex_col()
                         .child(
-                            div()
-                                .px(10.)
-                                .py(4.)
-                                .text_xs()
-                                .text_color("warning")
-                                .child(err.clone()),
+                            div().px(10.).py(4.).text_xs().text_color("warning").child(err.clone()),
                         )
                         .child(view),
                     None => view,
@@ -735,11 +669,7 @@ impl Viewer {
     /// more (another workspace's panes count: their views come back).
     fn close_unshown(&mut self) {
         let views = host::views();
-        let ours: BTreeSet<u64> = views
-            .iter()
-            .filter(|v| v.plugin == ID)
-            .map(|v| v.id)
-            .collect();
+        let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         self.goto_open.retain(|id| ours.contains(id));
         self.goto_focus.retain(|id| ours.contains(id));
@@ -784,8 +714,7 @@ impl Viewer {
                     title: name.to_owned(),
                     icon: Some("file".into()),
                     detail: Some(dir.to_owned()),
-                    busy: false,
-                    status: None,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -872,10 +801,7 @@ fn header(
         })
         .when(text_file, |d| {
             d.child(
-                icon_button("search")
-                    .size(20.)
-                    .tooltip("Find")
-                    .on_click(format!("find:{view}")),
+                icon_button("search").size(20.).tooltip("Find").on_click(format!("find:{view}")),
             )
             .child(
                 icon_button("list")
@@ -940,9 +866,7 @@ fn notice(message: &str, button_action: Option<(&str, &str)>) -> El {
         .px(16.)
         .text_color("text-faint")
         .child(sel_text(message.to_owned()).text_center())
-        .when_some(button_action, |d, (label, act)| {
-            d.child(button(label).on_click(act))
-        })
+        .when_some(button_action, |d, (label, act)| d.child(button(label).on_click(act)))
 }
 
 /// The Find bar, under the header: the query, how many lines match and
@@ -982,11 +906,11 @@ fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El
                 .bg("app-bg")
                 .border_1()
                 .border_color("border")
-                .child(
-                    text_input(input_id(FIND, view), "Find")
-                        .max_lines(1)
-                        .intercept(&["enter", "shift-enter", "escape"]),
-                ),
+                .child(text_input(input_id(FIND, view), "Find").max_lines(1).intercept(&[
+                    "enter",
+                    "shift-enter",
+                    "escape",
+                ])),
         )
         .child(
             div()
@@ -1001,14 +925,7 @@ fn find_bar(view: u64, found: Option<&FileFindInfo>, case_sensitive: bool) -> El
                 .on_click(format!("match-case:{view}"))
                 .child("Aa"),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color("text-faint")
-                .child(status),
-        )
+        .child(div().flex_1().min_w_0().truncate().text_color("text-faint").child(status))
         .child(
             icon_button("arrow-up")
                 .size(20.)
@@ -1074,11 +991,7 @@ fn format_bytes(n: u64) -> String {
         value /= 1000.;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{n} bytes")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    if unit == 0 { format!("{n} bytes") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 /// "12,345,678".
@@ -1126,9 +1039,6 @@ mod tests {
 
     #[test]
     fn encodes_file_urls() {
-        assert_eq!(
-            file_url("/Users/me/My Docs/ü.txt"),
-            "file:///Users/me/My%20Docs/%C3%BC.txt"
-        );
+        assert_eq!(file_url("/Users/me/My Docs/ü.txt"), "file:///Users/me/My%20Docs/%C3%BC.txt");
     }
 }

@@ -2,74 +2,132 @@
 //!
 //! Built-in plugins live in `plugins/` next to the app's source (or in the
 //! bundle's Resources). User plugins live in `<data dir>/plugins/`: crates the
-//! app builds itself, or prebuilt `.wasm` files. Any plugin with source is
-//! watched: save a file and the app rebuilds it and swaps it in, state intact.
+//! app builds itself, or prebuilt `.wasm` files.
+//!
+//! Changes to a plugin's source are published, not live: saving a file
+//! changes nothing that runs, so half-done edits neither load nor toast.
+//! Publishing builds the plugin and swaps the build in, state intact: `hal
+//! build <id>` (which hands compiler errors back to its caller), Load changes
+//! in the Plugins panel, or Reload. Launch builds whatever is on disk. A
+//! plugin whose live reload the user turned on (`UiConfig::live_reload`) is
+//! rebuilt as soon as its source changes, as every plugin used to be.
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
 use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
 
 use super::{
-    config,
     build_info,
+    config::{self, UiConfig},
     registry::{self, LoadedBuild, Origin, PluginEntry, PluginRegistry},
     runtime,
     toolchain::{self, Toolchain},
     upstream::{self, Outcome},
 };
-use crate::{app_state, store};
+use crate::{app_state, processes::grants::ProjectPlugins, store};
 
 const WASM_TARGET: &str = "wasm32-wasip2";
 const WATCH_EVERY: Duration = Duration::from_millis(700);
 
 // ---- Restarting in place (see `crate::handoff`) ------------------------------------
 
-/// `save_state` of each plugin from before a restart in place, by manifest id.
+/// Plugins' `save_state` from before a restart in place (see [`collect_states`]).
 /// Each is given to the plugin's first build that loads.
-static HANDED_OVER_STATE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-pub fn set_handed_over_state(states: std::collections::HashMap<String, String>) {
-    *HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = states;
+#[derive(Default)]
+pub struct HandedOverStates {
+    /// By plugin source ([`source_key`]), so a built-in and the user's copy
+    /// of it, which share a manifest id, each get their own back. `None`:
+    /// the build before this one handed them over by id only.
+    pub by_source: Option<HashMap<String, String>>,
+    /// By manifest id: the state of the plugin serving that id. Builds
+    /// before `by_source` hand over (and read) only this.
+    pub by_id: HashMap<String, String>,
 }
 
-/// Every running plugin's `save_state`, by manifest id.
-pub fn collect_states(cx: &mut App) -> std::collections::HashMap<String, String> {
-    let instances: Vec<_> = cx
-        .global::<PluginRegistry>()
+impl HandedOverStates {
+    /// What the plugin from `source` with manifest id `id` saved. `hidden`:
+    /// it's a built-in the user's copy of it hides, so by id the state is
+    /// the copy's, not its own.
+    fn take(&mut self, source: &str, id: &str, hidden: bool) -> Option<String> {
+        match &mut self.by_source {
+            Some(by_source) => by_source.remove(source),
+            None if hidden => None,
+            None => self.by_id.remove(id),
+        }
+    }
+}
+
+static HANDED_OVER_STATE: LazyLock<Mutex<HandedOverStates>> = LazyLock::new(Default::default);
+
+pub fn set_handed_over_state(states: HandedOverStates) {
+    *HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner) = states;
+}
+
+/// Names a plugin by where it comes from, for handing its state over
+/// (crate keys are unique per origin).
+fn source_key(origin: Origin, key: &str) -> String {
+    let origin = match origin {
+        Origin::Builtin => "builtin",
+        Origin::User => "user",
+        Origin::Project => "project",
+    };
+    format!("{origin}/{key}")
+}
+
+/// Every running plugin's `save_state`.
+pub fn collect_states(cx: &mut App) -> HandedOverStates {
+    let registry = cx.global::<PluginRegistry>();
+    let config = cx.global::<UiConfig>();
+    let instances: Vec<_> = registry
         .entries
         .iter()
-        .filter_map(|e| Some((e.manifest.as_ref()?.id.clone(), e.instance.clone()?)))
+        .filter_map(|e| {
+            let id = e.id()?.to_owned();
+            let serving = registry
+                .active(&id, config)
+                .is_some_and(|a| a.key == e.key && a.origin == e.origin);
+            Some((source_key(e.origin, &e.key), id, serving, e.instance.clone()?))
+        })
         .collect();
-    let mut states = std::collections::HashMap::new();
-    for (id, instance) in instances {
+    let mut by_source = HashMap::new();
+    let mut by_id = HashMap::new();
+    for (source, id, serving, instance) in instances {
         let Ok(mut instance) = instance.try_borrow_mut() else { continue };
         if instance.poisoned().is_some() {
             continue;
         }
         if let Ok(Some(state)) = instance.call(cx, |p, s| p.call_save_state(s)) {
-            states.insert(id, state);
+            // The one serving the id wins (a disabled plugin serves none).
+            if serving || !by_id.contains_key(&id) {
+                by_id.insert(id, state.clone());
+            }
+            by_source.insert(source, state);
         }
     }
-    states
+    HandedOverStates { by_source: Some(by_source), by_id }
 }
 
 // ---- Locations -------------------------------------------------------------------
 
 /// The source tree's `plugins/` dir when running from it: built-ins are then
-/// edited in place.
-fn dev_root() -> Option<PathBuf> {
-    // Testing hook: behave like the installed app (run the bundle with it).
-    if std::env::var_os("HAL_AS_INSTALLED").is_some() {
-        return None;
-    }
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
-    dir.join("Cargo.toml").exists().then_some(dir)
+/// edited in place. Decided once per run (a restart in place decides again).
+fn dev_root() -> Option<&'static Path> {
+    static DEV_ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        // Testing hook: behave like the installed app (run the bundle with it).
+        if std::env::var_os("HAL_AS_INSTALLED").is_some() {
+            return None;
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+        dir.join("Cargo.toml").exists().then_some(dir)
+    });
+    DEV_ROOT.as_deref()
 }
 
 /// Running from the source tree (built-ins are edited in place there).
@@ -79,7 +137,7 @@ pub fn running_from_source() -> bool {
 
 /// Where the built-in plugins are: the source tree, else the app bundle.
 pub fn builtin_root() -> Option<PathBuf> {
-    dev_root().or_else(|| {
+    dev_root().map(Path::to_path_buf).or_else(|| {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?.parent()?.join("Resources/plugins");
         dir.exists().then_some(dir)
@@ -104,10 +162,7 @@ fn cache_dir() -> PathBuf {
 }
 
 fn wasm_path(target: &Path, crate_name: &str) -> PathBuf {
-    target
-        .join(WASM_TARGET)
-        .join("release")
-        .join(format!("{}.wasm", crate_name.replace('-', "_")))
+    target.join(WASM_TARGET).join("release").join(format!("{}.wasm", crate_name.replace('-', "_")))
 }
 
 /// `name = "…"` from a Cargo.toml's [package] section.
@@ -185,7 +240,7 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
                 static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
                 let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !said.contains(&dir) {
-                    eprintln!(
+                    log!(
                         "[plugins] skipping {}: another plugin's crate is named {crate_name}; rename this one",
                         dir.display()
                     );
@@ -244,11 +299,12 @@ fn link_project_sdk(root: &Path) {
     }
     let _ = std::fs::remove_file(&link);
     if let Err(err) = std::os::unix::fs::symlink(&sdk, &link) {
-        eprintln!("[plugins] couldn't link {}: {err}", link.display());
+        log!("[plugins] couldn't link {}: {err}", link.display());
     }
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n");
+        let _ =
+            std::fs::write(&ignore, "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n");
     }
 }
 
@@ -260,31 +316,85 @@ fn project_folders(cx: &App) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut trusted = Vec::new();
     let mut unasked = Vec::new();
     for path in paths {
-        match crate::processes::grants::project_trust(&path.to_string_lossy(), cx) {
+        let folder = path.to_string_lossy();
+        match crate::processes::grants::project_trust(&folder, cx) {
             Some(true) => trusted.push(path),
             Some(false) => {}
+            // Being asked already: don't read its sources again every tick.
+            None if crate::processes::grants::is_project_pending(&folder, cx) => {}
             None => unasked.push(path),
         }
     }
     (trusted, unasked)
 }
 
-/// Ask about untrusted projects that have plugins (off the main thread:
-/// it looks at each project's folder).
+/// Ask about untrusted projects that have plugins, listing what each plugin
+/// will ask for (off the main thread: it reads each project's folder).
 async fn ask_about_projects(unasked: Vec<PathBuf>, cx: &mut AsyncApp) {
     if unasked.is_empty() {
         return;
     }
-    let with_plugins: Vec<PathBuf> = cx
+    let with_plugins: Vec<(PathBuf, ProjectPlugins)> = cx
         .background_spawn(async move {
-            unasked.into_iter().filter(|root| !project_plugin_dirs(root).is_empty()).collect()
+            unasked
+                .into_iter()
+                .filter_map(|root| {
+                    let plugins: ProjectPlugins = project_plugin_dirs(&root)
+                        .iter()
+                        .filter_map(|dir| {
+                            Some((crate_name(&dir.join("Cargo.toml"))?, declared_capabilities(dir)))
+                        })
+                        .collect();
+                    (!plugins.is_empty()).then_some((root, plugins))
+                })
+                .collect()
         })
         .await;
     cx.update(|cx| {
-        for root in with_plugins {
-            crate::processes::grants::request_project_trust(&root.to_string_lossy(), cx);
+        for (root, plugins) in with_plugins {
+            crate::processes::grants::request_project_trust(&root.to_string_lossy(), plugins, cx);
         }
     });
+}
+
+/// The capabilities a plugin's source asks for, read from the
+/// `.capability("…")` calls in `<dir>/src` before it's built (building runs
+/// its code). Only those the user is asked about ([`grants::ASKED`]), in that
+/// order. A guess, so the trust card can list them: one named any other way
+/// (a constant, say) is asked about when the plugin first uses it.
+///
+/// [`grants::ASKED`]: crate::processes::grants::ASKED
+pub fn declared_capabilities(dir: &Path) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::<String>::new();
+    let mut stack = vec![dir.join("src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        // Not following links: a repository may hold a loop.
+        for entry in read.flatten() {
+            let (path, kind) = (entry.path(), entry.file_type());
+            if kind.as_ref().is_ok_and(std::fs::FileType::is_dir) {
+                stack.push(path);
+            } else if kind.as_ref().is_ok_and(std::fs::FileType::is_file)
+                && path.extension().is_some_and(|e| e == "rs")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                found.extend(capability_literals(&text).map(str::to_owned));
+            }
+        }
+    }
+    crate::processes::grants::ASKED
+        .iter()
+        .filter(|c| found.contains(**c))
+        .map(|c| (*c).to_owned())
+        .collect()
+}
+
+/// The string literals passed to `.capability(…)` in `source`.
+fn capability_literals(source: &str) -> impl Iterator<Item = &str> {
+    source.split(".capability(").skip(1).filter_map(|rest| {
+        let (literal, _) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+        Some(literal)
+    })
 }
 
 fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
@@ -348,10 +458,13 @@ async fn probe_sources(cx: &mut AsyncApp) {
             cx.global::<PluginRegistry>()
                 .entries
                 .iter()
+                // A bundled built-in's source is the app's, and never changes.
+                .filter(|e| !e.bundled())
                 .filter_map(|e| Some((e.key.clone(), e.origin, e.source_dir.clone()?)))
                 .collect()
         });
-        let jobs: Vec<(Origin, PathBuf)> = targets.iter().map(|(_, origin, dir)| (*origin, dir.clone())).collect();
+        let jobs: Vec<(Origin, PathBuf)> =
+            targets.iter().map(|(_, origin, dir)| (*origin, dir.clone())).collect();
         let (back, infos) = cx
             .background_spawn(async move {
                 let sources: Vec<build_info::Source> = jobs
@@ -367,7 +480,8 @@ async fn probe_sources(cx: &mut AsyncApp) {
             let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
                 let mut changed = false;
                 for ((key, origin, _), info) in targets.iter().zip(infos) {
-                    if let Some(entry) = registry.entries.iter_mut().find(|e| e.key == *key && e.origin == *origin)
+                    if let Some(entry) =
+                        registry.entries.iter_mut().find(|e| e.key == *key && e.origin == *origin)
                         && entry.source_info.as_ref() != Some(&info)
                     {
                         entry.source_info = Some(info);
@@ -421,7 +535,9 @@ pub fn run_cargo(
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("target may not be installed") || stderr.contains("can't find crate for `core`") {
+    if stderr.contains("target may not be installed")
+        || stderr.contains("can't find crate for `core`")
+    {
         return Err(format!(
             "This Rust has no {WASM_TARGET} target. Install Halicarnassus's own toolchain from \
              the Plugins panel, or run: rustup target add {WASM_TARGET}"
@@ -460,16 +576,16 @@ fn summarize_errors(stderr: &str) -> String {
                 || l.starts_with("Adding"))
         })
         .collect();
-    let start = lines
-        .iter()
-        .position(|l| l.starts_with("error"))
-        .unwrap_or(0);
+    let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(0);
     lines[start..].iter().take(80).cloned().collect::<Vec<_>>().join("\n")
 }
 
+/// A build job's crate and where it's from, and how building it went.
+type BuildResult = (String, Origin, Result<(), String>);
+
 /// Build jobs; returns each crate's result. Built-ins go in one cargo run
 /// (falling back to one per crate to pin failures on the right plugin).
-fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<(), String>)> {
+fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
     let mut results = Vec::new();
     let builtins: Vec<&BuildJob> = jobs.iter().filter(|j| j.origin == Origin::Builtin).collect();
     if let (false, Some(root)) = (builtins.is_empty(), builtin_root()) {
@@ -477,27 +593,28 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<(String, Result<()
         let target = root.join("target");
         let packages: Vec<String> = builtins.iter().map(|j| j.key.clone()).collect();
         match run_cargo(toolchain, &manifest, &target, &packages) {
-            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Ok(())))),
-            Err(err) if packages.len() == 1 => results.push((packages[0].clone(), Err(err))),
+            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Origin::Builtin, Ok(())))),
+            Err(err) if packages.len() == 1 => {
+                results.push((packages[0].clone(), Origin::Builtin, Err(err)));
+            }
             Err(_) => {
                 for package in packages {
-                    let result = run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&package));
-                    results.push((package, result));
+                    let result =
+                        run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&package));
+                    results.push((package, Origin::Builtin, result));
                 }
             }
         }
     }
     for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
         let target = match job.origin {
-            Origin::Project => job
-                .dir
-                .ancestors()
-                .nth(3)
-                .map_or_else(user_target_dir, project_target_dir),
+            Origin::Project => {
+                job.dir.ancestors().nth(3).map_or_else(user_target_dir, project_target_dir)
+            }
             _ => user_target_dir(),
         };
         let result = run_cargo(toolchain, &job.dir.join("Cargo.toml"), &target, &[]);
-        results.push((job.key.clone(), result));
+        results.push((job.key.clone(), job.origin, result));
     }
     results
 }
@@ -516,6 +633,7 @@ pub fn start(cx: &mut App) {
     prepare_user_plugins();
     let (projects, unasked) = project_folders(cx);
     let entries = discover(&projects);
+    let projects_seen = projects;
     if entries.is_empty() {
         cx.update_global::<PluginRegistry, _>(|r, _| {
             r.fatal = Some("No plugins were found (looked in the app's plugins folder and your plugin folder).".into());
@@ -535,32 +653,73 @@ pub fn start(cx: &mut App) {
                 .map(|e| (e.key.clone(), e.origin))
                 .collect()
         });
-        rebuild_stale(cx, None).await;
+        rebuild_stale(cx, Which::All).await;
         for (key, origin) in keys {
             load(&key, origin, cx).await;
         }
         cx.update(|cx| {
+            release_held_effects(cx);
             cx.update_global::<PluginRegistry, _>(|r, _| r.ready = true);
             crate::processes::grants::drop_legacy(cx);
             registry::plugins_changed(cx);
         });
+        // Every plugin has claimed its build's cache entry by now.
+        cx.background_spawn(async {
+            let (files, bytes) = super::compile_cache::prune(&cache_dir());
+            if files > 0 {
+                log!("[plugins] pruned {files} unused compiled builds ({} MB)", bytes >> 20);
+            }
+        })
+        .detach();
         check_updates(cx).await;
-        watch(cx).await;
+        watch(projects_seen, cx).await;
     })
     .detach();
 }
 
-/// Build every plugin whose sources are newer than its last build (or only
-/// `only`, if given). Marks them building meanwhile.
-async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec<(String, Origin)> {
+/// Which plugins [`rebuild_stale`] looks at.
+enum Which {
+    /// Every plugin: at launch, and Reload all.
+    All,
+    /// Those whose live reload is on: the watcher.
+    Live,
+    /// One plugin, being published.
+    One(String, Origin),
+}
+
+/// Whether saving `entry`'s source reloads it ([`UiConfig::live_reload`]).
+/// A customized copy that hasn't loaded yet goes by its built-in's id.
+fn live(entry: &PluginEntry, registry: &PluginRegistry, config: &UiConfig) -> bool {
+    entry
+        .id()
+        .or_else(|| registry.builtin_of(entry).and_then(PluginEntry::id))
+        .is_some_and(|id| config.live_reload.contains(id))
+}
+
+/// Build the plugins `which` names whose sources are newer than their last
+/// build. Marks them building meanwhile.
+async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)> {
     let candidates: Vec<(String, Origin, PathBuf, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
-        cx.global::<PluginRegistry>()
+        let registry = cx.global::<PluginRegistry>();
+        let config = cx.global::<UiConfig>();
+        registry
             .entries
             .iter()
-            .filter(|e| !e.building)
-            .filter(|e| only.as_ref().is_none_or(|(k, o)| *k == e.key && *o == e.origin))
+            // A bundled built-in ships built; building would write into the app.
+            .filter(|e| !e.building && !e.bundled())
+            .filter(|e| match &which {
+                Which::All => true,
+                Which::Live => live(e, registry, config),
+                Which::One(key, origin) => *key == e.key && *origin == e.origin,
+            })
             .filter_map(|e| {
-                Some((e.key.clone(), e.origin, e.source_dir.clone()?, e.wasm_path.clone(), e.built_mtime))
+                Some((
+                    e.key.clone(),
+                    e.origin,
+                    e.source_dir.clone()?,
+                    e.wasm_path.clone(),
+                    e.built_mtime,
+                ))
             })
             .collect()
     });
@@ -616,9 +775,18 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
             stale
                 .into_iter()
                 .filter(|(job, _)| {
-                    match registry.entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin) {
+                    match registry
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.key == job.key && e.origin == job.origin)
+                    {
                         Some(entry) if !entry.building => {
                             entry.building = true;
+                            // Not for `hal build`: what this build says is
+                            // the user's to see, even if it said it before.
+                            if entry.quiet_builds == 0 {
+                                entry.quiet_error = None;
+                            }
                             true
                         }
                         _ => false,
@@ -634,27 +802,29 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
     }
     let jobs: Vec<BuildJob> = stale
         .iter()
-        .map(|(j, _)| BuildJob {
-            key: j.key.clone(),
-            origin: j.origin,
-            dir: j.dir.clone(),
-        })
+        .map(|(j, _)| BuildJob { key: j.key.clone(), origin: j.origin, dir: j.dir.clone() })
         .collect();
     let names: Vec<&str> = jobs.iter().map(|j| j.key.as_str()).collect();
-    eprintln!("[plugins] building {}", names.join(", "));
+    log!("[plugins] building {}", names.join(", "));
     let started = std::time::Instant::now();
     let results = cx.background_spawn(async move { build_all(&toolchain, &jobs) }).await;
-    for (key, result) in &results {
+    for (key, _, result) in &results {
         match result {
-            Ok(()) => eprintln!("[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32()),
-            Err(_) => eprintln!("[plugins] {key} failed to build"),
+            Ok(()) => {
+                plugin_log!(key, "[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32())
+            }
+            Err(err) => plugin_log!(key, "[plugins] {key} failed to build:\n{err}"),
         }
     }
     let mut built = Vec::new();
     cx.update(|cx| {
         cx.update_global::<PluginRegistry, _>(|registry, _| {
             for (job, newest) in &stale {
-                let result = results.iter().find(|(k, _)| *k == job.key).map(|(_, r)| r.clone());
+                // A built-in and the user's copy of it share a key.
+                let result = results
+                    .iter()
+                    .find(|(k, o, _)| *k == job.key && *o == job.origin)
+                    .map(|(.., r)| r.clone());
                 let Some(entry) = registry
                     .entries
                     .iter_mut()
@@ -667,10 +837,14 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
                 match result {
                     Some(Ok(())) => {
                         entry.error = None;
+                        entry.last_build_failed = false;
                         entry.fresh_mtime = mtime(&entry.wasm_path);
                         built.push((job.key.clone(), job.origin));
                     }
-                    Some(Err(err)) => entry.error = Some(format!("Build failed:\n{err}")),
+                    Some(Err(err)) => {
+                        entry.error = Some(format!("Build failed:\n{err}"));
+                        entry.last_build_failed = true;
+                    }
                     None => {}
                 }
             }
@@ -679,7 +853,6 @@ async fn rebuild_stale(cx: &mut AsyncApp, only: Option<(String, Origin)>) -> Vec
     });
     built
 }
-
 
 /// Compile (off the main thread) and swap in the current build of a plugin,
 /// carrying its state over from the running instance.
@@ -696,7 +869,8 @@ async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
     let key_owned = key.to_owned();
     cx.update(|cx| {
         cx.update_global::<PluginRegistry, _>(|r, _| {
-            if let Some(e) = r.entries.iter_mut().find(|e| e.key == key_owned && e.origin == origin) {
+            if let Some(e) = r.entries.iter_mut().find(|e| e.key == key_owned && e.origin == origin)
+            {
                 e.loaded_mtime = Some(wasm_mtime);
             }
         })
@@ -747,15 +921,29 @@ fn swap_in(
         }
         old.call(cx, |p, s| p.call_save_state(s)).ok().flatten()
     });
+    // The new build reads the running one's storage from disk below. If
+    // that save fails too, it starts from the running one's copy instead
+    // (id, storage), so its own saves don't drop what's unsaved.
+    let unsaved_kv = old.as_ref().and_then(|old| {
+        let mut old = old.try_borrow_mut().ok()?;
+        let state = old.state();
+        state.save_kv(true);
+        state.kv_dirty.then(|| (state.plugin_id.clone(), state.kv.clone()))
+    });
     let rt = match runtime::runtime() {
         Ok(rt) => rt,
         Err(err) => return set_error(key, origin, Some(format!("{err:#}")), cx),
     };
     let (mut instance, manifest) = match rt.instantiate(component, Default::default(), cx) {
         Ok(pair) => pair,
-        Err(err) => return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx),
+        Err(err) => {
+            return set_error(key, origin, Some(format!("Couldn't start the plugin: {err:#}")), cx);
+        }
     };
     // Before it gets anything kept under its id (storage, grants, saved state).
+    if let Err(error) = check_id(&manifest.id) {
+        return set_error(key, origin, Some(error), cx);
+    }
     if let Some(holder) = cx.global::<PluginRegistry>().id_holder(&manifest.id, origin, key) {
         let error = format!(
             "Another plugin already uses the id {}: {}. Give this one an id of its own in its \
@@ -765,48 +953,134 @@ fn swap_in(
         );
         return set_error(key, origin, Some(error), cx);
     }
-    instance.state().kv = config::load_kv(&manifest.id);
+    let carried_kv = match unsaved_kv {
+        Some((id, kv)) if id == manifest.id => {
+            instance.state().kv_dirty = true;
+            Some(kv)
+        }
+        _ => None,
+    };
+    let carries_kv = carried_kv.is_some();
+    instance.state().kv = carried_kv.unwrap_or_else(|| config::load_kv(&manifest.id));
     instance.state().source = Some((origin, key.to_owned()));
+    // Lines about the crate (its build) belong to the plugin.
+    crate::log::alias(key, &manifest.id);
     // Grants kept by id in older `ui.json`s, before `init` may need them.
     crate::processes::grants::adopt_legacy(&manifest.id, origin, key, cx);
+    // A built-in the user's copy of it hides (they share the id): `Some(true)`
+    // once the copy has loaded, `Some(false)` while it hasn't (at launch it
+    // loads after the built-in, and it may not load at all).
+    let copy_loaded = cx.global::<PluginRegistry>().copy_loaded(key, origin);
     if old.is_none() {
         // First load after a restart in place: what the plugin saved before it.
-        previous = HANDED_OVER_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&manifest.id);
+        previous = HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner).take(
+            &source_key(origin, key),
+            &manifest.id,
+            copy_loaded.is_some(),
+        );
     }
     if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }
-    let effects = std::mem::take(&mut instance.state().effects);
+    // It runs as its plugin from here on: what `kv-set` changes is saved. An
+    // instance turned away above is dropped with its storage unsaved.
+    instance.state().kv_adopted = true;
+    // Its unsaved storage is this one's to save now; the old build, dropped
+    // below, would only save an older copy over it.
+    if carries_kv && let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {
+        old.state().kv_dirty = false;
+    }
+    let mut effects = std::mem::take(&mut instance.state().effects);
     let plugin_id = manifest.id.clone();
+    // What a hidden built-in's `init` asks for would act for its copy, as
+    // effects go by id. Dropped once the copy runs; at launch, held until
+    // every plugin has loaded (see `release_held_effects`).
+    let mut held = Vec::new();
+    match copy_loaded {
+        Some(true) => effects.clear(),
+        Some(false) if !cx.global::<PluginRegistry>().ready => held = std::mem::take(&mut effects),
+        _ => {}
+    }
     cx.update_global::<PluginRegistry, _>(|registry, _| {
-        if let Some(entry) = registry
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key && e.origin == origin)
+        if let Some(entry) =
+            registry.entries.iter_mut().find(|e| e.key == key && e.origin == origin)
         {
             entry.instance = Some(Rc::new(RefCell::new(instance)));
             entry.manifest = Some(manifest);
             entry.loaded = Some(build);
             entry.generation += 1;
-            entry.error = None;
+            // Unless this is the previous build, loaded because building newer
+            // source failed (at launch, say): that error still stands.
+            if !entry.last_build_failed {
+                entry.error = None;
+            }
             // The new build sets its own (in `init`, applied below).
             entry.runtime_theme.clear();
             entry.view_keys.clear();
             entry.scoped_commands.clear();
+            entry.command_states.clear();
             entry.list_drops.clear();
+            entry.divider_clicks.clear();
+            entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();
+            entry.held_effects = held;
         }
     });
-    eprintln!("[plugins] loaded {plugin_id} ({key})");
-    // The new build sets its own (in `init`, applied below).
-    super::hint::forget(&plugin_id, cx);
-    super::notifications::forget(&plugin_id, cx);
+    plugin_log!(plugin_id, "[plugins] loaded {plugin_id} ({key})");
+    // The new build sets its own (in `init`, applied below). A hidden
+    // built-in's would be its copy's.
+    if copy_loaded != Some(true) {
+        super::hint::forget(&plugin_id, cx);
+        super::notifications::forget(&plugin_id, cx);
+    }
     if !effects.is_empty() {
         registry::apply_effects(&plugin_id, effects, cx);
     }
     if cx.global::<PluginRegistry>().ready {
         registry::plugins_changed(cx);
+    }
+}
+
+/// Whether a manifest id can name a plugin: commands are "<id>/<name>", and
+/// its views' key context is `plugin == <id>`, which GPUI can't parse (and
+/// panics binding) when the id is empty.
+fn check_id(id: &str) -> Result<(), String> {
+    let fix = "Give it one in its manifest (`manifest(\"<id>\", …)` in its lib.rs), like \
+               `user.notes`.";
+    if id.is_empty() {
+        Err(format!("The plugin has no id. {fix}"))
+    } else if id.contains('/') || id.chars().any(char::is_whitespace) {
+        Err(format!("The plugin's id “{id}” can't have slashes or spaces in it. {fix}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// At launch, once every plugin has loaded: what built-ins' `init`s asked for
+/// while the user's copies of them were loading goes ahead unless the copy
+/// loaded and hides the built-in. A copy that didn't load, or that loaded
+/// with an id of its own (so isn't a copy after all), leaves the built-in
+/// serving its id.
+fn release_held_effects(cx: &mut App) {
+    let released = cx.update_global::<PluginRegistry, _>(|registry, _| {
+        let serving: Vec<bool> =
+            registry.entries.iter().map(|e| !registry.hidden_by_copy(&e.key, e.origin)).collect();
+        registry
+            .entries
+            .iter_mut()
+            .zip(serving)
+            .filter_map(|(e, serving)| {
+                let effects = std::mem::take(&mut e.held_effects);
+                if !serving || effects.is_empty() {
+                    return None;
+                }
+                Some((e.id()?.to_owned(), effects))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, effects) in released {
+        registry::apply_effects(&id, effects, cx);
     }
 }
 
@@ -825,19 +1099,27 @@ fn describe_entry(entry: &PluginEntry) -> String {
 
 fn set_error(key: &str, origin: Origin, error: Option<String>, cx: &mut App) {
     cx.update_global::<PluginRegistry, _>(|registry, _| {
-        if let Some(entry) = registry
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key && e.origin == origin)
+        if let Some(entry) =
+            registry.entries.iter_mut().find(|e| e.key == key && e.origin == origin)
         {
+            if let Some(error) = error.as_ref().filter(|e| entry.error.as_ref() != Some(*e)) {
+                plugin_log!(entry.id().unwrap_or(key), "[plugins] {key} didn't load: {error}");
+            }
             entry.error = error;
         }
     });
     registry::bump_epoch(cx);
 }
 
-/// Poll sources; rebuild and reload whatever changed.
-async fn watch(cx: &mut AsyncApp) {
+/// Keep up with the plugin folders: drop plugins whose files are gone, list
+/// new ones, rebuild and reload those with live reload on, and load builds
+/// of prebuilt plugins that were replaced. Edits to other plugins wait to be
+/// published.
+///
+/// `projects_seen`: the trusted projects whose plugins are listed already.
+/// Plugins of a project trusted (or opened) after that load: the user just
+/// asked for them. New plugin folders elsewhere wait to be published.
+async fn watch(mut projects_seen: Vec<PathBuf>, cx: &mut AsyncApp) {
     // Plugins found gone last tick: removed once they're still gone, so a
     // file being saved or checked out doesn't count.
     let mut missing: Vec<(String, Origin)> = Vec::new();
@@ -858,6 +1140,9 @@ async fn watch(cx: &mut AsyncApp) {
         });
         let (projects, unasked) = cx.update(|cx| project_folders(cx));
         ask_about_projects(unasked, cx).await;
+        let newly_trusted: Vec<PathBuf> =
+            projects.iter().filter(|p| !projects_seen.contains(p)).cloned().collect();
+        projects_seen.clone_from(&projects);
         let fresh: Vec<Found> = cx
             .background_spawn(async move {
                 find_plugins(&projects)
@@ -866,20 +1151,40 @@ async fn watch(cx: &mut AsyncApp) {
                     .collect()
             })
             .await;
-        let mut to_load: Vec<(String, Origin)> =
-            fresh.iter().map(|(key, origin, ..)| (key.clone(), *origin)).collect();
+        let to_build: Vec<(String, Origin)> = fresh
+            .iter()
+            .filter(|(_, origin, dir, _)| {
+                *origin == Origin::Project
+                    && dir
+                        .as_deref()
+                        .and_then(|d| d.ancestors().nth(3))
+                        .is_some_and(|root| newly_trusted.iter().any(|p| p == root))
+            })
+            .map(|(key, origin, ..)| (key.clone(), *origin))
+            .collect();
+        // A prebuilt `.wasm` dropped in has nothing to publish: it loads.
+        let mut to_load: Vec<(String, Origin)> = fresh
+            .iter()
+            .filter(|(_, _, dir, _)| dir.is_none())
+            .map(|(key, origin, ..)| (key.clone(), *origin))
+            .collect();
         if !fresh.is_empty() {
             cx.update(|cx| {
                 cx.update_global::<PluginRegistry, _>(|r, _| {
                     r.entries.extend(
-                        fresh
-                            .into_iter()
-                            .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm)),
+                        fresh.into_iter().map(|(key, origin, dir, wasm)| {
+                            PluginEntry::new(key, origin, dir, wasm)
+                        }),
                     )
                 })
             });
         }
-        to_load.extend(rebuild_stale(cx, None).await);
+        for (key, origin) in to_build {
+            rebuild_stale(cx, Which::One(key.clone(), origin)).await;
+            // Loaded even when nothing was built: an earlier run built it.
+            to_load.push((key, origin));
+        }
+        to_load.extend(rebuild_stale(cx, Which::Live).await);
         to_load.extend(changed_on_disk(cx).await);
         to_load.sort();
         to_load.dedup();
@@ -889,14 +1194,21 @@ async fn watch(cx: &mut AsyncApp) {
     }
 }
 
-/// Plugins whose `.wasm` changed since we loaded it: built by something else
-/// (another window, a terminal) or replaced by hand.
+/// Plugins whose `.wasm` changed since we loaded it, among those it's safe
+/// to load unasked: prebuilt ones (replaced by hand) and those with live
+/// reload on (built by another window or a terminal). The `.wasm` of any
+/// other plugin with source changes whenever something builds it (`cargo
+/// build`, `scripts/bundle.sh`) from whatever edits are on disk, so it
+/// waits to be published like the edits themselves.
 async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
     let candidates: Vec<(String, Origin, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
-        cx.global::<PluginRegistry>()
+        let registry = cx.global::<PluginRegistry>();
+        let config = cx.global::<UiConfig>();
+        registry
             .entries
             .iter()
             .filter(|e| !e.building && e.loaded_mtime.is_some())
+            .filter(|e| e.source_dir.is_none() || live(e, registry, config))
             .map(|e| (e.key.clone(), e.origin, e.wasm_path.clone(), e.loaded_mtime))
             .collect()
     });
@@ -906,7 +1218,8 @@ async fn changed_on_disk(cx: &mut AsyncApp) -> Vec<(String, Origin)> {
             .filter(|(_, _, wasm, loaded)| {
                 // Settled for a moment, so we don't read a half-written file.
                 mtime(wasm).is_some_and(|m| {
-                    Some(m) != *loaded && m.elapsed().is_ok_and(|age| age > Duration::from_millis(400))
+                    Some(m) != *loaded
+                        && m.elapsed().is_ok_and(|age| age > Duration::from_millis(400))
                 })
             })
             .map(|(key, origin, ..)| (key, origin))
@@ -959,14 +1272,15 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
             r.updates.remove(key);
         }
         // A customized copy's built-in goes on under the same id.
-        let shared = plugin_id
-            .as_deref()
-            .is_some_and(|id| r.entries.iter().any(|e| e.id() == Some(id)));
+        let shared =
+            plugin_id.as_deref().is_some_and(|id| r.entries.iter().any(|e| e.id() == Some(id)));
         (plugin_id, shared)
     });
     if let Some(id) = &plugin_id {
         if !shared {
             super::screen::forget_plugin(id, cx);
+            // Watches go by id: a built-in going on under it keeps them.
+            super::fs::unwatch_plugin(id);
             crate::textfiles::close_plugin(id);
             #[cfg(target_os = "macos")]
             crate::ui::webview::close_plugin(id);
@@ -976,7 +1290,7 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
-    eprintln!("[plugins] removed {key}: its files are gone");
+    plugin_log!(key, "[plugins] removed {key}: its files are gone");
 }
 
 // ---- Commands from the UI --------------------------------------------------------------
@@ -984,18 +1298,14 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
 /// The entry the plugin `id` names (a manifest id or a crate name; see
 /// `PluginRegistry::named`).
 fn target_of(id: &str, cx: &App) -> Option<(String, Origin)> {
-    cx.global::<PluginRegistry>()
-        .named(id)
-        .map(|e| (e.key.clone(), e.origin))
+    cx.global::<PluginRegistry>().named(id).map(|e| (e.key.clone(), e.origin))
 }
 
 /// The customized built-in `id` names: its crate key, the user's copy's
 /// folder and the built-in's.
 fn customized(id: &str, cx: &App) -> Result<(String, PathBuf, PathBuf), String> {
     let registry = cx.global::<PluginRegistry>();
-    let entry = registry
-        .named(id)
-        .ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let entry = registry.named(id).ok_or_else(|| format!("There's no plugin called {id}."))?;
     let pair = match entry.origin {
         Origin::User => registry.builtin_of(entry).map(|builtin| (entry, builtin)),
         Origin::Builtin => registry.copy_of(entry).map(|copy| (copy, entry)),
@@ -1020,12 +1330,15 @@ pub fn reload_entry(key: &str, origin: Origin, cx: &mut App) {
     reload(key.to_owned(), origin, cx);
 }
 
+/// Publish one plugin for the user (Load changes, Reload): what goes wrong
+/// is toasted, even if `hal build` was told about it already.
 fn reload(key: String, origin: Origin, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        rebuild_stale(cx, Some((key.clone(), origin))).await;
-        load(&key, origin, cx).await;
-    })
-    .detach();
+    cx.update_global::<PluginRegistry, _>(|r, _| {
+        if let Some(entry) = r.entries.iter_mut().find(|e| e.key == key && e.origin == origin) {
+            entry.quiet_error = None;
+        }
+    });
+    cx.spawn(async move |cx| publish(&key, origin, true, cx).await).detach();
 }
 
 pub fn reload_all(cx: &mut App) {
@@ -1038,7 +1351,7 @@ pub fn reload_all(cx: &mut App) {
                 .map(|e| (e.key.clone(), e.origin))
                 .collect()
         });
-        rebuild_stale(cx, None).await;
+        rebuild_stale(cx, Which::All).await;
         for (key, origin) in keys {
             load(&key, origin, cx).await;
         }
@@ -1047,52 +1360,105 @@ pub fn reload_all(cx: &mut App) {
 }
 
 /// Build the plugin `id` now if its source changed, load the result, and say
-/// how it went: `Err` carries the compiler (or load, or crash) error.
+/// how it went: `Err` carries the compiler (or load, or crash) error. This
+/// publishes it for `hal build`: the error goes back to the caller (the
+/// editor, usually Claude), so it isn't toasted at the user.
 pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
     let target = cx.update(|cx| target_of(id, cx));
     let Some((key, origin)) = target else {
         return Err(format!("There's no plugin called {id}."));
     };
-    let state = |cx: &mut AsyncApp| {
+    let bundled = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .any(|e| e.key == key && e.origin == origin && e.bundled())
+    });
+    if bundled {
+        return Err(format!(
+            "{id} ships built with the app, which doesn't rebuild its own plugins. To change it, \
+             `hal customize {id}` makes your own copy of it to edit and build."
+        ));
+    }
+    let set_quiet = |quiet: bool, cx: &mut AsyncApp| {
         cx.update(|cx| {
-            cx.global::<PluginRegistry>()
-                .entries
-                .iter()
-                .find(|e| e.key == key && e.origin == origin)
-                .map(|e| {
-                    let crash = e
-                        .instance
-                        .as_ref()
-                        .and_then(|i| i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned)));
-                    (e.building, crash.or_else(|| e.error.clone()), e.running())
-                })
-        })
+            cx.update_global::<PluginRegistry, _>(|r, _| {
+                if let Some(entry) =
+                    r.entries.iter_mut().find(|e| e.key == key && e.origin == origin)
+                {
+                    if quiet {
+                        entry.quiet_builds += 1;
+                    } else {
+                        entry.quiet_builds = entry.quiet_builds.saturating_sub(1);
+                        entry.quiet_error.clone_from(&entry.error);
+                    }
+                }
+            });
+            registry::bump_epoch(cx);
+        });
     };
-    // Let a build the watcher already started finish, build if still needed,
-    // and wait again in case another pass claimed that build.
-    while state(cx).is_some_and(|(building, ..)| building) {
-        cx.background_executor().timer(Duration::from_millis(150)).await;
-    }
-    let built = !rebuild_stale(cx, Some((key.clone(), origin))).await.is_empty();
-    while state(cx).is_some_and(|(building, ..)| building) {
-        cx.background_executor().timer(Duration::from_millis(150)).await;
-    }
-    // Load unless the running instance already comes from the current build.
-    let current = cx.update(|cx| {
+    set_quiet(true, cx);
+    publish(&key, origin, false, cx).await;
+    set_quiet(false, cx);
+    let state = cx.update(|cx| {
         cx.global::<PluginRegistry>()
             .entries
             .iter()
             .find(|e| e.key == key && e.origin == origin)
-            .is_some_and(|e| e.running() && e.loaded_mtime.is_some() && e.loaded_mtime == mtime(&e.wasm_path))
+            .map(|e| {
+                let crash = e.instance.as_ref().and_then(|i| {
+                    i.try_borrow().ok().and_then(|i| i.poisoned().map(str::to_owned))
+                });
+                (crash.or_else(|| e.error.clone()), e.running())
+            })
     });
-    if built || !current {
-        load(&key, origin, cx).await;
-    }
-    match state(cx) {
-        Some((_, Some(error), _)) => Err(error),
-        Some((_, None, true)) => Ok(()),
-        Some((_, None, false)) => Err(format!("{id} isn't running.")),
+    match state {
+        Some((Some(error), _)) => Err(error),
+        Some((None, true)) => Ok(()),
+        Some((None, false)) => Err(format!("{id} isn't running.")),
         None => Err(format!("{id} is gone.")),
+    }
+}
+
+/// Build one plugin if its source changed, and load the result: publishing
+/// it. Loads when there's a new build or what runs isn't the build on disk
+/// (or crashed); with `reload_current`, also reloads a running build that's
+/// current, unless a failed build is what it has to show (reloading would
+/// hide that error and change nothing).
+async fn publish(key: &str, origin: Origin, reload_current: bool, cx: &mut AsyncApp) {
+    let building = |cx: &mut AsyncApp| {
+        cx.update(|cx| {
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .any(|e| e.key == key && e.origin == origin && e.building)
+        })
+    };
+    // Let a build already under way finish, build if still needed, and wait
+    // again in case another pass claimed that build.
+    while building(cx) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    let built = !rebuild_stale(cx, Which::One(key.to_owned(), origin)).await.is_empty();
+    while building(cx) {
+        cx.background_executor().timer(Duration::from_millis(150)).await;
+    }
+    // Whether the running instance comes from the build on disk, and
+    // whether a failed build is the error to keep showing.
+    let (current, failed) = cx.update(|cx| {
+        cx.global::<PluginRegistry>()
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .map_or((false, false), |e| {
+                let current = e.running()
+                    && e.loaded_mtime.is_some()
+                    && e.loaded_mtime == mtime(&e.wasm_path);
+                (current, e.last_build_failed)
+            })
+    });
+    if built || !current || (reload_current && !failed) {
+        load(key, origin, cx).await;
     }
 }
 
@@ -1102,9 +1468,7 @@ pub async fn rebuild_now(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
 /// Returns (plugin id, display name, folder).
 pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, PathBuf), String> {
     let registry = cx.global::<PluginRegistry>();
-    let entry = registry
-        .named(id)
-        .ok_or_else(|| format!("There's no plugin called {id}."))?;
+    let entry = registry.named(id).ok_or_else(|| format!("There's no plugin called {id}."))?;
     let manifest = entry
         .manifest
         .as_ref()
@@ -1125,10 +1489,7 @@ pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, Pat
     }
     // A plugin of the user's with the built-in's crate name but another id
     // is a plugin of its own: don't take its folder for the copy.
-    if let Some(other) = registry
-        .entries
-        .iter()
-        .find(|e| e.origin == Origin::User && e.key == key)
+    if let Some(other) = registry.entries.iter().find(|e| e.origin == Origin::User && e.key == key)
     {
         let place = other.source_dir.as_ref().unwrap_or(&other.wasm_path);
         return Err(format!(
@@ -1137,7 +1498,8 @@ pub fn source_for_editing(id: &str, cx: &mut App) -> Result<(String, String, Pat
             place.display()
         ));
     }
-    let dir = eject(&key, &builtin).map_err(|e| format!("Couldn't copy {plugin_id} to your plugin folder: {e:#}"))?;
+    let dir = eject(&key, &builtin)
+        .map_err(|e| format!("Couldn't copy {plugin_id} to your plugin folder: {e:#}"))?;
     let wasm = wasm_path(&user_target_dir(), &key);
     cx.update_global::<PluginRegistry, _>(|r, _| {
         r.entries.push(PluginEntry::new(key.clone(), Origin::User, Some(dir.clone()), wasm));
@@ -1155,7 +1517,7 @@ pub fn customize(id: &str, cx: &mut App) {
                 s.open_plugin_thread(&plugin_id, dir, format!("Customize {name}"), None, cx)
             });
         }
-        Err(err) => eprintln!("[plugins] {err}"),
+        Err(err) => log!("[plugins] {err}"),
     }
 }
 
@@ -1167,10 +1529,12 @@ fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
         anyhow::bail!("{} is already there", dest.display());
     }
     if !dest.exists() {
-        let sdk = upstream::user_sdk_dir().ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
+        let sdk = upstream::user_sdk_dir()
+            .ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
         let mut files = upstream::read_files(source);
         if let Some(manifest) = files.get_mut(Path::new("Cargo.toml")) {
-            *manifest = upstream::standalone_manifest(&String::from_utf8_lossy(manifest), &sdk).into_bytes();
+            *manifest = upstream::standalone_manifest(&String::from_utf8_lossy(manifest), &sdk)
+                .into_bytes();
         }
         std::fs::create_dir_all(&dest)?;
         upstream::write_files(&dest, &files)?;
@@ -1183,7 +1547,7 @@ fn eject(key: &str, source: &Path) -> anyhow::Result<PathBuf> {
 /// point every user plugin at it (the app may have moved since).
 fn prepare_user_plugins() {
     if let Err(err) = upstream::sync_sdk() {
-        eprintln!("[plugins] couldn't refresh the plugin SDK: {err:#}");
+        log!("[plugins] couldn't refresh the plugin SDK: {err:#}");
     }
     let Some(sdk) = upstream::user_sdk_dir() else { return };
     for dir in sorted_dirs(&user_dir()) {
@@ -1192,9 +1556,9 @@ fn prepare_user_plugins() {
             continue;
         }
         match upstream::repoint_sdk(&manifest, &sdk) {
-            Ok(true) => eprintln!("[plugins] pointed {} at {}", dir.display(), sdk.display()),
+            Ok(true) => log!("[plugins] pointed {} at {}", dir.display(), sdk.display()),
             Ok(false) => {}
-            Err(err) => eprintln!("[plugins] couldn't update {}: {err}", manifest.display()),
+            Err(err) => log!("[plugins] couldn't update {}: {err}", manifest.display()),
         }
     }
 }
@@ -1231,23 +1595,33 @@ async fn check_updates(cx: &mut AsyncApp) {
         })
         .await;
     cx.update(|cx| {
-        cx.update_global::<PluginRegistry, _>(|registry, _| {
+        let applied = cx.update_global::<PluginRegistry, _>(|registry, _| {
+            let mut applied = Vec::new();
             for (key, outcome) in outcomes {
                 match outcome {
                     Outcome::Pending(update) => {
-                        eprintln!("[plugins] an update to {key} needs merging by hand");
+                        plugin_log!(key, "[plugins] an update to {key} needs merging by hand");
                         registry.updates.insert(key, update);
                     }
                     other => {
-                        if other == Outcome::Applied {
-                            eprintln!("[plugins] merged the new built-in {key} into your copy");
-                        }
                         registry.updates.remove(&key);
+                        if other == Outcome::Applied {
+                            plugin_log!(
+                                key,
+                                "[plugins] merged the new built-in {key} into your copy"
+                            );
+                            applied.push(key);
+                        }
                     }
                 }
             }
+            applied
         });
         registry::bump_epoch(cx);
+        // A clean merge was checked to build: publish it.
+        for key in applied {
+            reload(key, Origin::User, cx);
+        }
     });
 }
 
@@ -1282,12 +1656,12 @@ async fn set_aside_stale_bases(cx: &mut AsyncApp) {
     cx.background_spawn(async move {
         for key in keys {
             match upstream::set_base_aside(&key) {
-                Ok(Some(dest)) => eprintln!(
+                Ok(Some(dest)) => log!(
                     "[plugins] your {key} isn't a copy of the built-in {key} (another id): moved its merge base to {}",
                     dest.display()
                 ),
                 Ok(None) => {}
-                Err(err) => eprintln!("[plugins] couldn't move the merge base of {key} aside: {err}"),
+                Err(err) => plugin_log!(key, "[plugins] couldn't move the merge base of {key} aside: {err}"),
             }
         }
     })
@@ -1351,9 +1725,10 @@ pub fn merge_update(id: &str, cx: &mut App) -> Result<PathBuf, String> {
 /// let the built-in run again. Returns the backup.
 pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     let (key, ours, _) = customized(id, cx)?;
-    let backup = upstream::retire(&key, &ours).map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
-    let plugin_ids: Vec<String> = cx.update_global::<PluginRegistry, _>(|r, _| {
-        let ids = r
+    let backup = upstream::retire(&key, &ours)
+        .map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
+    let plugin_ids: Vec<(String, bool)> = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let ids: Vec<String> = r
             .entries
             .iter()
             .filter(|e| e.key == key && e.origin == Origin::User)
@@ -1361,16 +1736,27 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
             .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
         r.updates.remove(&key);
-        ids
+        // Whether the built-in goes on under the same id.
+        ids.into_iter()
+            .map(|id| {
+                let shared = r.entries.iter().any(|e| e.id() == Some(id.as_str()));
+                (id, shared)
+            })
+            .collect()
     });
-    // The copy's processes and session state go with it.
-    for plugin_id in plugin_ids {
+    // The copy's processes and session state go with it, and its file
+    // watches unless the built-in has its id (watches go by id; the
+    // built-in may have set the same ones).
+    for (plugin_id, shared) in plugin_ids {
         crate::processes::kill_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);
+        if !shared {
+            super::fs::unwatch_plugin(&plugin_id);
+        }
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
-    eprintln!("[plugins] back to the built-in {key}; your copy is in {}", backup.display());
+    plugin_log!(key, "[plugins] back to the built-in {key}; your copy is in {}", backup.display());
     Ok(backup)
 }
 
@@ -1379,7 +1765,12 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
 /// Scaffold a new plugin in the user's plugin folder and start building it.
 /// With `show`, its panel opens in a pane (showing a placeholder until the
 /// first build loads). Returns its id and folder.
-pub fn create_files(name: &str, idea: &str, show: bool, cx: &mut App) -> Result<(String, PathBuf), String> {
+pub fn create_files(
+    name: &str,
+    idea: &str,
+    show: bool,
+    cx: &mut App,
+) -> Result<(String, PathBuf), String> {
     let name = if name.trim().is_empty() { "My plugin" } else { name.trim() };
     let slug = {
         let s: String = name
@@ -1398,7 +1789,8 @@ pub fn create_files(name: &str, idea: &str, show: bool, cx: &mut App) -> Result<
     }
     let crate_name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let id = format!("user.{crate_name}");
-    scaffold(&dir, &crate_name, &id, name, idea).map_err(|e| format!("Couldn't create the plugin: {e:#}"))?;
+    scaffold(&dir, &crate_name, &id, name, idea)
+        .map_err(|e| format!("Couldn't create the plugin: {e:#}"))?;
     let wasm = wasm_path(&user_target_dir(), &crate_name);
     cx.update_global::<PluginRegistry, _>(|r, _| {
         r.entries.push(PluginEntry::new(crate_name.clone(), Origin::User, Some(dir.clone()), wasm));
@@ -1415,7 +1807,7 @@ pub fn create(name: &str, idea: &str, cx: &mut App) {
     let (id, dir) = match create_files(name, idea, true, cx) {
         Ok(created) => created,
         Err(err) => {
-            eprintln!("[plugins] {err}");
+            log!("[plugins] {err}");
             return;
         }
     };
@@ -1429,7 +1821,8 @@ pub fn create(name: &str, idea: &str, cx: &mut App) {
 }
 
 fn scaffold(dir: &Path, crate_name: &str, id: &str, name: &str, idea: &str) -> anyhow::Result<()> {
-    let sdk = upstream::user_sdk_dir().ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
+    let sdk = upstream::user_sdk_dir()
+        .ok_or_else(|| anyhow::anyhow!("the plugin SDK isn't available"))?;
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::write(
         dir.join("Cargo.toml"),
@@ -1463,7 +1856,9 @@ panic = "abort"
         format!(
             r#"//! {name}
 //!
-{doc}
+{doc}//!
+//! Saving doesn't change the running app: publish edits with `hal build {id}`.
+
 use hal_sdk::*;
 
 #[derive(Default)]
@@ -1502,8 +1897,10 @@ export_plugin!(Plugin_);
 pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
     format!(
         "This thread works on the Halicarnassus plugin `{plugin_id}`, whose source is this folder \
-         ({dir}). It is running in the app window the user is looking at, and saved changes \
-         hot-reload into it. Before changing anything, load the `{skill}` skill and follow it.",
+         ({dir}). It is running in the app window the user is looking at. Saving doesn't change \
+         what runs: when a round of edits is done, publish it with `hal build {plugin_id}`, which \
+         loads it into the window or prints the compiler errors for you to fix. Before changing \
+         anything, load the `{skill}` skill and follow it.",
         dir = dir.display(),
         skill = super::skill::SKILL,
     )
@@ -1512,6 +1909,65 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handed_over_state_goes_to_its_own_plugin() {
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let builtin = source_key(Origin::Builtin, "sidebar");
+        let copy = source_key(Origin::User, "sidebar");
+        assert_ne!(builtin, copy);
+
+        // This build's handoff: by source, so the hidden built-in (which loads
+        // first) doesn't take its copy's state.
+        let mut states = HandedOverStates {
+            by_source: Some(map(&[("builtin/sidebar", "hidden"), ("user/sidebar", "mine")])),
+            by_id: map(&[("hal.sidebar", "mine")]),
+        };
+        assert_eq!(states.take(&builtin, "hal.sidebar", true).as_deref(), Some("hidden"));
+        assert_eq!(states.take(&copy, "hal.sidebar", false).as_deref(), Some("mine"));
+        assert_eq!(states.take(&copy, "hal.sidebar", false), None, "given once");
+
+        // An older build's: by id only, and it's the copy's.
+        let mut states =
+            HandedOverStates { by_source: None, by_id: map(&[("hal.sidebar", "mine")]) };
+        assert_eq!(states.take(&builtin, "hal.sidebar", true), None);
+        assert_eq!(states.take(&copy, "hal.sidebar", false).as_deref(), Some("mine"));
+        let mut states = HandedOverStates { by_source: None, by_id: map(&[("hal.files", "x")]) };
+        assert_eq!(states.take("builtin/files", "hal.files", false).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn reads_capabilities_from_a_plugins_source() {
+        let source = r#"
+            Manifest::builder("x")
+                .capability("write-files")
+                .capability( "read-files")
+                .capability(MINE)
+                .capability("importer");
+            let _ = host::capability("process");
+        "#;
+        assert_eq!(
+            capability_literals(source).collect::<Vec<_>>(),
+            ["write-files", "read-files", "importer"],
+            "literals only; `host::capability` asks, it doesn't declare"
+        );
+
+        let dir = std::env::temp_dir().join(format!("hal-test-caps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/view")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), source).unwrap();
+        std::fs::write(dir.join("src/view/mod.rs"), r#".capability("threads")"#).unwrap();
+        std::fs::write(dir.join("src/notes.txt"), r#".capability("process")"#).unwrap();
+        // A loop doesn't hang it.
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("src/view/again")).unwrap();
+        assert_eq!(
+            declared_capabilities(&dir),
+            ["read-files", "write-files", "threads"],
+            "only what the user is asked about, in the card's order, from .rs files"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_crate_name_from_package_section() {
@@ -1524,7 +1980,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crate_name(&manifest).as_deref(), Some("cost-tracker"));
-        assert!(wasm_path(Path::new("/t"), "cost-tracker").ends_with("wasm32-wasip2/release/cost_tracker.wasm"));
+        assert!(
+            wasm_path(Path::new("/t"), "cost-tracker")
+                .ends_with("wasm32-wasip2/release/cost_tracker.wasm")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1534,5 +1993,15 @@ mod tests {
         let summary = summarize_errors(stderr);
         assert!(summary.starts_with("error[E0425]"));
         assert!(!summary.contains("Compiling"));
+    }
+
+    #[test]
+    fn manifest_ids_must_be_usable() {
+        for ok in ["hal.sidebar", "user.notes", "halicarnassus.tasks", "x"] {
+            assert!(check_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "a/b", "user notes", "user.notes\n"] {
+            assert!(check_id(bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -66,10 +66,11 @@ static ENDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default)
 /// Commands on their way to plugins (see [`init`]).
 static OUTBOX: OnceLock<UnboundedSender<Delivery>> = OnceLock::new();
 
+/// Commands queued in [`OUTBOX`] and not yet delivered (see [`commands_pending`]).
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
 fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Route {
@@ -117,24 +118,18 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(delivery) = rx.next().await {
             cx.update(|cx| deliver(delivery, cx));
+            PENDING.fetch_sub(1, Ordering::AcqRel);
         }
     })
     .detach();
 }
 
 fn deliver(delivery: Delivery, cx: &mut App) {
-    let Delivery {
-        plugin,
-        session,
-        caller,
-        method,
-        args,
-        what,
-    } = delivery;
+    let Delivery { plugin, session, caller, method, args, what } = delivery;
     let result =
         registry::call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller)).and_then(|r| r);
     let Err(error) = result else { return };
-    eprintln!("[agent] {plugin} failed {what} for session {session}: {error}");
+    plugin_log!(plugin, "[agent] {plugin} failed {what} for session {session}: {error}");
     if method == "agent.stop" {
         return;
     }
@@ -142,10 +137,7 @@ fn deliver(delivery: Delivery, cx: &mut App) {
     let Some(route) = routes.get_mut(&session) else {
         return;
     };
-    route.deliver(AgentEvent::CommandFailed {
-        command: what,
-        error,
-    });
+    route.deliver(AgentEvent::CommandFailed { command: what, error });
     if method == "agent.start" {
         // No agent, so nothing will end it: say it ended.
         route.deliver(AgentEvent::Exited { code: None });
@@ -153,11 +145,19 @@ fn deliver(delivery: Delivery, cx: &mut App) {
 }
 
 fn queue(delivery: Delivery) -> anyhow::Result<()> {
-    OUTBOX
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?
-        .unbounded_send(delivery)
-        .map_err(|err| anyhow::anyhow!("provider plugins have stopped: {err}"))
+    let outbox = OUTBOX.get().ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?;
+    PENDING.fetch_add(1, Ordering::AcqRel);
+    outbox.unbounded_send(delivery).map_err(|err| {
+        PENDING.fetch_sub(1, Ordering::AcqRel);
+        anyhow::anyhow!("provider plugins have stopped: {err}")
+    })
+}
+
+/// Whether commands are still on their way to plugins. A restart in place
+/// waits for them: the queue lives only in memory, so the new build would
+/// never deliver them.
+pub fn commands_pending() -> bool {
+    PENDING.load(Ordering::Acquire) > 0
 }
 
 // ---- Host functions ---------------------------------------------------------------
@@ -175,15 +175,13 @@ pub fn provide(plugin: &str, info: &str) -> Result<(), String> {
 pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
     let values: Vec<Value> = serde_json::from_str(events)
         .map_err(|err| format!("Events must be a JSON array: {err}"))?;
-    let events = values
-        .into_iter()
-        .filter_map(|value| match serde_json::from_value(value) {
-            Ok(event) => Some(event),
-            Err(err) => {
-                eprintln!("[agent] {plugin} sent an event the app doesn't know: {err}");
-                None
-            }
-        });
+    let events = values.into_iter().filter_map(|value| match serde_json::from_value(value) {
+        Ok(event) => Some(event),
+        Err(err) => {
+            plugin_log!(plugin, "[agent] {plugin} sent an event the app doesn't know: {err}");
+            None
+        }
+    });
     let mut routes = lock(&ROUTES);
     match routes.get_mut(session) {
         Some(route) if route.plugin == plugin => {
@@ -244,21 +242,16 @@ pub fn provider_of(value: &str) -> Option<String> {
 /// A provider plugin's model, by its qualified value.
 pub fn model(value: &str) -> Option<ModelInfo> {
     let (id, bare) = value.split_once(':')?;
-    lock(&PROVIDERS)
-        .get(id)?
-        .models
-        .iter()
-        .find(|m| m.value == bare)
-        .cloned()
+    lock(&PROVIDERS).get(id)?.models.iter().find(|m| m.value == bare).cloned()
 }
 
 /// What to call a provider (`None`: Claude Code) in messages.
 pub fn name(provider: Option<&str>) -> String {
     match provider {
         None => "Claude Code".into(),
-        Some(id) => lock(&PROVIDERS)
-            .get(id)
-            .map_or_else(|| id.to_owned(), |info| info.name.clone()),
+        Some(id) => {
+            lock(&PROVIDERS).get(id).map_or_else(|| id.to_owned(), |info| info.name.clone())
+        }
     }
 }
 
@@ -299,26 +292,17 @@ impl PluginSession {
         request: &StartRequest,
     ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
         let id = uuid::Uuid::new_v4().to_string();
-        let caller = t::Caller {
-            thread: Some(request.hal.thread.clone()),
-            cwd: request.cwd.clone(),
-        };
+        let caller =
+            t::Caller { thread: Some(request.hal.thread.clone()), cwd: request.cwd.clone() };
         let echoes = lock(&PROVIDERS).get(plugin).is_some_and(|p| p.echoes);
         let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
-        session.queue(
-            "agent.start",
-            serde_json::to_string(request)?,
-            "agent.start".into(),
-        )?;
+        session.queue("agent.start", serde_json::to_string(request)?, "agent.start".into())?;
         Ok((session, events))
     }
 
     /// Take over a session an earlier build of the app handed over.
     pub fn adopt(handoff: PluginHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
-        let caller = t::Caller {
-            thread: Some(handoff.thread),
-            cwd: handoff.cwd,
-        };
+        let caller = t::Caller { thread: Some(handoff.thread), cwd: handoff.cwd };
         Self::open(&handoff.plugin, handoff.id, caller, handoff.held, handoff.pid, handoff.echoes)
     }
 
@@ -384,11 +368,7 @@ impl PluginSession {
             })?,
             command => serde_json::to_value(command)?,
         };
-        let what = json
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("command")
-            .to_owned();
+        let what = json.get("type").and_then(Value::as_str).unwrap_or("command").to_owned();
         self.queue("agent.command", json.to_string(), what)
     }
 
@@ -447,7 +427,7 @@ impl Drop for PluginSession {
         lock(&ROUTES).remove(&self.id);
         lock(&ENDED).insert(self.id.clone());
         if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into()) {
-            eprintln!("[agent] couldn't stop session {}: {err:#}", self.id);
+            log!("[agent] couldn't stop session {}: {err:#}", self.id);
         }
     }
 }
@@ -459,25 +439,13 @@ mod tests {
     #[test]
     fn events_wait_for_their_session() {
         // Emitted before a restarted app adopts the session.
-        emit(
-            "p",
-            "s-early",
-            r#"[{"type":"stderr","line":"a"},{"type":"from_the_future"}]"#,
-        )
-        .unwrap();
-        assert!(
-            emit("q", "s-early", "[]").is_err(),
-            "another plugin's session"
-        );
-        let caller = t::Caller {
-            thread: None,
-            cwd: String::new(),
-        };
-        let (session, mut events) = PluginSession::open("p", "s-early".into(), caller, Vec::new(), 0, false);
-        assert_eq!(
-            events.try_recv().ok(),
-            Some(AgentEvent::Stderr { line: "a".into() })
-        );
+        emit("p", "s-early", r#"[{"type":"stderr","line":"a"},{"type":"from_the_future"}]"#)
+            .unwrap();
+        assert!(emit("q", "s-early", "[]").is_err(), "another plugin's session");
+        let caller = t::Caller { thread: None, cwd: String::new() };
+        let (session, mut events) =
+            PluginSession::open("p", "s-early".into(), caller, Vec::new(), 0, false);
+        assert_eq!(events.try_recv().ok(), Some(AgentEvent::Stderr { line: "a".into() }));
         assert!(events.try_recv().is_err(), "unknown events are skipped");
 
         // Paused: held for the handoff, not sent.

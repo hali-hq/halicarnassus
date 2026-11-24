@@ -12,16 +12,24 @@ use std::fmt;
 /// A parsed reference. `Display` gives the wire form back.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Ref {
+    /// What sort of thing: before the first `:` (`thread`, `file`, a
+    /// plugin's own kind).
     pub kind: String,
+    /// Which one: everything after it.
     pub id: String,
 }
 
 impl Ref {
+    /// A thread, by id.
     pub const THREAD: &'static str = "thread";
+    /// A file, by absolute path.
     pub const FILE: &'static str = "file";
+    /// A terminal, by the terminal plugin's id for it.
     pub const TERMINAL: &'static str = "terminal";
+    /// A plugin's panel: `panel:<plugin-id>/<panel>`.
     pub const PANEL: &'static str = "panel";
 
+    /// `<kind>:<id>`.
     pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
         Ref { kind: kind.into(), id: id.into() }
     }

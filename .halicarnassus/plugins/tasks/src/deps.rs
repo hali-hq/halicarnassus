@@ -146,7 +146,10 @@ mod tests {
     fn ids_are_normalized_and_split() {
         assert_eq!(normalize_id(" t-K3F9 "), "T-k3f9");
         assert_eq!(normalize_id("x"), "x");
-        assert_eq!(parse_ids(&["T-aaaa,t-BBBB", "T-cccc T-aaaa", ""]), ["T-aaaa", "T-bbbb", "T-cccc"]);
+        assert_eq!(
+            parse_ids(&["T-aaaa,t-BBBB", "T-cccc T-aaaa", ""]),
+            ["T-aaaa", "T-bbbb", "T-cccc"]
+        );
     }
 
     #[test]
@@ -166,8 +169,13 @@ mod tests {
         assert_eq!(ready_ids, ["T-open", "T-a"]);
         assert!(!ready(&issues[2], &issues, true), "claimed isn't ready");
         assert_eq!(open_blockers(&issues[4], &issues), ["T-open"]);
-        assert_eq!(open_blockers(&issues[5], &issues), ["T-gone"], "a missing blocker still blocks");
-        let blocked_by_done: Vec<&str> = blocks(&issues, "T-done").iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            open_blockers(&issues[5], &issues),
+            ["T-gone"],
+            "a missing blocker still blocks"
+        );
+        let blocked_by_done: Vec<&str> =
+            blocks(&issues, "T-done").iter().map(|i| i.id.as_str()).collect();
         assert_eq!(blocked_by_done, ["T-a", "T-b"]);
     }
 

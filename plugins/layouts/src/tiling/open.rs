@@ -6,7 +6,11 @@ use super::*;
 impl Tiling {
     /// Add `pane` to the tree with `put`, remembering the sizes from before
     /// so closing it straight away puts them back. Returns whether it went in.
-    pub(super) fn add(&mut self, pane: Pane, put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool) -> bool {
+    pub(super) fn add(
+        &mut self,
+        pane: Pane,
+        put: impl FnOnce(&mut Tile, Pane, &mut u32) -> bool,
+    ) -> bool {
         let id = pane.id;
         let before = self.shape();
         if !put(&mut self.root, pane, &mut self.next_id) {
@@ -26,7 +30,11 @@ impl Tiling {
     pub(super) fn showing(&self, reference: &str) -> Option<u32> {
         let ids = self.pane_ids();
         let shows = |id: &u32| self.root.pane(*id).is_some_and(|p| p.show == reference);
-        self.recent.iter().copied().find(|id| ids.contains(id) && shows(id)).or_else(|| ids.into_iter().find(shows))
+        self.recent
+            .iter()
+            .copied()
+            .find(|id| ids.contains(id) && shows(id))
+            .or_else(|| ids.into_iter().find(shows))
     }
 
     /// Show `reference` (an `open` request). Returns whether the tree changed.
@@ -37,14 +45,30 @@ impl Tiling {
         changed
     }
 
+    /// The sidebar is one view, drawn in one pane (its slot is `sidebar`
+    /// wherever it is): this layout shows it, in front or in a tab behind.
+    pub(super) fn sidebar_here(&self) -> bool {
+        self.showing(SIDEBAR).is_some() || self.hidden_tab_showing(SIDEBAR).is_some()
+    }
+
+    /// Bring up the sidebar where it's shown (focused, its tab in front)
+    /// rather than show it a second time. Returns its pane and whether
+    /// anything changed; `None` if this layout doesn't show it.
+    pub(super) fn raise_sidebar(&mut self) -> Option<(u32, bool)> {
+        if let Some(id) = self.showing(SIDEBAR) {
+            let changed = self.focused != id;
+            self.focus(id);
+            return Some((id, changed));
+        }
+        self.reveal_hidden_tab(SIDEBAR).map(|id| (id, true))
+    }
+
     pub(super) fn place(&mut self, reference: &str, placement: Placement) -> bool {
-        // The terminal a preset asked for: into the pane it made for it.
-        if reference.starts_with("terminal:")
-            && let Some(id) = self.awaiting_terminal.take()
-            && let Some(pane) = self.root.pane_mut(id).filter(|p| p.show == TERMINAL)
+        // Never two sidebars, however it's asked for (beside included).
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
         {
-            pane.show = reference.to_owned();
-            return true;
+            return changed;
         }
         // Fixed panels (the sidebar, Files…) never take a content pane's place:
         // shown already, they're focused; the sidebar docks back on the left;
@@ -125,15 +149,24 @@ impl Tiling {
         // Tabs behind others whose thread is gone just close.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id) {
-                changed |= p.retain_hidden_tabs(|show| show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t)));
+                changed |= p.retain_hidden_tabs(|show| {
+                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t))
+                });
             }
         }
         for id in self.pane_ids() {
-            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:")) else { continue };
+            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
+            else {
+                continue;
+            };
             if exists(thread) {
                 continue;
             }
-            let shown: Vec<String> = self.pane_ids().iter().filter_map(|id| Some(self.root.pane(*id)?.show.clone())).collect();
+            let shown: Vec<String> = self
+                .pane_ids()
+                .iter()
+                .filter_map(|id| Some(self.root.pane(*id)?.show.clone()))
+                .collect();
             let free = |t: &String| !shown.contains(&format!("thread:{t}"));
             let pick = active
                 .clone()
@@ -218,7 +251,11 @@ impl Tiling {
     /// terminal) are skipped. Returns whether anything changed.
     pub fn go(&mut self, forward: bool) -> bool {
         let focused = self.focused();
-        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) { focused } else { self.command_pane() };
+        let pane = if self.root.pane(focused).is_some_and(|p| p.can_step(forward)) {
+            focused
+        } else {
+            self.command_pane()
+        };
         self.step_pane(pane, forward)
     }
 
@@ -246,7 +283,13 @@ impl Tiling {
         let alive = |reference: &str| match Ref::parse(reference) {
             Some(r) if r.kind == Ref::THREAD => host::thread(&r.id).is_some(),
             // Files and web pages can always be shown again.
-            Some(r) if r.kind == Ref::PANEL || r.kind == Ref::FILE || matches!(r.kind.as_str(), "http" | "https") => true,
+            Some(r)
+                if r.kind == Ref::PANEL
+                    || r.kind == Ref::FILE
+                    || matches!(r.kind.as_str(), "http" | "https") =>
+            {
+                true
+            }
             Some(_) => catalog.iter().any(|i| i.entry.reference == reference),
             None => false,
         };
@@ -308,8 +351,18 @@ impl Tiling {
     }
 
     /// [`Tiling::put`], leaving the pane it lands in focused.
-    pub(super) fn put_focusing(&mut self, reference: &str, how: How, pane: Option<u32>) -> Result<u32, String> {
+    pub(super) fn put_focusing(
+        &mut self,
+        reference: &str,
+        how: How,
+        pane: Option<u32>,
+    ) -> Result<u32, String> {
         let gone = || format!("“{reference}” didn't land in a pane.");
+        if reference == SIDEBAR
+            && let Some((id, _)) = self.raise_sidebar()
+        {
+            return Ok(id);
+        }
         let Some(target) = pane else {
             let placement = match how {
                 How::Tab => match self.target_pane() {
@@ -329,7 +382,9 @@ impl Tiling {
             return Err(format!("There's no pane-{target} here."));
         };
         if p.show == SIDEBAR && how != How::Beside {
-            return Err(format!("pane-{target} is the sidebar, which shows nothing else: use --beside."));
+            return Err(format!(
+                "pane-{target} is the sidebar, which shows nothing else: use --beside."
+            ));
         }
         match how {
             How::Beside => {
@@ -389,7 +444,9 @@ impl Tiling {
         if self.root.take(pane).is_some() {
             // A ghost moving this pane, or placed beside it, has nothing left
             // to stand on: give it up rather than leave it unseen but set.
-            if self.moving == Some(pane) || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane) {
+            if self.moving == Some(pane)
+                || matches!(self.ghost, Some(Spot::Beside { target, .. }) if target == pane)
+            {
                 self.drop_ghost();
             }
             if let Some(undo) = undo {
@@ -399,7 +456,8 @@ impl Tiling {
             if self.focused == pane {
                 // Focus the pane used before it, else the one before it in reading order.
                 let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
-                let before = if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
+                let before =
+                    if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
                 self.focused = self.recent.first().copied().unwrap_or(before);
             }
         }
@@ -439,6 +497,22 @@ impl Tiling {
             }
         }
         closed
+    }
+
+    /// Panes still showing `thread`, which is gone, show their picker.
+    /// Returns whether any did.
+    pub fn blank_thread(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        let mut changed = false;
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id)
+                && p.show == reference
+            {
+                p.show.clear();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Focus the pane showing `reference` (bringing its tab to the front)

@@ -11,7 +11,9 @@ use gpui::{
 };
 
 use super::{
-    hint, manager, notifications::Notifications, quit,
+    hint, manager,
+    notifications::Notifications,
+    quit,
     registry::{self, PluginRegistry, RenderEpoch},
     runtime::t,
     view::{Mount, PluginView},
@@ -21,14 +23,29 @@ use crate::{
     ui::{spinner, theme},
 };
 
-/// A panel shown over everything (`open-modal`).
+/// A panel shown over everything (`open-modal`, `open-fullscreen`).
 #[derive(Default)]
-struct Modal(Option<(String, String)>);
+struct Modal(Option<Opened>);
 
 impl Global for Modal {}
 
+/// What the modal layer shows.
+#[derive(Clone, PartialEq)]
+struct Opened {
+    /// "<plugin-id>/<panel>".
+    panel: String,
+    props: String,
+    /// The whole window, with no frame (`open-fullscreen`).
+    fullscreen: bool,
+}
+
 pub fn open_modal(panel: String, props: String, cx: &mut App) {
-    cx.set_global(Modal(Some((panel, props))));
+    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: false })));
+}
+
+/// `open_modal`, filling the window with no frame: the panel draws it all.
+pub fn open_fullscreen(panel: String, props: String, cx: &mut App) {
+    cx.set_global(Modal(Some(Opened { panel, props, fullscreen: true })));
 }
 
 pub fn close_modal(cx: &mut App) {
@@ -39,7 +56,7 @@ pub fn close_modal(cx: &mut App) {
 
 /// The panel open in the modal layer, if any.
 pub fn modal_panel(cx: &App) -> Option<String> {
-    cx.try_global::<Modal>()?.0.as_ref().map(|(panel, _)| panel.clone())
+    cx.try_global::<Modal>()?.0.as_ref().map(|opened| opened.panel.clone())
 }
 
 pub fn modal_open(cx: &App) -> bool {
@@ -48,7 +65,7 @@ pub fn modal_open(cx: &App) -> bool {
 
 pub struct Root {
     layout: Option<(String, Entity<PluginView>)>,
-    modal: Option<(String, String, Entity<PluginView>)>,
+    modal: Option<(Opened, Entity<PluginView>)>,
     /// The modifier hint showing (`set-modifier-hint`): panel, props, view.
     hint: Option<(String, String, Entity<PluginView>)>,
     /// The panel drawing notifications' toasts (`set-toast-panel`), and its view.
@@ -77,7 +94,8 @@ impl Root {
         self.layout
             .iter()
             .map(|(_, v)| v.clone())
-            .chain(self.modal.iter().chain(&self.hint).map(|(_, _, v)| v.clone()))
+            .chain(self.modal.iter().map(|(_, v)| v.clone()))
+            .chain(self.hint.iter().map(|(_, _, v)| v.clone()))
             .chain(self.toasts.iter().map(|(_, v)| v.clone()))
             .collect()
     }
@@ -132,7 +150,9 @@ impl Root {
             self.layout = wanted.and_then(|name| {
                 let (plugin, surface) = registry::split_qualified(&name)?;
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
-                let view = cx.new(|cx| PluginView::new(plugin, surface, Mount::top("layout", "{}".into()), cx));
+                let view = cx.new(|cx| {
+                    PluginView::new(plugin, surface, Mount::top("layout", "{}".into()), cx)
+                });
                 Some((name, view))
             });
         }
@@ -140,20 +160,21 @@ impl Root {
             .global::<Modal>()
             .0
             .clone()
-            .filter(|(panel, _)| registry::has_surface(panel, cx));
-        let current = self.modal.as_ref().map(|(p, props, _)| (p.clone(), props.clone()));
-        if current != modal {
-            self.modal = modal.and_then(|(panel, props)| {
-                let (plugin, surface) = registry::split_qualified(&panel)?;
+            .filter(|opened| registry::has_surface(&opened.panel, cx));
+        if self.modal.as_ref().map(|(opened, _)| opened) != modal.as_ref() {
+            self.modal = modal.and_then(|opened| {
+                let (plugin, surface) = registry::split_qualified(&opened.panel)?;
                 let (plugin, surface, view_props) =
-                    (plugin.to_owned(), surface.to_owned(), props.clone());
-                let compact = registry::window_of(&panel, cx) == Some(t::WindowSize::Compact);
+                    (plugin.to_owned(), surface.to_owned(), opened.props.clone());
+                let compact = !opened.fullscreen
+                    && registry::window_of(&opened.panel, cx) == Some(t::WindowSize::Compact);
                 let view = cx.new(|cx| {
-                    let mut view = PluginView::new(plugin, surface, Mount::top("modal", view_props), cx);
+                    let mut view =
+                        PluginView::new(plugin, surface, Mount::top("modal", view_props), cx);
                     view.fit_height = compact;
                     view
                 });
-                Some((panel, props, view))
+                Some((opened, view))
             });
         }
         let hint = cx.global::<hint::ModifierHint>().shown().cloned();
@@ -161,9 +182,11 @@ impl Root {
         if current != hint {
             self.hint = hint.and_then(|(panel, props)| {
                 let (plugin, surface) = registry::split_qualified(&panel)?;
-                let (plugin, surface, view_props) = (plugin.to_owned(), surface.to_owned(), props.clone());
+                let (plugin, surface, view_props) =
+                    (plugin.to_owned(), surface.to_owned(), props.clone());
                 let view = cx.new(|cx| {
-                    let mut view = PluginView::new(plugin, surface, Mount::top("hint", view_props), cx);
+                    let mut view =
+                        PluginView::new(plugin, surface, Mount::top("hint", view_props), cx);
                     view.fit_height = true;
                     view.passive = true;
                     view
@@ -181,7 +204,8 @@ impl Root {
                 let (plugin, surface) = registry::split_qualified(&panel)?;
                 let (plugin, surface) = (plugin.to_owned(), surface.to_owned());
                 let view = cx.new(|cx| {
-                    let mut view = PluginView::new(plugin, surface, Mount::top("toasts", "{}".into()), cx);
+                    let mut view =
+                        PluginView::new(plugin, surface, Mount::top("toasts", "{}".into()), cx);
                     view.fit_height = true;
                     // Clicking a toast leaves the keyboard where it was.
                     view.passive = true;
@@ -231,7 +255,12 @@ impl Root {
                 cx.defer(move |cx| {
                     handle
                         .update(cx, |_, window, cx| {
-                            super::screen::return_keyboard(back.handle.as_ref(), back.view, window, cx);
+                            super::screen::return_keyboard(
+                                back.handle.as_ref(),
+                                back.view,
+                                window,
+                                cx,
+                            );
                         })
                         .ok();
                 });
@@ -243,12 +272,8 @@ impl Root {
 
     fn render_splash(&self, cx: &mut Context<Self>) -> AnyElement {
         let registry = cx.global::<PluginRegistry>();
-        let building: Vec<String> = registry
-            .entries
-            .iter()
-            .filter(|e| e.building)
-            .map(|e| e.key.clone())
-            .collect();
+        let building: Vec<String> =
+            registry.entries.iter().filter(|e| e.building).map(|e| e.key.clone()).collect();
         div()
             .size_full()
             .flex()
@@ -257,12 +282,7 @@ impl Root {
             .justify_center()
             .gap_3()
             .child(spinner("splash"))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Building plugins…"),
-            )
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Building plugins…"))
             .child(
                 div()
                     .max_w(px(520.))
@@ -278,10 +298,15 @@ impl Root {
             .when(!building.is_empty(), |d| {
                 d.child(
                     div()
+                        .max_w(px(520.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_x_3()
                         .text_xs()
                         .font_family(theme::MONO_FONT)
                         .text_color(theme::text_faint())
-                        .child(building.join("  ")),
+                        .children(building.into_iter().map(|key| div().child(key))),
                 )
             })
             .into_any_element()
@@ -349,22 +374,14 @@ impl Root {
                     .text_color(theme::text_muted())
                     .child(
                         "The window is drawn by plugins, and none of them provides a working \
-                         layout right now. Fix the errors below (plugins rebuild as soon as \
-                         their source changes), or reload them.",
+                         layout right now. Fix the errors below, then reload the plugins \
+                         to load the fixes.",
                     ),
             )
             .children(fatal.map(|f| {
-                div()
-                    .max_w(px(640.))
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme::danger_soft())
-                    .text_sm()
-                    .child(f)
+                div().max_w(px(640.)).p_3().rounded_lg().bg(theme::danger_soft()).text_sm().child(f)
             }))
-            .child(native_button("reload-all", "Reload all plugins", |cx| {
-                manager::reload_all(cx)
-            }))
+            .child(native_button("reload-all", "Reload all plugins", |cx| manager::reload_all(cx)))
             .child(list)
             .into_any_element()
     }
@@ -372,24 +389,20 @@ impl Root {
     /// The bottom-right corner: notifications' toasts (not while a modal
     /// is up), then plugin problems.
     fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let toasts = self
-            .toasts
-            .as_ref()
-            .filter(|_| !modal_open(cx))
-            .map(|(_, view)| {
-                // Takes the clicks over what it covers (as tall as the toasts
-                // drawn, so nothing when there are none).
-                div()
-                    .id("toasts")
-                    .occlude()
-                    .relative()
-                    .w_full()
-                    // As tall as the view (a flex column sizes it to its content).
-                    .flex()
-                    .flex_col()
-                    .child(view.clone())
-                    .child(toasts_over_pages())
-            });
+        let toasts = self.toasts.as_ref().filter(|_| !modal_open(cx)).map(|(_, view)| {
+            // Takes the clicks over what it covers (as tall as the toasts
+            // drawn, so nothing when there are none).
+            div()
+                .id("toasts")
+                .occlude()
+                .relative()
+                .w_full()
+                // As tall as the view (a flex column sizes it to its content).
+                .flex()
+                .flex_col()
+                .child(view.clone())
+                .child(toasts_over_pages())
+        });
         let problems = self.render_problems(cx);
         if toasts.is_none() && problems.is_none() {
             return None;
@@ -410,19 +423,18 @@ impl Root {
     }
 
     /// Build failures and crashes, so a broken plugin can't fail silently.
+    /// Not the errors `hal build` returned to whoever ran it: they're for
+    /// the editor to fix, not the user (see `PluginEntry::problem`).
     fn render_problems(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let problems: Vec<(String, registry::Origin, String, String)> = cx
             .global::<PluginRegistry>()
             .entries
             .iter()
             .filter_map(|e| {
-                let err = e.error.clone().or_else(|| {
-                    e.instance
-                        .as_ref()
-                        .and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
-                })?;
+                let err = e.problem()?;
                 let name = e.manifest.as_ref().map_or(e.key.clone(), |m| m.name.clone());
-                (!self.dismissed.contains(&(e.key.clone(), err.clone()))).then(|| (e.key.clone(), e.origin, name, err))
+                (!self.dismissed.contains(&(e.key.clone(), err.clone())))
+                    .then(|| (e.key.clone(), e.origin, name, err))
             })
             .take(3)
             .collect();
@@ -451,7 +463,9 @@ impl Root {
                             .justify_between()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(div().text_color(theme::danger()).child(format!("{name}: problem")))
+                            .child(
+                                div().text_color(theme::danger()).child(format!("{name}: problem")),
+                            )
                             .child(
                                 div()
                                     .id("dismiss")
@@ -503,58 +517,133 @@ fn refresh_later(window: &Window, cx: &mut App) {
     });
 }
 
+/// What a capability lets a plugin do: a phrase to finish "Allow it to …",
+/// and a sentence saying what that means.
+fn capability_words(capability: &str) -> (String, &'static str) {
+    let (what, detail) = match capability {
+        crate::processes::CAPABILITY => (
+            "run programs",
+            "Start processes and terminals on this Mac, as you. They can read and change your \
+             files like anything you run in a terminal.",
+        ),
+        crate::textfiles::CAPABILITY => {
+            ("read files", "Read files on this Mac that you can read, to show them.")
+        }
+        super::fs::WRITE => {
+            ("write files", "Create, change and delete files on this Mac that you can change.")
+        }
+        crate::processes::grants::THREADS => (
+            "drive Claude threads",
+            "Start Claude threads, send them messages, answer their permission prompts, switch \
+             them to full access and delete them. Those threads can then do whatever Claude may do.",
+        ),
+        crate::processes::grants::WEB => {
+            ("open web pages", "Show web pages, which can reach the network.")
+        }
+        other => return (format!("use “{other}”"), "A capability this app doesn't know."),
+    };
+    (what.to_owned(), detail)
+}
+
+/// `text` with its first letter in upper case.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// "May this plugin run programs?" over everything, until answered (here or
 /// with `hal grant`/`hal revoke`). In-app rather than a native sheet, so the
-/// app can always quit and screenshots show it.
+/// app can always quit and screenshots show it. One card asks about all a
+/// plugin wants, or about a project's plugins and all they want.
 fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
     let answer = |allow: bool| {
         let question = question.clone();
-        move |cx: &mut App| crate::processes::grants::answer(&question, allow, cx)
+        // Only the user answers: a click `hal` sends does nothing.
+        move |cx: &mut App| {
+            if !super::drive::synthetic() {
+                crate::processes::grants::answer(&question, allow, cx);
+            }
+        }
     };
-    let (what, detail) = if question.capability == crate::processes::CAPABILITY {
-        (
-            "run programs".to_owned(),
-            "wants to start processes and terminals on this Mac, as you. \
-             They can read and change your files like anything you run in a terminal.",
-        )
-    } else if question.capability == crate::textfiles::CAPABILITY {
-        (
-            "read files".to_owned(),
-            "wants to read files on this Mac that you can read, to show them.",
-        )
-    } else if question.capability == super::fs::WRITE {
-        (
-            "write files".to_owned(),
-            "wants to create, change and delete files on this Mac that you can change.",
-        )
-    } else if question.capability == crate::processes::grants::THREADS {
-        (
-            "drive Claude threads".to_owned(),
-            "wants to start Claude threads, send them messages, answer their permission prompts \
-             and switch them to full access. Those threads can then do whatever Claude may do.",
-        )
-    } else {
-        (format!("use “{}”", question.capability), "is asking for a capability this app doesn't know.")
+    // A line in the card's list: a name in the text color, then what it means.
+    let item = |name: String, detail: String| {
+        div()
+            .flex()
+            .flex_col()
+            .text_sm()
+            .child(div().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().text_color(theme::text_muted()).child(detail))
     };
-    let (title, body) = if question.grantee.is_none() {
-        let folder = std::path::Path::new(&question.plugin)
-            .file_name()
-            .map_or_else(|| question.plugin.clone(), |n| n.to_string_lossy().into_owned());
-        (
-            format!("Load plugins from “{folder}”?"),
+    let muted = |text: String| div().text_sm().text_color(theme::text_muted()).child(text);
+    let (title, intro, items, outro) = match question {
+        Question::Plugin { id, name, from, capabilities, .. } => {
+            let words: Vec<(String, &str)> =
+                capabilities.iter().map(|c| capability_words(c)).collect();
+            let whats: Vec<String> = words.iter().map(|(what, _)| what.clone()).collect();
+            (
+                format!("Allow “{name}” to {}?", and_list(&whats)),
+                // Where it comes from: any plugin can declare a built-in's id.
+                format!("The plugin {id}, {from}, wants to:"),
+                words
+                    .into_iter()
+                    .map(|(what, detail)| item(capitalize(&what), detail.to_owned()))
+                    .collect::<Vec<_>>(),
+                "Only allow plugins you trust.",
+            )
+        }
+        Question::Project { folder, plugins } => {
+            let short = std::path::Path::new(folder)
+                .file_name()
+                .map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+            let asks = plugins.iter().any(|(_, capabilities)| !capabilities.is_empty());
+            (
+                format!("Load plugins from “{short}”?"),
+                format!(
+                    "{folder} has plugins in .halicarnassus/plugins. They're built from the project's code and \
+                     run inside the app.{}",
+                    if asks { " Allowing also lets them:" } else { "" }
+                ),
+                plugins
+                    .iter()
+                    .filter(|(_, capabilities)| !capabilities.is_empty())
+                    .map(|(key, capabilities)| {
+                        let whats: Vec<String> =
+                            capabilities.iter().map(|c| capability_words(c).0).collect();
+                        item(key.clone(), capitalize(&and_list(&whats)))
+                    })
+                    .collect(),
+                "Only load plugins from projects you trust.",
+            )
+        }
+        Question::DiskLog { minutes } => (
+            "Write the app's log to disk?".to_owned(),
             format!(
-                "{} has plugins in .halicarnassus/plugins. They're built from the project's code and \
-                 run inside the app. Only load plugins from projects you trust.",
-                question.plugin
+                "`hal log --disk` asks to save what the app and its plugins log to {} for the next {}. It \
+                 stops by itself after that, and keeps the file under about 40 MB. The file stays \
+                 there, readable only by you, until you delete it.",
+                crate::log::disk_path().display(),
+                duration_words(*minutes)
             ),
-        )
-    } else {
-        (
-            format!("Allow “{}” to {what}?", question.name),
-            // Where it comes from: any plugin can declare a built-in's id.
-            format!("The plugin {}, {}, {detail} Only allow plugins you trust.", question.plugin, question.from),
-        )
+            Vec::new(),
+            "The log stays in memory either way (`hal log`, Settings › Plugins).",
+        ),
     };
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(muted(intro))
+        .children(items)
+        .child(muted(outro.to_owned()));
     div()
         .id("approval-layer")
         .absolute()
@@ -582,29 +671,39 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(div().text_sm().text_color(theme::text_muted()).child(body))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_faint())
-                        .child("You can change this later with `hal grant` or `hal revoke`."),
-                )
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(body)
+                .child(div().text_xs().text_color(theme::text_faint()).child(match question {
+                    Question::DiskLog { .. } => {
+                        "`hal log --disk off` or Settings › Plugins stops it sooner."
+                    }
+                    _ => "You can change this later with `hal grant` or `hal revoke`.",
+                }))
                 .child(
                     div()
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(native_button("approval-deny", "Don't Allow", answer(false)))
-                        .child(native_button("approval-allow", "Allow", answer(true))),
+                        .child(keyed_button(
+                            "approval-deny",
+                            "Don't Allow",
+                            DENY_KEY.1,
+                            answer(false),
+                        ))
+                        .child(keyed_button("approval-allow", "Allow", ALLOW_KEY.1, answer(true))),
                 ),
         )
         .into_any_element()
+}
+
+/// "30 minutes", "1 hour", "1 hour 30 minutes".
+fn duration_words(minutes: u32) -> String {
+    let plural = |n: u32, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match (minutes / 60, minutes % 60) {
+        (0, m) => plural(m, "minute"),
+        (h, 0) => plural(h, "hour"),
+        (h, m) => format!("{} {}", plural(h, "hour"), plural(m, "minute")),
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -618,11 +717,52 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// The approval card's keys, as (keystroke, how its button shows it). Fixed
+/// rather than rebindable: the card is the app's own and sits over
+/// everything, so nothing else can be waiting for these keys while it's up.
+const ALLOW_KEY: (&str, &str) = ("cmd-enter", "⌘⏎");
+const DENY_KEY: (&str, &str) = ("cmd-backspace", "⌘⌫");
+
+/// A key pressed while an approval card is up: ⌘⏎ answers Allow and ⌘⌫
+/// Don't Allow, before any binding or input sees the key. Returns whether it
+/// took the key. Keys `hal keys` sends are taken but answer nothing: only
+/// the user answers (see `drive`).
+pub(super) fn approval_key(keys: &str, cx: &mut App) -> bool {
+    let allow = if keys == ALLOW_KEY.0 {
+        true
+    } else if keys == DENY_KEY.0 {
+        false
+    } else {
+        return false;
+    };
+    let Some(question) = cx.try_global::<PendingApprovals>().and_then(|p| p.0.first().cloned())
+    else {
+        return false;
+    };
+    if !super::drive::synthetic() {
+        crate::processes::grants::answer(&question, allow, cx);
+    }
+    true
+}
+
+/// A [`native_button`] that names its key after the label, faintly.
+fn keyed_button(
+    id: &'static str,
+    label: &'static str,
+    key: &'static str,
+    on_click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    native_button(id, label, on_click)
+        .flex()
+        .gap_2()
+        .child(div().text_color(theme::text_faint()).child(key))
+}
+
 fn native_button(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .self_start()
@@ -649,7 +789,13 @@ fn restart_screen() -> AnyElement {
         .items_center()
         .justify_center()
         .gap_2()
-        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_muted()).child("Restarting…"))
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child("Restarting…"),
+        )
         .child(
             div()
                 .text_sm()
@@ -687,9 +833,12 @@ impl Render for Root {
         hint::check(window, cx);
         self.sync_views(cx);
         let ready = cx.global::<PluginRegistry>().ready;
-        let curtain = crate::handoff::curtain(ready);
-        let native = curtain || !ready || self.layout.is_none();
-        let body = if curtain {
+        let restarting = crate::handoff::restart_screen(ready);
+        if !restarting {
+            crate::handoff::drew_window(cx);
+        }
+        let native = restarting || !ready || self.layout.is_none();
+        let body = if restarting {
             restart_screen()
         } else if !ready {
             self.render_splash(cx)
@@ -727,9 +876,12 @@ impl Render for Root {
             .font_family(theme::UI_FONT)
             // Watching only, for the modifier hint: modifiers and presses go
             // on to do what they always do.
-            .on_modifiers_changed(|event, window, cx| hint::modifiers_changed(event.modifiers, window, cx))
+            .on_modifiers_changed(|event, window, cx| {
+                hint::modifiers_changed(event.modifiers, window, cx)
+            })
             .capture_any_mouse_down(|event, window, cx| {
                 hint::interrupted(event.modifiers, cx);
+                super::screen::note_user_input(None, cx);
                 #[cfg(target_os = "macos")]
                 crate::ui::webview::window_pressed(window);
                 let _ = window;
@@ -742,7 +894,9 @@ impl Render for Root {
             .children(drag_strip)
             .children(self.hint.as_ref().map(|(_, _, view)| hint_layer(view, viewport)))
             .children(quit::notice(cx).map(quit_notice))
-            .children(self.modal.as_ref().map(|(panel, _, view)| modal_layer(panel, view, viewport, cx)))
+            .children(
+                self.modal.as_ref().map(|(opened, view)| modal_layer(opened, view, viewport, cx)),
+            )
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
             .children(
@@ -751,33 +905,45 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
-            .child(webview_sweep(self.hint.is_some(), cx))
+            .child(webview_sweep(
+                self.hint.is_some(),
+                self.modal.as_ref().map(|(_, v)| v.read(cx).id()),
+                cx,
+            ))
     }
 }
 
 /// Painted after everything else: web pages go where their nodes were drawn
 /// this frame, or away (see `src/ui/webview.rs`). Something GPUI draws over
 /// the app covers them: a modal, an approval card, ⌘P's glass with its keys,
-/// the modifier hint (`hint`), something being dragged.
-fn webview_sweep(hint: bool, cx: &App) -> AnyElement {
+/// the modifier hint (`hint`), something being dragged. A page the modal's
+/// own view (`modal`) shows is over the modal, so only the rest covers it.
+fn webview_sweep(hint: bool, modal: Option<u64>, cx: &App) -> AnyElement {
     #[cfg(target_os = "macos")]
     {
-        let covered = hint
+        let over_all = hint
             || cx.has_active_drag()
-            || modal_open(cx)
             || !cx.global::<PendingApprovals>().0.is_empty()
             || crate::ui::backdrop::legend_shown();
+        let cover = match modal {
+            _ if over_all => crate::ui::webview::Cover::All,
+            Some(view) => crate::ui::webview::Cover::AllBut(view),
+            None => crate::ui::webview::Cover::None,
+        };
         deferred(
-            gpui::canvas(|_, _, _| (), move |_, (), window, cx| crate::ui::webview::end_frame(window, covered, cx))
-                .absolute()
-                .size_0(),
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| crate::ui::webview::end_frame(window, cover, cx),
+            )
+            .absolute()
+            .size_0(),
         )
         .priority(100)
         .into_any_element()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (hint, cx);
+        let _ = (hint, modal, cx);
         div().into_any_element()
     }
 }
@@ -811,7 +977,9 @@ fn hint_layer(view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>) -> 
             .pb(px(16.))
             .flex()
             .justify_center()
-            .child(div().w((viewport.width - px(32.)).min(px(720.)).max(px(0.))).child(view.clone())),
+            .child(
+                div().w((viewport.width - px(32.)).min(px(720.)).max(px(0.))).child(view.clone()),
+            ),
     )
     .priority(2)
     .into_any_element()
@@ -841,13 +1009,20 @@ fn quit_notice(text: String) -> AnyElement {
 
 /// The modal layer: the app dimmed, and the open panel over it. A panel
 /// declared as a window gets a frame for its size; any other draws its own
-/// card in a 640 px column. A click outside closes it.
-fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui::Pixels>, cx: &App) -> AnyElement {
+/// card in a 640 px column. A click outside closes it. Opened fullscreen, the
+/// panel fills the window over the app dimmed nearly to black, with no frame
+/// (so there's no outside: the panel handles clicks on its background).
+fn modal_layer(
+    opened: &Opened,
+    view: &Entity<PluginView>,
+    viewport: gpui::Size<gpui::Pixels>,
+    cx: &App,
+) -> AnyElement {
     let surface = cx
         .global::<PluginRegistry>()
         .surfaces_with(cx.global::<super::config::UiConfig>())
         .into_iter()
-        .find(|s| s.id == panel);
+        .find(|s| s.id == opened.panel);
     let card = |d: gpui::Stateful<gpui::Div>| {
         d.rounded(px(14.))
             .bg(theme::surface_raised())
@@ -862,10 +1037,17 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
         .flex_col()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
     let (frame, top) = match surface.as_ref().and_then(|s| s.window) {
-        None => (frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()), viewport.height * 0.14),
-        Some(t::WindowSize::Compact) => {
-            (card(frame.w(px(640.)).max_h(viewport.height * 0.7)).child(view.clone()), viewport.height * 0.14)
+        _ if opened.fullscreen => {
+            (frame.w(viewport.width).h(viewport.height).child(view.clone()), px(0.))
         }
+        None => (
+            frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()),
+            viewport.height * 0.14,
+        ),
+        Some(t::WindowSize::Compact) => (
+            card(frame.w(px(640.)).max_h(viewport.height * 0.7)).child(view.clone()),
+            viewport.height * 0.14,
+        ),
         Some(t::WindowSize::Dialog) => {
             let height = (viewport.height * 0.8).min(px(620.));
             let title = surface.map(|s| s.title).unwrap_or_default();
@@ -880,7 +1062,9 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
                         .pr_2()
                         .border_b_1()
                         .border_color(theme::border())
-                        .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(
+                            div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title),
+                        )
                         .child(
                             div()
                                 .id("modal-close")
@@ -891,7 +1075,12 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
                                 .rounded(px(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::surface_hover()))
-                                .child(crate::ui::icons::Icon::X.svg().size(px(14.)).text_color(theme::text_faint()))
+                                .child(
+                                    crate::ui::icons::Icon::X
+                                        .svg()
+                                        .size(px(14.))
+                                        .text_color(theme::text_faint()),
+                                )
                                 .on_click(|_, _, cx| close_modal(cx)),
                         ),
                 )
@@ -908,7 +1097,7 @@ fn modal_layer(panel: &str, view: &Entity<PluginView>, viewport: gpui::Size<gpui
             .w(viewport.width)
             .h(viewport.height)
             .occlude()
-            .bg(gpui::rgba(0x00000066))
+            .bg(gpui::rgba(if opened.fullscreen { 0x000000e0 } else { 0x00000066 }))
             .flex()
             .justify_center()
             // Not stretched to the layer's height: a compact window fits its content.

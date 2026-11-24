@@ -3,7 +3,7 @@
 //! Needs the `"process"` capability: add `.capability("process")` to your
 //! manifest. The user is asked once whether your plugin may run programs;
 //! until they answer, spawning fails with a message saying so, and every
-//! plugin gets [`HostEvent::PluginsChanged`] once they do (try again then).
+//! plugin gets [`HostEvent::PluginsChanged`](crate::HostEvent::PluginsChanged) once they do (try again then).
 //!
 //! Processes belong to your plugin id, not to the running build: they keep
 //! running across hot reloads and crashes. After `init`, call [`list`] to
@@ -46,9 +46,7 @@ impl Spawn {
     {
         Spawn(SpawnOptions {
             command: command.into_iter().map(Into::into).collect(),
-            cwd: String::new(),
-            env: Vec::new(),
-            pty: None,
+            ..Default::default()
         })
     }
 
@@ -82,6 +80,7 @@ impl Spawn {
         self
     }
 
+    /// What it will run, as the host gets it.
     pub fn options(&self) -> &SpawnOptions {
         &self.0
     }
@@ -98,6 +97,7 @@ pub fn list() -> Vec<ProcessInfo> {
     host::processes()
 }
 
+/// One of your processes, running or exited, if you haven't forgotten it.
 pub fn info(id: &str) -> Option<ProcessInfo> {
     host::process(id)
 }
@@ -112,6 +112,7 @@ pub fn write(id: &str, text: &str) -> Result<(), String> {
     host::process_write(id, text.as_bytes())
 }
 
+/// Send raw bytes to the process's input.
 pub fn write_bytes(id: &str, data: &[u8]) -> Result<(), String> {
     host::process_write(id, data)
 }
@@ -141,6 +142,7 @@ pub fn forget(id: &str) {
 /// across reloads) and call [`Output::read`] on `ProcessOutput`.
 #[derive(Clone, Debug, Default)]
 pub struct Output {
+    /// The process it reads, by your id for it.
     pub id: String,
     /// The next byte to read (absolute; see `process-info.output-len`).
     pub offset: u64,
@@ -161,11 +163,7 @@ impl Output {
 
     /// Continue from `offset` (e.g. one saved before a hot reload).
     pub fn from_offset(id: &str, offset: u64) -> Self {
-        Output {
-            id: id.into(),
-            offset,
-            ..Default::default()
-        }
+        Output { id: id.into(), offset, ..Default::default() }
     }
 
     /// Every new byte since the last read.
@@ -212,10 +210,7 @@ const MAX_LINE: usize = 64 << 20;
 impl Lines {
     /// Continue from `offset`, the start of a line.
     pub fn from_offset(id: &str, offset: u64) -> Self {
-        Lines {
-            out: Output::from_offset(id, offset),
-            partial: Vec::new(),
-        }
+        Lines { out: Output::from_offset(id, offset), partial: Vec::new() }
     }
 
     /// Where the unfinished line starts (everything before it has been read).
@@ -241,10 +236,7 @@ impl Lines {
         };
         let rest = self.partial.split_off(end + 1);
         let done = std::mem::replace(&mut self.partial, rest);
-        String::from_utf8_lossy(&done)
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        String::from_utf8_lossy(&done).lines().map(str::to_owned).collect()
     }
 }
 

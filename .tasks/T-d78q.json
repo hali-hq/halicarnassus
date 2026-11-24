@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795499168,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-terminal-hal-keys, merged d9bc842: processes::spawn refuses while driven (except agent providers), so hal-driven clicks can't start programs; a new additive host function refuse-hal-input(doing) lets a plugin refuse hal-driven changes, and the terminal's shell field uses it (a refused change is put back, not saved). No other built-in has a setting that becomes a command line; Claude's config dir was already built-in-only under hal. Side effect: hal-driven clicks that start processes in git-history, changes or files fail while driven (HAL_GRANT_ALL test instances unaffected).",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795496598,
+  "description": "Found while fixing T-hlr7. `hal input hal.terminal shell \"<cmd>\"` (the Settings → Terminal shell field, saved in the plugin's own kv) is pre-approved input; the next terminal opened (`hal run hal.terminal/new-terminal`, or `hal open`, which isn't a hal input command and so isn't marked as driven) spawns `<cmd>` split on whitespace. Spawning passes the user-granted \"process\" gate. So a thread can still run a program outside its Bash rules, in two steps.\n\nThe gate belongs where the setting is changed, not at spawn (refusing spawn while driven wouldn't catch `hal open` and would break opening terminals). Options: the terminal plugin refuses to change `shell` unless the change comes from real input (needs a way for a plugin to know: e.g. a host function that says whether the current call is hal-driven, additive in the WIT); or the host treats settings that name a program as privileged. Check other plugins for settings that end up as a command line (Codex/Claude CLI paths, git paths, browser).",
+  "id": "T-d78q",
+  "labels": [
+    "security"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "done",
+  "title": "hal-driven settings can change the terminal's shell to any command",
+  "updated": 1795499168
+}

@@ -1,6 +1,6 @@
 //! A pane's picker: the searchable list of everything it can show, ranked by
-//! what's live and what you went to lately. Picking what another pane or
-//! workspace shows already goes there instead of showing it twice.
+//! what's live and what you went to lately. What you pick shows in that
+//! pane, even if another pane or workspace shows it too.
 
 use super::*;
 
@@ -41,6 +41,16 @@ impl Tiling {
         self.root.pane(pane).is_some_and(|p| p.show.is_empty() && p.can_step(false))
     }
 
+    /// Whether a picker is on screen: a pane showing nothing, or a pane's
+    /// title menu.
+    pub fn shows_picker(&self) -> bool {
+        self.menu.is_some()
+            || self
+                .pane_ids()
+                .into_iter()
+                .any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
+    }
+
     pub(super) fn query_for(&self, pane: u32) -> &str {
         match &self.query {
             Some((id, q)) if *id == pane => q,
@@ -48,72 +58,38 @@ impl Tiling {
         }
     }
 
-    /// Show `reference` in `pane` (picked from its menu or picker).
+    /// Show `reference` in `pane` (picked from its menu or picker), even if
+    /// another pane shows it already: you picked it here, so it goes here.
     pub(super) fn show_in(&mut self, pane: u32, reference: &str) -> bool {
+        let shown = self.put_in(pane, reference);
+        if shown {
+            select_thread_of(reference);
+        }
+        shown
+    }
+
+    /// What a picker offers: the sidebar only while this layout doesn't
+    /// show it (it's one view, drawn in one pane).
+    pub(super) fn pickable(&self, mut catalog: Vec<CatalogItem>) -> Vec<CatalogItem> {
+        if self.sidebar_here() {
+            catalog.retain(|i| i.entry.reference != SIDEBAR);
+        }
+        catalog
+    }
+
+    /// [`Tiling::show_in`]'s change to the tree: `pane` shows `reference`,
+    /// focused, its menu and picker closed. Returns whether there was such a pane.
+    /// The sidebar, shown already, is brought up where it is instead.
+    pub(super) fn put_in(&mut self, pane: u32, reference: &str) -> bool {
         self.menu = None;
         self.query = None;
-        match self.jump_from(pane, reference) {
-            Jump::No => {}
-            Jump::Here(id) => {
-                focus_view_soon(id);
-                select_thread_of(reference);
-                return true;
-            }
-            Jump::Elsewhere { closed } => return closed,
+        if reference == SIDEBAR && self.raise_sidebar().is_some() {
+            return true;
         }
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.navigate(reference);
-        select_thread_of(reference);
         true
-    }
-
-    /// `reference` was picked in `pane`'s picker: if another pane or tab
-    /// shows it already, here or in another workspace, go there rather than
-    /// show it twice. `pane`'s tab closes if it was opened only to pick (it
-    /// shows nothing), and so does the pane if that was its only tab.
-    pub(super) fn jump_from(&mut self, pane: u32, reference: &str) -> Jump {
-        let here = self.root.pane(pane).is_some_and(|p| p.show == reference);
-        let elsewhere = self.elsewhere.iter().any(|r| r == reference);
-        if here || !(self.shows(reference) || elsewhere) {
-            return Jump::No;
-        }
-        let closed = self.close_if_empty(pane);
-        match self.bring_forward(reference) {
-            Some(id) => Jump::Here(id),
-            None => {
-                // The workspaces take it from here.
-                self.jump = Some(reference.to_owned());
-                Jump::Elsewhere { closed }
-            }
-        }
-    }
-
-    /// Close `pane`'s shown tab if it shows nothing (it was opened to pick
-    /// something), or the pane if that's its only tab and another pane is
-    /// left. A tab ⌘N turned into its picker goes back to what it showed
-    /// instead. Returns whether anything changed.
-    pub(super) fn close_if_empty(&mut self, pane: u32) -> bool {
-        if self.picking_in_place(pane) && self.step_shown(pane, false) {
-            return true;
-        }
-        let pane_count = self.pane_count();
-        let Some(p) = self.root.pane_mut(pane).filter(|p| p.show.is_empty()) else { return false };
-        if p.tab_count() > 1 {
-            let at = p.current_tab();
-            return p.close_tab(at);
-        }
-        if pane_count < 2 {
-            return false;
-        }
-        self.close(pane);
-        true
-    }
-
-    /// What a picker picked that another workspace shows, for the
-    /// workspaces to go to (see [`Tiling::elsewhere`]).
-    pub fn take_jump(&mut self) -> Option<String> {
-        self.jump.take()
     }
 
     /// What this tree's panes and tabs show, and the other workspaces'
@@ -146,9 +122,11 @@ impl Tiling {
 
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
-        let catalog = with_files(host::catalog(), self.query_for(pane));
-        let (recent, active, live, open) = (host::recent(), active_ref(), live_now(), self.open_references());
-        let ranking = Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
+        let catalog = self.pickable(with_files(host::catalog(), self.query_for(pane)));
+        let (recent, active, live, open) =
+            (host::recent(), active_ref(), live_now(), self.open_references());
+        let ranking =
+            Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
         let rows = picker_items(&catalog, self.query_for(pane), &ranking);
         match key {
             "up" | "down" => {
@@ -157,7 +135,10 @@ impl Tiling {
                     _ => (self.picked + 1).min(rows.len().saturating_sub(1)),
                 };
                 let searching = !self.query_for(pane).trim().is_empty();
-                host::scroll_to_child(&picker_list_id(pane), picker_row(&rows, self.picked, searching));
+                host::scroll_to_child(
+                    &picker_list_id(pane),
+                    picker_row(&rows, self.picked, searching),
+                );
             }
             "enter" => match rows.get(self.picked).map(|r| r.pick) {
                 Some(Pick::NewThread) => return self.new_thread_in(pane),
@@ -191,9 +172,10 @@ impl Tiling {
     pub(super) fn picker(&self, pane: &Pane, cx: &Ctx, fill: bool) -> El {
         let id = pane.id;
         let query = self.query_for(id);
-        let catalog = with_files(cx.catalog.clone(), query);
+        let catalog = self.pickable(with_files(cx.catalog.clone(), query));
         let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
+        let now = host::now();
         let mut list = div()
             .id(picker_list_id(id))
             .flex_col()
@@ -206,15 +188,31 @@ impl Tiling {
                 section = Some(row.section);
                 if let Some(heading) = row.section.heading() {
                     list = list.child(
-                        div().px(10.).pt(8.).pb(2.).text_xs().medium().text_color("text-faint").child(heading),
+                        div()
+                            .px(10.)
+                            .pt(8.)
+                            .pb(2.)
+                            .text_xs()
+                            .medium()
+                            .text_color("text-faint")
+                            .child(heading),
                     );
                 }
             }
             let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
+            let last_active = match row.pick {
+                Pick::Item(item) => last_active(cx.threads(), &item.entry.reference, now),
+                Pick::NewThread => None,
+            };
             let (icon_name, title, detail, status, current, click) = match row.pick {
-                Pick::NewThread => {
-                    ("plus", "New thread".to_owned(), String::new(), None, false, action("tile-new-thread", id))
-                }
+                Pick::NewThread => (
+                    "plus",
+                    "New thread".to_owned(),
+                    String::new(),
+                    None,
+                    false,
+                    action("tile-new-thread", id),
+                ),
                 Pick::Item(item) => (
                     item.entry.icon.as_deref().unwrap_or("layout"),
                     item.entry.title.clone(),
@@ -236,9 +234,24 @@ impl Tiling {
                     .when(picked, |d| d.bg("surface-hover"))
                     .hover(|s| s.bg("surface-hover"))
                     .on_click(click)
-                    .child(icon(icon_name).size(13.).flex_none().text_color(if current { "accent" } else { "text-faint" }))
+                    .child(icon(icon_name).size(13.).flex_none().text_color(if current {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color("text-faint").child(detail))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child(detail),
+                    )
+                    .when_some(last_active, |d, ago| {
+                        d.child(div().flex_none().text_xs().text_color("text-faint").child(ago))
+                    })
                     .when_some(status, |d, status| {
                         d.child(
                             div()
@@ -255,7 +268,9 @@ impl Tiling {
             );
         }
         if rows.is_empty() {
-            list = list.child(div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"));
+            list = list.child(
+                div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"),
+            );
         }
         div()
             .flex_col()
@@ -271,9 +286,12 @@ impl Tiling {
                     .border_color("border")
                     .text_sm()
                     .child(
-                        text_input(filter_id(id), "Search conversations, panels, terminals, files…")
-                            .max_lines(1)
-                            .intercept(&["up", "down", "enter", "escape"]),
+                        text_input(
+                            filter_id(id),
+                            "Search conversations, panels, terminals, files…",
+                        )
+                        .max_lines(1)
+                        .intercept(&["up", "down", "enter", "escape"]),
                     ),
             )
             .child(list)
@@ -314,19 +332,6 @@ pub(super) fn picker_row(rows: &[PickRow], ix: usize, searching: bool) -> u32 {
 /// The pane a picker field belongs to.
 pub(super) fn picker_input(input: &str) -> Option<u32> {
     input.strip_prefix("tile-filter-")?.parse().ok()
-}
-
-/// Where a pick went instead of the pane it was picked in
-/// ([`Tiling::jump_from`]).
-#[derive(Debug, PartialEq)]
-pub(super) enum Jump {
-    /// Nowhere: nothing else shows it (or that pane does already).
-    No,
-    /// To this pane, which shows it.
-    Here(u32),
-    /// To another workspace, which shows it (`Tiling::take_jump`); `closed`:
-    /// the empty pane or tab it was picked in closed.
-    Elsewhere { closed: bool },
 }
 
 /// What a picker row does.
@@ -405,7 +410,11 @@ thread_local! {
 /// can open any file, not just the open ones.
 pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
     let query = query.trim();
-    let Some(cwd) = (!query.is_empty()).then(host::active_thread).flatten().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+    let Some(cwd) = (!query.is_empty())
+        .then(host::active_thread)
+        .flatten()
+        .and_then(|t| host::thread(&t))
+        .map(|t| t.cwd)
     else {
         return catalog;
     };
@@ -432,8 +441,7 @@ pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<Cata
                 title: name.to_owned(),
                 icon: Some("file".into()),
                 detail: Some(dir.to_owned()),
-                busy: false,
-                status: None,
+                ..Default::default()
             },
         });
     }
@@ -452,6 +460,15 @@ pub(super) fn select_thread_of(reference: &str) {
 
 pub(super) fn active_ref() -> Option<String> {
     host::active_thread().map(|t| Ref::thread(t).as_string())
+}
+
+/// When the thread `reference` names was last active, as "5 min ago" (see
+/// [`util::ago`]); `None` if it names no thread, or one working now (its
+/// status says so).
+pub(super) fn last_active(threads: &[ThreadSummary], reference: &str, now: u64) -> Option<String> {
+    let id = reference.strip_prefix("thread:").filter(|t| !t.is_empty())?;
+    let thread = threads.iter().find(|t| t.id == id)?;
+    (thread.status != ThreadStatus::Running).then(|| util::ago(thread.updated_at, now))
 }
 
 /// Threads being worked on now (`util::live_threads`).
@@ -494,7 +511,11 @@ impl Ranking<'_> {
 /// in a pane, then panels, what plugins list and the other conversations
 /// (most recently updated first). Else the best matches, recently used ones
 /// ahead of close calls. Parts of a conversation pane aren't listed.
-pub(super) fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking: &Ranking) -> Vec<PickRow<'a>> {
+pub(super) fn picker_items<'a>(
+    catalog: &'a [CatalogItem],
+    query: &str,
+    ranking: &Ranking,
+) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
         !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
     });
@@ -520,18 +541,25 @@ pub(super) fn picker_items<'a>(catalog: &'a [CatalogItem], query: &str, ranking:
         let mut ranked: Vec<(usize, &CatalogItem)> = usable
             .clone()
             .filter(|i| !ranking.is_open(&i.entry.reference) && !is_live(i))
-            .filter_map(|i| Some((util::recency(&i.entry.reference, ranking.active, ranking.recent)?, i)))
+            .filter_map(|i| {
+                Some((util::recency(&i.entry.reference, ranking.active, ranking.recent)?, i))
+            })
             .collect();
         ranked.sort_by_key(|(r, _)| *r);
         let shown = util::SHOWN_RECENT + usize::from(ranked.first().is_some_and(|(r, _)| *r == 0));
         ranked.truncate(shown);
-        let is_recent = |i: &CatalogItem| ranked.iter().any(|(_, r)| r.entry.reference == i.entry.reference);
+        let is_recent =
+            |i: &CatalogItem| ranked.iter().any(|(_, r)| r.entry.reference == i.entry.reference);
         out.extend(live.iter().map(|i| PickRow { pick: Pick::Item(i), section: Section::Live }));
-        out.extend(ranked.iter().map(|(_, i)| PickRow { pick: Pick::Item(i), section: Section::Recent }));
+        out.extend(
+            ranked.iter().map(|(_, i)| PickRow { pick: Pick::Item(i), section: Section::Recent }),
+        );
         let rest: Vec<&CatalogItem> = usable.filter(|i| !is_live(i) && !is_recent(i)).collect();
-        for (section, limit) in
-            [(Section::Panels, usize::MAX), (Section::Open, usize::MAX), (Section::Conversations, SHOWN_CONVERSATIONS)]
-        {
+        for (section, limit) in [
+            (Section::Panels, usize::MAX),
+            (Section::Open, usize::MAX),
+            (Section::Conversations, SHOWN_CONVERSATIONS),
+        ] {
             out.extend(
                 rest.iter()
                     .filter(|i| section_of(i) == section)

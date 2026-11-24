@@ -36,14 +36,18 @@ struct Background {
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
-    /// A tick is pending.
-    ticking: bool,
+    /// The pending tick's token. Timers outlive a reload: one an earlier
+    /// instance armed has another token and is dropped, so the chains
+    /// don't double up.
+    ticking: Option<String>,
 }
 
 impl Plugin for Background {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Background")
-            .description("A thread's background commands and monitors, in the conversation's drawer")
+            .description(
+                "A thread's background commands and monitors, in the conversation's drawer",
+            )
             .panel(SECTION, "Background tasks")
             .panel(SUMMARY, "Background tasks: summary");
         for (name, title, defaults) in KEYS {
@@ -84,9 +88,11 @@ impl Plugin for Background {
             self.view = Some((view.id, thread));
         }
         match event {
-            UiEvent::Timer(_) => {
-                self.ticking = false;
-                host::request_render();
+            UiEvent::Timer(t) => {
+                if self.ticking.as_ref() == Some(&t) {
+                    self.ticking = None;
+                    host::request_render();
+                }
             }
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
@@ -105,9 +111,10 @@ impl Plugin for Background {
 impl Background {
     /// Render again in a second, so running times count up.
     fn tick(&mut self) {
-        if !self.ticking {
-            self.ticking = true;
-            host::set_timer(TICK_MS, "tick");
+        if self.ticking.is_none() {
+            let token = timer_token("tick");
+            host::set_timer(TICK_MS, &token);
+            self.ticking = Some(token);
         }
     }
 
@@ -121,8 +128,11 @@ impl Background {
     /// Read the keys once, and take them while the section has the keyboard.
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
@@ -131,10 +141,8 @@ impl Background {
         self.sync_keys();
         let selected = self.selected_index(thread, tasks);
         let now = host::now();
-        let rows = tasks
-            .iter()
-            .enumerate()
-            .map(|(ix, task)| row(thread, task, Some(ix) == selected, now));
+        let rows =
+            tasks.iter().enumerate().map(|(ix, task)| row(thread, task, Some(ix) == selected, now));
         let empty = tasks.is_empty().then(|| {
             div()
                 .p(16.)
@@ -225,7 +233,11 @@ impl Background {
             }
             "reveal" => {
                 if let Some(item) = task.item {
-                    host::call_plugin("hal.conversation", "reveal", &[thread.to_owned(), item.to_string()]);
+                    host::call_plugin(
+                        "hal.conversation",
+                        "reveal",
+                        &[thread.to_owned(), item.to_string()],
+                    );
                 }
             }
             // "select": picked above.
@@ -235,7 +247,9 @@ impl Background {
 
     /// A key the section took while it had the keyboard.
     fn key(&mut self, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
             return;
         };
         let Some((_, thread)) = self.view.clone() else { return };
@@ -249,7 +263,9 @@ impl Background {
                 return self.action(&format!("{other}:{thread}|{id}"));
             }
         };
-        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < tasks.len()) else { return };
+        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < tasks.len()) else {
+            return;
+        };
         self.select(&thread, &tasks[next].id);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
@@ -258,8 +274,10 @@ impl Background {
 /// The thread's background commands and monitors: running ones first, then
 /// the newest.
 fn background_tasks(thread: &str) -> Vec<BackgroundTask> {
-    let mut tasks: Vec<BackgroundTask> =
-        host::thread_tasks(thread).into_iter().filter(|t| t.background && t.kind != "local_agent").collect();
+    let mut tasks: Vec<BackgroundTask> = host::thread_tasks(thread)
+        .into_iter()
+        .filter(|t| t.background && t.kind != "local_agent")
+        .collect();
     tasks.sort_by(|a, b| is_running(b).cmp(&is_running(a)).then(b.started_at.cmp(&a.started_at)));
     tasks
 }
@@ -275,26 +293,22 @@ fn summary(tasks: &[BackgroundTask]) -> El {
         return div();
     }
     let names: Vec<String> = running.iter().map(|t| format!("• {}", title(t))).collect();
-    div()
-        .h_full()
-        .flex_row()
-        .items_center()
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(6.)
-                .px(8.)
-                .py(2.)
-                .rounded_full()
-                .bg("surface-hover")
-                .text_xs()
-                .text_color("text-muted")
-                .nowrap()
-                .tooltip(format!("Running in the background:\n{}", names.join("\n")))
-                .child(spinner())
-                .child(format!("{} running", running.len())),
-        )
+    div().h_full().flex_row().items_center().child(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(8.)
+            .py(2.)
+            .rounded_full()
+            .bg("surface-hover")
+            .text_xs()
+            .text_color("text-muted")
+            .nowrap()
+            .tooltip(format!("Running in the background:\n{}", names.join("\n")))
+            .child(spinner())
+            .child(format!("{} running", running.len())),
+    )
 }
 
 fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
@@ -310,7 +324,7 @@ fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
         duration(now.saturating_sub(task.started_at))
     } else {
         let ran = task.ended_at.map(|end| duration(end.saturating_sub(task.started_at)));
-        let ago = task.ended_at.map(|end| ago(end, now));
+        let ago = task.ended_at.map(|end| util::ago(end, now));
         [ran, ago].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     };
     let mut meta = vec![status.to_owned()];
@@ -336,12 +350,9 @@ fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
         .when(selected, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(format!("select:{arg}"))
-        .child(
-            div()
-                .flex_none()
-                .pt(2.)
-                .child(icon(kind_icon(task)).size(14.).text_color(if running { "text" } else { "text-faint" })),
-        )
+        .child(div().flex_none().pt(2.).child(
+            icon(kind_icon(task)).size(14.).text_color(if running { "text" } else { "text-faint" }),
+        ))
         .child(
             div()
                 .flex_1()
@@ -372,8 +383,12 @@ fn row(thread: &str, task: &BackgroundTask, selected: bool, now: u64) -> El {
                 .flex_none()
                 .flex_row()
                 .gap(2.)
-                .when(task.item.is_some(), |d| d.child(button("message", "Go to the tool call", "reveal")))
-                .when(task.output_file.is_some(), |d| d.child(button("file", "Open its output", "output")))
+                .when(task.item.is_some(), |d| {
+                    d.child(button("message", "Go to the tool call", "reveal"))
+                })
+                .when(task.output_file.is_some(), |d| {
+                    d.child(button("file", "Open its output", "output"))
+                })
                 .when(running, |d| d.child(button("stop", "Stop it", "stop"))),
         )
 }
@@ -415,16 +430,6 @@ fn duration(secs: u64) -> String {
     }
 }
 
-/// "just now", "3 min ago", "2 h ago", "5 days ago".
-fn ago(then: u64, now: u64) -> String {
-    match now.saturating_sub(then) {
-        0..60 => "just now".into(),
-        s @ 60..3600 => format!("{} min ago", s / 60),
-        s @ 3600..86400 => format!("{} h ago", s / 3600),
-        s => format!("{} days ago", s / 86400),
-    }
-}
-
 /// How a key looks in the hint line: "↓", "↩", "x".
 fn key_label(key: &str) -> String {
     match key {
@@ -447,8 +452,9 @@ mod tests {
         assert_eq!(duration(184), "3m 04s");
         assert_eq!(duration(3720), "1h 02m");
         assert_eq!(exit_code("Background command \"x\" completed (exit code 0)"), None);
-        assert_eq!(exit_code("Background command \"x\" failed (exit code 2)").as_deref(), Some("exit 2"));
-        assert_eq!(ago(100, 100), "just now");
-        assert_eq!(ago(0, 7200), "2 h ago");
+        assert_eq!(
+            exit_code("Background command \"x\" failed (exit code 2)").as_deref(),
+            Some("exit 2")
+        );
     }
 }

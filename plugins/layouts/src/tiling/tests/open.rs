@@ -144,7 +144,9 @@ fn beside_splits_across_the_longer_side() {
     t.focus(3);
     t.place("thread:a", Placement::Beside);
     let a = t.focused;
-    assert!(matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3));
+    assert!(
+        matches!(&t.root, Tile::Split { axis: Axis::Horizontal, children, .. } if children.len() == 3)
+    );
     // Now 40% wide and full height (0.64 vs 1 at 16:10): split down.
     t.place("thread:b", Placement::Beside);
     let (w, h) = t.root.extent(t.focused).unwrap();
@@ -253,13 +255,43 @@ fn cmd_n_shows_the_picker_in_place_and_goes_back() {
     let mut t = Tiling::default();
     t.place("thread:x", Placement::Auto);
     let pane = t.focused;
+    assert!(!t.shows_picker());
     // ⌘N: the same pane shows its picker; what it showed is in its history.
     assert!(t.show_picker(pane));
+    assert!(t.shows_picker());
     let p = t.root.pane(pane).unwrap();
-    assert_eq!((t.focused, p.show.as_str(), p.back.clone()), (pane, "", vec!["thread:x".to_owned()]));
+    assert_eq!(
+        (t.focused, p.show.as_str(), p.back.clone()),
+        (pane, "", vec!["thread:x".to_owned()])
+    );
     // Back again (Escape, ⌘[): the picker isn't a place to come forward to.
     let p = t.root.pane_mut(pane).unwrap();
     assert!(p.step(false, |_| true));
     assert_eq!(p.show, "thread:x");
     assert!(!p.can_step(true));
+    assert!(!t.shows_picker());
+}
+
+#[test]
+fn the_sidebar_is_never_shown_twice() {
+    // Sidebar (2) · 3.
+    let mut t = Tiling::default();
+    let count = |t: &Tiling| {
+        ids(t).iter().filter(|id| t.root.pane(**id).unwrap().tab_shows().contains(&SIDEBAR)).count()
+    };
+    for how in [How::Auto, How::Replace, How::Beside, How::Tab] {
+        assert_eq!(t.put(SIDEBAR, how, None), Ok(2));
+        assert_eq!(t.put(SIDEBAR, how, Some(3)), Ok(2));
+    }
+    assert!(t.put_in(3, SIDEBAR));
+    t.open_in_tab(SIDEBAR);
+    t.drop_tab(3, SIDEBAR, None);
+    assert_eq!(ids(&t), vec![2, 3]);
+    assert_eq!(count(&t), 1);
+    assert_eq!(t.focused, 2);
+    // Closed, it can be shown again.
+    assert!(t.close_reference(SIDEBAR));
+    assert_eq!(count(&t), 0);
+    assert!(t.put(SIDEBAR, How::Auto, None).is_ok());
+    assert_eq!(count(&t), 1);
 }

@@ -58,10 +58,14 @@ impl Persist for Tile {
                 (Some(show), _, _) => show,
                 // Saved before panes held references.
                 (None, Some(panel), _) => format!("panel:{panel}"),
-                (None, None, Some(thread)) => format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default()),
+                (None, None, Some(thread)) => {
+                    format!("thread:{}", Option::<String>::from_json(thread)?.unwrap_or_default())
+                }
                 (None, None, None) => return None,
             };
-            let history = |v: &Value, key: &str| v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default();
+            let history = |v: &Value, key: &str| {
+                v.get(key).and_then(Vec::<String>::from_json).unwrap_or_default()
+            };
             // Named since tabs can be renamed.
             let name = TabName::load;
             // Its other tabs (saved since panes have tabs).
@@ -72,7 +76,12 @@ impl Persist for Tile {
                     tabs.iter()
                         .filter_map(|t| {
                             let show = t.get("show").and_then(String::from_json)?;
-                            Some(Tab { show, back: history(t, "back"), forward: history(t, "forward"), name: name(t) })
+                            Some(Tab {
+                                show,
+                                back: history(t, "back"),
+                                forward: history(t, "forward"),
+                                name: name(t),
+                            })
                         })
                         .collect()
                 })
@@ -94,17 +103,30 @@ impl Persist for Tile {
             "vertical" => Axis::Vertical,
             _ => return None,
         };
-        let children = value
-            .get("children")?
-            .as_array()?
-            .iter()
-            .map(Tile::from_json)
-            .collect::<Option<Vec<_>>>()?;
+        let saved = value.get("children")?.as_array()?;
+        let saved_sizes = value
+            .get("sizes")
+            .and_then(Vec::<f32>::from_json)
+            .filter(|s| s.len() == saved.len())
+            .unwrap_or_default();
+        // A tile this build can't read (hand-edited, or from a newer one) is
+        // left out; its siblings, and the rest of the tree, stay.
+        let mut children = Vec::with_capacity(saved.len());
+        let mut sizes = Vec::with_capacity(saved.len());
+        for (ix, child) in saved.iter().enumerate() {
+            if let Some(tile) = Tile::from_json(child) {
+                children.push(tile);
+                sizes.extend(saved_sizes.get(ix));
+            }
+        }
         if children.is_empty() {
             return None;
         }
-        let sizes = value.get("sizes").and_then(Vec::<f32>::from_json).unwrap_or_default();
-        let sizes = if sizes.len() == children.len() { normalized(&sizes) } else { vec![1. / children.len() as f32; children.len()] };
+        let sizes = if sizes.len() == children.len() {
+            normalized(&sizes)
+        } else {
+            vec![1. / children.len() as f32; children.len()]
+        };
         let mut tile = Tile::Split { id, axis, sizes, children };
         tile.simplify();
         Some(tile)
@@ -134,6 +156,12 @@ impl Persist for Tiling {
         map.insert("focused".into(), self.focused.to_json());
         map.insert("recent".into(), self.recent.to_json());
         map.insert("sidebar_share".into(), self.sidebar_share.to_json());
+        if self.focus_mode {
+            map.insert("focus_mode".into(), true.to_json());
+        }
+        // Kept so a closed pane's id isn't given to a new one after a restart:
+        // plugins key a pane's state by its slot (`pane-<id>`).
+        map.insert("next_id".into(), self.next_id.to_json());
         Value::Object(map)
     }
 
@@ -150,12 +178,19 @@ impl Persist for Tiling {
         }
         let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
-            next_id: root.max_id() + 1,
+            next_id: value
+                .get("next_id")
+                .and_then(u32::from_json)
+                .unwrap_or(0)
+                .max(root.max_id() + 1),
             // The workspace sets it (`rebase`); trees from before workspaces start at 0.
             base: 0,
             project: None,
             focused,
-            recent: value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_else(|| vec![focused]),
+            recent: value
+                .get("recent")
+                .and_then(Vec::<u32>::from_json)
+                .unwrap_or_else(|| vec![focused]),
             root,
             menu: None,
             tab_menu: None,
@@ -163,16 +198,15 @@ impl Persist for Tiling {
             query: None,
             picked: 0,
             awaiting_thread: None,
-            awaiting_terminal: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,
             stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
+            focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
             added: None,
-            flash: None,
+            resize: None,
             elsewhere: Vec::new(),
-            jump: None,
             history: History::default(),
         })
     }

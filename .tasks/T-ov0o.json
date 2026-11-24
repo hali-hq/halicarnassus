@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795491225,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-sdk-api, merged 06b144d: Default for the SDK's host input records (built-ins use ..Default::default() where they don't set every field), JSON surrogate pairing and MAX_DEPTH 512, Persist 64-bit documented, rt.rs SAFETY comments, capability/WIT doc drift fixed (doc-only WIT change), slot() deprecated, #![warn(missing_docs)] (el/agent/import follow up in T-eyhz). #[non_exhaustive] left for the next breaking change.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795490066,
+  "description": "From the 2026-11-23 code review.\n\n- **WIT input records have no `Default`** (`plugins/sdk/src/lib.rs:380-398`: only `ThreadOptions`, `PermissionRules`). Plugins build `NotificationSpec`, `SendOptions`, `CatalogEntry`, `CommandState`, `BackdropSpec`, `MentionSource`, `WorkspaceContext` as struct literals (17 built-in files), so adding a WIT field (the \"additive\" path in project.md) breaks every such plugin. Add `impl Default` (itself additive), document `..Default::default()`, move built-ins over.\n- `json.rs:288-293` joins a high surrogate with any following `\\u` escape; the parser recurses without a depth limit (stack overflow on deep props/kv). Cap at ~512.\n- `Persist` for `u64`/`i64`/`usize` goes through `f64` (`json.rs:347-359`): silent precision loss above 2^53, undocumented.\n- `rt.rs` unsafe has no SAFETY comments (sound against wit-bindgen 0.63's `rt`); note in `gen/` to re-compare on a bump.\n- Docs drift: `ManifestBuilder::capability` and the WIT omit `web`/`agent-provider`/`importer`; `ui-event::action` omits `link`/`cmd-click`. No `#![warn(missing_docs)]`. `agent::Request`/`Command`, `import::Request` aren't `#[non_exhaustive]` (do it with the next breaking change). `slot()` should be `#[deprecated]`.",
+  "id": "T-ov0o",
+  "labels": [
+    "sdk"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "done",
+  "title": "SDK API hygiene: Default for WIT input records, JSON parser limits, docs",
+  "updated": 1795491225
+}

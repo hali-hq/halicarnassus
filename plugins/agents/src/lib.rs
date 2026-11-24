@@ -22,7 +22,7 @@ const SUMMARY: &str = "summary";
 const ROWS: &str = "rows";
 /// Tools that start a subagent.
 const AGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
-/// Steps shown for the selected agent (the latest).
+/// Steps shown for the open agent (the latest).
 const STEPS_SHOWN: usize = 8;
 /// Characters of its prompt and of its result shown.
 const PROMPT_CHARS: usize = 600;
@@ -30,9 +30,10 @@ const RESULT_CHARS: usize = 2000;
 const TICK_MS: u32 = 1000;
 
 /// Keys taken while the section has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 5] = [
+const KEYS: [(&str, &str, &[&str]); 6] = [
     ("next", "Agents: Next agent", &["down", "j"]),
     ("prev", "Agents: Previous agent", &["up", "k"]),
+    ("toggle", "Agents: Close the open agent, or open the newest", &["space"]),
     ("reveal", "Agents: Go to the tool call that started it", &["enter"]),
     ("output", "Agents: Open its transcript (JSONL)", &["o"]),
     ("stop", "Agents: Stop it", &["x"]),
@@ -63,12 +64,15 @@ struct Transcript {
 #[derive(Default)]
 struct Agents {
     transcripts: HashMap<String, Transcript>,
-    /// Per thread: the selected agent's item.
-    selected: HashMap<String, u64>,
+    /// Per thread: the open agent's item. None is open until one is picked.
+    open: HashMap<String, u64>,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
-    ticking: bool,
+    /// The pending tick's token. Timers outlive a reload: one an earlier
+    /// instance armed has another token and is dropped, so the chains
+    /// don't double up.
+    ticking: Option<String>,
 }
 
 /// A call with what the host knows of its task.
@@ -98,7 +102,9 @@ enum Status {
 impl Plugin for Agents {
     fn manifest(&self) -> Manifest {
         let mut m = manifest(ID, "Agents")
-            .description("A thread's subagents: what each is doing or did, in the conversation's drawer")
+            .description(
+                "A thread's subagents: what each is doing or did, in the conversation's drawer",
+            )
             .panel(SECTION, "Subagents")
             .panel(SUMMARY, "Subagents: summary");
         for (name, title, defaults) in KEYS {
@@ -123,9 +129,10 @@ impl Plugin for Agents {
             return div();
         };
         let agents = self.agents(&thread);
-        if agents.iter().any(|a| a.status == Status::Running) && !self.ticking {
-            self.ticking = true;
-            host::set_timer(TICK_MS, "tick");
+        if agents.iter().any(|a| a.status == Status::Running) && self.ticking.is_none() {
+            let token = timer_token("tick");
+            host::set_timer(TICK_MS, &token);
+            self.ticking = Some(token);
         }
         match view.surface.as_str() {
             SUMMARY => summary(&agents),
@@ -140,9 +147,11 @@ impl Plugin for Agents {
             self.view = Some((view.id, thread));
         }
         match event {
-            UiEvent::Timer(_) => {
-                self.ticking = false;
-                host::request_render();
+            UiEvent::Timer(t) => {
+                if self.ticking.as_ref() == Some(&t) {
+                    self.ticking = None;
+                    host::request_render();
+                }
             }
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
@@ -158,7 +167,7 @@ impl Plugin for Agents {
             }
             HostEvent::ThreadDeleted(thread) => {
                 self.transcripts.remove(&thread);
-                self.selected.remove(&thread);
+                self.open.remove(&thread);
             }
             _ => {}
         }
@@ -178,14 +187,17 @@ impl Agents {
                 _ => {}
             }
             let call = match host::thread_item(thread, key.id) {
-                Some(Item::Tool(tool)) if AGENT_TOOLS.contains(&tool.name.as_str()) => Some(call_of(key.id, tool)),
+                Some(Item::Tool(tool)) if AGENT_TOOLS.contains(&tool.name.as_str()) => {
+                    Some(call_of(key.id, tool))
+                }
                 _ => None,
             };
             transcript.seen.insert(key.id, (key.rev, call));
         }
         let tasks = host::thread_tasks(thread);
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let mut calls: Vec<&Call> = transcript.seen.values().filter_map(|(_, c)| c.as_ref()).collect();
+        let mut calls: Vec<&Call> =
+            transcript.seen.values().filter_map(|(_, c)| c.as_ref()).collect();
         calls.sort_by_key(|c| std::cmp::Reverse(c.item));
         calls
             .into_iter()
@@ -206,18 +218,19 @@ impl Agents {
 
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
             self.keys = Some(keys);
         }
     }
 
-    /// The selected agent: the one picked, else the newest.
-    fn selected_index(&self, thread: &str, agents: &[Agent]) -> Option<usize> {
-        let picked = self.selected.get(thread);
-        picked
-            .and_then(|item| agents.iter().position(|a| a.call.item == *item))
-            .or((!agents.is_empty()).then_some(0))
+    /// The open agent, if one was picked and is still there.
+    fn open_index(&self, thread: &str, agents: &[Agent]) -> Option<usize> {
+        let picked = self.open.get(thread)?;
+        agents.iter().position(|a| a.call.item == *picked)
     }
 
     fn section(&mut self, view: &ViewInfo, thread: &str, agents: &[Agent]) -> El {
@@ -231,16 +244,17 @@ impl Agents {
                         .text_color("text-faint"),
                 );
         }
-        let selected = self.selected_index(thread, agents);
+        let open_ix = self.open_index(thread, agents);
         let now = host::now();
         let rows = agents.iter().enumerate().map(|(ix, agent)| {
-            let open = Some(ix) == selected;
+            let open = Some(ix) == open_ix;
             let row = row(thread, agent, open, now);
             if open { div().flex_col().child(row).child(detail(thread, agent)) } else { row }
         });
         let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
         let hints = [
-            format!("{}{} select", key("prev"), key("next")),
+            format!("{}{} open", key("prev"), key("next")),
+            format!("{} close", key("toggle")),
             format!("{} go to call", key("reveal")),
             format!("{} transcript", key("output")),
             format!("{} stop", key("stop")),
@@ -249,7 +263,17 @@ impl Agents {
             .size_full()
             .flex_col()
             .on_click(action("focus", view.id))
-            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().p(6.).gap(2.).children(rows))
+            .child(
+                div()
+                    .id(ROWS)
+                    .flex_1()
+                    .min_h_0()
+                    .scroll_y()
+                    .flex_col()
+                    .p(6.)
+                    .gap(2.)
+                    .children(rows),
+            )
             .child(
                 div()
                     .flex_none()
@@ -274,10 +298,19 @@ impl Agents {
         }
         let Some((thread, item)) = arg.split_once('|') else { return };
         let Ok(item) = item.parse::<u64>() else { return };
-        self.selected.insert(thread.to_owned(), item);
+        // Clicking the open agent closes it; anything else opens the one acted on.
+        if name == "select" && self.open.get(thread) == Some(&item) {
+            self.open.remove(thread);
+            return;
+        }
+        self.open.insert(thread.to_owned(), item);
         let task = host::thread_tasks(thread).into_iter().find(|t| t.item == Some(item));
         match name {
-            "reveal" => host::call_plugin("hal.conversation", "reveal", &[thread.to_owned(), item.to_string()]),
+            "reveal" => host::call_plugin(
+                "hal.conversation",
+                "reveal",
+                &[thread.to_owned(), item.to_string()],
+            ),
             "output" => {
                 if let Some(file) = task.and_then(|t| t.output_file) {
                     host::open(&Ref::file(file).as_string(), Placement::Beside);
@@ -294,22 +327,31 @@ impl Agents {
     }
 
     fn key(&mut self, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
             return;
         };
         let Some((_, thread)) = self.view.clone() else { return };
         let agents = self.agents(&thread);
-        let Some(here) = self.selected_index(&thread, &agents) else { return };
-        let step = match *name {
-            "next" => 1,
-            "prev" => -1,
-            other => {
+        let here = self.open_index(&thread, &agents);
+        let next = match (*name, here) {
+            ("toggle", Some(_)) => {
+                self.open.remove(&thread);
+                return;
+            }
+            // With none open, these open the newest.
+            ("next" | "prev" | "toggle", None) => Some(0),
+            ("next", Some(here)) => Some(here + 1),
+            ("prev", Some(here)) => here.checked_sub(1),
+            (other, Some(here)) => {
                 let item = agents[here].call.item;
                 return self.action(&format!("{other}:{thread}|{item}"));
             }
+            (_, None) => None,
         };
-        let Some(next) = here.checked_add_signed(step).filter(|ix| *ix < agents.len()) else { return };
-        self.selected.insert(thread.clone(), agents[next].call.item);
+        let Some(next) = next.filter(|ix| *ix < agents.len()) else { return };
+        self.open.insert(thread.clone(), agents[next].call.item);
         host::scroll_to_child(ROWS, u32::try_from(next).unwrap_or(u32::MAX));
     }
 }
@@ -398,11 +440,9 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         Status::Failed => ("Failed", "danger"),
         Status::Stopped => ("Stopped", "text-faint"),
     };
-    let tools = agent
-        .task
-        .as_ref()
-        .and_then(|t| t.tool_uses)
-        .unwrap_or_else(|| call.steps.iter().filter(|s| matches!(s, SubStep::Tool(_))).count() as u64);
+    let tools = agent.task.as_ref().and_then(|t| t.tool_uses).unwrap_or_else(|| {
+        call.steps.iter().filter(|s| matches!(s, SubStep::Tool(_))).count() as u64
+    });
     let mut meta = vec![status.to_owned()];
     if tools > 0 {
         meta.push(format!("{tools} tool{}", if tools == 1 { "" } else { "s" }));
@@ -438,12 +478,13 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         .when(open, |d| d.bg("surface-hover"))
         .hover(|s| s.bg("surface-hover"))
         .on_click(format!("select:{arg}"))
-        .child(
-            div()
-                .flex_none()
-                .pt(2.)
-                .child(icon("bot").size(14.).text_color(if agent.status == Status::Running { "text" } else { "text-faint" })),
-        )
+        .child(div().flex_none().pt(2.).child(
+            icon("bot").size(14.).text_color(if agent.status == Status::Running {
+                "text"
+            } else {
+                "text-faint"
+            }),
+        ))
         .child(
             div()
                 .flex_1()
@@ -456,7 +497,15 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
                         .items_center()
                         .gap(6.)
                         .min_w_0()
-                        .child(div().min_w_0().truncate().text_sm().text_color("text").tooltip(call.description.clone()).child(title(call)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color("text")
+                                .tooltip(call.description.clone())
+                                .child(title(call)),
+                        )
                         .when(!call.kind.is_empty(), |d| {
                             d.child(
                                 div()
@@ -486,12 +535,13 @@ fn row(thread: &str, agent: &Agent, open: bool, now: u64) -> El {
         )
 }
 
-/// The selected agent, opened: its prompt, its latest steps, its result,
+/// The open agent: its prompt, its latest steps, its result,
 /// and what you can do with it.
 fn detail(thread: &str, agent: &Agent) -> El {
     let call = &agent.call;
     let arg = format!("{thread}|{}", call.item);
-    let heading = |label: &str| text(label.to_owned()).text_xs().semibold().text_color("text-faint");
+    let heading =
+        |label: &str| text(label.to_owned()).text_xs().semibold().text_color("text-faint");
     let tools: Vec<&SubTool> = call
         .steps
         .iter()
@@ -514,7 +564,9 @@ fn detail(thread: &str, agent: &Agent) -> El {
             .min_w_0()
             .child(div().flex_none().w(10.).text_color(color).child(mark))
             .child(div().flex_none().text_color("text-muted").child(t.name.clone()))
-            .child(div().min_w_0().truncate().mono().text_color("text-faint").child(t.summary.clone()))
+            .child(
+                div().min_w_0().truncate().mono().text_color("text-faint").child(t.summary.clone()),
+            )
     });
     // A background agent's call returns at once ("launched…"): its result
     // is the report it hands back.
@@ -526,7 +578,8 @@ fn detail(thread: &str, agent: &Agent) -> El {
     .map(|text| clip(&text, RESULT_CHARS));
     let output_file = agent.task.as_ref().and_then(|t| t.output_file.clone());
     let running_task = agent.task.as_ref().is_some_and(|t| t.status == "running");
-    let button = |label: &str, act: &str| ghost_button(label.to_owned()).on_click(format!("{act}:{arg}"));
+    let button =
+        |label: &str, act: &str| ghost_button(label.to_owned()).on_click(format!("{act}:{arg}"));
     div()
         .ml(30.)
         .mr(8.)
@@ -534,13 +587,22 @@ fn detail(thread: &str, agent: &Agent) -> El {
         .flex_col()
         .gap(8.)
         .when(!call.prompt.is_empty(), |d| {
-            d.child(heading("Asked"))
-                .child(div().text_xs().text_color("text-muted").max_lines(6).child(clip(&call.prompt, PROMPT_CHARS)))
+            d.child(heading("Asked")).child(
+                div()
+                    .text_xs()
+                    .text_color("text-muted")
+                    .max_lines(6)
+                    .child(clip(&call.prompt, PROMPT_CHARS)),
+            )
         })
         .when(!shown.is_empty(), |d| {
             let more = tools.len() - shown.len();
-            d.child(heading(&if more > 0 { format!("Latest steps ({more} before)") } else { "Steps".to_owned() }))
-                .child(div().flex_col().gap(2.).children(steps))
+            d.child(heading(&if more > 0 {
+                format!("Latest steps ({more} before)")
+            } else {
+                "Steps".to_owned()
+            }))
+            .child(div().flex_col().gap(2.).children(steps))
         })
         .when_some(result, |d, result| {
             d.child(heading(if agent.status == Status::Failed { "Error" } else { "Result" }))

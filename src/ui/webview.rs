@@ -9,15 +9,19 @@
 //! Every frame, the node's canvas puts the page where the node is ([`place`]),
 //! and the root's last canvas ([`end_frame`]) hides the pages no node drew, or
 //! all of them while something GPUI draws is over the app (a modal window, an
-//! approval card), since nothing GPUI draws can cover a native view. A covered
-//! page shows a snapshot of itself instead, once WebKit has taken one.
+//! approval card), since nothing GPUI draws can cover a native view. The
+//! exception is a page the modal's own panel shows (a video in a preview): it's
+//! over the modal, not under it ([`Cover::AllBut`]). A covered page shows a
+//! snapshot of itself instead, once WebKit has taken one.
 //!
 //! **The keyboard.** A page takes it when clicked (it becomes AppKit's first
 //! responder); GPUI then focuses the view that drew it, so the app knows which
 //! pane is active, and GPUI's ⌘-shortcuts still work: AppKit offers key
 //! equivalents to GPUI's view first. Plain keys go to the page. A click
 //! anywhere GPUI draws, or GPUI's focus moving to another view (⌘L, ⌘K…), hands
-//! the keyboard back to GPUI's view.
+//! the keyboard back to GPUI's view. A page that had it when something covered
+//! it (⌘K, Settings) gets it back once it's uncovered, if GPUI's focus went
+//! back to its view.
 //!
 //! WebKit calls back on the main thread, outside any GPUI context: callbacks
 //! only queue an [`Event`], which a task in the app handles (`init`).
@@ -36,12 +40,16 @@ use objc2::{
     AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _,
     define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
+    runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
     NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventModifierFlags,
     NSImage, NSResponder, NSView, NSWindowOrderingMode,
+};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorSpace, CGColorSpaceModel, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGImageComponentInfo, CGImagePixelFormatInfo,
 };
 use objc2_foundation::{
     NSArray, NSBundle, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
@@ -49,22 +57,22 @@ use objc2_foundation::{
     NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationType, WKSnapshotConfiguration, WKUIDelegate, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKDownload, WKFindConfiguration, WKFindResult, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKSnapshotConfiguration,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
-use crate::plugins::runtime::{t, wit::hal::plugin::host::WebviewInfo};
+pub mod downloads;
+
+use crate::plugins::runtime::{
+    t,
+    wit::hal::plugin::host::{WebviewDialogInfo, WebviewInfo},
+};
 
 /// The key paths of `WKWebView` that change what `webview-state` says.
-const OBSERVED: [&str; 6] = [
-    "title",
-    "URL",
-    "loading",
-    "estimatedProgress",
-    "canGoBack",
-    "canGoForward",
-];
+const OBSERVED: [&str; 6] =
+    ["title", "URL", "loading", "estimatedProgress", "canGoBack", "canGoForward"];
 
 /// Something WebKit told us, for the app to act on (see [`init`]).
 enum Event {
@@ -72,12 +80,96 @@ enum Event {
     Changed(u32),
     /// Page `handle` took the keyboard.
     Focused(u32),
+    /// Page `handle` opened a JavaScript dialog: it gives up the keyboard,
+    /// and its plugin is told.
+    Dialog(u32),
+    /// Page `handle` started a download: tell its plugin, and keep telling
+    /// it while downloads run.
+    Download(u32),
     /// Page `handle` wants `url` in a new window: open it in a new tab.
     NewWindow(u32, String),
     /// Page `handle` followed a link the browser can't show (mailto:…).
     External(String),
     /// A snapshot for a covered page arrived.
     Snapshot(u32, Arc<RenderImage>),
+    /// A page wants files (`<input type=file>`): ask which.
+    PickFiles { multiple: bool, directories: bool, reply: FilesReply },
+}
+
+/// WebKit's completion handler for an open panel. It's called exactly once:
+/// with the files picked by [`FilesReply::answer`], or with none (cancelled)
+/// when it's dropped unanswered, so a page is never left waiting. (WebKit
+/// raises an Objective-C exception for a handler called twice, or released
+/// uncalled, which would abort the app: `Option::take` and `Drop` rule both
+/// out.) It's `!Send`, so it's only ever called on the main thread.
+struct FilesReply(Option<RcBlock<dyn Fn(*mut NSArray<NSURL>)>>);
+
+impl FilesReply {
+    fn answer(mut self, paths: &[std::path::PathBuf]) {
+        let Some(done) = self.0.take() else { return };
+        if paths.is_empty() {
+            done.call((std::ptr::null_mut(),));
+            return;
+        }
+        let urls: Vec<Retained<NSURL>> = paths
+            .iter()
+            .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
+            .collect();
+        let urls = NSArray::from_retained_slice(&urls);
+        // WebKit takes what it needs from the array during the call.
+        done.call((Retained::as_ptr(&urls).cast_mut(),));
+    }
+}
+
+impl Drop for FilesReply {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done.call((std::ptr::null_mut(),));
+        }
+    }
+}
+
+/// A JavaScript dialog a page waits on (`webview-dialog`), and WebKit's
+/// completion handler for it.
+struct Dialog {
+    info: WebviewDialogInfo,
+    reply: DialogReply,
+}
+
+/// WebKit's completion handler for a JavaScript dialog. It's called exactly
+/// once: with the answer given to [`DialogReply::answer`], or as Cancel when
+/// it's dropped unanswered (the page navigated or closed), so a page's
+/// scripts are never left waiting. (As with [`FilesReply`], twice or never
+/// would be an Objective-C exception.) It's called outside the borrow of
+/// `PAGES`, in case WebKit calls back.
+struct DialogReply(Option<DialogBlock>);
+
+enum DialogBlock {
+    Alert(RcBlock<dyn Fn()>),
+    Confirm(RcBlock<dyn Fn(Bool)>),
+    Prompt(RcBlock<dyn Fn(*mut NSString)>),
+}
+
+impl DialogReply {
+    fn answer(&mut self, ok: bool, text: &str) {
+        match self.0.take() {
+            None => {}
+            Some(DialogBlock::Alert(done)) => done.call(()),
+            Some(DialogBlock::Confirm(done)) => done.call((Bool::new(ok),)),
+            Some(DialogBlock::Prompt(done)) if ok => {
+                let text = NSString::from_str(text);
+                // WebKit copies the string during the call.
+                done.call((Retained::as_ptr(&text).cast_mut(),));
+            }
+            Some(DialogBlock::Prompt(done)) => done.call((std::ptr::null_mut(),)),
+        }
+    }
+}
+
+impl Drop for DialogReply {
+    fn drop(&mut self) {
+        self.answer(false, "");
+    }
 }
 
 struct DelegateIvars {
@@ -106,6 +198,36 @@ define_class!(
             decision.call((self.decide(action),));
         }
 
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response_policy(
+            &self,
+            _web_view: &WKWebView,
+            response: &WKNavigationResponse,
+            decision: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            decision.call((downloads::response_policy(response),));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            downloads::start(self.mtm(), self.ivars().handle, download);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_became_download(
+            &self,
+            _web_view: &WKWebView,
+            _response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            downloads::start(self.mtm(), self.ivars().handle, download);
+        }
+
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             set_error(self.ivars().handle, None);
@@ -120,6 +242,12 @@ define_class!(
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
             self.failed(error);
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            // The page it was asked from is gone.
+            dismiss_dialog(self.ivars().handle);
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
@@ -150,6 +278,58 @@ define_class!(
             }
             None
         }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            // SAFETY: a getter with no arguments on the live parameters WebKit
+            // passed, on the main thread (where WebKit calls its delegates).
+            let multiple = unsafe { parameters.allowsMultipleSelection() };
+            // SAFETY: as above.
+            let directories = unsafe { parameters.allowsDirectories() };
+            // Answered once the user has picked; if the event goes nowhere
+            // (the app is shutting down), dropping it answers "none".
+            send(Event::PickFiles { multiple, directories, reply: FilesReply(Some(done.copy())) });
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_alert(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn()>,
+        ) {
+            self.dialog("alert", message, None, frame, DialogBlock::Alert(done.copy()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_confirm(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(Bool)>,
+        ) {
+            self.dialog("confirm", message, None, frame, DialogBlock::Confirm(done.copy()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_prompt(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            self.dialog("prompt", prompt, default_text, frame, DialogBlock::Prompt(done.copy()));
+        }
     }
 
     impl Delegate {
@@ -174,30 +354,75 @@ impl Delegate {
     }
 
     /// Links WebKit can't show go to their app; ⌘-clicked links open in a
-    /// new tab, as in a browser.
+    /// new tab, as in a browser; links with `download` are saved.
     fn decide(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
         let Some(url) = action_url(action) else {
             return WKNavigationActionPolicy::Allow;
         };
-        let scheme = url
-            .split_once(':')
-            .map(|(s, _)| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !matches!(
-            scheme.as_str(),
-            "http" | "https" | "about" | "data" | "blob" | "file"
-        ) {
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+        if !matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "file") {
             send(Event::External(url));
             return WKNavigationActionPolicy::Cancel;
         }
-        // SAFETY: plain getters on a live action, on the main thread.
-        let (kind, flags) = unsafe { (action.navigationType(), action.modifierFlags()) };
+        // SAFETY: getters with no arguments on the live action WebKit passed,
+        // on the main thread (where WebKit calls its delegates).
+        let kind = unsafe { action.navigationType() };
+        // SAFETY: as above.
+        let flags = unsafe { action.modifierFlags() };
+        // SAFETY: as above.
+        let download = unsafe { action.shouldPerformDownload() };
+        if download {
+            return WKNavigationActionPolicy::Download;
+        }
         if kind == WKNavigationType::LinkActivated && flags.contains(NSEventModifierFlags::Command)
         {
             send(Event::NewWindow(self.ivars().handle, url));
             return WKNavigationActionPolicy::Cancel;
         }
         WKNavigationActionPolicy::Allow
+    }
+
+    /// A JavaScript dialog: kept on the page until its plugin answers it.
+    fn dialog(
+        &self,
+        kind: &str,
+        message: &NSString,
+        default_text: Option<&NSString>,
+        frame: &WKFrameInfo,
+        block: DialogBlock,
+    ) {
+        let handle = self.ivars().handle;
+        // SAFETY: a getter with no arguments on the live frame WebKit passed,
+        // on the main thread (where WebKit calls its delegates).
+        let origin = unsafe { frame.securityOrigin() };
+        // SAFETY: as above, on the origin it returned (retained).
+        let host = unsafe { origin.host() }.to_string();
+        // SAFETY: as above.
+        let origin = match unsafe { origin.port() } {
+            port if port > 0 && !host.is_empty() => format!("{host}:{port}"),
+            _ => host,
+        };
+        let dialog = Dialog {
+            info: WebviewDialogInfo {
+                kind: kind.to_owned(),
+                message: message.to_string(),
+                default_text: default_text.map(|t| t.to_string()).unwrap_or_default(),
+                origin,
+            },
+            reply: DialogReply(Some(block)),
+        };
+        // One at a time: a page's scripts wait for each. Anything left over
+        // (an earlier one, or this one with no page to keep it) is answered
+        // as it drops, outside the borrow.
+        let left_over = PAGES.with(|pages| match pages.try_borrow_mut() {
+            Ok(mut pages) => match pages.get_mut(&handle) {
+                Some(page) => page.dialog.replace(dialog),
+                None => Some(dialog),
+            },
+            Err(_) => Some(dialog),
+        });
+        drop(left_over);
+        send(Event::Dialog(handle));
     }
 
     fn failed(&self, error: &NSError) {
@@ -208,10 +433,7 @@ impl Delegate {
         let quiet = (domain == "NSURLErrorDomain" && code == -999)
             || (domain == "WebKitErrorDomain" && code == 102);
         if !quiet {
-            set_error(
-                self.ivars().handle,
-                Some(error.localizedDescription().to_string()),
-            );
+            set_error(self.ivars().handle, Some(error.localizedDescription().to_string()));
         }
         send(Event::Changed(self.ivars().handle));
     }
@@ -272,10 +494,7 @@ fn edit_action(event: &NSEvent) -> Option<Sel> {
     if flags - NSEventModifierFlags::Shift != NSEventModifierFlags::Command {
         return None;
     }
-    let key = event
-        .charactersIgnoringModifiers()?
-        .to_string()
-        .to_lowercase();
+    let key = event.charactersIgnoringModifiers()?.to_string().to_lowercase();
     Some(match (key.as_str(), shift) {
         ("c", false) => sel!(copy:),
         ("v", false) => sel!(paste:),
@@ -316,15 +535,24 @@ struct Page {
     /// Covered in the last frame (see `end_frame`): its snapshot is drawn
     /// in its place.
     covered: bool,
+    /// It had the keyboard when it was covered: it gets it back when it's
+    /// uncovered, if GPUI's focus is back on its view by then.
+    regain_keyboard: bool,
+    /// The JavaScript dialog it's waiting on.
+    dialog: Option<Dialog>,
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
+        // A dialog it waits on goes unanswered (Cancel) while the web view
+        // is still alive: fields drop after this, `web` before `dialog`.
+        if let Some(mut dialog) = self.dialog.take() {
+            dialog.reply.answer(false, "");
+        }
         // SAFETY: we added these observers in `open`, with this observer.
         unsafe {
             for key in OBSERVED {
-                self.web
-                    .removeObserver_forKeyPath(&self.delegate, &NSString::from_str(key));
+                self.web.removeObserver_forKeyPath(&self.delegate, &NSString::from_str(key));
             }
             self.web.setNavigationDelegate(None);
             self.web.setUIDelegate(None);
@@ -334,10 +562,15 @@ impl Drop for Page {
     }
 }
 
+/// Where a converted snapshot goes: (page handle, image).
+type SnapshotSender = mpsc::UnboundedSender<(u32, Arc<RenderImage>)>;
+
 thread_local! {
     static PAGES: RefCell<BTreeMap<u32, Page>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: Cell<u32> = const { Cell::new(0) };
     static EVENTS: RefCell<Option<mpsc::UnboundedSender<Event>>> = const { RefCell::new(None) };
+    /// Snapshots converted on another thread (`Event` isn't `Send`).
+    static SNAPSHOTS: RefCell<Option<SnapshotSender>> = const { RefCell::new(None) };
     /// A page took the keyboard, and GPUI hasn't been told yet: don't hand
     /// the keyboard back to GPUI in the meantime.
     static PENDING_FOCUS: Cell<Option<u32>> = const { Cell::new(None) };
@@ -371,9 +604,7 @@ fn set_error(handle: u32, error: Option<String>) {
 
 fn action_url(action: &WKNavigationAction) -> Option<String> {
     // SAFETY: plain getters on live objects, on the main thread.
-    unsafe { action.request().URL() }
-        .and_then(|url| url.absoluteString())
-        .map(|s| s.to_string())
+    unsafe { action.request().URL() }.and_then(|url| url.absoluteString()).map(|s| s.to_string())
 }
 
 /// Start handling WebKit's events. Call once, at launch.
@@ -391,6 +622,14 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+    let (tx, mut rx) = mpsc::unbounded();
+    SNAPSHOTS.set(Some(tx));
+    cx.spawn(async move |cx| {
+        while let Some((handle, image)) = rx.next().await {
+            cx.update(|cx| handle_events(vec![Event::Snapshot(handle, image)], cx));
+        }
+    })
+    .detach();
 }
 
 fn handle_events(batch: Vec<Event>, cx: &mut App) {
@@ -398,6 +637,19 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     for event in batch {
         match event {
             Event::Changed(handle) => changed.push(handle),
+            Event::Download(handle) => {
+                downloads::tick(cx);
+                changed.push(handle);
+            }
+            Event::Dialog(handle) => {
+                // A page waiting on a dialog can't take keys: they go to
+                // GPUI, for the plugin's dialog.
+                let web = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone()));
+                if let Some(web) = web {
+                    release_keyboard(&web);
+                }
+                changed.push(handle);
+            }
             Event::Focused(handle) => {
                 PENDING_FOCUS.set(None);
                 let view = PAGES.with_borrow(|pages| pages.get(&handle).and_then(|p| p.view));
@@ -416,6 +668,9 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
                 }
             }
             Event::External(url) => cx.open_url(&url),
+            Event::PickFiles { multiple, directories, reply } => {
+                pick_files(multiple, directories, reply, cx)
+            }
             Event::Snapshot(handle, image) => {
                 PAGES.with_borrow_mut(|pages| {
                     if let Some(page) = pages.get_mut(&handle) {
@@ -429,16 +684,48 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     }
     changed.sort_unstable();
     changed.dedup();
-    let targets: Vec<(String, String)> = PAGES.with_borrow(|pages| {
+    let mut targets: Vec<(String, String)> = PAGES.with_borrow(|pages| {
         changed
             .iter()
-            .filter_map(|h| pages.get(h))
+            .filter_map(|h| match pages.get(h) {
+                Some(page) => Some(page),
+                // A page that's closed, with downloads that carry on: its
+                // plugin hears through another of its pages, if it has one.
+                None => {
+                    let plugin = downloads::plugin_of(*h)?;
+                    pages.values().find(|p| p.plugin == plugin)
+                }
+            })
             .map(|p| (p.plugin.clone(), p.on_change.clone()))
             .collect()
     });
+    targets.sort_unstable();
+    targets.dedup();
     for (plugin, action) in targets {
         crate::plugins::registry::dispatch(&plugin, None, t::UiEvent::Action(action), cx);
     }
+}
+
+/// Ask which files (or folders: `<input webkitdirectory>`) to give a page.
+fn pick_files(multiple: bool, directories: bool, reply: FilesReply, cx: &mut App) {
+    let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: !directories,
+        directories,
+        multiple,
+        prompt: Some("Choose".into()),
+    });
+    cx.spawn(async move |_| {
+        let paths = match picked.await {
+            Ok(Ok(Some(paths))) => paths,
+            Ok(Err(err)) => {
+                log!("[webview] couldn't ask for files: {err:#}");
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        reply.answer(&paths);
+    })
+    .detach();
 }
 
 /// One profile per app data folder, kept by WebKit: test instances
@@ -465,7 +752,9 @@ fn data_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
 /// page. The version is the installed Safari's, so the agent matches it.
 fn safari_token() -> String {
     let version = NSBundle::bundleWithPath(&NSString::from_str("/Applications/Safari.app"))
-        .and_then(|b| b.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString")))
+        .and_then(|b| {
+            b.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))
+        })
         .and_then(|v| v.downcast::<NSString>().ok())
         .map(|v| v.to_string())
         .unwrap_or_else(|| "26.0".to_owned());
@@ -476,9 +765,7 @@ fn safari_token() -> String {
 /// version 8 ("custom") UUID so it's never all zeros.
 fn profile_uuid(data_dir: &str) -> String {
     let fnv = |seed: u64| {
-        data_dir
-            .bytes()
-            .fold(seed, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+        data_dir.bytes().fold(seed, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     };
     let (hi, lo) = (fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142));
     let hi = (hi & !0xf000) | 0x8000; // version 8
@@ -523,9 +810,13 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         config.setWebsiteDataStore(&data_store(mtm));
         config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_token())));
         let zero = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+        // Not zero: a local PDF or video loads before the page is first put
+        // anywhere, and WebKit fits one loaded at no size to that for good
+        // instead of refitting it as the page grows.
+        let initial = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.));
         let web = HalWebView::alloc(mtm).set_ivars(WebViewIvars { handle });
         let web: Retained<HalWebView> =
-            msg_send![super(web), initWithFrame: zero, configuration: &*config];
+            msg_send![super(web), initWithFrame: initial, configuration: &*config];
         let delegate = Delegate::new(mtm, handle);
         web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -562,9 +853,14 @@ pub fn open(plugin: &str, url: &str, on_change: &str) -> Result<u32, String> {
         snapshot: None,
         snapshotting: false,
         covered: false,
+        regain_keyboard: false,
+        dialog: None,
     };
-    load(&page.web, url);
+    // Listed first, so an address it can't load is reported for it; loaded
+    // outside the borrow, since WebKit may call back.
+    let web = page.web.clone();
     PAGES.with_borrow_mut(|pages| pages.insert(handle, page));
+    load(&web, url);
     Ok(handle)
 }
 
@@ -582,9 +878,7 @@ fn load(web: &WKWebView, url: &str) {
         if ns_url.isFileURL() {
             // Let it read the folder the file is in (pages load their
             // stylesheets and scripts from beside them).
-            let folder = ns_url
-                .URLByDeletingLastPathComponent()
-                .unwrap_or_else(|| ns_url.clone());
+            let folder = ns_url.URLByDeletingLastPathComponent().unwrap_or_else(|| ns_url.clone());
             web.loadFileURL_allowingReadAccessToURL(&ns_url, &folder);
         } else {
             web.loadRequest(&NSURLRequest::requestWithURL(&ns_url));
@@ -606,21 +900,21 @@ fn set_error_now(web: &WKWebView, error: String) {
 /// back into this module while we use it).
 fn web_of(plugin: &str, handle: u32) -> Option<Retained<HalWebView>> {
     PAGES.with_borrow(|pages| {
-        pages
-            .get(&handle)
-            .filter(|p| p.plugin == plugin)
-            .map(|p| p.web.clone())
+        pages.get(&handle).filter(|p| p.plugin == plugin).map(|p| p.web.clone())
     })
 }
 
 pub fn navigate(plugin: &str, handle: u32, url: &str) {
     if let Some(web) = web_of(plugin, handle) {
+        // Leaving the page: its dialog goes (it might hold up the load).
+        dismiss_dialog(handle);
         load(&web, url);
     }
 }
 
 pub fn back(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         // SAFETY: a live web view, on the main thread.
         unsafe { web.goBack() };
     }
@@ -628,6 +922,7 @@ pub fn back(plugin: &str, handle: u32) {
 
 pub fn forward(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         // SAFETY: as above.
         unsafe { web.goForward() };
     }
@@ -635,6 +930,7 @@ pub fn forward(plugin: &str, handle: u32) {
 
 pub fn reload(plugin: &str, handle: u32) {
     if let Some(web) = web_of(plugin, handle) {
+        dismiss_dialog(handle);
         set_error(handle, None);
         // SAFETY: as above.
         unsafe { web.reload() };
@@ -649,6 +945,10 @@ pub fn stop(plugin: &str, handle: u32) {
 }
 
 pub fn set_zoom(plugin: &str, handle: u32, zoom: f32) {
+    // NaN survives `clamp`; WebKit would get it.
+    if !zoom.is_finite() {
+        return;
+    }
     if let Some(web) = web_of(plugin, handle) {
         // SAFETY: as above.
         unsafe { web.setPageZoom(zoom.clamp(0.25, 5.) as f64) };
@@ -700,10 +1000,7 @@ pub fn close(plugin: &str, handle: u32) {
 /// Close every page `plugin` opened (it was disabled or removed).
 pub fn close_plugin(plugin: &str) {
     let pages: Vec<Page> = PAGES.with_borrow_mut(|pages| {
-        pages
-            .extract_if(.., |_, p| p.plugin == plugin)
-            .map(|(_, p)| p)
-            .collect()
+        pages.extract_if(.., |_, p| p.plugin == plugin).map(|(_, p)| p).collect()
     });
     for page in &pages {
         release_keyboard_from(Some(page));
@@ -713,23 +1010,64 @@ pub fn close_plugin(plugin: &str) {
 
 /// A page that's going away gives the keyboard back to GPUI's view.
 fn release_keyboard_from(page: Option<&Page>) {
-    let Some(page) = page else { return };
-    if has_keyboard(&page.web)
-        && let Some(window) = page.web.window()
+    if let Some(page) = page {
+        release_keyboard(&page.web);
+    }
+}
+
+/// If `web` has the keyboard, it goes back to GPUI's view.
+fn release_keyboard(web: &HalWebView) {
+    if has_keyboard(web)
+        && let Some(window) = web.window()
         && let Some(gpui_view) = GPUI_VIEW.with_borrow(Clone::clone)
     {
         window.makeFirstResponder(Some(&gpui_view));
     }
 }
 
+/// `webview-dialog`.
+pub fn dialog(plugin: &str, handle: u32) -> Option<WebviewDialogInfo> {
+    PAGES.with_borrow(|pages| {
+        pages
+            .get(&handle)
+            .filter(|p| p.plugin == plugin)
+            .and_then(|p| p.dialog.as_ref())
+            .map(|d| d.info.clone())
+    })
+}
+
+/// `webview-answer-dialog`.
+pub fn answer_dialog(plugin: &str, handle: u32, ok: bool, text: &str) {
+    let dialog = PAGES.with_borrow_mut(|pages| {
+        pages.get_mut(&handle).filter(|p| p.plugin == plugin).and_then(|p| p.dialog.take())
+    });
+    // Answered outside the borrow: WebKit may call back meanwhile.
+    if let Some(mut dialog) = dialog {
+        dialog.reply.answer(ok, text);
+        send(Event::Changed(handle));
+    }
+}
+
+/// Page `handle` navigated away from its dialog, or is about to: it goes
+/// unanswered (Cancel).
+fn dismiss_dialog(handle: u32) {
+    // Called from WebKit's callbacks too, which may come while the pages
+    // are borrowed (a page being set up has no dialog).
+    let dialog = PAGES.with(|pages| {
+        pages.try_borrow_mut().ok().and_then(|mut pages| pages.get_mut(&handle)?.dialog.take())
+    });
+    if dialog.is_some() {
+        drop(dialog);
+        send(Event::Changed(handle));
+    }
+}
+
 fn has_keyboard(web: &HalWebView) -> bool {
-    web.window()
-        .and_then(|w| w.firstResponder())
-        .is_some_and(|r| {
-            let r: &AnyObject = &r;
-            let web: &AnyObject = web;
-            std::ptr::eq(r, web)
-        })
+    web.window().and_then(|w| w.firstResponder()).is_some_and(|r| {
+        let r: &AnyObject = &r;
+        let web: &AnyObject = web;
+        std::ptr::eq(r, web)
+    })
 }
 
 /// `webview-state`.
@@ -780,11 +1118,7 @@ pub fn place(
         let page = pages.get_mut(&handle)?;
         page.drawn = Some(Placed { bounds, visible });
         page.view = Some(view);
-        if page.covered {
-            page.snapshot.clone()
-        } else {
-            None
-        }
+        if page.covered { page.snapshot.clone() } else { None }
     })
 }
 
@@ -797,11 +1131,22 @@ pub fn obstruct(bounds: Bounds<Pixels>) {
     }
 }
 
+/// Which pages something GPUI draws over the app covers this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    None,
+    All,
+    /// All but the ones the view with this id drew: the modal's own pages,
+    /// which are over the modal rather than under it.
+    AllBut(u64),
+}
+
 /// After everything else is painted: show the pages drawn this frame where
-/// they were drawn, hide the rest, or hide them all when `covered`. A page
+/// they were drawn, hide the rest, or hide the ones `cover` covers. A page
 /// under something `obstruct` named is hidden too. Also hands the keyboard
-/// back to GPUI when its focus moved off a page's view.
-pub fn end_frame(window: &Window, covered: bool, cx: &App) {
+/// back to GPUI when its focus moved off a page's view, and back to a page
+/// that had it before it was covered once it's uncovered.
+pub fn end_frame(window: &Window, cover: Cover, cx: &App) {
     let obstructions = OBSTRUCTIONS.take();
     let Some((container, gpui_view)) = super::backdrop::container(window) else {
         return;
@@ -809,13 +1154,18 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     GPUI_VIEW.set(Some(gpui_view.clone()));
     let mut to_snapshot = Vec::new();
     let mut give_back = false;
+    let mut regain = None;
     let pending = PENDING_FOCUS.get();
     let height = container.bounds().size.height;
     PAGES.with_borrow_mut(|pages| {
         for (&handle, page) in pages.iter_mut() {
             let drawn = page.drawn.take();
-            let covered = covered
-                || drawn.is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
+            let covered = match cover {
+                Cover::None => false,
+                Cover::All => true,
+                Cover::AllBut(view) => page.view != Some(view),
+            } || drawn
+                .is_some_and(|p| obstructions.iter().any(|o| o.intersects(&p.visible)));
             let was_covered = std::mem::replace(&mut page.covered, covered);
             let show = drawn
                 .filter(|p| {
@@ -831,14 +1181,30 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
             if !covered {
                 page.snapshot = None;
             }
+            let view_focused = || {
+                page.view
+                    .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx))
+            };
             if has_keyboard(&page.web) && pending != Some(handle) {
+                // Covered, it loses the keyboard, and gets it back after.
+                page.regain_keyboard = covered;
                 // The keyboard stays with a shown page only while GPUI's
                 // focus is on the view that drew it.
-                let view_focused = page
-                    .view
-                    .is_some_and(|v| crate::plugins::screen::view_focused_itself(v, window, cx));
-                if show.is_none() || !view_focused {
+                if show.is_none() || !view_focused() {
                     give_back = true;
+                }
+            } else if !covered && page.regain_keyboard {
+                // Uncovered: GPUI gives its view the keyboard back a frame
+                // or two after a modal closes (see `Root::return_keyboard`),
+                // and then so do we; not if its focus moved on to another
+                // view (⌘K opened something), or the page isn't shown. (In
+                // the first frame without it, the modal's view still counts
+                // as focused, and on screen.)
+                if show.is_some() && view_focused() {
+                    page.regain_keyboard = false;
+                    regain = Some(page.web.clone());
+                } else if show.is_none() || (!was_covered && focus_moved_off(page.view, cx)) {
+                    page.regain_keyboard = false;
                 }
             }
             if show == page.shown {
@@ -870,17 +1236,37 @@ pub fn end_frame(window: &Window, covered: bool, cx: &App) {
     if give_back && let Some(ns_window) = gpui_view.window() {
         ns_window.makeFirstResponder(Some(&gpui_view));
     }
+    // After the loop, so its holder is showing again.
+    if let Some(web) = regain
+        && let Some(ns_window) = web.window()
+    {
+        ns_window.makeFirstResponder(Some(&web));
+    }
     for (handle, web) in to_snapshot {
         snapshot(handle, &web);
     }
 }
 
+/// Whether GPUI's focus is on a view on screen other than `view`.
+fn focus_moved_off(view: Option<u64>, cx: &App) -> bool {
+    cx.try_global::<crate::plugins::screen::Screen>().is_some_and(|s| {
+        s.focused.is_some_and(|f| Some(f) != view && s.views.iter().any(|v| v.id == f))
+    })
+}
+
 /// A press somewhere GPUI draws: the keyboard goes back to GPUI's view, if a
-/// page had it. (Presses on a page never reach GPUI.)
+/// page had it, and a page that was covered won't get it back. (Presses on
+/// a page never reach GPUI.)
 pub fn window_pressed(window: &Window) {
     let Some((_, gpui_view)) = super::backdrop::container(window) else {
         return;
     };
+    PAGES.with_borrow_mut(|pages| {
+        // (A press in a modal over it, Settings, doesn't count.)
+        for page in pages.values_mut().filter(|p| !p.covered) {
+            page.regain_keyboard = false;
+        }
+    });
     let page_has_it = PAGES.with_borrow(|pages| pages.values().any(|p| has_keyboard(&p.web)));
     if page_has_it && let Some(ns_window) = gpui_view.window() {
         PENDING_FOCUS.set(None);
@@ -924,67 +1310,259 @@ fn snapshot(handle: u32, web: &HalWebView) {
         let Some(image) = (unsafe { image.as_ref() }) else {
             return;
         };
-        if let Some(image) = render_image(image) {
-            send(Event::Snapshot(handle, image));
+        // Copy the bitmap here (AppKit's objects stay on the main thread);
+        // turn it into pixels on another.
+        let Some(captured) = capture(image) else { return };
+        let Some(snapshots) = SNAPSHOTS.with_borrow(Clone::clone) else { return };
+        let spawned =
+            std::thread::Builder::new().name("webview-snapshot".into()).spawn(move || {
+                if let Some(image) = captured.into_image() {
+                    let _ = snapshots.unbounded_send((handle, image));
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("[webview] couldn't convert a snapshot: {err}");
         }
     });
     // SAFETY: a live web view, on the main thread; the block is 'static.
     unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
 }
 
-/// An `NSImage` as GPUI's image (BGRA).
-fn render_image(image: &NSImage) -> Option<Arc<RenderImage>> {
-    let mut bgra = rgba(image)?;
-    for pixel in bgra.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+/// A snapshot's bitmap, taken out of AppKit on the main thread.
+enum Captured {
+    /// WebKit's own image, in a layout [`PixelLayout`] reads. CoreGraphics
+    /// images are immutable and thread-safe: its pixels are copied out
+    /// wherever this goes, not on the main thread.
+    Cg { image: Retained<CGImage>, layout: PixelLayout },
+    /// 8-bit RGB(A) copied out of a bitmap, rows `row` bytes apart.
+    Plain { bytes: Vec<u8>, width: u32, height: u32, layout: PixelLayout, row: usize },
+    /// Anything else, through PNG.
+    Png(Vec<u8>),
 }
 
-/// An `NSImage`'s pixels. Read straight from its bitmap when it's plain 8-bit
-/// RGB(A), as WebKit's snapshots are (no PNG round trip on the main thread);
-/// through PNG otherwise.
+impl Captured {
+    fn into_rgba(self) -> Option<image::RgbaImage> {
+        match self {
+            Captured::Cg { image, layout } => {
+                let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+                let row = CGImage::bytes_per_row(Some(&image));
+                let provider = CGImage::data_provider(Some(&image))?;
+                let data = CGDataProvider::data(Some(&provider))?;
+                // SAFETY: `data` is the provider's data copied into a new,
+                // immutable `CFData` only we hold, so it can't change while
+                // it's borrowed here.
+                let bytes = unsafe { data.as_bytes_unchecked() };
+                layout.unpack(bytes, u32::try_from(width).ok()?, u32::try_from(height).ok()?, row)
+            }
+            Captured::Plain { bytes, width, height, layout, row } => {
+                layout.unpack(&bytes, width, height, row)
+            }
+            Captured::Png(png) => {
+                image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                    .ok()
+                    .map(|i| i.into_rgba8())
+            }
+        }
+    }
+
+    /// As GPUI's image (BGRA).
+    fn into_image(self) -> Option<Arc<RenderImage>> {
+        let mut bgra = self.into_rgba()?;
+        for pixel in bgra.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+    }
+}
+
+/// Where an 8-bit RGB(A) pixel's channels are in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelLayout {
+    /// Bytes a pixel: 3 or 4.
+    size: usize,
+    /// Byte offsets of red, green and blue in a pixel.
+    rgb: [usize; 3],
+    /// Byte offset of alpha; `None` when opaque (a skipped byte included).
+    alpha: Option<usize>,
+    /// The colors are premultiplied by alpha.
+    premultiplied: bool,
+}
+
+impl PixelLayout {
+    const RGB: Self = Self { size: 3, rgb: [0, 1, 2], alpha: None, premultiplied: false };
+
+    /// A CGImage's layout, if it's one this reads: 8-bit RGB, packed, in
+    /// any of CoreGraphics' 24- and 32-bit orders.
+    fn of_cg(image: &CGImage) -> Option<Self> {
+        let image = Some(image);
+        let rgb = CGImage::color_space(image)
+            .is_some_and(|space| CGColorSpace::model(Some(&space)) == CGColorSpaceModel::RGB);
+        let packed = !CGImage::is_mask(image)
+            && CGImage::pixel_format_info(image) == CGImagePixelFormatInfo::Packed
+            && (CGImage::bitmap_info(image) & CGBitmapInfo::ComponentInfoMask).bits()
+                == CGImageComponentInfo::Integer.0;
+        if !rgb || !packed || CGImage::bits_per_component(image) != 8 {
+            return None;
+        }
+        Self::of_cg_info(
+            CGImage::bits_per_pixel(image),
+            CGImage::alpha_info(image),
+            CGImage::byte_order_info(image),
+        )
+    }
+
+    /// [`PixelLayout::of_cg`] for 8-bit components: `bits` a pixel, alpha
+    /// as `alpha` says, in byte order `order`.
+    fn of_cg_info(
+        bits: usize,
+        alpha: CGImageAlphaInfo,
+        order: CGImageByteOrderInfo,
+    ) -> Option<Self> {
+        if bits == 24 {
+            let default = order == CGImageByteOrderInfo::OrderDefault;
+            return (alpha == CGImageAlphaInfo::None && default).then_some(Self::RGB);
+        }
+        if bits != 32 {
+            return None;
+        }
+        // In the order the alpha info names them (CoreGraphics' "big-endian"
+        // order): alpha, or the byte skipped in its place, first or last.
+        let (rgb, a) = match alpha {
+            CGImageAlphaInfo::PremultipliedLast
+            | CGImageAlphaInfo::Last
+            | CGImageAlphaInfo::NoneSkipLast => ([0, 1, 2], 3),
+            CGImageAlphaInfo::PremultipliedFirst
+            | CGImageAlphaInfo::First
+            | CGImageAlphaInfo::NoneSkipFirst => ([1, 2, 3], 0),
+            _ => return None,
+        };
+        // A little-endian 32-bit word holds them the other way round.
+        let at: fn(usize) -> usize = match order {
+            CGImageByteOrderInfo::OrderDefault | CGImageByteOrderInfo::Order32Big => |i| i,
+            CGImageByteOrderInfo::Order32Little => |i| 3 - i,
+            _ => return None,
+        };
+        let has_alpha =
+            !matches!(alpha, CGImageAlphaInfo::NoneSkipLast | CGImageAlphaInfo::NoneSkipFirst);
+        Some(Self {
+            size: 4,
+            rgb: rgb.map(at),
+            alpha: has_alpha.then(|| at(a)),
+            premultiplied: matches!(
+                alpha,
+                CGImageAlphaInfo::PremultipliedLast | CGImageAlphaInfo::PremultipliedFirst
+            ),
+        })
+    }
+
+    /// `width` × `height` pixels laid out so, rows `row` bytes apart, as
+    /// straight (not premultiplied) RGBA. `None` if `bytes` is too short.
+    fn unpack(self, bytes: &[u8], width: u32, height: u32, row: usize) -> Option<image::RgbaImage> {
+        let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+        let line_len = w.checked_mul(self.size)?;
+        let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+        for y in 0..h {
+            let start = y.checked_mul(row)?;
+            let line = bytes.get(start..start.checked_add(line_len)?)?;
+            for px in line.chunks_exact(self.size) {
+                let [r, g, b] = self.rgb.map(|i| px[i]);
+                let a = self.alpha.map_or(255, |i| px[i]);
+                if self.premultiplied && a < 255 {
+                    out.extend_from_slice(&[
+                        unpremultiply(r, a),
+                        unpremultiply(g, a),
+                        unpremultiply(b, a),
+                        a,
+                    ]);
+                } else {
+                    out.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        image::RgbaImage::from_raw(width, height, out)
+    }
+}
+
+/// A color component premultiplied by `alpha`, back to straight, rounded.
+fn unpremultiply(c: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    let (c, alpha) = (u16::from(c), u16::from(alpha));
+    u8::try_from(((c * 255 + alpha / 2) / alpha).min(255)).unwrap_or(u8::MAX)
+}
+
+/// An `NSImage`'s pixels.
 fn rgba(image: &NSImage) -> Option<image::RgbaImage> {
+    capture(image)?.into_rgba()
+}
+
+/// An `NSImage`'s bitmap: its CGImage when it has one this reads, as
+/// WebKit's snapshots do (nothing is copied yet); else copied out of a
+/// bitmap when that's 8-bit RGB(A), as PNG otherwise.
+fn capture(image: &NSImage) -> Option<Captured> {
+    if let Some(cg) = cg_image(image)
+        && let Some(layout) = PixelLayout::of_cg(&cg)
+    {
+        return Some(Captured::Cg { image: cg, layout });
+    }
     let tiff = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
-    let (w, h) = (
-        usize::try_from(rep.pixelsWide()).ok()?,
-        usize::try_from(rep.pixelsHigh()).ok()?,
-    );
-    let (samples, row) = (
-        usize::try_from(rep.samplesPerPixel()).ok()?,
-        usize::try_from(rep.bytesPerRow()).ok()?,
-    );
+    let (w, h) = (usize::try_from(rep.pixelsWide()).ok()?, usize::try_from(rep.pixelsHigh()).ok()?);
+    let (samples, row) =
+        (usize::try_from(rep.samplesPerPixel()).ok()?, usize::try_from(rep.bytesPerRow()).ok()?);
     let format = rep.bitmapFormat();
     let plain = rep.bitsPerSample() == 8
         && !rep.isPlanar()
         && matches!(samples, 3 | 4)
         && !format.contains(NSBitmapFormat::AlphaFirst)
         && !format.contains(NSBitmapFormat::FloatingPointSamples)
+        && w > 0
+        && h > 0
         && row >= w * samples;
     let data = rep.bitmapData();
     if !plain || data.is_null() {
-        let png = png_bytes(image)?;
-        return image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .ok()
-            .map(|i| i.into_rgba8());
+        return png_bytes(image).map(Captured::Png);
     }
+    let layout = match samples {
+        3 => PixelLayout::RGB,
+        _ => PixelLayout {
+            size: 4,
+            rgb: [0, 1, 2],
+            alpha: Some(3),
+            premultiplied: !format.contains(NSBitmapFormat::AlphaNonpremultiplied),
+        },
+    };
     // SAFETY: a meshed 8-bit bitmap is `bytesPerRow * pixelsHigh` bytes at
-    // `bitmapData`, owned by `rep`, which outlives this slice.
-    let bytes = unsafe { std::slice::from_raw_parts(data, row * h) };
-    let mut out = image::RgbaImage::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
-    for (y, line) in bytes.chunks_exact(row).enumerate() {
-        for (x, px) in line[..w * samples].chunks_exact(samples).enumerate() {
-            let alpha = if samples == 4 { px[3] } else { 255 };
-            // Coordinates are within `w` x `h`, which fit in u32 (checked above).
-            out.put_pixel(
-                x as u32,
-                y as u32,
-                image::Rgba([px[0], px[1], px[2], alpha]),
-            );
-        }
-    }
-    Some(out)
+    // `bitmapData`, owned by `rep`, which outlives this slice (copied here).
+    let bytes = unsafe { std::slice::from_raw_parts(data, row * h) }.to_vec();
+    Some(Captured::Plain {
+        bytes,
+        width: u32::try_from(w).ok()?,
+        height: u32::try_from(h).ok()?,
+        layout,
+        row,
+    })
+}
+
+/// The CGImage behind an `NSImage`, at its full pixel size: the one WebKit
+/// made a snapshot from, handed back as is.
+fn cg_image(image: &NSImage) -> Option<Retained<CGImage>> {
+    // Its biggest bitmap's size in pixels: a null rect would ask for its
+    // size in points, which can be fewer pixels than the bitmap has.
+    let reps = image.representations();
+    let (w, h) = reps
+        .iter()
+        .map(|rep| (rep.pixelsWide(), rep.pixelsHigh()))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .max()?;
+    let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w as f64, h as f64));
+    // SAFETY: `rect` is a valid rect for the call; no context or hints.
+    let cg = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+    // Anything but the bitmap itself (AppKit drew a scaled copy): the
+    // bitmap's own pixels, through the other path.
+    let size = (CGImage::width(Some(&cg)), CGImage::height(Some(&cg)));
+    (size == (usize::try_from(w).ok()?, usize::try_from(h).ok()?)).then_some(cg)
 }
 
 /// An `NSImage` as PNG.
@@ -1030,14 +1608,7 @@ pub fn list() -> Vec<Listed> {
                     web.title().map(|s| s.to_string()).unwrap_or_default(),
                 )
             };
-            Listed {
-                handle,
-                plugin,
-                url,
-                title,
-                shown,
-                focused: has_keyboard(&web),
-            }
+            Listed { handle, plugin, url, title, shown, focused: has_keyboard(&web) }
         })
         .collect()
 }
@@ -1054,15 +1625,30 @@ pub fn default_page() -> Option<u32> {
         .map(|p| p.handle)
 }
 
+/// Page `handle` (any plugin's), for `hal browser`. Not while it waits on a
+/// JavaScript dialog: its scripts and pictures wait too, so nothing would
+/// come back until someone answered it.
+fn web_for_hal(handle: u32) -> Result<Retained<HalWebView>, String> {
+    PAGES.with_borrow(|pages| match pages.get(&handle) {
+        None => Err(format!("There's no page {handle}. `hal browser` lists them.")),
+        Some(page) if page.dialog.is_some() => Err(format!(
+            "Page {handle} is waiting on a JavaScript dialog (alert, confirm or prompt): \
+             answer it in its pane first."
+        )),
+        Some(page) => Ok(page.web.clone()),
+    })
+}
+
 /// Run `js` in page `handle` (any plugin's) and get its result as text:
 /// strings as they are, other values as JSON.
 pub fn eval(handle: u32, js: &str) -> oneshot::Receiver<Result<String, String>> {
     let (tx, rx) = oneshot::channel();
-    let Some(web) = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone())) else {
-        let _ = tx.send(Err(format!(
-            "There's no page {handle}. `hal browser` lists them."
-        )));
-        return rx;
+    let web = match web_for_hal(handle) {
+        Ok(web) => web,
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return rx;
+        }
     };
     let tx = RefCell::new(Some(tx));
     let done = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
@@ -1111,10 +1697,7 @@ fn js_value(value: &AnyObject) -> String {
             .flatten()
     };
     let unwrap = |s: String| {
-        s.strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .map(str::to_owned)
-            .unwrap_or(s)
+        s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(str::to_owned).unwrap_or(s)
     };
     match json {
         Some(data) => unwrap(String::from_utf8_lossy(&data.to_vec()).into_owned()),
@@ -1129,11 +1712,12 @@ fn js_value(value: &AnyObject) -> String {
 /// Save a picture of page `handle` (what's visible of it) as a PNG.
 pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Result<(), String>> {
     let (tx, rx) = oneshot::channel();
-    let Some(web) = PAGES.with_borrow(|pages| pages.get(&handle).map(|p| p.web.clone())) else {
-        let _ = tx.send(Err(format!(
-            "There's no page {handle}. `hal browser` lists them."
-        )));
-        return rx;
+    let web = match web_for_hal(handle) {
+        Ok(web) => web,
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return rx;
+        }
     };
     let tx = RefCell::new(Some(tx));
     let done = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
@@ -1164,15 +1748,15 @@ pub fn screenshot(handle: u32, path: std::path::PathBuf) -> oneshot::Receiver<Re
 /// Pictures of the pages on screen, for a window capture (GPUI's render of
 /// the window can't see them): where each is (its bounds, and the part of it
 /// that's visible, in window points) and its picture, when WebKit has it.
+/// A page waiting on a JavaScript dialog is left out: WebKit can't take its
+/// picture until the dialog's answered.
 #[allow(clippy::type_complexity, reason = "one use, spelled out in the doc")]
-pub fn capture_pages() -> Vec<(
-    Bounds<Pixels>,
-    Bounds<Pixels>,
-    oneshot::Receiver<Option<image::RgbaImage>>,
-)> {
+pub fn capture_pages()
+-> Vec<(Bounds<Pixels>, Bounds<Pixels>, oneshot::Receiver<Option<image::RgbaImage>>)> {
     let shown: Vec<(Placed, Retained<HalWebView>)> = PAGES.with_borrow(|pages| {
         pages
             .values()
+            .filter(|p| p.dialog.is_none())
             .filter_map(|p| Some((p.shown?.0, p.web.clone())))
             .collect()
     });
@@ -1211,17 +1795,11 @@ pub fn paste_page(
     }
     let scale = window_image.width() as f32 / window_width;
     let to_px = |v: Pixels| (v.as_f32() * scale).round().max(0.) as u32;
-    let (w, h) = (
-        to_px(bounds.size.width).max(1),
-        to_px(bounds.size.height).max(1),
-    );
+    let (w, h) = (to_px(bounds.size.width).max(1), to_px(bounds.size.height).max(1));
     let page = image::imageops::resize(page, w, h, image::imageops::FilterType::Triangle);
     let (x0, y0) = (to_px(bounds.origin.x), to_px(bounds.origin.y));
     let (vx0, vy0) = (to_px(visible.origin.x), to_px(visible.origin.y));
-    let (vx1, vy1) = (
-        vx0 + to_px(visible.size.width),
-        vy0 + to_px(visible.size.height),
-    );
+    let (vx1, vy1) = (vx0 + to_px(visible.size.width), vy0 + to_px(visible.size.height));
     for y in vy0..vy1.min(window_image.height()) {
         for x in vx0..vx1.min(window_image.width()) {
             if let Some(pixel) = page.get_pixel_checked(x.wrapping_sub(x0), y.wrapping_sub(y0)) {
@@ -1236,19 +1814,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_captured_snapshot_becomes_bgra() {
+        // Two RGB pixels a row, rows padded to 8 bytes.
+        let bytes = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
+        let captured =
+            Captured::Plain { bytes, width: 2, height: 2, layout: PixelLayout::RGB, row: 8 };
+        let image = captured.into_image().expect("an image");
+        assert_eq!(
+            image.as_bytes(0),
+            Some(&[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255][..])
+        );
+        let rgba = vec![1, 2, 3, 4];
+        let layout = PixelLayout { size: 4, rgb: [0, 1, 2], alpha: Some(3), premultiplied: false };
+        let captured = Captured::Plain { bytes: rgba, width: 1, height: 1, layout, row: 4 };
+        assert_eq!(captured.into_image().expect("an image").as_bytes(0), Some(&[3, 2, 1, 4][..]));
+    }
+
+    #[test]
+    fn cg_layouts_find_each_channel() {
+        use CGImageAlphaInfo as A;
+        use CGImageByteOrderInfo as O;
+        let layout = |alpha, order| PixelLayout::of_cg_info(32, alpha, order);
+        // BGRA in memory, as WebKit's snapshots are.
+        let bgra = layout(A::PremultipliedFirst, O::Order32Little).expect("a layout");
+        assert_eq!((bgra.rgb, bgra.alpha, bgra.premultiplied), ([2, 1, 0], Some(3), true));
+        let rgba = layout(A::Last, O::OrderDefault).expect("a layout");
+        assert_eq!((rgba.rgb, rgba.alpha, rgba.premultiplied), ([0, 1, 2], Some(3), false));
+        let argb = layout(A::First, O::Order32Big).expect("a layout");
+        assert_eq!((argb.rgb, argb.alpha), ([1, 2, 3], Some(0)));
+        let xbgr = layout(A::NoneSkipLast, O::Order32Little).expect("a layout");
+        assert_eq!((xbgr.rgb, xbgr.alpha), ([3, 2, 1], None));
+        assert_eq!(PixelLayout::of_cg_info(24, A::None, O::OrderDefault), Some(PixelLayout::RGB));
+        // What it doesn't read: no alpha in 32 bits, 16-bit orders, alpha only.
+        assert_eq!(layout(A::None, O::OrderDefault), None);
+        assert_eq!(layout(A::Last, O::Order16Little), None);
+        assert_eq!(PixelLayout::of_cg_info(8, A::Only, O::OrderDefault), None);
+    }
+
+    #[test]
+    fn unpacking_straightens_premultiplied_pixels_and_skips_padding() {
+        let bgra = PixelLayout::of_cg_info(
+            32,
+            CGImageAlphaInfo::PremultipliedFirst,
+            CGImageByteOrderInfo::Order32Little,
+        )
+        .expect("a layout");
+        // One opaque pixel, one half-transparent red, then 4 bytes of padding.
+        let bytes = [30, 20, 10, 255, 0, 0, 128, 128, 9, 9, 9, 9];
+        let image = bgra.unpack(&bytes, 2, 1, 12).expect("an image");
+        assert_eq!(image.as_raw(), &[10, 20, 30, 255, 255, 0, 0, 128]);
+        // A transparent pixel stays black, not a division by zero.
+        assert_eq!(unpremultiply(0, 0), 0);
+        assert_eq!(unpremultiply(64, 128), 128);
+        // Too few bytes for the rows it says it has.
+        assert!(bgra.unpack(&bytes, 2, 2, 12).is_none());
+    }
+
+    #[test]
     fn profile_uuids_are_stable_and_well_formed() {
         let a = profile_uuid("/Users/x/Library/Application Support/Halicarnassus");
-        assert_eq!(
-            a,
-            profile_uuid("/Users/x/Library/Application Support/Halicarnassus")
-        );
+        assert_eq!(a, profile_uuid("/Users/x/Library/Application Support/Halicarnassus"));
         assert_ne!(a, profile_uuid("/tmp/hal-test"));
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "8", "version 8");
-        assert!(
-            matches!(&a[19..20], "8" | "9" | "a" | "b"),
-            "RFC 4122 variant"
-        );
+        assert!(matches!(&a[19..20], "8" | "9" | "a" | "b"), "RFC 4122 variant");
     }
 }
-

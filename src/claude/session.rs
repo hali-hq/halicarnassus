@@ -38,7 +38,7 @@ use crate::agent::{AgentCommand, AgentEvent, PermissionRequest, StartConfig};
 pub const CONTEXT_USAGE_REQUEST: &str = "get_context_usage";
 
 pub struct ClaudeSession {
-    stdin: Arc<Mutex<File>>,
+    stdin: StdinWriter,
     child: Arc<ChildHandle>,
     reader: Arc<ReaderCtl>,
     /// The pipes' descriptors, for a handoff (the reader threads own the files).
@@ -64,7 +64,8 @@ impl ChildHandle {
         loop {
             // SAFETY: plain syscall; `status` is a valid out-pointer.
             let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
                 continue;
             }
             self.reaped.store(true, Ordering::Release);
@@ -89,8 +90,10 @@ impl ChildHandle {
 #[derive(Default)]
 struct ReaderCtl {
     pause: AtomicBool,
-    /// The reader is idle at the top of its loop (or gone).
+    /// The reader is idle at the top of its loop.
     parked: AtomicBool,
+    /// The reader has ended: as good as parked, and `pause` can't undo it.
+    done: AtomicBool,
     /// Bytes read but not yet a complete line.
     partial: Mutex<Vec<u8>>,
     /// Events sent to the UI, and events the UI has handled: equal once the
@@ -99,11 +102,75 @@ struct ReaderCtl {
     handled: Arc<AtomicU64>,
 }
 
+/// Writes lines to the CLI's stdin on a thread of its own, in order. A
+/// message with images is megabytes, more than the pipe holds: written from
+/// the main thread, a CLI that stops reading would freeze the window.
+struct StdinWriter {
+    lines: std::sync::mpsc::Sender<Vec<u8>>,
+    state: Arc<WriterState>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Lines handed to the thread, and lines it's done with: equal when
+    /// nothing is waiting to be written (a handoff waits for that).
+    queued: AtomicU64,
+    done: AtomicU64,
+    /// Why writing failed (the CLI is gone): later lines are dropped.
+    failed: std::sync::OnceLock<String>,
+}
+
+impl StdinWriter {
+    fn spawn(mut stdin: File) -> Self {
+        let (lines, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let state = Arc::new(WriterState::default());
+        let shared = state.clone();
+        std::thread::Builder::new()
+            .name("claude-stdin".into())
+            .spawn(move || {
+                for line in rx {
+                    if shared.failed.get().is_none()
+                        && let Err(err) = stdin.write_all(&line).and_then(|()| stdin.flush())
+                    {
+                        let _ = shared.failed.set(err.to_string());
+                    }
+                    shared.done.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+            .expect("spawn stdin writer");
+        StdinWriter { lines, state }
+    }
+
+    /// Queue `line`. An error only if an earlier write failed: this one
+    /// fails later, if it does, and the CLI's exit says so.
+    fn write(&self, line: Vec<u8>) -> Result<()> {
+        if let Some(err) = self.state.failed.get() {
+            return Err(anyhow!("couldn't write to Claude: {err}"));
+        }
+        self.state.queued.fetch_add(1, Ordering::AcqRel);
+        self.lines.send(line).map_err(|_| {
+            self.state.queued.fetch_sub(1, Ordering::AcqRel);
+            anyhow!("Claude's input is closed")
+        })
+    }
+
+    /// Everything queued has been written (or dropped).
+    fn idle(&self) -> bool {
+        self.state.done.load(Ordering::Acquire) == self.state.queued.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SessionFds {
     pub stdin: RawFd,
     pub stdout: RawFd,
     pub stderr: RawFd,
+}
+
+impl SessionFds {
+    pub fn all(self) -> [RawFd; 3] {
+        [self.stdin, self.stdout, self.stderr]
+    }
 }
 
 /// A live session, as handed to the next build of the app.
@@ -201,9 +268,8 @@ impl ClaudeSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to start {}", bin.display()))?;
+        let mut child =
+            cmd.spawn().with_context(|| format!("failed to start {}", bin.display()))?;
         let stdin = File::from(OwnedFd::from(child.stdin.take().context("no stdin")?));
         let stdout = File::from(OwnedFd::from(child.stdout.take().context("no stdout")?));
         let stderr = File::from(OwnedFd::from(child.stderr.take().context("no stderr")?));
@@ -228,9 +294,8 @@ impl ClaudeSession {
             set_cloexec(fd, true);
             file
         };
-        let partial = base64::engine::general_purpose::STANDARD
-            .decode(&handoff.partial)
-            .unwrap_or_default();
+        let partial =
+            base64::engine::general_purpose::STANDARD.decode(&handoff.partial).unwrap_or_default();
         let mut session = Self::start(
             handoff.pid,
             own(handoff.fds.stdin),
@@ -267,9 +332,9 @@ impl ClaudeSession {
         crate::live::register(pid);
         let reader = Arc::new(ReaderCtl { partial: Mutex::new(partial), ..Default::default() });
         spawn_stdout_reader(stdout, tx.clone(), child.clone(), reader.clone());
-        spawn_stderr_reader(stderr, tx);
+        spawn_stderr_reader(stderr, tx, reader.clone());
         let session = ClaudeSession {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: StdinWriter::spawn(stdin),
             child,
             reader,
             fds,
@@ -286,9 +351,12 @@ impl ClaudeSession {
     }
 
     /// Stop reading output (between reads). See [`ClaudeSession::is_quiet`].
+    /// Pausing again leaves a parked reader parked.
     pub fn pause(&self) {
-        self.reader.parked.store(false, Ordering::Release);
-        self.reader.pause.store(true, Ordering::Release);
+        if !self.reader.pause.load(Ordering::Acquire) {
+            self.reader.parked.store(false, Ordering::Release);
+            self.reader.pause.store(true, Ordering::Release);
+        }
     }
 
     pub fn resume(&self) {
@@ -301,10 +369,14 @@ impl ClaudeSession {
         self.child.pid
     }
 
-    /// Paused and every event sent has been handled.
+    /// Paused, every event sent has been handled, and everything written
+    /// has reached the pipe.
     pub fn is_quiet(&self) -> bool {
-        self.reader.parked.load(Ordering::Acquire)
-            && self.reader.sent.load(Ordering::Acquire) == self.reader.handled.load(Ordering::Acquire)
+        self.stdin.idle()
+            && (self.reader.parked.load(Ordering::Acquire)
+                || self.reader.done.load(Ordering::Acquire))
+            && self.reader.sent.load(Ordering::Acquire)
+                == self.reader.handled.load(Ordering::Acquire)
     }
 
     /// Hand the session to the next build: keep its pipes open across `exec`
@@ -312,7 +384,7 @@ impl ClaudeSession {
     /// dropped afterwards (that would kill the process): forget it.
     pub fn handoff(&self) -> SessionHandoff {
         use base64::Engine as _;
-        for fd in [self.fds.stdin, self.fds.stdout, self.fds.stderr] {
+        for fd in self.fds.all() {
             set_cloexec(fd, false);
         }
         let partial = self.reader.partial.lock().map(|p| p.clone()).unwrap_or_default();
@@ -350,7 +422,9 @@ impl ClaudeSession {
                 CONTEXT_USAGE_REQUEST,
                 json!({ "subtype": "get_context_usage", "detail": "summary" }),
             ),
-            AgentCommand::Allow { request, input, remember } => self.allow(&request, input.as_ref(), remember),
+            AgentCommand::Allow { request, input, remember } => {
+                self.allow(&request, input.as_ref(), remember)
+            }
             AgentCommand::Deny { request } => self.write(&protocol::permission_deny(
                 &request.request_id,
                 "The user denied this action.",
@@ -360,7 +434,12 @@ impl ClaudeSession {
 
     /// Let a tool run, with `input` in place of what it asked (e.g. a
     /// question's answers), keeping the CLI's suggested rules if `remember`.
-    fn allow(&self, request: &PermissionRequest, input: Option<&serde_json::Value>, remember: bool) -> Result<()> {
+    fn allow(
+        &self,
+        request: &PermissionRequest,
+        input: Option<&serde_json::Value>,
+        remember: bool,
+    ) -> Result<()> {
         let perms = remember.then_some(request.suggestions.as_slice());
         let input = input.unwrap_or(&request.input);
         self.write(&protocol::permission_allow(&request.request_id, input, perms))
@@ -372,12 +451,9 @@ impl ClaudeSession {
     }
 
     fn write(&self, value: &Value) -> Result<()> {
-        let mut line = serde_json::to_string(value)?;
-        line.push('\n');
-        let mut stdin = self.stdin.lock().map_err(|_| anyhow!("stdin poisoned"))?;
-        stdin.write_all(line.as_bytes())?;
-        stdin.flush()?;
-        Ok(())
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        self.stdin.write(line)
     }
 }
 
@@ -423,7 +499,7 @@ fn spawn_stdout_reader(
                 // The UI side went away (the session was dropped, which kills
                 // the process): reap it.
                 child.wait();
-                ctl.parked.store(true, Ordering::Release);
+                ctl.done.store(true, Ordering::Release);
                 return;
             }
             // Anything after the last newline is still a line.
@@ -435,14 +511,18 @@ fn spawn_stdout_reader(
             let code = child.wait();
             ctl.sent.fetch_add(1, Ordering::AcqRel);
             let _ = tx.unbounded_send(AgentEvent::Exited { code });
-            ctl.parked.store(true, Ordering::Release);
+            ctl.done.store(true, Ordering::Release);
         })
         .expect("spawn stdout reader");
 }
 
 /// Read stdout until EOF, sending each complete line's event. Between reads
 /// it honours `ctl.pause`. `Err` if the UI side went away.
-fn read_lines(mut stdout: File, tx: &UnboundedSender<AgentEvent>, ctl: &ReaderCtl) -> Result<(), ()> {
+fn read_lines(
+    mut stdout: File,
+    tx: &UnboundedSender<AgentEvent>,
+    ctl: &ReaderCtl,
+) -> Result<(), ()> {
     let fd = stdout.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -489,12 +569,24 @@ fn read_lines(mut stdout: File, tx: &UnboundedSender<AgentEvent>, ctl: &ReaderCt
     }
 }
 
-fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>) {
+/// Stderr lines go to the UI as events too, so they count as `sent`: the UI
+/// counts them as handled, and a session is only quiet when the two match.
+fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>, ctl: Arc<ReaderCtl>) {
     std::thread::Builder::new()
         .name("claude-stderr".into())
         .spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() && tx.unbounded_send(AgentEvent::Stderr { line }).is_err() {
+            let mut stderr = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            // Bytes, not `lines()`: that stops at the first invalid UTF-8, and
+            // the CLI would then write into a closed pipe.
+            while stderr.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_owned();
+                buf.clear();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                ctl.sent.fetch_add(1, Ordering::AcqRel);
+                if tx.unbounded_send(AgentEvent::Stderr { line }).is_err() {
                     return;
                 }
             }
@@ -693,9 +785,7 @@ pub fn find_claude_binary() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("claude"))
-            .collect::<Vec<_>>()
+        std::env::split_paths(&paths).map(|dir| dir.join("claude")).collect::<Vec<_>>()
     });
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let fallbacks = [
@@ -709,9 +799,7 @@ pub fn find_claude_binary() -> Option<PathBuf> {
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    path.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
 /// When launched from Finder/Dock we inherit launchd's bare PATH, which means
@@ -745,5 +833,88 @@ mod title_tests {
         assert_eq!(clean_title("Title: Haiku thread names").as_deref(), Some("Haiku thread names"));
         assert_eq!(clean_title("  \n \n"), None);
         assert_eq!(clean_title(&"a".repeat(70)).map(|t| t.chars().count()), Some(61));
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use std::{
+        fs::File,
+        io::{BufRead as _, BufReader},
+        os::fd::OwnedFd,
+        time::{Duration, Instant},
+    };
+
+    use super::{ClaudeSession, StdinWriter};
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A restart in place checks `is_quiet` right before `exec`: a line still
+    /// being written would be lost, or cut off mid-JSON.
+    #[test]
+    fn a_session_with_a_line_still_being_written_isnt_quiet() {
+        use std::process::{Command, Stdio};
+        // A "CLI" that never reads its input.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sleep runs");
+        let pid = i32::try_from(child.id()).expect("a pid");
+        let file = |fd: OwnedFd| File::from(fd);
+        let (session, _events) = ClaudeSession::start(
+            pid,
+            file(child.stdin.take().expect("stdin").into()),
+            file(child.stdout.take().expect("stdout").into()),
+            file(child.stderr.take().expect("stderr").into()),
+            Vec::new(),
+            1,
+        );
+        session.pause();
+        wait_until("the reader parks", || session.is_quiet());
+        // More than the pipe holds: it can't all be written.
+        session.write(&serde_json::json!({ "text": "x".repeat(1 << 20) })).expect("queued");
+        assert!(!session.is_quiet());
+        // Kills the "CLI": the write fails and the threads end.
+        drop(session);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn writes_in_order_without_blocking_the_caller() {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let stdin = StdinWriter::spawn(File::from(OwnedFd::from(writer)));
+        // Far more than a pipe holds, with nobody reading yet: queued, not
+        // waited for.
+        let big = vec![b'x'; 1 << 20];
+        let started = Instant::now();
+        stdin.write([&big[..], b"\n"].concat()).expect("queued");
+        stdin.write(b"second\n".to_vec()).expect("queued");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!stdin.idle(), "the pipe is full");
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(lines.next().unwrap().unwrap().len(), big.len());
+        assert_eq!(lines.next().unwrap().unwrap(), "second");
+        wait_until("it's idle", || stdin.idle());
+    }
+
+    #[test]
+    fn a_failed_write_fails_the_next() {
+        // Opened for reading, so every write fails (EBADF). Not a pipe whose
+        // reader we dropped: a test forking at the same moment holds a copy
+        // of that reader until its child execs, and the write would succeed.
+        let stdin = StdinWriter::spawn(File::open("/dev/null").expect("/dev/null"));
+        stdin.write(b"lost\n".to_vec()).expect("queued before it's known");
+        wait_until("it's idle", || stdin.idle());
+        assert!(stdin.write(b"next\n".to_vec()).is_err());
+        assert!(stdin.idle());
     }
 }

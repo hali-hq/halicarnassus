@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use hal_sdk::{Caller, host, json::Value};
 
-use crate::{deps, who};
 use crate::store::{self, Claim, Comment, Issue, Place, Sort, Status};
+use crate::{deps, who};
 
 pub const SKILL_DESCRIPTION: &str = "Use when the user mentions a task or issue id like T-k3f9, \
 asks you to pick up, work on, file, comment on or finish a task, or to look at the project's task \
@@ -104,7 +104,9 @@ impl Args {
         while let Some(arg) = it.next() {
             // Text with spaces is never an option, even when it starts with
             // `--` (a comment about `--help`, say).
-            if let Some(name) = arg.strip_prefix("--").filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)) {
+            if let Some(name) =
+                arg.strip_prefix("--").filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+            {
                 if SWITCHES.contains(&name) {
                     options.push((name.to_owned(), None));
                 } else {
@@ -122,16 +124,37 @@ impl Args {
     fn check(&self, method: &str) -> Result<(), String> {
         let allowed: &[&str] = match method {
             "list" | "ls" => &["all", "status", "label", "ready", "sort", "json"],
-            "create" | "new" => {
-                &["title", "description", "priority", "size", "label", "status", "blocked-by", "screenshot", "file"]
-            }
-            "edit" => &["title", "description", "priority", "size", "label", "unlabel", "blocked-by", "unblock"],
+            "create" | "new" => &[
+                "title",
+                "description",
+                "priority",
+                "size",
+                "label",
+                "status",
+                "blocked-by",
+                "screenshot",
+                "file",
+            ],
+            "edit" => &[
+                "title",
+                "description",
+                "priority",
+                "size",
+                "label",
+                "unlabel",
+                "blocked-by",
+                "unblock",
+            ],
             "comment" | "done" => &["screenshot", "file"],
             "show" | "status" | "claim" | "unclaim" | "init" | "help" | "" => &[],
-            other => return Err(format!("Unknown method “{other}”. `hal call tasks help` lists them.")),
+            other => {
+                return Err(format!("Unknown method “{other}”. `hal call tasks help` lists them."));
+            }
         };
         match self.options.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
-            Some((name, _)) if allowed.is_empty() => Err(format!("`{method}` takes no options (got --{name}).")),
+            Some((name, _)) if allowed.is_empty() => {
+                Err(format!("`{method}` takes no options (got --{name})."))
+            }
             Some((name, _)) => Err(format!(
                 "`{method}` has no --{name} option. It takes: {}.",
                 allowed.iter().map(|a| format!("--{a}")).collect::<Vec<_>>().join(", ")
@@ -197,10 +220,17 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                 issue.status = Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))?;
             }
             // Files go on a first comment, as comments are where attachments live.
-            let files = attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            let files =
+                attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
             if !files.is_empty() {
                 let (by, thread) = who::sign(&place, caller.thread.as_deref());
-                issue.comments.push(Comment { at: issue.created, by, thread, text: String::new(), files: files.clone() });
+                issue.comments.push(Comment {
+                    at: issue.created,
+                    by,
+                    thread,
+                    text: String::new(),
+                    files: files.clone(),
+                });
             }
             store::save(&dir, &issue)?;
             let mut out = format!("Created {}: {}", issue.id, issue.title);
@@ -253,7 +283,8 @@ pub fn run(method: &str, args: Vec<String>, caller: &Caller) -> Result<String, S
                     "Nothing to say: give the comment's text.".into()
                 });
             }
-            let files = attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
+            let files =
+                attach(&place, &caller.cwd, &issue.id, args.has("screenshot"), &args.all("file"))?;
             let (by, thread) = who::sign(&place, caller.thread.as_deref());
             issue.comments.push(Comment {
                 at: host::now(),
@@ -303,10 +334,12 @@ fn apply_edits(issue: &mut Issue, args: &Args, dir: &str) -> Result<(), String> 
         issue.description = d.trim().to_owned();
     }
     if let Some(p) = args.get("priority") {
-        issue.priority = store::parse_priority(p).ok_or_else(|| format!("Unknown priority {p}."))?;
+        issue.priority =
+            store::parse_priority(p).ok_or_else(|| format!("Unknown priority {p}."))?;
     }
     if let Some(z) = args.get("size") {
-        issue.size = store::parse_size(z).ok_or_else(|| format!("Unknown size {z}: use xs, s, m, l, xl or none."))?;
+        issue.size = store::parse_size(z)
+            .ok_or_else(|| format!("Unknown size {z}: use xs, s, m, l, xl or none."))?;
     }
     for l in args.all("label") {
         if !issue.labels.iter().any(|x| x == l) {
@@ -333,7 +366,10 @@ pub fn claim(place: &Place, issue: &mut Issue, thread: &str) -> Result<(), Strin
             issue.id
         ));
     }
-    claims.insert(issue.id.clone(), Claim { thread: thread.to_owned(), at: host::now(), finished: false });
+    claims.insert(
+        issue.id.clone(),
+        Claim { thread: thread.to_owned(), at: host::now(), finished: false },
+    );
     store::save_claims(place, &claims)
 }
 
@@ -362,10 +398,20 @@ pub fn unclaim(place: &Place, id: &str) -> Result<(), String> {
 
 /// Attach files and/or a screenshot to an issue; returns their paths
 /// relative to `.tasks/`. A relative file path is taken from `cwd`.
-pub fn attach(place: &Place, cwd: &str, id: &str, screenshot: bool, files: &[&str]) -> Result<Vec<String>, String> {
+pub fn attach(
+    place: &Place,
+    cwd: &str,
+    id: &str,
+    screenshot: bool,
+    files: &[&str],
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for src in files {
-        let src = if src.starts_with('/') { (*src).to_owned() } else { format!("{}/{src}", cwd.trim_end_matches('/')) };
+        let src = if src.starts_with('/') {
+            (*src).to_owned()
+        } else {
+            format!("{}/{src}", cwd.trim_end_matches('/'))
+        };
         let name = src.rsplit('/').next().unwrap_or("file");
         let rel = format!("files/{id}/{}-{name}", store::file_stamp());
         host::copy_file(&src, &format!("{}/{rel}", place.tasks()))?;
@@ -389,12 +435,18 @@ pub fn shown_status(issue: &Issue, claim: Option<&Claim>) -> Status {
 fn list(place: &Place, args: &Args) -> Result<String, String> {
     let (issues, errors) = store::load_all(&place.tasks());
     let claims = store::load_claims(place);
-    let want_status = args.get("status").map(|s| Status::parse(s).ok_or_else(|| format!("Unknown status {s}."))).transpose()?;
+    let want_status = args
+        .get("status")
+        .map(|s| Status::parse(s).ok_or_else(|| format!("Unknown status {s}.")))
+        .transpose()?;
     let label = args.get("label");
     let only_ready = args.has("ready");
     let sort = args
         .get("sort")
-        .map(|s| Sort::parse(s).ok_or_else(|| format!("Unknown sort {s}: use priority, size, created or updated.")))
+        .map(|s| {
+            Sort::parse(s)
+                .ok_or_else(|| format!("Unknown sort {s}: use priority, size, created or updated."))
+        })
         .transpose()?;
     let mut rows: Vec<(Status, &Issue)> = issues
         .iter()
@@ -407,7 +459,9 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
         // Ready issues are all todo: no groups.
         Some(sort) if only_ready => rows.sort_by(|(_, a), (_, b)| sort.compare(a, b)),
         // The order work is handed out in: most urgent first, then oldest.
-        None if only_ready => rows.sort_by_key(|(_, i)| (store::priority_rank(i.priority), i.created)),
+        None if only_ready => {
+            rows.sort_by_key(|(_, i)| (store::priority_rank(i.priority), i.created))
+        }
         sort => {
             let sort = sort.unwrap_or_default();
             rows.sort_by(|(sa, a), (sb, b)| sa.cmp(sb).then_with(|| sort.compare(a, b)));
@@ -440,7 +494,11 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
         out.push('\n');
     }
     if rows.is_empty() {
-        out.push_str(if only_ready { "Nothing is ready: every todo issue is claimed or still waiting for a blocker.\n" } else { "No issues match.\n" });
+        out.push_str(if only_ready {
+            "Nothing is ready: every todo issue is claimed or still waiting for a blocker.\n"
+        } else {
+            "No issues match.\n"
+        });
     }
     for e in errors {
         out.push_str(&format!("! {e}\n"));
@@ -449,7 +507,12 @@ fn list(place: &Place, args: &Args) -> Result<String, String> {
 }
 
 /// `list --json`: `{"issues": [...], "errors": [...]}`, described in `SKILL`.
-fn list_json(rows: &[(Status, &Issue)], issues: &[Issue], claims: &BTreeMap<String, Claim>, errors: &[String]) -> String {
+fn list_json(
+    rows: &[(Status, &Issue)],
+    issues: &[Issue],
+    claims: &BTreeMap<String, Claim>,
+    errors: &[String],
+) -> String {
     let s = |v: &str| Value::String(v.to_owned());
     let n = |v: u64| Value::Number(v as f64);
     let strings = |v: &[String]| Value::Array(v.iter().map(|x| s(x)).collect());
@@ -464,13 +527,17 @@ fn list_json(rows: &[(Status, &Issue)], issues: &[Issue], claims: &BTreeMap<Stri
                     ("finished".to_owned(), Value::Bool(c.finished)),
                 ]))
             });
-            let open: Vec<String> = deps::open_blockers(issue, issues).into_iter().map(str::to_owned).collect();
+            let open: Vec<String> =
+                deps::open_blockers(issue, issues).into_iter().map(str::to_owned).collect();
             Value::Object(BTreeMap::from([
                 ("id".to_owned(), s(&issue.id)),
                 ("title".to_owned(), s(&issue.title)),
                 ("status".to_owned(), s(issue.status.key())),
                 ("priority".to_owned(), n(u64::from(issue.priority))),
-                ("size".to_owned(), if issue.size == 0 { Value::Null } else { s(store::size_key(issue.size)) }),
+                (
+                    "size".to_owned(),
+                    if issue.size == 0 { Value::Null } else { s(store::size_key(issue.size)) },
+                ),
                 ("labels".to_owned(), strings(&issue.labels)),
                 ("blocked-by".to_owned(), strings(&issue.blocked_by)),
                 ("open-blockers".to_owned(), strings(&open)),
@@ -503,10 +570,17 @@ pub fn show(place: &Place, issue: &Issue) -> String {
     if !issue.labels.is_empty() {
         out.push_str(&format!(" · Labels: {}", issue.labels.join(", ")));
     }
-    out.push_str(&format!("\nCreated {} · updated {}\n", date_time(issue.created), date_time(issue.updated)));
+    out.push_str(&format!(
+        "\nCreated {} · updated {}\n",
+        date_time(issue.created),
+        date_time(issue.updated)
+    ));
     if let Some(c) = claim.filter(|_| !issue.status.closed()) {
         if c.finished {
-            out.push_str(&format!("Done on its branch by thread:{}: shows as done once merged\n", c.thread));
+            out.push_str(&format!(
+                "Done on its branch by thread:{}: shows as done once merged\n",
+                c.thread
+            ));
         } else {
             out.push_str(&format!("Claimed by thread:{} since {}\n", c.thread, date_time(c.at)));
         }
@@ -542,7 +616,12 @@ fn dependencies(place: &Place, issue: &Issue, claims: &BTreeMap<String, Claim>) 
         return String::new();
     }
     let line = |other: &Issue| {
-        format!("- {}: {} ({})\n", other.id, other.title, shown_status(other, claims.get(&other.id)).title())
+        format!(
+            "- {}: {} ({})\n",
+            other.id,
+            other.title,
+            shown_status(other, claims.get(&other.id)).title()
+        )
     };
     let mut out = String::new();
     if !issue.blocked_by.is_empty() {
@@ -568,7 +647,9 @@ fn dependencies(place: &Place, issue: &Issue, claims: &BTreeMap<String, Claim>) 
         if !waiting.is_empty() {
             out.push_str(&format!("\nWaiting for {}.\n", waiting.join(", ")));
         } else if deps::ready(issue, &issues, claims.contains_key(&issue.id)) {
-            out.push_str("\nReady to pick up: todo, unclaimed, and every blocker done or canceled.\n");
+            out.push_str(
+                "\nReady to pick up: todo, unclaimed, and every blocker done or canceled.\n",
+            );
         }
     }
     if let Some(chain) = deps::cycle(issue, &issues) {

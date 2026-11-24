@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795472470,
+      "by": "Paulius Imbrasas",
+      "text": "Done on main (merge b83266f): a new hal.preview plugin shows a file full size over the whole window. Clicking an attached image, an image a Read call looked at, or a composer attachment chip opens it; arrows step through a message's images, Space/Esc close, O/F/C open, reveal, copy path. Video, audio, PDF, SVG and HEIC show in a WebKit page inside the preview. Other plugins call hal.preview show/show-at; Claude uses hal call preview show <path>. Host: additive open-fullscreen WIT function, pages a modal's own panel shows stay visible (webview Cover::AllBut), new web views start at 800x600 so local PDFs/videos fit. Not done: zoom to 100%/pan, copying the image.",
+      "thread": "Fullscreen Media Preview Feature"
+    }
+  ],
   "created": 1795376052,
   "description": "Attached images (screenshots pasted or dropped into the composer, and the ones shown in sent messages in the conversation) only appear as small thumbnails. Clicking one should open a full-size preview of the whole image.\n\n- **Where:** thumbnails in the composer's attachment strip (`plugins/composer`) and in user messages in the conversation view (`plugins/conversation`). Attachments are stored by `src/attachments.rs`.\n- **Preview:** an overlay over the window (or the pane) showing the image scaled to fit, on a dimmed backdrop. Close with Esc, a click outside, or the same key that opened it.\n- **Keyboard-first:** a rebindable key opens the focused or most recent attachment; arrow keys step between images when a message has several.\n- **Nice to have:** zoom to 100% / pan for large screenshots, copy the image, or reveal the file in Finder.",
   "id": "T-fpxb",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Click an attached screenshot to see it full size",
-  "updated": 1795376052
+  "updated": 1795472470
 }

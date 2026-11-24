@@ -7,7 +7,9 @@
 //!   in, or whose input got keyboard focus. The active thread follows it;
 //! - the catalog of things panes can show, as plugins publish it;
 //! - what the layout keeps shown off screen (another workspace's panes),
-//!   which counts as shown for keeping things alive (`set-offscreen`).
+//!   which counts as shown for keeping things alive (`set-offscreen`);
+//! - what the layout says the workspace on screen is about: its project and
+//!   the thread it shows (`set-workspace-context`).
 //!
 //! - the focusable widgets each view draws (inputs, terminals, file views),
 //!   and which one had keyboard focus last in each view's subtree, so
@@ -15,7 +17,10 @@
 //! - each view's own focus handle, which has the keyboard when the view
 //!   itself does rather than a widget in it (`focus-view-itself`);
 //! - the popups open (overlays with a `click-outside` handler), so Esc can
-//!   close the topmost one ([`close_top_popup`]).
+//!   close the topmost one ([`close_top_popup`]);
+//! - when the user last clicked or pressed a key that moves about
+//!   ([`note_user_input`]), so plugins can tell what the user did from what
+//!   a plugin or an agent did (`user-input-age`).
 //!
 //! Changes reach plugins as `views-changed`, `focus-changed` and
 //! `catalog-changed`. The layout still owns the arrangement; this only indexes it.
@@ -104,6 +109,13 @@ pub struct Screen {
     /// References each layout plugin keeps shown off screen (`set-offscreen`):
     /// only the current layout's count (see [`offscreen`]).
     offscreen: BTreeMap<String, Vec<String>>,
+    /// What a layout says (`offscreen`, `workspaces`) changed since the last
+    /// finished frame: that frame's commit tells plugins (see [`set_offscreen`]).
+    layout_said_changed: bool,
+    /// What each layout plugin says its workspace on screen is about
+    /// (`set-workspace-context`). Only the current layout's counts (see
+    /// [`current_workspace`]).
+    workspaces: BTreeMap<String, WorkspaceContext>,
     /// Focusable widgets each view drew in the frame being drawn, in order.
     drawing_focusables: HashMap<u64, Vec<FocusHandle>>,
     /// The same, as of the last finished frame.
@@ -120,6 +132,8 @@ pub struct Screen {
     drawing_popups: Vec<Popup>,
     /// The same, as of the last finished frame.
     popups: Vec<Popup>,
+    /// When the user last clicked or pressed a key that moves about.
+    user_input: Option<Instant>,
 }
 
 /// An overlay drawn with `click-outside` handlers: a menu, a popover.
@@ -196,7 +210,8 @@ pub fn view_focused_itself(view: u64, window: &Window, cx: &App) -> bool {
 
 /// `handle` got the keyboard: if it's a view's own, focus moves to that view.
 pub fn focus_owner(handle: &FocusHandle, cx: &mut App) {
-    let owner = cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
+    let owner =
+        cx.default_global::<Screen>().own.iter().find(|(_, (h, _))| h == handle).map(|(id, _)| *id);
     if owner.is_some() {
         focus(owner, cx);
     }
@@ -243,7 +258,9 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     screen.own = std::mem::take(&mut screen.drawing_own);
     screen.popups = std::mem::take(&mut screen.drawing_popups);
     // Remember the focused widget for its view and every view around it.
-    let owner = focused.as_ref().and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
+    let owner = focused
+        .as_ref()
+        .and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {
         for id in lineage(&screen.drawing, owner) {
             screen.last_focused.insert(id, handle.clone());
@@ -251,7 +268,8 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     }
     let drawn: Vec<u64> = screen.drawing.iter().map(|v| v.id).collect();
     screen.last_focused.retain(|id, _| drawn.contains(id));
-    if screen.drawing == screen.views {
+    let layout_said_changed = std::mem::take(&mut screen.layout_said_changed);
+    if screen.drawing == screen.views && !layout_said_changed {
         return;
     }
     screen.views = screen.drawing.clone();
@@ -272,6 +290,28 @@ pub fn press(id: u64, cx: &mut App) {
             }
         });
     }
+}
+
+/// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
+const MOVING_KEYS: [&str; 11] =
+    ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
+
+/// The user clicked (`keystroke` is none) or pressed `keystroke`: note it if
+/// it moves about rather than types (see `user-input-age`).
+pub fn note_user_input(keystroke: Option<&gpui::Keystroke>, cx: &mut App) {
+    if keystroke.is_none_or(moves_about) {
+        cx.default_global::<Screen>().user_input = Some(Instant::now());
+    }
+}
+
+fn moves_about(keystroke: &gpui::Keystroke) -> bool {
+    let m = keystroke.modifiers;
+    m.platform || m.control || m.alt || MOVING_KEYS.contains(&keystroke.key.as_str())
+}
+
+/// How long ago the user last clicked or pressed a key that moves about.
+pub fn user_input_age(cx: &App) -> Option<Duration> {
+    cx.try_global::<Screen>()?.user_input.map(|at| at.elapsed())
 }
 
 /// Move focus to a view (or none). Plugins hear `focus-changed`, and the
@@ -324,7 +364,9 @@ fn widget_owner<H: PartialEq>(
 /// nothing focusable).
 pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
-    let Some(target) = pick_focus(&screen.views, &screen.focusables, screen.last_focused.get(&view), view) else {
+    let Some(target) =
+        pick_focus(&screen.views, &screen.focusables, screen.last_focused.get(&view), view)
+    else {
         return;
     };
     match target {
@@ -342,7 +384,12 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
 /// view then. Not if something drawn already has the keyboard: what the
 /// modal did moved it there. Either way, focus ends up on a view that's on
 /// screen (or none), not on the modal's.
-pub fn return_keyboard(handle: Option<&FocusHandle>, view: Option<u64>, window: &mut Window, cx: &mut App) {
+pub fn return_keyboard(
+    handle: Option<&FocusHandle>,
+    view: Option<u64>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if !window.focused(cx).is_some_and(|f| f.is_rendered(window)) {
         if let Some(handle) = handle.filter(|h| h.is_rendered(window)) {
             window.focus(handle, cx);
@@ -399,7 +446,11 @@ fn pick_focus(
 
 /// The focusable widgets `view` and the views inside it draw, in drawing
 /// order (parents first), with the view that drew each.
-fn subtree_focusables<'a, H>(views: &[ViewRecord], focusables: &'a HashMap<u64, Vec<H>>, view: u64) -> Vec<(u64, &'a H)> {
+fn subtree_focusables<'a, H>(
+    views: &[ViewRecord],
+    focusables: &'a HashMap<u64, Vec<H>>,
+    view: u64,
+) -> Vec<(u64, &'a H)> {
     views
         .iter()
         .filter(|v| lineage(views, v.id).contains(&view))
@@ -473,7 +524,10 @@ fn props_thread(props: &str) -> Option<String> {
 
 /// A layout said what it shows in places that aren't on screen now
 /// (`set-offscreen`). Plugins hear `views-changed`, since what counts as
-/// shown changed.
+/// shown changed, but only once the next frame is drawn: the layout says it
+/// as it changes, before its views are drawn, so until then `views` is the
+/// old picture. A tab brought to the front is in neither list yet, and
+/// whatever it shows (a web page, a file) would look unshown and be closed.
 pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     references.sort_unstable();
     references.dedup();
@@ -486,7 +540,10 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     } else {
         screen.offscreen.insert(plugin.to_owned(), references);
     }
-    registry::broadcast(t::HostEvent::ViewsChanged, cx);
+    screen.layout_said_changed = true;
+    cx.refresh_windows();
+    // Plugins read it (`offscreen`); `apply_effects` leaves this to us.
+    registry::bump_epoch(cx);
 }
 
 /// What the current layout keeps shown off screen (sorted). A layout that
@@ -496,9 +553,51 @@ pub fn offscreen(cx: &App) -> Vec<String> {
     if screen.offscreen.is_empty() {
         return Vec::new();
     }
-    let Some(layout) = registry::current_layout(cx) else { return Vec::new() };
-    let plugin = registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin);
-    screen.offscreen.get(plugin).cloned().unwrap_or_default()
+    let Some(plugin) = current_layout_plugin(cx) else { return Vec::new() };
+    screen.offscreen.get(&plugin).cloned().unwrap_or_default()
+}
+
+/// What a workspace is about (`workspace-context`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceContext {
+    /// The project folder it's tagged with.
+    pub project: Option<String>,
+    /// The thread it shows.
+    pub thread: Option<String>,
+}
+
+/// A layout said what the workspace on screen is about
+/// (`set-workspace-context`). As with [`set_offscreen`], plugins hear
+/// `views-changed` once the next frame is drawn.
+pub fn set_workspace_context(plugin: &str, context: Option<WorkspaceContext>, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    if screen.workspaces.get(plugin) == context.as_ref() {
+        return;
+    }
+    match context {
+        Some(context) => screen.workspaces.insert(plugin.to_owned(), context),
+        None => screen.workspaces.remove(plugin),
+    };
+    screen.layout_said_changed = true;
+    cx.refresh_windows();
+}
+
+/// What the current layout says the workspace on screen is about; none if it
+/// doesn't say (or isn't the current layout).
+pub fn current_workspace(cx: &App) -> Option<WorkspaceContext> {
+    let screen = cx.try_global::<Screen>()?;
+    if screen.workspaces.is_empty() {
+        return None;
+    }
+    screen.workspaces.get(&current_layout_plugin(cx)?).cloned()
+}
+
+/// The plugin id of the current layout.
+fn current_layout_plugin(cx: &App) -> Option<String> {
+    let layout = registry::current_layout(cx)?;
+    Some(
+        registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin).to_owned(),
+    )
 }
 
 /// The threads views show, or the layout keeps off screen: the ones that
@@ -506,9 +605,15 @@ pub fn offscreen(cx: &App) -> Vec<String> {
 pub fn shown_threads(cx: &App) -> Vec<String> {
     let mut threads: Vec<String> = cx
         .try_global::<Screen>()
-        .map(|s| s.views.iter().filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned)).collect())
+        .map(|s| {
+            s.views
+                .iter()
+                .filter_map(|v| v.reference.strip_prefix("thread:").map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default();
-    threads.extend(offscreen(cx).iter().filter_map(|r| r.strip_prefix("thread:").map(str::to_owned)));
+    threads
+        .extend(offscreen(cx).iter().filter_map(|r| r.strip_prefix("thread:").map(str::to_owned)));
     threads.retain(|t| !t.is_empty());
     threads.sort_unstable();
     threads.dedup();
@@ -521,7 +626,8 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
     let same = screen.catalogs.get(plugin).is_some_and(|old| {
         old.len() == entries.len()
             && old.iter().zip(&entries).all(|(a, b)| {
-                (&a.reference, &a.title, &a.icon, &a.detail, a.busy) == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
+                (&a.reference, &a.title, &a.icon, &a.detail, a.busy)
+                    == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
                     && same_status(a.status.as_ref(), b.status.as_ref())
             })
     });
@@ -562,8 +668,10 @@ fn newest_first<P: Copy, T>(
     projects: impl IntoIterator<Item = (P, impl IntoIterator<Item = T>)>,
     updated_at: impl Fn(&T) -> u64,
 ) -> Vec<(P, T)> {
-    let mut all: Vec<(P, T)> =
-        projects.into_iter().flat_map(|(project, threads)| threads.into_iter().map(move |t| (project, t))).collect();
+    let mut all: Vec<(P, T)> = projects
+        .into_iter()
+        .flat_map(|(project, threads)| threads.into_iter().map(move |t| (project, t)))
+        .collect();
     all.sort_by_key(|(_, t)| std::cmp::Reverse(updated_at(t)));
     all
 }
@@ -616,7 +724,12 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     if let Some(screen) = cx.try_global::<Screen>() {
         for (plugin, entries) in &screen.catalogs {
             if loaded.contains(plugin) {
-                out.extend(entries.iter().cloned().map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }));
+                out.extend(
+                    entries
+                        .iter()
+                        .cloned()
+                        .map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }),
+                );
             }
         }
     }
@@ -743,7 +856,8 @@ fn restore_focus(window: &mut Window, cx: &mut App) {
         *restoring() = Some(pending);
         return;
     }
-    let late = Instant::now() > *pending.deadline.get_or_insert_with(|| Instant::now() + RESTORE_WINDOW);
+    let late =
+        Instant::now() > *pending.deadline.get_or_insert_with(|| Instant::now() + RESTORE_WINDOW);
     let Some(view) = find_path(&screen.views, &pending.focus.path) else {
         if !late {
             *restoring() = Some(pending);
@@ -780,7 +894,8 @@ mod tests {
     fn threads_are_newest_first_across_projects() {
         // (id, updated_at); two projects whose threads interleave in time.
         let projects = [("a", vec![("a1", 10), ("a2", 30)]), ("b", vec![("b1", 40), ("b2", 20)])];
-        let order: Vec<_> = newest_first(projects, |&(_, at)| at).into_iter().map(|(p, (id, _))| (p, id)).collect();
+        let order: Vec<_> =
+            newest_first(projects, |&(_, at)| at).into_iter().map(|(p, (id, _))| (p, id)).collect();
         assert_eq!(order, [("b", "b1"), ("a", "a2"), ("b", "b2"), ("a", "a1")]);
     }
 

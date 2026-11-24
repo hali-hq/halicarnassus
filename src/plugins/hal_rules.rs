@@ -23,7 +23,7 @@
 //! A `*` right after a word lets that word go on: `hal(thread se*)` covers
 //! `thread send`, as `Bash(hal thread se*)` does in Claude Code.
 //!
-//! `thread ls`/`rm` count as `thread list`/`delete`, and a plugin in `call`
+//! `thread ls`/`rm`/`mv` count as `thread list`/`delete`/`move`, and a plugin in `call`
 //! counts by its full id, so a rule can't be dodged by another spelling.
 
 use crate::thread::PermissionRules;
@@ -34,7 +34,14 @@ pub const TOOL: &str = "mcp__hal__hal";
 /// `hal` commands every session may run without asking: reading state (web pages'
 /// text and pictures too, but not running JavaScript in them), building
 /// plugins, driving the window (to test changes), `restart` (which keeps every
-/// conversation running) and reading threads. Left out on purpose, so they still
+/// conversation running) and reading threads. Driving the window (`click`,
+/// `keys`, `input`, `mouse`, `run`…) can't do through the app's own plugins
+/// what's left out below or a thread may not do: it can't answer approval
+/// cards, and while it's handled built-ins lose their rights to drive
+/// threads (send messages as the user, answer prompts, loosen a mode) and
+/// the calls only they may make (see `drive`). Timers such a change arms run
+/// later with full rights, and `call` isn't input: a plugin's methods run
+/// with its usual rights, a built-in's too. Left out on purpose, so they still
 /// need the user or auto mode's check: `grant`/`revoke` (process access is the
 /// user's call), `reset`/`merge` (move or overwrite plugin copies),
 /// `place`/`layout`/`new`/`customize` (change the user's window or plugins) and
@@ -45,6 +52,8 @@ pub const PREAPPROVED: &[&str] = &[
     "panels",
     "commands",
     "processes",
+    // Reading logs. `--disk` asks the user in the window itself.
+    "log",
     // Toasts in the user's own window: telling them something, or reading
     // and closing what's there (as a test does), changes nothing else.
     "notify",
@@ -123,9 +132,7 @@ impl HalRule {
             (Reach::Words, _) | (Reach::Text, None) => command.starts_with(&self.words),
             (Reach::Text, Some((last, before))) => {
                 command.starts_with(before)
-                    && command
-                        .get(before.len())
-                        .is_some_and(|word| word.starts_with(last.as_str()))
+                    && command.get(before.len()).is_some_and(|word| word.starts_with(last.as_str()))
             }
         }
     }
@@ -134,10 +141,7 @@ impl HalRule {
 /// A rule's text without its trailing wildcard, and how far it reaches.
 fn wildcard(inner: &str) -> (&str, Reach) {
     let inner = inner.trim();
-    if let Some(prefix) = inner
-        .strip_suffix(":*")
-        .or_else(|| inner.strip_suffix(" *"))
-    {
+    if let Some(prefix) = inner.strip_suffix(":*").or_else(|| inner.strip_suffix(" *")) {
         (prefix, Reach::Words)
     } else if let Some(prefix) = inner.strip_suffix('*') {
         (prefix, Reach::Text)
@@ -150,10 +154,7 @@ fn wildcard(inner: &str) -> (&str, Reach) {
 fn parse(rule: &str) -> Option<HalRule> {
     let rule = rule.trim();
     if rule == "hal" || rule == TOOL {
-        return Some(HalRule {
-            words: Vec::new(),
-            reach: Reach::Words,
-        });
+        return Some(HalRule { words: Vec::new(), reach: Reach::Words });
     }
     if let Some(inner) = ["hal(", "mcp__hal__hal("]
         .iter()
@@ -163,20 +164,13 @@ fn parse(rule: &str) -> Option<HalRule> {
         let (inner, reach) = wildcard(inner);
         return Some(HalRule {
             words: words(inner),
-            reach: if reach == Reach::Exact {
-                Reach::Words
-            } else {
-                reach
-            },
+            reach: if reach == Reach::Exact { Reach::Words } else { reach },
         });
     }
     let (inner, reach) = wildcard(rule.strip_prefix("Bash(")?.strip_suffix(')')?);
     let (program, rest) = first_word(inner);
     let hal = program == "hal" || program.ends_with("/hal");
-    hal.then(|| HalRule {
-        words: words(rest),
-        reach,
-    })
+    hal.then(|| HalRule { words: words(rest), reach })
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -201,12 +195,9 @@ fn first_word(s: &str) -> (&str, &str) {
 /// is `thread send`.
 pub fn without_options_end(args: &[String]) -> Vec<String> {
     match args.iter().position(|a| a == "--") {
-        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => args
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != ix)
-            .map(|(_, a)| a.clone())
-            .collect(),
+        Some(ix) if !matches!(args[0].as_str(), "call" | "thread") => {
+            args.iter().enumerate().filter(|&(i, _)| i != ix).map(|(_, a)| a.clone()).collect()
+        }
         _ => args.to_vec(),
     }
 }
@@ -217,11 +208,9 @@ pub fn without_options_end(args: &[String]) -> Vec<String> {
 fn canonical(command: &[String], resolve: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut command = without_options_end(command);
     match command.as_mut_slice() {
-        [first, sub, ..] if first == "thread" => match sub.as_str() {
-            "ls" => *sub = "list".to_owned(),
-            "rm" => *sub = "delete".to_owned(),
-            _ => {}
-        },
+        [first, sub, ..] if first == "thread" => {
+            *sub = super::cli_thread::subcommand(sub).to_owned();
+        }
         [first, plugin, ..] if first == "call" => {
             if let Some(id) = resolve(plugin) {
                 *plugin = id;
@@ -254,28 +243,18 @@ pub fn decide(
             .cloned()
     };
     if let Some(rule) = first(&rules.deny) {
-        return Some(Decision::Deny(format!(
-            "This thread's rules deny `{shown}` ({rule})."
-        )));
+        return Some(Decision::Deny(format!("This thread's rules deny `{shown}` ({rule}).")));
     }
     if let Some(rule) = first(&rules.ask) {
-        return Some(Decision::Ask(format!(
-            "This thread's rules ask before `{shown}` ({rule})."
-        )));
+        return Some(Decision::Ask(format!("This thread's rules ask before `{shown}` ({rule}).")));
     }
     if let Some(rule) = first(&rules.allow) {
-        return Some(Decision::Allow(format!(
-            "This thread's rules allow `{shown}` ({rule})."
-        )));
+        return Some(Decision::Allow(format!("This thread's rules allow `{shown}` ({rule}).")));
     }
     PREAPPROVED
         .iter()
         .any(|pre| command.starts_with(&words(pre)))
-        .then(|| {
-            Decision::Allow(format!(
-                "`{shown}` is one of the commands every thread may run."
-            ))
-        })
+        .then(|| Decision::Allow(format!("`{shown}` is one of the commands every thread may run.")))
 }
 
 /// A thread's rules as Claude Code should see them: `hal(…)` rules become
@@ -296,11 +275,7 @@ pub fn for_claude(rules: &[String], hal: &str) -> Vec<String> {
                 out.push(format!("Bash({hal}:*)"));
             }
             Some(parsed) if is_tool_rule => {
-                let wildcard = if parsed.reach == Reach::Text {
-                    "*"
-                } else {
-                    ":*"
-                };
+                let wildcard = if parsed.reach == Reach::Text { "*" } else { ":*" };
                 out.push(format!("Bash({hal} {}{wildcard})", parsed.words.join(" ")));
             }
             _ => {
@@ -327,11 +302,7 @@ mod tests {
 
     fn rules(allow: &[&str], deny: &[&str], ask: &[&str]) -> PermissionRules {
         let own = |list: &[&str]| list.iter().map(|r| (*r).to_owned()).collect();
-        PermissionRules {
-            allow: own(allow),
-            deny: own(deny),
-            ask: own(ask),
-        }
+        PermissionRules { allow: own(allow), deny: own(deny), ask: own(ask) }
     }
 
     fn tasks(name: &str) -> Option<String> {
@@ -344,12 +315,7 @@ mod tests {
 
     #[test]
     fn reads_every_spelling_of_a_hal_rule() {
-        let prefix = |w: &str| {
-            Some(HalRule {
-                words: s(w),
-                reach: Reach::Words,
-            })
-        };
+        let prefix = |w: &str| Some(HalRule { words: s(w), reach: Reach::Words });
         assert_eq!(parse("hal(thread send)"), prefix("thread send"));
         assert_eq!(parse("hal(thread send:*)"), prefix("thread send"));
         assert_eq!(parse("mcp__hal__hal(merge)"), prefix("merge"));
@@ -360,16 +326,10 @@ mod tests {
             parse("Bash(/Applications/H.app/Contents/MacOS/hal thread send *)"),
             prefix("thread send")
         );
-        assert_eq!(
-            parse("Bash('/My Apps/H.app/Contents/MacOS/hal' grant:*)"),
-            prefix("grant")
-        );
+        assert_eq!(parse("Bash('/My Apps/H.app/Contents/MacOS/hal' grant:*)"), prefix("grant"));
         assert_eq!(
             parse("Bash(hal whoami)"),
-            Some(HalRule {
-                words: s("whoami"),
-                reach: Reach::Exact,
-            })
+            Some(HalRule { words: s("whoami"), reach: Reach::Exact })
         );
         assert_eq!(parse("Bash(git push:*)"), None);
         assert_eq!(parse("Bash(halt:*)"), None);
@@ -378,32 +338,16 @@ mod tests {
 
     #[test]
     fn a_deny_beats_an_ask_beats_an_allow() {
-        let r = rules(
-            &["hal(thread)"],
-            &["hal(thread send)"],
-            &["hal(thread new)"],
-        );
-        assert!(matches!(
-            decide_for(&r, "thread send ab hi"),
-            Some(Decision::Deny(_))
-        ));
-        assert!(matches!(
-            decide_for(&r, "thread new go"),
-            Some(Decision::Ask(_))
-        ));
-        assert!(matches!(
-            decide_for(&r, "thread fork ab"),
-            Some(Decision::Allow(_))
-        ));
+        let r = rules(&["hal(thread)"], &["hal(thread send)"], &["hal(thread new)"]);
+        assert!(matches!(decide_for(&r, "thread send ab hi"), Some(Decision::Deny(_))));
+        assert!(matches!(decide_for(&r, "thread new go"), Some(Decision::Ask(_))));
+        assert!(matches!(decide_for(&r, "thread fork ab"), Some(Decision::Allow(_))));
     }
 
     #[test]
     fn preapproved_commands_are_allowed_and_others_left_to_claude_code() {
         let none = PermissionRules::default();
-        assert!(matches!(
-            decide_for(&none, "thread list"),
-            Some(Decision::Allow(_))
-        ));
+        assert!(matches!(decide_for(&none, "thread list"), Some(Decision::Allow(_))));
         assert!(matches!(
             decide_for(&none, "call tasks list --sort size"),
             Some(Decision::Allow(_))
@@ -417,36 +361,19 @@ mod tests {
     #[test]
     fn a_deny_holds_against_a_preapproved_command() {
         let r = rules(&[], &["hal(call tasks done)"], &[]);
-        assert!(matches!(
-            decide_for(&r, "call tasks done T-1 ok"),
-            Some(Decision::Deny(_))
-        ));
-        assert!(matches!(
-            decide_for(&r, "call tasks list"),
-            Some(Decision::Allow(_))
-        ));
+        assert!(matches!(decide_for(&r, "call tasks done T-1 ok"), Some(Decision::Deny(_))));
+        assert!(matches!(decide_for(&r, "call tasks list"), Some(Decision::Allow(_))));
     }
 
     #[test]
     fn other_spellings_dont_dodge_a_rule() {
-        let r = rules(
-            &[],
-            &["hal(thread delete)", "Bash(hal call hal.tasks done:*)"],
-            &[],
-        );
-        assert!(matches!(
-            decide_for(&r, "thread rm ab"),
-            Some(Decision::Deny(_))
-        ));
-        assert!(matches!(
-            decide_for(&r, "call tasks done T-1"),
-            Some(Decision::Deny(_))
-        ));
+        let r = rules(&[], &["hal(thread delete)", "Bash(hal call hal.tasks done:*)"], &[]);
+        assert!(matches!(decide_for(&r, "thread rm ab"), Some(Decision::Deny(_))));
+        assert!(matches!(decide_for(&r, "call tasks done T-1"), Some(Decision::Deny(_))));
         let r = rules(&[], &["hal(call tasks)"], &[]);
-        assert!(matches!(
-            decide_for(&r, "call hal.tasks list"),
-            Some(Decision::Deny(_))
-        ));
+        assert!(matches!(decide_for(&r, "call hal.tasks list"), Some(Decision::Deny(_))));
+        let r = rules(&[], &["hal(thread move)"], &[]);
+        assert!(matches!(decide_for(&r, "thread mv ab --project x"), Some(Decision::Deny(_))));
     }
 
     #[test]
@@ -455,53 +382,30 @@ mod tests {
         // `-- thread send` runs `thread send`.
         let r = rules(&[], &["hal(thread send)", "hal(merge)"], &[]);
         for command in ["-- thread send ab hi", "-- merge x", "merge -- x"] {
-            assert!(
-                matches!(decide_for(&r, command), Some(Decision::Deny(_))),
-                "{command}"
-            );
+            assert!(matches!(decide_for(&r, command), Some(Decision::Deny(_))), "{command}");
         }
         // `thread` and `call` keep theirs: what follows is their text.
-        assert_eq!(
-            without_options_end(&s("thread send ab -- --x")),
-            s("thread send ab -- --x")
-        );
+        assert_eq!(without_options_end(&s("thread send ab -- --x")), s("thread send ab -- --x"));
     }
 
     #[test]
     fn an_exact_bash_rule_matches_only_that_command() {
         let r = rules(&[], &["Bash(hal thread new)"], &[]);
-        assert!(matches!(
-            decide_for(&r, "thread new"),
-            Some(Decision::Deny(_))
-        ));
+        assert!(matches!(decide_for(&r, "thread new"), Some(Decision::Deny(_))));
         assert_eq!(decide_for(&r, "thread new go"), None);
     }
 
     #[test]
     fn a_star_after_a_word_lets_it_go_on() {
-        let text = |w: &str| {
-            Some(HalRule {
-                words: s(w),
-                reach: Reach::Text,
-            })
-        };
+        let text = |w: &str| Some(HalRule { words: s(w), reach: Reach::Text });
         assert_eq!(parse("Bash(hal thread se*)"), text("thread se"));
         assert_eq!(parse("hal(thread send*)"), text("thread send"));
         assert_eq!(parse("Bash(hal*)"), text(""));
         let r = rules(&[], &["Bash(hal thread se*)"], &[]);
-        assert!(matches!(
-            decide_for(&r, "thread send ab hi"),
-            Some(Decision::Deny(_))
-        ));
-        assert!(matches!(
-            decide_for(&r, "thread show ab"),
-            Some(Decision::Allow(_))
-        ));
+        assert!(matches!(decide_for(&r, "thread send ab hi"), Some(Decision::Deny(_))));
+        assert!(matches!(decide_for(&r, "thread show ab"), Some(Decision::Allow(_))));
         let r = rules(&[], &["Bash(hal thread send*)"], &[]);
-        assert!(matches!(
-            decide_for(&r, "thread send"),
-            Some(Decision::Deny(_))
-        ));
+        assert!(matches!(decide_for(&r, "thread send"), Some(Decision::Deny(_))));
     }
 
     #[test]
@@ -540,9 +444,6 @@ mod tests {
             ]
         );
         // On PATH as plain `hal`: nothing to add.
-        assert_eq!(
-            for_claude(&["Bash(hal merge:*)".to_owned()], "hal"),
-            ["Bash(hal merge:*)"]
-        );
+        assert_eq!(for_claude(&["Bash(hal merge:*)".to_owned()], "hal"), ["Bash(hal merge:*)"]);
     }
 }

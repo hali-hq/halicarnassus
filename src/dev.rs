@@ -25,6 +25,7 @@
 //!   counted from the restart (see `ONE_SHOT_HOOKS` in `handoff.rs`)
 //! - `HAL_EXIT_AFTER="20"`             quit after N seconds
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_DOWNLOADS_DIR=/tmp/x/dl`      save web pages' downloads there, not in ~/Downloads
 //! - `HAL_KEYS="6:ls -la{enter},9:{ctrl-c}"` type into whatever has focus:
 //!   characters as typed, `{keystroke}` in GPUI notation for special keys
 //!   (no commas, they separate steps)
@@ -34,15 +35,16 @@
 //!   (`set-modifier-hint`), so a test instance in the background shows it; hold
 //!   modifiers with `hal modifiers cmd-shift`
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
-//!   without the approval card (see src/processes/grants.rs)
+//!   without the approval card, and lets built-ins drive threads for `hal` input too, so
+//!   tests can send messages through the composer (see src/processes/grants.rs)
 
 use std::time::Duration;
 
 use gpui::{App, AsyncApp, WindowHandle};
 
 use crate::{
-    app_state,
     agent::PermissionMode,
+    app_state,
     plugins::{self, root::Root},
 };
 
@@ -56,7 +58,10 @@ fn env_secs(key: &str) -> Option<f32> {
     std::env::var(key).ok()?.parse().ok()
 }
 
-fn with_active(cx: &mut App, f: impl FnOnce(&mut crate::thread::Thread, &mut gpui::Context<crate::thread::Thread>)) {
+fn with_active(
+    cx: &mut App,
+    f: impl FnOnce(&mut crate::thread::Thread, &mut gpui::Context<crate::thread::Thread>),
+) {
     let state = app_state::get(cx);
     if let Some(thread) = state.read(cx).active.clone() {
         thread.update(cx, f);
@@ -145,9 +150,7 @@ pub fn install(window: WindowHandle<Root>, cx: &mut App) {
         let mut elapsed = 0.;
         for (at, step) in timeline {
             if at > elapsed {
-                cx.background_executor()
-                    .timer(Duration::from_secs_f32(at - elapsed))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs_f32(at - elapsed)).await;
                 elapsed = at;
             }
             run_step(step, window, cx);
@@ -209,7 +212,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Interrupt => cx.update(|cx| with_active(cx, |t, cx| t.interrupt(cx))),
         Step::Restart => cx.update(|cx| {
             if let Err(err) = crate::handoff::restart(cx) {
-                eprintln!("[dev] restart: {err}");
+                log!("[dev] restart: {err}");
             }
         }),
         Step::Exit => cx.update(|cx| cx.quit()),
@@ -227,7 +230,7 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
             let parsed = gpui::Keystroke::parse(name).map_err(|e| e.to_string());
             match parsed {
                 Ok(k) => out.push(k),
-                Err(err) => eprintln!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),
+                Err(err) => log!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),
             }
             continue;
         }
@@ -243,8 +246,8 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
 
 fn screenshot(window: WindowHandle<Root>, path: &str, cx: &mut AsyncApp) {
     match capture(window.into(), std::path::Path::new(path), 0, cx) {
-        Ok(()) => eprintln!("[dev] saved screenshot {path}"),
-        Err(err) => eprintln!("[dev] screenshot {path}: {err}"),
+        Ok(()) => log!("[dev] saved screenshot {path}"),
+        Err(err) => log!("[dev] screenshot {path}: {err}"),
     }
 }
 
@@ -270,11 +273,20 @@ pub async fn capture_with_pages(
     max_width: u32,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
+    save_png(render_with_pages(window, cx).await?, path, max_width)
+}
+
+/// Draw a fresh frame of `window` with the web pages on screen painted in.
+pub async fn render_with_pages(
+    window: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     #[allow(unused_mut, reason = "only macOS paints pages in")]
     let mut image = render_window(window, cx)?;
     #[cfg(target_os = "macos")]
     {
-        let width = window.update(cx, |_, window, _| window.viewport_size().width.as_f32()).unwrap_or(0.);
+        let width =
+            window.update(cx, |_, window, _| window.viewport_size().width.as_f32()).unwrap_or(0.);
         let pages = cx.update(|_| crate::ui::webview::capture_pages());
         for (bounds, visible, picture) in pages {
             if let Ok(Some(picture)) = picture.await {
@@ -282,12 +294,15 @@ pub async fn capture_with_pages(
             }
         }
     }
-    save_png(image, path, max_width)
+    Ok(image)
 }
 
 /// Draw a fresh frame of `window` and return it. Main thread only.
 #[cfg(feature = "window-capture")]
-pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {
+pub fn render_window(
+    window: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     // Draw a fresh frame first: macOS doesn't redraw hidden windows, and the
     // capture uses the last drawn frame.
     window
@@ -301,16 +316,24 @@ pub fn render_window(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result
 }
 
 #[cfg(not(feature = "window-capture"))]
-pub fn render_window(_: gpui::AnyWindowHandle, _: &mut AsyncApp) -> Result<image::RgbaImage, String> {
+pub fn render_window(
+    _: gpui::AnyWindowHandle,
+    _: &mut AsyncApp,
+) -> Result<image::RgbaImage, String> {
     Err("This build can't render its window (built without the window-capture feature).".into())
 }
 
 /// Scale `image` to at most `max_width` wide (0: as is), encode it as PNG and
 /// write it atomically, so watchers never see half a file. Slow for a big
 /// window: keep it off the main thread where you can.
-pub fn save_png(image: image::RgbaImage, path: &std::path::Path, max_width: u32) -> Result<(), String> {
+pub fn save_png(
+    image: image::RgbaImage,
+    path: &std::path::Path,
+    max_width: u32,
+) -> Result<(), String> {
     let image = if max_width > 0 && image.width() > max_width {
-        let height = (u64::from(image.height()) * u64::from(max_width) / u64::from(image.width())).max(1);
+        let height =
+            (u64::from(image.height()) * u64::from(max_width) / u64::from(image.width())).max(1);
         image::imageops::resize(
             &image,
             max_width,

@@ -31,7 +31,9 @@ pub fn cli_path() -> PathBuf {
 const DESCRIPTION: &str = "Use when the user wants to change Halicarnassus itself, the desktop \
 app this conversation runs in: its window, panels, sidebar, conversation view, composer, layouts, \
 theme, keybindings or commands, or to add a new panel or plugin to it (rather than to work on the \
-project in the current folder). Also for fixing or updating Halicarnassus plugins.";
+project in the current folder). Also for fixing or updating Halicarnassus plugins. In this app, \
+panels, panes, themes, toasts and status bars are Halicarnassus plugins: use this skill for them, \
+not plugin-authoring (Claude Code mods don't draw in this window).";
 
 /// (Re)write the plugin folder if anything in it changed.
 pub fn write(cx: &App) {
@@ -49,7 +51,7 @@ pub fn write(cx: &App) {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, contents));
         if let Err(err) = written {
-            eprintln!("[skill] couldn't write {}: {err}", path.display());
+            log!("[skill] couldn't write {}: {err}", path.display());
         }
     }
     write_plugin_skills(&dir, cx);
@@ -73,17 +75,25 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
                 .collect();
             if name.is_empty() || name == "ui-plugins" || wanted.iter().any(|(n, _)| *n == name) {
-                eprintln!("[skill] {}: skipping skill {:?} (empty or taken)", manifest.id, skill.name);
+                plugin_log!(
+                    manifest.id,
+                    "[skill] {}: skipping skill {:?} (empty or taken)",
+                    manifest.id,
+                    skill.name
+                );
                 continue;
             }
-            let scope = root.as_ref().map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
+            let scope = root
+                .as_ref()
+                .map_or_else(String::new, |root| format!("Only for work in {}. ", root.display()));
             let description = format!("{scope}{}", skill.description.trim()).replace('\n', " ");
             let markdown = format!(
                 "---\nname: {name}\ndescription: {}\n---\n\n<!-- From the {} plugin's manifest; the app \
                  rewrites this file. -->\n\n`hal` here is the `hal` tool (`mcp__hal__hal`; load it with \
                  ToolSearch `select:mcp__hal__hal`), which talks to the running app and takes a command's \
                  words as a list: `hal call {id} <method> [args…]` is `{{\"args\": [\"call\", \"{id}\", \
-                 \"<method>\", …]}}`, and runs this plugin's methods. From a shell it's `{hal}`.\n\n{}\n",
+                 \"<method>\", …]}}`, and runs this plugin's methods. Use the tool, not a shell; the CLI \
+                 `{hal}` is for scripts and other instances.\n\n{}\n",
                 serde_json::to_string(&description).unwrap_or_default(),
                 manifest.id,
                 skill.body.trim(),
@@ -102,7 +112,7 @@ fn write_plugin_skills(dir: &Path, cx: &App) {
             .and_then(|()| std::fs::write(folder.join(FROM_PLUGIN), ""))
             .and_then(|()| std::fs::write(&path, markdown));
         if let Err(err) = written {
-            eprintln!("[skill] couldn't write {}: {err}", path.display());
+            log!("[skill] couldn't write {}: {err}", path.display());
         }
     }
     let Ok(entries) = std::fs::read_dir(&skills_dir) else { return };
@@ -198,9 +208,7 @@ pub fn mcp_config(thread: &str) -> String {
 
 fn quote(path: &Path) -> String {
     let s = path.display().to_string();
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c))
-    {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c)) {
         s
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -231,6 +239,8 @@ fn skill_markdown(cx: &App) -> String {
         )
     };
     let socket = cli::socket_path().display().to_string();
+    let app =
+        std::env::current_exe().map_or_else(|_| "<the app's binary>".into(), |exe| quote(&exe));
     format!(
         r#"---
 name: ui-plugins
@@ -241,10 +251,14 @@ description: {DESCRIPTION}
 
 You are running inside Halicarnassus, a desktop app for Claude Code. Everything in its window
 (layouts, sidebar, conversation, composer, ⌘K palette, Settings) is a WebAssembly
-plugin written in Rust. The app watches every plugin's source: a second or two after a file
-changes, it rebuilds that plugin and hot-swaps it into the open window, keeping its state
-(`save_state` → `init`). A failed build leaves the previous version running and shows the
-compiler errors in the app.
+plugin written in Rust. Saving a plugin's source changes nothing that runs: edit freely, and
+when a round of edits is done, publish it with `hal build <id>`. That builds the plugin and
+hot-swaps it into the open window, keeping its state (`save_state` → `init`), or prints the
+compiler errors to you (not to the user) and leaves the previous version running. The
+Plugins panel marks plugins with unpublished changes, so publish before you finish: the user
+doesn't see your work until you do. Building a new plugin's folder by hand doesn't load it
+either; `hal build` does. (The user can turn on live reload for a plugin, which rebuilds it on
+every save; `hal status <id>` says when it's on.)
 
 ## The `hal` tool
 
@@ -294,15 +308,26 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   rebuild of the host), keeping conversations, turns in progress and terminals running. Only
   when the user asks.
 - `hal whoami` says which instance this is: version, build, app path, data dir. Check it
-  before quitting, rebuilding or installing the app.
-- `hal status` lists every plugin: id, state, source folder, errors, pending updates.
-  `hal status <id>` shows one in full.
+  before quitting, rebuilding or installing the app. When the app runs from a source tree, its
+  `host:` line also says whether the native host is behind that tree. Plugin changes never need
+  a restart: publishing one (`hal build <id>`) rebuilds and hot-swaps it. Only host changes
+  (`src/`, the WIT, `Cargo.lock`…) need a rebuild and a restart.
+- `hal status` lists every plugin: id, state, source folder, unpublished changes, errors,
+  pending updates. `hal status <id>` shows one in full.
 - `hal panels` lists layouts, panels, and which kinds of reference plugins show.
 - `hal new <name> [idea…]` scaffolds a plugin in the user's plugin folder. It already
   builds and opens in a pane. Prints its id and folder.
 - `hal customize <id>` prints the folder to edit for an existing plugin.
-- `hal build <id>` builds now and waits. Prints compiler errors and exits non-zero if it
-  fails. Run it after every round of edits, and fix what it reports.
+- `hal build <id>` publishes your edits: builds now, loads the build into the window and
+  waits. Prints compiler errors and exits non-zero if it fails (the previous version keeps
+  running). Run it after every round of edits, and fix what it reports: until it succeeds,
+  the user's window doesn't have your changes.
+- `hal log <id>` prints a plugin's log: what it printed (stdout, stderr, `host::log`) and
+  the app's lines about it, marked `app:` (its builds and compiler errors, loads, crashes,
+  rejected calls). `hal log` alone is the app's own log. Last 100 lines, `-n <lines>` for
+  more; `hal status <id>` ends with the last few. Kept in memory while the app runs.
+  `hal log --disk [minutes]` also writes every log to a file for a while, once the user
+  allows it in the window; ask for it only when the user wants a log that outlives the app.
 - `hal layout <layout>` switches layout (tiling is the built-in one).
 - `hal open <ref> [--beside|--replace|--tab]` shows something: `thread:<id>`, `file:<path>`,
   `terminal:<id>` or `panel:<plugin-id>/<panel>`. The layout picks the pane; `--tab` adds
@@ -347,7 +372,8 @@ up before it returns.
   events at window points, hit-tested like a mouse (`click` above skips that). Use them for
   drags, drops and anything that depends on where the press lands; find positions in a
   screenshot (points are half its pixels). `--fast` presses in the same frame the pointer
-  arrives, as a quick hand does.
+  arrives, as a quick hand does. `hal mouse scroll <x> <y> <dy>` scrolls what's there by
+  `dy` points (positive goes up, toward the start).
 - `hal modifiers cmd-shift` holds modifier keys (a real modifiers-changed event);
   `hal modifiers` releases them.
 
@@ -355,8 +381,18 @@ A typical check: `hal click new-thread`, then `hal ui hal.composer` (is the inpu
 focused?), then `hal keys "@rea"` and `hal ui hal.composer` (did the popup open?).
 
 Driving the user's own window works, but it clicks and types in front of them, so it's best for
-small checks. For anything longer, or anything that sends messages, use a separate instance:
-launch the app with `HAL_DATA_DIR=/tmp/<name>` and run `HAL_DATA_DIR=/tmp/<name> hal …`.
+small checks. For anything longer, or anything that sends messages, use a separate instance
+with its own data folder, socket and plugin folder:
+
+- Start it as a background shell command, with a time limit so it quits even if you forget:
+  `HAL_DATA_DIR=/tmp/<name> HAL_EXIT_AFTER=1800 {app}`. Talk to it with
+  `HAL_DATA_DIR=/tmp/<name> {hal} …` (the CLI, not the tool: the tool talks to this window).
+- Add `HAL_GRANT_ALL=1` to test sending messages or switching modes with `hal` through the
+  composer: otherwise built-ins refuse to do that for `hal` input, as in the user's window.
+- Its plugin folder (`/tmp/<name>/plugins`) starts empty: copy your plugin's folder there
+  (without `target`) before starting it, or `hal new` one in it. Built-ins load as usual.
+- Stop it when you're done: `HAL_DATA_DIR=/tmp/<name> {hal} whoami` prints its pid (check the
+  data folder is yours), then `kill <pid>`. Only ever stop instances you started.
 
 ## Choosing how to make a change
 
@@ -378,19 +414,22 @@ Read these before writing code:
 - `{sdk}/src/lib.rs`: the `Plugin` trait, the manifest builder, `export_plugin!`, helpers,
   `json` and the `persist!`/`persist_enum!` macros for saving state.
 - `{sdk}/src/el.rs`: the element builder. `div()`, `text()`, `sel_text()`, `markdown()`,
-  `icon()`, `image()`, `spinner()`, `text_input()`, `list()` (virtualized rows), `slot()`
-  (mount another panel), `overlay()` (menus, popovers), buttons, and Tailwind-like styles.
-  Theme tokens and icon names are listed at the top.
+  `icon()`, `image()`, `spinner()`, `text_input()`, `slider()` (register its prefix with
+  `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
+  `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
+  Tailwind-like styles. Theme tokens and icon names are listed at the top.
 - Lists you move through with the keyboard: give the `scroll_y()` box an `id` and call
   `host::scroll_to_child(id, child)` when the highlight moves, so it stays in view (the
-  palette and the tiling picker do this).
+  palette and the tiling picker do this). A highlight inside one tall row of a `list()` (an
+  option in a long card) needs `host::scroll_to_node(node_id)` instead: give the highlighted
+  element an `id` (the conversation's question cards do this).
 - Make panels keyboard-first: everything the mouse does should have a key. A view that
   has the keyboard itself (clicked outside an input, or `host::focus_view_itself(view.id)`,
   e.g. after opening something to read) scrolls its biggest `scroll_y()` box with the
   arrows, page up/down and home/end. `host::set_view_keys(&keys)` claims keystrokes for
   then; they arrive as `UiEvent::InputKey` with an empty input id. Declare them with
   `.key(…)` so they can be rebound, and give inputs an `escape` that hands the keyboard
-  back to the view. The Tasks issue view (`.halicarnassus/plugins/tasks`) is the example.
+  back to the view. `hal.git-history` (`git-history` in the built-ins) is the example.
 - Adapting to the space: `view.width`/`view.height` in `render` are the view's size in px
   (0 before the first layout); the view renders again when they change. Use them to collapse
   a toolbar in a narrow pane (the composer does this).
@@ -480,7 +519,7 @@ can show web pages, drawn by the system's WebKit:
   `id`), sized and clipped to it whenever the node is drawn. Call `webview_show` only when the
   pairing changes: each call re-renders. It's a native view above everything you draw, so
   nothing of yours can overlap it (no menus over it); while a window (⌘K, Settings) is open
-  it's hidden and a snapshot shows instead.
+  it's hidden and a snapshot shows instead, unless that window's own panel shows it.
 - When the page's address, title or loading changes you get `UiEvent::Action(on_change)` with
   no view: read `host::webview_state(handle)` (url, title, loading, progress, back/forward,
   error, focused, zoom). `None` means it's gone (the app restarted): open it again.
@@ -502,10 +541,16 @@ returns (watch the path to know when). Paths are absolute.
 ## Driving threads
 
 Sending messages (`host::send`, `queue_message`), answering prompts (`answer_permission`,
-`answer_question`), loosening a thread's mode (`set_mode` to anything but `Ask`/`Plan`) and
-starting threads need the "threads" capability, approved by the user like "process". Without it
-the calls that return nothing do nothing (the reason is in the app's log). Built-ins and the
-user's copies of them have it without asking.
+`answer_question`), loosening a thread's mode (`set_mode`, or the new-thread default in
+`set_new_thread_defaults`, to anything but `Ask`/`Plan`), deleting threads (`delete_thread`) and
+starting threads (`start_thread`, `create_plugin`, `move_to_new_worktree`) need the "threads"
+capability, approved by the user like "process". Without it the calls that return nothing do nothing;
+`host::capability("threads")` says why. Built-ins and the user's copies of them have it without
+asking. `set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
+built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `reset_plugin`,
+`merge_plugin_update`, `install_toolchain` and `remove_toolchain`. While the app handles `hal`
+input (`hal click`, `keys`, `input`, `mouse`, `run`), built-ins lose these rights and "threads",
+so driving their UI with `hal` can't send messages, answer prompts or loosen a thread's mode.
 
 - `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a background thread set
   up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to
@@ -523,7 +568,8 @@ user's copies of them have it without asking.
   message and never sent to Claude. Read them back with `host::item_meta(thread, item)` to draw
   your own messages differently in a transcript (the conversation draws an `auto-compact` one as
   a divider). The app adds `hal.*` keys itself: `hal.compact.pre-tokens`/`post-tokens` on a
-  `/compact` once it's done.
+  `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
+  transcript (unix seconds; none for items from before the app recorded times).
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
   question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
   needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
@@ -539,6 +585,17 @@ Code. `sdk::agent` explains it: declare `.capability("agent-provider")` (no appr
 `agent::Request::parse`, and report what the agent does with `agent::emit`. Keep each session's
 state (process, read offset) in `session` storage so a reload or restart picks up where it was.
 `host::providers()` and `host::thread_provider(id)` say who runs what.
+
+## Importers
+
+A plugin can bring conversations in from another app as threads (`hal.import` does Claude Code,
+Claude Desktop and T3 Code). `sdk::import` explains it: declare `.capability("importer")` (no
+approval needed) plus what reading the app's store takes ("read-files", or "process" for a
+tool like `sqlite3`), answer `import.list` with `import::offer` and `import.load` with
+`import::deliver` (a `Conversation`: folder, the agent session to carry on, the transcript as
+`import::Item`s), both from `call` via `import::Request::parse`. Do the reading on timers: a
+call has a time limit. `host::home_dir()` and `host::read_file_range` help with other apps'
+files. The ⌘K window *Import conversations…* lists every importer's offers.
 
 ## Teaching Claude a plugin: `call` and skills
 
@@ -577,11 +634,13 @@ links the app doesn't open itself (not web pages, `thread:` or `file:`) as
 
 A repository can carry plugins in `<repo>/.halicarnassus/plugins/<crate>/`, committed with it.
 The app asks once whether to trust a project's plugins, then builds and loads them like your
-own. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
+own. Later changes to them (your edits, or a `git pull`) are published like any plugin's:
+`hal build <id>`, Load changes in the Plugins panel, or the next launch. That question also lists the capabilities each plugin's source asks for, read from its
+`.capability("…")` calls before it's built, and allowing it allows those: so pass capabilities
+to `.capability` as string literals, or the plugin asks again when it first uses one. Their `Cargo.toml` says `hal-sdk = {{ path = "../../sdk" }}` and has an empty
 `[workspace]`; `.halicarnassus/sdk` is a link to the app's SDK that the app makes (and
 gitignores). They're scoped to that project: their panels, commands and `call` work only in
-threads inside it, unless the manifest says `.app_wide()`. The task tracker in the
-Halicarnassus repo (`.halicarnassus/plugins/tasks`) is the example.
+threads inside it, unless the manifest says `.app_wide()`.
 
 Rules:
 
@@ -609,11 +668,19 @@ Rules:
   content) or `WindowSize::Dialog` (large, with a title bar and ✕). The host draws the frame;
   don't draw your own card. `host::open("panel:<plugin-id>/<name>")` shows it, ⌘K lists it,
   Esc or a click outside closes it (`host::close_modal()` from code); pass props with
-  `host::open_modal(panel, props)`.
+  `host::open_modal(panel, props)`. `host::open_fullscreen(panel, props)` instead gives the
+  panel the whole window over the app dimmed nearly to black, with no frame (it draws
+  everything, and handles clicks on its background itself); Esc still closes it.
+- To show a file full size (images, video, audio, PDFs), don't build a viewer: call
+  `host::call_plugin("hal.preview", "show-at", &[index, path, path, …])` (or `"show"` with just
+  the paths), which ← and → step through. `hal.preview` is the example of `open_fullscreen`.
 - A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,
-  and takes it away on release, any key or click; it draws its own card.
+  and takes it away on release, any key or click; it draws its own card. To draw something in
+  your own views while modifiers are held instead (the layout numbers its panes while ⌃ is),
+  `host::watch_modifiers(Some("<token>"), delay_ms)` in `init`: you get `UiEvent::Timer(token)`
+  when the hold starts, changes or ends, and read it with `host::held_modifiers()`.
 - Tell the user something with `host::notify(&NotificationSpec {{ key, kind, level, title, body,
   open, actions, sticky }})`: a toast in the corner, and an entry in `host::notifications()`
   until it's withdrawn (`host::withdraw_notification(key)`), dismissed or clicked. A later one
@@ -627,27 +694,47 @@ Rules:
   `hal_sdk::shown(ref)` says whether it's on screen. A panel that shows a kind of reference
   declares it with `.viewer(kind, panel)` and reads it from `Ref::of(view)`.
   `host::publish_catalog` lists things a pane can show (one entry per open item). An entry
-  `<kind>:new` ("New terminal") is a launcher in a new pane's picker: your viewer, asked to
-  show it, starts the new thing and calls `hal.layouts`' `show-instead [launcher, new ref]`
-  (`hal.terminal` and `hal.browser` do this).
+  `<kind>:new` ("New terminal") is a launcher: a new pane's picker and ⌘K both list it. Your
+  viewer, asked to show it, starts the new thing and calls `hal.layouts`' `show-instead
+  [launcher, new ref]` (`hal.terminal`, `hal.browser` and `hal.git-history` do this). A pane
+  you offer should have one, so it's in both lists. A command of yours with the same title
+  shares its row in ⌘K: Enter runs the command (its keys show), ⌘Enter places the launcher.
   `host::views()`/`focused_view()` say what's on screen and where focus is (with
   `HostEvent::ViewsChanged`/`FocusChanged`). Pane tabs behind others and workspaces in
   other window tabs aren't on screen: `host::offscreen()` lists what they show (a layout
   reports it with `host::set_offscreen`), so count those too before closing something no
   view shows. `host::open_in_tab(ref)` adds a tab for it to the pane last used.
+  The active thread may be one in another workspace: a panel that opens on a folder (git
+  history, files, an issue tracker) goes by `hal_sdk::workspace::here()` instead, which
+  reads what the layout says the workspace on screen is about (`host::current_workspace`,
+  reported with `host::set_workspace_context`): the thread it shows, else its project.
   `host::click_modifiers()` says which modifiers the click you're handling had (⌥-click…).
-  Mount another panel inside yours with `mount(ref, slot_id, props)`. Commands with keys get keybindings and appear in the ⌘K
-  palette. A command about what a pane of yours shows (Go to line, Find) should
-  belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
+  `host::user_input_age()` is how long ago the user clicked or pressed a key that moves
+  about: a focus or active-thread change right after it was the user's, not an agent's.
+  A panel mounted twice gets a view each (`view.id`): keep per-view state keyed by its
+  slot (from `views()`), and give each its own input and list ids.
+  Mount another panel inside yours with `mount(ref, slot_id, props)`. Every command appears in the ⌘K palette, and
+  one with keys gets a keybinding: give anything the user can do by clicking a command too.
+  A command whose action depends on state (on/off, Enter/Exit, the current theme) says so:
+  `host::set_command_state(name, &CommandState {{ title, on }})`, in `init` and whenever it
+  changes; ⌘K shows that title and ticks it while it's on. A command about what a pane of
+  yours shows (Go to line, Find) should belong to your panes: `host::scope_commands(&[…])` in `init` makes its keys work only while
   one of your views has the keyboard, and win there over the same keys elsewhere.
   The user can rebind any command in Settings → Keybindings. A key your plugin handles itself
   (in an input's `intercept`) should be declared with `.key(name, title, &["enter"])` and read
   with `host::keys_for(name)` (re-read on `HostEvent::KeybindingsChanged`), so it's rebindable too.
-- Never run the app (`cargo run`) and never kill or restart processes: it's the app you're
-  running in.
+- Never run the app (`cargo run`), and never kill or restart it or its processes: it's the
+  app you're running in. A separate test instance you started yourself (above) is the
+  exception.
 - Only edit the plugin's own folder. User plugins live in `{user_dir}`.
+- To see what a plugin is doing, print it: `eprintln!` (or `host::log`) lines go to its log,
+  and `hal log <id>` reads them. So the loop is: edit, `hal build <id>`, do the thing (in the
+  window, or with `hal click`, `hal keys`, `hal call`), then `hal log <id>`. Take debugging
+  prints out again before you finish. For state rather than events, show it on screen and
+  read it with `hal ui <id> --text`, or answer a `call` method (`hal call <id> debug`).
 
-Building by hand, if `hal` isn't available:
+Building by hand, if `hal` isn't available (it compiles but doesn't load: the build runs once
+the user clicks Load changes in Settings › Plugins, or at the next launch):
 `{cargo} build --release --target wasm32-wasip2 --manifest-path <folder>/Cargo.toml --target-dir {user_target}`
 
 ## Merging an update
@@ -677,7 +764,9 @@ mod tests {
         for command in ["restart", "build", "ui", "click", "keys", "status", "views"] {
             assert!(has(command), "{command} should be pre-approved");
         }
-        for command in ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"] {
+        for command in
+            ["grant", "revoke", "reset", "merge", "place", "layout", "new", "customize", "open"]
+        {
             assert!(!has(command), "{command} must still ask");
         }
         assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
@@ -685,7 +774,8 @@ mod tests {
 
     #[test]
     fn sessions_get_the_tool_hook_and_rules_for_hal_commands_cover_the_cli() {
-        let rules = PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
+        let rules =
+            PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
         let settings: serde_json::Value = serde_json::from_str(&session_settings(&rules)).unwrap();
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
         let tool = hooks.iter().find(|h| h["matcher"] == hal_rules::TOOL).unwrap();

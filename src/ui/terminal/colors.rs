@@ -22,7 +22,9 @@ fn ansi(index: u8) -> Hsla {
     let palette = PALETTE.with(|cache| match cache.get() {
         Some((cached, palette)) if cached == generation => palette,
         _ => {
-            let palette = std::array::from_fn(|i| theme::token(&format!("ansi-{i}")).unwrap_or_else(theme::text));
+            let palette = std::array::from_fn(|i| {
+                theme::token(&format!("ansi-{i}")).unwrap_or_else(theme::text)
+            });
             cache.set(Some((generation, palette)));
             palette
         }
@@ -51,13 +53,7 @@ fn rgb(value: u32) -> Hsla {
 }
 
 fn from_rgb(c: Rgb) -> Hsla {
-    Rgba {
-        r: c.r as f32 / 255.,
-        g: c.g as f32 / 255.,
-        b: c.b as f32 / 255.,
-        a: 1.,
-    }
-    .into()
+    Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: 1. }.into()
 }
 
 pub fn to_rgb(color: Hsla) -> Rgb {
@@ -142,10 +138,19 @@ mod tests {
     #[test]
     fn overrides_win() {
         let mut colors = Colors::default();
-        assert_eq!(to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)), Rgb { r: 0xf8, g: 0x71, b: 0x71 });
+        assert_eq!(
+            to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)),
+            Rgb { r: 0xf8, g: 0x71, b: 0x71 }
+        );
         colors[1] = Some(Rgb { r: 1, g: 2, b: 3 });
-        assert_eq!(to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)), Rgb { r: 1, g: 2, b: 3 });
-        assert_eq!(to_rgb(resolve(&Color::Spec(Rgb { r: 9, g: 8, b: 7 }), &colors)), Rgb { r: 9, g: 8, b: 7 });
+        assert_eq!(
+            to_rgb(resolve(&Color::Named(NamedColor::Red), &colors)),
+            Rgb { r: 1, g: 2, b: 3 }
+        );
+        assert_eq!(
+            to_rgb(resolve(&Color::Spec(Rgb { r: 9, g: 8, b: 7 }), &colors)),
+            Rgb { r: 9, g: 8, b: 7 }
+        );
         assert_eq!(resolve(&Color::Named(NamedColor::Foreground), &colors), foreground());
     }
 

@@ -15,7 +15,9 @@ use wasmtime::{
     Config, Engine, ResourceLimiter, Store,
     component::{Component, HasSelf, Linker, ResourceTable},
 };
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use super::{compile_cache, output::Output};
 
 pub mod wit {
     wasmtime::component::bindgen!({
@@ -26,9 +28,16 @@ pub mod wit {
 
 pub use wit::hal::plugin::types as t;
 
-/// How long one call into a plugin may run before it's stopped (ticks of 10ms).
+/// How long one call into a plugin may run before it's stopped, in ticks of
+/// [`TICK`]; `manifest` and `init` get longer.
 const CALL_BUDGET_TICKS: u64 = 150;
 const INIT_BUDGET_TICKS: u64 = 500;
+/// How often the epoch ticks.
+const TICK: Duration = Duration::from_millis(10);
+
+/// The most WebAssembly memory one plugin instance may have. Built-ins use a
+/// few MB; this only stops a runaway one from taking the machine's memory.
+const MAX_MEMORY: u64 = 1 << 30;
 
 /// Something a plugin asked the host to do. Collected during the call and
 /// applied right after it returns, when the app isn't borrowed.
@@ -46,6 +55,8 @@ pub enum Effect {
     MoveProject(PathBuf, usize),
     /// `move-thread`: id, position.
     MoveThread(String, usize),
+    /// `move-thread-to-folder`: id, folder.
+    MoveThreadToFolder(String, PathBuf),
     OpenFolder,
     /// `envelope.sender`: `None` when a built-in sends for the user.
     Send {
@@ -84,6 +95,11 @@ pub enum Effect {
     },
     ToggleExpanded(String, u64),
     PickFiles(String, bool),
+    /// `import-attachments`: input id, paths, and the plugin's name (for
+    /// telling the user about images that couldn't be attached).
+    ImportAttachments(String, Vec<String>, String),
+    /// `pick-folder`: token, prompt.
+    PickFolder(String, String),
     InstallToolchain,
     RemoveToolchain,
     FocusInput(String),
@@ -92,8 +108,14 @@ pub enum Effect {
     SetViewKeys(Vec<String>),
     /// `list-drops`: action prefixes and their list's axis.
     ListDrops(Vec<(String, t::Axis)>),
+    /// `divider-clicks`: the action a click on a divider sends ("" for none).
+    DividerClicks(String),
+    /// `sliders`: click-action prefixes and their number of stops.
+    Sliders(Vec<(String, u32)>),
     /// Bind these of the plugin's commands only in its views.
     ScopeCommands(Vec<String>),
+    /// What one of the plugin's commands says now (`set-command-state`).
+    SetCommandState(String, t::CommandState),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.
@@ -105,9 +127,13 @@ pub enum Effect {
     RequestRender,
     SetTimer(u32, String),
     OpenModal(String, String),
+    /// `open-fullscreen`: (panel, props).
+    OpenFullscreen(String, String),
     CloseModal,
     /// `set-modifier-hint`: (panel, delay in ms).
     SetModifierHint(Option<String>, u32),
+    /// `watch-modifiers`: (token, delay in ms).
+    WatchModifiers(Option<String>, u32),
     /// `notify`: the id it was given, the sender's name, and what to show.
     Notify(u64, String, t::NotificationSpec),
     /// `withdraw-notification`: the key.
@@ -124,9 +150,18 @@ pub enum Effect {
     /// Replace the calling plugin's runtime theme overrides.
     SetTheme(Vec<(String, u32)>),
     SetPluginEnabled(String, bool),
+    SetPluginLiveReload(String, bool),
     ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.
     ProvidersChanged,
+    /// An importer offered something new: redraw whoever lists it.
+    ImportsChanged,
+    /// `import-refresh`: ask every importer what it can import.
+    ImportRefresh,
+    /// `import-conversation`: (importer, offer id).
+    ImportLoad(String, String),
+    /// `import-deliver`, read: make it a thread (offer id, conversation).
+    ImportCreate(String, Box<crate::import::Conversation>),
     CustomizePlugin(String),
     CreatePlugin(String, String),
     MergePluginUpdate(String),
@@ -147,6 +182,8 @@ pub enum Effect {
     FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
     ScrollToChild(String, u32),
+    /// `scroll-to-node`: the node id.
+    ScrollToNode(String),
     /// `backdrop-blur`: (node id, the glass, or none to stop).
     BackdropBlur(String, Option<t::BackdropSpec>),
     /// `set-blur`: the blur radius.
@@ -171,11 +208,16 @@ pub enum Effect {
     /// Replace the plugin's catalog entries.
     PublishCatalog(Vec<t::CatalogEntry>),
     SetOffscreen(Vec<String>),
+    /// `set-workspace-context`.
+    SetWorkspaceContext(Option<super::screen::WorkspaceContext>),
     /// Save the window as a PNG: (path, max width, 0 for full size).
     Screenshot(PathBuf, u32),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
     /// named after its title, the one `text` (its first message) gets.
-    MoveToWorktree { thread: String, text: String },
+    MoveToWorktree {
+        thread: String,
+        text: String,
+    },
     /// `new-worktree-thread`: a thread with this id in a new worktree
     /// `name` of `cwd`'s repository, made active, and its first message.
     WorktreeThread {
@@ -211,11 +253,19 @@ pub struct HostState {
     pub plugin_name: String,
     wasi: WasiCtx,
     table: ResourceTable,
-    stderr: MemoryOutputPipe,
+    /// Its stdout and stderr, on their way to its log.
+    pub(super) output: Output,
     app: AppPtr,
     pub effects: Vec<Effect>,
     pub kv: BTreeMap<String, String>,
+    /// `kv` changed since it was last saved (see [`HostState::save_kv`]).
     pub kv_dirty: bool,
+    /// Paces saving `kv` while saves fail.
+    kv_retry: crate::store::Retry,
+    /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
+    /// `kv` is its storage to save. Until then, `kv` may be half-written by
+    /// a build whose `init` failed, over the storage the next build reads.
+    pub kv_adopted: bool,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
     /// Where this instance was loaded from: its origin and crate key. Set
@@ -242,29 +292,43 @@ pub struct Usage {
 }
 
 impl ResourceLimiter for Usage {
-    fn memory_growing(&mut self, current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         // Both are multiples of the 64 KiB page size and fit in `usize`.
-        self.memory += desired.saturating_sub(current) as u64;
+        let growth = desired.saturating_sub(current) as u64;
+        if self.memory.saturating_add(growth) > MAX_MEMORY {
+            // `memory.grow` returns -1, which the plugin's allocator reports
+            // as out of memory (a Rust plugin aborts, so it traps).
+            return Ok(false);
+        }
+        self.memory += growth;
         Ok(true)
     }
 
     fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
-        // Counted in `memory_growing` already; growth failing is rare enough
-        // (out of address space) not to undo it.
+        // Counted in `memory_growing` already (unless it said no); growth
+        // failing after that is rare enough (out of address space) not to
+        // undo it.
         Ok(())
     }
 
-    fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         Ok(true)
     }
 }
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.table,
-        }
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
     }
 }
 
@@ -275,6 +339,49 @@ impl HostState {
         // SAFETY: set from a live `&mut App` for the duration of the call, and
         // the caller doesn't touch the app until the call returns.
         unsafe { &*self.app.0 }
+    }
+
+    /// Save its storage if `kv-set` changed it. After a failed save the next
+    /// try waits [`KV_RETRY`] (calls come at render rate), unless `now`:
+    /// the instance is about to go (unloaded, replaced, quitting). A failure
+    /// is logged when it's new, not on every try. Nothing is saved for an
+    /// instance that never ran as its plugin (`kv_adopted`).
+    pub fn save_kv(&mut self, now: bool) {
+        if !self.kv_dirty || !self.kv_adopted {
+            return;
+        }
+        let at = Instant::now();
+        if !now && !self.kv_retry.due(at) {
+            return;
+        }
+        match super::config::save_kv(&self.plugin_id, &self.kv) {
+            Ok(()) => {
+                self.kv_dirty = false;
+                if self.kv_retry.succeeded() {
+                    plugin_log!(self.plugin_id, "[plugins] saved its storage again");
+                }
+            }
+            Err(err) => {
+                let cause = err.root_cause().to_string();
+                if self.kv_retry.failed(&cause, at) {
+                    plugin_log!(
+                        self.plugin_id,
+                        "[plugins] couldn't save its storage (trying again): {err:#}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// How long a plugin's storage waits after a failed save before the next try.
+const KV_RETRY: Duration = Duration::from_secs(5);
+
+impl Drop for HostState {
+    /// The last chance to save what `kv-set` changed: the plugin was unloaded
+    /// or replaced and may not be called again.
+    fn drop(&mut self) {
+        self.save_kv(true);
     }
 }
 
@@ -304,14 +411,12 @@ impl Runtime {
 
         // Drives call time limits.
         let ticker = engine.clone();
-        std::thread::Builder::new()
-            .name("plugin-epoch".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(10));
-                    ticker.increment_epoch();
-                }
-            })?;
+        std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(TICK);
+                ticker.increment_epoch();
+            }
+        })?;
         Ok(Runtime { engine, linker })
     }
 
@@ -323,7 +428,9 @@ impl Runtime {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         self.engine.precompile_compatibility_hash().hash(&mut hasher);
-        let cached = cache_dir.join(format!("{:016x}.cwasm", hasher.finish()));
+        let cached = compile_cache::entry(cache_dir, hasher.finish());
+        // Before anything reads or writes it: pruning leaves it alone now.
+        compile_cache::claim(&cached);
         if cached.exists() {
             // SAFETY: we wrote this file ourselves from `precompile_component`
             // with a compatible engine (the hash covers engine settings).
@@ -335,10 +442,12 @@ impl Runtime {
             .engine
             .precompile_component(&bytes)
             .map_err(|e| anyhow::anyhow!("compiling {}: {e:#}", wasm.display()))?;
-        let _ = std::fs::create_dir_all(cache_dir);
-        let _ = std::fs::write(&cached, &native);
+        if let Err(err) = compile_cache::write(&cached, &native) {
+            log!("[plugins] couldn't cache the build of {}: {err}", wasm.display());
+        }
         // SAFETY: produced by this engine just now.
-        let component = unsafe { Component::deserialize(&self.engine, &native) }.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let component = unsafe { Component::deserialize(&self.engine, &native) }
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         Ok((component, false))
     }
 
@@ -348,8 +457,10 @@ impl Runtime {
         kv: BTreeMap<String, String>,
         cx: &mut App,
     ) -> Result<(Instance, t::Manifest)> {
-        let stderr = MemoryOutputPipe::new(64 * 1024);
-        let wasi = WasiCtxBuilder::new().stderr(stderr.clone()).build();
+        let output = Output::default();
+        let wasi = WasiCtxBuilder::new().stdout(output.clone()).stderr(output.clone()).build();
+        // Instantiating runs the component's start code, which may call host
+        // functions (`HostState::app`): give it the app as a call would.
         let mut store = Store::new(
             &self.engine,
             HostState {
@@ -357,11 +468,13 @@ impl Runtime {
                 plugin_name: String::new(),
                 wasi,
                 table: ResourceTable::new(),
-                stderr,
-                app: AppPtr(std::ptr::null_mut()),
+                output,
+                app: AppPtr(cx as *mut App),
                 effects: Vec::new(),
                 kv,
                 kv_dirty: false,
+                kv_retry: crate::store::Retry::new(KV_RETRY, KV_RETRY),
+                kv_adopted: false,
                 capabilities: Vec::new(),
                 source: None,
                 usage: Usage::default(),
@@ -371,18 +484,19 @@ impl Runtime {
         store.limiter(|state| &mut state.usage);
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
-        let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker)?;
-        let mut instance = Instance {
-            store,
-            bindings,
-            poisoned: None,
-        };
+        let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker);
+        store.data_mut().app = AppPtr(std::ptr::null_mut());
+        let bindings =
+            bindings.map_err(|err| anyhow::anyhow!(describe_trap(&err, INIT_BUDGET_TICKS)))?;
+        let mut instance = Instance { store, bindings, poisoned: None };
         let manifest = instance
             .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_manifest(s))
             .map_err(anyhow::Error::msg)?;
         instance.store.data_mut().plugin_id = manifest.id.clone();
         instance.store.data_mut().plugin_name = manifest.name.clone();
         instance.store.data_mut().capabilities = manifest.capabilities.clone();
+        // What it printed before it said who it is.
+        instance.flush_output(false);
         Ok((instance, manifest))
     }
 }
@@ -421,7 +535,11 @@ impl Instance {
         self.call_with_budget(cx, CALL_BUDGET_TICKS, f)
     }
 
-    pub fn call_init(&mut self, cx: &mut App, previous: Option<String>) -> std::result::Result<(), String> {
+    pub fn call_init(
+        &mut self,
+        cx: &mut App,
+        previous: Option<String>,
+    ) -> std::result::Result<(), String> {
         self.call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_init(s, previous.as_deref()))
     }
 
@@ -442,35 +560,86 @@ impl Instance {
         state.app = AppPtr(std::ptr::null_mut());
         state.usage.cpu += started.elapsed();
         state.usage.calls += 1;
-        result.map_err(|err| {
-            let message = describe_trap(&err, &self.store.data().stderr);
-            self.poisoned = Some(message.clone());
-            message
-        })
+        match result {
+            Ok(value) => {
+                self.flush_output(false);
+                Ok(value)
+            }
+            Err(err) => {
+                let trap = describe_trap(&err, ticks);
+                let printed = self.store.data().output.crash_tail();
+                self.flush_output(true);
+                let id = &self.store.data().plugin_id;
+                if !id.is_empty() {
+                    plugin_log!(id, "[plugins] {id} crashed: {trap}");
+                }
+                let message = match printed.trim() {
+                    "" => format!("The plugin crashed: {trap}"),
+                    printed => format!("The plugin crashed: {trap}\n{printed}"),
+                };
+                self.poisoned = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Move what the plugin printed to its log: the finished lines, or
+    /// everything (`all`). Kept until it has said its id (in `manifest`).
+    fn flush_output(&mut self, all: bool) {
+        let state = self.store.data();
+        if state.plugin_id.is_empty() {
+            return;
+        }
+        let lines = state.output.take_lines(all);
+        if !lines.is_empty() {
+            crate::log::printed(&state.plugin_id, lines);
+        }
     }
 }
 
-/// A readable account of why a call failed: the panic message the guest
-/// printed (if any), else the trap.
-fn describe_trap(err: &wasmtime::Error, stderr: &MemoryOutputPipe) -> String {
-    let output = String::from_utf8_lossy(&stderr.contents()).into_owned();
-    let panic = output
-        .lines()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let trap = match err.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::Interrupt) => "it took too long (over 1.5s) and was stopped".to_owned(),
+/// Why a call with a budget of `ticks` failed, readably.
+fn describe_trap(err: &wasmtime::Error, ticks: u64) -> String {
+    match err.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => {
+            format!("it took too long (over {}) and was stopped", budget_text(ticks))
+        }
         Some(trap) => format!("{trap}"),
         None => format!("{err:#}"),
-    };
-    if panic.trim().is_empty() {
-        format!("The plugin crashed: {trap}")
-    } else {
-        format!("The plugin crashed: {trap}\n{}", panic.trim())
+    }
+}
+
+/// A budget of `ticks` as people say it: "1.5s", "5s".
+fn budget_text(ticks: u64) -> String {
+    let budget = TICK.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
+    format!("{}s", budget.as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_say_their_own_budget() {
+        assert_eq!(budget_text(CALL_BUDGET_TICKS), "1.5s");
+        assert_eq!(budget_text(INIT_BUDGET_TICKS), "5s");
+        let err = wasmtime::Error::new(wasmtime::Trap::Interrupt);
+        assert_eq!(
+            describe_trap(&err, INIT_BUDGET_TICKS),
+            "it took too long (over 5s) and was stopped"
+        );
+    }
+
+    #[test]
+    fn memory_stops_growing_at_the_cap() {
+        let mut usage = Usage::default();
+        let page = 64 << 10;
+        assert!(usage.memory_growing(0, 16 * page, None).unwrap());
+        assert_eq!(usage.memory, 16 * page as u64);
+        let cap = usize::try_from(MAX_MEMORY).unwrap();
+        assert!(!usage.memory_growing(16 * page, cap + page, None).unwrap(), "over the cap");
+        assert_eq!(usage.memory, 16 * page as u64, "a refused growth isn't counted");
+        assert!(usage.memory_growing(16 * page, cap, None).unwrap(), "up to it");
+        assert_eq!(usage.memory, MAX_MEMORY);
+        assert!(!usage.memory_growing(cap, cap + page, None).unwrap(), "not a page more");
     }
 }

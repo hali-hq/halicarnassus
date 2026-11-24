@@ -36,10 +36,7 @@ struct Sess {
     /// The next control request's number (request ids are `<label>_<n>`).
     next_request: u64,
 }
-persist!(Sess {
-    offset,
-    next_request
-});
+persist!(Sess { offset, next_request });
 
 #[derive(Default)]
 struct Claude {
@@ -71,11 +68,7 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
         .cloned()
         .ok_or("Couldn't find the `claude` CLI. Install Claude Code or set CLAUDE_BIN.")?;
     let mut cmd = vec!["/usr/bin/env".to_owned()];
-    let unset = config
-        .env
-        .get("HAL_UNSET")
-        .map(String::as_str)
-        .unwrap_or_default();
+    let unset = config.env.get("HAL_UNSET").map(String::as_str).unwrap_or_default();
     for name in unset.split(',').filter(|n| !n.is_empty()) {
         cmd.extend(["-u".to_owned(), name.to_owned()]);
     }
@@ -138,10 +131,7 @@ fn command(config: &StartRequest) -> Result<Vec<String>, String> {
         ("env", mcp.env.to_json()),
     ]);
     let servers = Value::Object(BTreeMap::from([(mcp.name.clone(), server)]));
-    cmd.push(format!(
-        "--mcp-config={}",
-        object([("mcpServers", servers)])
-    ));
+    cmd.push(format!("--mcp-config={}", object([("mcpServers", servers)])));
     Ok(cmd)
 }
 
@@ -154,11 +144,7 @@ impl Claude {
         Spawn::new(command(config)?).cwd(&config.cwd).start(id)?;
         self.sessions.insert(id.to_owned(), Sess::default());
         self.lines.remove(id);
-        self.control(
-            id,
-            "initialize",
-            object([("subtype", Value::String("initialize".into()))]),
-        )?;
+        self.control(id, "initialize", object([("subtype", Value::String("initialize".into()))]))?;
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
@@ -167,17 +153,11 @@ impl Claude {
     }
 
     fn control(&mut self, id: &str, label: &str, request: Value) -> Result<(), String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         let n = sess.next_request;
         sess.next_request += 1;
         self.save();
-        write(
-            id,
-            &protocol::control_request(&format!("{label}_{n}"), request),
-        )
+        write(id, &protocol::control_request(&format!("{label}_{n}"), request))
     }
 
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
@@ -218,22 +198,12 @@ impl Claude {
             Command::ContextUsage => self.control(
                 id,
                 CONTEXT_USAGE_REQUEST,
-                object([
-                    ("subtype", s("get_context_usage")),
-                    ("detail", s("summary")),
-                ]),
+                object([("subtype", s("get_context_usage")), ("detail", s("summary"))]),
             ),
-            Command::Allow {
-                request,
-                input,
-                remember,
-            } => {
+            Command::Allow { request, input, remember } => {
                 let perms = remember.then_some(request.suggestions.as_slice());
                 let input = input.unwrap_or_else(|| request.input.clone());
-                write(
-                    id,
-                    &protocol::permission_allow(&request.request_id, input, perms),
-                )
+                write(id, &protocol::permission_allow(&request.request_id, input, perms))
             }
             Command::Deny { request } => write(
                 id,
@@ -275,9 +245,7 @@ impl Claude {
                 // A message a thread doesn't need.
                 None if line.trim_start().starts_with('{') => None,
                 // stderr shares the pipe: what isn't JSON is from there.
-                None => Some(Event::Stderr {
-                    line: line.to_owned(),
-                }),
+                None => Some(Event::Stderr { line: line.to_owned() }),
             })
             .collect();
         emit(id, &events);
@@ -316,12 +284,7 @@ impl Plugin for Claude {
             }
             self.read(&info.id);
             if !info.running {
-                emit(
-                    &info.id,
-                    &[Event::Exited {
-                        code: info.exit_code,
-                    }],
-                );
+                emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
     }

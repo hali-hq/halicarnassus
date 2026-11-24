@@ -7,7 +7,10 @@
 use std::{
     collections::VecDeque,
     fmt::Write as _,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -125,11 +128,7 @@ pub struct RateLimit(VecDeque<Instant>);
 impl RateLimit {
     /// Count a notification sent now, unless too many went out lately.
     pub fn admit(&mut self, now: Instant) -> Result<(), String> {
-        while self
-            .0
-            .front()
-            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
-        {
+        while self.0.front().is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW) {
             self.0.pop_front();
         }
         if self.0.len() >= RATE_LIMIT {
@@ -152,16 +151,19 @@ impl Global for HalRateLimit {}
 /// A new notification's id. Handed out when a plugin calls `notify`, which
 /// returns it at once; the notification itself is added once the call is
 /// over (an effect).
+///
+/// Ids count up from the time the app started (unix milliseconds), not
+/// from 1, so they don't repeat across restarts: plugins keep them (the
+/// notifications plugin's history does), and a new notification that
+/// reused a saved id would pass for one already seen.
 pub fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(now_ms().max(1)));
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// `hal notify`: like a plugin's `notify`, from the "hal" source.
 pub fn notify_from_hal(spec: t::NotificationSpec, cx: &mut App) -> Result<u64, String> {
-    cx.default_global::<HalRateLimit>()
-        .0
-        .admit(Instant::now())?;
+    cx.default_global::<HalRateLimit>().0.admit(Instant::now())?;
     let id = next_id();
     notify(id, HAL, HAL, spec, cx);
     Ok(id)
@@ -170,8 +172,7 @@ pub fn notify_from_hal(spec: t::NotificationSpec, cx: &mut App) -> Result<u64, S
 /// Add notification `id` (already rate-limited) and tell plugins.
 pub fn notify(id: u64, source: &str, source_name: &str, spec: t::NotificationSpec, cx: &mut App) {
     let quiet = spec.open.as_deref().is_some_and(|r| looking_at(r, cx));
-    cx.default_global::<Notifications>()
-        .add(id, source, source_name, spec, quiet);
+    cx.default_global::<Notifications>().add(id, source, source_name, spec, quiet);
     changed(cx);
 }
 
@@ -289,13 +290,7 @@ pub fn describe(cx: &App) -> String {
         .items
         .iter()
         .map(|n| {
-            let mut line = format!(
-                "{}  {}  {}  {}",
-                n.id,
-                level_name(n.level),
-                n.source,
-                n.title
-            );
+            let mut line = format!("{}  {}  {}  {}", n.id, level_name(n.level), n.source, n.title);
             if let Some(body) = &n.body {
                 let _ = write!(line, " — {body}");
             }
@@ -372,10 +367,7 @@ mod tests {
         n.add(3, "a", "A", spec("", "no key"), false);
         n.add(4, "a", "A", spec("", "no key again"), false);
         n.add(5, "a", "A", spec("k", "second"), false);
-        assert_eq!(
-            titles(&n),
-            ["other source", "no key", "no key again", "second"]
-        );
+        assert_eq!(titles(&n), ["other source", "no key", "no key again", "second"]);
         assert_eq!(n.items.last().map(|n| n.id), Some(5));
     }
 
@@ -404,10 +396,7 @@ mod tests {
         let mut n = Notifications::default();
         let mut long = spec("", &"é".repeat(MAX_TITLE + 10));
         long.actions = (0..9)
-            .map(|i| t::NotificationAction {
-                id: i.to_string(),
-                label: "x".into(),
-            })
+            .map(|i| t::NotificationAction { id: i.to_string(), label: "x".into() })
             .collect();
         n.add(1, "a", "A", long, false);
         assert_eq!(n.items[0].title.chars().count(), MAX_TITLE);
@@ -422,6 +411,15 @@ mod tests {
         assert_eq!(n.take(1).map(|n| n.title), Some("one".into()));
         assert!(n.take(1).is_none());
         assert_eq!(titles(&n), ["two"]);
+    }
+
+    #[test]
+    fn ids_start_past_the_last_runs() {
+        // Not from 1: from this run's start time (well past 2023 here), so
+        // above any id a run before it handed out, one per notification.
+        let first = next_id();
+        assert!(first > 1_700_000_000_000);
+        assert!(next_id() > first);
     }
 
     #[test]

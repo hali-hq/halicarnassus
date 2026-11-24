@@ -80,12 +80,12 @@ fn wait_while(limit: Duration, mut busy: impl FnMut() -> bool) {
 fn load() -> Vec<Entry> {
     match std::fs::read(file()) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            eprintln!("[sessions] ignoring an unreadable sessions.json: {err}");
+            log!("[sessions] ignoring an unreadable sessions.json: {err}");
             Vec::new()
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => {
-            eprintln!("[sessions] couldn't read sessions.json: {err}");
+            log!("[sessions] couldn't read sessions.json: {err}");
             Vec::new()
         }
     }
@@ -117,7 +117,7 @@ fn save(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>) {
         crate::store::write_atomic(&path, &bytes)
     });
     if let Err(err) = result {
-        eprintln!("[sessions] couldn't save the list of running sessions: {err:#}");
+        log!("[sessions] couldn't save the list of running sessions: {err:#}");
     }
 }
 
@@ -174,7 +174,7 @@ pub fn stop_all(grace: Duration) {
     // entries for processes that are gone.
     let live = live();
     for entry in live.iter().filter(|e| listed(e)) {
-        eprintln!("[sessions] process {} didn't stop in time; killing it", entry.pid);
+        log!("[sessions] process {} didn't stop in time; killing it", entry.pid);
         signal(entry, libc::SIGKILL);
     }
 }
@@ -201,13 +201,13 @@ pub fn stop_leftovers() {
     // `is_leftover` checked each is the process we listed (same start time) and
     // that its app is gone (launchd adopted it), just before signalling.
     for entry in &leftovers {
-        eprintln!("[sessions] ending process {} left running by an earlier launch", entry.pid);
+        log!("[sessions] ending process {} left running by an earlier launch", entry.pid);
         signal(entry, libc::SIGTERM);
     }
     // Not our children, so there's no waiting on them: watch for them to go.
     wait_while(LEFTOVER_GRACE, || leftovers.iter().any(|e| running(&e)));
     for entry in leftovers.iter().filter(running) {
-        eprintln!("[sessions] process {} ignored SIGTERM; killing it", entry.pid);
+        log!("[sessions] process {} ignored SIGTERM; killing it", entry.pid);
         signal(entry, libc::SIGKILL);
     }
     // Give launchd a moment to reap them, so the list below drops them.

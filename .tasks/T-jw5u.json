@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795444876,
+      "by": "Paulius Imbrasas",
+      "text": "Done on branch worktree-browser-improvements (48c6a61, 2d24e67, 60fb047): downloads go to ~/Downloads under a free name (src/ui/webview/downloads.rs), with progress, cancel, Show in Finder and dismiss in the browser pane (⌥⌘L, ⌥⌘K). Additive contract: record webview-download, webview-downloads/-cancel/-reveal/-forget. Finished files are quarantined as web downloads with agent Halicarnassus; a closed page's downloads report through another of the plugin's pages. Test hook HAL_DOWNLOADS_DIR.",
+      "thread": "Next issues to pick up"
+    }
+  ],
   "created": 1795393767,
   "description": "Links that download (Content-Disposition, non-displayable MIME types) fail quietly. Turn them into WKDownloads (`decidePolicyForNavigationResponse` → `.download`), save to ~/Downloads, show progress/done in the browser pane (and maybe the catalog status).",
   "id": "T-jw5u",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Browser: downloads",
-  "updated": 1795393767
+  "updated": 1795444876
 }

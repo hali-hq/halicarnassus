@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795493028,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-perf-ui, merged ce709c4: toolchain detect() off the main thread; Claude stdin through a writer thread (restart waits for it to be idle); webview snapshot pixel conversion on a thread. Left (T-ub1r): async import_attachment and prepare_resume, and the snapshot's TIFF round trip still on the main thread.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795490061,
+  "description": "From the 2026-11-23 code review.\n\n- Toolchain `detect()` runs `rustc` (via the rustup proxy) inside `cx.update` after install/uninstall (`src/plugins/toolchain.rs:222, 325`).\n- `import_attachment` decodes and Lanczos-resizes images on the main thread inside a plugin call (`host_api.rs:575` → `attachments.rs:72-81`), which also counts against the caller's 1.5 s budget.\n- Messages with images are written to Claude's stdin with a blocking `write_all` (`src/claude/session.rs:381-388`): a stalled CLI freezes the window.\n- `config_dir::prepare_resume` scans and may copy a transcript from `start_session` (`src/thread.rs:1834`).\n- Covered-page snapshots convert TIFF → pixels per pixel in WebKit's completion block (`src/ui/webview.rs:1293-1336`).",
+  "id": "T-5ocz",
+  "labels": [
+    "performance"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "done",
+  "title": "Blocking work on the main thread",
+  "updated": 1795493028
+}

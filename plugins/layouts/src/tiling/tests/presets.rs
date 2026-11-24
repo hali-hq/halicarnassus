@@ -22,16 +22,18 @@ fn presets_arrange_the_conversation_and_keep_the_sidebar() {
     t.arrange(Preset::SideBySide, Some("a"), &threads);
     // The second: the active thread, since no other pane shows one.
     assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", "thread:a"]);
-    assert_eq!(arrangement_of(&t), Arrangement::Split(Axis::Horizontal, vec![
-        Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(ids(&t)[2]),
-    ]));
+    assert_eq!(
+        arrangement_of(&t),
+        Arrangement::Split(
+            Axis::Horizontal,
+            vec![Arrangement::Pane(2), Arrangement::Pane(3), Arrangement::Pane(ids(&t)[2]),]
+        )
+    );
     assert!(near(t.root.extent(3).unwrap().0, 0.4));
 
     t.arrange(Preset::TerminalBelow, Some("a"), &threads);
+    // The tabbed panel goes below (it starts its own shell).
     assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", TERMINAL]);
-    // The new terminal it asks for goes below, not in place of the conversation.
-    t.place("terminal:9", Placement::Beside);
-    assert_eq!(shows(&t), vec![SIDEBAR, "thread:c", "terminal:9"]);
     assert_eq!(t.focused, 3);
     let Arrangement::Split(Axis::Horizontal, kids) = arrangement_of(&t) else { panic!() };
     assert!(matches!(&kids[1], Arrangement::Split(Axis::Vertical, _)));
@@ -63,7 +65,6 @@ fn presets_reuse_a_shown_terminal_and_work_without_the_sidebar() {
     t.next_id = next + 11;
     t.arrange(Preset::TerminalBelow, None, &[]);
     assert_eq!(shows(&t), vec!["thread:", TERMINAL]);
-    assert_eq!(t.awaiting_terminal, None);
 }
 
 #[test]

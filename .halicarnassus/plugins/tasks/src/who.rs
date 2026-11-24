@@ -19,7 +19,8 @@ pub fn sign(place: &Place, thread: Option<&str>) -> (String, Option<String>) {
     let person = git_user_name(place);
     match thread {
         Some(id) => {
-            let title = host::thread(id).and_then(|t| t.title).unwrap_or_else(|| "New thread".to_owned());
+            let title =
+                host::thread(id).and_then(|t| t.title).unwrap_or_else(|| "New thread".to_owned());
             (person.unwrap_or_else(|| CLAUDE.to_owned()), Some(title))
         }
         None => (person.unwrap_or_else(|| YOU.to_owned()), None),
@@ -33,7 +34,9 @@ pub fn label(c: &Comment) -> (String, Option<String>) {
         "You".to_owned()
     } else if let Some(id) = c.by.strip_prefix("thread:") {
         // Old comments: the thread's title now, if it's still here.
-        host::thread(id).and_then(|t| t.title).map_or_else(|| "A thread".to_owned(), |t| format!("“{t}”"))
+        host::thread(id)
+            .and_then(|t| t.title)
+            .map_or_else(|| "A thread".to_owned(), |t| format!("“{t}”"))
     } else {
         c.by.clone()
     };
@@ -47,7 +50,9 @@ pub fn label(c: &Comment) -> (String, Option<String>) {
 /// `user.name` as git would find it for the repository at `place`: its
 /// config, else the global one (`~/.gitconfig`, `~/.config/git/config`).
 fn git_user_name(place: &Place) -> Option<String> {
-    let read = |path: &str| host::read_file(path).ok().and_then(|b| user_name(&String::from_utf8_lossy(&b)));
+    let read = |path: &str| {
+        host::read_file(path).ok().and_then(|b| user_name(&String::from_utf8_lossy(&b)))
+    };
     // Worktrees share the main checkout's config.
     read(&format!("{}/.git/config", place.main)).or_else(|| {
         let home = home(&place.main)?;
@@ -144,7 +149,10 @@ mod tests {
     fn labels() {
         assert_eq!(label(&comment("you", None)), ("You".into(), None));
         assert_eq!(label(&comment("Ada", None)), ("Ada".into(), None));
-        assert_eq!(label(&comment("Ada", Some("Fix it"))), ("Ada".into(), Some("Claude in “Fix it”".into())));
+        assert_eq!(
+            label(&comment("Ada", Some("Fix it"))),
+            ("Ada".into(), Some("Claude in “Fix it”".into()))
+        );
         assert_eq!(label(&comment("Claude", Some("Fix it"))), ("Claude in “Fix it”".into(), None));
     }
 }

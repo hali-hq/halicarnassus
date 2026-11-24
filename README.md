@@ -5,8 +5,8 @@ A native desktop harness for [Claude Code](https://claude.com/claude-code), buil
 
 **Everything you see in the window is a plugin.** The layout, the sidebar, the conversation,
 the composer, the ⌘K palette and Settings are WebAssembly components that the app
-loads at runtime, rebuilds when their source changes, and hot-swaps into the open window with
-their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
+loads at runtime, rebuilds when you publish a change to their source, and hot-swaps into the
+open window with their state intact. Ask Claude to change any part of the UI — or build a new panel from an idea —
 and watch the window update while you keep working.
 
 ## How it fits together
@@ -30,6 +30,7 @@ and watch the window update while you keep working.
 │  hal.files     file tree                        (panel, ⌘⇧E)              │
 │  hal.viewer    shows file: references, any size (panes, ctrl-G)           │
 │  hal.browser   web pages in panes (system WebKit), links from threads     │
+│  hal.preview   images, video, audio, PDFs full size over the window       │
 │  hal.themes    Dark, Light, OLED Black, Glass   (Settings → Appearance)   │
 │  hal.key-helper  hold ⌘, ⌥, ⌃ or ⇧ to see the shortcuts they start        │
 │  hal.claude    runs threads on Claude Code (an agent provider)            │
@@ -37,6 +38,8 @@ and watch the window update while you keep working.
 │  hal.idle-compact  /compact idle Claude threads before the cache expires  │
 │  hal.task-manager  memory and CPU per thread, plugin, process  (panel)    │
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
+│  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
+│  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -64,7 +67,7 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
-  Drag a pane's grip onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  Drag a pane by its name onto another pane's edge to move it, or its center to swap; drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
@@ -76,14 +79,23 @@ and watch the window update while you keep working.
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
+  A thread's project is its folder. Started one in the wrong place? Drag it onto another
+  project, or use *Move to project…* (its right-click menu, `m` in the list, or ⌘K, *Thread:
+  Move to another project…*) to pick a project or any folder. It must be idle, and its next
+  message resumes the conversation there.
   A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
   sets how many); the thread you're in, and any working or waiting for you, always show.
-  Plugins get the same pieces: `split()` nodes with draggable dividers, and
+  Plugins get the same pieces: `split()` nodes with draggable dividers (and, with
+  `host::divider_clicks`, an action when one is clicked), and
   `draggable()`/`drop_target()` for moving things around.
-- **Hot reload**: the app watches every plugin with source. Save a file and it runs `cargo build
-  --target wasm32-wasip2` (well under a second for a small change), then swaps the new build in,
-  carrying state over (`save_state` → `init`). A failed build leaves the previous version
-  running and shows the compiler errors.
+- **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
+  half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude
+  runs after a round of edits; compiler errors go back to it), or **Load changes** on the
+  plugin's card in Settings → Plugins, which marks plugins with unpublished changes. Either runs
+  `cargo build --target wasm32-wasip2` (well under a second for a small change), then swaps the
+  new build in, carrying state over (`save_state` → `init`). A failed build leaves the previous
+  version running. Launch builds whatever is on disk. Turn on **Live reload** on a plugin's
+  card to rebuild it on every save instead, for hand-tweaking a theme or layout.
 - **Isolation**: each plugin runs in its own sandbox with a time limit per call. A panic or a
   runaway loop shows an error box with a **Reload** button where that plugin's panel was; the rest
   of the app carries on. If no layout works at all, a native rescue screen lists what's wrong.
@@ -103,7 +115,13 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
   `.settings(panel, title, icon)` puts that panel in Settings, and `.setting(id, title,
   keywords)` lists what's in it for Settings' search box. Built in: **Appearance** (themes,
   see-through, blur), **Providers › Claude** (config folder, prompt cache, and compacting an idle
-  Claude thread just before its cache expires, off by default), **Composer** (model, effort and
+  Claude thread just before its cache expires, off by default), **Providers › Codex** (off by
+  default: turning it on adds Codex's models to the picker, and it says whether Codex was
+  found). Each provider's tab also lists its models to tick or untick for the model picker
+  (the composer's `models` panel, mounted there; unticked ones are kept in its `host::kv`).
+  Claude's models are named by version ("Opus 5.5"). A model the app hasn't seen before
+  raises a notification that stays until dismissed; clicking it opens that list.
+  **Composer** (model, effort and
   permission mode for new threads), **Terminal** (shell, font size), **Files** (show ignored
   files), **Plugins** and **Layout**.
   Sections can be grouped: one joins another as a tab (`host::extend` with
@@ -129,14 +147,14 @@ Rust SDK is [`plugins/sdk`](plugins/sdk/src/lib.rs).
 over a socket in its data folder. Claude uses it from the skill; it works from your terminal too.
 
 ```
-hal whoami                         this instance: version, build, app path, data dir
+hal whoami                         this instance: version, build, app path, data dir, host behind its source?
 hal restart                        restart in place on the current binary (keeps conversations running)
 hal thread new|send|show|wait|list  start Claude threads in the app, message them, read their replies
 hal status [id]                    plugins: state, source, which build (when, git commit, worktree), errors
 hal panels                         layouts, panels, and the kinds of reference plugins show
 hal new <name> [idea…]             scaffold a plugin (opened in a pane)
 hal customize <id>                 the folder to edit (copies a built-in if needed)
-hal build <id>                     build now and wait; prints compiler errors, fails if it fails
+hal build <id>                     publish: build, load and wait; prints compiler errors, fails if it fails
 hal layout <layout>                switch layout
 hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, https://…, panel:<plugin>/<panel>…
          [--workspace <n|name|new>] [--pane <pane>] [--focus]  …there, without moving you unless --focus
@@ -147,6 +165,8 @@ hal screenshot <file.png>          capture the window (macOS asks for Screen Rec
 hal merge <id>                     hand a pending update to a new Claude thread
 hal reset <id>                     drop your copy of a built-in (moved to a backup folder)
 hal processes [id]                 processes plugins started (pid, pty/pipe, exit code)
+hal log [id] [-n …] [--follow]     the app's log, or a plugin's: what it printed and what the app said about it
+hal log --disk [minutes|off]       also write every log to a file for a while (the user approves it in the window)
 hal notify <title> [--body …] [--level …] [--open <ref>]  a toast in the window's corner
 hal notifications [click|dismiss <id>]  the notifications not yet dismissed
 hal grant|revoke <id> [capability]  allow or decline a plugin's capability (process, read-files)
@@ -236,6 +256,11 @@ runtime (`themes`).
   newest first, with what's unread, so a toast that faded isn't lost
 - Composer with `@` file mentions, `/` slash commands, image attachments (paste or drop),
   model / effort / permission-mode pickers and a context-window meter
+- **Previews**: click an image in a conversation (one you attached, or one Claude read) or in
+  the composer to see it full size over the window; ← and → step through a message's images,
+  Space or Esc closes. Video, audio, PDFs, SVG and HEIC play in WebKit inside the preview.
+  Any plugin opens one (`call_plugin("hal.preview", "show", paths)`), and so can Claude:
+  `hal call preview show <path>…`
 - Threads persist in `~/Library/Application Support/Halicarnassus` and resume their Claude Code
   session (`--resume`)
 - **Settings → Providers → Claude → Claude config folder** picks the
@@ -244,6 +269,17 @@ runtime (`themes`).
   `$CLAUDE_CONFIG_DIR` is used, else `~/.claude`. Threads survive a switch: each one records the
   folder its session ran in, and when it resumes under another, the session (transcript,
   subagents, file history) is copied over. The old folder keeps its copy.
+- **Logs**: what each plugin prints (stdout, stderr, `host::log`) goes to its log, with the app's
+  lines about it (builds and compiler errors, loads, crashes, refused calls); the app's own lines
+  (everything it used to print to stderr) make the app log. They're kept in memory while the app
+  runs (2000 lines of the app's, 1000 of each plugin's, carried over a restart in place), so
+  Claude can read them with `hal log [id]` even when the app was opened from Finder. Settings ›
+  Plugins shows them: **App log**, and a **Log** button on each plugin's card, in a pane that
+  follows new lines (c copies, x clears the pane). Nothing is written to disk unless asked for:
+  **Write them to disk** there, or `hal log --disk [minutes]` once you allow it on the card it
+  puts up, writes every log to `~/Library/Logs/Halicarnassus/app.log` (`logs/` in the data folder
+  for an instance with `HAL_DATA_DIR`) for 30 minutes or so, at most 8 hours, then stops by itself;
+  the file is kept under about 40 MB.
 - Panics are logged to `~/Library/Logs/Halicarnassus/panic.log`
 
 ## Requirements
@@ -282,10 +318,12 @@ src/
   thread.rs            conversation model: transcript items, streaming, permissions
   claude/              stream-json protocol and the CLI child process
   store.rs, project.rs, attachments.rs
+  log.rs               the app's and plugins' logs (`hal log`), in memory; to disk only when allowed
   textfiles.rs         files plugins open: background line index, reads by line range, search, follows growth
   highlight.rs         syntax highlighting (syntect grammars) for file views and code blocks
   plugins/
     runtime.rs         wasmtime, WIT bindings, time-limited calls
+    output.rs          a plugin's stdout and stderr, on their way to its log
     host_api.rs        the functions plugins import
     registry.rs        loaded plugins, events, effects, keybindings, theme
     manager.rs         discover · build · watch · hot-swap · customize · create
@@ -299,6 +337,7 @@ src/
     upstream.rs        merging app updates into your copies of built-ins; the user SDK copy
     skill.rs           the halicarnassus:ui-plugins skill every session can load
     cli.rs             the socket `hal` talks to, and its commands
+    cli_log.rs         `hal log`
   bin/hal/             the `hal` CLI (a thin client of cli.rs; also the sessions' hooks)
   locations.rs         data folder and socket path (shared with bin/hal/)
   ui/                  primitives: text_input, markdown, selection, icons, theme,
@@ -315,7 +354,10 @@ plugins/
 
 ## Restarting in place
 
-Changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
+Published changes to plugins hot-reload, but changes to the native host (`src/`) need the app restarted.
+`hal whoami`'s `host:` line says which applies: it lists the host files (`src/`, `build.rs`,
+`Cargo.*`, `assets/`, the WIT, `bundle.sh`) changed between the commit the app was built from
+and its source tree, uncommitted changes included.
 `hal restart` (or ⌘⌥⇧R) does that without stopping anything. The app `exec`s whatever binary is
 at its path now, in the same process. Conversations' `claude` processes and plugin terminals keep
 running, including turns in progress and pending permission prompts, and the window comes back

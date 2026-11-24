@@ -3,6 +3,22 @@
 Start with `README.md` to see how the app fits together. The `halicarnassus:ui-plugins` skill
 covers plugin work. This file is about how we track work.
 
+**`hal …` below means the `hal` tool** (`mcp__hal__hal`; load it with ToolSearch
+`select:mcp__hal__hal` the first time), with the command's words as its `args` list:
+`hal build <id>` is `{"args": ["build", "<id>"]}`. Don't run the CLI through Bash for these:
+the app draws tool calls as tidy rows and Bash calls as raw shell. The CLI is only for test
+instances (`HAL_DATA_DIR=/tmp/<name> hal …`, which the tool can't reach), scripts and
+background commands.
+
+## Vague feature requests: ask first
+
+When the user asks for a feature in a sentence or two and it could be built more than one way,
+question them before writing code. Ask about where it appears (which screen, panel or row),
+how it's reached (click, keys), what it replaces and what it leaves alone. Use
+`AskUserQuestion` and offer concrete options, with a sketch or screenshot when that's clearer.
+A wrong guess costs a build, a merge and a revert. A question costs one turn. Skip this only
+when there's one obvious reading.
+
 ## Plans: the task tracker (`.tasks/`)
 
 Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file
@@ -49,7 +65,7 @@ How to use it:
   if you stop partway.
 - **Finished** (merged or committed to `main`): mark it done with a closing comment saying what
   changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
-  it up in today's history file.
+  it up in today's history file. Then push `main` (see "Merge and install", step 4).
 - Looking for something to do? Take the highest-priority unclaimed `todo` issue.
 
 ## History: `docs/history/`
@@ -78,20 +94,34 @@ The user usually has several threads working on this repo at once.
   first when the user asks you to.
 - **Docs edits in worktrees:** issues and history files get edited on several branches,
   so only append or edit your own entries. When merging, keep both sides.
+- **Start from current `main`.** `.claude/settings.json` makes new worktrees branch from the
+  local HEAD (Claude Code's default is `origin/main`, which lags: it isn't pushed often). In an
+  older worktree, `git merge --ff-only main` before you change anything, and never run
+  `cargo fmt` on a base without `rustfmt.toml`.
+- **Handing work to worker threads** (`hal thread new --worktree`):
+  - Commit the issues first. A worktree only sees committed `.tasks/` files.
+  - Have every worker's branch reviewed by an agent that didn't write it. Send the must and
+    should findings back to the worker, and merge only once a review comes back clean.
+  - Workers report by `hal thread send <coordinator> --queue`. That fails while the coordinator
+    waits on a question to the user, so ask questions between reports, and check a quiet
+    worker's thread file before assuming it's still busy.
+  - Before merging, see what conflicts with `git merge-tree --write-tree main <branch>` (and
+    stop if it does: don't chain the merge after it). After merging branches that touched the
+    same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
 
 ## Testing changes
 
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
 - **Host changes:** test them on a separate instance first. Build the worktree and launch it
   with `HAL_DATA_DIR=/tmp/<name>`, which gets its own data and its own `hal` socket. Reach it
-  with `HAL_DATA_DIR=/tmp/<name> hal …`, which wins over the `HAL_SOCKET` your thread inherits
-  from the app you run in. The other `HAL_*` test hooks are documented at the top of
+  with the CLI, `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" …` in Bash (the tool only reaches the app
+  you run in), which wins over the `HAL_SOCKET` your thread inherits from that app. The other `HAL_*` test hooks are documented at the top of
   `src/dev.rs`; `HAL_RESTART_AT` tests restarting in place.
 - **Shut test instances down when you're done** with them, before you report back. The user
   shouldn't find leftover windows. Also stop the old one before relaunching after a
   rebuild: a leftover instance on the same data dir keeps the socket, so `hal` keeps talking
   to the old build.
-  - Get its pid from `HAL_DATA_DIR=/tmp/<name> hal whoami` (check that the app path and data
+  - Get its pid from `HAL_DATA_DIR=/tmp/<name> "$HAL_CLI" whoami` (check that the app path and data
     dir are yours), then `kill <pid>`. Or note `$!` when you launch it.
   - Don't `pkill -f` on the worktree path. The command line is only
     `./target/debug/halicarnassus`, so the pattern matches nothing and the instance lives on.
@@ -103,6 +133,10 @@ The user usually has several threads working on this repo at once.
   `hal restart`; restarting in place is safe, so you don't need to ask first. The app restarts in place on the new build. Every conversation keeps
   running, turns in progress included (yours too), and so do terminals. Run `hal whoami` first
   to check which instance you're talking to.
+- **Plugin changes need no restart.** Publishing one (`hal build <id>`) rebuilds it from the
+  tree the app runs from (the main checkout, for the installed app) and hot-swaps it.
+  `hal whoami`'s `host:` line says whether the host is behind that tree, and so whether a
+  rebuild and restart would change anything.
 
 ## "Merge and install"
 
@@ -114,15 +148,28 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
    tell the user why one stays, then run the tests again. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait.
-2. Commit the work on its branch.
-3. Merge it into `main` with `--no-ff`.
-4. Close out the docs: mark the issue done and log it in today's history file.
-5. Run `scripts/install.sh`. It builds the bundle and puts it in `/Applications`, where
-   Spotlight finds it. If the app is running (from `/Applications` or `target/release`), it
-   swaps the bundle and restarts that app in place, so every conversation keeps running. Never
+2. Commit the work on its branch, rustfmt-clean: `cargo fmt` at the root and
+   `cargo fmt --all` in `plugins/` (one `rustfmt.toml` covers both).
+3. Merge it into `main` with `--no-ff`. A session in a worktree (ticked "Worktree" when it
+   started, or entered one since) can't run git in the main checkout: Claude Code refuses
+   until the session leaves. That's not a sandbox. Call `ExitWorktree` with `keep` (load it
+   with ToolSearch) and the session moves back to the main checkout, with the branch and
+   worktree kept, then merge from there.
+4. Close out the docs: mark the issue done and log it in today's history file. Commit that,
+   then push: `git push origin main`. Every commit that lands on `main` (merges, docs,
+   plugin-only work committed there directly) is pushed right away; there's no reason to hold
+   it back. If the push is rejected because `origin` moved, `git pull --rebase` isn't safe on
+   merge commits: `git fetch` and `git merge origin/main`, then push.
+5. Run `scripts/install.sh`. If only plugins changed, it publishes the built-ins with
+   unpublished changes (`hal build`, which hot-swaps them) and stops: no restart. If the
+   host changed (`hal whoami`'s `host:` line says "behind"), it builds the bundle and puts it
+   in `/Applications`, where Spotlight finds it. If the app is running (from `/Applications`
+   or `target/release`), it swaps the bundle and restarts that app in place, so every
+   conversation keeps running. `--rebuild` installs even when nothing host-side changed. Never
    quit the app yourself: other threads may be running in it. Run it from the main checkout on
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
 6. Stop the test instances you started, remove the worktree and delete the merged branch.
 
-"Merge" on its own means steps 1–4 and 6. Skip the install only when the user says so.
+"Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
+user says so.

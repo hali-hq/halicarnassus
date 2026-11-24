@@ -1,8 +1,10 @@
 //! Tasks: a lightweight issue tracker kept in the repo, for you and Claude.
 //!
-//! The panel shows the active thread's repository (its main checkout, plus
-//! who has claimed what). Claude works through `hal call tasks …` (see
-//! `cli.rs`), taught by a skill this plugin declares. Data layout: `store.rs`.
+//! The panel shows the repository of the workspace you're in (its main
+//! checkout, plus who has claimed what), or the project picked in its
+//! project menu (`p`), which sticks until another pick or "Follow
+//! workspace". Claude works through `hal call tasks …` (see `cli.rs`),
+//! taught by a skill this plugin declares. Data layout: `store.rs`.
 //! The composer offers the shown repository's issues as `@task:<id>`
 //! mentions (`offer_mentions`); a mention sends Claude the issue.
 
@@ -45,10 +47,42 @@ const DETAIL_KEYS: [(&str, &str, &[&str], &str); 11] = [
     ("comment", "Tasks: Write a comment", &["c"], "comment"),
 ];
 
+/// Keys the list takes while it has the keyboard (not the filter): (name,
+/// title, default keys, hint). The filter moves the selection with ↑↓ and
+/// page keys too, and Esc in an empty filter hands the keyboard to the list.
+const LIST_KEYS: [(&str, &str, &[&str], &str); 12] = [
+    ("select-next", "Tasks: Select the next issue in the list", &["down", "j"], ""),
+    ("select-prev", "Tasks: Select the previous issue in the list", &["up", "k"], ""),
+    ("select-page-down", "Tasks: Select a page down the list", &["pagedown"], ""),
+    ("select-page-up", "Tasks: Select a page up the list", &["pageup"], ""),
+    ("select-first", "Tasks: Select the first issue in the list", &["home", "cmd-up"], ""),
+    ("select-last", "Tasks: Select the last issue in the list", &["end", "cmd-down"], ""),
+    ("open-selected", "Tasks: Open the selected issue", &["enter", "o"], "open"),
+    ("filter", "Tasks: Filter, or type a new issue's title", &["/", "n"], "filter"),
+    ("toggle-closed", "Tasks: Show or hide done and canceled", &["a"], "show done"),
+    ("sort-next", "Tasks: Sort by the next order", &["s"], "sort"),
+    ("project-menu", "Tasks: Pick the project shown", &["p"], "project"),
+    ("clear-filter", "Tasks: Clear the filter", &["escape"], ""),
+];
+/// Keys a project list takes (the menu, or the one in the empty view):
+/// move, pick, close. Fixed, like the filter's arrows.
+const MENU_KEYS: [&str; 6] = ["up", "down", "k", "j", "enter", "escape"];
+/// Rows a page key moves at least.
+const MIN_PAGE_ROWS: usize = 3;
+/// About how tall a row of the list is, for page keys.
+const ROW_HEIGHT: f32 = 30.;
+
 #[derive(Default)]
 struct Tasks {
-    /// The repository shown: from the active thread's folder.
+    /// The repository shown: the picked project's, else the workspace's.
     place: Option<Place>,
+    /// The project picked in the project menu (its path): shown whatever
+    /// the workspace is, until another pick or "Follow workspace".
+    pinned: Option<String>,
+    /// The project menu is open.
+    project_menu: bool,
+    /// The highlighted row of a project list (`choices`).
+    menu_ix: usize,
     /// Paths being watched for changes.
     watched: Vec<String>,
     issues: Vec<Issue>,
@@ -83,17 +117,17 @@ struct Tasks {
     /// is empty during `init`), and what we last asked the host for.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     view_keys: Vec<String>,
+    /// Rows a page key moves (from the view's height).
+    page_rows: usize,
     /// The view that last handled an event, to give the keyboard back to.
     view: Option<u64>,
 }
 
 impl Tasks {
-    /// Follow the active thread's repository; reload if it changed.
+    /// Show the picked project, else follow the workspace you're in
+    /// (`workspace_folder`). Reload if it changed.
     fn sync_place(&mut self) {
-        let cwd = host::active_thread()
-            .and_then(|id| host::thread(&id))
-            .map(|t| t.cwd)
-            .or_else(|| host::projects().into_iter().next().map(|p| p.path));
+        let cwd = self.pinned.clone().or_else(workspace_folder);
         let place = cwd.map(|cwd| store::locate(&cwd));
         if place != self.place {
             // The first time (after loading) keeps the issue a reload restored.
@@ -130,7 +164,12 @@ impl Tasks {
             }
         }
         let (issues, errors) = store::load_all(&shown.tasks());
+        // Keep the same issue selected, wherever it moved to.
+        let selected = self.visible().get(self.selected).map(|i| i.id.clone());
         self.issues = issues;
+        if let Some(ix) = selected.and_then(|id| self.visible().iter().position(|i| i.id == id)) {
+            self.selected = ix;
+        }
         self.errors = errors;
         self.claims = store::load_claims(&shown);
         let want = vec![shown.tasks()];
@@ -151,21 +190,30 @@ impl Tasks {
     /// the shown repository: open ones first (by priority), then closed ones,
     /// most recently updated first. A mention sends Claude the issue.
     fn offer_mentions(&self) {
-        let mut issues: Vec<(&Issue, Status)> = self.issues.iter().map(|i| (i, self.status_of(i))).collect();
-        issues.sort_by_key(|(i, status)| (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated)));
+        let mut issues: Vec<(&Issue, Status)> =
+            self.issues.iter().map(|i| (i, self.status_of(i))).collect();
+        issues.sort_by_key(|(i, status)| {
+            (status.closed(), store::priority_rank(i.priority), std::cmp::Reverse(i.updated))
+        });
         let items = issues
             .into_iter()
             .map(|(issue, status)| Mentionable {
                 token: issue.id.clone(),
                 title: issue.title.clone(),
-                detail: format!("{} · {} · {}", issue.id, status.title(), store::priority_title(issue.priority)),
+                detail: format!(
+                    "{} · {} · {}",
+                    issue.id,
+                    status.title(),
+                    store::priority_title(issue.priority)
+                ),
                 label: chip_label(issue),
                 icon: status_icon(status).into(),
                 context: mention_context(issue, status),
             })
             .collect();
         // The checkout shown, and the one the active thread is in.
-        let mut folders: Vec<String> = self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
+        let mut folders: Vec<String> =
+            self.place.iter().flat_map(|p| [p.main.clone(), p.checkout.clone()]).collect();
         folders.dedup();
         host::set_mentionables(&MentionSource {
             plugin: String::new(),
@@ -181,8 +229,10 @@ impl Tasks {
     /// Focus the filter when a Tasks panel appears (opened, or its layout
     /// switched to), not when it was already there or came with the launch.
     fn note_views(&mut self) {
-        let now: Vec<u64> = host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
-        let appeared = self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
+        let now: Vec<u64> =
+            host::views().into_iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
+        let appeared =
+            self.views.as_ref().is_some_and(|before| now.iter().any(|v| !before.contains(v)));
         self.views = Some(now);
         if appeared && self.open.is_none() {
             focus_filter_soon();
@@ -212,7 +262,9 @@ impl Tasks {
                     || i.labels.iter().any(|l| l.to_lowercase().contains(&q))
             })
             .collect();
-        rows.sort_by(|a, b| self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b)));
+        rows.sort_by(|a, b| {
+            self.status_of(a).cmp(&self.status_of(b)).then_with(|| self.sort.compare(a, b))
+        });
         rows
     }
 
@@ -288,7 +340,10 @@ impl Tasks {
              explains the tracker), and finish with `hal call tasks done`.",
             issue.id, issue.title, issue.id
         );
-        let options = ThreadOptions { title: Some(format!("{}: {}", issue.id, issue.title)), ..Default::default() };
+        let options = ThreadOptions {
+            title: Some(format!("{}: {}", issue.id, issue.title)),
+            ..Default::default()
+        };
         let thread = match host::start_thread_with(&place.main, &prompt, &options) {
             Ok(thread) => thread,
             Err(err) => return self.act(Err(err)),
@@ -335,12 +390,7 @@ impl Tasks {
             };
             body = body.child(text(hint).text_sm().text_color("text-faint").p(16.));
         }
-        div()
-            .flex_col()
-            .size_full()
-            .child(self.toolbar())
-            .child(body)
-            .child(self.footer())
+        div().flex_col().size_full().child(self.toolbar()).child(body).child(self.footer())
     }
 
     fn toolbar(&self) -> El {
@@ -354,15 +404,28 @@ impl Tasks {
             .child(
                 div().flex_1().min_w_0().child(
                     text_input(FILTER, "Filter, or type a title and ⌘⏎ to create")
-                        .intercept(&["up", "down", "enter", "cmd-enter", "escape"])
+                        .intercept(&[
+                            "up",
+                            "down",
+                            "pageup",
+                            "pagedown",
+                            "enter",
+                            "cmd-enter",
+                            "escape",
+                        ])
                         .max_lines(1),
                 ),
             )
+            .child(self.project_control())
             .child(self.sort_control())
             .child(icon_button("plus").tooltip("New issue (⌘⏎)").on_click("create"))
             .child(
                 icon_button(if self.show_closed { "archive" } else { "unarchive" })
-                    .tooltip(if self.show_closed { "Hide done and canceled" } else { "Show done and canceled" })
+                    .tooltip(if self.show_closed {
+                        "Hide done and canceled"
+                    } else {
+                        "Show done and canceled"
+                    })
                     .on_click("toggle-closed"),
             )
     }
@@ -413,13 +476,178 @@ impl Tasks {
                         .cursor_pointer()
                         .hover(|h| h.bg("surface-hover"))
                         .on_click(format!("sort:{}", sort.key()))
-                        .child(text(if on { "✓" } else { "" }).text_xs().text_color("accent").w(12.).flex_none())
-                        .child(text(sort.title()).text_sm().text_color(if on { "text" } else { "text-muted" })),
+                        .child(
+                            text(if on { "✓" } else { "" })
+                                .text_xs()
+                                .text_color("accent")
+                                .w(12.)
+                                .flex_none(),
+                        )
+                        .child(text(sort.title()).text_sm().text_color(if on {
+                            "text"
+                        } else {
+                            "text-muted"
+                        })),
                 );
             }
             out = out.child(menu);
         }
         out
+    }
+
+    /// "📁 halicarnassus ▾": the project shown, opening a menu to pick another.
+    fn project_control(&self) -> El {
+        let name =
+            self.place.as_ref().map_or_else(|| "No project".to_owned(), |p| project_name(&p.main));
+        // An accent folder says it's pinned: it won't follow the workspace.
+        let (tooltip, folder_color) = if self.pinned.is_some() {
+            ("The project picked (it stays when you switch workspaces)", "accent")
+        } else {
+            ("The workspace's project", "text-faint")
+        };
+        let trigger = div()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .px(8.)
+            .py(3.)
+            .rounded(6.)
+            .min_w_0()
+            .max_w(160.)
+            .text_xs()
+            .text_color("text-muted")
+            .cursor_pointer()
+            .hover(|h| h.bg("surface-hover").text_color("text"))
+            .when(self.project_menu, |d| d.bg("surface-hover"))
+            .tooltip(tooltip)
+            .on_click("project-menu")
+            .child(icon("folder").size(12.).flex_none().text_color(folder_color))
+            .child(text(name).text_xs().truncate())
+            .child(text("▾").text_xs().text_color("text-faint").flex_none());
+        let mut out = div().relative().flex_none().min_w_0().child(trigger);
+        if self.project_menu {
+            let menu = overlay(OverlayAnchor::BelowRight)
+                .on_click_outside("project-close")
+                .id("project-menu")
+                .mt(4.)
+                .w(240.)
+                .flex_col()
+                .p(4.)
+                .rounded(10.)
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .shadow()
+                .child(text("Show the tasks of").text_xs().text_color("text-faint").px(8.).py(4.));
+            out = out.child(self.choice_rows().into_iter().fold(menu, El::child));
+        }
+        out
+    }
+
+    /// The rows of a project list: "Follow workspace" (unless there's
+    /// nothing to follow and nothing picked), then the projects.
+    fn choices(&self) -> Vec<Choice> {
+        let follow = (self.pinned.is_some() || self.place.is_some()).then_some(Choice::Follow);
+        follow
+            .into_iter()
+            .chain(host::projects().into_iter().map(|p| Choice::Project(p.path, p.name)))
+            .collect()
+    }
+
+    /// The row of `choices` in effect now, if any.
+    fn current_choice(&self, choices: &[Choice]) -> Option<usize> {
+        choices.iter().position(|c| match c {
+            Choice::Follow => self.pinned.is_none(),
+            Choice::Project(path, _) => self.pinned.as_ref() == Some(path),
+        })
+    }
+
+    /// A project list's rows, ✓ on the one in effect, the highlighted one
+    /// (`menu_ix`) shaded.
+    fn choice_rows(&self) -> Vec<El> {
+        let choices = self.choices();
+        let current = self.current_choice(&choices);
+        let highlighted = self.menu_ix.min(choices.len().saturating_sub(1));
+        choices
+            .iter()
+            .enumerate()
+            .map(|(ix, choice)| {
+                let on = current == Some(ix);
+                let (label, detail) = match choice {
+                    Choice::Follow => (
+                        "Follow workspace".to_owned(),
+                        workspace_folder()
+                            .map_or_else(|| "nothing here".to_owned(), |f| project_name(&f)),
+                    ),
+                    Choice::Project(path, name) => (name.clone(), path.clone()),
+                };
+                let follow = matches!(choice, Choice::Follow);
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(8.)
+                    .py(5.)
+                    .rounded(6.)
+                    .cursor_pointer()
+                    .hover(|h| h.bg("surface-hover"))
+                    .when(ix == highlighted, |d| d.bg("selection"))
+                    .tooltip(detail.clone())
+                    .on_click(choice.action())
+                    .child(
+                        text(if on { "✓" } else { "" })
+                            .text_xs()
+                            .text_color("accent")
+                            .w(12.)
+                            .flex_none(),
+                    )
+                    .child(text(label).text_sm().flex_none().text_color(if on {
+                        "text"
+                    } else {
+                        "text-muted"
+                    }))
+                    .when(follow, |d| {
+                        d.child(text(detail).text_xs().text_color("text-faint").truncate())
+                    })
+            })
+            .collect()
+    }
+
+    /// A project list is up and takes the keys: the menu, or the empty view's.
+    fn picking(&self) -> bool {
+        self.blocked.is_none() && !self.editing && (self.project_menu || !self.has_tracker)
+    }
+
+    /// One of `MENU_KEYS`, in a project list.
+    fn menu_key(&mut self, key: &str) {
+        let choices = self.choices();
+        let last = choices.len().saturating_sub(1);
+        match key {
+            "up" | "k" => self.menu_ix = self.menu_ix.min(last).saturating_sub(1),
+            "down" | "j" => self.menu_ix = (self.menu_ix + 1).min(last),
+            "enter" => {
+                if let Some(choice) = choices.get(self.menu_ix) {
+                    self.action(&choice.action());
+                }
+            }
+            "escape" if self.project_menu => self.project_menu = false,
+            _ => {}
+        }
+    }
+
+    /// Highlight the project list's row in effect now (else the first).
+    fn reset_menu_ix(&mut self) {
+        let choices = self.choices();
+        self.menu_ix = self.current_choice(&choices).unwrap_or(0);
+    }
+
+    /// Show project `path`'s tasks from now on, or (`None`) the workspace's.
+    fn pin(&mut self, path: Option<String>) {
+        self.pinned = path;
+        self.project_menu = false;
+        self.notice = None;
+        self.sync_place();
+        self.reset_menu_ix();
     }
 
     fn row(&self, issue: &Issue, selected: bool) -> El {
@@ -468,7 +696,9 @@ impl Tasks {
                     .items_center()
                     .gap(2.)
                     .child(icon("message").text_color("text-faint"))
-                    .child(text(issue.comments.len().to_string()).text_xs().text_color("text-faint")),
+                    .child(
+                        text(issue.comments.len().to_string()).text_xs().text_color("text-faint"),
+                    ),
             );
         }
         row.when(selected, |r| r.bg("selection"))
@@ -476,13 +706,7 @@ impl Tasks {
 
     fn footer(&self) -> El {
         let place = self.place.as_ref();
-        let mut out = div()
-            .flex_col()
-            .gap(4.)
-            .px(12.)
-            .py(6.)
-            .border_t(1.)
-            .border_color("border");
+        let mut out = div().flex_col().gap(4.).px(12.).py(6.).border_t(1.).border_color("border");
         if let Some(notice) = &self.notice {
             out = out.child(text(notice.clone()).text_xs().text_color("danger"));
         }
@@ -505,7 +729,21 @@ impl Tasks {
                 );
             }
         }
-        out.child(line)
+        out.child(line).child(self.list_hints())
+    }
+
+    /// The list's keys, as bound now, in a faint line.
+    fn list_hints(&self) -> El {
+        let first =
+            |name: &str| self.keys_of(name).first().map_or_else(String::new, |k| key_label(k));
+        let mut hints = vec![format!("{}{} select", first("select-prev"), first("select-next"))];
+        hints.extend(
+            LIST_KEYS
+                .iter()
+                .filter(|(name, _, _, hint)| !hint.is_empty() && !self.keys_of(name).is_empty())
+                .map(|(name, _, _, hint)| format!("{} {hint}", first(name))),
+        );
+        text(hints.join(" · ")).text_xs().text_color("text-faint").truncate()
     }
 
     fn detail_view(&self, id: &str) -> El {
@@ -541,8 +779,16 @@ impl Tasks {
         let mut body = div().flex_col().gap(12.);
         if self.editing {
             body = body
-                .child(text_input(EDIT_TITLE, "Title").max_lines(2).intercept(&["escape", "cmd-enter"]))
-                .child(text_input(EDIT_DESC, "Description (markdown)").max_lines(16).intercept(&["escape", "cmd-enter"]))
+                .child(
+                    text_input(EDIT_TITLE, "Title")
+                        .max_lines(2)
+                        .intercept(&["escape", "cmd-enter"]),
+                )
+                .child(
+                    text_input(EDIT_DESC, "Description (markdown)")
+                        .max_lines(16)
+                        .intercept(&["escape", "cmd-enter"]),
+                )
                 .child(
                     div()
                         .flex_row()
@@ -555,12 +801,13 @@ impl Tasks {
         }
 
         // Status, priority and size pickers.
-        let statuses = Status::ALL.map(|s| pick(s.title(), s == status, format!("status:{}", s.key())));
-        let priorities = [1u8, 2, 3, 4, 0].map(|p| {
-            pick(store::priority_title(p), p == issue.priority, format!("priority:{p}"))
-        });
+        let statuses =
+            Status::ALL.map(|s| pick(s.title(), s == status, format!("status:{}", s.key())));
+        let priorities = [1u8, 2, 3, 4, 0]
+            .map(|p| pick(store::priority_title(p), p == issue.priority, format!("priority:{p}")));
         let sizes = store::SIZES.into_iter().chain([0]).map(|z| {
-            pick(store::size_title(z), z == issue.size, format!("size:{z}")).tooltip(store::size_name(z))
+            pick(store::size_title(z), z == issue.size, format!("size:{z}"))
+                .tooltip(store::size_name(z))
         });
         body = body
             .child(field_row("Status", statuses))
@@ -572,9 +819,13 @@ impl Tasks {
             meta = meta.child(chip(label));
         }
         meta = meta.child(
-            text(format!("Created {} · updated {}", cli::date(issue.created), cli::date(issue.updated)))
-                .text_xs()
-                .text_color("text-faint"),
+            text(format!(
+                "Created {} · updated {}",
+                cli::date(issue.created),
+                cli::date(issue.updated)
+            ))
+            .text_xs()
+            .text_color("text-faint"),
         );
         body = body.child(meta);
         if let Some(claim) = self.claims.get(&issue.id).filter(|_| !issue.status.closed()) {
@@ -609,21 +860,33 @@ impl Tasks {
             body = body.child(comment_view(c, &tasks_dir));
         }
         let comment_box = div()
-                .flex_col()
-                .gap(6.)
-                .child(text_input(COMMENT, "Leave a comment… (⏎ to post, esc to leave)").intercept(&["escape"]))
-                .child(
-                    div()
-                        .flex_row()
-                        .gap(6.)
-                        .child(button("Comment").on_click(format!("comment:{}", issue.id)))
-                        .child(
-                            ghost_button("Comment with a screenshot")
-                                .tooltip("Attaches a picture of the app window as it is now")
-                                .on_click(format!("screenshot:{}", issue.id)),
-                        ),
-                );
-        let scroller = div().id(DETAIL).flex_col().gap(12.).p(14.).scroll_y().flex_1().min_h_0().child(body).child(comment_box);
+            .flex_col()
+            .gap(6.)
+            .child(
+                text_input(COMMENT, "Leave a comment… (⏎ to post, esc to leave)")
+                    .intercept(&["escape"]),
+            )
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(button("Comment").on_click(format!("comment:{}", issue.id)))
+                    .child(
+                        ghost_button("Comment with a screenshot")
+                            .tooltip("Attaches a picture of the app window as it is now")
+                            .on_click(format!("screenshot:{}", issue.id)),
+                    ),
+            );
+        let scroller = div()
+            .id(DETAIL)
+            .flex_col()
+            .gap(12.)
+            .p(14.)
+            .scroll_y()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .child(comment_box);
         div()
             .flex_col()
             .size_full()
@@ -644,7 +907,8 @@ impl Tasks {
             .filter_map(|(name, _, _, hint)| {
                 let key = first(name)?;
                 // "s/⇧S status": the -next key with its -prev partner.
-                let back = name.strip_suffix("-next").and_then(|stem| first(&format!("{stem}-prev")));
+                let back =
+                    name.strip_suffix("-next").and_then(|stem| first(&format!("{stem}-prev")));
                 Some(match back {
                     Some(back) => format!("{key}/{back} {hint}"),
                     None => format!("{key} {hint}"),
@@ -671,14 +935,24 @@ impl Tasks {
 
     /// Read the keys (the first render after loading, or after they were
     /// rebound), and tell the host which ones the view takes: the issue
-    /// view's while it shows an issue (not while editing), none otherwise.
+    /// view's while it shows an issue (not while editing), the list's while
+    /// it shows the list, `MENU_KEYS` while a project list is up.
     fn sync_keys(&mut self) {
         if self.keys.is_none() {
-            self.keys = Some(DETAIL_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect());
+            let names = DETAIL_KEYS.iter().chain(&LIST_KEYS).map(|(name, ..)| *name);
+            self.keys = Some(names.map(|name| (name, host::keys_for(name))).collect());
         }
-        let want: Vec<String> = match (&self.open, &self.keys) {
-            (Some(_), Some(keys)) if !self.editing => keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect(),
-            _ => Vec::new(),
+        let named = |keys: &[(&'static str, &str, &[&str], &str)]| -> Vec<String> {
+            keys.iter().flat_map(|(name, ..)| self.keys_of(name).iter().cloned()).collect()
+        };
+        let want: Vec<String> = if self.picking() {
+            MENU_KEYS.iter().map(|&k| k.to_owned()).collect()
+        } else if self.blocked.is_some() || self.editing {
+            Vec::new()
+        } else if self.open.is_some() {
+            named(&DETAIL_KEYS)
+        } else {
+            named(&LIST_KEYS)
         };
         if want != self.view_keys {
             host::set_view_keys(&want);
@@ -715,13 +989,22 @@ impl Tasks {
     }
 
     /// `open <id>`: show the issue in a Tasks pane (opening one if none is on
-    /// screen), from the active thread's repository.
+    /// screen), from the workspace's repository.
     fn show_issue(&mut self, args: &[String]) -> Result<String, String> {
         let [raw] = args else { return Err("Usage: open <id>".into()) };
         self.sync_place();
         let id = store::normalize_id(raw);
         if !self.issues.iter().any(|i| i.id == id) {
-            return Err(format!("There's no issue {id} here."));
+            let picked = match (&self.pinned, &self.place) {
+                (Some(_), Some(place)) => {
+                    format!(
+                        " (Tasks shows {}, picked in its project menu)",
+                        project_name(&place.main)
+                    )
+                }
+                _ => String::new(),
+            };
+            return Err(format!("There's no issue {id} here{picked}."));
         }
         host::open(&Ref::panel(format!("{ID}/tasks")).to_string(), Placement::Auto);
         self.open_issue(id.clone());
@@ -731,7 +1014,11 @@ impl Tasks {
     /// The issue `delta` rows away in the list (as filtered and sorted).
     fn step_issue(&mut self, delta: isize) {
         let rows = self.visible();
-        let here = self.open.as_ref().and_then(|id| rows.iter().position(|i| &i.id == id)).unwrap_or(self.selected);
+        let here = self
+            .open
+            .as_ref()
+            .and_then(|id| rows.iter().position(|i| &i.id == id))
+            .unwrap_or(self.selected);
         let Some(next) = here.checked_add_signed(delta).and_then(|ix| rows.get(ix)) else {
             return;
         };
@@ -739,23 +1026,86 @@ impl Tasks {
         self.open_issue(id);
     }
 
-    /// A key the issue view took (`set_view_keys`).
-    fn detail_key(&mut self, key: &str) {
-        let Some((name, ..)) = DETAIL_KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key)) else {
-            return;
+    /// Select row `ix` of the list (clamped to it), scrolled into view.
+    fn select(&mut self, ix: usize) {
+        let rows = self.visible();
+        let Some(last) = rows.len().checked_sub(1) else { return };
+        let ix = ix.min(last);
+        // The scroller's children are the rows, with a heading before each
+        // status group: count the headings up to this row's.
+        let statuses: Vec<Status> = rows[..=ix].iter().map(|i| self.status_of(i)).collect();
+        let headings = 1 + statuses.windows(2).filter(|w| w[0] != w[1]).count();
+        // A group's first row brings its heading into view with it.
+        let first_in_group = ix == 0 || statuses[ix - 1] != statuses[ix];
+        let child = ix + headings - usize::from(first_in_group);
+        self.selected = ix;
+        host::scroll_to_child(ROWS, u32::try_from(child).unwrap_or(u32::MAX));
+    }
+
+    /// One of `LIST_KEYS` (by name), from the list or the filter.
+    fn list_key(&mut self, name: &str) {
+        let page = self.page_rows.max(MIN_PAGE_ROWS);
+        match name {
+            "select-next" => self.select(self.selected + 1),
+            "select-prev" => self.select(self.selected.saturating_sub(1)),
+            "select-page-down" => self.select(self.selected + page),
+            "select-page-up" => self.select(self.selected.saturating_sub(page)),
+            "select-first" => self.select(0),
+            "select-last" => self.select(usize::MAX),
+            "open-selected" => {
+                if let Some(id) = self.visible().get(self.selected).map(|i| i.id.clone()) {
+                    self.open_issue(id);
+                }
+            }
+            "filter" => host::focus_input(FILTER),
+            // View keys come before Esc closing a popup: close ours first.
+            "clear-filter" if self.sort_menu => self.sort_menu = false,
+            "clear-filter" => {
+                self.filter.clear();
+                self.selected = 0;
+                host::set_input_text(FILTER, "");
+            }
+            "toggle-closed" => self.action("toggle-closed"),
+            "project-menu" => self.action("project-menu"),
+            "sort-next" => {
+                let sort = cycle(&Sort::ALL, self.sort, true);
+                self.action(&format!("sort:{}", sort.key()));
+            }
+            _ => {}
+        }
+    }
+
+    /// A key the view took (`set_view_keys`): the list's or the issue view's.
+    fn view_key(&mut self, key: &str) {
+        if self.picking() {
+            return self.menu_key(key);
+        }
+        let bound = |keys: &[(&'static str, &str, &[&str], &str)]| {
+            keys.iter()
+                .map(|(name, ..)| *name)
+                .find(|name| self.keys_of(name).iter().any(|k| k == key))
         };
+        if self.open.is_none() {
+            if let Some(name) = bound(&LIST_KEYS) {
+                self.list_key(name);
+            }
+            return;
+        }
+        let Some(name) = bound(&DETAIL_KEYS) else { return };
         // Back works on an issue that's gone too.
-        if *name == "back" {
+        if name == "back" {
             return self.action("back");
         }
         let Some(issue) = self.open.as_deref().and_then(|id| self.issue(id)) else {
             return;
         };
         let forward = name.ends_with("-next");
-        let action = match name.split_once('-').map_or(*name, |(stem, _)| stem) {
+        let action = match name.split_once('-').map_or(name, |(stem, _)| stem) {
             "next" => return self.step_issue(1),
             "prev" => return self.step_issue(-1),
-            "status" => format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key()),
+            "status" => {
+                format!("status:{}", cycle(&Status::ALL, self.status_of(issue), forward).key())
+            }
             "priority" => format!("priority:{}", cycle(&[1, 2, 3, 4, 0], issue.priority, forward)),
             "size" => {
                 let sizes: Vec<u8> = store::SIZES.into_iter().chain([0]).collect();
@@ -831,8 +1181,23 @@ impl Tasks {
                 .child(text("Tasks needs to read and write files in your projects.").text_sm())
                 .child(text(blocked.clone()).text_xs().text_color("text-faint"));
         }
+        // Pick a project here too (↑↓ and ⏎ work): nothing else is on screen.
+        let rows = self.choice_rows();
+        let no_projects = rows.is_empty();
+        let list = |heading: &str| {
+            let list = div()
+                .flex_col()
+                .max_w(360.)
+                .child(text(heading).text_xs().text_color("text-faint").py(4.));
+            rows.into_iter().fold(list, El::child)
+        };
         let Some(place) = &self.place else {
-            return out.child(text("Open a thread in a project to see its tasks.").text_sm());
+            if no_projects {
+                let hint =
+                    "Open a thread here, or tag this workspace with a project, to see its tasks.";
+                return out.child(text(hint).text_sm());
+            }
+            return out.child(list("No project here. Show the tasks of:"));
         };
         out = out
             .child(text(format!("{} has no task tracker yet.", place.main)).text_sm())
@@ -841,8 +1206,55 @@ impl Tasks {
                     .text_xs()
                     .text_color("text-faint"),
             )
-            .child(primary_button("Start tracking tasks here").on_click("init"));
-        out.when_some(self.notice.clone(), |el, n| el.child(text(n).text_xs().text_color("danger")))
+            .child(primary_button("Start tracking tasks here").on_click("init"))
+            .when_some(self.notice.clone(), |el, n| {
+                el.child(text(n).text_xs().text_color("danger"))
+            });
+        out.child(list("Or show another project's tasks:").mt(8.))
+    }
+}
+
+/// The folder of the workspace you're in: the thread it shows, else the
+/// project it's tagged with, never another workspace's (`workspace::here`).
+fn workspace_folder() -> Option<String> {
+    match workspace::here() {
+        workspace::Here::Thread(id) => host::thread(&id).map(|t| t.cwd),
+        workspace::Here::Project(path) => Some(path),
+        workspace::Here::Nothing => None,
+        // A layout without workspaces: the active thread's.
+        workspace::Here::Unknown => host::active_thread()
+            .and_then(|id| host::thread(&id))
+            .map(|t| t.cwd)
+            .or_else(|| host::projects().into_iter().next().map(|p| p.path)),
+    }
+}
+
+/// What to call the folder `path`: the name of the project it's in, else
+/// its last segment.
+fn project_name(path: &str) -> String {
+    host::projects()
+        .into_iter()
+        .find(|p| {
+            path == p.path
+                || path.strip_prefix(p.path.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        })
+        .map_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned(), |p| p.name)
+}
+
+/// A row of a project list.
+enum Choice {
+    /// Show the workspace's repository (`Tasks::pinned` cleared).
+    Follow,
+    /// Show this project's, whatever the workspace (its path and name).
+    Project(String, String),
+}
+
+impl Choice {
+    fn action(&self) -> String {
+        match self {
+            Self::Follow => "follow".into(),
+            Self::Project(path, _) => format!("pin:{path}"),
+        }
     }
 }
 
@@ -947,6 +1359,9 @@ fn key_label(key: &str) -> String {
     let base = match base {
         "escape" => "esc".to_owned(),
         "backspace" => "⌫".to_owned(),
+        "enter" => "⏎".to_owned(),
+        "up" => "↑".to_owned(),
+        "down" => "↓".to_owned(),
         b if shift.is_empty() => b.to_owned(),
         b => b.to_uppercase(),
     };
@@ -1031,7 +1446,10 @@ fn chip_label(issue: &Issue) -> String {
 /// What Claude gets with a message that mentions `issue`: its fields and
 /// description; comments are left to `hal call tasks show`.
 fn mention_context(issue: &Issue, status: Status) -> String {
-    let mut fields = vec![format!("Status: {}", status.title()), format!("Priority: {}", store::priority_title(issue.priority))];
+    let mut fields = vec![
+        format!("Status: {}", status.title()),
+        format!("Priority: {}", store::priority_title(issue.priority)),
+    ];
     if issue.size != 0 {
         fields.push(format!("Size: {}", store::size_title(issue.size)));
     }
@@ -1066,6 +1484,7 @@ impl Plugin for Tasks {
             .command("open", "Tasks: Open", Some("cmd-shift-i"));
         DETAIL_KEYS
             .iter()
+            .chain(&LIST_KEYS)
             .fold(built, |m, (name, title, defaults, _)| m.key(name, title, defaults))
             .capability("read-files")
             .capability("write-files")
@@ -1076,7 +1495,8 @@ impl Plugin for Tasks {
     }
 
     /// The saved state: the open issue's id (or nothing), then on a second
-    /// line the sort. Older saves are just the id.
+    /// line the sort, on a third the picked project's path (or nothing).
+    /// Older saves have fewer lines.
     fn init(&mut self, previous: Option<String>) {
         let previous = previous.unwrap_or_default();
         let mut lines = previous.lines();
@@ -1086,16 +1506,30 @@ impl Plugin for Tasks {
         if let Some(sort) = lines.next().and_then(Sort::parse) {
             self.sort = sort;
         }
+        self.pinned = lines.next().filter(|p| !p.is_empty()).map(str::to_owned);
         // Load the issues (and offer them as mentions) right after loading,
         // without waiting for a pane or a thread switch.
         host::set_timer(0, "sync");
     }
 
     fn save_state(&self) -> Option<String> {
-        Some(format!("{}\n{}", self.open.as_deref().unwrap_or_default(), self.sort.key()))
+        Some(format!(
+            "{}\n{}\n{}",
+            self.open.as_deref().unwrap_or_default(),
+            self.sort.key(),
+            self.pinned.as_deref().unwrap_or_default()
+        ))
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
+        // The list's rows: the view less its toolbar and footer.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a row count, floored at 0 and far below usize::MAX"
+        )]
+        let page_rows = ((view.height - 4. * ROW_HEIGHT) / ROW_HEIGHT).max(0.) as usize;
+        self.page_rows = page_rows;
         if self.place.is_none() {
             self.sync_place();
         }
@@ -1136,34 +1570,43 @@ impl Plugin for Tasks {
                     self.post_comment(&id, false);
                 }
             }
-            // The issue view's own keys (it has the keyboard, not an input).
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.detail_key(&key),
-            UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => self.focus_view_itself(),
+            // The view's own keys (it has the keyboard, not an input).
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.view_key(&key),
+            UiEvent::InputKey((input, key)) if input.id == COMMENT && key == "escape" => {
+                self.focus_view_itself()
+            }
             UiEvent::InputKey((input, key)) if input.id == EDIT_TITLE || input.id == EDIT_DESC => {
                 self.action(if key == "cmd-enter" { "save" } else { "cancel-edit" });
                 self.focus_view_itself();
             }
-            UiEvent::InputKey((input, key)) if input.id == FILTER => {
-                let count = self.visible().len();
-                match key.as_str() {
-                    "up" => self.selected = self.selected.saturating_sub(1),
-                    "down" => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
-                    "enter" => match self.visible().get(self.selected).map(|i| i.id.clone()) {
-                        Some(id) => self.open_issue(id),
-                        None => self.create(),
-                    },
-                    "cmd-enter" => self.create(),
-                    "escape" => {
-                        self.filter.clear();
-                        host::set_input_text(FILTER, "");
-                    }
-                    _ => {}
-                }
-                host::scroll_to_child(ROWS, self.selected as u32);
+            // The menu opened by a click while the filter had the keyboard.
+            UiEvent::InputKey((input, key)) if input.id == FILTER && self.project_menu => {
+                self.menu_key(&key)
             }
+            UiEvent::InputKey((input, key)) if input.id == FILTER => match key.as_str() {
+                "up" => self.list_key("select-prev"),
+                "down" => self.list_key("select-next"),
+                "pageup" => self.list_key("select-page-up"),
+                "pagedown" => self.list_key("select-page-down"),
+                "enter" => match self.visible().get(self.selected).map(|i| i.id.clone()) {
+                    Some(id) => self.open_issue(id),
+                    None => self.create(),
+                },
+                "cmd-enter" => self.create(),
+                // Esc clears the filter, then hands the keyboard to the list.
+                "escape" if self.filter.is_empty() => self.focus_view_itself(),
+                "escape" => {
+                    self.filter.clear();
+                    self.selected = 0;
+                    host::set_input_text(FILTER, "");
+                }
+                _ => {}
+            },
             UiEvent::Action(a) => self.action(&a),
             UiEvent::Timer(t) if t == "sync" => self.sync_place(),
-            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => host::focus_input(FILTER),
+            UiEvent::Timer(t) if t == "focus-filter" && self.open.is_none() => {
+                host::focus_input(FILTER)
+            }
             UiEvent::Timer(t) if t == "fill-edit" && self.editing => self.fill_edit(),
             _ => {}
         }
@@ -1181,7 +1624,11 @@ impl Plugin for Tasks {
                 self.reload();
             }
             HostEvent::PathChanged(_) => self.reload(),
-            HostEvent::ViewsChanged => self.note_views(),
+            // Perhaps another workspace, or this one got a project.
+            HostEvent::ViewsChanged => {
+                self.sync_place();
+                self.note_views();
+            }
             // Read them again on the next render.
             HostEvent::KeybindingsChanged => self.keys = None,
             _ => {}
@@ -1224,8 +1671,30 @@ impl Tasks {
                 self.act(result);
             }
             "create" => self.create(),
-            "toggle-closed" => self.show_closed = !self.show_closed,
-            "sort-menu" => self.sort_menu = !self.sort_menu,
+            "toggle-closed" => {
+                // Keep the selected issue selected if it's still shown.
+                let selected = self.visible().get(self.selected).map(|i| i.id.clone());
+                self.show_closed = !self.show_closed;
+                self.selected = selected
+                    .and_then(|id| self.visible().iter().position(|i| i.id == id))
+                    .unwrap_or(0);
+            }
+            "sort-menu" => {
+                self.sort_menu = !self.sort_menu;
+                self.project_menu = false;
+            }
+            "project-menu" => {
+                self.project_menu = !self.project_menu;
+                self.sort_menu = false;
+                self.reset_menu_ix();
+                // Clicked open from anywhere: its keys work at once.
+                if self.project_menu {
+                    self.focus_view_itself();
+                }
+            }
+            "project-close" => self.project_menu = false,
+            "follow" => self.pin(None),
+            "pin" if !arg.is_empty() => self.pin(Some(arg.to_owned())),
             "sort-close" => self.sort_menu = false,
             "sort" => {
                 if let Some(sort) = Sort::parse(arg) {
@@ -1239,11 +1708,13 @@ impl Tasks {
                 self.open = None;
                 self.editing = false;
                 self.notice = None;
-                host::scroll_to_child(ROWS, self.selected as u32);
+                self.select(self.selected);
                 focus_filter_soon();
             }
             "edit" => {
-                if let Some((title, desc)) = self.issue(&open).map(|i| (i.title.clone(), i.description.clone())) {
+                if let Some((title, desc)) =
+                    self.issue(&open).map(|i| (i.title.clone(), i.description.clone()))
+                {
                     self.edit_title = title;
                     self.edit_desc = desc;
                     self.editing = true;
@@ -1254,7 +1725,8 @@ impl Tasks {
             }
             "cancel-edit" => self.editing = false,
             "save" => {
-                let (title, desc) = (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
+                let (title, desc) =
+                    (self.edit_title.trim().to_owned(), self.edit_desc.trim().to_owned());
                 self.editing = false;
                 self.update(&open, |i| {
                     if !title.is_empty() {

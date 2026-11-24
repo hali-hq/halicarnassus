@@ -12,16 +12,30 @@
 //! written to session state as it changes, so it survives a crash and Reload,
 //! not just a clean hot reload.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
     mention::{self, MentionKind, SentMention, slug},
     *,
 };
 
+mod project;
+
 const ID: &str = "hal.composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
+/// `host::kv_*`: the models left out of the picker, a JSON array of their
+/// exact ids (`claude-haiku-5-5`, `hal.codex:gpt-6.2-sol`). A model that's
+/// new isn't in it, so it shows (and [`KNOWN_MODELS_KEY`] announces it).
+const HIDDEN_MODELS_KEY: &str = "hidden-models";
+/// `host::kv_*`: every model seen so far, by provider: a JSON object of
+/// arrays of exact ids. A model that isn't in it is new.
+const KNOWN_MODELS_KEY: &str = "known-models";
+/// The key of a "new model" notification, before the model's exact id.
+const NEW_MODEL: &str = "new-model:";
+/// The panel listing a provider's models to tick or untick (prop
+/// `provider`), which the providers' Settings tabs mount.
+const MODELS_PANEL: &str = "models";
 const CONTENT_MAX_W: f32 = 780.;
 /// Below this card width the toolbar's cache timer folds into the context chip.
 const COMPACT_BELOW: f32 = 480.;
@@ -79,7 +93,8 @@ struct Composer {
     /// The pane holding the last focused view that was in a pane, by its
     /// layout slot (see [`pane_of`]); its composer's card is outlined in the
     /// accent. Focus moving outside the panes (a modal, the palette) leaves
-    /// it as it was.
+    /// it as it was. The tiling layout also tells us (`focused-pane`), for
+    /// the panes whose focus lands in its own view (an empty pane's picker).
     focused_pane: Option<String>,
     /// `focused_pane` has been read from the host once.
     focus_loaded: bool,
@@ -89,8 +104,14 @@ struct Composer {
     /// New threads start in a new git worktree (the tick under a new
     /// thread's composer). Kept as last chosen.
     worktree: bool,
+    /// What's typed in the open project menu's filter (see `project`).
+    project_query: String,
+    /// The highlighted row of that menu.
+    project_picked: usize,
+    /// The id of the next `import-attachments` call (see [`Imports`]).
+    next_import: u64,
 }
-persist!(Composer { threads, worktree });
+persist!(Composer { threads, worktree, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
 /// use, not in `init`: the host only knows our manifest (so our keys) once
@@ -112,11 +133,15 @@ enum Switch {
     Model,
     Effort,
     Mode,
+    /// Opens the project menu rather than switching: there are too many
+    /// projects to step through.
+    Project,
     Worktree,
 }
 
 impl Switch {
-    const ALL: [Switch; 4] = [Switch::Mode, Switch::Model, Switch::Effort, Switch::Worktree];
+    const ALL: [Switch; 5] =
+        [Switch::Mode, Switch::Model, Switch::Effort, Switch::Project, Switch::Worktree];
 
     /// Its key's id in the manifest.
     fn key(self) -> &'static str {
@@ -124,6 +149,7 @@ impl Switch {
             Switch::Model => "next-model",
             Switch::Effort => "next-effort",
             Switch::Mode => "next-mode",
+            Switch::Project => "project",
             Switch::Worktree => "worktree",
         }
     }
@@ -134,6 +160,7 @@ impl Switch {
             Switch::Model => "model",
             Switch::Effort => "effort",
             Switch::Mode => "mode",
+            Switch::Project => "project",
             Switch::Worktree => "worktree",
         }
     }
@@ -189,6 +216,11 @@ impl Keys {
 struct ThreadState {
     /// Images waiting to be sent with the next message.
     attachments: Vec<Att>,
+    /// Images the host is still importing for it.
+    imports: Imports,
+    /// Sent (queued: `true`) before they were all in: it goes once they
+    /// are, unless the draft is edited first.
+    send_when_imported: Option<bool>,
     /// Mirror of the host input (from `input-changed`).
     text: String,
     cursor: usize,
@@ -213,7 +245,57 @@ struct ThreadState {
     span_retries: u32,
     span_retry_pending: bool,
 }
-persist!(ThreadState { attachments, text, cursor });
+persist!(ThreadState { attachments, text, cursor, imports, send_when_imported });
+
+/// The `import-attachments` calls made for a draft and not yet attached,
+/// oldest first: each call's id and, once it's back, what it brought.
+/// Calls can finish in any order; their images join the draft in the order
+/// they were dropped.
+#[derive(Default)]
+struct Imports(Vec<ImportCall>);
+
+/// One `import-attachments` call (see [`Imports`]).
+#[derive(Default)]
+struct ImportCall {
+    id: u64,
+    /// What it brought, once it's back.
+    back: Option<Vec<Att>>,
+}
+persist!(ImportCall { id, back });
+
+impl json::Persist for Imports {
+    fn to_json(&self) -> json::Value {
+        json::Persist::to_json(&self.0)
+    }
+    fn from_json(value: &json::Value) -> Option<Self> {
+        <Vec<ImportCall> as json::Persist>::from_json(value).map(Imports)
+    }
+}
+
+impl Imports {
+    fn start(&mut self, id: u64) {
+        self.0.push(ImportCall { id, back: None });
+    }
+
+    /// Call `id` is back with `atts`: what can join the draft now (none
+    /// while an earlier call is still out). One we don't know of: all of
+    /// it, at once.
+    fn finish(&mut self, id: u64, atts: Vec<Att>) -> Vec<Att> {
+        let Some(call) = self.0.iter_mut().find(|c| c.id == id) else { return atts };
+        call.back = Some(atts);
+        let done = self.0.iter().take_while(|c| c.back.is_some()).count();
+        self.0.drain(..done).filter_map(|c| c.back).flatten().collect()
+    }
+
+    /// Calls still out.
+    fn pending(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 #[derive(Clone, Default)]
 struct Att {
@@ -240,6 +322,8 @@ enum Menu {
     Model,
     Mode,
     Context,
+    /// A new thread's project (see `project`).
+    Project,
 }
 
 impl Menu {
@@ -248,6 +332,7 @@ impl Menu {
             "model" => Some(Menu::Model),
             "mode" => Some(Menu::Mode),
             "context" => Some(Menu::Context),
+            "project" => Some(Menu::Project),
             _ => None,
         }
     }
@@ -306,12 +391,24 @@ fn input_id(thread: &str) -> String {
 impl Plugin for Composer {
     fn manifest(&self) -> Manifest {
         manifest(ID, "Composer")
-            .description("Write messages to Claude: @files, /commands, $skills, images, model and mode")
+            .description(
+                "Write messages to Claude: @files, /commands, $skills, images, model and mode",
+            )
             .panel("composer", "Composer")
             .settings("settings", "Composer", "message")
             .setting("model", "Model for new threads", "default opus sonnet haiku")
-            .setting("effort", "Effort for new threads", "default thinking reasoning low medium high max")
-            .setting("mode", "Permission mode for new threads", "default ask auto accept edits full access")
+            .setting(
+                "effort",
+                "Effort for new threads",
+                "default thinking reasoning low medium high max",
+            )
+            .setting(
+                "mode",
+                "Permission mode for new threads",
+                "default ask auto accept edits full access",
+            )
+            // Mounted in each provider's tab in Settings › Providers.
+            .panel(MODELS_PANEL, "Models in the picker")
             .command("focus", "Focus composer", Some("cmd-l"))
             .key("send", "Send (steers while Claude works)", &["enter"])
             .key("queue", "Queue until Claude is done", &["cmd-enter"])
@@ -319,6 +416,7 @@ impl Plugin for Composer {
             .key("next-mode", "Next permission mode", &["shift-tab"])
             .key("next-model", "Next model", &["alt-p"])
             .key("next-effort", "Next effort level", &["alt-t"])
+            .key("project", "New thread: start in another project…", &["alt-o"])
             .key("worktree", "New thread: start in a new git worktree (on or off)", &["alt-w"])
             // Sends, queues and switches modes. Built-ins have it without
             // asking; declared so the manifest says what it does.
@@ -329,7 +427,9 @@ impl Plugin for Composer {
     fn init(&mut self, previous: Option<String>) {
         // A clean hot reload hands over `previous`; after a crash only the
         // session copy is left.
-        if let Some(saved) = util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY)) {
+        if let Some(saved) =
+            util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY))
+        {
             *self = saved;
         }
     }
@@ -343,7 +443,29 @@ impl Plugin for Composer {
     /// - `insert <text>…`: the text at the cursor, spaced from the word before.
     /// - `mention <path>…`: an `@mention` per file, relative to the thread's
     ///   folder when it's inside it (absolute paths are best).
-    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
+        // The layout's accent moved to pane `slot` (`call-plugin` from the
+        // tiling layout). It knows when that's an empty pane's picker or a
+        // header it draws itself, which focus alone can't tell us.
+        if method == "focused-pane" {
+            let [slot] = args.as_slice() else { return Err("Usage: focused-pane <slot>".into()) };
+            self.focused_pane = Some(slot.clone()).filter(|s| !s.is_empty());
+            self.focus_loaded = true;
+            return Ok(String::new());
+        }
+        // The greeting's project name was clicked (`conversation`).
+        if method == "project-menu" {
+            let [thread] = args.as_slice() else {
+                return Err("Usage: project-menu <thread>".into());
+            };
+            self.toggle_project_menu(thread);
+            return Ok(String::new());
+        }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
         match method {
             "insert" => {
@@ -359,7 +481,11 @@ impl Plugin for Composer {
                 }
                 self.mention_paths(&thread, &args);
             }
-            _ => return Err(format!("The composer has no method \"{method}\"; it has insert and mention.")),
+            _ => {
+                return Err(format!(
+                    "The composer has no method \"{method}\"; it has insert, mention, project-menu and focused-pane."
+                ));
+            }
         }
         host::focus_input(&input_id(&thread));
         Ok(format!("Added to the composer of thread {thread}."))
@@ -368,6 +494,13 @@ impl Plugin for Composer {
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == "settings" {
             return settings_section(highlighted_setting(view).as_deref());
+        }
+        if view.surface == MODELS_PANEL {
+            let provider = prop(view, "provider").unwrap_or_else(|| CLAUDE.to_owned());
+            return models_section(
+                &provider,
+                highlighted_setting(view).as_deref() == Some("models"),
+            );
         }
         self.keys.ensure();
         let Some(thread) = view_thread(view) else { return div() };
@@ -426,7 +559,9 @@ impl Plugin for Composer {
                     self.focus_loaded = true;
                 }
             }
-            HostEvent::ThreadCreated(id) => self.threads.entry(id).or_default().focus_pending = true,
+            HostEvent::ThreadCreated(id) => {
+                self.threads.entry(id).or_default().focus_pending = true
+            }
             // "New thread" reuses an empty thread instead of creating one: focus it too.
             HostEvent::ActiveThreadChanged(Some(id)) if host::thread_items(&id).is_empty() => {
                 self.threads.entry(id).or_default().focus_pending = true;
@@ -448,9 +583,31 @@ impl Plugin for Composer {
 impl Composer {
     fn on_event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::InputChanged(state) if state.id.starts_with("composer-project:") => {
+                self.project_filter(state.text);
+            }
+            // A "new model" notification was clicked: show its provider's models.
+            UiEvent::NotificationActivated(n) if n.key.starts_with(NEW_MODEL) => {
+                let id = n.key.strip_prefix(NEW_MODEL).unwrap_or_default();
+                let props = props(&[
+                    ("section", &settings_section_of(&provider_of(id))),
+                    ("setting", "models"),
+                ]);
+                host::open_modal(SETTINGS, &props);
+            }
+            UiEvent::InputKey((state, key)) if state.id.starts_with("composer-project:") => {
+                if let Some(thread) = state.id.strip_prefix("composer-project:") {
+                    self.project_key(thread, &key);
+                }
+            }
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
                 let st = self.threads.entry(thread.to_owned()).or_default();
+                // An edit takes back a send waiting for images: it would
+                // send something else than what Enter was pressed on.
+                if st.text != state.text {
+                    st.send_when_imported = None;
+                }
                 st.text = state.text;
                 st.cursor = state.cursor as usize;
                 st.span_retries = 0;
@@ -489,7 +646,9 @@ impl Composer {
                     match action {
                         Some("newline") => {
                             // Insert it ourselves: the input hands these keys over.
-                            let at = state.cursor.min(u32::try_from(state.text.len()).unwrap_or(u32::MAX));
+                            let at = state
+                                .cursor
+                                .min(u32::try_from(state.text.len()).unwrap_or(u32::MAX));
                             host::replace_input_range(&state.id, at, at, "\n");
                         }
                         Some(how) => {
@@ -508,7 +667,21 @@ impl Composer {
                 }
             }
             UiEvent::InputAttachments((id, attachments)) => {
-                if let Some(thread) = id.strip_prefix("composer:") {
+                // Ours: "import:<n>:<thread>" (see `attach_paths`).
+                if let Some((n, thread)) =
+                    id.strip_prefix("import:").and_then(|r| r.split_once(':'))
+                    && let Ok(n) = n.parse::<u64>()
+                {
+                    let st = self.threads.entry(thread.to_owned()).or_default();
+                    let ready =
+                        st.imports.finish(n, attachments.into_iter().map(Att::from).collect());
+                    st.attachments.extend(ready);
+                    if st.imports.is_empty()
+                        && let Some(queue) = st.send_when_imported.take()
+                    {
+                        self.submit(thread, queue);
+                    }
+                } else if let Some(thread) = id.strip_prefix("composer:") {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.attachments.extend(attachments.into_iter().map(Att::from));
                 }
@@ -528,6 +701,8 @@ impl Composer {
                 if let Some(thread) = token.strip_prefix("attach:") {
                     self.attach_paths(thread, paths);
                     host::focus_input(&input_id(thread));
+                } else {
+                    project::folder_picked(&token, &paths);
                 }
             }
             UiEvent::FilesDropped((action, paths)) => {
@@ -545,6 +720,8 @@ impl Composer {
                     self.tick_pending = false;
                 } else if let Some(thread) = token.strip_prefix("focus:") {
                     host::focus_input(&input_id(thread));
+                } else if let Some(thread) = token.strip_prefix("project-focus:") {
+                    host::focus_input(&project::filter_id(thread));
                 } else if let Some(thread) = token.strip_prefix("spans:") {
                     if let Some(st) = self.threads.get_mut(thread) {
                         st.span_retry_pending = false;
@@ -572,18 +749,33 @@ impl Composer {
                 match name {
                     "default-model" => d.model = value,
                     "default-effort" => d.effort = value,
-                    _ => d.mode = value.and_then(|v| MODES.iter().find(|(_, label, _)| *label == v).map(|(m, _, _)| *m)),
+                    _ => {
+                        d.mode = value.and_then(|v| {
+                            MODES.iter().find(|(_, label, _)| *label == v).map(|(m, _, _)| *m)
+                        })
+                    }
                 }
                 if let Err(err) = host::set_new_thread_defaults(&d) {
                     host::log(&format!("couldn't save new thread defaults: {err}"));
                 }
+            }
+            // Settings › Providers: "show-model:<value>", "hide-model:<value>".
+            "show-model" | "hide-model" => {
+                let mut hidden = hidden_models();
+                hidden.retain(|v| v != arg);
+                if name == "hide-model" {
+                    hidden.push(arg.to_owned());
+                }
+                set_hidden_models(&hidden);
             }
             // A mention chip was clicked: "open:<reference>".
             "open" => open_mention(arg),
             // A plugin's mention chip: "call:<plugin>:<method>:<token>".
             "call" => {
                 let mut parts = arg.splitn(3, ':');
-                if let (Some(plugin), Some(method), Some(token)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Some(plugin), Some(method), Some(token)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
                     host::call_plugin(plugin, method, &[token.to_owned()]);
                 }
             }
@@ -593,7 +785,9 @@ impl Composer {
             // it back in the input to edit, or send it now (steering).
             "unqueue" => {
                 let mut parts = arg.splitn(3, ':');
-                let (Some(thread), Some(id)) = (parts.next(), parts.next().and_then(|i| i.parse::<u64>().ok())) else {
+                let (Some(thread), Some(id)) =
+                    (parts.next(), parts.next().and_then(|i| i.parse::<u64>().ok()))
+                else {
                     return;
                 };
                 let then = parts.next().unwrap_or("");
@@ -605,7 +799,11 @@ impl Composer {
                 let Some((text, attachments)) = host::unqueue_message(thread, id) else { return };
                 if then == "edit" {
                     let st = self.threads.entry(thread.to_owned()).or_default();
-                    let joined = if st.text.trim().is_empty() { text } else { format!("{text}\n\n{}", st.text) };
+                    let joined = if st.text.trim().is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n\n{}", st.text)
+                    };
                     st.attachments.extend(attachments.into_iter().map(Into::into));
                     host::set_input_text(&input_id(thread), &joined);
                     host::focus_input(&input_id(thread));
@@ -618,10 +816,15 @@ impl Composer {
                 // "menu:<which>:<thread>"
                 let Some((which, thread)) = arg.split_once(':') else { return };
                 let Some(menu) = Menu::parse(which) else { return };
+                if menu == Menu::Project {
+                    self.toggle_project_menu(thread);
+                    return;
+                }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
                 self.menu = if same { None } else { Some((thread.to_owned(), menu)) };
             }
             "close-menu" => self.menu = None,
+            "project" => self.project_clicked(arg),
             "worktree" => {
                 self.worktree = !self.worktree;
                 host::focus_input(&input_id(arg));
@@ -663,6 +866,19 @@ impl Composer {
                     st.hovered_attachment = None;
                 }
             }
+            // "preview-attachment:<ix>:<thread>": the draft's images full
+            // size, from that one, in the preview plugin.
+            "preview-attachment" => {
+                if let Some((ix, thread)) = arg.split_once(':')
+                    && let Some(st) = self.threads.get(thread)
+                    && !st.attachments.is_empty()
+                {
+                    let args: Vec<String> = std::iter::once(ix.to_owned())
+                        .chain(st.attachments.iter().map(|a| a.path.clone()))
+                        .collect();
+                    host::call_plugin("hal.preview", "show-at", &args);
+                }
+            }
             "hover-attachment" => {
                 // "hover-attachment:<ix>:<thread>:in|out"
                 let Some((rest, edge)) = arg.rsplit_once(':') else { return };
@@ -688,12 +904,16 @@ impl Composer {
             Switch::Model => {
                 let (current, label) = model_name(&info, &models);
                 let offered = offered_models(&info, &models);
-                let list = latest_models(&offered, current.as_deref());
+                let list =
+                    shown_models(latest_models(&offered, current.as_deref()), current.as_deref());
                 // Nothing picked yet: the default, known only by name ("Opus 5.5").
-                let family = |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
+                let family =
+                    |m: &ModelInfo| m.display_name.split(' ').next().unwrap_or_default().to_owned();
                 let at = match &current {
                     Some(id) => list.iter().position(|m| model_id(m) == *id),
-                    None => list.iter().position(|m| !family(m).is_empty() && label.starts_with(&family(m))),
+                    None => list
+                        .iter()
+                        .position(|m| !family(m).is_empty() && label.starts_with(&family(m))),
                 };
                 if let Some(next) = list.get(at.map_or(0, |i| (i + 1) % list.len())) {
                     host::set_model(thread, Some(&model_id(next)));
@@ -711,11 +931,15 @@ impl Composer {
             // Full access isn't in the cycle (as in Claude Code): it's picked
             // from the menu on purpose, never landed on by pressing again.
             Switch::Mode => {
-                let cycle: Vec<PermissionMode> =
-                    MODES.iter().map(|(m, _, _)| *m).filter(|m| *m != PermissionMode::FullAccess).collect();
+                let cycle: Vec<PermissionMode> = MODES
+                    .iter()
+                    .map(|(m, _, _)| *m)
+                    .filter(|m| *m != PermissionMode::FullAccess)
+                    .collect();
                 let at = cycle.iter().position(|m| *m == info.mode);
                 host::set_mode(thread, cycle[at.map_or(0, |i| (i + 1) % cycle.len())]);
             }
+            Switch::Project => self.toggle_project_menu(thread),
             Switch::Worktree => {
                 if is_fresh(&info) && can_use_worktree(&info) {
                     self.worktree = !self.worktree;
@@ -752,14 +976,29 @@ impl Composer {
     /// Send what's in the input. While Claude works it steers (read at its
     /// next step), or with `queue` waits for the turn to end.
     fn submit(&mut self, thread: &str, queue: bool) {
+        // Not while it may not send (as for `hal` input, which the app doesn't
+        // let send as the user): keep the draft, and don't start a worktree
+        // or hold it for images still coming in.
+        if !matches!(host::capability("threads"), CapabilityState::Allowed) {
+            host::log("not sending: this plugin may not drive threads right now");
+            return;
+        }
         let st = self.threads.entry(thread.to_owned()).or_default();
+        // Images still coming in: send once they're all in (an edit first
+        // takes it back; see `InputChanged`).
+        if !st.imports.is_empty() {
+            st.send_when_imported = Some(queue);
+            return;
+        }
         if st.text.trim().is_empty() && st.attachments.is_empty() {
             return;
         }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
-        let mut contexts: Vec<String> =
-            mentioned_threads(&text, &mentions, thread).iter().filter_map(|id| thread_context(id)).collect();
+        let mut contexts: Vec<String> = mentioned_threads(&text, &mentions, thread)
+            .iter()
+            .filter_map(|id| thread_context(id))
+            .collect();
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
         contexts.extend(mention_contexts(&text, &cwd));
         for context in contexts {
@@ -776,7 +1015,8 @@ impl Composer {
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
         }
-        let attachments: Vec<Attachment> = st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
+        let attachments: Vec<Attachment> =
+            st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
         st.cursor = 0;
         st.completion = None;
         st.dismissed = None;
@@ -791,20 +1031,17 @@ impl Composer {
     }
 
     /// Dropped files: images become attachments, anything else an `@mention`.
+    /// The host imports the images in the background (large ones are
+    /// downscaled); they arrive as `input-attachments` for
+    /// "import:<n>:<thread>", and show as pending until then.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
-        let st = self.threads.entry(thread.to_owned()).or_default();
-        let mut others = Vec::new();
-        for path in paths {
-            if is_image(&path) {
-                match host::import_attachment(&path) {
-                    Ok(att) => {
-                        st.attachments.push(att.into());
-                        continue;
-                    }
-                    Err(err) => host::log(&format!("couldn't attach {path}: {err}")),
-                }
-            }
-            others.push(path);
+        let (images, others): (Vec<String>, Vec<String>) =
+            paths.into_iter().partition(|path| is_image(path));
+        if !images.is_empty() {
+            let n = self.next_import;
+            self.next_import += 1;
+            self.threads.entry(thread.to_owned()).or_default().imports.start(n);
+            host::import_attachments(&format!("import:{n}:{thread}"), &images);
         }
         self.mention_paths(thread, &others);
         host::focus_input(&input_id(thread));
@@ -835,7 +1072,11 @@ impl Composer {
             at -= 1;
         }
         let glued = st.text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace());
-        let text = if glued && !text.starts_with(char::is_whitespace) { format!(" {text}") } else { text.to_owned() };
+        let text = if glued && !text.starts_with(char::is_whitespace) {
+            format!(" {text}")
+        } else {
+            text.to_owned()
+        };
         host::replace_input_range(&input_id(thread), at as u32, at as u32, &text);
     }
 
@@ -916,10 +1157,12 @@ impl Composer {
         let mut missing_files = false;
         for (start, end, kind) in found {
             // What a click does, and the label it's drawn as (empty: its text).
-            let offered = kind.as_ref().ok().and_then(|path| mention::tagged(path)).and_then(|(kind, token)| {
-                let sources = sources.get_or_insert_with(|| host::mentionables(&cwd));
-                offered_chip(sources, kind, token)
-            });
+            let offered = kind.as_ref().ok().and_then(|path| mention::tagged(path)).and_then(
+                |(kind, token)| {
+                    let sources = sources.get_or_insert_with(|| host::mentionables(&cwd));
+                    offered_chip(sources, kind, token)
+                },
+            );
             let resolved = match kind {
                 _ if offered.is_some() => offered,
                 Ok(path) => {
@@ -929,30 +1172,30 @@ impl Composer {
                     exists.then(|| (format!("open:{}", Ref::file(abs)), String::new()))
                 }
                 Err(token) => {
-                    let picked = self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
+                    let picked =
+                        self.threads.get(thread).and_then(|st| st.mentions.get(&token).cloned());
                     let named = match picked {
                         Some(id) => {
                             let title = host::thread(&id).and_then(|t| t.title);
                             Some((id, title))
                         }
                         None => {
-                            let threads = all_threads.get_or_insert_with(|| {
-                                let mut threads = host::threads();
-                                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                                threads
-                            });
-                            threads
-                                .iter()
-                                .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
+                            let threads = all_threads.get_or_insert_with(host::threads);
+                            mention::thread_by_slug(threads, &token)
                                 .map(|t| (t.id.clone(), t.title.clone()))
                         }
                     };
                     named.map(|(id, title)| {
-                        (format!("open:{}", Ref::thread(id)), title.map(|t| thread_label(&t)).unwrap_or_default())
+                        (
+                            format!("open:{}", Ref::thread(id)),
+                            title.map(|t| thread_label(&t)).unwrap_or_default(),
+                        )
                     })
                 }
             };
-            if let (Some((action, label)), Ok(start), Ok(end)) = (resolved, u32::try_from(start), u32::try_from(end)) {
+            if let (Some((action, label)), Ok(start), Ok(end)) =
+                (resolved, u32::try_from(start), u32::try_from(end))
+            {
                 spans.push(InputChip { start, end, action, label });
             }
         }
@@ -998,11 +1241,14 @@ impl Composer {
         let Some(st) = self.threads.get_mut(thread) else { return };
         let Some(c) = st.completion.take() else { return };
         let Some(item) = c.items.get(ix) else { return };
-        if let Some((token, mentioned)) = item.insert.trim_end().strip_prefix(THREAD_MENTION).zip(item.thread.clone()) {
+        if let Some((token, mentioned)) =
+            item.insert.trim_end().strip_prefix(THREAD_MENTION).zip(item.thread.clone())
+        {
             st.mentions.insert(token.to_owned(), mentioned);
         }
         if c.kind == CompletionKind::File
-            && let Some(MentionKind::File(path)) = mention::parse(&item.insert).first().map(|m| m.kind)
+            && let Some(MentionKind::File(path)) =
+                mention::parse(&item.insert).first().map(|m| m.kind)
             && mention::tagged(path).is_none()
             && let Some(cwd) = host::thread(thread).map(|t| t.cwd)
         {
@@ -1027,7 +1273,10 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
         return Some((CompletionKind::Command, 0, cursor, rest.to_owned()));
     }
     // `$` starting the word being typed, and not a price like `$5`.
-    let word_start = before.char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    let word_start = before
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
     if let Some(query) = before[word_start..].strip_prefix('$')
         && !query.starts_with(|c: char| c.is_ascii_digit())
     {
@@ -1046,7 +1295,12 @@ fn detect(text: &str, cursor: usize) -> Option<(CompletionKind, usize, usize, St
     starts_word.then(|| (CompletionKind::File, at, cursor, query.to_owned()))
 }
 
-fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) -> Vec<CompletionItem> {
+fn completion_items(
+    kind: CompletionKind,
+    query: &str,
+    cwd: &str,
+    thread: &str,
+) -> Vec<CompletionItem> {
     match kind {
         CompletionKind::File => {
             let sources = host::mentionables(cwd);
@@ -1054,7 +1308,12 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
             if let Some((kind, rest)) = query.split_once(':')
                 && sources.iter().any(|s| s.kind == kind)
             {
-                return sources.iter().filter(|s| s.kind == kind).flat_map(|s| mentionable_items(s, rest, MAX_ITEMS)).take(MAX_ITEMS).collect();
+                return sources
+                    .iter()
+                    .filter(|s| s.kind == kind)
+                    .flat_map(|s| mentionable_items(s, rest, MAX_ITEMS))
+                    .take(MAX_ITEMS)
+                    .collect();
             }
             // `@thread:…` narrows to threads; otherwise threads come first,
             // then what plugins offer, then files.
@@ -1067,7 +1326,11 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
                     mentionable_items(s, if by_kind { "" } else { query }, MAX_PLUGIN_ITEMS)
                 }));
                 // Paths have no spaces: several words are a thread or task.
-                let room = if query.contains(char::is_whitespace) { 0 } else { MAX_ITEMS.saturating_sub(items.len()) };
+                let room = if query.contains(char::is_whitespace) {
+                    0
+                } else {
+                    MAX_ITEMS.saturating_sub(items.len())
+                };
                 items.extend(host::search_files(cwd, query, room as u32).into_iter().map(|path| {
                     let (dir, name) = match path.rsplit_once('/') {
                         Some((dir, name)) => (dir.to_owned(), name.to_owned()),
@@ -1085,7 +1348,9 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
             }
             items
         }
-        CompletionKind::Command => command_items(&host::slash_commands(cwd), query, "slash", "Commands"),
+        CompletionKind::Command => {
+            command_items(&host::slash_commands(cwd), query, "slash", "Commands")
+        }
         CompletionKind::Skill => command_items(&host::skills(cwd), query, "sparkle", "Skills"),
     }
 }
@@ -1093,11 +1358,8 @@ fn completion_items(kind: CompletionKind, query: &str, cwd: &str, thread: &str) 
 /// Up to `limit` of what `source` offers that match `query` (best first,
 /// else in the plugin's order), each inserted as `@<kind>:<token> `.
 fn mentionable_items(source: &MentionSource, query: &str, limit: usize) -> Vec<CompletionItem> {
-    let mut scored: Vec<(u8, &Mentionable)> = source
-        .items
-        .iter()
-        .filter_map(|m| mentionable_score(query, m).map(|s| (s, m)))
-        .collect();
+    let mut scored: Vec<(u8, &Mentionable)> =
+        source.items.iter().filter_map(|m| mentionable_score(query, m).map(|s| (s, m))).collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     let icon = if source.icon.is_empty() { "puzzle" } else { source.icon.as_str() };
     scored
@@ -1141,11 +1403,14 @@ fn word_score(word: &str, m: &Mentionable) -> Option<u8> {
 }
 
 /// Commands (or skills) matching `query`, each inserted as `/name `.
-fn command_items(commands: &[SlashCommand], query: &str, icon: &str, group: &str) -> Vec<CompletionItem> {
-    let mut scored: Vec<(i32, &SlashCommand)> = commands
-        .iter()
-        .filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c)))
-        .collect();
+fn command_items(
+    commands: &[SlashCommand],
+    query: &str,
+    icon: &str,
+    group: &str,
+) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, &SlashCommand)> =
+        commands.iter().filter_map(|c| util::fuzzy_score(query, &c.name).map(|s| (s, c))).collect();
     // Prefix matches first, then by score.
     scored.sort_by(|a, b| {
         let pa = a.1.name.starts_with(query);
@@ -1191,7 +1456,8 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
         .take(MAX_THREAD_ITEMS)
         .map(|t| {
             let title = t.title.unwrap_or_default();
-            let project = t.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
+            let project =
+                t.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
             CompletionItem {
                 icon: "message".into(),
                 group: "Threads".into(),
@@ -1206,20 +1472,13 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
 
 /// Thread ids mentioned in `text` as `@thread:<slug>`, in order, deduplicated.
 fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str) -> Vec<String> {
-    let mut threads: Vec<ThreadSummary> = host::threads();
-    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut threads: Option<Vec<ThreadSummary>> = None;
     let mut ids: Vec<String> = Vec::new();
-    for (ix, _) in text.match_indices(THREAD_MENTION) {
-        if !text[..ix].chars().next_back().is_none_or(char::is_whitespace) {
-            continue;
-        }
-        let rest = &text[ix + THREAD_MENTION.len()..];
-        let token = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+    for m in mention::parse(text) {
+        let MentionKind::Thread(token) = m.kind else { continue };
         let id = picked.get(token).cloned().or_else(|| {
-            threads
-                .iter()
-                .find(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
-                .map(|t| t.id.clone())
+            let threads = threads.get_or_insert_with(host::threads);
+            mention::thread_by_slug(threads, token).map(|t| t.id.clone())
         });
         if let Some(id) = id.filter(|id| id != current && !ids.contains(id)) {
             ids.push(id);
@@ -1231,16 +1490,19 @@ fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str
 /// The text of the last message sent in `thread`, without the mentioned
 /// threads' context `submit` added to it.
 fn last_sent(thread: &str) -> Option<String> {
-    host::thread_items(thread).iter().rev().find_map(|key| match host::thread_item(thread, key.id) {
-        Some(Item::User((text, _))) => Some(without_thread_context(&text).to_owned()),
-        _ => None,
+    host::thread_items(thread).iter().rev().find_map(|key| {
+        match host::thread_item(thread, key.id) {
+            Some(Item::User((text, _))) => Some(without_thread_context(&text).to_owned()),
+            _ => None,
+        }
     })
 }
 
 /// `text` up to the first `<thread-context …>` or `<mention-context …>`
 /// block `submit` appended.
 fn without_thread_context(text: &str) -> &str {
-    let at = ["\n\n<thread-context ", "\n\n<mention-context "].iter().filter_map(|m| text.find(m)).min();
+    let at =
+        ["\n\n<thread-context ", "\n\n<mention-context "].iter().filter_map(|m| text.find(m)).min();
     at.map_or(text, |at| &text[..at]).trim_end()
 }
 
@@ -1249,8 +1511,11 @@ fn without_thread_context(text: &str) -> &str {
 fn offered_chip(sources: &[MentionSource], kind: &str, token: &str) -> Option<(String, String)> {
     sources.iter().filter(|s| s.kind == kind).find_map(|s| {
         let item = s.items.iter().find(|i| i.token == token)?;
-        let action =
-            if s.open_method.is_empty() { String::new() } else { format!("call:{}:{}:{token}", s.plugin, s.open_method) };
+        let action = if s.open_method.is_empty() {
+            String::new()
+        } else {
+            format!("call:{}:{}:{token}", s.plugin, s.open_method)
+        };
         Some((action, item.label.clone()))
     })
 }
@@ -1295,45 +1560,58 @@ fn mention_contexts(text: &str, cwd: &str) -> Vec<String> {
         .collect()
 }
 
+/// The newest of `lines` (given newest first) that fit in `budget` bytes
+/// with a newline after each, oldest first, and whether older ones were left
+/// out. Always at least one, however long; `lines` isn't read past the one
+/// that doesn't fit.
+fn newest_within(lines: impl Iterator<Item = String>, budget: usize) -> (Vec<String>, bool) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut len = 0;
+    let mut cut = false;
+    for line in lines {
+        if len + line.len() > budget && !kept.is_empty() {
+            cut = true;
+            break;
+        }
+        len += line.len() + 1;
+        kept.push(line);
+    }
+    kept.reverse();
+    (kept, cut)
+}
+
 /// A mentioned thread's conversation, condensed for Claude: messages and
 /// one line per tool call; thinking and notices are left out.
 fn thread_context(id: &str) -> Option<String> {
     let info = host::thread(id)?;
-    let mut lines: Vec<String> = Vec::new();
-    for key in host::thread_items(id) {
-        match host::thread_item(id, key.id) {
-            Some(Item::User((text, attachments))) => {
-                let mut line = format!("User: {}", text.trim());
+    // Newest first, read only as far as the budget reaches.
+    let lines = host::thread_items(id).into_iter().rev().filter_map(|key| {
+        match host::thread_item(id, key.id)? {
+            Item::User((text, attachments)) => {
+                // Not the context its own mentions carried: that nests and
+                // grows with every hop, and Claude can open those threads.
+                let mut line = format!("User: {}", without_thread_context(&text));
                 if !attachments.is_empty() {
                     line.push_str(&format!(" [{} image(s)]", attachments.len()));
                 }
-                lines.push(line);
+                Some(line)
             }
-            Some(Item::Assistant((text, _))) if !text.trim().is_empty() => {
-                lines.push(format!("Claude: {}", text.trim()));
+            Item::Assistant((text, _)) if !text.trim().is_empty() => {
+                Some(format!("Claude: {}", text.trim()))
             }
-            Some(Item::Tool(tool)) => {
+            Item::Tool(tool) => {
                 let summary = tool.summary.lines().next().unwrap_or_default();
-                lines.push(format!("[{}] {summary}", tool.name));
+                Some(format!("[{}] {summary}", tool.name))
             }
-            _ => {}
+            _ => None,
         }
-    }
-    // Keep the most recent part if it's long.
+    });
+    let (kept, cut) = newest_within(lines, MAX_TRANSCRIPT_CHARS);
     let mut body = String::new();
-    let mut len = 0;
-    let mut kept = 0;
-    for line in lines.iter().rev() {
-        if len + line.len() > MAX_TRANSCRIPT_CHARS && kept > 0 {
-            break;
-        }
-        len += line.len() + 1;
-        kept += 1;
+    if cut {
+        body.push_str("(earlier entries omitted)\n");
     }
-    if kept < lines.len() {
-        body.push_str(&format!("({} earlier entries omitted)\n", lines.len() - kept));
-    }
-    body.push_str(&lines[lines.len() - kept..].join("\n"));
+    body.push_str(&kept.join("\n"));
     let title = info.title.unwrap_or_else(|| "Untitled".into()).replace('"', "'");
     let session = info.session_id.map(|s| format!(" session=\"{s}\"")).unwrap_or_default();
     // The id is what `hal thread show|wait|send` take, so the reader can act on it.
@@ -1373,7 +1651,8 @@ fn thread_label(title: &str) -> String {
 /// keyboard), a file beside the conversation unless it's on screen already.
 fn open_mention(reference: &str) {
     let shown = host::views().iter().any(|v| v.reference == reference);
-    let placement = if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
+    let placement =
+        if reference.starts_with("file:") && !shown { Placement::Beside } else { Placement::Auto };
     host::open(reference, placement);
     // Typing goes on in the thread switched to, once its composer is drawn.
     if let Some(thread) = Ref::parse(reference).as_ref().and_then(|r| r.id_of(Ref::THREAD)) {
@@ -1417,9 +1696,14 @@ impl Composer {
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
         let running = info.status == ThreadStatus::Running;
-        let has_content = !st.text.trim().is_empty() || !st.attachments.is_empty();
+        let has_content =
+            !st.text.trim().is_empty() || !st.attachments.is_empty() || !st.imports.is_empty();
         let fresh = is_fresh(info);
         let worktree_ok = fresh && can_use_worktree(info);
+        // The first message of a thread waiting for its worktree shows in the
+        // transcript already (the conversation draws it), not as queued.
+        let starting = is_starting(thread, info);
+        let waiting = if starting { &info.outbox[1..] } else { &info.outbox[..] };
 
         // The composer's own keys (send, queue, newline, as bound), plus the
         // popup's or the menu's while one is open.
@@ -1442,7 +1726,8 @@ impl Composer {
             Some(effort) => format!("{model_label} · {}", effort_label(effort)),
             None => model_label,
         };
-        let (_, mode_label, _) = MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
+        let (_, mode_label, _) =
+            MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
         let mode_color = match info.mode {
             PermissionMode::FullAccess => "warning",
             PermissionMode::Plan => "info",
@@ -1490,7 +1775,8 @@ impl Composer {
         let tight = width > 0. && inner < TIGHT_BELOW;
         // Too little room for even "Opus…": the model shows only its icon.
         let icons_only = width > 0. && inner < ICONS_ONLY_BELOW;
-        let cache = info.cache_expires_at.map(|at| CacheStatus::new(at, info.cache_ttl.unwrap_or(300)));
+        let cache =
+            info.cache_expires_at.map(|at| CacheStatus::new(at, info.cache_ttl.unwrap_or(300)));
         let toolbar = div()
             .flex_row()
             .items_center()
@@ -1538,11 +1824,27 @@ impl Composer {
                 // Short and worth reading whole (Full access is a warning).
                 .flex_none(),
             )
-            .when(worktree_ok, |d| d.child(worktree_tick(thread, self.worktree, tight, self.keys.label(Switch::Worktree))))
+            .when(fresh, |d| d.child(self.project_chip(thread, open, tight)))
+            .when(worktree_ok, |d| {
+                d.child(worktree_tick(
+                    thread,
+                    self.worktree,
+                    tight,
+                    self.keys.label(Switch::Worktree),
+                ))
+            })
             .child(div().flex_1().min_w(4.))
-            .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| d.child(cache_indicator(c)))
+            .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
+                d.child(cache_indicator(c))
+            })
             .when_some(info.context.as_ref(), |d, usage| {
-                d.child(context_meter(thread, usage, open, cache.as_ref().filter(|_| compact), tight))
+                d.child(context_meter(
+                    thread,
+                    usage,
+                    open,
+                    cache.as_ref().filter(|_| compact),
+                    tight,
+                ))
             })
             .when_some(send, |d, send| d.child(send))
             .when_some(stop, |d, stop| d.child(stop));
@@ -1564,12 +1866,12 @@ impl Composer {
             .on_drop(action("drop", thread))
             .on_click(action("focus", thread))
             .cursor_text()
-            .when(!st.attachments.is_empty(), |d| d.child(attachments(thread, st)))
-            .child(
-                div().px(4.).text_color("text").line_height(1.5).child(
-                    text_input(input_id(thread), PLACEHOLDER).intercept(&intercept).max_lines(12),
-                ),
-            )
+            .when(!st.attachments.is_empty() || !st.imports.is_empty(), |d| {
+                d.child(attachments(thread, st))
+            })
+            .child(div().px(4.).text_color("text").line_height(1.5).child(
+                text_input(input_id(thread), PLACEHOLDER).intercept(&intercept).max_lines(12),
+            ))
             .child(toolbar);
 
         div()
@@ -1577,7 +1879,8 @@ impl Composer {
             .max_w(CONTENT_MAX_W)
             .flex_col()
             .when(running, |d| d.child(status_line(thread, info)))
-            .when(!info.outbox.is_empty(), |d| d.child(outbox(thread, &info.outbox)))
+            .when(starting, |d| d.child(starting_line()))
+            .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting)))
             .child(
                 // Zero-height strip at the card's top edge: the completion
                 // popup hangs above it at the card's full width.
@@ -1629,16 +1932,19 @@ impl Composer {
         let current = current.as_deref();
         let offered = offered_models(info, &models);
         // With more than one provider, each one's models under its name.
-        let latest = latest_models(&offered, current);
+        let latest = shown_models(latest_models(&offered, current), current);
         let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
-        let grouped = latest.iter().any(|m| provider(m) != latest.first().and_then(|f| provider(f)));
+        let grouped =
+            latest.iter().any(|m| provider(m) != latest.first().and_then(|f| provider(f)));
         let mut rows: Vec<El> = Vec::new();
         let mut group: Option<Option<String>> = None;
         for m in &latest {
             let name = provider(m);
             if grouped && group.as_ref() != Some(&name) {
                 let title = name.clone().unwrap_or_else(|| "Claude Code".to_owned());
-                rows.push(div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child(title));
+                rows.push(
+                    div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child(title),
+                );
                 group = Some(name);
             }
             let id = model_id(m);
@@ -1661,28 +1967,41 @@ impl Composer {
                 .text_color("text-muted")
                 .child("This model doesn't support effort levels")
         } else {
-            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(levels.iter().map(|level| {
-                let selected = effort.as_deref() == Some(level.as_str());
-                let label = effort_label(level);
-                div()
-                    .px(8.)
-                    .py(4.)
-                    .rounded(6.)
-                    .text_xs()
-                    .border_1()
-                    .when(selected, |d| d.bg("accent-soft").border_color("accent").text_color("text"))
-                    .when(!selected, |d| {
-                        d.border_color("border").text_color("text-muted").hover(|s| s.bg("surface-hover"))
-                    })
-                    .on_click(action("effort", level))
-                    .child(label)
-            }))
+            div().flex_row().flex_wrap().gap(4.).px(6.).pb(6.).children(levels.iter().map(
+                |level| {
+                    let selected = effort.as_deref() == Some(level.as_str());
+                    let label = effort_label(level);
+                    div()
+                        .px(8.)
+                        .py(4.)
+                        .rounded(6.)
+                        .text_xs()
+                        .border_1()
+                        .when(selected, |d| {
+                            d.bg("accent-soft").border_color("accent").text_color("text")
+                        })
+                        .when(!selected, |d| {
+                            d.border_color("border")
+                                .text_color("text-muted")
+                                .hover(|s| s.bg("surface-hover"))
+                        })
+                        .on_click(action("effort", level))
+                        .child(label)
+                },
+            ))
         };
 
         let loading = rows.is_empty();
         menu_panel("model-menu")
             .when(loading, |d| {
-                d.child(div().px(8.).py(6.).text_xs().text_color("text-muted").child("Models load once Claude Code starts"))
+                d.child(
+                    div()
+                        .px(8.)
+                        .py(6.)
+                        .text_xs()
+                        .text_color("text-muted")
+                        .child("Models load once Claude Code starts"),
+                )
             })
             .children(rows)
             .child(
@@ -1691,7 +2010,15 @@ impl Composer {
                     .border_t(1.)
                     .border_color("border")
                     .flex_col()
-                    .child(div().px(8.).pt(8.).pb(4.).text_xs().text_color("text-faint").child("Effort"))
+                    .child(
+                        div()
+                            .px(8.)
+                            .pt(8.)
+                            .pb(4.)
+                            .text_xs()
+                            .text_color("text-faint")
+                            .child("Effort"),
+                    )
                     .child(effort_body),
             )
     }
@@ -1763,6 +2090,7 @@ fn menu_trigger(
         Menu::Model => "model",
         Menu::Mode => "mode",
         Menu::Context => "context",
+        Menu::Project => "project",
     };
     div()
         .flex_row()
@@ -1785,7 +2113,11 @@ fn menu_trigger(
 
 fn status_line(thread: &str, info: &ThreadInfo) -> El {
     let label = if info.needs_input {
-        if waiting_on_question(thread) { "Waiting for your answer".to_owned() } else { "Waiting for your approval".to_owned() }
+        if waiting_on_question(thread) {
+            "Waiting for your answer".to_owned()
+        } else {
+            "Waiting for your approval".to_owned()
+        }
     } else {
         format!("Working for {}s", info.turn_elapsed_ms.unwrap_or_default() / 1000)
     };
@@ -1802,6 +2134,20 @@ fn status_line(thread: &str, info: &ThreadInfo) -> El {
         .child(text("esc to interrupt").text_color("text-faint"))
 }
 
+/// Under a thread waiting for its worktree before its first turn.
+fn starting_line() -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(8.)
+        .pb(8.)
+        .text_xs()
+        .text_color("text-muted")
+        .child(spinner())
+        .child("Starting in a new worktree")
+}
+
 /// Is the pending prompt an AskUserQuestion (vs. a tool permission)?
 fn waiting_on_question(thread: &str) -> bool {
     host::thread_items(thread).iter().rev().take(40).any(|key| {
@@ -1813,37 +2159,67 @@ fn waiting_on_question(thread: &str) -> bool {
 }
 
 fn attachments(thread: &str, st: &ThreadState) -> El {
-    div().flex_row().flex_wrap().gap(8.).px(4.).children(st.attachments.iter().enumerate().map(|(i, att)| {
-        let hovered = st.hovered_attachment == Some(i);
-        div()
-            .id(format!("attachment-{thread}-{i}"))
-            .relative()
-            .size(56.)
-            .rounded(8.)
-            .overflow_hidden()
-            .border_1()
-            .border_color("border-strong")
-            .tooltip(att.name.clone())
-            .on_hover(format!("hover-attachment:{i}:{thread}"))
-            .child(image(att.path.clone()).size_full().object_cover())
-            .when(hovered, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(2.)
-                        .right(2.)
-                        .size(16.)
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(rgba(0x0000_00d9))
-                        .tooltip("Remove")
-                        .on_click(format!("remove-attachment:{i}:{thread}"))
-                        .child(icon("x").size(10.).text_color("text")),
-                )
-            })
-    }))
+    div()
+        .flex_row()
+        .flex_wrap()
+        .gap(8.)
+        .px(4.)
+        .children(st.attachments.iter().enumerate().map(|(i, att)| {
+            let hovered = st.hovered_attachment == Some(i);
+            div()
+                .id(format!("attachment-{thread}-{i}"))
+                .relative()
+                .size(56.)
+                .rounded(8.)
+                .overflow_hidden()
+                .border_1()
+                .border_color("border-strong")
+                .tooltip(att.name.clone())
+                .cursor_pointer()
+                .on_click(format!("preview-attachment:{i}:{thread}"))
+                .on_hover(format!("hover-attachment:{i}:{thread}"))
+                .child(image(att.path.clone()).size_full().object_cover())
+                .when(hovered, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(2.)
+                            .right(2.)
+                            .size(16.)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(0x0000_00d9))
+                            .tooltip("Remove")
+                            .on_click(format!("remove-attachment:{i}:{thread}"))
+                            .child(icon("x").size(10.).text_color("text")),
+                    )
+                })
+        }))
+        .children((0..st.imports.pending()).map(|i| {
+            // Still being imported.
+            div()
+                .id(format!("importing-{thread}-{i}"))
+                .size(56.)
+                .rounded(8.)
+                .border_1()
+                .border_color("border-strong")
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .tooltip("Attaching…")
+                .child(spinner())
+        }))
+        .when(st.send_when_imported.is_some() && !st.imports.is_empty(), |d| {
+            d.child(
+                div()
+                    .self_center()
+                    .text_xs()
+                    .text_color("text-muted")
+                    .child("Sends once attached · edit to cancel"),
+            )
+        })
 }
 
 fn completion_popup(thread: &str, c: &Completion) -> El {
@@ -1888,9 +2264,20 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
                 .when(selected, |d| d.bg("surface-hover"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(format!("pick:{i}:{thread}"))
-                .child(icon(&item.icon).size(14.).text_color(if selected { "accent" } else { "text-faint" }))
+                .child(icon(&item.icon).size(14.).text_color(if selected {
+                    "accent"
+                } else {
+                    "text-faint"
+                }))
                 .child(text(item.label.clone()).flex_none().text_sm().text_color("text").nowrap())
-                .child(text(item.detail.clone()).flex_1().min_w_0().truncate().text_xs().text_color("text-faint"))
+                .child(
+                    text(item.detail.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color("text-faint"),
+                )
         }))
         .when(below > 0, |d| d.child(more_row(below, "↓")))
 }
@@ -1967,12 +2354,18 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
         // A message from another thread or a plugin says so.
         let preview = match host::outgoing_sender(thread, o.id) {
             Some(sender) if sender.name.is_empty() => format!("From another thread: {preview}"),
-            Some(sender) if sender.reference.starts_with("plugin:") => format!("From {}: {preview}", sender.name),
+            Some(sender) if sender.reference.starts_with("plugin:") => {
+                format!("From {}: {preview}", sender.name)
+            }
             Some(sender) => format!("From “{}”: {preview}", sender.name),
             None => preview,
         };
         let preview = if o.attachments > 0 {
-            format!("{preview}  (+{} image{})", o.attachments, if o.attachments == 1 { "" } else { "s" })
+            format!(
+                "{preview}  (+{} image{})",
+                o.attachments,
+                if o.attachments == 1 { "" } else { "s" }
+            )
         } else {
             preview
         };
@@ -1998,25 +2391,30 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
             .bg("surface")
             .border_1()
             .border_color("border")
-            .child(icon(if queued { "list" } else { "arrow-up" }).size(13.).text_color("text-faint"))
-            .child(div().flex_1().min_w_0().text_sm().truncate().child(preview))
             .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(if queued { "Queued for after this turn" } else { "Claude reads this at its next step" }),
+                icon(if queued { "list" } else { "arrow-up" }).size(13.).text_color("text-faint"),
             )
+            .child(div().flex_1().min_w_0().text_sm().truncate().child(preview))
+            .child(div().flex_none().text_xs().text_color("text-faint").child(if queued {
+                "Queued for after this turn"
+            } else {
+                "Claude reads this at its next step"
+            }))
             .when(queued, |d| {
                 let id = format!("{thread}:{}", o.id);
-                d.child(small("Send now", action("unqueue", format!("{id}:send")), "Send it now; Claude reads it at its next step"))
-                    .child(small("Edit", action("unqueue", format!("{id}:edit")), "Back into the input"))
-                    .child(
-                        icon_button("x")
-                            .flex_none()
-                            .tooltip("Remove")
-                            .on_click(action("unqueue", id)),
-                    )
+                d.child(small(
+                    "Send now",
+                    action("unqueue", format!("{id}:send")),
+                    "Send it now; Claude reads it at its next step",
+                ))
+                .child(small(
+                    "Edit",
+                    action("unqueue", format!("{id}:edit")),
+                    "Back into the input",
+                ))
+                .child(
+                    icon_button("x").flex_none().tooltip("Remove").on_click(action("unqueue", id)),
+                )
             })
     }))
 }
@@ -2105,15 +2503,11 @@ fn context_meter(
             };
             d.child(div().size(6.).flex_none().rounded_full().bg(dot))
         })
-        .when(!tight, |d| d.child(
-            div()
-                .w(28.)
-                .h(4.)
-                .rounded_full()
-                .overflow_hidden()
-                .bg("border-strong")
-                .child(div().h_full().w_frac(context_fraction(usage)).bg(context_level_color(usage))),
-        ))
+        .when(!tight, |d| {
+            d.child(div().w(28.).h(4.).rounded_full().overflow_hidden().bg("border-strong").child(
+                div().h_full().w_frac(context_fraction(usage)).bg(context_level_color(usage)),
+            ))
+        })
         .child(text(format!("{percent}%")).nowrap())
         .when(is_open, |d| d.child(context_popover(usage, cache)))
 }
@@ -2164,9 +2558,21 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
                         .pl(16.)
                         .py(1.)
                         .text_xs()
-                        .child(text(name.clone()).flex_1().min_w_0().truncate().text_color("text-faint"))
+                        .child(
+                            text(name.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color("text-faint"),
+                        )
                         .child(text(format_tokens(*tokens)).text_color("text-muted"))
-                        .child(text(percent(*tokens)).w(34.).flex_none().text_right().text_color("text-faint")),
+                        .child(
+                            text(percent(*tokens))
+                                .w(34.)
+                                .flex_none()
+                                .text_right()
+                                .text_color("text-faint"),
+                        ),
                 );
             }
         }
@@ -2179,7 +2585,9 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
     }
 
     let subtitle = match usage.auto_compact_at {
-        Some(at) => format!("{} used · auto-compacts at {}", percent(usage.total_tokens), format_tokens(at)),
+        Some(at) => {
+            format!("{} used · auto-compacts at {}", percent(usage.total_tokens), format_tokens(at))
+        }
         None => format!("{} used · auto-compact off", percent(usage.total_tokens)),
     };
 
@@ -2204,11 +2612,13 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
                     .pb(8.)
                     .border_b(1.)
                     .border_color("border")
-                    .child(text(c.label.clone()).text_sm().medium().text_color(match (c.expired, c.color) {
-                        (true, _) => "text-muted",
-                        (false, "warning") => "warning",
-                        _ => "text",
-                    }))
+                    .child(text(c.label.clone()).text_sm().medium().text_color(
+                        match (c.expired, c.color) {
+                            (true, _) => "text-muted",
+                            (false, "warning") => "warning",
+                            _ => "text",
+                        },
+                    ))
                     .child(text(c.about.clone()).text_xs().text_color("text-faint")),
             )
         })
@@ -2219,9 +2629,13 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
                 .justify_between()
                 .child(text("Context window").text_sm().medium().text_color("text"))
                 .child(
-                    text(format!("{} / {}", format_tokens(usage.total_tokens), format_tokens(usage.max_tokens)))
-                        .text_xs()
-                        .text_color("text-muted"),
+                    text(format!(
+                        "{} / {}",
+                        format_tokens(usage.total_tokens),
+                        format_tokens(usage.max_tokens)
+                    ))
+                    .text_xs()
+                    .text_color("text-muted"),
                 ),
         )
         .child(
@@ -2232,9 +2646,13 @@ fn context_popover(usage: &ContextUsage, cache: Option<&CacheStatus>) -> El {
                 .rounded_full()
                 .overflow_hidden()
                 .bg("surface-hover")
-                .children(used.iter().map(|(c, color)| div().h_full().w_frac(share(c.tokens)).bg(*color)))
+                .children(
+                    used.iter().map(|(c, color)| div().h_full().w_frac(share(c.tokens)).bg(*color)),
+                )
                 .child(div().flex_1())
-                .when_some(buffer, |d, b| d.child(div().h_full().w_frac(share(b.tokens)).bg("border-strong"))),
+                .when_some(buffer, |d, b| {
+                    d.child(div().h_full().w_frac(share(b.tokens)).bg("border-strong"))
+                }),
         )
         .child(text(subtitle).text_xs().text_color("text-faint"))
         .child(div().flex_col().pt(4.).border_t(1.).border_color("border").children(rows))
@@ -2281,10 +2699,21 @@ fn is_fresh(info: &ThreadInfo) -> bool {
     info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
 }
 
+/// The thread hasn't started, but its first message is on its way: it waits
+/// for the thread's worktree (and the title it's named after). Nothing else
+/// leaves a message in the outbox of a thread with an empty transcript.
+fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
+    info.session_id.is_none()
+        && info.status != ThreadStatus::Running
+        && !info.outbox.is_empty()
+        && host::thread_items(thread).is_empty()
+}
+
 /// The thread could move into a new worktree: it hasn't started, and it's
 /// in a git repository's main checkout (not in a worktree already).
 fn can_use_worktree(info: &ThreadInfo) -> bool {
-    is_fresh(info) && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
+    is_fresh(info)
+        && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
 }
 
 /// The new-thread tick: start in a new git worktree, named after the
@@ -2335,55 +2764,62 @@ fn pin_effort(thread: &str) {
 fn settings_section(hl: Option<&str>) -> El {
     let defaults = host::new_thread_defaults();
     let models = all_models();
-    let model_options: Vec<(String, String)> = std::iter::once((String::new(), "Same as the current thread".to_owned()))
-        .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
-            let id = model_id(m);
-            let label = pretty_model_id(&id);
-            (id, label)
-        }))
-        .collect();
+    let model_options: Vec<(String, String)> =
+        std::iter::once((String::new(), "Same as the current thread".to_owned()))
+            .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
+                let id = model_id(m);
+                let label = models::pretty_model_id(&id);
+                (id, label)
+            }))
+            .collect();
     // Every level some model offers, in the usual order.
     const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-    let offered: Vec<&str> =
-        LEVELS.into_iter().filter(|l| models.iter().any(|m| m.effort_levels.iter().any(|e| e == l))).collect();
+    let offered: Vec<&str> = LEVELS
+        .into_iter()
+        .filter(|l| models.iter().any(|m| m.effort_levels.iter().any(|e| e == l)))
+        .collect();
     let levels = if offered.is_empty() { LEVELS.to_vec() } else { offered };
-    let effort_options: Vec<(String, String)> = std::iter::once((String::new(), "Same as the current thread".to_owned()))
-        .chain(levels.into_iter().map(|l| (l.to_owned(), effort_label(l))))
-        .collect();
+    let effort_options: Vec<(String, String)> =
+        std::iter::once((String::new(), "Same as the current thread".to_owned()))
+            .chain(levels.into_iter().map(|l| (l.to_owned(), effort_label(l))))
+            .collect();
     // Plan isn't a starting mode: it's something you switch into.
-    let mode_options: Vec<(String, String)> = std::iter::once((String::new(), "The last one you picked".to_owned()))
-        .chain(
-            MODES
-                .iter()
-                .filter(|(m, _, _)| *m != PermissionMode::Plan)
-                .map(|(_, label, _)| ((*label).to_owned(), (*label).to_owned())),
-        )
-        .collect();
+    let mode_options: Vec<(String, String)> =
+        std::iter::once((String::new(), "The last one you picked".to_owned()))
+            .chain(
+                MODES
+                    .iter()
+                    .filter(|(m, _, _)| *m != PermissionMode::Plan)
+                    .map(|(_, label, _)| ((*label).to_owned(), (*label).to_owned())),
+            )
+            .collect();
     let mode_value = defaults
         .mode
-        .and_then(|mode| MODES.iter().find(|(m, _, _)| *m == mode).map(|(_, label, _)| (*label).to_owned()))
+        .and_then(|mode| {
+            MODES.iter().find(|(m, _, _)| *m == mode).map(|(_, label, _)| (*label).to_owned())
+        })
         .unwrap_or_default();
     let group = |title: &str, act: &str, options: Vec<(String, String)>, current: &str| {
         let id = act.trim_start_matches("default-");
-        div()
-            .flex_col()
-            .gap(6.)
-            .child(settings_heading(title, hl == Some(id)))
-            .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(|(value, label)| {
-                let on = value == current;
-                div()
-                    .px(10.)
-                    .py(5.)
-                    .rounded(8.)
-                    .border_1()
-                    .text_sm()
-                    .border_color(if on { "accent" } else { "border" })
-                    .when(on, |d| d.bg("accent-soft").text_color("text"))
-                    .when(!on, |d| d.text_color("text-muted"))
-                    .hover(|d| d.bg("surface-hover").text_color("text"))
-                    .on_click(action(act, &value))
-                    .child(label)
-            })))
+        div().flex_col().gap(6.).child(settings_heading(title, hl == Some(id))).child(
+            div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
+                |(value, label)| {
+                    let on = value == current;
+                    div()
+                        .px(10.)
+                        .py(5.)
+                        .rounded(8.)
+                        .border_1()
+                        .text_sm()
+                        .border_color(if on { "accent" } else { "border" })
+                        .when(on, |d| d.bg("accent-soft").text_color("text"))
+                        .when(!on, |d| d.text_color("text-muted"))
+                        .hover(|d| d.bg("surface-hover").text_color("text"))
+                        .on_click(action(act, &value))
+                        .child(label)
+                },
+            )),
+        )
     };
     div()
         .size_full()
@@ -2421,15 +2857,55 @@ export_plugin!(Composer);
 mod tests {
     use super::*;
 
+    fn att(name: &str) -> Att {
+        Att { path: format!("/a/{name}"), media_type: "image/png".into(), name: name.into() }
+    }
+
+    fn names(atts: &[Att]) -> Vec<&str> {
+        atts.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn imports_join_the_draft_in_the_order_they_were_dropped() {
+        let mut imports = Imports::default();
+        imports.start(1);
+        imports.start(2);
+        // The second drop is back first: it waits for the first.
+        assert!(imports.finish(2, vec![att("b")]).is_empty());
+        assert_eq!(imports.pending(), 2);
+        assert_eq!(names(&imports.finish(1, vec![att("a")])), ["a", "b"]);
+        assert!(imports.is_empty());
+        // None made it: done all the same.
+        imports.start(3);
+        assert!(imports.finish(3, Vec::new()).is_empty());
+        assert!(imports.is_empty());
+        // One we don't know of: attached as it comes.
+        assert_eq!(names(&imports.finish(9, vec![att("c")])), ["c"]);
+    }
+
+    #[test]
+    fn imports_and_a_held_send_outlive_a_reload() {
+        use json::Persist as _;
+        let mut st = ThreadState::default();
+        st.imports.start(4);
+        st.imports.start(5);
+        assert!(st.imports.finish(5, vec![att("b")]).is_empty());
+        st.send_when_imported = Some(true);
+        let mut back = ThreadState::from_json(&st.to_json()).expect("a thread state");
+        assert_eq!(back.send_when_imported, Some(true));
+        assert_eq!(back.imports.pending(), 2);
+        assert_eq!(names(&back.imports.finish(4, vec![att("a")])), ["a", "b"]);
+        let composer = Composer { next_import: 6, ..Composer::default() };
+        let back = Composer::from_json(&composer.to_json()).expect("a composer");
+        assert_eq!(back.next_import, 6);
+    }
+
     #[test]
     fn mentionables_match_token_then_title_words() {
         let m = |token: &str, title: &str| Mentionable {
             token: token.into(),
             title: title.into(),
-            detail: String::new(),
-            label: String::new(),
-            icon: String::new(),
-            context: String::new(),
+            ..Default::default()
         };
         let task = m("T-ab12", "Fix the popup title");
         assert_eq!(mentionable_score("", &task), Some(0));
@@ -2454,13 +2930,26 @@ mod tests {
             insert: String::new(),
         };
         assert_eq!(popup_title(&[item("Files")]), "Files");
-        assert_eq!(popup_title(&[item("Threads"), item("Tasks"), item("Tasks"), item("Files")]), "Threads, Tasks & Files");
+        assert_eq!(
+            popup_title(&[item("Threads"), item("Tasks"), item("Tasks"), item("Files")]),
+            "Threads, Tasks & Files"
+        );
     }
 
     #[test]
     fn last_sent_leaves_out_appended_context() {
-        assert_eq!(without_thread_context("Do @task:x\n\n<mention-context mention=\"@task:x\">\nWhy\n</mention-context>"), "Do @task:x");
-        assert_eq!(without_thread_context("Hi\n\n<thread-context id=\"t\">\n</thread-context>\n\n<mention-context a>"), "Hi");
+        assert_eq!(
+            without_thread_context(
+                "Do @task:x\n\n<mention-context mention=\"@task:x\">\nWhy\n</mention-context>"
+            ),
+            "Do @task:x"
+        );
+        assert_eq!(
+            without_thread_context(
+                "Hi\n\n<thread-context id=\"t\">\n</thread-context>\n\n<mention-context a>"
+            ),
+            "Hi"
+        );
     }
 
     #[test]
@@ -2476,7 +2965,9 @@ mod tests {
         assert_eq!(d("@fix the bu", 11), Some((true, 0, 11, "fix the bu".into())));
         assert_eq!(d("@ then", 6), None);
         assert_eq!(d("@done\nthen", 10), None);
-        let skill = |t: &str, c| detect(t, c).filter(|(k, ..)| *k == CompletionKind::Skill).map(|(_, s, e, q)| (s, e, q));
+        let skill = |t: &str, c| {
+            detect(t, c).filter(|(k, ..)| *k == CompletionKind::Skill).map(|(_, s, e, q)| (s, e, q))
+        };
         assert_eq!(skill("$", 1), Some((0, 1, String::new())));
         assert_eq!(skill("use $data", 9), Some((4, 9, "data".into())));
         assert_eq!(skill("costs $5", 8), None);
@@ -2485,24 +2976,104 @@ mod tests {
     }
 
     #[test]
-    fn versions_come_from_the_description_when_the_name_has_none() {
-        let m = |name: &str, desc: &str| ModelInfo {
+    fn thread_mentions_stop_at_punctuation() {
+        let picked: HashMap<String, String> =
+            [("fix-the-build".to_owned(), "t1".to_owned()), ("other".to_owned(), "t2".to_owned())]
+                .into();
+        // Picked ones need no lookup: the slug is what's before the period.
+        let ids =
+            mentioned_threads("see @thread:fix-the-build. and (@thread:other)", &picked, "t9");
+        assert_eq!(ids, ["t1"]);
+        let ids =
+            mentioned_threads("@thread:other, @thread:fix-the-build @thread:other", &picked, "t1");
+        assert_eq!(ids, ["t2"]);
+    }
+
+    #[test]
+    fn transcripts_keep_the_newest_lines_that_fit() {
+        let lines = |n: usize| (0..n).rev().map(|i| format!("line {i}"));
+        let (kept, cut) = newest_within(lines(3), 100);
+        assert_eq!((kept, cut), (vec!["line 0".into(), "line 1".into(), "line 2".into()], false));
+        // "line N" is 6 bytes and a newline: two fit in 14.
+        let (kept, cut) = newest_within(lines(5), 14);
+        assert_eq!((kept, cut), (vec!["line 3".into(), "line 4".into()], true));
+        // The newest is kept however long it is.
+        let (kept, cut) = newest_within(["x".repeat(50)].into_iter(), 10);
+        assert_eq!((kept.len(), cut), (1, false));
+        // Nothing past the first line that doesn't fit is read.
+        let mut read = 0;
+        let counted = (0..1000).map(|i| {
+            read += 1;
+            format!("line {i}")
+        });
+        newest_within(counted, 14);
+        assert_eq!(read, 3);
+    }
+
+    #[test]
+    fn hidden_models_leave_the_picker_but_never_empty_it() {
+        let m = |name: &str| ModelInfo {
             value: name.to_lowercase(),
             display_name: name.into(),
-            description: desc.into(),
+            description: format!("{name} 5.5 · …"),
             effort_levels: Vec::new(),
         };
-        assert_eq!(model_id(&m("Opus", "Opus 5.5 · Best for everyday work")), "claude-opus-5-5");
-        assert_eq!(model_id(&m("Opus 5.5", "anything")), "claude-opus-5-5");
-        // A description about something else doesn't count.
-        assert_eq!(model_id(&m("Opus", "Sonnet 5.5 · …")), "opus");
+        let (opus, haiku) = (m("Opus"), m("Haiku"));
+        let names =
+            |list: Vec<&ModelInfo>| list.iter().map(|m| m.value.clone()).collect::<Vec<_>>();
+        let hidden = vec!["claude-haiku-5-5".to_owned()];
+        assert_eq!(names(filter_hidden(vec![&opus, &haiku], &hidden, None)), ["opus"]);
+        // A thread on a hidden model still sees it.
+        assert_eq!(
+            names(filter_hidden(vec![&opus, &haiku], &hidden, Some("claude-haiku-5-5"))),
+            ["opus", "haiku"]
+        );
+        // All hidden: all shown, rather than an empty picker.
+        let all = vec!["claude-opus-5-5".to_owned(), "claude-haiku-5-5".to_owned()];
+        assert_eq!(names(filter_hidden(vec![&opus, &haiku], &all, None)), ["opus", "haiku"]);
+    }
+
+    #[test]
+    fn only_a_known_providers_new_models_are_news() {
+        let found = |pairs: &[(&str, &[&str])]| -> Known {
+            pairs
+                .iter()
+                .map(|(p, ids)| ((*p).to_owned(), ids.iter().map(|i| (*i).to_owned()).collect()))
+                .collect()
+        };
+        let mut known = Known::new();
+        let none: Vec<(String, String)> = Vec::new();
+        // First sight of each provider: noted (so saved), no news.
+        assert_eq!(
+            new_models(&mut known, found(&[("hal.claude", &["claude-opus-5-5"])])),
+            (true, none.clone())
+        );
+        assert_eq!(
+            new_models(&mut known, found(&[("hal.codex", &["hal.codex:a", "hal.codex:b"])])),
+            (true, none.clone())
+        );
+        // Then a new version is news, once.
+        let next = found(&[
+            ("hal.claude", &["claude-opus-5-5", "claude-opus-5-6"]),
+            ("hal.codex", &["hal.codex:a"]),
+        ]);
+        let news = vec![("hal.claude".to_owned(), "claude-opus-5-6".to_owned())];
+        assert_eq!(new_models(&mut known, next.clone()), (true, news));
+        assert_eq!(new_models(&mut known, next), (false, none.clone()));
+        // One that went away and came back isn't.
+        assert_eq!(
+            new_models(&mut known, found(&[("hal.codex", &["hal.codex:b"])])),
+            (false, none)
+        );
     }
 
     #[test]
     fn recalled_messages_drop_thread_context() {
         assert_eq!(without_thread_context("fix it"), "fix it");
         assert_eq!(
-            without_thread_context("see @thread:x\n\n<thread-context id=\"1\">\nUser: hi\n</thread-context>"),
+            without_thread_context(
+                "see @thread:x\n\n<thread-context id=\"1\">\nUser: hi\n</thread-context>"
+            ),
             "see @thread:x"
         );
     }
@@ -2519,22 +3090,246 @@ mod tests {
 thread_local! {
     /// The provider plugins' ids (not Claude Code's), as of the last
     /// [`all_models`]: their models' values are `<id>:<model>`.
-    static PROVIDERS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PROVIDERS: std::cell::RefCell<models::Providers> = std::cell::RefCell::new(models::Providers::default());
+    /// [`KNOWN_MODELS_KEY`], read on first use.
+    static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Every provider's models (see `host::models`), noting who provides what.
+/// Models seen for the first time are announced.
 fn all_models() -> Vec<ModelInfo> {
-    let providers = host::providers().into_iter().filter(|p| p.id != CLAUDE).map(|p| (p.id, p.name)).collect();
-    PROVIDERS.with(|p| *p.borrow_mut() = providers);
-    host::models()
+    PROVIDERS.with(|p| *p.borrow_mut() = models::Providers::load());
+    let models = host::models();
+    announce_new_models(&models);
+    models
 }
 
-const CLAUDE: &str = "hal.claude";
+/// The models seen so far: provider → exact ids.
+type Known = BTreeMap<String, BTreeSet<String>>;
+
+/// Tell the user about models they haven't seen, with a notification that
+/// stays until dismissed. A provider seen for the first time (a fresh
+/// install, Codex just turned on) brings no news: its models are noted.
+fn announce_new_models(models: &[ModelInfo]) {
+    let mut found: Known = BTreeMap::new();
+    for m in latest_models(models, None) {
+        found.entry(provider_of(&m.value)).or_default().insert(model_id(m));
+    }
+    let new = KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        let known = known.get_or_insert_with(load_known);
+        let (added, news) = new_models(known, found);
+        if added {
+            save_known(known);
+        }
+        news
+    });
+    for (provider, id) in new {
+        if let Some(m) = models.iter().find(|m| model_id(m) == id) {
+            notify_new_model(&provider, m, &id);
+        }
+    }
+}
+
+/// Add `found` to `known`. Returns whether that added anything, and the
+/// (provider, id) of the models that are news: new ones of a provider
+/// already known.
+fn new_models(known: &mut Known, found: Known) -> (bool, Vec<(String, String)>) {
+    let mut added = false;
+    let mut news = Vec::new();
+    for (provider, ids) in found {
+        let first = !known.contains_key(&provider);
+        let seen = known.entry(provider.clone()).or_default();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                added = true;
+                if !first {
+                    news.push((provider.clone(), id));
+                }
+            }
+        }
+    }
+    (added, news)
+}
+
+fn load_known() -> Known {
+    let saved = host::kv_get(KNOWN_MODELS_KEY).and_then(|s| json::Value::parse(&s));
+    let Some(providers) = saved.as_ref().and_then(json::Value::as_object) else {
+        return BTreeMap::new();
+    };
+    providers
+        .iter()
+        .map(|(provider, ids)| {
+            let ids = ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (provider.clone(), ids)
+        })
+        .collect()
+}
+
+fn save_known(known: &Known) {
+    let ids = |ids: &BTreeSet<String>| {
+        json::Value::Array(ids.iter().cloned().map(json::Value::String).collect())
+    };
+    let saved = json::Value::Object(known.iter().map(|(p, i)| (p.clone(), ids(i))).collect());
+    host::kv_set(KNOWN_MODELS_KEY, Some(&saved.to_string()));
+}
+
+fn notify_new_model(provider: &str, m: &ModelInfo, id: &str) {
+    let tab = if provider == CLAUDE {
+        "Claude".to_owned()
+    } else {
+        PROVIDERS
+            .with(|p| p.borrow().name(provider).map(str::to_owned))
+            .unwrap_or_else(|| provider.to_owned())
+    };
+    let about = m.description.trim();
+    let about = if about.is_empty() { String::new() } else { format!("{about}\n") };
+    let spec = NotificationSpec {
+        key: format!("{NEW_MODEL}{id}"),
+        kind: "models.new".into(),
+        title: format!("New model: {}", m.display_name),
+        body: Some(format!(
+            "{about}It's in the model picker. Click to see the models in Settings › Providers › {tab}."
+        )),
+        sticky: true,
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't announce {id}: {err}"));
+    }
+}
+
+/// Whose a model is: a provider plugin's id, else Claude Code's.
+fn provider_of(value: &str) -> String {
+    plugin_provider(value).map_or_else(|| CLAUDE.to_owned(), |(id, _)| id)
+}
+
+/// The Settings section with a provider's models: Claude's in
+/// `hal.settings`, a provider plugin's its own `settings` panel.
+fn settings_section_of(provider: &str) -> String {
+    if provider == CLAUDE {
+        "hal.settings/claude".to_owned()
+    } else {
+        format!("{provider}/settings")
+    }
+}
+
+const CLAUDE: &str = models::CLAUDE;
 
 /// The provider plugin a model value is qualified with, if any.
 fn plugin_provider(value: &str) -> Option<(String, String)> {
-    let (id, _) = value.split_once(':')?;
-    PROVIDERS.with(|p| p.borrow().iter().find(|(p, _)| p == id).cloned())
+    PROVIDERS
+        .with(|p| p.borrow().plugin_of(value).map(|(id, name)| (id.to_owned(), name.to_owned())))
+}
+
+/// The values of the models the user left out of the picker.
+fn hidden_models() -> Vec<String> {
+    let Some(saved) = host::kv_get(HIDDEN_MODELS_KEY) else { return Vec::new() };
+    json::Value::parse(&saved)
+        .as_ref()
+        .and_then(json::Value::as_array)
+        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+fn set_hidden_models(hidden: &[String]) {
+    let values = hidden.iter().map(|v| json::Value::String(v.clone())).collect();
+    let saved = (!hidden.is_empty()).then(|| json::Value::Array(values).to_string());
+    host::kv_set(HIDDEN_MODELS_KEY, saved.as_deref());
+}
+
+/// The models the picker lists: all but the hidden ones, keeping the
+/// thread's own model (`current`). If that leaves none, all of them, so a
+/// thread always has something to pick.
+fn shown_models<'a>(models: Vec<&'a ModelInfo>, current: Option<&str>) -> Vec<&'a ModelInfo> {
+    filter_hidden(models, &hidden_models(), current)
+}
+
+fn filter_hidden<'a>(
+    models: Vec<&'a ModelInfo>,
+    hidden: &[String],
+    current: Option<&str>,
+) -> Vec<&'a ModelInfo> {
+    let shown: Vec<&ModelInfo> = models
+        .iter()
+        .copied()
+        .filter(|m| {
+            let id = model_id(m);
+            !hidden.contains(&id) || current == Some(id.as_str())
+        })
+        .collect();
+    if shown.is_empty() { models } else { shown }
+}
+
+/// Settings › Providers › `provider`: its models, each ticked if the picker
+/// lists it. The last one ticked can't be unticked.
+fn models_section(provider: &str, highlighted: bool) -> El {
+    let models = all_models();
+    let theirs = |m: &&ModelInfo| provider_of(&m.value) == provider;
+    let mine: Vec<&ModelInfo> = latest_models(&models, None).into_iter().filter(theirs).collect();
+    if mine.is_empty() {
+        return div();
+    }
+    let hidden = hidden_models();
+    let shown = mine.iter().filter(|m| !hidden.contains(&model_id(m))).count();
+    let rows = mine.iter().map(|m| {
+        let id = model_id(m);
+        let on = !hidden.contains(&id);
+        let locked = on && shown == 1;
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(10.)
+            .py(6.)
+            .rounded(8.)
+            .when(!locked, |d| {
+                d.hover(|s| s.bg("surface-hover"))
+                    .on_click(action(if on { "hide-model" } else { "show-model" }, &id))
+            })
+            .when(locked, |d| d.opacity(0.6))
+            .child(
+                div()
+                    .size(16.)
+                    .flex_none()
+                    .rounded(4.)
+                    .border_1()
+                    .border_color(if on { "accent" } else { "border-strong" })
+                    .when(on, |d| d.bg("accent-soft"))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon("check").size(12.).text_color("accent").when(!on, |d| d.opacity(0.)),
+                    ),
+            )
+            .child(text(m.display_name.clone()).text_sm().flex_none())
+            .child(
+                text(m.description.clone())
+                    .text_xs()
+                    .text_color("text-faint")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+    });
+    div()
+        .flex_col()
+        .gap(6.)
+        .child(settings_heading("Models in the picker", highlighted))
+        .child(
+            text(
+                "Untick a model to leave it out of the model picker and Alt-P. A new model shows up by \
+                 itself, with a notification. A thread already on a model you untick keeps it.",
+            )
+            .text_xs()
+            .text_color("text-muted"),
+        )
+        .child(div().flex_col().gap(2.).children(rows))
 }
 
 /// The models a thread can switch to: once it has started, only its own
@@ -2551,70 +3346,19 @@ fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
         .collect()
 }
 
-/// The model a thread runs, always by its exact id and versioned name. A
-/// thread with no model selected runs the CLI default, shown as the model it
-/// resolved to. Returns the exact id (if known) and the display name.
-fn model_name(info: &ThreadInfo, models: &[ModelInfo]) -> (Option<String>, String) {
-    let selected = info.model.as_deref().or(info.resolved_model.as_deref()).filter(|m| !m.is_empty());
-    let Some(selected) = selected else {
-        // Before the session reports its model: the catalog's description of
-        // the default starts with the model it stands for ("Opus 5.5 · …").
-        let name = models
-            .iter()
-            .find(|m| m.value == "default")
-            .and_then(|m| {
-                // "Opus 5.5 · …" or "Use the default model (currently Opus 5.5) · …".
-                let d = &m.description;
-                match d.split_once("currently ") {
-                    Some((_, rest)) => rest.split([')', '·']).next(),
-                    None => d.split(" · ").next(),
-                }
-            })
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or("Claude");
-        return (None, name.to_owned());
-    };
-    let bare = selected.split('[').next().unwrap_or(selected);
-    match models.iter().find(|m| m.value != "default" && (m.value == selected || model_id(m) == bare)) {
-        Some(m) => (Some(model_id(m)), m.display_name.clone()),
-        None => (Some(bare.to_owned()), pretty_model_id(bare)),
-    }
+/// The model a thread runs (see [`models::model_name`]).
+fn model_name(info: &ThreadInfo, list: &[ModelInfo]) -> (Option<String>, String) {
+    PROVIDERS.with(|p| models::model_name(info, list, &p.borrow()))
 }
 
-/// A catalog entry's exact model id: its value when that's already an id,
-/// else derived from its versioned name ("Opus 5.5" → "claude-opus-5-5").
+/// A catalog entry's exact model id (see [`models::model_id`]).
 fn model_id(m: &ModelInfo) -> String {
-    if m.value.starts_with("claude-") || plugin_provider(&m.value).is_some() {
-        return m.value.clone();
-    }
-    match family_version(m) {
-        Some((family, version)) => {
-            let version: Vec<String> = version.iter().map(u32::to_string).collect();
-            format!("claude-{}-{}", family.to_lowercase(), version.join("-"))
-        }
-        None => m.value.clone(),
-    }
+    PROVIDERS.with(|p| models::model_id(m, &p.borrow()))
 }
 
-/// "Opus 5.5" → ("Opus", [5, 5]). The CLI's catalog may name a model by its
-/// family alone ("Opus"), with the version only at the start of the
-/// description ("Opus 5.5 · Best for…"): then that's used.
+/// "Opus 5.5" → ("Opus", [5, 5]) (see [`models::family_version`]).
 fn family_version(m: &ModelInfo) -> Option<(&str, Vec<u32>)> {
-    // Families and versions are how Claude's models are named.
-    if plugin_provider(&m.value).is_some() {
-        return None;
-    }
-    fn parse(name: &str) -> Option<(&str, Vec<u32>)> {
-        let (family, version) = name.trim().split_once(' ')?;
-        let version: Option<Vec<u32>> = version.trim().split('.').map(|n| n.parse().ok()).collect();
-        Some((family, version?))
-    }
-    parse(&m.display_name).or_else(|| {
-        let (family, version) = parse(m.description.split(" · ").next()?)?;
-        // Only the same family: a description could start with anything.
-        family.eq_ignore_ascii_case(m.display_name.trim()).then_some((family, version))
-    })
+    PROVIDERS.with(|p| models::family_version(m, &p.borrow()))
 }
 
 /// The newest model of each family, in catalog order, plus `current` if it's
@@ -2641,22 +3385,4 @@ fn latest_models<'a>(models: &'a [ModelInfo], current: Option<&str>) -> Vec<&'a 
         }
     }
     out
-}
-
-/// "claude-opus-5-5" → "Opus 5.5" (date suffixes dropped).
-fn pretty_model_id(id: &str) -> String {
-    let id = id.split('[').next().unwrap_or(id);
-    let parts: Vec<&str> = id.trim_start_matches("claude-").split('-').filter(|p| p.len() < 8).collect();
-    let (words, nums): (Vec<&str>, Vec<&str>) = parts.iter().partition(|p| !p.chars().all(|c| c.is_ascii_digit()));
-    let mut name: Vec<String> = words
-        .iter()
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        })
-        .collect();
-    if !nums.is_empty() {
-        name.push(nums.join("."));
-    }
-    if name.is_empty() { id.to_owned() } else { name.join(" ") }
 }

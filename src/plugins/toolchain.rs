@@ -152,7 +152,7 @@ pub fn detect() -> State {
                     version,
                 });
             }
-            Err(err) => eprintln!("[toolchain] private toolchain unusable: {err}"),
+            Err(err) => log!("[toolchain] private toolchain unusable: {err}"),
         }
     }
     // Testing hook: behave as if the user had no Rust of their own.
@@ -161,12 +161,9 @@ pub fn detect() -> State {
     }
     match find_on_path("cargo") {
         Some(cargo) => match check(&cargo, &[]) {
-            Ok(version) => State::Ready(Toolchain {
-                cargo,
-                env: Vec::new(),
-                managed: false,
-                version,
-            }),
+            Ok(version) => {
+                State::Ready(Toolchain { cargo, env: Vec::new(), managed: false, version })
+            }
             Err(reason) => State::Missing(reason),
         },
         None => State::Missing("No Rust toolchain found".into()),
@@ -176,11 +173,7 @@ pub fn detect() -> State {
 pub fn init(cx: &mut App) {
     let state = detect();
     if let State::Ready(t) = &state {
-        eprintln!(
-            "[toolchain] Rust {} ({})",
-            t.version,
-            if t.managed { "private" } else { "yours" }
-        );
+        log!("[toolchain] Rust {} ({})", t.version, if t.managed { "private" } else { "yours" });
     }
     cx.set_global(ToolchainStatus(state));
 }
@@ -219,14 +212,15 @@ pub fn install(cx: &mut App) {
                     Err(err) => finished = Some(Err(err)),
                 }
             }
-            let done = cx.update(|cx| {
-                if let Some(line) = last {
-                    set(State::Installing(line), cx);
-                }
-                match finished {
-                    None => false,
-                    Some(Ok(())) => {
-                        let state = detect();
+            if let Some(line) = last {
+                cx.update(|cx| set(State::Installing(line), cx));
+            }
+            match finished {
+                None => {}
+                Some(Ok(())) => {
+                    // It runs the new rustc: not on the main thread.
+                    let state = cx.background_spawn(async { detect() }).await;
+                    cx.update(|cx| {
                         let ready = matches!(state, State::Ready(_));
                         set(state, cx);
                         if ready {
@@ -235,16 +229,13 @@ pub fn install(cx: &mut App) {
                             super::manager::reload_all(cx);
                             super::manager::recheck_updates(cx);
                         }
-                        true
-                    }
-                    Some(Err(err)) => {
-                        set(State::Failed(err), cx);
-                        true
-                    }
+                    });
+                    break;
                 }
-            });
-            if done {
-                break;
+                Some(Err(err)) => {
+                    cx.update(|cx| set(State::Failed(err), cx));
+                    break;
+                }
             }
         }
     })
@@ -327,13 +318,16 @@ pub fn uninstall(cx: &mut App) {
     let dir = managed_dir();
     set(State::Installing("Removing the private toolchain…".into()), cx);
     cx.spawn(async move |cx| {
-        let removed = cx
-            .background_spawn(async move { std::fs::remove_dir_all(dir) })
+        // Finding the Rust that's left runs it: also off the main thread.
+        let state = cx
+            .background_spawn(async move {
+                match std::fs::remove_dir_all(dir) {
+                    Ok(()) => detect(),
+                    Err(err) => State::Failed(format!("Couldn't remove it: {err}")),
+                }
+            })
             .await;
-        cx.update(|cx| match removed {
-            Ok(()) => set(detect(), cx),
-            Err(err) => set(State::Failed(format!("Couldn't remove it: {err}")), cx),
-        });
+        cx.update(|cx| set(state, cx));
     })
     .detach();
 }

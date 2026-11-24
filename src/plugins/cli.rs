@@ -78,27 +78,18 @@ pub(super) struct Reply {
 }
 
 pub(super) fn ok(output: impl Into<String>) -> Reply {
-    Reply {
-        ok: true,
-        output: output.into(),
-    }
+    Reply { ok: true, output: output.into() }
 }
 
 pub(super) fn fail(output: impl Into<String>) -> Reply {
-    Reply {
-        ok: false,
-        output: output.into(),
-    }
+    Reply { ok: false, output: output.into() }
 }
 
 /// Start listening, unless another instance of the app already is.
 pub fn start(cx: &mut App) {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
-        eprintln!(
-            "[hal] another Halicarnassus is answering on {}",
-            path.display()
-        );
+        log!("[hal] another Halicarnassus is answering on {}", path.display());
         return;
     }
     let _ = std::fs::remove_file(&path);
@@ -108,7 +99,7 @@ pub fn start(cx: &mut App) {
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("[hal] couldn't listen on {}: {err}", path.display());
+            log!("[hal] couldn't listen on {}: {err}", path.display());
             return;
         }
     };
@@ -128,12 +119,17 @@ pub fn start(cx: &mut App) {
                 // The permission hook has asked already; this holds if it didn't run.
                 let refused = request
                     .tool
-                    .then(|| cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx)))
+                    .then(|| {
+                        cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx))
+                    })
                     .flatten()
                     .filter(|decision| matches!(decision, Decision::Deny(_)));
                 let reply = match refused {
                     Some(decision) => fail(decision.reason()),
-                    None => run(&request.args, &request.cwd, request.thread, &request.progress, cx).await,
+                    None => {
+                        run(&request.args, &request.cwd, request.thread, &request.progress, cx)
+                            .await
+                    }
                 };
                 let _ = request.reply.send(reply);
             })
@@ -155,11 +151,7 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
         Ok(value) => {
             let args = value["args"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
             let thread = value["thread"].as_str().map(str::to_owned);
@@ -231,7 +223,9 @@ fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<D
 const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
-  hal whoami                        this instance: version, build, app path, data dir
+  hal whoami                        this instance: version, build, app path, data dir, and whether
+                                    its host is behind its source (host changes need a rebuild and
+                                    restart; plugin changes only `hal build`)
   hal restart                       restart in place on the current binary (e.g. a new build),
                                     keeping conversations, turns in progress and terminals running
   hal thread …                      start Claude threads, message them, read them (`hal thread`)
@@ -240,7 +234,7 @@ hal: drive the running Halicarnassus app.
   hal panels                        layouts, panels, and the kinds of reference plugins show
   hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder
   hal customize <id>                the folder to edit for a plugin (copies a built-in if needed)
-  hal build <id>                    build now and wait; prints compiler errors, fails if it fails
+  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails
   hal layout <layout>               switch layout
   hal open <ref> [--beside|--replace|--tab]  show thread:<id>, file:<path>, panel:<plugin>/<panel>,
                                     a web page (https://…)… (the layout picks the pane: the one
@@ -276,9 +270,18 @@ hal: drive the running Halicarnassus app.
                                     keys `hal modifiers` holds are held for it too
   hal mouse drag <x1> <y1> <x2> <y2>  press, move there with the button held, release
   hal mouse down|up|move <x> <y>    one pointer event (move --pressed: with the button held)
+  hal mouse scroll <x> <y> <dy>     scroll what's at x,y by dy points (positive: up, toward the start)
   hal merge <id>                    merge a pending update to a customized built-in, in a new Claude thread
   hal reset <id>                    drop your copy of a built-in (moved to a backup folder)
   hal processes [id]                processes plugins have started (all, or one plugin's)
+  hal log [id] [-n <lines>]         the app's log: what it said about builds, loads, crashes and
+                                    errors (last 100 lines). With a plugin id: what that plugin
+                                    printed (stdout, stderr, host::log), and the app's lines about
+                                    it marked `app:`. Kept in memory while the app runs
+  hal log [id] --follow             keep printing new lines as they come, until stopped (a
+                                    terminal only: in the hal tool, run `hal log` again)
+  hal log --disk [minutes|off]      also write every log to a file for that long (default 30, at
+                                    most 480), once the user allows it in the window; off: stop
   hal notify <title…> [--body <text>] [--level info|success|warning|error] [--open <ref>]
              [--key <key>] [--kind <kind>] [--sticky]
                                     tell the user something: a toast in the window's corner. A
@@ -326,6 +329,8 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "mouse" => &["--fast", "--cmd", "--right", "--pressed"],
         "browser" => &["--page"],
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
+        // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
+        "log" => &["--follow", "--lines", "--disk", "--after", "--cursor"],
         _ => &[],
     }
 }
@@ -351,7 +356,13 @@ fn check_options(command: &str, args: &[String]) -> Option<Reply> {
     None
 }
 
-async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Progress, cx: &mut AsyncApp) -> Reply {
+async fn run(
+    args: &[String],
+    cwd: &Path,
+    thread: Option<String>,
+    progress: &Progress,
+    cx: &mut AsyncApp,
+) -> Reply {
     if let Some((command, rest)) = args.split_first()
         && let Some(reply) = check_options(command, rest)
     {
@@ -365,7 +376,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
     let rest = |i: usize| args.get(i..).map(|a| a.join(" ")).unwrap_or_default();
     match (arg(0), arg(1)) {
         (None | Some("help" | "-h" | "--help"), _) => ok(HELP),
-        (Some("whoami"), _) => ok(crate::instance::describe()),
+        (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
@@ -409,8 +420,8 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
         }
         (Some("customize"), Some(id)) => cx.update(|cx| match manager::source_for_editing(id, cx) {
             Ok((plugin_id, _, dir)) => ok(format!(
-                "Edit {plugin_id} in {}\nSaved changes rebuild and hot-reload; run `hal build {plugin_id}` \
-                 to see errors.",
+                "Edit {plugin_id} in {}\nSaving doesn't change the running app: run `hal build {plugin_id}` \
+                 when a round of edits is done to load it (or see the compiler errors).",
                 dir.display()
             )),
             Err(err) => fail(err),
@@ -447,7 +458,12 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
                 .iter()
                 .map(|c| {
                     let keys = c.keys.as_deref().map(|k| format!("  [{k}]")).unwrap_or_default();
-                    format!("{}  {}{keys}", c.id, c.title)
+                    let on = match c.on {
+                        Some(true) => "  (on)",
+                        Some(false) => "  (off)",
+                        None => "",
+                    };
+                    format!("{}  {}{on}{keys}", c.id, c.title)
                 })
                 .collect::<Vec<_>>()
                 .join("\n"))
@@ -455,7 +471,8 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
         // Like `click` and `keys`, it returns once the UI has caught up, so
         // keys typed next land where the command put the focus.
         (Some("run"), Some(command)) => {
-            let reply = cx.update(|cx| {
+            // As if picked in ⌘K: input, so it counts as `hal`'s (see `drive`).
+            let reply = super::drive::input(cx, |cx| {
                 let known = cx
                     .global::<PluginRegistry>()
                     .commands_with(cx.global::<UiConfig>())
@@ -477,33 +494,39 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             cx.update(|cx| ok(super::drive::describe(plugin.as_deref(), with_text, cx)))
         }
         (Some("click"), Some(action)) => {
-            let reply = cx.update(|cx| super::drive::click(action, arg(2), cx));
+            let reply = super::drive::input(cx, |cx| super::drive::click(action, arg(2), cx));
             settled(reply, cx).await
         }
         (Some("keys"), Some(_)) => {
             let spec = rest(1);
-            let reply = cx.update(|cx| super::drive::keys(&spec, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::keys(&spec, cx));
             settled(reply, cx).await
         }
         (Some("modifiers"), _) => {
             let spec = rest(1);
-            let reply = cx.update(|cx| super::drive::modifiers(&spec, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::modifiers(&spec, cx));
             settled(reply, cx).await
         }
         (Some("input"), Some(plugin)) if arg(2).is_some() => {
             let (id, text) = (arg(2).unwrap_or_default().to_owned(), rest(3));
-            let reply = cx.update(|cx| super::drive::set_input(plugin, &id, &text, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::set_input(plugin, &id, &text, cx));
             settled(reply, cx).await
         }
         (Some("focus"), Some(plugin)) if arg(2).is_some() => {
             let id = arg(2).unwrap_or_default().to_owned();
-            let reply = cx.update(|cx| super::drive::focus(plugin, &id, cx));
+            let reply = super::drive::input(cx, |cx| super::drive::focus(plugin, &id, cx));
             settled(reply, cx).await
         }
         (Some("mouse"), Some(kind)) => {
             let num = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
-            let usage = "Usage: hal mouse click|down|up|move <x> <y>, or hal mouse drag <x1> <y1> <x2> <y2>";
+            let usage = "Usage: hal mouse click|down|up|move <x> <y>, hal mouse drag <x1> <y1> <x2> <y2>, \
+                         or hal mouse scroll <x> <y> <dy>";
             let (Some(x), Some(y)) = (num(2), num(3)) else { return fail(usage) };
+            if kind == "scroll" {
+                let Some(dy) = num(4) else { return fail(usage) };
+                let reply = super::drive::input(cx, |cx| super::drive::scroll(x, y, dy, cx));
+                return settled(reply, cx).await;
+            }
             // Real input arrives over several frames: let each step render, as
             // the app would between a press and a release.
             let mut steps: Vec<(&str, f32, f32, bool)> = Vec::new();
@@ -530,16 +553,25 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             // --right: the right button (click only).
             let right = args.iter().any(|a| a == "--right");
             let mut done = Vec::new();
+            // Every step is sent even after one fails (a terminal refusing
+            // the press): a press without its release leaves the window,
+            // and what it pressed on, waiting for one.
+            let mut failed = None;
             for (ix, (step, x, y, pressed)) in steps.into_iter().enumerate() {
-                match cx.update(|cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
+                match super::drive::input(cx, |cx| super::drive::mouse(step, x, y, pressed, cmd, right, cx)) {
                     Ok(line) => done.push(line),
-                    Err(err) => return fail(err),
+                    Err(err) => {
+                        failed.get_or_insert(err);
+                    }
                 }
                 if !(fast && ix == 0) {
                     settled(Ok(String::new()), cx).await;
                 }
             }
-            ok(format!("Sent: {}", done.join(", ")))
+            match failed {
+                Some(err) => fail(err),
+                None => ok(format!("Sent: {}", done.join(", "))),
+            }
         }
         (Some("screenshot"), Some(path)) => {
             let path = cwd.join(path);
@@ -557,6 +589,7 @@ async fn run(args: &[String], cwd: &Path, thread: Option<String>, progress: &Pro
             Err(err) => fail(err),
         }),
         (Some("processes"), plugin) => ok(processes(plugin)),
+        (Some("log"), _) => super::cli_log::run(&args[1..], &usage(HELP, "hal log").unwrap_or_default(), cx).await,
         (Some("notify"), _) => match notify_spec(&args[1..]) {
             Ok(spec) => cx.update(|cx| match super::notifications::notify_from_hal(spec, cx) {
                 Ok(id) => ok(format!("Sent notification {id}.")),
@@ -652,8 +685,9 @@ fn notify_spec(args: &[String]) -> Result<t::NotificationSpec, String> {
             "--body" => spec.body = Some(value()?),
             "--level" => {
                 let level = value()?;
-                spec.level = super::notifications::parse_level(&level)
-                    .ok_or_else(|| format!("No level “{level}”: info, success, warning or error."))?;
+                spec.level = super::notifications::parse_level(&level).ok_or_else(|| {
+                    format!("No level “{level}”: info, success, warning or error.")
+                })?;
             }
             "--open" => spec.open = Some(value()?),
             "--key" => spec.key = value()?,
@@ -685,7 +719,10 @@ fn notifications(args: &[String], cx: &mut App) -> Reply {
                 n::activate(id, arg(2).map(str::to_owned), cx);
                 ok(format!("Clicked notification {id}."))
             }
-            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+            _ => fail(format!(
+                "There's no notification {}. `hal notifications` lists them.",
+                arg(1).unwrap_or_default()
+            )),
         },
         (Some("dismiss"), Some("all")) => {
             let ids: Vec<u64> = cx
@@ -702,7 +739,10 @@ fn notifications(args: &[String], cx: &mut App) -> Reply {
                 n::dismiss(id, cx);
                 ok(format!("Dismissed notification {id}."))
             }
-            _ => fail(format!("There's no notification {}. `hal notifications` lists them.", arg(1).unwrap_or_default())),
+            _ => fail(format!(
+                "There's no notification {}. `hal notifications` lists them.",
+                arg(1).unwrap_or_default()
+            )),
         },
         (Some("withdraw"), Some(key)) => {
             n::withdraw(n::HAL, key, cx);
@@ -809,7 +849,11 @@ pub(super) fn open(opts: &OpenArgs, cx: &mut App) -> Result<String, String> {
     let reference = &opts.reference;
     let panel = registry::resolve_reference(reference, cx)?;
     if registry::window_of(&panel, cx).is_some() {
-        registry::apply_effects("hal", vec![Effect::Open(reference.clone(), t::Placement::Auto)], cx);
+        registry::apply_effects(
+            "hal",
+            vec![Effect::Open(reference.clone(), t::Placement::Auto)],
+            cx,
+        );
         return Ok(format!("Opened {reference} (a window)."));
     }
     if opts.targeted() {
@@ -851,12 +895,30 @@ fn views(cx: &mut App) -> String {
     let Some(screen) = cx.try_global::<super::screen::Screen>() else {
         return "Nothing has been drawn yet.".into();
     };
-    fn walk(views: &[super::screen::ViewRecord], parent: Option<u64>, depth: usize, focused: Option<u64>, out: &mut Vec<String>) {
+    fn walk(
+        views: &[super::screen::ViewRecord],
+        parent: Option<u64>,
+        depth: usize,
+        focused: Option<u64>,
+        out: &mut Vec<String>,
+    ) {
         for v in views.iter().filter(|v| v.parent == parent) {
             let mark = if focused == Some(v.id) { "*" } else { " " };
-            let shows = if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
-            let props = if v.props.is_empty() || v.props == "{}" { String::new() } else { format!("  {}", v.props) };
-            out.push(format!("{mark}{}{} {}/{}  [{}]{shows}{props}", "  ".repeat(depth), v.id, v.plugin, v.surface, v.slot));
+            let shows =
+                if v.reference.is_empty() { String::new() } else { format!("  {}", v.reference) };
+            let props = if v.props.is_empty() || v.props == "{}" {
+                String::new()
+            } else {
+                format!("  {}", v.props)
+            };
+            out.push(format!(
+                "{mark}{}{} {}/{}  [{}]{shows}{props}",
+                "  ".repeat(depth),
+                v.id,
+                v.plugin,
+                v.surface,
+                v.slot
+            ));
             walk(views, Some(v.id), depth + 1, focused, out);
         }
     }
@@ -864,6 +926,16 @@ fn views(cx: &mut App) -> String {
     walk(&screen.views, None, 0, screen.focused, &mut out);
     if out.is_empty() {
         out.push("No views on screen.".into());
+    }
+    if let Some(super::screen::WorkspaceContext { project, thread }) =
+        super::screen::current_workspace(cx)
+    {
+        let none = || "none".to_owned();
+        out.push(format!(
+            "\nThis workspace is about: project {}, thread {}",
+            project.unwrap_or_else(none),
+            thread.unwrap_or_else(none)
+        ));
     }
     match registry::call_layout("workspaces", &[], cx) {
         Ok(workspaces) => out.push(format!("\n{workspaces}")),
@@ -921,6 +993,8 @@ fn state_name(p: &t::PluginStatus) -> &'static str {
         t::PluginState::Loaded if p.error.is_some() => "running, last build failed",
         t::PluginState::Loaded => "running",
         t::PluginState::Building => "building",
+        // Never loaded, and nothing went wrong: new, waiting to be published.
+        t::PluginState::Failed if p.error.is_none() && p.build.is_none() => "not loaded yet",
         t::PluginState::Failed => "failed",
         t::PluginState::Disabled => "off",
     }
@@ -928,6 +1002,14 @@ fn state_name(p: &t::PluginStatus) -> &'static str {
 
 fn status(id: Option<&str>, cx: &mut App) -> Reply {
     let statuses = cx.global::<PluginRegistry>().statuses(cx);
+    let sources = cx.global::<PluginRegistry>().sources(cx.global::<super::config::UiConfig>());
+    let source = |p: &t::PluginStatus| sources.iter().find(|s| s.id == p.id);
+    let unpublished = |p: &t::PluginStatus| {
+        source(p).filter(|s| s.unpublished).map(|_| {
+            format!("unpublished changes: saving doesn't load them; `hal build {}` does", p.id)
+        })
+    };
+    let live = |p: &t::PluginStatus| source(p).is_some_and(|s| s.live_reload);
     let kind = |p: &t::PluginStatus| {
         if p.customized {
             "built-in, customized"
@@ -947,6 +1029,12 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
             let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
             if let Some(dir) = &p.source_dir {
                 line.push_str(&format!("\n    source: {dir}"));
+                if live(p) {
+                    line.push_str(" (live reload: saving loads it)");
+                }
+            }
+            if let Some(note) = unpublished(p) {
+                line.push_str(&format!("\n    {note}"));
             }
             if let Some(build) = &p.build {
                 line.push_str(&format!("\n    build: {}", build_line(build, now)));
@@ -958,10 +1046,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
             }
             if let Some(err) = &p.error {
-                line.push_str(&format!(
-                    "\n    error: {}",
-                    err.lines().next().unwrap_or_default()
-                ));
+                line.push_str(&format!("\n    error: {}", err.lines().next().unwrap_or_default()));
             }
             if p.update.is_some() {
                 line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with Claude)");
@@ -981,13 +1066,8 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         .filter(|s| s.id.starts_with(&format!("{id}/")))
         .map(|s| format!("{}{}", s.id, if s.is_layout { " (layout)" } else { "" }))
         .collect();
-    let mut out = format!(
-        "{}  {}\n  kind: {}\n  state: {}\n",
-        p.id,
-        p.name,
-        kind(p),
-        state_name(p)
-    );
+    let mut out =
+        format!("{}  {}\n  kind: {}\n  state: {}\n", p.id, p.name, kind(p), state_name(p));
     if !p.description.is_empty() {
         out.push_str(&format!("  description: {}\n", p.description));
     }
@@ -996,6 +1076,12 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     }
     if let Some(dir) = &p.source_dir {
         out.push_str(&format!("  source: {dir}\n"));
+        if live(p) {
+            out.push_str("  live reload: on (saving its source rebuilds and loads it)\n");
+        }
+    }
+    if let Some(note) = unpublished(p) {
+        out.push_str(&format!("  {note}\n"));
     }
     if let Some(build) = &p.build {
         out.push_str(&build_details(build, now));
@@ -1020,7 +1106,10 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
                 Some(true) => format!("{c} (allowed)"),
                 Some(false) => format!("{c} (declined; `hal grant {id} {c}`)"),
-                None if grantee.as_ref().is_some_and(|g| crate::processes::grants::is_pending(g, c, cx)) => {
+                None if grantee
+                    .as_ref()
+                    .is_some_and(|g| crate::processes::grants::is_pending(g, c, cx)) =>
+                {
                     format!("{c} (waiting for the user to answer)")
                 }
                 None => format!("{c} (not asked yet)"),
@@ -1031,10 +1120,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     if let Some(update) = &p.update {
         out.push_str("  update pending: a newer built-in couldn't be merged automatically\n");
         if !update.conflicts.is_empty() {
-            out.push_str(&format!(
-                "    conflicts in: {}\n",
-                update.conflicts.join(", ")
-            ));
+            out.push_str(&format!("    conflicts in: {}\n", update.conflicts.join(", ")));
         }
         if let Some(err) = &update.build_error {
             out.push_str(&format!("    the clean merge doesn't build:\n{err}\n"));
@@ -1043,13 +1129,14 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
     if let Some(err) = &p.error {
         out.push_str(&format!("  error:\n{err}\n"));
     }
+    if let Some(tail) = super::cli_log::tail(&p.id, 8) {
+        out.push_str(&format!("  log (the last lines; `hal log {}` for more):\n{tail}\n", p.id));
+    }
     ok(out)
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
@@ -1074,7 +1161,9 @@ fn checkout_label(git: &t::SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
     match &git.main_checkout {
         Some(_) => {
-            let name = std::path::Path::new(&git.root).file_name().map(|n| n.to_string_lossy().into_owned());
+            let name = std::path::Path::new(&git.root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
             format!("{} worktree, {at}", name.unwrap_or_else(|| git.root.clone()))
         }
         None => at,
@@ -1123,7 +1212,11 @@ fn build_details(build: &t::PluginBuild, now: u64) -> String {
     let code = if build.from_cache { "from the compiled cache" } else { "compiled when loaded" };
     out.push(format!("    machine code: {code}"));
     if let Some(at) = build.source_modified_at {
-        let after = if source_newer(build) { " (after this build: a rebuild is pending or failed)" } else { "" };
+        let after = if source_newer(build) {
+            " (after this build: a rebuild is pending or failed)"
+        } else {
+            ""
+        };
         out.push(format!("    source last changed: {}{after}", ago(at, now)));
     }
     match &build.git {
@@ -1134,7 +1227,9 @@ fn build_details(build: &t::PluginBuild, now: u64) -> String {
             };
             out.push(format!("    git: {} in {} ({place})", checkout_label(git), git.root));
             out.push(match git.uncommitted {
-                Some(n) => format!("    uncommitted changes: {n} (in its folder and the SDK it builds against)"),
+                Some(n) => format!(
+                    "    uncommitted changes: {n} (in its folder and the SDK it builds against)"
+                ),
                 None => "    uncommitted changes: unknown (git isn't installed)".into(),
             });
         }
@@ -1164,12 +1259,19 @@ fn panels(cx: &mut App) -> Reply {
     for s in registry.settings_sections_with(config) {
         out.push_str(&format!("   {}  {}\n", s.panel, s.title));
     }
-    out.push_str("\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n");
+    out.push_str(
+        "\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n",
+    );
     let mut viewers: Vec<(String, String)> = registry
         .loaded_ids(config)
         .iter()
         .filter_map(|id| registry.active(id, config)?.manifest.clone())
-        .flat_map(|m| m.viewers.iter().map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel))).collect::<Vec<_>>())
+        .flat_map(|m| {
+            m.viewers
+                .iter()
+                .map(|v| (v.kind.clone(), format!("{}/{}", m.id, v.panel)))
+                .collect::<Vec<_>>()
+        })
         .collect();
     viewers.sort();
     for (kind, panel) in viewers {
@@ -1212,7 +1314,12 @@ async fn browser(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             }
             "--page" => match it.next().and_then(|n| n.parse::<u32>().ok()) {
                 Some(n) => page = Some(n),
-                None => return fail(format!("`--page` takes a page number (`hal browser list`).\n\n{}", usage())),
+                None => {
+                    return fail(format!(
+                        "`--page` takes a page number (`hal browser list`).\n\n{}",
+                        usage()
+                    ));
+                }
             },
             word => words.push(word),
         }
@@ -1234,7 +1341,9 @@ async fn browser(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             match rx.await {
                 Ok(Ok(json)) => {
                     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                    let field = |k: &str| value.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                    let field = |k: &str| {
+                        value.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned()
+                    };
                     ok(format!("{}\n{}\n\n{}", field("title"), field("url"), field("text").trim()))
                 }
                 Ok(Err(err)) => fail(err),
@@ -1272,7 +1381,13 @@ fn browser_list() -> String {
     pages
         .iter()
         .map(|p| {
-            let mark = if p.focused { "*" } else if p.shown { "+" } else { " " };
+            let mark = if p.focused {
+                "*"
+            } else if p.shown {
+                "+"
+            } else {
+                " "
+            };
             let title = if p.title.is_empty() { String::new() } else { format!("  {}", p.title) };
             format!("{mark} {}  {}{title}  ({})", p.handle, p.url, p.plugin)
         })
@@ -1384,11 +1499,16 @@ mod tests {
     fn usage_picks_a_commands_entries() {
         assert_eq!(
             usage(HELP, "hal build").as_deref(),
-            Some("  hal build <id>                    build now and wait; prints compiler errors, fails if it fails")
+            Some(
+                "  hal build <id>                    publish: build, load and wait; prints compiler errors, fails if it fails"
+            )
         );
         // Continuation lines come along; every `hal mouse …` entry does.
         let mouse = usage(HELP, "hal mouse").unwrap();
-        assert!(mouse.contains("--right: right button") && mouse.contains("hal mouse drag"), "{mouse}");
+        assert!(
+            mouse.contains("--right: right button") && mouse.contains("hal mouse drag"),
+            "{mouse}"
+        );
         // A prefix of another command's name isn't that command.
         assert!(usage(HELP, "hal re").is_none());
         assert!(!usage(HELP, "hal reset").unwrap().contains("restart"));
@@ -1424,7 +1544,9 @@ mod tests {
 
     #[test]
     fn notify_takes_the_title_from_the_words_that_arent_options() {
-        let spec = notify_spec(&args("Build done --level success --open thread:t1 --key build --sticky")).unwrap();
+        let spec =
+            notify_spec(&args("Build done --level success --open thread:t1 --key build --sticky"))
+                .unwrap();
         assert_eq!(spec.title, "Build done");
         assert_eq!(spec.level, t::NotificationLevel::Success);
         assert_eq!(spec.open.as_deref(), Some("thread:t1"));
@@ -1450,7 +1572,10 @@ mod tests {
     #[test]
     fn build_line_names_the_worktree_and_changes() {
         let b = build(Some(git(Some("/repo"), Some(3))), true);
-        assert_eq!(build_line(&b, 1120), "built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted changes");
+        assert_eq!(
+            build_line(&b, 1120),
+            "built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted changes"
+        );
         let mut stale = build(None, false);
         stale.source_modified_at = Some(1010);
         assert_eq!(build_line(&stale, 1000), "built just now · source changed since");
@@ -1460,14 +1585,18 @@ mod tests {
     fn warns_only_when_off_main() {
         assert!(off_main_warning(&build(Some(git(Some("/repo"), None)), false)).is_none());
         let warning = off_main_warning(&build(Some(git(Some("/repo"), None)), true)).unwrap();
-        assert!(warning.contains("/repo/.claude/worktrees/tasks") && warning.contains("not the main checkout (/repo)"));
+        assert!(
+            warning.contains("/repo/.claude/worktrees/tasks")
+                && warning.contains("not the main checkout (/repo)")
+        );
         let branch = off_main_warning(&build(Some(git(None, None)), true)).unwrap();
         assert!(branch.contains("branch tasks, not the default branch"));
     }
 
     #[test]
     fn open_reads_where_to_put_it() {
-        let parse = |line: &str| OpenArgs::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let parse =
+            |line: &str| OpenArgs::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
         // Options go anywhere around the reference.
         let opts = parse("--workspace Workers thread:abc --tab --focus").unwrap();
         assert_eq!(
@@ -1481,7 +1610,10 @@ mod tests {
             }
         );
         assert!(opts.targeted());
-        assert_eq!(opts.layout_args(), ["thread:abc", "--tab", "--workspace", "Workers", "--focus"]);
+        assert_eq!(
+            opts.layout_args(),
+            ["thread:abc", "--tab", "--workspace", "Workers", "--focus"]
+        );
         let opts = parse("file:/a.rs --pane pane-7 --beside").unwrap();
         assert_eq!(opts.layout_args(), ["file:/a.rs", "--beside", "--pane", "pane-7"]);
         // Left to the layout, as before.

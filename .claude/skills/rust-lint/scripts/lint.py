@@ -294,7 +294,7 @@ def main():
             print(f"\n## rustfmt: {name}")
             if unformatted:
                 print("rustfmt would change lines in scope in: " + ", ".join(unformatted))
-                print("(the repo isn't rustfmt-clean yet: don't reformat whole files in a review)")
+                print("(the repo is rustfmt-clean: run `cargo fmt`, and `cargo fmt --all` in plugins/)")
             else:
                 print("clean in scope")
 

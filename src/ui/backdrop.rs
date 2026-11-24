@@ -23,10 +23,14 @@ use std::{
 };
 
 use gpui::{Bounds, Hsla, Pixels, Window};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained, runtime::AnyClass};
+use objc2::{
+    MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
+    runtime::AnyClass,
+};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor,
-    NSFont, NSFontWeightMedium, NSFontWeightRegular, NSGlassEffectView, NSGlassEffectViewStyle, NSLayoutAttribute, NSResponder, NSStackView, NSTextField,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSColor, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSLayoutAttribute, NSResponder, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
@@ -93,6 +97,8 @@ pub struct Card {
 struct Shown {
     glass: Glass,
     blur: f32,
+    /// The container's height it was placed for.
+    height: f64,
     /// Everything put in the window for it, to take away together.
     views: Vec<Retained<NSView>>,
 }
@@ -128,32 +134,45 @@ fn liquid_glass() -> bool {
 pub fn show(window: &Window, key: &str, glass: Glass) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let blur = blur();
-    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(|s| s.glass == glass && s.blur == blur)) {
-        return;
-    }
-    hide(key);
     let Some((container, gpui_view)) = container(window) else { return };
     let height = container.bounds().size.height;
     let flipped = container.isFlipped();
+    // AppKit's y counts from the bottom: the same glass moves when only the
+    // window's height changes.
+    let same = |s: &Shown| s.glass == glass && s.blur == blur && (flipped || s.height == height);
+    if SHOWN.with_borrow(|shown| shown.get(key).is_some_and(same)) {
+        return;
+    }
+    hide(key);
     // GPUI's top-left points → the container's coordinates.
     let frame = |x: f32, y: f32, w: f32, h: f32| {
         let y = if flipped { y as f64 } else { height - (y + h) as f64 };
         NSRect::new(NSPoint::new(x as f64, y), NSSize::new(w.max(0.) as f64, h.max(0.) as f64))
     };
     let b = glass.bounds;
-    let whole = frame(b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32());
+    let whole = frame(
+        b.origin.x.as_f32(),
+        b.origin.y.as_f32(),
+        b.size.width.as_f32(),
+        b.size.height.as_f32(),
+    );
     let mut views: Vec<Retained<NSView>> = Vec::new();
     if glass.cutout.is_none() && liquid_glass() {
         // Liquid Glass: one view, with the system's refracting, light-catching
         // edge, in a holder that lets clicks through; the card sits on it.
         // SAFETY: `initWithFrame:` is NSView's designated initializer, called once on a
         // fresh allocation, on the main thread (`mtm`).
-        let holder: Retained<PassView> = unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
+        let holder: Retained<PassView> =
+            unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
         let inside = NSRect::new(NSPoint::new(0., 0.), whole.size);
         if blur > 0. {
             let liquid = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), inside);
             liquid.setCornerRadius(glass.radius as f64);
-            liquid.setStyle(if blur < CLEAR_BELOW { NSGlassEffectViewStyle::Clear } else { NSGlassEffectViewStyle::Regular });
+            liquid.setStyle(if blur < CLEAR_BELOW {
+                NSGlassEffectViewStyle::Clear
+            } else {
+                NSGlassEffectViewStyle::Regular
+            });
             if let Some(rim) = glass.rim {
                 liquid.setTintColor(Some(&ns_color(Hsla { a: 0.22, ..rim })));
             }
@@ -165,7 +184,11 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
         if let Some(card) = &glass.card {
             place_card(&holder, &card_view(mtm, card, false));
         }
-        container.addSubview_positioned_relativeTo(&holder, NSWindowOrderingMode::Above, Some(&gpui_view));
+        container.addSubview_positioned_relativeTo(
+            &holder,
+            NSWindowOrderingMode::Above,
+            Some(&gpui_view),
+        );
         views.push(Retained::into_super(holder));
     } else {
         let mut strips = Vec::new();
@@ -174,9 +197,14 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
                 continue;
             }
             // SAFETY: as above.
-            let view: Retained<GlassView> = unsafe { msg_send![GlassView::alloc(mtm), initWithFrame: frame(x, y, w, h)] };
+            let view: Retained<GlassView> =
+                unsafe { msg_send![GlassView::alloc(mtm), initWithFrame: frame(x, y, w, h)] };
             view.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
-            view.setMaterial(if glass.dark { NSVisualEffectMaterial::HUDWindow } else { NSVisualEffectMaterial::Popover });
+            view.setMaterial(if glass.dark {
+                NSVisualEffectMaterial::HUDWindow
+            } else {
+                NSVisualEffectMaterial::Popover
+            });
             view.setState(NSVisualEffectState::Active);
             view.setAppearance(appearance(glass.dark).as_deref());
             view.setWantsLayer(true);
@@ -185,11 +213,16 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
                 layer.setMaskedCorners(corners);
                 layer.setMasksToBounds(true);
             }
-            container.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, Some(&gpui_view));
+            container.addSubview_positioned_relativeTo(
+                &view,
+                NSWindowOrderingMode::Above,
+                Some(&gpui_view),
+            );
             strips.push(view);
         }
         // SAFETY: as above.
-        let top: Retained<PassView> = unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
+        let top: Retained<PassView> =
+            unsafe { msg_send![PassView::alloc(mtm), initWithFrame: whole] };
         if let Some(rim) = glass.rim {
             rim_layer(&top, rim, glass.radius);
         }
@@ -201,13 +234,15 @@ pub fn show(window: &Window, key: &str, glass: Glass) {
         views.push(Retained::into_super(top));
     }
     SHOWN.with_borrow_mut(|shown| {
-        shown.insert(key.to_owned(), Shown { glass, blur, views });
+        shown.insert(key.to_owned(), Shown { glass, blur, height, views });
     });
 }
 
 fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
     // SAFETY: AppKit's appearance name constants, always initialized.
-    NSAppearance::appearanceNamed(unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } })
+    NSAppearance::appearanceNamed(unsafe {
+        if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua }
+    })
 }
 
 /// A 1px rounded border on `view`.
@@ -225,7 +260,10 @@ fn place_card(on: &NSView, card: &NSStackView) {
     let size = card.fittingSize();
     let area = on.bounds().size;
     card.setFrame(NSRect::new(
-        NSPoint::new(((area.width - size.width) / 2.).round(), ((area.height - size.height) / 2.).round()),
+        NSPoint::new(
+            ((area.width - size.width) / 2.).round(),
+            ((area.height - size.height) / 2.).round(),
+        ),
         size,
     ));
     on.addSubview(card);
@@ -236,21 +274,36 @@ fn ns_color(color: Hsla) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(c.r as f64, c.g as f64, c.b as f64, c.a as f64)
 }
 
-fn label(mtm: MainThreadMarker, text: &str, size: f64, weight: f64, color: Hsla) -> Retained<NSTextField> {
+fn label(
+    mtm: MainThreadMarker,
+    text: &str,
+    size: f64,
+    weight: f64,
+    color: Hsla,
+) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     label.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
     label.setTextColor(Some(&ns_color(color)));
     label
 }
 
-fn stack(mtm: MainThreadMarker, vertical: bool, spacing: f64, insets: NSEdgeInsets) -> Retained<NSStackView> {
+fn stack(
+    mtm: MainThreadMarker,
+    vertical: bool,
+    spacing: f64,
+    insets: NSEdgeInsets,
+) -> Retained<NSStackView> {
     let stack = NSStackView::new(mtm);
     stack.setOrientation(if vertical {
         NSUserInterfaceLayoutOrientation::Vertical
     } else {
         NSUserInterfaceLayoutOrientation::Horizontal
     });
-    stack.setAlignment(if vertical { NSLayoutAttribute::Leading } else { NSLayoutAttribute::CenterY });
+    stack.setAlignment(if vertical {
+        NSLayoutAttribute::Leading
+    } else {
+        NSLayoutAttribute::CenterY
+    });
     stack.setSpacing(spacing);
     stack.setEdgeInsets(insets);
     stack
@@ -311,7 +364,11 @@ pub fn set_window_blur(window: &Window, radius: f32) {
     // SAFETY: both take plain integers; the connection is this process's own, and
     // the window number is a live window of ours.
     unsafe {
-        CGSSetWindowBackgroundBlurRadius(CGSMainConnectionID(), ns_window.windowNumber(), radius.round() as isize);
+        CGSSetWindowBackgroundBlurRadius(
+            CGSMainConnectionID(),
+            ns_window.windowNumber(),
+            radius.round() as isize,
+        );
     }
 }
 
@@ -332,7 +389,10 @@ pub fn hide(key: &str) {
 
 /// The view GPUI draws into, and the container it sits in.
 pub(crate) fn container(window: &Window) -> Option<(Retained<NSView>, Retained<NSView>)> {
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
     // SAFETY: `ns_view` is GPUI's live NSView for this window (raw-window-handle's
     // contract), and we're on the main thread, where AppKit objects live.
     let gpui_view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
@@ -382,8 +442,17 @@ mod tests {
             dark: true,
             card: None,
         };
-        let rects: Vec<_> = pieces(&glass).into_iter().map(|(x, y, w, h, _)| (x, y, w, h)).collect();
-        assert_eq!(rects, vec![(0., 0., 100., 40.), (0., 60., 100., 40.), (0., 40., 30., 20.), (70., 40., 30., 20.)]);
+        let rects: Vec<_> =
+            pieces(&glass).into_iter().map(|(x, y, w, h, _)| (x, y, w, h)).collect();
+        assert_eq!(
+            rects,
+            vec![
+                (0., 0., 100., 40.),
+                (0., 60., 100., 40.),
+                (0., 40., 30., 20.),
+                (70., 40., 30., 20.)
+            ]
+        );
         let area: f32 = rects.iter().map(|r| r.2 * r.3).sum();
         assert_eq!(area, 100. * 100. - 40. * 20.);
     }

@@ -18,7 +18,8 @@ use std::{
 /// Most a single plugin may keep (keys plus values, in bytes).
 pub const MAX_BYTES_PER_PLUGIN: usize = 4 * 1024 * 1024;
 
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(MAX_BYTES_PER_PLUGIN)));
+static STORE: LazyLock<Mutex<Store>> =
+    LazyLock::new(|| Mutex::new(Store::new(MAX_BYTES_PER_PLUGIN)));
 
 fn store() -> MutexGuard<'static, Store> {
     // A panic while holding the lock can't leave a `Store` half-updated in a
@@ -34,7 +35,7 @@ pub fn get(plugin: &str, key: &str) -> Option<String> {
 /// over [`MAX_BYTES_PER_PLUGIN`] is rejected (logged) and the old value kept.
 pub fn set(plugin: &str, key: String, value: Option<String>) {
     if let Err(err) = store().set(plugin, key, value) {
-        eprintln!("[plugin {plugin}] state-set rejected: {err}");
+        plugin_log!(plugin, "[plugin {plugin}] state-set rejected: {err}");
     }
 }
 
@@ -53,7 +54,7 @@ pub fn import(plugins: HashMap<String, BTreeMap<String, String>>) {
     for (plugin, values) in plugins {
         for (key, value) in values {
             if let Err(err) = store.set(&plugin, key, Some(value)) {
-                eprintln!("[plugin {plugin}] restoring session state: {err}");
+                plugin_log!(plugin, "[plugin {plugin}] restoring session state: {err}");
             }
         }
     }
@@ -116,10 +117,7 @@ impl Store {
     }
 
     fn keys(&self, plugin: &str) -> Vec<String> {
-        self.plugins
-            .get(plugin)
-            .map(|s| s.values.keys().cloned().collect())
-            .unwrap_or_default()
+        self.plugins.get(plugin).map(|s| s.values.keys().cloned().collect()).unwrap_or_default()
     }
 
     fn clear(&mut self, plugin: &str) {

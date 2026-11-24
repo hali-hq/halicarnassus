@@ -4,6 +4,9 @@
 //! mounted with the props `{"thread": "<id>"}`; its summary panel, if it has
 //! one, sits in the header whether the drawer is open or not.
 //!
+//! The conversation adds a section too: Session (model, session id, cost,
+//! folder), last. A right-click on the header opens the drawer there.
+//!
 //! In a wide pane the drawer docks beside the transcript; in a narrow one it
 //! hangs from the header's button instead. It never opens by itself.
 
@@ -15,9 +18,35 @@ pub const POINT: &str = "hal.conversation/drawer";
 pub const SECTION_SLOT: &str = "drawer-section";
 /// The conversation view docks the drawer from this width (px) up.
 pub const DOCK_MIN_W: f32 = 880.;
-const DOCKED_W: f32 = 340.;
+const DOCKED_W: f32 = 380.;
 const FLOATING_W: f32 = 380.;
 const FLOATING_H: f32 = 460.;
+/// A tab's height: what a named one would be (11px text, its line).
+const TAB_H: f32 = 26.;
+/// The docked card's gap from the island's edges (the gap between panes)
+/// and its corners.
+const CARD_INSET: f32 = 8.;
+const CARD_RADIUS: f32 = 8.;
+
+/// The conversation's own section: the thread's session.
+pub const SESSION: &str = "session";
+
+/// Add the Session section, after the other plugins' sections.
+pub fn extend() {
+    host::extend(&[Extension {
+        point: POINT.into(),
+        panel: SESSION.into(),
+        title: "Session".into(),
+        icon: "info".into(),
+        summary: String::new(),
+        order: 100,
+    }]);
+}
+
+/// The Session section, qualified (what a drawer's `picked` names).
+pub fn session_panel() -> String {
+    format!("hal.conversation/{SESSION}")
+}
 
 /// The section to show: the one picked, if it's still there, else the first.
 fn current<'a>(sections: &'a [ExtensionRef], picked: &str) -> Option<&'a ExtensionRef> {
@@ -35,9 +64,10 @@ fn thread_props(thread: &str) -> String {
 }
 
 /// The header's part: each section's summary (a click opens the drawer at
-/// it), then the button that opens and closes the drawer.
-pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
-    let sections = host::extensions(POINT);
+/// it; left out without `summaries`, when there's little room), then the
+/// button that opens and closes the drawer.
+pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> El {
+    let sections = if summaries { host::extensions(POINT) } else { Vec::new() };
     let summaries = sections.iter().filter(|s| !s.summary.is_empty()).map(|s| {
         div()
             .h(line)
@@ -45,50 +75,65 @@ pub fn header_controls(thread: &str, open: bool, line: f32) -> El {
             .flex_none()
             .cursor_pointer()
             .on_click(action("drawer-open", format!("{thread}|{}", s.panel)))
-            .child(mount(Ref::panel(s.summary.clone()), format!("summary:{}", s.panel), thread_props(thread)).w_auto())
+            .child(
+                mount(
+                    Ref::panel(s.summary.clone()),
+                    format!("summary:{}", s.panel),
+                    thread_props(thread),
+                )
+                .w_auto(),
+            )
     });
     let keys = host::keys_for("drawer");
     let tip = match keys.first() {
         Some(key) => format!("Drawer ({key})"),
         None => "Drawer".to_owned(),
     };
-    div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(6.)
-        .children(summaries)
-        .child(
-            icon_button("panel-right")
-                .tooltip(tip)
-                .on_click(action("drawer", thread))
-                .when(open, |d| d.bg("surface-hover").text_color("text")),
-        )
+    div().flex_none().flex_row().items_center().gap(6.).children(summaries).child(
+        icon_button("details")
+            .tooltip(tip)
+            .on_click(action("drawer", thread))
+            .when(open, |d| d.bg("surface-hover").text_color("text")),
+    )
 }
 
-/// The drawer's content: a tab per section, the picked section under them.
+/// The drawer's content: a tab per section (the picked one named, the
+/// others an icon), the picked section under them.
 fn body(thread: &str, picked: &str) -> El {
     let sections = host::extensions(POINT);
     let shown = current(&sections, picked);
     let tabs = sections.iter().map(|s| {
         let on = shown.is_some_and(|c| c.panel == s.panel);
         div()
+            .flex_none()
             .flex_row()
             .items_center()
             .gap(6.)
+            // A set height: a tab with only an icon would be shorter.
+            .h(TAB_H)
             .px(8.)
-            .py(4.)
             .rounded(6.)
             .text_xs()
             .medium()
             .text_color(if on { "text" } else { "text-muted" })
             .when(on, |d| d.bg("surface-hover"))
             .hover(|h| h.bg("surface-hover"))
-            .tooltip(s.plugin_name.clone())
+            // The others' names would rarely all fit: just their icons.
+            .tooltip(if on { s.plugin_name.clone() } else { s.title.clone() })
             .on_click(action("drawer-open", format!("{thread}|{}", s.panel)))
             .child(icon(&s.icon).size(13.))
-            .child(s.title.clone())
+            .when(on, |d| d.child(s.title.clone()))
     });
+    // More tabs than fit even so scroll sideways; ✕ stays put.
+    let tabs = div()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .items_center()
+        .gap(2.)
+        .scroll_x()
+        .id("drawer-tabs")
+        .children(tabs);
     let bar = div()
         .flex_none()
         .flex_row()
@@ -98,33 +143,41 @@ fn body(thread: &str, picked: &str) -> El {
         .py(6.)
         .border_b(1.)
         .border_color("border")
-        .children(tabs)
-        .child(div().flex_1())
-        .child(icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)));
+        .child(tabs)
+        .child(
+            icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)),
+        );
     let content = match shown {
-        Some(section) => mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread)),
+        Some(section) => {
+            mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread))
+        }
         None => div()
             .p(16.)
             .text_sm()
             .text_color("text-faint")
             .child("No plugin adds anything to the drawer."),
     };
-    div()
-        .size_full()
-        .flex_col()
-        .child(bar)
-        .child(div().flex_1().min_h_0().child(content))
+    div().size_full().flex_col().child(bar).child(div().flex_1().min_h_0().child(content))
 }
 
-/// Beside the transcript, in a wide pane.
-pub fn docked(thread: &str, picked: &str) -> El {
-    div()
-        .flex_none()
-        .w(DOCKED_W)
-        .h_full()
-        .border_l(1.)
-        .border_color("border")
-        .child(body(thread, picked))
+/// Beside the transcript, in a wide pane: split off by a line that meets
+/// the one under the pane's header, or, in an island pane (which has no such
+/// line), a card inset in it.
+pub fn docked(thread: &str, picked: &str, island: bool) -> El {
+    let drawer = div().flex_none().w(DOCKED_W).h_full();
+    if !island {
+        return drawer.border_l(1.).border_color("border").child(body(thread, picked));
+    }
+    drawer.pr(CARD_INSET).pb(CARD_INSET).child(
+        div()
+            .size_full()
+            .rounded(CARD_RADIUS)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .overflow_hidden()
+            .child(body(thread, picked)),
+    )
 }
 
 /// Hanging from the header's button, in a narrow pane.
@@ -141,4 +194,45 @@ pub fn floating(thread: &str, picked: &str) -> El {
         .border_color("border-strong")
         .shadow()
         .child(body(thread, picked))
+}
+
+/// The Session section: model, session, cost, folder.
+pub fn session(info: &ThreadInfo) -> El {
+    let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
+    let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
+    let row = |label: &str, value: El| {
+        div()
+            .flex_row()
+            .items_start()
+            .gap(12.)
+            .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
+            .child(div().flex_1().min_w_0().text_color("text").child(value))
+    };
+    let faint_mono = |s: String| sel_text(s).mono().text_color("text-muted");
+    div()
+        .flex_col()
+        .gap(10.)
+        .p(16.)
+        .text_xs()
+        .child(row(
+            "Model",
+            div()
+                .flex_col()
+                .gap(2.)
+                .child(sel_text(model))
+                .when_some(model_id, |d, id| d.child(faint_mono(id))),
+        ))
+        .child(row(
+            "Session",
+            match info.session_id.clone() {
+                Some(session) => div()
+                    .flex_col()
+                    .gap(2.)
+                    .child(faint_mono(session).text_color("text"))
+                    .child(div().text_color("text-faint").child("Resumes with claude --resume")),
+                None => div().text_color("text-faint").child("Not started yet"),
+            },
+        ))
+        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
+        .child(row("Folder", faint_mono(info.cwd.clone())))
 }

@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     ops::Range,
+    path::PathBuf,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -11,11 +12,7 @@ use std::{
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
 
 use super::{
-    by_node::ByNode,
-    host_api::to_wit_attachment,
-    registry,
-    runtime::t,
-    screen::DrawnView,
+    by_node::ByNode, host_api::to_wit_attachment, registry, runtime::t, screen::DrawnView,
 };
 use crate::{
     attachments,
@@ -113,7 +110,8 @@ pub fn get_or_create(
         return entity;
     }
     let key = (plugin_id.to_owned(), spec.id.clone());
-    let handed_over = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    let handed_over =
+        RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
         input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
@@ -129,15 +127,14 @@ pub fn get_or_create(
         on_input_event(&plugin, &input_id, &entity, event, cx)
     });
     let inputs = cx.default_global::<Inputs>();
-    let focus_now = inputs.pending_focus.take_if(|(k, _)| *k == key).is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
+    let focus_now = inputs
+        .pending_focus
+        .take_if(|(k, _)| *k == key)
+        .is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
     inputs.map.insert(
         plugin_id,
         spec.id.clone(),
-        InputEntry {
-            entity: entity.clone(),
-            view: Some(view),
-            _subscription: subscription,
-        },
+        InputEntry { entity: entity.clone(), view: Some(view), _subscription: subscription },
     );
     // The window is being drawn: focus it once that's done.
     if focus_now {
@@ -169,7 +166,8 @@ fn on_input_event(
             let inputs = cx.default_global::<Inputs>();
             inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
             // Keyboard focus (⌘L, a click) moves view focus to the input's view.
-            let drew = inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
+            let drew =
+                inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
             let handle = entity.focus_handle(cx);
             cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
@@ -181,43 +179,136 @@ fn on_input_event(
             let Some(media_type) = attachments::media_type_for_format(image.format) else {
                 return;
             };
-            match attachments::store_bytes(image.bytes.clone(), media_type, "Pasted image".into()) {
-                Ok(a) => t::UiEvent::InputAttachments((input_id.to_owned(), vec![to_wit_attachment(&a)])),
-                Err(err) => {
-                    eprintln!("[inputs] couldn't store pasted image: {err:#}");
-                    return;
-                }
-            }
+            let bytes = image.bytes.clone();
+            let task = cx.background_spawn(async move {
+                attachments::store_bytes(bytes, media_type, "Pasted image".into())
+                    .inspect_err(|err| log!("[inputs] couldn't store pasted image: {err:#}"))
+                    .into_iter()
+                    .collect()
+            });
+            return deliver_attachments(plugin, input_id, task, false, cx);
         }
         TextInputEvent::PastePaths(paths) => {
             let (images, others): (Vec<_>, Vec<_>) =
-                paths.iter().partition(|p| attachments::is_image(p));
-            let imported: Vec<t::Attachment> = images
-                .iter()
-                .filter_map(|p| attachments::import_file(p).ok())
-                .map(|a| to_wit_attachment(&a))
-                .collect();
-            let view = cx
-                .default_global::<Inputs>()
-                .map
-                .get(plugin, input_id)
-                .and_then(|e| e.view.as_ref().map(DrawnView::info));
+                paths.iter().cloned().partition(|p| attachments::is_image(p));
             if !others.is_empty() {
                 let others = others.iter().map(|p| p.display().to_string()).collect();
-                registry::dispatch(plugin, view.as_ref(), t::UiEvent::InputPaths((input_id.to_owned(), others)), cx);
+                dispatch_to_input(
+                    plugin,
+                    input_id,
+                    t::UiEvent::InputPaths((input_id.to_owned(), others)),
+                    cx,
+                );
             }
-            if imported.is_empty() {
-                return;
+            if !images.is_empty() {
+                import_in_background(plugin, input_id, images, None, cx);
             }
-            t::UiEvent::InputAttachments((input_id.to_owned(), imported))
+            return;
         }
     };
+    dispatch_to_input(plugin, input_id, event, cx);
+}
+
+/// Send `plugin` an event about its input `input_id`, with the view that
+/// last drew it (none if no view did).
+fn dispatch_to_input(plugin: &str, input_id: &str, event: t::UiEvent, cx: &mut App) {
     let view = cx
         .default_global::<Inputs>()
         .map
         .get(plugin, input_id)
         .and_then(|e| e.view.as_ref().map(DrawnView::info));
     registry::dispatch(plugin, view.as_ref(), event, cx);
+}
+
+/// Import the image files `paths` as attachments off the main thread
+/// (large ones are decoded and downscaled), then send `plugin` the ones that
+/// made it as `input-attachments` for `input_id`.
+///
+/// `called` is the plugin's name when it asked (`import-attachments`): it
+/// hears back even if none made it, and the user is told about the ones
+/// that didn't. `None` for image files pasted into an input: only what
+/// made it is sent, and failures are just logged.
+pub fn import_in_background(
+    plugin: &str,
+    input_id: &str,
+    paths: Vec<PathBuf>,
+    called: Option<String>,
+    cx: &mut App,
+) {
+    let task = cx.background_spawn(async move {
+        let mut failed = Vec::new();
+        let imported = paths
+            .iter()
+            .filter_map(|path| {
+                attachments::import_file(path)
+                    .inspect_err(|err| {
+                        log!("[inputs] couldn't attach {}: {err:#}", path.display());
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        failed.push((name.to_string_lossy().into_owned(), format!("{err:#}")));
+                    })
+                    .ok()
+            })
+            .collect();
+        (imported, failed)
+    });
+    let always = called.is_some();
+    let plugin_id = plugin.to_owned();
+    let task = cx.spawn(async move |cx| {
+        let (imported, failed) = task.await;
+        if let Some(name) = called
+            && let Some(spec) = failure_notice(&failed)
+        {
+            let id = super::notifications::next_id();
+            cx.update(|cx| super::notifications::notify(id, &plugin_id, &name, spec, cx));
+        }
+        imported
+    });
+    deliver_attachments(plugin, input_id, task, always, cx);
+}
+
+/// What to tell the user about images that couldn't be attached (name,
+/// why); `None` if there are none.
+fn failure_notice(failed: &[(String, String)]) -> Option<t::NotificationSpec> {
+    let title = match failed {
+        [] => return None,
+        [(name, _)] => format!("Couldn't attach {name}"),
+        _ => format!("Couldn't attach {} images", failed.len()),
+    };
+    let body = failed.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>();
+    Some(t::NotificationSpec {
+        key: String::new(),
+        kind: "attachments.failed".into(),
+        level: t::NotificationLevel::Warning,
+        title,
+        body: Some(body.join("\n")),
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    })
+}
+
+/// Once `task` has stored them, send `plugin` the attachments as
+/// `input-attachments` for `input_id`: `always`, or only if there are any.
+fn deliver_attachments(
+    plugin: &str,
+    input_id: &str,
+    task: gpui::Task<Vec<attachments::Attachment>>,
+    always: bool,
+    cx: &mut App,
+) {
+    let (plugin, input_id) = (plugin.to_owned(), input_id.to_owned());
+    cx.spawn(async move |cx| {
+        let imported = task.await;
+        if imported.is_empty() && !always {
+            return;
+        }
+        let imported = imported.iter().map(to_wit_attachment).collect();
+        cx.update(|cx| {
+            let event = t::UiEvent::InputAttachments((input_id.clone(), imported));
+            dispatch_to_input(&plugin, &input_id, event, cx);
+        });
+    })
+    .detach();
 }
 
 /// Route an intercepted keystroke to the focused plugin input, if it wants it.
@@ -237,10 +328,7 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
 }
 
 pub fn entity(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TextInput>> {
-    cx.default_global::<Inputs>()
-        .map
-        .get(plugin, id)
-        .map(|e| e.entity.clone())
+    cx.default_global::<Inputs>().map.get(plugin, id).map(|e| e.entity.clone())
 }
 
 pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
@@ -271,7 +359,9 @@ pub fn focus(plugin: &str, id: &str, cx: &mut App) {
 pub fn select(plugin: &str, id: &str, cx: &mut App) {
     focus(plugin, id, cx);
     if let Some(input) = entity(plugin, id, cx) {
-        with_window(cx, |window, cx| input.update(cx, |input, cx| input.select_everything(window, cx)));
+        with_window(cx, |window, cx| {
+            input.update(cx, |input, cx| input.select_everything(window, cx))
+        });
     }
 }
 
@@ -281,7 +371,8 @@ pub fn last_is_drawn(cx: &mut App) -> bool {
     let Some((plugin, id)) = cx.default_global::<Inputs>().last_focused.clone() else {
         return false;
     };
-    entity(&plugin, &id, cx).is_some_and(|input| super::screen::is_drawn(&input.focus_handle(cx), cx))
+    entity(&plugin, &id, cx)
+        .is_some_and(|input| super::screen::is_drawn(&input.focus_handle(cx), cx))
 }
 
 pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {
@@ -321,4 +412,22 @@ pub fn set_chips(plugin: &str, id: &str, chips: Vec<t::InputChip>, cx: &mut App)
         .map(|c| Span { range: c.start as usize..c.end as usize, action: c.action, label: c.label })
         .collect();
     input.update(cx, |input, cx| input.set_spans(spans, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_imports_make_one_notice() {
+        assert!(failure_notice(&[]).is_none());
+        let one = failure_notice(&[("a.png".into(), "couldn't decode image".into())]).unwrap();
+        assert_eq!(one.title, "Couldn't attach a.png");
+        assert_eq!(one.body.as_deref(), Some("a.png: couldn't decode image"));
+        assert!(matches!(one.level, t::NotificationLevel::Warning));
+        let two = failure_notice(&[("a.png".into(), "x".into()), ("b.gif".into(), "y".into())]);
+        let two = two.unwrap();
+        assert_eq!(two.title, "Couldn't attach 2 images");
+        assert_eq!(two.body.as_deref(), Some("a.png: x\nb.gif: y"));
+    }
 }

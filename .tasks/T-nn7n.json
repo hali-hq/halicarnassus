@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795489691,
+  "description": "Since T-nht0 a restart in place shows a picture of the window (hal-curtain) until the new build draws, so nothing on screen says it's restarting, yet the app is unresponsive for about half a second to a second (longer on a cold start). The user wants a visible \"Restarting…\" indicator, something small in the app (like a pane or pill) rather than the old full-window screen.\n\nWays to do it: draw the indicator into the window just before the picture is taken, so the picture carries it (`src/handoff/curtain.rs`, `try_raise`); or have `hal-curtain` draw it over the picture (`src/bin/hal-curtain.rs`). Either way it should go when the picture fades. Where it sits and how it looks is still to decide.",
+  "id": "T-nn7n",
+  "labels": [
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Show that a restart in place is under way",
+  "updated": 1795489691
+}

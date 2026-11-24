@@ -66,11 +66,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-history"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
 name = "hal-sdk"
 version = "0.1.0"
 
 [[package]]
 name = "idle-compact"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
+name = "import"
 version = "0.1.0"
 dependencies = [
  "hal-sdk",
@@ -106,6 +120,13 @@ dependencies = [
 
 [[package]]
 name = "plugin-manager"
+version = "0.1.0"
+dependencies = [
+ "hal-sdk",
+]
+
+[[package]]
+name = "preview"
 version = "0.1.0"
 dependencies = [
  "hal-sdk",

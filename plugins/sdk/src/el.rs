@@ -17,7 +17,8 @@
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
 //! fork, code, archive, unarchive, sliders, palette, git-branch, panel-right,
-//! circle, circle-dashed, circle-half, circle-check, circle-x (statuses). `glow` is a
+//! details (a panel with lines of text), circle, circle-dashed, circle-half,
+//! circle-check, circle-x (statuses). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
 //! app icon, drawn in its own colors (`text_color` doesn't tint it).
@@ -61,11 +62,7 @@ impl El {
     }
 
     fn push_into(self, out: &mut Vec<Node>) -> u32 {
-        let children = self
-            .children
-            .into_iter()
-            .map(|child| child.push_into(out))
-            .collect();
+        let children = self.children.into_iter().map(|child| child.push_into(out)).collect();
         out.push(Node {
             kind: self.kind,
             id: self.id,
@@ -80,11 +77,13 @@ impl El {
 
     // ---- Structure ----------------------------------------------------------
 
+    /// Add a child: an element, or a string as [`text`].
     pub fn child(mut self, child: impl Into<El>) -> Self {
         self.children.push(child.into());
         self
     }
 
+    /// Add children in order (elements or strings).
     pub fn children<E: Into<El>>(mut self, children: impl IntoIterator<Item = E>) -> Self {
         self.children.extend(children.into_iter().map(Into::into));
         self
@@ -96,15 +95,18 @@ impl El {
         self
     }
 
+    /// Text shown when the pointer rests on this element.
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
         self
     }
 
+    /// Apply `f` only if `condition` holds: `.when(selected, |e| e.bg("selection"))`.
     pub fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if condition { f(self) } else { self }
     }
 
+    /// Apply `f` with the value only if there is one.
     pub fn when_some<T>(self, value: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
         match value {
             Some(value) => f(self, value),
@@ -121,10 +123,7 @@ impl El {
     // ---- Events ---------------------------------------------------------------
 
     fn on(mut self, event: EventKind, action: impl Into<String>) -> Self {
-        self.on.push(Handler {
-            event,
-            action: action.into(),
-        });
+        self.on.push(Handler { event, action: action.into() });
         self
     }
 
@@ -134,6 +133,7 @@ impl El {
         self.on(EventKind::CmdClick, action)
     }
 
+    /// Clicking sends `UiEvent::Action(action)`. Also sets the pointer cursor.
     pub fn on_click(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Click, action).cursor_pointer()
     }
@@ -145,9 +145,12 @@ impl El {
     pub fn on_link(self, action: impl Into<String>) -> Self {
         self.on(EventKind::Link, action)
     }
+    /// A mouse press outside this element sends `UiEvent::Action(action)`
+    /// (closing menus and popovers; see [`overlay`]).
     pub fn on_click_outside(self, action: impl Into<String>) -> Self {
         self.on(EventKind::ClickOutside, action)
     }
+    /// A right click sends `UiEvent::Action(action)` (e.g. a context menu).
     pub fn on_right_click(self, action: impl Into<String>) -> Self {
         self.on(EventKind::RightClick, action)
     }
@@ -279,18 +282,12 @@ pub fn div() -> El {
 
 /// Plain text, styled by inherited text styles.
 pub fn text(content: impl Into<String>) -> El {
-    El::new(NodeKind::Text(TextSpec {
-        content: content.into(),
-        selectable: false,
-    }))
+    El::new(NodeKind::Text(TextSpec { content: content.into(), selectable: false }))
 }
 
 /// Text the user can select and copy.
 pub fn sel_text(content: impl Into<String>) -> El {
-    El::new(NodeKind::Text(TextSpec {
-        content: content.into(),
-        selectable: true,
-    }))
+    El::new(NodeKind::Text(TextSpec { content: content.into(), selectable: true }))
 }
 
 /// Markdown rendered natively (selectable, with code blocks and links).
@@ -307,6 +304,15 @@ pub fn icon(name: &str) -> El {
 /// An image file on disk.
 pub fn image(path: impl Into<String>) -> El {
     El::new(NodeKind::Image(path.into()))
+}
+
+/// A slider at `stop`, as wide as its box allows: the host draws it if
+/// you've registered `prefix` with `host::sliders` (in `init`, e.g.
+/// `host::sliders(&[("idle".into(), 8)])` for stops 0 to 7). Moving it sends
+/// `UiEvent::Action("<prefix>:<stop>")`; render the new stop back. Clicks,
+/// drags, arrows, Page Up/Down, Home and End move it.
+pub fn slider(prefix: &str, stop: u32) -> El {
+    div().w_full().h(20.).on_click(crate::action(prefix, stop))
 }
 
 /// The pulsing activity dot.
@@ -330,18 +336,18 @@ pub fn text_input(id: impl Into<String>, placeholder: impl Into<String>) -> El {
 /// [`crate::Plugin::render_item`] and cached by key — change a row's key to
 /// re-render it.
 pub fn list(id: impl Into<String>, items: Vec<String>, follow_tail: bool) -> El {
-    El::new(NodeKind::List(ListSpec {
-        id: id.into(),
-        items,
-        follow_tail,
-    }))
+    El::new(NodeKind::List(ListSpec { id: id.into(), items, follow_tail }))
 }
 
 /// Mount what a reference names (see [`crate::Ref`]): `panel:<plugin>/<panel>`
 /// mounts that panel, any other kind the panel that shows it. `slot_id` names
 /// this slot within your view (keep it stable: it's how [`crate::host::views`]
 /// tells your slots apart). `props` is JSON (see [`crate::props`]).
-pub fn mount(reference: impl Into<String>, slot_id: impl Into<String>, props: impl Into<String>) -> El {
+pub fn mount(
+    reference: impl Into<String>,
+    slot_id: impl Into<String>,
+    props: impl Into<String>,
+) -> El {
     El::new(NodeKind::Slot(SlotSpec {
         show: reference.into(),
         id: slot_id.into(),
@@ -350,8 +356,9 @@ pub fn mount(reference: impl Into<String>, slot_id: impl Into<String>, props: im
 }
 
 /// The old way to mount a panel, kept so older plugins build: `panel`
-/// ("<plugin-id>/<panel>") in a slot named `slot_id`. Regions are gone, so
+/// (`"<plugin-id>/<panel>"`) in a slot named `slot_id`. Regions are gone, so
 /// it's [`mount`] with `panel:<panel>`; use that.
+#[deprecated(note = "use `mount(\"panel:<plugin-id>/<panel>\", slot_id, props)` instead")]
 pub fn slot(slot_id: &str, panel: Option<&str>, props: impl Into<String>) -> El {
     mount(panel.map(|p| format!("panel:{p}")).unwrap_or_default(), slot_id, props)
 }
@@ -362,10 +369,7 @@ pub fn slot(slot_id: &str, panel: Option<&str>, props: impl Into<String>) -> El 
 /// resizes the PTY to fit. It fills the box it's put in, and its screen
 /// survives hot reloads.
 pub fn terminal(process_id: impl Into<String>) -> El {
-    El::new(NodeKind::Terminal(TerminalSpec {
-        process: process_id.into(),
-        font_size: None,
-    }))
+    El::new(NodeKind::Terminal(TerminalSpec { process: process_id.into(), font_size: None }))
 }
 
 /// A read-only view of a text file you opened with `host::file_open` (needs
@@ -374,11 +378,7 @@ pub fn terminal(process_id: impl Into<String>) -> El {
 /// scrollbar and the arrow/page keys, and ⌘C copies the clicked line. Scroll
 /// it from code with `host::file_view_scroll`. It fills the box it's put in.
 pub fn file_view(handle: u32) -> El {
-    El::new(NodeKind::FileView(FileViewSpec {
-        file: handle,
-        line_numbers: true,
-        font_size: None,
-    }))
+    El::new(NodeKind::FileView(FileViewSpec { file: handle, line_numbers: true, font_size: None }))
 }
 
 /// Children side by side (`Axis::Horizontal`) or stacked (`Axis::Vertical`)
@@ -387,12 +387,7 @@ pub fn file_view(handle: u32) -> El {
 /// `UiEvent::SplitResized((id, sizes))`: store them and pass them back here.
 /// Nest splits for any arrangement. Fills its box by default.
 pub fn split(id: impl Into<String>, axis: Axis, sizes: Vec<f32>) -> El {
-    El::new(NodeKind::Split(SplitSpec {
-        id: id.into(),
-        axis,
-        sizes,
-        min_size: 80.,
-    }))
+    El::new(NodeKind::Split(SplitSpec { id: id.into(), axis, sizes, min_size: 80. }))
 }
 
 /// Children float above everything (menus, popovers), anchored to the
@@ -515,131 +510,424 @@ pub fn faded(token: &str, opacity: f32) -> Color {
 
 /// Style methods shared by [`El`] and hover styles.
 pub trait Styled: Sized {
+    /// Add one style. The other methods call this; implement it to be [`Styled`].
     fn push_style(&mut self, style: Style);
 
+    /// Add one style and return `self`, for styles without a method of their own.
     fn with(mut self, style: Style) -> Self {
         self.push_style(style);
         self
     }
 
     // Flex layout
-    fn flex_row(self) -> Self { self.with(Style::FlexRow) }
-    fn flex_col(self) -> Self { self.with(Style::FlexCol) }
-    fn flex_wrap(self) -> Self { self.with(Style::FlexWrap) }
+    /// Lay children out in a row.
+    fn flex_row(self) -> Self {
+        self.with(Style::FlexRow)
+    }
+    /// Lay children out in a column.
+    fn flex_col(self) -> Self {
+        self.with(Style::FlexCol)
+    }
+    /// Wrap children onto more lines when they don't fit.
+    fn flex_wrap(self) -> Self {
+        self.with(Style::FlexWrap)
+    }
     /// Take `n` shares of the free space (CSS `flex: n 1 0`).
-    fn grow(self, n: f32) -> Self { self.with(Style::Grow(n)) }
+    fn grow(self, n: f32) -> Self {
+        self.with(Style::Grow(n))
+    }
     /// `grow(1.)`: fill the remaining space.
-    fn flex_1(self) -> Self { self.grow(1.) }
-    fn shrink(self, n: f32) -> Self { self.with(Style::Shrink(n)) }
+    fn flex_1(self) -> Self {
+        self.grow(1.)
+    }
+    /// How much this child gives up when space runs short, relative to its
+    /// siblings (CSS `flex-shrink`; 1 by default).
+    fn shrink(self, n: f32) -> Self {
+        self.with(Style::Shrink(n))
+    }
     /// Never shrink below the content size.
-    fn flex_none(self) -> Self { self.with(Style::Shrink(0.)) }
-    fn gap(self, px: f32) -> Self { self.with(Style::Gap(px)) }
-    fn items_start(self) -> Self { self.with(Style::Items(Align::Start)) }
-    fn items_center(self) -> Self { self.with(Style::Items(Align::Center)) }
-    fn items_end(self) -> Self { self.with(Style::Items(Align::End)) }
-    fn items_stretch(self) -> Self { self.with(Style::Items(Align::Stretch)) }
-    fn items_baseline(self) -> Self { self.with(Style::Items(Align::Baseline)) }
-    fn justify_start(self) -> Self { self.with(Style::Justify(Justify::Start)) }
-    fn justify_center(self) -> Self { self.with(Style::Justify(Justify::Center)) }
-    fn justify_end(self) -> Self { self.with(Style::Justify(Justify::End)) }
-    fn justify_between(self) -> Self { self.with(Style::Justify(Justify::Between)) }
-    fn justify_around(self) -> Self { self.with(Style::Justify(Justify::Around)) }
-    fn self_start(self) -> Self { self.with(Style::SelfAlign(Align::Start)) }
-    fn self_center(self) -> Self { self.with(Style::SelfAlign(Align::Center)) }
-    fn self_end(self) -> Self { self.with(Style::SelfAlign(Align::End)) }
-    fn self_stretch(self) -> Self { self.with(Style::SelfAlign(Align::Stretch)) }
+    fn flex_none(self) -> Self {
+        self.with(Style::Shrink(0.))
+    }
+    /// Space between children, in px.
+    fn gap(self, px: f32) -> Self {
+        self.with(Style::Gap(px))
+    }
+    /// Align children to the start of the cross axis (top of a row).
+    fn items_start(self) -> Self {
+        self.with(Style::Items(Align::Start))
+    }
+    /// Center children on the cross axis.
+    fn items_center(self) -> Self {
+        self.with(Style::Items(Align::Center))
+    }
+    /// Align children to the end of the cross axis.
+    fn items_end(self) -> Self {
+        self.with(Style::Items(Align::End))
+    }
+    /// Stretch children across the cross axis.
+    fn items_stretch(self) -> Self {
+        self.with(Style::Items(Align::Stretch))
+    }
+    /// Align children's text baselines (in a row).
+    fn items_baseline(self) -> Self {
+        self.with(Style::Items(Align::Baseline))
+    }
+    /// Pack children at the start of the main axis.
+    fn justify_start(self) -> Self {
+        self.with(Style::Justify(Justify::Start))
+    }
+    /// Center children on the main axis.
+    fn justify_center(self) -> Self {
+        self.with(Style::Justify(Justify::Center))
+    }
+    /// Pack children at the end of the main axis.
+    fn justify_end(self) -> Self {
+        self.with(Style::Justify(Justify::End))
+    }
+    /// Spread children out: first and last at the edges, equal space between.
+    fn justify_between(self) -> Self {
+        self.with(Style::Justify(Justify::Between))
+    }
+    /// Spread children out with equal space around each.
+    fn justify_around(self) -> Self {
+        self.with(Style::Justify(Justify::Around))
+    }
+    /// Align this child to the start of its parent's cross axis.
+    fn self_start(self) -> Self {
+        self.with(Style::SelfAlign(Align::Start))
+    }
+    /// Center this child on its parent's cross axis.
+    fn self_center(self) -> Self {
+        self.with(Style::SelfAlign(Align::Center))
+    }
+    /// Align this child to the end of its parent's cross axis.
+    fn self_end(self) -> Self {
+        self.with(Style::SelfAlign(Align::End))
+    }
+    /// Stretch this child across its parent's cross axis.
+    fn self_stretch(self) -> Self {
+        self.with(Style::SelfAlign(Align::Stretch))
+    }
 
     // Sizing
-    fn w(self, px: f32) -> Self { self.with(Style::W(Length::Px(px))) }
-    fn h(self, px: f32) -> Self { self.with(Style::H(Length::Px(px))) }
+    /// Width in px.
+    fn w(self, px: f32) -> Self {
+        self.with(Style::W(Length::Px(px)))
+    }
+    /// Height in px.
+    fn h(self, px: f32) -> Self {
+        self.with(Style::H(Length::Px(px)))
+    }
     /// Width as a fraction of the parent (1.0 = full).
-    fn w_frac(self, f: f32) -> Self { self.with(Style::W(Length::Fraction(f))) }
-    fn h_frac(self, f: f32) -> Self { self.with(Style::H(Length::Fraction(f))) }
-    fn w_full(self) -> Self { self.w_frac(1.) }
-    fn h_full(self) -> Self { self.h_frac(1.) }
-    fn size_full(self) -> Self { self.w_full().h_full() }
-    fn w_auto(self) -> Self { self.with(Style::W(Length::Auto)) }
-    fn size(self, px: f32) -> Self { self.w(px).h(px) }
-    fn min_w(self, px: f32) -> Self { self.with(Style::MinW(Length::Px(px))) }
-    fn min_h(self, px: f32) -> Self { self.with(Style::MinH(Length::Px(px))) }
+    fn w_frac(self, f: f32) -> Self {
+        self.with(Style::W(Length::Fraction(f)))
+    }
+    /// Height as a fraction of the parent (1.0 = full).
+    fn h_frac(self, f: f32) -> Self {
+        self.with(Style::H(Length::Fraction(f)))
+    }
+    /// As wide as the parent.
+    fn w_full(self) -> Self {
+        self.w_frac(1.)
+    }
+    /// As tall as the parent.
+    fn h_full(self) -> Self {
+        self.h_frac(1.)
+    }
+    /// As wide and as tall as the parent.
+    fn size_full(self) -> Self {
+        self.w_full().h_full()
+    }
+    /// As wide as its content.
+    fn w_auto(self) -> Self {
+        self.with(Style::W(Length::Auto))
+    }
+    /// As tall as its content. On a [`mount`], the panel it shows is as
+    /// tall as its own content too (one in a scrolling column, say), rather
+    /// than filling the box the mount is in.
+    fn h_auto(self) -> Self {
+        self.with(Style::H(Length::Auto))
+    }
+    /// Width and height in px.
+    fn size(self, px: f32) -> Self {
+        self.w(px).h(px)
+    }
+    /// Minimum width in px.
+    fn min_w(self, px: f32) -> Self {
+        self.with(Style::MinW(Length::Px(px)))
+    }
+    /// Minimum height in px.
+    fn min_h(self, px: f32) -> Self {
+        self.with(Style::MinH(Length::Px(px)))
+    }
     /// Let a flex child shrink below its content width (needed for truncation).
-    fn min_w_0(self) -> Self { self.min_w(0.) }
+    fn min_w_0(self) -> Self {
+        self.min_w(0.)
+    }
     /// Let a flex child shrink below its content height (needed for scrolling).
-    fn min_h_0(self) -> Self { self.min_h(0.) }
-    fn max_w(self, px: f32) -> Self { self.with(Style::MaxW(Length::Px(px))) }
-    fn max_h(self, px: f32) -> Self { self.with(Style::MaxH(Length::Px(px))) }
+    fn min_h_0(self) -> Self {
+        self.min_h(0.)
+    }
+    /// Maximum width in px.
+    fn max_w(self, px: f32) -> Self {
+        self.with(Style::MaxW(Length::Px(px)))
+    }
+    /// Maximum height in px.
+    fn max_h(self, px: f32) -> Self {
+        self.with(Style::MaxH(Length::Px(px)))
+    }
 
     // Spacing
-    fn p(self, px: f32) -> Self { self.with(Style::P(px)) }
-    fn px(self, px: f32) -> Self { self.with(Style::Px(px)) }
-    fn py(self, px: f32) -> Self { self.with(Style::Py(px)) }
-    fn pt(self, px: f32) -> Self { self.with(Style::Pt(px)) }
-    fn pr(self, px: f32) -> Self { self.with(Style::Pr(px)) }
-    fn pb(self, px: f32) -> Self { self.with(Style::Pb(px)) }
-    fn pl(self, px: f32) -> Self { self.with(Style::Pl(px)) }
-    fn m(self, px: f32) -> Self { self.with(Style::M(px)) }
-    fn mx(self, px: f32) -> Self { self.with(Style::Mx(px)) }
-    fn my(self, px: f32) -> Self { self.with(Style::My(px)) }
-    fn mt(self, px: f32) -> Self { self.with(Style::Mt(px)) }
-    fn mr(self, px: f32) -> Self { self.with(Style::Mr(px)) }
-    fn mb(self, px: f32) -> Self { self.with(Style::Mb(px)) }
-    fn ml(self, px: f32) -> Self { self.with(Style::Ml(px)) }
+    /// Padding on all sides, in px.
+    fn p(self, px: f32) -> Self {
+        self.with(Style::P(px))
+    }
+    /// Padding left and right, in px.
+    fn px(self, px: f32) -> Self {
+        self.with(Style::Px(px))
+    }
+    /// Padding top and bottom, in px.
+    fn py(self, px: f32) -> Self {
+        self.with(Style::Py(px))
+    }
+    /// Padding at the top, in px.
+    fn pt(self, px: f32) -> Self {
+        self.with(Style::Pt(px))
+    }
+    /// Padding on the right, in px.
+    fn pr(self, px: f32) -> Self {
+        self.with(Style::Pr(px))
+    }
+    /// Padding at the bottom, in px.
+    fn pb(self, px: f32) -> Self {
+        self.with(Style::Pb(px))
+    }
+    /// Padding on the left, in px.
+    fn pl(self, px: f32) -> Self {
+        self.with(Style::Pl(px))
+    }
+    /// Margin on all sides, in px.
+    fn m(self, px: f32) -> Self {
+        self.with(Style::M(px))
+    }
+    /// Margin left and right, in px.
+    fn mx(self, px: f32) -> Self {
+        self.with(Style::Mx(px))
+    }
+    /// Margin top and bottom, in px.
+    fn my(self, px: f32) -> Self {
+        self.with(Style::My(px))
+    }
+    /// Margin at the top, in px.
+    fn mt(self, px: f32) -> Self {
+        self.with(Style::Mt(px))
+    }
+    /// Margin on the right, in px.
+    fn mr(self, px: f32) -> Self {
+        self.with(Style::Mr(px))
+    }
+    /// Margin at the bottom, in px.
+    fn mb(self, px: f32) -> Self {
+        self.with(Style::Mb(px))
+    }
+    /// Margin on the left, in px.
+    fn ml(self, px: f32) -> Self {
+        self.with(Style::Ml(px))
+    }
 
     // Positioning
-    fn absolute(self) -> Self { self.with(Style::Absolute) }
-    fn relative(self) -> Self { self.with(Style::Relative) }
-    fn top(self, px: f32) -> Self { self.with(Style::Top(px)) }
-    fn right(self, px: f32) -> Self { self.with(Style::Right(px)) }
-    fn bottom(self, px: f32) -> Self { self.with(Style::Bottom(px)) }
-    fn left(self, px: f32) -> Self { self.with(Style::Left(px)) }
-    fn inset(self, px: f32) -> Self { self.with(Style::Inset(px)) }
-    fn overflow_hidden(self) -> Self { self.with(Style::OverflowHidden) }
+    /// Take this element out of the flow and place it with [`Styled::top`] and
+    /// friends, relative to its nearest [`Styled::relative`] ancestor.
+    fn absolute(self) -> Self {
+        self.with(Style::Absolute)
+    }
+    /// Make this element the box its [`Styled::absolute`] children are placed in.
+    fn relative(self) -> Self {
+        self.with(Style::Relative)
+    }
+    /// For [`Styled::absolute`]: offset from the top, in px.
+    fn top(self, px: f32) -> Self {
+        self.with(Style::Top(px))
+    }
+    /// For [`Styled::absolute`]: offset from the right, in px.
+    fn right(self, px: f32) -> Self {
+        self.with(Style::Right(px))
+    }
+    /// For [`Styled::absolute`]: offset from the bottom, in px.
+    fn bottom(self, px: f32) -> Self {
+        self.with(Style::Bottom(px))
+    }
+    /// For [`Styled::absolute`]: offset from the left, in px.
+    fn left(self, px: f32) -> Self {
+        self.with(Style::Left(px))
+    }
+    /// For [`Styled::absolute`]: the same offset from all four sides, in px.
+    fn inset(self, px: f32) -> Self {
+        self.with(Style::Inset(px))
+    }
+    /// Clip children to this element's box.
+    fn overflow_hidden(self) -> Self {
+        self.with(Style::OverflowHidden)
+    }
     /// Scroll vertically. The element needs an `id`.
-    fn scroll_y(self) -> Self { self.with(Style::ScrollY) }
-    fn scroll_x(self) -> Self { self.with(Style::ScrollX) }
+    fn scroll_y(self) -> Self {
+        self.with(Style::ScrollY)
+    }
+    /// Scroll horizontally. The element needs an `id`.
+    fn scroll_x(self) -> Self {
+        self.with(Style::ScrollX)
+    }
 
     // Look
-    fn bg(self, color: impl Into<Color>) -> Self { self.with(Style::Bg(color.into())) }
-    fn border(self, px: f32) -> Self { self.with(Style::Border(px)) }
-    fn border_1(self) -> Self { self.border(1.) }
-    fn border_t(self, px: f32) -> Self { self.with(Style::BorderT(px)) }
-    fn border_r(self, px: f32) -> Self { self.with(Style::BorderR(px)) }
-    fn border_b(self, px: f32) -> Self { self.with(Style::BorderB(px)) }
-    fn border_l(self, px: f32) -> Self { self.with(Style::BorderL(px)) }
-    fn border_color(self, color: impl Into<Color>) -> Self { self.with(Style::BorderColor(color.into())) }
-    fn rounded(self, px: f32) -> Self { self.with(Style::Rounded(px)) }
-    fn rounded_full(self) -> Self { self.rounded(9999.) }
-    fn shadow(self) -> Self { self.with(Style::Shadow) }
-    fn opacity(self, opacity: f32) -> Self { self.with(Style::Opacity(opacity)) }
+    /// Background color (a theme token, [`rgba`] or [`faded`]).
+    fn bg(self, color: impl Into<Color>) -> Self {
+        self.with(Style::Bg(color.into()))
+    }
+    /// Border on all sides, `px` wide.
+    fn border(self, px: f32) -> Self {
+        self.with(Style::Border(px))
+    }
+    /// A 1px border on all sides.
+    fn border_1(self) -> Self {
+        self.border(1.)
+    }
+    /// Border at the top, `px` wide.
+    fn border_t(self, px: f32) -> Self {
+        self.with(Style::BorderT(px))
+    }
+    /// Border on the right, `px` wide.
+    fn border_r(self, px: f32) -> Self {
+        self.with(Style::BorderR(px))
+    }
+    /// Border at the bottom, `px` wide.
+    fn border_b(self, px: f32) -> Self {
+        self.with(Style::BorderB(px))
+    }
+    /// Border on the left, `px` wide.
+    fn border_l(self, px: f32) -> Self {
+        self.with(Style::BorderL(px))
+    }
+    /// The border's color (the theme's `border` if unset).
+    fn border_color(self, color: impl Into<Color>) -> Self {
+        self.with(Style::BorderColor(color.into()))
+    }
+    /// Corner radius in px.
+    fn rounded(self, px: f32) -> Self {
+        self.with(Style::Rounded(px))
+    }
+    /// Fully rounded: a pill, or a circle if square.
+    fn rounded_full(self) -> Self {
+        self.rounded(9999.)
+    }
+    /// A drop shadow (for floating boxes).
+    fn shadow(self) -> Self {
+        self.with(Style::Shadow)
+    }
+    /// Opacity of the element and its children, 0 (invisible) to 1.
+    fn opacity(self, opacity: f32) -> Self {
+        self.with(Style::Opacity(opacity))
+    }
 
     // Text
-    fn text_color(self, color: impl Into<Color>) -> Self { self.with(Style::TextColor(color.into())) }
-    fn text_size(self, px: f32) -> Self { self.with(Style::TextSize(px)) }
-    fn text_xs(self) -> Self { self.text_size(11.) }
-    fn text_sm(self) -> Self { self.text_size(13.) }
-    fn text_base(self) -> Self { self.text_size(14.) }
-    fn text_lg(self) -> Self { self.text_size(16.) }
-    fn text_xl(self) -> Self { self.text_size(19.) }
-    fn weight(self, weight: Weight) -> Self { self.with(Style::FontWeight(weight)) }
-    fn medium(self) -> Self { self.weight(Weight::Medium) }
-    fn semibold(self) -> Self { self.weight(Weight::Semibold) }
-    fn bold(self) -> Self { self.weight(Weight::Bold) }
-    fn mono(self) -> Self { self.with(Style::Mono) }
-    fn italic(self) -> Self { self.with(Style::Italic) }
+    /// Text and icon color, inherited by children.
+    fn text_color(self, color: impl Into<Color>) -> Self {
+        self.with(Style::TextColor(color.into()))
+    }
+    /// Font size in px, inherited by children.
+    fn text_size(self, px: f32) -> Self {
+        self.with(Style::TextSize(px))
+    }
+    /// 11px text.
+    fn text_xs(self) -> Self {
+        self.text_size(11.)
+    }
+    /// 13px text.
+    fn text_sm(self) -> Self {
+        self.text_size(13.)
+    }
+    /// 14px text.
+    fn text_base(self) -> Self {
+        self.text_size(14.)
+    }
+    /// 16px text.
+    fn text_lg(self) -> Self {
+        self.text_size(16.)
+    }
+    /// 19px text.
+    fn text_xl(self) -> Self {
+        self.text_size(19.)
+    }
+    /// Font weight, inherited by children.
+    fn weight(self, weight: Weight) -> Self {
+        self.with(Style::FontWeight(weight))
+    }
+    /// Medium weight.
+    fn medium(self) -> Self {
+        self.weight(Weight::Medium)
+    }
+    /// Semibold weight.
+    fn semibold(self) -> Self {
+        self.weight(Weight::Semibold)
+    }
+    /// Bold weight.
+    fn bold(self) -> Self {
+        self.weight(Weight::Bold)
+    }
+    /// The app's monospace font.
+    fn mono(self) -> Self {
+        self.with(Style::Mono)
+    }
+    /// Italic text.
+    fn italic(self) -> Self {
+        self.with(Style::Italic)
+    }
     /// Line height as a multiple of the font size.
-    fn line_height(self, multiple: f32) -> Self { self.with(Style::LineHeight(multiple)) }
+    fn line_height(self, multiple: f32) -> Self {
+        self.with(Style::LineHeight(multiple))
+    }
     /// One line, cut off with "…".
-    fn truncate(self) -> Self { self.with(Style::Truncate) }
-    fn text_center(self) -> Self { self.with(Style::TextCenter) }
-    fn text_right(self) -> Self { self.with(Style::TextRight) }
-    fn nowrap(self) -> Self { self.with(Style::Nowrap) }
-    fn underline(self) -> Self { self.with(Style::Underline) }
-    fn strikethrough(self) -> Self { self.with(Style::Strikethrough) }
-    fn cursor(self, cursor: CursorStyle) -> Self { self.with(Style::Cursor(cursor)) }
-    fn cursor_pointer(self) -> Self { self.cursor(CursorStyle::Pointer) }
-    fn cursor_text(self) -> Self { self.cursor(CursorStyle::Text) }
+    fn truncate(self) -> Self {
+        self.with(Style::Truncate)
+    }
+    /// Center text in its box.
+    fn text_center(self) -> Self {
+        self.with(Style::TextCenter)
+    }
+    /// Align text to the right of its box.
+    fn text_right(self) -> Self {
+        self.with(Style::TextRight)
+    }
+    /// Keep text on one line (it overflows rather than wraps).
+    fn nowrap(self) -> Self {
+        self.with(Style::Nowrap)
+    }
+    /// Underlined text.
+    fn underline(self) -> Self {
+        self.with(Style::Underline)
+    }
+    /// Struck-through text.
+    fn strikethrough(self) -> Self {
+        self.with(Style::Strikethrough)
+    }
+    /// The pointer's shape over this element.
+    fn cursor(self, cursor: CursorStyle) -> Self {
+        self.with(Style::Cursor(cursor))
+    }
+    /// The pointing-hand cursor (clickable things; `on_click` sets it).
+    fn cursor_pointer(self) -> Self {
+        self.cursor(CursorStyle::Pointer)
+    }
+    /// The text I-beam cursor.
+    fn cursor_text(self) -> Self {
+        self.cursor(CursorStyle::Text)
+    }
     /// Dragging this element moves the window (custom title bars).
-    fn window_drag(self) -> Self { self.with(Style::WindowDrag) }
+    fn window_drag(self) -> Self {
+        self.with(Style::WindowDrag)
+    }
     /// For [`image`]: fill the box, cropping rather than letterboxing.
-    fn object_cover(self) -> Self { self.with(Style::ObjectCover) }
+    fn object_cover(self) -> Self {
+        self.with(Style::ObjectCover)
+    }
 }

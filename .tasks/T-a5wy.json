@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795491926,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-restart-handover, merged: plugin states handed over by source as well as id (new serde(default) field; old handoffs go to the copy), the hidden built-in's init effects held and applied only if no copy hides it; restart settles again after the curtain (readers parked, events handled, provider OUTBOX empty) with the last check and exec in one update, bounded at 3 s; an Inheritable guard restores CLOEXEC on every error; discarded sessions get SIGTERM then SIGKILL to their group and are reaped. Left: discarded sessions' fds stay open (CLOEXEC); an old-format handoff with a copy that has no base dir can give the built-in the copy's state once.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795490030,
+  "description": "From the 2026-11-23 code review.\n\n- **Customized built-ins lose their saved state on restart** (confirmed): the hidden built-in loads first and its `swap_in` (`old == None`) takes `HANDED_OVER_STATE[id]`, the copy's state (`src/plugins/manager.rs:885`). Hand state only to the entry `active()` picks, or key it by (origin, key). The hidden built-in's `init` effects also apply under the shared id.\n- **Quiet check before an async gap** (`src/handoff.rs:341-375`): `all_quiet` runs before `curtain::raise(...).await` (up to ~2 s, app live). A new session or an undelivered command in `agent::plugins::OUTBOX` can be lost at `exec`. Re-check and refuse new sessions right before exec; require an empty OUTBOX.\n- **Close-on-exec not restored on early errors** in `hand_over_and_exec` (`src/handoff.rs:433-474`): `?` returns after sessions cleared CLOEXEC skip the restore, so pipes leak into later children. Use a guard.\n- **Discarded handoff sessions** (version mismatch, unclaimed thread) get SIGTERM but are never reaped and their fds aren't CLOEXEC (`src/handoff.rs:215-279`).",
+  "id": "T-a5wy",
+  "labels": [
+    "restart"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "done",
+  "title": "Restart in place: state handover to customized built-ins, async gap, fd hygiene",
+  "updated": 1795491926
+}

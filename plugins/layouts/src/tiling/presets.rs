@@ -42,9 +42,6 @@ impl Tiling {
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let threads: Vec<String> = threads.into_iter().map(|t| t.id).collect();
         self.arrange(preset, host::active_thread().as_deref(), &threads);
-        if self.awaiting_terminal.is_some() {
-            host::run_command("hal.terminal/new-terminal");
-        }
         focus_view_soon(self.focused);
     }
 
@@ -61,15 +58,20 @@ impl Tiling {
         self.query = None;
         self.confirm_close = None;
         self.awaiting_thread = None;
-        self.awaiting_terminal = None;
         self.added = None;
-        self.flash = None;
+        self.resize = None;
 
         let old = std::mem::replace(&mut self.root, Tile::Pane(Pane::new(0, "")));
         let mut order = Vec::new();
         old.pane_ids(&mut order);
         // Panes in the order they were last used, then reading order.
-        let ids: Vec<u32> = self.recent.iter().copied().filter(|id| order.contains(id)).chain(order.iter().copied()).collect();
+        let ids: Vec<u32> = self
+            .recent
+            .iter()
+            .copied()
+            .filter(|id| order.contains(id))
+            .chain(order.iter().copied())
+            .collect();
         let first = self.command_pane_in(&old);
         let shown_threads = std::iter::once(first).chain(ids.iter().copied()).filter_map(|id| {
             old.pane(id)?.show.strip_prefix("thread:").filter(|t| !t.is_empty()).map(str::to_owned)
@@ -83,7 +85,9 @@ impl Tiling {
 
         let mut taken: Vec<u32> = Vec::new();
         let mut pane_for = |reference: &str, next_id: &mut u32| -> Pane {
-            let existing = ids.iter().find(|id| !taken.contains(id) && old.pane(**id).is_some_and(|p| p.show == reference));
+            let existing = ids.iter().find(|id| {
+                !taken.contains(id) && old.pane(**id).is_some_and(|p| p.show == reference)
+            });
             match existing.and_then(|id| old.pane(*id)) {
                 Some(p) => {
                     taken.push(p.id);
@@ -115,16 +119,14 @@ impl Tiling {
             }
             Preset::TerminalBelow => {
                 // A terminal (or the tabbed panel) some pane shows already,
-                // else a new one, which arrives in this pane (see
-                // `awaiting_terminal`); the tabbed panel holds the place till then.
+                // else the tabbed panel, which starts a shell when it's
+                // mounted with none.
                 let shown = ids
                     .iter()
                     .filter_map(|id| old.pane(*id))
                     .find(|p| p.show.starts_with("terminal:") || p.show == TERMINAL);
-                let terminal = pane_for(shown.map_or(TERMINAL, |p| p.show.as_str()), &mut self.next_id);
-                if shown.is_none() {
-                    self.awaiting_terminal = Some(terminal.id);
-                }
+                let terminal =
+                    pane_for(shown.map_or(TERMINAL, |p| p.show.as_str()), &mut self.next_id);
                 pair(Axis::Vertical, vec![0.7, 0.3], main, terminal, &mut self.next_id)
             }
             Preset::FilesBeside => {

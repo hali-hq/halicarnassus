@@ -4,14 +4,17 @@ use super::*;
 
 impl Tiling {
     pub(super) fn drop_pane(&mut self, source: u32, target: u32, edge: DropEdge) {
-        if source == target || self.root.pane(source).is_none() || self.root.pane(target).is_none() {
+        if source == target || self.root.pane(source).is_none() || self.root.pane(target).is_none()
+        {
             return;
         }
         let (axis, before) = match edge {
             DropEdge::Center => {
                 // Swap what the two panes show (and the names the user gave it).
                 let shown = |p: &Pane| (p.show.clone(), p.name.clone());
-                let (Some(a), Some(b)) = (self.root.pane(source).map(shown), self.root.pane(target).map(shown)) else {
+                let (Some(a), Some(b)) =
+                    (self.root.pane(source).map(shown), self.root.pane(target).map(shown))
+                else {
                     return;
                 };
                 for (id, (show, name)) in [(source, b), (target, a)] {
@@ -64,14 +67,18 @@ impl Tiling {
                 if let Some((pane, ix)) = pane_and_tab(&drop.action, "tab-drop:") {
                     let after = matches!(drop.edge, DropEdge::Right | DropEdge::Bottom);
                     self.drop_tab(pane, &drop.payload, Some(ix + usize::from(after)))
-                } else if let Some(pane) = drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok()) {
+                } else if let Some(pane) =
+                    drop.action.strip_prefix("tab-strip:").and_then(|s| s.parse().ok())
+                {
                     self.drop_tab(pane, &drop.payload, None)
                 } else {
                     false
                 }
             }
             UiEvent::Dropped(drop) => {
-                let pane = |s: &str, prefix: &str| s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok());
+                let pane = |s: &str, prefix: &str| {
+                    s.strip_prefix(prefix).and_then(|s| s.parse::<u32>().ok())
+                };
                 match (pane(&drop.payload, "pane:"), pane(&drop.action, "tile-drop:")) {
                     (Some(source), Some(target)) => {
                         self.drop_pane(source, target, drop.edge);
@@ -81,8 +88,10 @@ impl Tiling {
                 }
             }
             UiEvent::ReferenceDropped(drop) => {
-                let target = drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse::<u32>().ok());
-                let changed = target.is_some_and(|target| self.drop_reference(&drop.payload, target, drop.edge));
+                let target =
+                    drop.action.strip_prefix("tile-drop:").and_then(|s| s.parse::<u32>().ok());
+                let changed = target
+                    .is_some_and(|target| self.drop_reference(&drop.payload, target, drop.edge));
                 if changed
                     && let Some(thread) = drop.payload.strip_prefix("thread:")
                     && host::active_thread().as_deref() != Some(thread)
@@ -96,10 +105,10 @@ impl Tiling {
                 if let Some(changed) = self.tab_menu_input(&state.id, &state.text, None) {
                     return changed;
                 }
-                if state.id == GHOST_INPUT {
-                    // A ghost only moves: what's typed goes nowhere.
+                if state.id == GHOST_INPUT || state.id == RESIZE_INPUT {
+                    // A ghost or a divider only moves: what's typed goes nowhere.
                     if !state.text.is_empty() {
-                        host::set_input_text(GHOST_INPUT, "");
+                        host::set_input_text(&state.id, "");
                     }
                 } else if let Some(id) = picker_input(&state.id) {
                     self.query = Some((id, state.text.clone()));
@@ -113,29 +122,50 @@ impl Tiling {
             // fills now. The host can't tell, as the field is in our own
             // view, and something may have focused another pane since the
             // split (closing ⌘K hands the keyboard back to where it was).
-            UiEvent::InputFocus((id, true)) => picker_input(id).is_some_and(|pane| self.focus_picker(pane)),
+            UiEvent::InputFocus((id, true)) => {
+                picker_input(id).is_some_and(|pane| self.focus_picker(pane))
+            }
+            // The keyboard went elsewhere (a click in a pane, ⌥⌘ + arrow):
+            // resize mode is over, with the sizes as they are.
+            UiEvent::InputFocus((id, false)) if id == RESIZE_INPUT => self.end_resize(true),
             UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => self.ghost_key(key),
+            UiEvent::InputKey((state, key)) if state.id == RESIZE_INPUT => {
+                let changed = self.resize_key(key);
+                // Over (Enter, Escape): back to the pane.
+                if self.resize.is_none() {
+                    self.give_keyboard(self.focused());
+                }
+                changed
+            }
             UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
                 Some(id) => self.picker_key(id, key),
                 None => self.tab_menu_input(&state.id, &state.text, Some(key)).unwrap_or(false),
             },
             UiEvent::Timer(token) => {
-                if let Some(generation) = token.strip_prefix("tile-flash:").and_then(|g| g.parse::<u32>().ok()) {
-                    if self.flash.is_some_and(|f| f.generation == generation) {
-                        self.flash = None;
+                if token.starts_with("tile-focus-resize") {
+                    if self.resize.is_some() {
+                        host::focus_input(RESIZE_INPUT);
                     }
-                } else if let Some(pane) = token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok()) {
+                } else if let Some(pane) =
+                    token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok())
+                {
                     if self.tab_menu.as_ref().is_some_and(|m| m.pane == pane) {
                         // Selected, so typing replaces the name.
                         host::select_input(&tab_name_input(pane));
                     }
                 } else if token.starts_with("tile-focus-ghost") && self.ghost.is_some() {
                     host::focus_input(GHOST_INPUT);
-                } else if let Some(id) = token.strip_prefix("tile-focus-view:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
+                } else if let Some(id) = token
+                    .strip_prefix("tile-focus-view:")
+                    .and_then(|s| s.split(':').next()?.parse::<u32>().ok())
+                {
                     if let Some(view) = self.pane_view(id) {
                         host::focus_view(view);
                     }
-                } else if let Some(id) = token.strip_prefix("tile-focus:").and_then(|s| s.split(':').next()?.parse::<u32>().ok()) {
+                } else if let Some(id) = token
+                    .strip_prefix("tile-focus:")
+                    .and_then(|s| s.split(':').next()?.parse::<u32>().ok())
+                {
                     host::focus_input(&filter_id(id));
                 }
                 false
@@ -174,6 +204,13 @@ impl Tiling {
     }
 
     pub(super) fn action(&mut self, action: &str) -> bool {
+        if let Some(dividers) = action.strip_prefix(DIVIDER_CLICK).and_then(|a| a.strip_prefix(':'))
+        {
+            if self.select_clicked(dividers) {
+                focus_resize_field();
+            }
+            return false;
+        }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         let (pane, rest) = arg.split_once(':').unwrap_or((arg, ""));
         let pane: Option<u32> = pane.parse().ok();
@@ -198,7 +235,7 @@ impl Tiling {
                 }
                 false
             }
-            // A click on a pane's header, off its buttons, grip and title.
+            // A click on a pane's header, off its buttons and title.
             ("tile-focus-pane", Some(id)) => {
                 let changed = self.focus_pane(id);
                 self.give_keyboard(id);

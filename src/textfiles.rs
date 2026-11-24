@@ -194,10 +194,7 @@ impl TextFile {
             file: RwLock::new(Arc::new(file)),
             size: AtomicU64::new(size),
             binary,
-            index: Mutex::new(Index {
-                checkpoints: vec![0],
-                ..Index::default()
-            }),
+            index: Mutex::new(Index { checkpoints: vec![0], ..Index::default() }),
             cancel: AtomicBool::new(false),
             cache: Mutex::new(BlockCache::default()),
             find: Mutex::new(None),
@@ -261,7 +258,8 @@ impl TextFile {
     /// ASCII letters match either case.
     pub fn find(self: &Arc<Self>, query: &str, case_sensitive: bool) {
         let mut current = self.find.lock().unwrap();
-        if current.as_ref().is_some_and(|f| f.query == query && f.case_sensitive == case_sensitive) {
+        if current.as_ref().is_some_and(|f| f.query == query && f.case_sensitive == case_sensitive)
+        {
             return;
         }
         if let Some(old) = current.take() {
@@ -331,7 +329,8 @@ impl TextFile {
                 if find.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let want = (FIND_CHUNK + overlap).min(usize::try_from(size - offset).unwrap_or(usize::MAX));
+                let want = (FIND_CHUNK + overlap)
+                    .min(usize::try_from(size - offset).unwrap_or(usize::MAX));
                 let n = match read_full(&file, &mut buf[..want], offset) {
                     Ok(n) if n > 0 => n,
                     // Shrunk (it's reopened, cancelling this) or unreadable:
@@ -470,10 +469,7 @@ impl TextFile {
         *self.file.write().unwrap() = Arc::new(file.0);
         self.reopens.fetch_add(1, Ordering::Relaxed);
         self.size.store(file.1, Ordering::Relaxed);
-        *self.index.lock().unwrap() = Index {
-            checkpoints: vec![0],
-            ..Index::default()
-        };
+        *self.index.lock().unwrap() = Index { checkpoints: vec![0], ..Index::default() };
         self.clear_cache();
         // Search again for the same thing; under one lock, so a query the
         // user types meanwhile isn't replaced by the old one.
@@ -705,7 +701,9 @@ impl Find {
         Some(match (from, forward) {
             (None, true) => first,
             (None, false) => last,
-            (Some(from), true) => lines.get(lines.partition_point(|&l| l <= from)).copied().unwrap_or(first),
+            (Some(from), true) => {
+                lines.get(lines.partition_point(|&l| l <= from)).copied().unwrap_or(first)
+            }
             (Some(from), false) => {
                 let ix = lines.partition_point(|&l| l < from);
                 if ix == 0 { last } else { lines[ix - 1] }
@@ -745,13 +743,7 @@ struct LineReader<'a> {
 
 impl<'a> LineReader<'a> {
     fn new(file: &'a File, from: u64, end: u64) -> Self {
-        LineReader {
-            file,
-            buf_at: from,
-            buf: Vec::new(),
-            pos: 0,
-            end,
-        }
+        LineReader { file, buf_at: from, buf: Vec::new(), pos: 0, end }
     }
 
     /// Make sure there are unread bytes; false at the end of the file.
@@ -846,12 +838,7 @@ fn registry() -> &'static Registry {
 
 /// A plugin's open file, for the native view.
 pub fn get(plugin: &str, handle: u32) -> Option<Arc<TextFile>> {
-    registry()
-        .files
-        .lock()
-        .unwrap()
-        .get(&(plugin.to_owned(), handle))
-        .cloned()
+    registry().files.lock().unwrap().get(&(plugin.to_owned(), handle)).cloned()
 }
 
 /// Close everything a plugin opened (it was disabled, or declined).
@@ -875,11 +862,7 @@ pub fn open(host: &mut HostState, path: &str) -> Result<u32, String> {
     gate(host, true)?;
     let file = TextFile::open(Path::new(path)).map_err(|err| format!("{path}: {err}"))?;
     let handle = registry().next.fetch_add(1, Ordering::Relaxed) + 1;
-    registry()
-        .files
-        .lock()
-        .unwrap()
-        .insert((host.plugin_id.clone(), handle), file);
+    registry().files.lock().unwrap().insert((host.plugin_id.clone(), handle), file);
     Ok(handle)
 }
 
@@ -908,7 +891,9 @@ fn list_folder(dir: &Path) -> io::Result<Vec<t::FolderEntry>> {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         // Follow links (a link to a folder is a folder); a dangling one is a file.
-        let Ok(meta) = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()) else { continue };
+        let Ok(meta) = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()) else {
+            continue;
+        };
         let modified = meta
             .modified()
             .ok()
@@ -922,7 +907,9 @@ fn list_folder(dir: &Path) -> io::Result<Vec<t::FolderEntry>> {
             modified,
         });
     }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     Ok(out)
 }
 
@@ -940,7 +927,13 @@ pub fn info(host: &mut HostState, handle: u32) -> Option<t::FileInfo> {
     })
 }
 
-pub fn lines(host: &mut HostState, handle: u32, start: u64, count: u32, max_line_bytes: u32) -> Vec<String> {
+pub fn lines(
+    host: &mut HostState,
+    handle: u32,
+    start: u64,
+    count: u32,
+    max_line_bytes: u32,
+) -> Vec<String> {
     if gate(host, false).is_err() {
         return Vec::new();
     }
@@ -1004,12 +997,7 @@ fn cursor_of(host: &HostState, handle: u32, file: &TextFile) -> Option<u64> {
 }
 
 pub fn close(host: &mut HostState, handle: u32) {
-    if let Some(file) = registry()
-        .files
-        .lock()
-        .unwrap()
-        .remove(&(host.plugin_id.clone(), handle))
-    {
+    if let Some(file) = registry().files.lock().unwrap().remove(&(host.plugin_id.clone(), handle)) {
         file.cancel();
     }
 }
@@ -1102,7 +1090,12 @@ mod tests {
         assert_eq!(file.current_find().unwrap().info().matches, 0);
 
         // Appended: the partial last line is finished, and new lines come.
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"o\nthree two\n").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"o\nthree two\n")
+            .unwrap();
         eventually("growth", || file.line_count() == 3 && file.is_indexed());
         assert_eq!(file.lines(0, 10, 100), ["one", "two", "three two"]);
         assert_eq!(file.info().size, 18);
@@ -1126,7 +1119,12 @@ mod tests {
         let file = indexed(&path);
         let find = searched(&file, "boom", true);
         assert_eq!(find.info().matches, 0);
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"ok\nboom\n").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"ok\nboom\n")
+            .unwrap();
         eventually("search over new lines", || find.info().done && find.info().matches == 1);
         assert_eq!(find.next(None, true), Some(1));
     }
@@ -1207,7 +1205,8 @@ mod folder_tests {
         std::fs::write(dir.join("b.txt"), "hi").unwrap();
         std::fs::write(dir.join("a.log"), "x").unwrap();
         let entries = list_folder(&dir).unwrap();
-        let names: Vec<(&str, bool, bool)> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.ignored)).collect();
+        let names: Vec<(&str, bool, bool)> =
+            entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.ignored)).collect();
         assert_eq!(
             names,
             [

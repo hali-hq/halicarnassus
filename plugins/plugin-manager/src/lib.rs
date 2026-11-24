@@ -1,7 +1,9 @@
 //! The Plugins and Layout sections of Settings: see what's running,
-//! customize any plugin with Claude (edits hot-reload), create new ones from
-//! an idea, and arrange the window: pick a layout and open any panel in a
-//! pane.
+//! customize any plugin with Claude, load (publish) changes to their source,
+//! create new ones from an idea, and arrange the window: pick a layout and
+//! open any panel in a pane.
+
+mod log;
 
 use hal_sdk::*;
 
@@ -23,17 +25,20 @@ struct Manager {
     idea: String,
     /// The Plugins section view that last took Settings' `setting` prop.
     took_prop: Option<u64>,
+    /// The Log panes.
+    logs: log::Logs,
 }
 persist!(Manager { creating, name, idea });
 
 impl Plugin for Manager {
     fn manifest(&self) -> Manifest {
-        manifest("hal.plugins", "Plugins")
+        let mut m = manifest(log::ID, "Plugins")
             .description("Manage, customize and create plugins; arrange the window")
             .settings("plugins", "Plugins", "puzzle")
-            .setting("installed", "Installed plugins", "customize reload turn off disable reset update merge")
+            .setting("installed", "Installed plugins", "customize reload load changes publish live reload turn off disable reset update merge")
             .setting("new", "New plugin", "create build idea scaffold")
             .setting("toolchain", "Plugin toolchain", "rust wasm install remove compiler")
+            .setting("logs", "Logs", "log app log debug output print stderr stdout disk file")
             .settings("layout", "Layout", "layout")
             .setting("layout", "Window layout", "tiling switch")
             // Drawn by hal.layouts' panel, mounted in this section with tiling on.
@@ -41,13 +46,21 @@ impl Plugin for Manager {
             .setting("panels", "Panels", "open in a pane sidebar terminal files")
             .command("open", "Plugins…", None)
             .command("new", "New plugin…", None)
-            .build()
+            .command("log", "App log", None)
+            .panel(log::PANEL, "Log")
+            .viewer(log::ID, log::PANEL);
+        for (name, title, defaults) in log::KEYS {
+            m = m.key(name, title, defaults);
+        }
+        m.build()
     }
 
     fn init(&mut self, previous: Option<String>) {
         if let Some(saved) = util::restore(previous) {
             *self = saved;
         }
+        // The app log, for pickers and ⌘K.
+        self.logs.publish();
     }
 
     fn save_state(&self) -> Option<String> {
@@ -55,6 +68,9 @@ impl Plugin for Manager {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if let Some(log) = self.logs.render(view) {
+            return log;
+        }
         let hl = highlighted_setting(view);
         // Search opened Plugins at "New plugin" (or the list): show it, once
         // per view so "All plugins" still works.
@@ -69,14 +85,35 @@ impl Plugin for Manager {
         let body = match view.surface.as_str() {
             "layout" => self.layout_tab(hl.as_deref()),
             _ if self.creating => self.create_tab(),
-            _ => self.plugins_tab(),
+            _ => self.plugins_tab(hl.as_deref()),
         };
         div().size_full().scroll_y().p(18.).child(body)
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn render_item(&mut self, view: &ViewInfo, _list: &str, key: &str) -> El {
+        self.logs.render_item(view, key)
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::KeybindingsChanged = event {
+            self.logs.keybindings_changed();
+            host::request_render();
+        }
+    }
+
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         let action = match event {
+            UiEvent::Action(a) if self.logs.action(view, &a) => return,
             UiEvent::Action(a) => a,
+            UiEvent::Timer(t) if log::Logs::is_timer(&t) => {
+                self.logs.tick(&t);
+                return;
+            }
+            // A key a Log pane asked for, while it has the keyboard.
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => {
+                self.logs.key(view, &key);
+                return;
+            }
             UiEvent::Command(c) => match c.as_str() {
                 "open" => {
                     self.creating = false;
@@ -87,6 +124,10 @@ impl Plugin for Manager {
                     self.creating = true;
                     open_settings(Some(PLUGINS));
                     host::set_timer(30, "focus-name");
+                    return;
+                }
+                "log" => {
+                    self.logs.action(view, "open-log");
                     return;
                 }
                 _ => return,
@@ -125,6 +166,8 @@ impl Plugin for Manager {
                 host::customize_plugin(arg);
             }
             "reload" => host::reload_plugin(arg),
+            "live-on" => host::set_plugin_live_reload(arg, true),
+            "live-off" => host::set_plugin_live_reload(arg, false),
             "merge-update" => {
                 host::close_modal();
                 host::merge_plugin_update(arg);
@@ -175,10 +218,15 @@ impl Manager {
         host::close_modal();
     }
 
-    fn plugins_tab(&self) -> El {
+    fn plugins_tab(&self, hl: Option<&str>) -> El {
         let mut statuses = host::plugins();
-        // Anything that needs attention first.
-        statuses.sort_by_key(|p| (p.update.is_none() && !p.paused, !p.builtin, p.name.to_lowercase()));
+        let sources = host::plugin_sources();
+        let has_unpublished = |id: &str| sources.iter().any(|s| s.id == id && s.unpublished);
+        // Anything that needs attention first, changes waiting to load included.
+        statuses.sort_by_key(|p| {
+            let fine = p.update.is_none() && !p.paused && !has_unpublished(&p.id);
+            (fine, !p.builtin, p.name.to_lowercase())
+        });
         let mut col = div()
             .flex_col()
             .gap(8.)
@@ -191,7 +239,8 @@ impl Manager {
                     .child(
                         text(
                             "Everything in this window is a plugin. Customize one and Claude edits its \
-                             source; the window updates as soon as it rebuilds.",
+                             source; the window updates when Claude publishes the changes, or \
+                             when you load them here.",
                         )
                         .flex_1()
                         .min_w_0()
@@ -200,7 +249,8 @@ impl Manager {
                     )
                     .child(primary_button("New plugin").flex_none().on_click("new-plugin")),
             )
-            .child(toolchain_card(true));
+            .child(toolchain_card(true))
+            .child(self.logs_card(hl == Some("logs")));
         // Built-ins share a source tree, so one banner covers them.
         let mut warnings: Vec<String> = Vec::new();
         for warning in statuses.iter().filter_map(|p| p.build.as_ref().and_then(off_main_warning)) {
@@ -229,10 +279,17 @@ impl Manager {
                 PluginState::Loaded if p.error.is_some() => ("build failed", "warning"),
                 PluginState::Loaded => ("running", "success"),
                 PluginState::Building => ("building…", "info"),
+                // New, waiting to be published (Load changes).
+                PluginState::Failed if p.error.is_none() && p.build.is_none() => {
+                    ("not loaded", "text-faint")
+                }
                 PluginState::Failed => ("failed", "danger"),
                 PluginState::Disabled => ("off", "text-faint"),
             };
             let error_open = self.expanded_error.as_deref() == Some(p.id.as_str());
+            let source = sources.iter().find(|s| s.id == p.id);
+            let unpublished = source.is_some_and(|s| s.unpublished);
+            let live = source.is_some_and(|s| s.live_reload);
             col = col.child(
                 div()
                     .p(12.)
@@ -292,6 +349,11 @@ impl Manager {
                                 )
                             })
                             .child(
+                                icon_button("list")
+                                    .tooltip("Log: what it printed, and the app's lines about it")
+                                    .on_click(action("open-log", &p.id)),
+                            )
+                            .child(
                                 icon_button("refresh")
                                     .tooltip("Rebuild and reload")
                                     .on_click(action("reload", &p.id)),
@@ -305,7 +367,20 @@ impl Manager {
                     .when(!p.description.is_empty(), |d| {
                         d.child(text(p.description.clone()).text_xs().text_color("text-muted"))
                     })
-                    .when_some(p.build.as_ref(), |d, build| d.child(build_row(&p, build)))
+                    .when(p.build.is_some() || source.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_row()
+                                .items_center()
+                                .gap(8.)
+                                .child(match &p.build {
+                                    Some(build) => build_row(&p, build, unpublished).flex_1().min_w_0(),
+                                    None => div().flex_1(),
+                                })
+                                .when(source.is_some(), |d| d.child(live_reload_toggle(&p.id, live))),
+                        )
+                    })
+                    .when(unpublished, |d| d.child(unpublished_row(&p, live)))
                     .when(p.paused, |d| {
                         d.child(
                             text(
@@ -352,6 +427,38 @@ impl Manager {
         col
     }
 
+    /// Where the logs are: the app's, each plugin's (its card's Log button),
+    /// and the switch for writing them to disk.
+    fn logs_card(&self, highlighted: bool) -> El {
+        div()
+            .p(12.)
+            .rounded(10.)
+            .bg("surface")
+            .border_1()
+            .border_color(if highlighted { "accent" } else { "border" })
+            .flex_col()
+            .gap(6.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("list").size(14.).text_color("text-faint").flex_none())
+                    .child(text("Logs").text_sm().medium().flex_1())
+                    .child(ghost_button("App log").on_click("open-log")),
+            )
+            .child(
+                text(
+                    "The app's log has what it said about builds, loads, crashes and errors. Each \
+                     plugin's Log button shows what it printed, with the app's lines about it. \
+                     Claude reads them with `hal log`.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            )
+            .child(log::Logs::disk_bar())
+    }
+
     fn layout_tab(&self, hl: Option<&str>) -> El {
         let surfaces = host::surfaces();
         let current = host::current_layout();
@@ -368,7 +475,11 @@ impl Manager {
                 .when(on, |d| d.bg("accent-soft"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(action("layout", &s.id))
-                .child(icon("layout").size(14.).text_color(if on { "accent" } else { "text-faint" }))
+                .child(icon("layout").size(14.).text_color(if on {
+                    "accent"
+                } else {
+                    "text-faint"
+                }))
                 .child(
                     div()
                         .flex_col()
@@ -436,7 +547,8 @@ impl Manager {
             .child(
                 text(
                     "Describe what you want. Halicarnassus scaffolds a plugin, opens it in a pane, \
-                     and opens a Claude thread that builds it. Every save updates the window.",
+                     and opens a Claude thread that builds it. The pane updates each time Claude \
+                     publishes a round of changes.",
                 )
                 .text_sm()
                 .text_color("text-muted"),
@@ -461,15 +573,80 @@ impl Manager {
     }
 }
 
+/// Its source changed since the running build (or it hasn't loaded yet):
+/// saving doesn't load anything, so offer to.
+fn unpublished_row(p: &PluginStatus, live: bool) -> El {
+    let (title, detail) = if p.build.is_none() {
+        ("Not loaded yet", "Its source hasn't been built and loaded.")
+    } else if live {
+        ("Unpublished changes", "Live reload loads them once they build.")
+    } else {
+        ("Unpublished changes", "Saved edits to its source aren't running yet.")
+    };
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .p(8.)
+        .rounded(8.)
+        .bg("surface-raised")
+        .child(icon("alert").size(12.).text_color("warning").flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .child(text(title).text_xs().medium().text_color("warning"))
+                .child(text(detail).text_xs().text_color("text-muted")),
+        )
+        .child(
+            primary_button("Load changes")
+                .flex_none()
+                .tooltip("Build its source now and swap the build in (the old one keeps running if it fails)")
+                .on_click(action("reload", &p.id)),
+        )
+}
+
+/// "Live reload" with a check: when on, saving the plugin's source rebuilds
+/// and reloads it right away.
+fn live_reload_toggle(id: &str, on: bool) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(6.)
+        .py(2.)
+        .rounded(6.)
+        .hover(|s| s.bg("surface-hover"))
+        .tooltip(if on {
+            "Saving its source rebuilds and reloads it right away. Click to wait for Load changes instead."
+        } else {
+            "Rebuild and reload it every time its source is saved, instead of waiting for Load changes \
+             (handy for tweaking a theme or layout by hand)"
+        })
+        .on_click(action(if on { "live-off" } else { "live-on" }, id))
+        .child(
+            div()
+                .size(12.)
+                .rounded(3.)
+                .border_1()
+                .border_color(if on { "accent" } else { "border-strong" })
+                .when(on, |d| d.bg("accent"))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .when(on, |d| d.child(icon("check").size(10.).text_color("app-bg"))),
+        )
+        .child(text("Live reload").text_xs().text_color(if on { "text" } else { "text-faint" }))
+}
+
 /// A newer built-in that couldn't be merged into the user's copy by itself.
 fn update_card(id: &str, update: &PluginUpdate) -> El {
     let detail = if update.conflicts.is_empty() {
         "The new version merges cleanly with your changes, but the result doesn't build.".to_owned()
     } else {
-        format!(
-            "The new version and your changes overlap in {}.",
-            update.conflicts.join(", ")
-        )
+        format!("The new version and your changes overlap in {}.", update.conflicts.join(", "))
     };
     div()
         .p(10.)
@@ -519,14 +696,7 @@ fn update_card(id: &str, update: &PluginUpdate) -> El {
 /// `full` also shows the compact ready state (the Create tab hides it).
 fn toolchain_card(full: bool) -> El {
     let tc = host::toolchain();
-    let card = || {
-        div()
-            .p(12.)
-            .rounded(10.)
-            .border_1()
-            .flex_col()
-            .gap(8.)
-    };
+    let card = || div().p(12.).rounded(10.).border_1().flex_col().gap(8.);
     match tc.state {
         ToolchainState::Ready => {
             if !full {
@@ -544,7 +714,11 @@ fn toolchain_card(full: bool) -> El {
                 .child(text(format!("Plugin toolchain ready: Rust {} ({who})", tc.version)))
                 .child(div().flex_1())
                 .when(tc.managed, |d| {
-                    d.child(ghost_button("Remove").tooltip("Delete the private toolchain").on_click("remove-toolchain"))
+                    d.child(
+                        ghost_button("Remove")
+                            .tooltip("Delete the private toolchain")
+                            .on_click("remove-toolchain"),
+                    )
                 })
         }
         ToolchainState::Installing => card()
@@ -622,18 +796,6 @@ export_plugin!(Manager);
 
 // ---- Build info --------------------------------------------------------------------
 
-/// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
-fn ago(then: u64, now: u64) -> String {
-    match now.saturating_sub(then) {
-        0..5 => "just now".into(),
-        s @ 5..60 => format!("{s} s ago"),
-        s @ 60..3600 => format!("{} min ago", s / 60),
-        s @ 3600..86400 => format!("{} h ago", s / 3600),
-        s if s < 2 * 86400 => "1 day ago".into(),
-        s => format!("{} days ago", s / 86400),
-    }
-}
-
 /// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
 fn checkout_label(git: &SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
@@ -645,13 +807,13 @@ fn checkout_label(git: &SourceGit) -> String {
 
 /// "v0.1.0 · built 2 min ago · tasks worktree, tasks @ 1a2b3c4 · 3 uncommitted
 /// changes", with where it came from in the tooltip.
-fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
+fn build_row(p: &PluginStatus, build: &PluginBuild, unpublished: bool) -> El {
     let mut parts = Vec::new();
     if !p.version.is_empty() {
         parts.push(format!("v{}", p.version));
     }
     parts.push(match build.built_at {
-        Some(at) => format!("built {}", ago(at, host::now())),
+        Some(at) => format!("built {}", util::ago(at, host::now())),
         None => "built at an unknown time".into(),
     });
     if let Some(git) = &build.git {
@@ -662,20 +824,18 @@ fn build_row(p: &PluginStatus, build: &PluginBuild) -> El {
             Some(n) => parts.push(format!("{n} uncommitted changes")),
         }
     }
-    let newer = matches!((build.source_modified_at, build.built_at), (Some(src), Some(bin)) if src > bin);
-    if newer {
-        parts.push("source changed since".into());
-    }
     let mut tip = Vec::new();
     if let Some(dir) = &p.source_dir {
         tip.push(format!("Source: {dir}"));
     }
     tip.push(format!("Running: {}", build.wasm));
     tip.push(
-        if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }.to_owned(),
+        if build.fresh { "Built by this app" } else { "Already built when the app loaded it" }
+            .to_owned(),
     );
     // Off main is flagged once, in a banner above the cards.
-    let color = if newer { "warning" } else { "text-faint" };
+    // Unpublished changes get a row of their own below.
+    let color = if unpublished { "warning" } else { "text-faint" };
     text(parts.join(" · ")).text_xs().text_color(color).truncate().tooltip(tip.join("\n"))
 }
 
@@ -691,5 +851,7 @@ fn off_main_warning(build: &PluginBuild) -> Option<String> {
         (None, Some(branch)) => format!("branch {branch}, not the default branch"),
         (None, None) => format!("a detached HEAD ({}), not the default branch", git.commit),
     };
-    Some(format!("Built-in plugins are built from {from}: fixes that land on main won't reach this app."))
+    Some(format!(
+        "Built-in plugins are built from {from}: fixes that land on main won't reach this app."
+    ))
 }

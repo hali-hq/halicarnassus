@@ -2,6 +2,7 @@
 //! plugin; this module hosts them:
 //!
 //! - `runtime`: wasmtime, the WIT bindings, calling exports with a time limit
+//! - `compile_cache`: plugins' native builds, kept between runs and pruned
 //! - `host_api`: the functions plugins import (app state in, effects out)
 //! - `registry`: loaded plugins, dispatching events, applying effects
 //! - `manager`: finding, building, watching and hot-swapping plugins
@@ -24,7 +25,9 @@
 mod build_info;
 mod by_node;
 pub mod cli;
+mod cli_log;
 mod cli_thread;
+mod compile_cache;
 pub mod config;
 mod dividers;
 pub mod drive;
@@ -36,14 +39,17 @@ pub mod inputs;
 pub mod keys;
 pub mod manager;
 pub mod notifications;
+mod output;
 pub mod quit;
 pub mod recent;
 pub mod registry;
 pub mod root;
 pub mod runtime;
 pub mod screen;
+pub mod scrolls;
 pub mod session_store;
 pub mod skill;
+mod slider;
 pub mod toolchain;
 pub mod upstream;
 pub mod view;
@@ -105,7 +111,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
     cx.on_action(|_: &RestartInPlace, cx| {
         if let Err(err) = crate::handoff::restart(cx) {
-            eprintln!("[handoff] {err}");
+            log!("[handoff] {err}");
         }
     });
     cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
@@ -117,9 +123,12 @@ pub fn init(cx: &mut App) {
         let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
         // A key ends a modifier hint; the key itself goes on as usual.
         hint::interrupted(event.keystroke.modifiers, cx);
+        screen::note_user_input(Some(&event.keystroke), cx);
         // Settings recording a shortcut gets the keystroke first; it then
         // does nothing else.
-        if keys::captured(&keys, cx)
+        // An approval card covers everything: its keys come first.
+        if root::approval_key(&keys, cx)
+            || keys::captured(&keys, cx)
             || inputs::intercept(&keys, window, cx)
             || registry::intercept_view_key(&keys, window, cx)
         {
@@ -154,20 +163,19 @@ pub fn init(cx: &mut App) {
                 question: change.question,
                 pending: change.pending,
             }),
-            AppEvent::StatusChanged {
-                thread,
-                status,
-                needs_input,
-            } => H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
-                thread,
-                status: host_api::status(&status),
-                needs_input,
-            }),
+            AppEvent::StatusChanged { thread, status, needs_input } => {
+                H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
+                    thread,
+                    status: host_api::status(&status),
+                    needs_input,
+                })
+            }
             AppEvent::ItemsChanged(thread, count) => return items_changed(thread, count, cx),
         };
         // Threads are in the catalog, and the active thread's project
         // decides which project plugins are in scope.
-        let scope_changed = matches!(event, H::ActiveThreadChanged(_)) && registry::update_active_cwd(cx);
+        let scope_changed =
+            matches!(event, H::ActiveThreadChanged(_)) && registry::update_active_cwd(cx);
         let catalog = scope_changed || matches!(event, H::ThreadCreated(_) | H::ThreadDeleted(_));
         let visited = match &event {
             H::ActiveThreadChanged(Some(id)) => Some(format!("thread:{id}")),
@@ -186,6 +194,14 @@ pub fn init(cx: &mut App) {
                 registry::broadcast(H::CatalogChanged, cx);
             }
         });
+    })
+    .detach();
+
+    // Nothing drops the plugins on the way out: save the storage of any whose
+    // last save failed.
+    cx.on_app_quit(|cx| {
+        registry::save_all_kv(cx);
+        async {}
     })
     .detach();
 

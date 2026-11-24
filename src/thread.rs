@@ -16,15 +16,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    agent::plugins::PluginHandoff,
+    agent::{
+        self, AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta,
+        HalIntegration, Handoff, ModelInfo, PermissionMode, PermissionRequest, StartConfig,
+        TurnResult, protocol,
+    },
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
-    git,
-    agent::{
-        self, AgentCommand, AgentEvent, AgentSession, Handoff, BlockKind, ContentBlock, ContextUsage, Delta, HalIntegration,
-        ModelInfo, PermissionMode, PermissionRequest, StartConfig, TurnResult, protocol,
-    },
-    agent::plugins::PluginHandoff,
     claude::{SessionHandoff, config_dir, session},
+    git,
+    import::ImportOrigin,
     project,
     store::{self, ThreadSnapshot, ThreadSnapshotRef},
 };
@@ -61,7 +63,7 @@ impl ModelCatalog {
             .map_err(anyhow::Error::from)
             .and_then(|bytes| store::write_atomic(&Self::file(), &bytes));
         if let Err(err) = saved {
-            eprintln!("[models] couldn't save the model list: {err:#}");
+            log!("[models] couldn't save the model list: {err:#}");
         }
         cx.set_global(catalog);
     }
@@ -72,7 +74,7 @@ impl ModelCatalog {
         match serde_json::from_slice::<ModelCatalog>(&bytes) {
             Ok(catalog) if !catalog.models.is_empty() => cx.set_global(catalog),
             Ok(_) => {}
-            Err(err) => eprintln!("[models] ignoring an unreadable models.json: {err}"),
+            Err(err) => log!("[models] ignoring an unreadable models.json: {err}"),
         }
     }
 }
@@ -81,9 +83,7 @@ pub fn model_label(value: Option<&str>, cx: &App) -> SharedString {
     let Some(value) = value else {
         return "Default model".into();
     };
-    find_model(value, cx)
-        .map(|m| m.display_name.into())
-        .unwrap_or_else(|| value.to_owned().into())
+    find_model(value, cx).map(|m| m.display_name.into()).unwrap_or_else(|| value.to_owned().into())
 }
 
 /// A model by its value: Claude Code's, or a provider plugin's (qualified).
@@ -143,12 +143,7 @@ pub struct ToolCall {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum SubStep {
     Text(String),
-    Tool {
-        id: String,
-        name: String,
-        summary: String,
-        status: SubStatus,
-    },
+    Tool { id: String, name: String, summary: String, status: SubStatus },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +190,10 @@ pub enum ItemKind {
 pub struct Item {
     pub id: u64,
     pub kind: ItemKind,
+    /// When it entered the transcript (unix seconds). `None` for items from
+    /// before the app recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// A message on its way to Claude, shown apart from the transcript until
@@ -292,7 +291,9 @@ impl Sender {
     /// who's talking without having to work it out.
     pub fn header(&self) -> String {
         match self {
-            Self::Thread { id, title: Some(title) } => format!("[From thread “{title}” ({id}){HEADER_END}"),
+            Self::Thread { id, title: Some(title) } => {
+                format!("[From thread “{title}” ({id}){HEADER_END}")
+            }
             Self::Thread { id, title: None } => format!("[From thread {id}{HEADER_END}"),
             Self::Plugin { id, name } => format!("[From the “{name}” plugin ({id}){HEADER_END}"),
             Self::Session { name } => format!("[From the Claude session “{name}”{HEADER_END}"),
@@ -301,11 +302,7 @@ impl Sender {
 
     /// `text` as Claude reads it: under this sender's header.
     pub fn with_header(&self, text: &str) -> String {
-        if text.is_empty() {
-            self.header()
-        } else {
-            format!("{}\n\n{text}", self.header())
-        }
+        if text.is_empty() { self.header() } else { format!("{}\n\n{text}", self.header()) }
     }
 
     /// `text` without a header it starts with (one `hal hook send-message`
@@ -322,7 +319,9 @@ impl Sender {
 
 /// `/compact`, with or without instructions.
 fn is_compact_command(text: &str) -> bool {
-    text.trim_start().strip_prefix("/compact").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    text.trim_start()
+        .strip_prefix("/compact")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// What Claude reads for a message: its text, under its sender's header
@@ -403,6 +402,10 @@ pub struct Thread {
     /// Where the session is working now, if not `cwd`: Claude can move
     /// (`cd`, a worktree), and the transcript says where to.
     pub work_dir: Option<PathBuf>,
+    /// The folder the session last worked in before the thread moved to
+    /// `cwd` ([`Thread::move_to_folder`]). The transcript still ends there
+    /// until the session runs again, so there it means `cwd`.
+    moved_from: Option<PathBuf>,
     /// The git checkout `work_dir()` is in (see [`Thread::refresh_location`]).
     pub checkout: Option<git::Checkout>,
     /// The session's transcript file, once found.
@@ -415,6 +418,13 @@ pub struct Thread {
     /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
     /// `cwd` is still the folder it was in.
     worktree_naming: Option<PathBuf>,
+    /// The session's transcript is being brought into the current Claude
+    /// config folder in the background (see [`Thread::prepare_resume`]): the
+    /// outbox id of the message that will start it. Others wait behind it.
+    resume_pending: Option<u64>,
+    /// The Claude config folder the session's transcript was last brought
+    /// into, for the process [`Thread::start_session`] starts next.
+    resume_prepared: Option<PathBuf>,
     /// The worktree Claude Code makes when the thread's first session starts
     /// (`--worktree`; see [`Thread::make_worktree`]). The session stays based
     /// in `cwd`, goes back into the worktree when resumed, and can leave it,
@@ -463,9 +473,8 @@ pub struct Thread {
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
     next_outgoing_id: u64,
-    /// Messages written to the CLI and not yet echoed back, oldest first: the
-    /// outbox id of a steered one, `None` for one already in the transcript.
-    written: VecDeque<Option<u64>>,
+    /// Messages written to the CLI and not yet echoed back, oldest first.
+    written: VecDeque<Written>,
     pub cache: Option<CacheState>,
     /// Unix seconds when the current API response started (the request time,
     /// near enough, for the cache).
@@ -475,6 +484,8 @@ pub struct Thread {
     quiet_turn: bool,
     /// A fork: the next process starts a new session from `session_id`'s.
     pub fork_pending: bool,
+    /// Imported from another app: where from (see `crate::import`).
+    pub imported: Option<ImportOrigin>,
 
     next_item_id: u64,
     dirty_from: Option<usize>,
@@ -506,6 +517,25 @@ pub struct Thread {
     _location: Option<Task<()>>,
 }
 
+/// What [`Thread::imported`] makes a thread from.
+pub struct ImportedThread {
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: PermissionMode,
+    /// The agent provider plugin; `None`: Claude Code.
+    pub provider: Option<String>,
+    /// The session to carry on from (forked on the first message).
+    pub session: Option<String>,
+    /// Where a Claude Code session's transcript is.
+    pub claude_config_dir: Option<PathBuf>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub origin: ImportOrigin,
+    pub items: Vec<ItemKind>,
+}
+
 /// A thread's live process and mid-turn state, handed from one build of the
 /// app to the next across an `exec` (see `crate::handoff`). The transcript
 /// itself goes through the normal save.
@@ -530,9 +560,14 @@ pub struct ThreadHandoff {
     resolved_model: Option<String>,
     restart_after_turn: bool,
     mode_before_plan: Option<PermissionMode>,
-    /// Messages written and not yet echoed (see `Thread::written`).
+    /// Messages written and not yet echoed (see `Thread::written`): their
+    /// outbox ids.
     #[serde(default)]
     written: Vec<Option<u64>>,
+    /// Their texts as written, in the same order. Builds before echoes were
+    /// matched by text left it out; their messages match by position.
+    #[serde(default)]
+    written_text: Vec<Option<String>>,
     #[serde(default)]
     request_started: Option<u64>,
     /// Crons and wakeups the process holds (see `Thread::scheduled`).
@@ -577,9 +612,12 @@ impl Thread {
             checkout: git::checkout(&cwd),
             cwd,
             work_dir: None,
+            moved_from: None,
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
+            resume_pending: None,
+            resume_prepared: None,
             worktree: None,
             provider: None,
             model,
@@ -610,6 +648,7 @@ impl Thread {
             request_started: None,
             quiet_turn: false,
             fork_pending: false,
+            imported: None,
             next_item_id: 0,
             dirty_from: None,
             persist_dirty: false,
@@ -626,6 +665,27 @@ impl Thread {
             _ticker: None,
             _location: None,
         }
+    }
+
+    /// A thread made from a conversation imported from another app (see
+    /// `crate::import`): its transcript as given, and the session it
+    /// continues, which its first message forks so the original is left
+    /// alone.
+    pub fn imported(setup: ImportedThread) -> Self {
+        let mut thread = Thread::new(setup.cwd, setup.model, setup.effort, setup.mode);
+        thread.title = setup.title.map(Into::into);
+        thread.provider = setup.provider;
+        thread.fork_pending = setup.session.is_some();
+        thread.session_id = setup.session;
+        thread.claude_config_dir = setup.claude_config_dir;
+        thread.created_at = setup.created_at;
+        thread.updated_at = setup.updated_at;
+        thread.imported = Some(setup.origin);
+        for kind in setup.items {
+            thread.push(kind);
+        }
+        thread.persist_dirty = true;
+        thread
     }
 
     /// Restore a saved thread. The Claude Code session is resumed lazily on
@@ -664,6 +724,7 @@ impl Thread {
             thread.work_dir = snapshot.work_dir;
             thread.checkout = git::checkout(thread.work_dir());
         }
+        thread.moved_from = snapshot.moved_from;
         thread.worktree = snapshot.worktree;
         if let Some(name) = &thread.worktree
             && thread.session_id.is_none()
@@ -677,15 +738,30 @@ impl Thread {
         thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
+        thread.imported = snapshot.imported;
         if let Some(path) = moved_to {
-            let waiting = if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
+            let waiting =
+                if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
             // Still where it was: the worktree was waiting for its name.
             let what = if path == thread.cwd {
                 "before its new worktree was made".to_owned()
             } else {
                 format!("while git was making the worktree {}", path.display())
             };
-            thread.notice(format!("The app quit {what}, so this thread stayed here.{waiting}"), true);
+            thread
+                .notice(format!("The app quit {what}, so this thread stayed here.{waiting}"), true);
+        }
+        // Saved while a message waited for the session to be brought over:
+        // it's still in the outbox, queued, for the user to send again.
+        if let Some(id) = snapshot.resume_pending
+            && thread.outbox.iter().any(|o| o.id == id)
+        {
+            thread.notice(
+                "The app quit before your message went out. It's still queued: send it from here, \
+                 or take it back to edit."
+                    .to_owned(),
+                true,
+            );
         }
         thread
     }
@@ -741,10 +817,13 @@ impl Thread {
             context: self.context.as_ref(),
             claude_config_dir: self.claude_config_dir.as_deref(),
             work_dir: self.work_dir.as_deref(),
+            moved_from: self.moved_from.as_deref(),
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
+            imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
+            resume_pending: self.resume_pending,
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             items: &self.items,
@@ -793,6 +872,11 @@ impl Thread {
     }
 
     fn set_work_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let had_moved = self.moved_from.is_some();
+        let dir = settle_moved(&mut self.moved_from, &self.cwd, dir);
+        if had_moved && self.moved_from.is_none() {
+            self.persist_dirty = true;
+        }
         let dir = (dir != self.cwd).then_some(dir);
         let moved = dir != self.work_dir;
         if moved {
@@ -851,10 +935,13 @@ impl Thread {
     /// The next message starts it again and resumes the session. Whether it
     /// ended.
     pub fn end_if_idle(&mut self, timeout: u64, now: u64) -> bool {
-        if self.session.is_none() || !self.is_idle(now) || now.saturating_sub(self.active_at) < timeout {
+        if self.session.is_none()
+            || !self.is_idle(now)
+            || now.saturating_sub(self.active_at) < timeout
+        {
             return false;
         }
-        eprintln!(
+        log!(
             "[thread {}] ending its session, idle for {} min",
             self.id,
             now.saturating_sub(self.active_at) / 60
@@ -910,20 +997,14 @@ impl Thread {
 
     fn push(&mut self, kind: ItemKind) -> usize {
         let ix = self.items.len();
-        self.items.push(Item {
-            id: self.next_item_id,
-            kind,
-        });
+        self.items.push(Item { id: self.next_item_id, kind, at: Some(store::now_unix()) });
         self.next_item_id += 1;
         self.mark_dirty(ix);
         ix
     }
 
     fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.push(ItemKind::Notice {
-            text: text.into(),
-            error,
-        });
+        self.push(ItemKind::Notice { text: text.into(), error });
     }
 
     // ---- User actions -----------------------------------------------------
@@ -949,7 +1030,7 @@ impl Thread {
                         cx.notify();
                     }
                     Ok(_) => {}
-                    Err(err) => eprintln!("thread title: {err:#}"),
+                    Err(err) => log!("thread title: {err:#}"),
                 }
                 // After the title: Haiku's, or the user's if they renamed it
                 // meanwhile. Still the placeholder (no title came): after the
@@ -997,12 +1078,19 @@ impl Thread {
         if text.is_empty() && attachments.is_empty() {
             return;
         }
-        if self.worktree_pending.is_some() {
-            return self.hold(text, attachments, envelope, cx);
+        if self.worktree_pending.is_some() || self.resume_pending.is_some() {
+            self.hold(text, attachments, envelope, cx);
+            return;
         }
         if self.is_running() {
             self.steer(text, attachments, envelope, cx);
             return;
+        }
+        if self.session.is_none()
+            && let Some(session_id) = self.resume_to_prepare()
+        {
+            let id = self.hold(text, attachments, envelope, cx);
+            return self.prepare_resume(session_id, id, cx);
         }
         if self.title.is_none() {
             let title = if text.is_empty() { "Image" } else { &text };
@@ -1016,7 +1104,8 @@ impl Thread {
             self.updated_at = store::now_unix();
         }
 
-        let content = match message_content(&wire_text(&text, &envelope), &attachments) {
+        let wire = wire_text(&text, &envelope);
+        let content = match message_content(&wire, &attachments) {
             Ok(content) => content,
             Err(err) => {
                 self.notice(err, true);
@@ -1024,7 +1113,12 @@ impl Thread {
                 return;
             }
         };
-        self.push(ItemKind::User { text, attachments, sender: envelope.sender, meta: envelope.meta });
+        self.push(ItemKind::User {
+            text,
+            attachments,
+            sender: envelope.sender,
+            meta: envelope.meta,
+        });
 
         if self.session.is_none()
             && let Err(err) = self.start_session(cx)
@@ -1035,14 +1129,11 @@ impl Thread {
             return;
         }
 
-        let result = self
-            .session
-            .as_ref()
-            .map(|s| s.send(AgentCommand::Send { content }))
-            .unwrap_or(Ok(()));
+        let result =
+            self.session.as_ref().map(|s| s.send(AgentCommand::Send { content })).unwrap_or(Ok(()));
         match result {
             Ok(()) => {
-                self.written.push_back(None);
+                self.written.push_back(Written { id: None, text: Some(wire) });
                 self.set_running(true, cx);
             }
             Err(err) => {
@@ -1066,8 +1157,10 @@ impl Thread {
         let Some(session) = &self.session else {
             return self.queue_with(text, attachments, envelope, cx);
         };
-        let written = message_content(&wire_text(&text, &envelope), &attachments)
-            .and_then(|content| session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}")));
+        let wire = wire_text(&text, &envelope);
+        let written = message_content(&wire, &attachments).and_then(|content| {
+            session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}"))
+        });
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
             cx.notify();
@@ -1076,8 +1169,14 @@ impl Thread {
         self.quiet_turn &= envelope.quiet;
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Steering, envelope });
-        self.written.push_back(Some(id));
+        self.outbox.push(Outgoing {
+            id,
+            text,
+            attachments,
+            state: OutgoingState::Steering,
+            envelope,
+        });
+        self.written.push_back(Written { id: Some(id), text: Some(wire) });
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -1113,11 +1212,154 @@ impl Thread {
         self.hold(text, attachments, envelope, cx);
     }
 
-    /// Put a message in the outbox as queued, to go out later.
-    fn hold(&mut self, text: String, attachments: Vec<Attachment>, envelope: Envelope, cx: &mut Context<Self>) {
+    /// Put a message in the outbox as queued, to go out later. Its outbox id.
+    fn hold(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        envelope: Envelope,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
-        self.outbox.push(Outgoing { id, text, attachments, state: OutgoingState::Queued, envelope });
+        self.outbox.push(Outgoing {
+            id,
+            text,
+            attachments,
+            state: OutgoingState::Queued,
+            envelope,
+        });
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        id
+    }
+
+    /// The Claude session a new process would resume, if its transcript
+    /// hasn't been brought into the current config folder for it yet.
+    fn resume_to_prepare(&self) -> Option<String> {
+        let session_id = self.session_id.as_ref().filter(|_| self.provider.is_none())?;
+        let current = config_dir::current();
+        (self.resume_prepared.as_ref() != Some(&current)).then(|| session_id.clone())
+    }
+
+    /// Bring the session's transcript into the current Claude config folder
+    /// in the background, if it's in another (it lives in the folder the
+    /// session last ran in), then send message `id`, which waits in the
+    /// outbox meanwhile, as do messages sent after it. If no folder has it,
+    /// `--resume` reports that itself.
+    fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
+        self.resume_pending = Some(id);
+        let target = config_dir::current();
+        let recorded = self.claude_config_dir.clone();
+        let task = cx.background_spawn({
+            let target = target.clone();
+            async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |thread, cx| thread.resume_ready(target, result, cx));
+        })
+        .detach();
+    }
+
+    /// [`Thread::prepare_resume`] is done: send the message that waited for it.
+    fn resume_ready(
+        &mut self,
+        target: PathBuf,
+        result: anyhow::Result<config_dir::Resume>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.resume_pending.take() else { return };
+        match result {
+            Ok(config_dir::Resume::CopiedFrom(from)) => log!(
+                "[thread {}] copied its session from {} to {}",
+                self.id,
+                from.display(),
+                target.display()
+            ),
+            Ok(_) => {}
+            Err(err) => self.notice(
+                format!(
+                    "Couldn't copy this thread's session into {}: {err:#}",
+                    config_dir::tidy(&target)
+                ),
+                true,
+            ),
+        }
+        self.resume_prepared = Some(target);
+        // Taken back or sent again meanwhile (which queued it anew): the
+        // next one waiting goes instead.
+        if let Some(ix) = self
+            .outbox
+            .iter()
+            .position(|o| o.id == id)
+            .or_else(|| self.outbox.iter().position(|o| o.state == OutgoingState::Queued))
+        {
+            let next = self.outbox.remove(ix);
+            self.persist_dirty = true;
+            self.send_with(next.text, next.attachments, next.envelope, cx);
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Whether the thread can move to the folder `to` now (see
+    /// [`Thread::move_to_folder`]), and why not.
+    pub fn can_move_to(&self, to: &Path) -> Result<(), String> {
+        if !to.is_dir() {
+            return Err(format!("{} isn't a folder.", to.display()));
+        }
+        if to == self.cwd {
+            return Err(format!("It's in {} already.", self.cwd.display()));
+        }
+        if self.provider.is_some() && self.has_started() {
+            return Err("Only Claude Code threads can move once they've started.".to_owned());
+        }
+        if !self.is_idle(store::now_unix()) {
+            return Err("It's busy (a turn, a background task, a message on its way or a question for you); \
+                        move it once that's done."
+                .to_owned());
+        }
+        Ok(())
+    }
+
+    /// Have the thread work in the folder `to` from now on: its project is
+    /// that folder's. The process ends; the next message resumes the session
+    /// there, and Claude Code finds its transcript by id wherever it was
+    /// written, carries on writing to it and tells Claude where it is now.
+    /// A worktree it was to start in goes with it, if `to` is in a git
+    /// repository too. Only after [`Thread::can_move_to`] says it can (see
+    /// `AppState::move_thread_to_folder`, which moves its subthreads too).
+    pub fn move_to_folder(&mut self, to: PathBuf, cx: &mut Context<Self>) {
+        if self.session.is_some() {
+            self.end_process();
+        }
+        let from = std::mem::replace(&mut self.cwd, to);
+        if self.session_id.is_some() {
+            // Where its transcript ends, from an earlier move if the session
+            // hasn't run since.
+            let last = self.work_dir.take().unwrap_or_else(|| from.clone());
+            self.moved_from = Some(self.moved_from.take().unwrap_or(last));
+        }
+        self.work_dir = None;
+        self.transcript = None;
+        self.checkout = git::checkout(&self.cwd);
+        if let Some(name) = self.worktree.take() {
+            match self.checkout.as_ref().and_then(|c| c.main.clone()) {
+                Some(main) => {
+                    self.checkout = Some(claude_worktree_checkout(main, &name));
+                    self.worktree = Some(name);
+                }
+                None => self.notice(
+                    format!("{} isn't in a git repository, so this thread works there rather than in the worktree {name}.", self.cwd.display()),
+                    false,
+                ),
+            }
+        }
+        if self.has_started() || !self.items.is_empty() {
+            self.notice(format!("Moved here from {}.", from.display()), false);
+        }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -1126,7 +1368,11 @@ impl Thread {
     /// Before its first message, have the thread work in a new git worktree
     /// of its repository, `<main checkout>/.claude/worktrees/<name>` (see
     /// [`Thread::make_worktree`] for who makes it). Returns its folder.
-    pub fn move_to_new_worktree(&mut self, name: &str, cx: &mut Context<Self>) -> Result<PathBuf, String> {
+    pub fn move_to_new_worktree(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
         let main = self.worktree_main()?;
         let name = name.trim();
         git::check_worktree_name(name)?;
@@ -1145,7 +1391,11 @@ impl Thread {
     /// takes a few seconds, while `text` waits in the outbox as it would for
     /// git. If no title comes in [`WORKTREE_TITLE_WAIT`], the worktree is
     /// named after the first words of `text` instead.
-    pub fn move_to_titled_worktree(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn move_to_titled_worktree(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let main = self.worktree_main()?;
         let text = text.trim();
         // Named already, before its first message: no title to wait for.
@@ -1186,9 +1436,9 @@ impl Thread {
         {
             return Err("Only a thread that hasn't started can move to a new worktree.".to_owned());
         }
-        git::checkout(&self.cwd)
-            .and_then(|c| c.main)
-            .ok_or_else(|| format!("{} isn't in a git repository with a main checkout.", self.cwd.display()))
+        git::checkout(&self.cwd).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", self.cwd.display())
+        })
     }
 
     /// The title is in (or took too long): make the worktree waiting for a
@@ -1247,7 +1497,10 @@ impl Thread {
     fn agent_makes_worktrees(&self) -> bool {
         match &self.provider {
             Some(_) => false,
-            None => !self.has_started() && self.model.as_deref().and_then(agent::plugins::provider_of).is_none(),
+            None => {
+                !self.has_started()
+                    && self.model.as_deref().and_then(agent::plugins::provider_of).is_none()
+            }
         }
     }
 
@@ -1289,7 +1542,11 @@ impl Thread {
                 self.cwd = before;
                 self.persist_dirty = true;
                 self.update_checkout(true, cx);
-                let waiting = if self.outbox.is_empty() { "" } else { " Your message is still queued: send it from here, or take it back to edit." };
+                let waiting = if self.outbox.is_empty() {
+                    ""
+                } else {
+                    " Your message is still queued: send it from here, or take it back to edit."
+                };
                 self.notice(format!("Couldn't make the worktree: {err}.{waiting}"), true);
             }
         }
@@ -1300,10 +1557,8 @@ impl Thread {
     /// Send a queued message now (it steers while a turn runs), still from
     /// whoever sent it.
     pub fn send_queued(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(ix) = self
-            .outbox
-            .iter()
-            .position(|o| o.id == id && o.state == OutgoingState::Queued)
+        let Some(ix) =
+            self.outbox.iter().position(|o| o.id == id && o.state == OutgoingState::Queued)
         else {
             return;
         };
@@ -1313,11 +1568,12 @@ impl Thread {
     }
 
     /// Take back a queued message (steered ones are already with Claude).
-    pub fn unqueue(&mut self, id: u64, cx: &mut Context<Self>) -> Option<(String, Vec<Attachment>)> {
-        let ix = self
-            .outbox
-            .iter()
-            .position(|o| o.id == id && o.state == OutgoingState::Queued)?;
+    pub fn unqueue(
+        &mut self,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Vec<Attachment>)> {
+        let ix = self.outbox.iter().position(|o| o.id == id && o.state == OutgoingState::Queued)?;
         let outgoing = self.outbox.remove(ix);
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -1325,16 +1581,15 @@ impl Thread {
         Some((outgoing.text, outgoing.attachments))
     }
 
-    /// The CLI read the oldest message we wrote. A steered one joins the
-    /// transcript here; if no turn was running, the CLI just started one for it.
+    /// The CLI read messages we wrote (see [`take_echoed`] for which): the
+    /// steered ones join the transcript here; if no turn was running, the
+    /// CLI just started one for them.
     fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(written) = self.written.pop_front() else { return };
-        if let Some(id) = written {
-            if let Some(o) = self.outbox.iter().find(|o| o.id == id)
-                && wire_text(&o.text, &o.envelope).trim() != text.trim()
-            {
-                eprintln!("[thread {}] echo doesn't match the oldest steered message", self.id);
-            }
+        let echoed = take_echoed(&mut self.written, text);
+        if echoed.is_empty() {
+            log!("[thread {}] an echo of nothing it wrote", self.id);
+        }
+        for id in echoed.into_iter().filter_map(|w| w.id) {
             self.deliver(id);
         }
         if !self.is_running() {
@@ -1348,7 +1603,12 @@ impl Thread {
     fn peer_message(&mut self, peer: &protocol::PeerMessage, cx: &mut Context<Self>) {
         let sender = Self::peer_sender(peer, cx);
         let text = Sender::strip_header(&peer.body).trim().to_owned();
-        self.push(ItemKind::User { text, attachments: Vec::new(), sender: Some(sender), meta: Meta::new() });
+        self.push(ItemKind::User {
+            text,
+            attachments: Vec::new(),
+            sender: Some(sender),
+            meta: Meta::new(),
+        });
         if let Some((task, report)) = &peer.handback {
             self.tasks.handback(task, report);
         }
@@ -1377,9 +1637,14 @@ impl Thread {
         match thread {
             Some(thread) => {
                 let thread = thread.read(cx);
-                Sender::Thread { id: thread.id.clone(), title: thread.title.as_ref().map(ToString::to_string) }
+                Sender::Thread {
+                    id: thread.id.clone(),
+                    title: thread.title.as_ref().map(ToString::to_string),
+                }
             }
-            None => Sender::Session { name: peer.name.clone().unwrap_or_else(|| peer.from.clone()) },
+            None => {
+                Sender::Session { name: peer.name.clone().unwrap_or_else(|| peer.from.clone()) }
+            }
         }
     }
 
@@ -1534,28 +1799,23 @@ impl Thread {
         remember: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(Item {
-            kind: ItemKind::Tool(tool),
-            ..
-        }) = self.items.get_mut(item_ix)
-        else {
+        let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(item_ix) else {
             return;
         };
         let Some(PermissionState::Pending(request)) = tool.permission.take() else {
             return;
         };
         let result = match &self.session {
-            Some(session) if allow => {
-                session.send(AgentCommand::Allow { request: request.clone(), input: None, remember })
-            }
+            Some(session) if allow => session.send(AgentCommand::Allow {
+                request: request.clone(),
+                input: None,
+                remember,
+            }),
             Some(session) => session.send(AgentCommand::Deny { request: request.clone() }),
             None => Ok(()),
         };
-        tool.permission = Some(if allow {
-            PermissionState::Allowed
-        } else {
-            PermissionState::Denied
-        });
+        tool.permission =
+            Some(if allow { PermissionState::Allowed } else { PermissionState::Denied });
         // Approving a plan leaves plan mode: go back to where the user was.
         if allow && request.tool_name == "ExitPlanMode" && self.mode == PermissionMode::Plan {
             let next = self.mode_before_plan.take().unwrap_or(PermissionMode::Auto);
@@ -1580,11 +1840,7 @@ impl Thread {
         answers: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        let Some(Item {
-            kind: ItemKind::Tool(tool),
-            ..
-        }) = self.items.get_mut(item_ix)
-        else {
+        let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(item_ix) else {
             return;
         };
         let Some(PermissionState::Pending(request)) = tool.permission.take() else {
@@ -1595,15 +1851,14 @@ impl Thread {
             obj.insert(
                 "answers".into(),
                 Value::Object(
-                    answers
-                        .iter()
-                        .map(|(q, a)| (q.clone(), Value::String(a.clone())))
-                        .collect(),
+                    answers.iter().map(|(q, a)| (q.clone(), Value::String(a.clone()))).collect(),
                 ),
             );
         }
         let result = match &self.session {
-            Some(session) => session.send(AgentCommand::Allow { request, input: Some(input), remember: false }),
+            Some(session) => {
+                session.send(AgentCommand::Allow { request, input: Some(input), remember: false })
+            }
             None => Ok(()),
         };
         tool.permission = Some(PermissionState::Allowed);
@@ -1675,27 +1930,9 @@ impl Thread {
         }
         let claude_dir = config_dir::current();
         let claude = self.provider.is_none();
-        if claude && let Some(session_id) = &self.session_id {
-            // The transcript lives in the folder the session last ran in; bring
-            // it over if that isn't the current one. If no folder has it,
-            // `--resume` reports that itself.
-            match config_dir::prepare_resume(session_id, self.claude_config_dir.as_deref(), &claude_dir) {
-                Ok(config_dir::Resume::CopiedFrom(from)) => eprintln!(
-                    "[thread {}] copied session {session_id} from {} to {}",
-                    self.id,
-                    from.display(),
-                    claude_dir.display()
-                ),
-                Ok(_) => {}
-                Err(err) => self.notice(
-                    format!(
-                        "Couldn't copy this thread's session into {}: {err:#}",
-                        config_dir::tidy(&claude_dir)
-                    ),
-                    true,
-                ),
-            }
-        }
+        // Brought over for this process (see `Thread::prepare_resume`); the
+        // next one checks again.
+        self.resume_prepared = None;
         // Claude Code runs through its plugin when that's working, else
         // natively (`HAL_NATIVE_CLAUDE` asks for native).
         let claude_plugin = claude
@@ -1841,7 +2078,8 @@ impl Thread {
             resolved_model: self.resolved_model.clone(),
             restart_after_turn: self.restart_after_turn,
             mode_before_plan: self.mode_before_plan,
-            written: self.written.iter().copied().collect(),
+            written: self.written.iter().map(|w| w.id).collect(),
+            written_text: self.written.iter().map(|w| w.text.clone()).collect(),
             request_started: self.request_started,
             scheduled: self.scheduled.clone(),
         };
@@ -1855,7 +2093,7 @@ impl Thread {
             (Some(session), _) => Handoff::Claude(session),
             (None, Some(plugin)) => Handoff::Plugin(plugin),
             (None, None) => {
-                eprintln!("[thread {}] the handoff had no session to take over", self.id);
+                log!("[thread {}] the handoff had no session to take over", self.id);
                 return;
             }
         };
@@ -1865,6 +2103,7 @@ impl Thread {
         self.current_message = handoff.current_message;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
+        drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
         for (ix, partial) in handoff.partial_inputs {
             if let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(ix) {
                 tool.partial_input = partial;
@@ -1873,7 +2112,7 @@ impl Thread {
         self.resolved_model = handoff.resolved_model;
         self.restart_after_turn = handoff.restart_after_turn;
         self.mode_before_plan = handoff.mode_before_plan;
-        self.written = handoff.written.into();
+        self.written = adopt_written(handoff.written, handoff.written_text);
         self.request_started = handoff.request_started;
         self.listen(session, events, cx);
         self.scheduled = handoff.scheduled;
@@ -1886,7 +2125,8 @@ impl Thread {
     /// `/compact` finished: note the sizes on the message that asked for it
     /// (`hal.compact.pre-tokens`, `hal.compact.post-tokens`).
     fn compacted(&mut self, pre_tokens: Option<u64>, post_tokens: Option<u64>) {
-        let Some(ix) = self.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })) else {
+        let Some(ix) = self.items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. }))
+        else {
             return;
         };
         let ItemKind::User { text, meta, .. } = &mut self.items[ix].kind else {
@@ -1895,7 +2135,9 @@ impl Thread {
         if !is_compact_command(text) {
             return;
         }
-        for (key, tokens) in [("hal.compact.pre-tokens", pre_tokens), ("hal.compact.post-tokens", post_tokens)] {
+        for (key, tokens) in
+            [("hal.compact.pre-tokens", pre_tokens), ("hal.compact.post-tokens", post_tokens)]
+        {
             if let Some(tokens) = tokens {
                 meta.insert(key.to_owned(), tokens.to_string());
             }
@@ -1932,11 +2174,7 @@ impl Thread {
             return;
         }
         // A response can go missing (e.g. the process restarted); don't wait forever.
-        if self
-            .context_poll
-            .in_flight
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-        {
+        if self.context_poll.in_flight.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
             self.context_poll.stale = true;
             return;
         }
@@ -1975,11 +2213,7 @@ impl Thread {
             self.active_at = store::now_unix();
         }
         match event {
-            AgentEvent::Initialized {
-                models,
-                commands,
-                version,
-            } => {
+            AgentEvent::Initialized { models, commands, version } => {
                 project::set_commands(&self.cwd, commands, cx);
                 self.refresh_context();
                 ModelCatalog::update(models, version, cx);
@@ -1991,13 +2225,7 @@ impl Thread {
                 self.compacted(pre_tokens, post_tokens);
                 cx.notify();
             }
-            AgentEvent::SessionInfo {
-                session_id,
-                cwd,
-                model,
-                permission_mode,
-                skills,
-            } => {
+            AgentEvent::SessionInfo { session_id, cwd, model, permission_mode, skills } => {
                 project::set_skills(&self.cwd, skills, cx);
                 if self.session_id.as_deref() != Some(&session_id) {
                     self.persist_dirty = true;
@@ -2036,33 +2264,27 @@ impl Thread {
             AgentEvent::BlockStart { index, kind } => self.block_start(index, kind),
             AgentEvent::BlockDelta { index, delta } => self.block_delta(index, delta),
             AgentEvent::BlockStop { index } => self.block_stop(index),
-            AgentEvent::Assistant {
-                message_id,
-                parent_tool_use_id,
-                blocks,
-                cache,
-            } => match parent_tool_use_id {
-                Some(parent) => self.subagent_activity(&parent, &blocks),
-                None => {
-                    if let Some(cache) = cache.filter(protocol::CacheUsage::used) {
-                        self.cache_used(cache);
-                    }
-                    self.assistant_message(&message_id, blocks);
-                    // Keep the meter moving during long turns, without
-                    // asking after every single message.
-                    if self
-                        .context_poll
-                        .last_update
-                        .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
-                    {
-                        self.refresh_context();
+            AgentEvent::Assistant { message_id, parent_tool_use_id, blocks, cache } => {
+                match parent_tool_use_id {
+                    Some(parent) => self.subagent_activity(&parent, &blocks),
+                    None => {
+                        if let Some(cache) = cache.filter(protocol::CacheUsage::used) {
+                            self.cache_used(cache);
+                        }
+                        self.assistant_message(&message_id, blocks);
+                        // Keep the meter moving during long turns, without
+                        // asking after every single message.
+                        if self
+                            .context_poll
+                            .last_update
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+                        {
+                            self.refresh_context();
+                        }
                     }
                 }
-            },
-            AgentEvent::ToolResults {
-                parent_tool_use_id: None,
-                results,
-            } => {
+            }
+            AgentEvent::ToolResults { parent_tool_use_id: None, results } => {
                 for result in results {
                     if let Some(ix) = self.find_tool(&result.tool_use_id)
                         && let ItemKind::Tool(tool) = &mut self.items[ix].kind
@@ -2070,11 +2292,14 @@ impl Thread {
                         if self.tasks.tool_result(&result.tool_use_id, &result.content) {
                             self.persist_dirty = true;
                         }
-                        self.scheduled.tool_done(&tool.name, &tool.input, result.is_error, store::now_unix());
-                        tool.output = Some(ToolOutput {
-                            content: result.content,
-                            is_error: result.is_error,
-                        });
+                        self.scheduled.tool_done(
+                            &tool.name,
+                            &tool.input,
+                            result.is_error,
+                            store::now_unix(),
+                        );
+                        tool.output =
+                            Some(ToolOutput { content: result.content, is_error: result.is_error });
                         self.mark_dirty(ix);
                     }
                 }
@@ -2083,16 +2308,15 @@ impl Thread {
                 // `--replay-user-messages`): it folds steered messages in with
                 // the next tool results, so they're read now.
                 if !self.echoes() {
-                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                    for id in std::mem::take(&mut self.written).into_iter().filter_map(|w| w.id) {
                         self.deliver(id);
                     }
                     self.persist_dirty = true;
                 }
             }
-            AgentEvent::ToolResults {
-                parent_tool_use_id: Some(parent),
-                results,
-            } => self.subagent_results(&parent, results),
+            AgentEvent::ToolResults { parent_tool_use_id: Some(parent), results } => {
+                self.subagent_results(&parent, results)
+            }
             AgentEvent::PermissionRequest(request) => {
                 self.permission_request(request);
                 cx.emit(ThreadEvent::MetadataChanged);
@@ -2151,7 +2375,7 @@ impl Thread {
                 self.set_running(false, cx);
                 // Without echoes, take steered messages as read during the turn.
                 if !self.echoes() {
-                    for id in std::mem::take(&mut self.written).into_iter().flatten() {
+                    for id in std::mem::take(&mut self.written).into_iter().filter_map(|w| w.id) {
                         self.deliver(id);
                     }
                 }
@@ -2165,7 +2389,8 @@ impl Thread {
                 let steering = self.outbox.iter().any(|o| o.state == OutgoingState::Steering);
                 if succeeded
                     && !steering
-                    && let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued)
+                    && let Some(ix) =
+                        self.outbox.iter().position(|o| o.state == OutgoingState::Queued)
                 {
                     let next = self.outbox.remove(ix);
                     self.persist_dirty = true;
@@ -2230,14 +2455,8 @@ impl Thread {
         let msg = self.current_message.clone();
         let ix = match kind {
             BlockKind::Text => {
-                let ix = self.push(ItemKind::Assistant {
-                    text: String::new(),
-                    streaming: true,
-                });
-                self.streamed
-                    .entry(msg)
-                    .or_default()
-                    .push((StreamedKind::Text, ix, false));
+                let ix = self.push(ItemKind::Assistant { text: String::new(), streaming: true });
+                self.streamed.entry(msg).or_default().push((StreamedKind::Text, ix, false));
                 ix
             }
             BlockKind::Thinking => {
@@ -2246,10 +2465,7 @@ impl Thread {
                     streaming: true,
                     expanded: false,
                 });
-                self.streamed
-                    .entry(msg)
-                    .or_default()
-                    .push((StreamedKind::Thinking, ix, false));
+                self.streamed.entry(msg).or_default().push((StreamedKind::Thinking, ix, false));
                 ix
             }
             BlockKind::ToolUse { id, name } => match self.find_tool(&id) {
@@ -2265,7 +2481,10 @@ impl Thread {
         let Some(&ix) = self.block_items.get(&index) else {
             return;
         };
-        match (&mut self.items[ix].kind, delta) {
+        let Some(item) = self.items.get_mut(ix) else {
+            return;
+        };
+        match (&mut item.kind, delta) {
             (ItemKind::Assistant { text, .. }, Delta::Text(chunk)) => text.push_str(&chunk),
             (ItemKind::Thinking { text, .. }, Delta::Thinking(chunk)) => text.push_str(&chunk),
             (ItemKind::Tool(tool), Delta::InputJson(chunk)) => tool.partial_input.push_str(&chunk),
@@ -2278,7 +2497,10 @@ impl Thread {
         let Some(ix) = self.block_items.remove(&index) else {
             return;
         };
-        match &mut self.items[ix].kind {
+        let Some(item) = self.items.get_mut(ix) else {
+            return;
+        };
+        match &mut item.kind {
             ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } => {
                 *streaming = false
             }
@@ -2324,28 +2546,24 @@ impl Thread {
         // Already reconciled (the CLI may repeat earlier blocks)?
         let duplicate = entries.iter().any(|&(k, ix, done)| {
             done && k == kind
-                && matches!(&self.items[ix].kind,
-                    ItemKind::Assistant { text: t, .. } | ItemKind::Thinking { text: t, .. } if *t == text)
+                && self.items.get(ix).is_some_and(|item| matches!(&item.kind,
+                    ItemKind::Assistant { text: t, .. } | ItemKind::Thinking { text: t, .. } if *t == text))
         });
         if duplicate {
             return;
         }
-        let slot = entries
-            .iter_mut()
-            .find(|(k, _, done)| *k == kind && !*done)
-            .map(|entry| {
+        let len = self.items.len();
+        let slot = entries.iter_mut().find(|(k, ix, done)| *k == kind && !*done && *ix < len).map(
+            |entry| {
                 entry.2 = true;
                 entry.1
-            });
+            },
+        );
         match slot {
             Some(ix) => {
                 match &mut self.items[ix].kind {
-                    ItemKind::Assistant {
-                        text: t, streaming, ..
-                    }
-                    | ItemKind::Thinking {
-                        text: t, streaming, ..
-                    } => {
+                    ItemKind::Assistant { text: t, streaming, .. }
+                    | ItemKind::Thinking { text: t, streaming, .. } => {
                         // Thinking may arrive redacted in the final message; keep the stream.
                         if !text.is_empty() {
                             *t = text;
@@ -2359,21 +2577,13 @@ impl Thread {
             None if text.trim().is_empty() => {}
             None => {
                 let item = match kind {
-                    StreamedKind::Text => ItemKind::Assistant {
-                        text,
-                        streaming: false,
-                    },
-                    StreamedKind::Thinking => ItemKind::Thinking {
-                        text,
-                        streaming: false,
-                        expanded: false,
-                    },
+                    StreamedKind::Text => ItemKind::Assistant { text, streaming: false },
+                    StreamedKind::Thinking => {
+                        ItemKind::Thinking { text, streaming: false, expanded: false }
+                    }
                 };
                 let ix = self.push(item);
-                self.streamed
-                    .entry(message_id.to_owned())
-                    .or_default()
-                    .push((kind, ix, true));
+                self.streamed.entry(message_id.to_owned()).or_default().push((kind, ix, true));
             }
         }
     }
@@ -2424,11 +2634,7 @@ impl Thread {
                 if let SubStep::Tool { id, status, .. } = step
                     && *id == result.tool_use_id
                 {
-                    *status = if result.is_error {
-                        SubStatus::Failed
-                    } else {
-                        SubStatus::Done
-                    };
+                    *status = if result.is_error { SubStatus::Failed } else { SubStatus::Done };
                 }
             }
         }
@@ -2436,11 +2642,8 @@ impl Thread {
     }
 
     fn permission_request(&mut self, request: PermissionRequest) {
-        let ix = request
-            .tool_use_id
-            .as_deref()
-            .and_then(|id| self.find_tool(id))
-            .unwrap_or_else(|| {
+        let ix =
+            request.tool_use_id.as_deref().and_then(|id| self.find_tool(id)).unwrap_or_else(|| {
                 let id = request.tool_use_id.clone().unwrap_or_default();
                 self.push(ItemKind::Tool(Box::new(ToolCall::new(
                     id,
@@ -2462,11 +2665,8 @@ impl Thread {
             if let ItemKind::Tool(tool) = &mut self.items[ix].kind
                 && matches!(tool.permission, Some(PermissionState::Pending(_)))
             {
-                tool.permission = Some(if allowed {
-                    PermissionState::Allowed
-                } else {
-                    PermissionState::Denied
-                });
+                tool.permission =
+                    Some(if allowed { PermissionState::Allowed } else { PermissionState::Denied });
                 self.mark_dirty(ix);
             }
         }
@@ -2474,8 +2674,10 @@ impl Thread {
 
     fn finish_streaming(&mut self) {
         for (_, ix) in std::mem::take(&mut self.block_items) {
-            if let ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. } =
-                &mut self.items[ix].kind
+            if let Some(Item {
+                kind: ItemKind::Assistant { streaming, .. } | ItemKind::Thinking { streaming, .. },
+                ..
+            }) = self.items.get_mut(ix)
             {
                 *streaming = false;
                 self.mark_dirty(ix);
@@ -2498,7 +2700,8 @@ impl Thread {
     fn resolve_task_calls(&mut self) {
         let items = &self.items;
         for task in self.tasks.unresolved() {
-            let Some(ix) = task.tool_use_id.as_deref().and_then(|id| find_tool_in(items, id)) else {
+            let Some(ix) = task.tool_use_id.as_deref().and_then(|id| find_tool_in(items, id))
+            else {
                 continue;
             };
             if let ItemKind::Tool(tool) = &items[ix].kind {
@@ -2524,6 +2727,87 @@ impl ToolCall {
     }
 }
 
+/// A message written to the agent and not yet echoed back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Written {
+    /// The outbox id of a steered message; `None` for one already in the
+    /// transcript.
+    id: Option<u64>,
+    /// Its text as written; `None` when a build that didn't keep it handed
+    /// it over.
+    text: Option<String>,
+}
+
+/// Take the messages `echo` echoes from `written`, oldest first. The CLI
+/// reads what we write in order, and echoes each input it reads; inputs it
+/// reads at once it merges into one, texts joined with newlines (with one
+/// another, or with its own: a task notification). So it takes the run of
+/// consecutive messages starting earliest whose texts, joined so, are:
+///
+/// - the echo itself, or else
+/// - in the echo, on whole lines: merged with something else, or the end
+///   of a merged input whose start came back on its own (the longest such
+///   run from that start).
+///
+/// Failing that, the oldest message if its text isn't known (handed over by
+/// an older build, which matched by position); otherwise nothing: an echo
+/// of nothing we wrote.
+fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Vec<Written> {
+    let echo = echo.trim();
+    let run = (0..written.len())
+        .find_map(|start| echoed_run(written, start, echo))
+        .or_else(|| written.front().is_some_and(|w| w.text.is_none()).then_some(0..1))
+        .unwrap_or_default();
+    written.drain(run).collect()
+}
+
+/// The run of messages from `start` that `echo` echoes (see
+/// [`take_echoed`]): the one that is the echo, else the longest that's in
+/// it on whole lines. Only messages with known texts.
+fn echoed_run(
+    written: &VecDeque<Written>,
+    start: usize,
+    echo: &str,
+) -> Option<std::ops::Range<usize>> {
+    let mut joined = String::new();
+    let mut within = None;
+    for (end, w) in written.iter().enumerate().skip(start) {
+        let Some(text) = w.text.as_deref() else { break };
+        if end > start {
+            joined.push('\n');
+        }
+        joined.push_str(text.trim());
+        if joined == echo {
+            return Some(start..end + 1);
+        }
+        if on_whole_lines(echo, &joined) {
+            within = Some(start..end + 1);
+        }
+    }
+    within
+}
+
+/// `part` is in `text` as whole lines.
+fn on_whole_lines(text: &str, part: &str) -> bool {
+    !part.is_empty()
+        && text.match_indices(part).any(|(at, _)| {
+            let before = text.get(..at).unwrap_or_default();
+            let after = text.get(at + part.len()..).unwrap_or_default();
+            (before.is_empty() || before.ends_with('\n'))
+                && (after.is_empty() || after.starts_with('\n'))
+        })
+}
+
+/// [`Thread::written`] from a handoff's ids and texts. Texts that don't pair
+/// up with the ids (an older build's handoff has none) are unknown.
+fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<Option<String>>) -> VecDeque<Written> {
+    let known = texts.len() == ids.len();
+    let mut texts = texts.into_iter();
+    ids.into_iter()
+        .map(|id| Written { id, text: texts.next().flatten().filter(|_| known) })
+        .collect()
+}
+
 /// A user message's content blocks: images first, then the text (the order
 /// the API docs recommend).
 fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>, String> {
@@ -2536,6 +2820,21 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
         content.push(protocol::text_block(text));
     }
     Ok(content)
+}
+
+/// Where a thread that moved (`moved_from`: see [`Thread::move_to_folder`])
+/// works, given `dir`, the folder its transcript ends in: still the old
+/// folder means `cwd`, since the session hasn't run since. Anything else is
+/// the session's own word, and the move is behind it (`moved_from` clears).
+fn settle_moved(moved_from: &mut Option<PathBuf>, cwd: &Path, dir: PathBuf) -> PathBuf {
+    match moved_from {
+        Some(from) if *from == dir => cwd.to_owned(),
+        Some(_) => {
+            *moved_from = None;
+            dir
+        }
+        None => dir,
+    }
 }
 
 /// The checkout a Claude Code worktree `name` of `main` will be, before
@@ -2567,6 +2866,116 @@ fn make_title(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn written(entries: &[(Option<u64>, Option<&str>)]) -> VecDeque<Written> {
+        entries.iter().map(|&(id, text)| Written { id, text: text.map(str::to_owned) }).collect()
+    }
+
+    /// The ids [`take_echoed`] takes for `echo`.
+    fn take(queue: &mut VecDeque<Written>, echo: &str) -> Vec<Option<u64>> {
+        take_echoed(queue, echo).into_iter().map(|w| w.id).collect()
+    }
+
+    #[test]
+    fn echoes_match_by_text_before_position() {
+        let mut queue = written(&[(None, Some("first")), (Some(1), Some("steered"))]);
+        // The steered message's echo takes it, even with an unechoed one ahead.
+        assert_eq!(take(&mut queue, " steered\n"), [Some(1)]);
+        assert_eq!(take(&mut queue, "first"), [None]);
+        assert!(queue.is_empty());
+        assert!(take(&mut queue, "nothing written").is_empty());
+    }
+
+    #[test]
+    fn an_echo_of_nothing_we_wrote_takes_nothing() {
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert!(take(&mut queue, "a hook's context").is_empty());
+        assert_eq!(queue.len(), 2);
+        assert_eq!(take(&mut queue, "b"), [Some(2)]);
+    }
+
+    #[test]
+    fn echoes_take_the_oldest_of_equal_texts() {
+        let mut queue = written(&[(Some(1), Some("again")), (Some(2), Some("again"))]);
+        assert_eq!(take(&mut queue, "again"), [Some(1)]);
+        assert_eq!(take(&mut queue, "again"), [Some(2)]);
+    }
+
+    #[test]
+    fn merged_echoes_take_every_message_in_them() {
+        // Read at once and echoed as one input.
+        let mut queue =
+            written(&[(None, Some("go")), (Some(1), Some("a")), (Some(2), Some("b\nc"))]);
+        assert_eq!(take(&mut queue, "go"), [None]);
+        assert_eq!(take(&mut queue, "a\nb\nc"), [Some(1), Some(2)]);
+        assert!(queue.is_empty());
+        // "a" echoed on its own, then the whole: "b" is the rest of it.
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "a"), [Some(1)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(2)]);
+        assert!(queue.is_empty());
+        // Only on whole lines: "xb" doesn't hold message "b".
+        let mut queue = written(&[(Some(1), Some("first")), (Some(2), Some("b"))]);
+        assert!(take(&mut queue, "xb").is_empty());
+        // Merged with a task notification, either way round.
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "<task-notification>x</task-notification>\na"), [Some(1)]);
+        assert_eq!(take(&mut queue, "b\n<task-notification>y</task-notification>"), [Some(2)]);
+    }
+
+    #[test]
+    fn echoes_take_the_run_the_cli_read_first() {
+        // "a" and "b" merged: "a" alone, then "a\nb", which is also a later
+        // message's text exactly. The CLI read "b" (in order), not that one.
+        let mut queue =
+            written(&[(Some(1), Some("a")), (Some(2), Some("b")), (Some(3), Some("a\nb"))]);
+        assert_eq!(take(&mut queue, "a"), [Some(1)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(2)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(3)]);
+    }
+
+    #[test]
+    fn unknown_texts_match_by_position() {
+        let mut queue = adopt_written(vec![None, Some(3)], Vec::new());
+        assert_eq!(queue, written(&[(None, None), (Some(3), None)]));
+        assert_eq!(take(&mut queue, "anything"), [None]);
+        assert_eq!(take(&mut queue, "else"), [Some(3)]);
+        // Handed over again: still unknown, not empty texts.
+        let again = adopt_written(vec![Some(4), Some(5)], vec![None, Some("hi".into())]);
+        assert_eq!(again, written(&[(Some(4), None), (Some(5), Some("hi"))]));
+    }
+
+    #[test]
+    fn handed_over_places_past_the_transcript_are_dropped() {
+        let mut block_items = HashMap::from([(0, 1), (1, 5)]);
+        let mut streamed = HashMap::from([
+            (
+                "m1".to_owned(),
+                vec![(StreamedKind::Text, 1, false), (StreamedKind::Thinking, 4, false)],
+            ),
+            ("m2".to_owned(), vec![(StreamedKind::Text, 3, true)]),
+        ]);
+        drop_missing_items(2, &mut block_items, &mut streamed);
+        assert_eq!(block_items, HashMap::from([(0, 1)]));
+        assert_eq!(
+            streamed,
+            HashMap::from([("m1".to_owned(), vec![(StreamedKind::Text, 1, false)])])
+        );
+    }
+
+    #[test]
+    fn streaming_into_places_past_the_transcript_doesnt_panic() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.block_items.insert(0, 3);
+        thread.streamed.insert("m".into(), vec![(StreamedKind::Text, 3, true)]);
+        thread.block_delta(0, Delta::Text("hi".into()));
+        thread.block_stop(0);
+        thread.block_items.insert(1, 3);
+        thread.finish_streaming();
+        thread.streamed.insert("m".into(), vec![(StreamedKind::Text, 3, false)]);
+        thread.reconcile_streamed("m", StreamedKind::Text, "hi".into());
+        assert_eq!(thread.items.len(), 1);
+    }
+
     #[test]
     fn headers_name_the_sender_and_come_back_off() {
         let thread = Sender::Thread { id: "t1".into(), title: Some("Fix it".into()) };
@@ -2584,15 +2993,34 @@ mod tests {
 
     #[test]
     fn only_a_trusted_lone_command_goes_without_a_header() {
-        let plugin = Some(Sender::Plugin { id: "hal.idle-compact".into(), name: "Compact when idle".into() });
+        let plugin = Some(Sender::Plugin {
+            id: "hal.idle-compact".into(),
+            name: "Compact when idle".into(),
+        });
         let trusted = Envelope { sender: plugin.clone(), trusted: true, ..Envelope::default() };
         let untrusted = Envelope::from(plugin);
         assert_eq!(wire_text("/compact", &trusted), "/compact");
         assert_eq!(wire_text("/compact keep the plan", &trusted), "/compact keep the plan");
-        assert!(wire_text("/compact", &untrusted).starts_with("[From the “Compact when idle” plugin"));
+        assert!(
+            wire_text("/compact", &untrusted).starts_with("[From the “Compact when idle” plugin")
+        );
         // Anything but a lone command still says who it's from.
         assert!(wire_text("please /compact", &trusted).starts_with("[From "));
         assert!(wire_text("/ not a command", &trusted).starts_with("[From "));
+    }
+
+    #[test]
+    fn a_moved_thread_ignores_its_old_folder_until_the_session_runs() {
+        let (old, new, wt) = (PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/b/wt"));
+        let mut moved = Some(old.clone());
+        // The transcript still ends in the old folder: it's in the new one.
+        assert_eq!(settle_moved(&mut moved, &new, old.clone()), new);
+        assert_eq!(moved, Some(old.clone()));
+        // The session ran (here, or in a worktree): the move is behind it.
+        assert_eq!(settle_moved(&mut moved, &new, wt.clone()), wt);
+        assert_eq!(moved, None);
+        // Then going back to the old folder is a real move.
+        assert_eq!(settle_moved(&mut moved, &new, old.clone()), old);
     }
 
     #[test]
@@ -2606,13 +3034,23 @@ mod tests {
     #[test]
     fn senders_are_optional_on_disk() {
         // Written before senders: the user's.
-        let item: ItemKind = serde_json::from_str(r#"{"User":{"text":"hi","attachments":[]}}"#).unwrap();
+        let item: ItemKind =
+            serde_json::from_str(r#"{"User":{"text":"hi","attachments":[]}}"#).unwrap();
         assert!(matches!(item, ItemKind::User { sender: None, .. }));
-        let outgoing: Outgoing = serde_json::from_str(r#"{"id":1,"text":"hi","state":"Queued"}"#).unwrap();
+        let outgoing: Outgoing =
+            serde_json::from_str(r#"{"id":1,"text":"hi","state":"Queued"}"#).unwrap();
         assert_eq!(outgoing.envelope, Envelope::default());
         // And the user's are written as before.
-        let user = ItemKind::User { text: "hi".into(), attachments: Vec::new(), sender: None, meta: Meta::new() };
-        assert_eq!(serde_json::to_string(&user).unwrap(), r#"{"User":{"text":"hi","attachments":[]}}"#);
+        let user = ItemKind::User {
+            text: "hi".into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Meta::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&user).unwrap(),
+            r#"{"User":{"text":"hi","attachments":[]}}"#
+        );
         let from = ItemKind::User {
             text: "hi".into(),
             attachments: Vec::new(),
@@ -2620,8 +3058,14 @@ mod tests {
             meta: Meta::new(),
         };
         let json = serde_json::to_string(&from).unwrap();
-        assert_eq!(json, r#"{"User":{"text":"hi","attachments":[],"sender":{"plugin":{"id":"p","name":"P"}}}}"#);
-        assert!(matches!(serde_json::from_str(&json).unwrap(), ItemKind::User { sender: Some(Sender::Plugin { .. }), .. }));
+        assert_eq!(
+            json,
+            r#"{"User":{"text":"hi","attachments":[],"sender":{"plugin":{"id":"p","name":"P"}}}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            ItemKind::User { sender: Some(Sender::Plugin { .. }), .. }
+        ));
     }
 
     #[test]
@@ -2639,7 +3083,8 @@ mod tests {
             quiet: true,
         };
         let queued = Outgoing { envelope: envelope.clone(), ..outgoing };
-        let back: Outgoing = serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
+        let back: Outgoing =
+            serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
         assert_eq!(back.envelope, envelope);
     }
 
@@ -2675,7 +3120,12 @@ mod tests {
         thread.tasks.session_ended();
         assert!(thread.is_idle(0));
 
-        thread.scheduled.tool_done("CronCreate", &serde_json::json!({"cron": "0 * * * *"}), false, 0);
+        thread.scheduled.tool_done(
+            "CronCreate",
+            &serde_json::json!({"cron": "0 * * * *"}),
+            false,
+            0,
+        );
         assert!(!thread.is_idle(0));
         thread.scheduled = Scheduled::default();
 
@@ -2685,11 +3135,14 @@ mod tests {
             partial_input: String::new(),
             input: Value::Null,
             output: None,
-            permission: Some(PermissionState::Pending(serde_json::from_value(serde_json::json!({
-                "request_id": "r1",
-                "tool_name": "AskUserQuestion",
-                "input": {},
-            })).unwrap())),
+            permission: Some(PermissionState::Pending(
+                serde_json::from_value(serde_json::json!({
+                    "request_id": "r1",
+                    "tool_name": "AskUserQuestion",
+                    "input": {},
+                }))
+                .unwrap(),
+            )),
             subagent: Vec::new(),
             answers: None,
             expanded: false,
@@ -2698,8 +3151,35 @@ mod tests {
     }
 
     #[test]
+    fn a_message_saved_waiting_for_a_resume_stays_queued() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.session_id = Some("s".into());
+        thread.resume_pending = Some(0);
+        thread.outbox.push(Outgoing {
+            id: 0,
+            text: "Carry on".into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            envelope: Envelope::default(),
+        });
+        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(back.resume_pending, None);
+        assert_eq!(back.outbox.len(), 1);
+        assert!(matches!(
+            &back.items[..],
+            [Item { kind: ItemKind::Notice { error: true, .. }, .. }]
+        ));
+        // Not saved when nothing waits.
+        let idle = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json = String::from_utf8(store::encode_thread(&idle.snapshot()).unwrap()).unwrap();
+        assert!(!json.contains("resume_pending"));
+    }
+
+    #[test]
     fn a_thread_saved_mid_move_goes_back() {
-        let mut thread = Thread::new("/repo/.claude/worktrees/fix-it".into(), None, None, PermissionMode::Auto);
+        let mut thread =
+            Thread::new("/repo/.claude/worktrees/fix-it".into(), None, None, PermissionMode::Auto);
         thread.worktree_pending = Some("/repo".into());
         thread.outbox.push(Outgoing {
             id: 0,
@@ -2713,7 +3193,10 @@ mod tests {
         assert_eq!(back.cwd, Path::new("/repo"));
         assert_eq!(back.worktree_pending, None);
         assert_eq!(back.outbox.len(), 1);
-        assert!(matches!(&back.items[..], [Item { kind: ItemKind::Notice { error: true, .. }, .. }]));
+        assert!(matches!(
+            &back.items[..],
+            [Item { kind: ItemKind::Notice { error: true, .. }, .. }]
+        ));
         // Saved while the worktree waited for its name: it never left.
         let mut naming = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         naming.worktree_pending = Some("/repo".into());
@@ -2735,7 +3218,21 @@ fn find_tool_in(items: &[Item], id: &str) -> Option<usize> {
     if id.is_empty() {
         return None;
     }
-    items
-        .iter()
-        .rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
+    items.iter().rposition(|item| matches!(&item.kind, ItemKind::Tool(t) if t.id == id))
+}
+
+/// Forget handed-over places in the transcript (`block_items`, `streamed`)
+/// past its first `len` items. The file the new build loaded can be shorter
+/// than the transcript the old one had, when the old one's last save didn't
+/// make it; streaming into those places would index past the end.
+fn drop_missing_items(
+    len: usize,
+    block_items: &mut HashMap<usize, usize>,
+    streamed: &mut HashMap<String, Vec<(StreamedKind, usize, bool)>>,
+) {
+    block_items.retain(|_, ix| *ix < len);
+    for entries in streamed.values_mut() {
+        entries.retain(|(_, ix, _)| *ix < len);
+    }
+    streamed.retain(|_, entries| !entries.is_empty());
 }

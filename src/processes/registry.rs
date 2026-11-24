@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::{
@@ -62,8 +62,12 @@ struct Proc {
     pid: i32,
     /// The PTY master (for resizing and finding the foreground job), if any.
     master: Option<OwnedFd>,
-    /// The descriptors the reader and writer threads use (for a handoff).
-    out_fd: RawFd,
+    /// Our own copy of the reader thread's descriptor, handed to the next build. A copy, so
+    /// it stays open (and its number ours) after the reader ends and closes its own.
+    out_fd: OwnedFd,
+    /// The writer thread's descriptor, for a handoff. Open while `input` is `Some`: the
+    /// writer keeps it until its channel closes. Not a copy: that would keep the child's
+    /// stdin open after we close it.
     in_fd: RawFd,
     /// Feeds the writer thread; `None` once stdin is closed.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
@@ -81,9 +85,16 @@ struct Shared {
     reaped: AtomicBool,
     /// Its exit code once reaped (`None` inside if killed by a signal).
     reaped_code: Mutex<Option<Option<i32>>>,
+    /// Its group was signalled: what's left of it should go soon, so the
+    /// waiter checks often (quitting waits for it).
+    signalled: AtomicBool,
     /// A handoff asked the reader to stop between reads; it's stopped.
     pause: AtomicBool,
     parked: AtomicBool,
+    /// The reader has ended (end of output): as good as parked, for good.
+    reader_done: AtomicBool,
+    /// A write to stdin failed (the child closed it, or exited): later ones would too.
+    stdin_broken: AtomicBool,
     notify: Notifier,
 }
 
@@ -100,13 +111,21 @@ pub struct ProcHandoff {
     pub started_at: u64,
     pub master_fd: Option<RawFd>,
     pub out_fd: RawFd,
-    pub in_fd: RawFd,
+    /// `None`: stdin was closed. Earlier builds always wrote one.
+    pub in_fd: Option<RawFd>,
     pub ring_start: u64,
     pub ring_file: PathBuf,
     pub title: String,
     pub exit: Option<Option<i32>>,
     /// Reaped already, with this code.
     pub reaped: Option<Option<i32>>,
+}
+
+impl ProcHandoff {
+    /// The descriptors it hands over.
+    pub fn fds(&self) -> impl Iterator<Item = RawFd> {
+        [Some(self.out_fd), self.in_fd, self.master_fd].into_iter().flatten()
+    }
 }
 
 struct Output {
@@ -143,19 +162,11 @@ pub struct Listed {
 
 impl Registry {
     pub fn new(notify: Notifier) -> Self {
-        Registry {
-            procs: Mutex::default(),
-            notify,
-            serial: AtomicU64::new(1),
-        }
+        Registry { procs: Mutex::default(), notify, serial: AtomicU64::new(1) }
     }
 
     fn get(&self, plugin: &str, id: &str) -> Option<Arc<Proc>> {
-        self.procs
-            .lock()
-            .unwrap()
-            .get(&(plugin.to_owned(), id.to_owned()))
-            .cloned()
+        self.procs.lock().unwrap().get(&(plugin.to_owned(), id.to_owned())).cloned()
     }
 
     pub fn spawn(&self, plugin: &str, id: &str, opts: t::SpawnOptions) -> Result<(), String> {
@@ -202,7 +213,13 @@ impl Registry {
                 info: proc.info(id.clone()),
             })
             .collect();
-        out.sort_by(|a, b| (&a.plugin, a.info.started_at, &a.info.id).cmp(&(&b.plugin, b.info.started_at, &b.info.id)));
+        out.sort_by(|a, b| {
+            (&a.plugin, a.info.started_at, &a.info.id).cmp(&(
+                &b.plugin,
+                b.info.started_at,
+                &b.info.id,
+            ))
+        });
         out
     }
 
@@ -231,11 +248,13 @@ impl Registry {
         if proc.shared.out.lock().unwrap().exit.is_some() {
             return Err(format!("The process “{id}” has exited."));
         }
+        let closed = || format!("The input of “{id}” is closed.");
+        if proc.shared.stdin_broken.load(Ordering::Acquire) {
+            return Err(closed());
+        }
         let input = proc.input.lock().unwrap();
-        let sender = input.as_ref().ok_or_else(|| format!("The input of “{id}” is closed."))?;
-        sender
-            .send(data.to_vec())
-            .map_err(|_| format!("The input of “{id}” is closed."))
+        let sender = input.as_ref().ok_or_else(closed)?;
+        sender.send(data.to_vec()).map_err(|_| closed())
     }
 
     /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
@@ -305,7 +324,9 @@ impl Registry {
             proc.signal_terminate();
         }
         let deadline = std::time::Instant::now() + grace;
-        while std::time::Instant::now() < deadline && procs.iter().any(|p| !p.shared.reaped.load(Ordering::Acquire)) {
+        while std::time::Instant::now() < deadline
+            && procs.iter().any(|p| !p.shared.reaped.load(Ordering::Acquire))
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         for proc in &procs {
@@ -317,7 +338,8 @@ impl Registry {
 
     pub fn pause_readers(&self, pause: bool) {
         for proc in self.procs.lock().unwrap().values() {
-            if pause {
+            // Pausing again leaves a parked reader parked.
+            if pause && !proc.shared.pause.load(Ordering::Acquire) {
                 proc.shared.parked.store(false, Ordering::Release);
             }
             proc.shared.pause.store(pause, Ordering::Release);
@@ -325,11 +347,9 @@ impl Registry {
     }
 
     pub fn readers_parked(&self) -> bool {
-        self.procs
-            .lock()
-            .unwrap()
-            .values()
-            .all(|p| p.shared.parked.load(Ordering::Acquire))
+        self.procs.lock().unwrap().values().all(|p| {
+            p.shared.parked.load(Ordering::Acquire) || p.shared.reader_done.load(Ordering::Acquire)
+        })
     }
 
     /// Describe every process for the next build, saving output buffers in
@@ -343,11 +363,9 @@ impl Registry {
             let o = proc.shared.out.lock().unwrap();
             let (data, start, _) = o.ring.read(0, BUFFER_BYTES);
             std::fs::write(&ring_file, &data)?;
-            let mut fds = vec![proc.out_fd, proc.in_fd];
-            fds.extend(proc.master.as_ref().map(|m| m.as_raw_fd()));
-            for fd in fds {
-                crate::claude::session::set_cloexec(fd, false);
-            }
+            // Stdin goes along only while it's open: once `input` is `None` the writer may
+            // have closed it, and its number may be someone else's.
+            let in_fd = proc.input.lock().unwrap().is_some().then_some(proc.in_fd);
             out.push(ProcHandoff {
                 plugin: plugin.clone(),
                 id: id.clone(),
@@ -357,14 +375,19 @@ impl Registry {
                 cwd: proc.cwd.clone(),
                 started_at: proc.started_at,
                 master_fd: proc.master.as_ref().map(|m| m.as_raw_fd()),
-                out_fd: proc.out_fd,
-                in_fd: proc.in_fd,
+                out_fd: proc.out_fd.as_raw_fd(),
+                in_fd,
                 ring_start: start,
                 ring_file,
                 title: o.title.clone(),
                 exit: o.exit,
                 reaped: *proc.shared.reaped_code.lock().unwrap(),
             });
+        }
+        // Only once nothing can fail: an error above leaves every descriptor
+        // close-on-exec, as if this hadn't been called.
+        for fd in out.iter().flat_map(ProcHandoff::fds) {
+            crate::claude::session::set_cloexec(fd, false);
         }
         Ok(out)
     }
@@ -383,7 +406,7 @@ impl Registry {
                     proc.shared.poke();
                     procs.insert(key, Arc::new(proc));
                 }
-                Err(err) => eprintln!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
+                Err(err) => log!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
             }
         }
     }
@@ -419,10 +442,14 @@ impl Proc {
     }
 
     /// Signal the process group (and a PTY's foreground job, which job
-    /// control puts in a group of its own). Never after the process was
-    /// reaped, since its pid may belong to someone else by then.
+    /// control puts in a group of its own), including background jobs left
+    /// after the process itself exited: it isn't reaped while they're
+    /// around. Never after it was reaped, since its pid may belong to
+    /// someone else by then.
     fn signal(&self, signal: i32) {
-        if self.shared.reaped.load(Ordering::Acquire) {
+        // Held while signalling: the waiter reaps under it.
+        let reaped = self.shared.reaped_code.lock().unwrap();
+        if reaped.is_some() {
             return;
         }
         if let Some(master) = &self.master {
@@ -433,6 +460,9 @@ impl Proc {
             }
         }
         unsafe { libc::killpg(self.pid, signal) };
+        if matches!(signal, libc::SIGHUP | libc::SIGINT | libc::SIGTERM | libc::SIGKILL) {
+            self.shared.signalled.store(true, Ordering::Release);
+        }
     }
 
     fn signal_terminate(&self) {
@@ -510,98 +540,103 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
         reaped_code: Mutex::new(None),
+        signalled: AtomicBool::new(false),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+        stdin_broken: AtomicBool::new(false),
         notify,
     });
 
     let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
-    let (child, output, input, master): (std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>) =
-        match opts.pty {
-            Some((rows, cols)) => {
-                let (master, slave) = open_pty(rows, cols).map_err(describe)?;
-                cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
-                    .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
-                    .stderr(Stdio::from(slave));
-                // SAFETY: only async-signal-safe calls between fork and exec.
-                unsafe {
-                    cmd.pre_exec(|| {
-                        // A session of its own, with the PTY (now stdin) as
-                        // its controlling terminal; its pgid is its pid.
-                        if libc::setsid() == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-                let child = cmd.spawn().map_err(describe)?;
-                // Drop our copies of the slave so reads see EOF at the end.
-                drop(cmd);
-                let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
-                let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
-                (child, reader, writer, Some(master))
+    let (child, output, input, master): (
+        std::process::Child,
+        std::fs::File,
+        std::fs::File,
+        Option<OwnedFd>,
+    ) = match opts.pty {
+        Some((rows, cols)) => {
+            let (master, slave) = open_pty(rows, cols).map_err(describe)?;
+            cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
+                .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
+                .stderr(Stdio::from(slave));
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    // A session of its own, with the PTY (now stdin) as
+                    // its controlling terminal; its pgid is its pid.
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            None => {
-                // stdout and stderr share one pipe: one stream, in order.
-                let (reader, writer) = std::io::pipe().map_err(describe)?;
-                cmd.stdin(Stdio::piped())
-                    .stdout(writer.try_clone().map_err(describe)?)
-                    .stderr(writer)
-                    .process_group(0);
-                let mut child = cmd.spawn().map_err(describe)?;
-                drop(cmd);
-                let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
-                (
-                    child,
-                    std::fs::File::from(OwnedFd::from(reader)),
-                    std::fs::File::from(OwnedFd::from(stdin)),
-                    None,
-                )
-            }
-        };
+            let child = cmd.spawn().map_err(describe)?;
+            // Drop our copies of the slave so reads see EOF at the end.
+            drop(cmd);
+            let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
+            let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
+            (child, reader, writer, Some(master))
+        }
+        None => {
+            // stdout and stderr share one pipe: one stream, in order.
+            let (reader, writer) = std::io::pipe().map_err(describe)?;
+            cmd.stdin(Stdio::piped())
+                .stdout(writer.try_clone().map_err(describe)?)
+                .stderr(writer)
+                .process_group(0);
+            let mut child = cmd.spawn().map_err(describe)?;
+            drop(cmd);
+            let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
+            (
+                child,
+                std::fs::File::from(OwnedFd::from(reader)),
+                std::fs::File::from(OwnedFd::from(stdin)),
+                None,
+            )
+        }
+    };
     let pid = child.id() as i32;
     // Tracked by pid from here on (so a later build can take it over).
     drop(child);
-    let started_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let program = command[0].clone();
+    let describe = |err: std::io::Error| format!("Couldn't start {program}: {err}");
     run(
         Proc {
             command,
             cwd: cwd.display().to_string(),
             started_at,
             pid,
-            out_fd: output.as_raw_fd(),
+            out_fd: output.try_clone().map_err(describe)?.into(),
             in_fd: input.as_raw_fd(),
             master,
             input: Mutex::new(None),
             shared,
         },
         output,
-        input,
+        Some(input),
         None,
     )
-    .map_err(|err| format!("Couldn't start {program}: {err}"))
+    .map_err(describe)
 }
 
 /// Take over a process an earlier build of the app handed over.
 fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::io::Result<Proc> {
     // SAFETY: the handoff passed these descriptors to us, open, and nothing
-    // else in this process uses them.
+    // else in this process uses them: the last build kept each one open while
+    // it was listed (see `Proc::out_fd`, `Proc::in_fd`), so no two share a number.
     let (output, input, master) = unsafe {
         (
             std::fs::File::from_raw_fd(h.out_fd),
-            std::fs::File::from_raw_fd(h.in_fd),
+            h.in_fd.map(|fd| std::fs::File::from_raw_fd(fd)),
             h.master_fd.map(|fd| OwnedFd::from_raw_fd(fd)),
         )
     };
-    let mut fds = vec![h.out_fd, h.in_fd];
-    fds.extend(h.master_fd);
-    for fd in fds {
+    for fd in h.fds() {
         crate::claude::session::set_cloexec(fd, true);
     }
     let mut ring = Ring::new(BUFFER_BYTES);
@@ -618,8 +653,11 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(h.reaped.is_some()),
         reaped_code: Mutex::new(h.reaped),
+        signalled: AtomicBool::new(false),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+        stdin_broken: AtomicBool::new(false),
         notify,
     });
     run(
@@ -628,8 +666,8 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
             cwd: h.cwd,
             started_at: h.started_at,
             pid: h.pid,
-            out_fd: h.out_fd,
-            in_fd: h.in_fd,
+            out_fd: output.try_clone()?.into(),
+            in_fd: h.in_fd.unwrap_or(-1),
             master,
             input: Mutex::new(None),
             shared,
@@ -642,10 +680,11 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
 
 /// Start the reader, writer and waiter threads for a process. `reaped`: it
 /// was already waited for (by an earlier build), with this code.
+/// `input`: stdin, `None` if it was closed already.
 fn run(
     mut proc: Proc,
     output: std::fs::File,
-    input: std::fs::File,
+    input: Option<std::fs::File>,
     reaped: Option<Option<i32>>,
 ) -> std::io::Result<Proc> {
     let is_pty = proc.master.is_some();
@@ -655,16 +694,23 @@ fn run(
         .name("process-out".into())
         .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))?;
 
-    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
-    std::thread::Builder::new().name("process-in".into()).spawn(move || {
-        let mut input = input;
-        for data in input_rx {
-            if input.write_all(&data).and_then(|()| input.flush()).is_err() {
-                break;
+    if let Some(mut input) = input {
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_shared = proc.shared.clone();
+        std::thread::Builder::new().name("process-in".into()).spawn(move || {
+            // Keeps `input` open until the channel closes, even after a failed write: a
+            // handoff passes its number on while `Proc::input` is `Some` (see `Proc::in_fd`).
+            for data in input_rx {
+                if writer_shared.stdin_broken.load(Ordering::Acquire) {
+                    continue;
+                }
+                if input.write_all(&data).and_then(|()| input.flush()).is_err() {
+                    writer_shared.stdin_broken.store(true, Ordering::Release);
+                }
             }
-        }
-    })?;
-    proc.input = Mutex::new(Some(input_tx));
+        })?;
+        proc.input = Mutex::new(Some(input_tx));
+    }
 
     let waiter_shared = proc.shared.clone();
     let pid = proc.pid;
@@ -673,15 +719,21 @@ fn run(
         crate::live::register_group(pid);
     }
     std::thread::Builder::new().name("process-wait".into()).spawn(move || {
-        let code = match reaped {
-            Some(code) => code,
-            None => {
-                let code = wait_pid(pid);
-                crate::live::unregister(pid);
-                *waiter_shared.reaped_code.lock().unwrap() = Some(code);
-                waiter_shared.reaped.store(true, Ordering::Release);
-                code
-            }
+        let (code, zombie) = match reaped {
+            Some(code) => (code, false),
+            // Not reaped yet: the leader stays a zombie, so its pid (the
+            // group's id) can't be reused while the group is signalled.
+            None => match wait_exit(pid) {
+                Ended::Zombie(code) => (code, true),
+                // Reaped already, by someone else: its pid may be anyone's
+                // now, so it's never signalled again.
+                Ended::Gone => {
+                    *waiter_shared.reaped_code.lock().unwrap() = Some(None);
+                    waiter_shared.reaped.store(true, Ordering::Release);
+                    crate::live::unregister(pid);
+                    (None, false)
+                }
+            },
         };
         // Let the reader catch the last output first, unless something
         // (a background job) keeps the stream open.
@@ -692,24 +744,112 @@ fn run(
             drop(out);
             waiter_shared.poke();
         }
+        if zombie {
+            // Background jobs it left keep the group: forgetting, killing
+            // or quitting still ends them. Reap once they're gone: soon
+            // after a signal to end them (quitting waits for it).
+            let mut fast_until = None;
+            let mut next_check = Instant::now();
+            loop {
+                let now = Instant::now();
+                if waiter_shared.signalled.swap(false, Ordering::AcqRel) {
+                    fast_until = Some(now + GROUP_FAST_FOR);
+                }
+                if fast_until.is_some_and(|until| now < until) || now >= next_check {
+                    if !group_has_others(pid) {
+                        break;
+                    }
+                    next_check = now + GROUP_POLL;
+                }
+                std::thread::sleep(GROUP_TICK);
+            }
+            // Under the lock `signal` holds: nothing signals the group's id
+            // once it's free.
+            let mut reaped = waiter_shared.reaped_code.lock().unwrap();
+            reap(pid);
+            *reaped = Some(code);
+            waiter_shared.reaped.store(true, Ordering::Release);
+            drop(reaped);
+            crate::live::unregister(pid);
+        }
     })?;
     Ok(proc)
 }
 
-/// Wait for a child by pid: its exit code, `None` if killed by a signal.
-fn wait_pid(pid: i32) -> Option<i32> {
-    let mut status = 0;
+/// How often the group of a process that exited is checked for what's left.
+const GROUP_POLL: Duration = Duration::from_millis(250);
+/// How often it's checked for a while after it was signalled to end.
+const GROUP_TICK: Duration = Duration::from_millis(10);
+const GROUP_FAST_FOR: Duration = Duration::from_secs(3);
+
+/// How a child ended, as `wait_exit` saw it.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// It exited (its code; `None` if killed by a signal) and is a zombie
+    /// until reaped, holding its pid.
+    Zombie(Option<i32>),
+    /// It can't be waited for: not our child, or reaped already.
+    Gone,
+}
+
+/// Wait for a child by pid to exit, without reaping it.
+fn wait_exit(pid: i32) -> Ended {
+    let Ok(id) = libc::id_t::try_from(pid) else { return Ended::Gone };
     loop {
-        // SAFETY: plain syscall; `status` is a valid out-pointer.
-        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        // SAFETY: `siginfo_t` is a plain C struct, valid zeroed.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall; `info` is a valid out-pointer.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
         if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         if rc == -1 {
-            return None;
+            return Ended::Gone;
         }
-        return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        return Ended::Zombie((info.si_code == libc::CLD_EXITED).then(|| exit_status(&info)));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn exit_status(info: &libc::siginfo_t) -> i32 {
+    info.si_status
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exit_status(info: &libc::siginfo_t) -> i32 {
+    // SAFETY: `waitid` filled it in for a child's exit (`CLD_EXITED`).
+    unsafe { info.si_status() }
+}
+
+/// Reap a child that has exited (see `wait_exit`).
+fn reap(pid: i32) {
+    let mut status = 0;
+    // SAFETY: plain syscall; `status` is a valid out-pointer.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    {}
+}
+
+/// Whether process group `pgid` has members other than its leader (pid
+/// `pgid`, a zombie by now): background jobs it left.
+#[cfg(target_os = "macos")]
+fn group_has_others(pgid: i32) -> bool {
+    // `<sys/proc_info.h>`: list a process group's members.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0 as libc::pid_t; 32];
+    let Ok(group) = u32::try_from(pgid) else { return false };
+    let size = i32::try_from(std::mem::size_of_val(&pids)).unwrap_or(0);
+    // SAFETY: the buffer is valid for writes of `size` bytes.
+    let bytes =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), size) };
+    let count = usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::pid_t>();
+    pids[..count.min(pids.len())].iter().any(|&p| p != 0 && p != pgid)
+}
+
+/// Elsewhere a group's members can't be listed this way: reap right away.
+#[cfg(not(target_os = "macos"))]
+fn group_has_others(_pgid: i32) -> bool {
+    false
 }
 
 fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
@@ -750,7 +890,7 @@ fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: m
             Err(_) => break,
         }
     }
-    shared.parked.store(true, Ordering::Release);
+    shared.reader_done.store(true, Ordering::Release);
     let _ = done.send(());
 }
 
@@ -780,12 +920,7 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn winsize(rows: u16, cols: u16) -> libc::winsize {
-    libc::winsize {
-        ws_row: rows.max(1),
-        ws_col: cols.max(1),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    }
+    libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
 }
 
 fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
@@ -802,7 +937,8 @@ mod tests {
     fn registry() -> (Registry, Arc<Mutex<Vec<Key>>>) {
         let pokes = Arc::new(Mutex::new(Vec::new()));
         let log = pokes.clone();
-        let registry = Registry::new(Arc::new(move |key: &Key| log.lock().unwrap().push(key.clone())));
+        let registry =
+            Registry::new(Arc::new(move |key: &Key| log.lock().unwrap().push(key.clone())));
         (registry, pokes)
     }
 
@@ -836,8 +972,12 @@ mod tests {
     #[test]
     fn piped_echo_merges_stderr_and_reports_exit() {
         let (r, pokes) = registry();
-        r.spawn("p", "e", opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None))
-            .unwrap();
+        r.spawn(
+            "p",
+            "e",
+            opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None),
+        )
+        .unwrap();
         let info = wait_exit(&r, "p", "e");
         assert_eq!(info.exit_code, Some(3));
         assert!(!info.pty);
@@ -891,6 +1031,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A process that has exited (a terminal tab after `exit`) doesn't hold a
+    /// restart up, and what's handed over is still open.
+    #[test]
+    fn exited_processes_count_as_parked_and_hand_over_open_descriptors() {
+        let (old, _) = registry();
+        old.spawn("p", "done", opts(&["true"], None)).unwrap();
+        old.spawn("p", "closed", opts(&["cat"], None)).unwrap();
+        old.close_stdin("p", "closed");
+        wait_exit(&old, "p", "done");
+        wait_exit(&old, "p", "closed");
+
+        old.pause_readers(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old.readers_parked() {
+            assert!(Instant::now() < deadline, "an ended reader holds the handoff up");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dir = std::env::temp_dir().join(format!("hal-handoff-exited-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handed = old.handoff(&dir).unwrap();
+        // SAFETY: F_GETFD only reads a descriptor's flags.
+        let is_open = |fd: RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+        for h in &handed {
+            assert!(is_open(h.out_fd), "{}: output descriptor closed", h.id);
+            assert!(h.in_fd.is_none_or(is_open), "{}: input descriptor closed", h.id);
+        }
+        let closed = handed.iter().find(|h| h.id == "closed").unwrap();
+        assert_eq!(closed.in_fd, None, "closed stdin isn't handed over");
+        let done = handed.iter().find(|h| h.id == "done").unwrap();
+        assert!(done.in_fd.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoffs_from_earlier_builds_still_read() {
+        let json = r#"{"plugin":"p","id":"x","serial":1,"pid":5,"command":["sh"],"cwd":"/",
+            "started_at":0,"master_fd":null,"out_fd":7,"in_fd":8,"ring_start":0,
+            "ring_file":"/tmp/r","title":"","exit":null,"reaped":null}"#;
+        let h: ProcHandoff = serde_json::from_str(json).unwrap();
+        assert_eq!((h.out_fd, h.in_fd), (7, Some(8)));
+    }
+
+    #[test]
+    fn waiting_tells_an_exit_a_signal_and_a_stranger_apart() {
+        let wait = |mut command: Command, signal: Option<i32>| {
+            // Reaped below by pid (`reap`), the way the waiter does it.
+            #[expect(clippy::zombie_processes, reason = "reaped with `reap(pid)`")]
+            let child = command.spawn().expect("it runs");
+            let pid = i32::try_from(child.id()).expect("a pid");
+            if let Some(signal) = signal {
+                // SAFETY: our own child, not reaped yet.
+                unsafe { libc::kill(pid, signal) };
+            }
+            let ended = super::wait_exit(pid);
+            reap(pid);
+            ended
+        };
+        let mut exits = Command::new("sh");
+        exits.args(["-c", "exit 4"]);
+        assert_eq!(wait(exits, None), Ended::Zombie(Some(4)));
+        let mut sleeps = Command::new("sleep");
+        sleeps.arg("30");
+        assert_eq!(wait(sleeps, Some(libc::SIGKILL)), Ended::Zombie(None));
+        // Not our child: never to be signalled as if it were.
+        assert_eq!(super::wait_exit(1), Ended::Gone);
+    }
+
+    #[test]
+    fn quitting_ends_background_jobs_without_waiting_long() {
+        let (r, _) = registry();
+        r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
+        wait_exit(&r, "p", "bg");
+        let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
+        let started = Instant::now();
+        r.kill_all_blocking(Duration::from_secs(2));
+        // Reaped soon after the job went, not a slow poll later.
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that it exists.
+        while unsafe { libc::kill(job, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the job survived quitting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn forgetting_ends_background_jobs_it_left() {
+        let (r, _) = registry();
+        r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
+        let info = wait_exit(&r, "p", "bg");
+        assert_eq!(info.exit_code, Some(0));
+        let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
+        // SAFETY: signal 0 only checks that it exists.
+        let alive = || unsafe { libc::kill(job, 0) } == 0;
+        assert!(alive(), "the job outlives the shell");
+        r.forget("p", "bg");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive() {
+            assert!(Instant::now() < deadline, "the job survived being forgotten");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn piped_stdin_round_trip() {
         let (r, _) = registry();
@@ -910,7 +1153,11 @@ mod tests {
             "p",
             "t",
             opts(
-                &["sh", "-c", "printf '\\033]0;my title\\007'; [ -t 1 ] && echo tty; echo $TERM; stty size"],
+                &[
+                    "sh",
+                    "-c",
+                    "printf '\\033]0;my title\\007'; [ -t 1 ] && echo tty; echo $TERM; stty size",
+                ],
                 Some((30, 100)),
             ),
         )
@@ -999,5 +1246,45 @@ mod tests {
         assert!(r.spawn("p", "n", o).is_err());
         assert!(r.spawn("p", "", opts(&["true"], None)).is_err());
         assert!(r.list("p").is_empty());
+    }
+
+    fn cloexec(fd: RawFd) -> bool {
+        // SAFETY: plain fcntl on a descriptor the test owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0, "fd {fd} isn't open");
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn pausing_again_keeps_readers_parked_and_failed_handoffs_keep_fds_private() {
+        let (r, _) = registry();
+        r.spawn("p", "cat", opts(&["cat"], None)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        r.pause_readers(true);
+        while !r.readers_parked() {
+            assert!(Instant::now() < deadline, "reader didn't pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A restart pauses again right before it hands over.
+        r.pause_readers(true);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(r.readers_parked(), "pausing twice unparked the reader");
+
+        let dir = std::env::temp_dir().join(format!("hal-handoff-fds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fds: Vec<RawFd> = r.handoff(&dir).unwrap().iter().flat_map(ProcHandoff::fds).collect();
+        assert_eq!(fds.len(), 2, "stdout and stdin");
+        assert!(fds.iter().all(|&fd| !cloexec(fd)), "handed over: inheritable");
+        // As `crate::handoff` does when the restart fails.
+        for &fd in &fds {
+            crate::claude::session::set_cloexec(fd, true);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Can't save the output: nothing is made inheritable.
+        assert!(r.handoff(&dir).is_err());
+        assert!(fds.iter().all(|&fd| cloexec(fd)), "a failed handoff leaked descriptors");
+
+        r.pause_readers(false);
+        r.kill_plugin("p");
     }
 }

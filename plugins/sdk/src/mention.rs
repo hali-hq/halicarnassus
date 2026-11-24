@@ -6,6 +6,8 @@
 
 use std::{fmt::Write as _, ops::Range};
 
+use crate::ThreadSummary;
+
 /// Prefix of a thread mention: `@thread:<slug>`.
 pub const THREAD_PREFIX: &str = "@thread:";
 
@@ -23,21 +25,27 @@ pub enum MentionKind<'a> {
 pub struct Mention<'a> {
     /// Byte range of the whole mention, `@` and any quotes included.
     pub range: Range<usize>,
+    /// What it mentions.
     pub kind: MentionKind<'a>,
 }
 
-/// Every mention in `text`, in order. An `@` only starts one at the start of
-/// a word (so `a@b.com` isn't one), and punctuation right after it (`@a.rs,`)
-/// isn't part of it.
+/// Every mention in `text`, in order and never overlapping. An `@` only
+/// starts one at the start of a word (so `a@b.com` isn't one), and not inside
+/// a quoted mention (`@"a @b.md"` is one); punctuation right after it
+/// (`@a.rs,`) isn't part of it.
 pub fn parse(text: &str) -> Vec<Mention<'_>> {
-    let mut found = Vec::new();
+    let mut found: Vec<Mention<'_>> = Vec::new();
     for (at, _) in text.match_indices('@') {
+        if found.last().is_some_and(|m| at < m.range.end) {
+            continue;
+        }
         if !text[..at].chars().next_back().is_none_or(char::is_whitespace) {
             continue;
         }
         let rest = &text[at + 1..];
         if let Some(quoted) = rest.strip_prefix('"') {
-            let Some(close) = quoted.find(['"', '\n']).filter(|&i| quoted[i..].starts_with('"')) else {
+            let Some(close) = quoted.find(['"', '\n']).filter(|&i| quoted[i..].starts_with('"'))
+            else {
                 continue;
             };
             if close > 0 {
@@ -51,7 +59,9 @@ pub fn parse(text: &str) -> Vec<Mention<'_>> {
         let range = at..at + 1 + word.len();
         if raw.starts_with(&THREAD_PREFIX[1..]) {
             match word.strip_prefix(&THREAD_PREFIX[1..]) {
-                Some(slug) if !slug.is_empty() => found.push(Mention { range, kind: MentionKind::Thread(slug) }),
+                Some(slug) if !slug.is_empty() => {
+                    found.push(Mention { range, kind: MentionKind::Thread(slug) })
+                }
                 _ => {}
             }
         } else if !word.is_empty() {
@@ -80,16 +90,20 @@ pub fn tagged(path: &str) -> Option<(&str, &str)> {
 /// isn't loaded yet or no longer offers them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SentMention {
-    /// The mention's kind and token: `@<kind>:<token>`.
+    /// The mention's kind: `@<kind>:<token>`.
     pub kind: String,
+    /// The mention's token: `@<kind>:<token>`.
     pub token: String,
     /// The plugin offering it, by id.
     pub plugin: String,
     /// The plugin's `open-method` when it was sent. Empty: none (or a block
     /// written before they carried it).
     pub open_method: String,
+    /// The item's title then (`mentionable.title`).
     pub title: String,
+    /// Its chip's text then (`mentionable.label`). Empty: the mention's text.
     pub label: String,
+    /// Its chip's icon then (`mentionable.icon`, else the source's).
     pub icon: String,
 }
 
@@ -135,7 +149,9 @@ pub fn sent_mentions(text: &str) -> Vec<SentMention> {
         // header itself (a task about these blocks, say).
         rest = header.find(BLOCK_CLOSE).map_or("", |close| &header[close + BLOCK_CLOSE.len()..]);
         let Some((attrs, _)) = header_attrs(header) else { continue };
-        let attr = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default();
+        let attr = |name: &str| {
+            attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default()
+        };
         let mention = attr("mention");
         let Some((kind, token)) = mention.strip_prefix('@').and_then(tagged) else { continue };
         let plugin = attr("plugin");
@@ -206,6 +222,16 @@ pub fn slug(title: &str) -> String {
     if out.is_empty() { "untitled".into() } else { out }
 }
 
+/// The thread a `@thread:<token>` names when nobody picked one: the most
+/// recently updated of `threads` (as `host::threads` lists them) whose title
+/// [`slug`]s to `token`. Untitled threads never match.
+pub fn thread_by_slug<'a>(threads: &'a [ThreadSummary], token: &str) -> Option<&'a ThreadSummary> {
+    threads
+        .iter()
+        .filter(|t| t.title.as_deref().is_some_and(|title| slug(title) == token))
+        .min_by_key(|t| std::cmp::Reverse(t.updated_at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,7 +255,22 @@ mod tests {
     #[test]
     fn skips_what_isnt_a_mention() {
         assert_eq!(kinds("mail a@b.com, a lone @ or @, @\"unclosed\nquote\" @thread: @\"\""), []);
-        assert_eq!(kinds("@a\n@b"), [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]);
+        assert_eq!(
+            kinds("@a\n@b"),
+            [("@a", MentionKind::File("a")), ("@b", MentionKind::File("b"))]
+        );
+    }
+
+    #[test]
+    fn an_at_inside_a_quoted_mention_is_part_of_it() {
+        let text = "see @\"notes @home.md\" and @b.md";
+        assert_eq!(
+            kinds(text),
+            [
+                ("@\"notes @home.md\"", MentionKind::File("notes @home.md")),
+                ("@b.md", MentionKind::File("b.md")),
+            ]
+        );
     }
 
     #[test]
@@ -240,7 +281,10 @@ mod tests {
             assert_eq!(tagged(path), None, "{path:?}");
         }
         // `parse` sees them as file mentions, minus trailing punctuation.
-        assert_eq!(kinds("see @task:T-k3f9."), [("@task:T-k3f9", MentionKind::File("task:T-k3f9"))]);
+        assert_eq!(
+            kinds("see @task:T-k3f9."),
+            [("@task:T-k3f9", MentionKind::File("task:T-k3f9"))]
+        );
     }
 
     #[test]
@@ -261,8 +305,16 @@ mod tests {
              title=\"Say &quot;hi&quot; &amp; &lt;go&gt; now\" label=\"T-ab12 Say…\" icon=\"circle\" \
              open=\"open\">\nWhy\n</mention-context>"
         );
-        let bare = SentMention { kind: "gh".into(), token: "42".into(), plugin: "p".into(), ..Default::default() };
-        assert_eq!(bare.block(""), "<mention-context mention=\"@gh:42\" plugin=\"p\"></mention-context>");
+        let bare = SentMention {
+            kind: "gh".into(),
+            token: "42".into(),
+            plugin: "p".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bare.block(""),
+            "<mention-context mention=\"@gh:42\" plugin=\"p\"></mention-context>"
+        );
         let text = format!("Do @task:T-ab12 and @gh:42\n\n{with}\n\n{}", bare.block(""));
         let read = sent_mentions(&text);
         assert_eq!(read.len(), 2);
@@ -278,17 +330,29 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!((read[0].title.as_str(), read[0].open_method.as_str()), ("a > 'b'", ""));
         // Not a plugin's mention, or no plugin: skipped.
-        assert!(sent_mentions("<mention-context mention=\"@src/a.rs\" plugin=\"p\"></mention-context>").is_empty());
-        assert!(sent_mentions("<mention-context mention=\"@task:T-1\"></mention-context>").is_empty());
+        assert!(
+            sent_mentions("<mention-context mention=\"@src/a.rs\" plugin=\"p\"></mention-context>")
+                .is_empty()
+        );
+        assert!(
+            sent_mentions("<mention-context mention=\"@task:T-1\"></mention-context>").is_empty()
+        );
         assert!(sent_mentions("<mention-context mention=\"@task:T-1").is_empty());
     }
 
     #[test]
     fn mention_blocks_may_quote_headers() {
         let block = |token: &str, body: &str| {
-            SentMention { kind: "task".into(), token: token.into(), plugin: "p".into(), ..Default::default() }.block(body)
+            SentMention {
+                kind: "task".into(),
+                token: token.into(),
+                plugin: "p".into(),
+                ..Default::default()
+            }
+            .block(body)
         };
-        let quoting = block("T-1", "The composer appends `<mention-context mention=… plugin=…>` blocks.");
+        let quoting =
+            block("T-1", "The composer appends `<mention-context mention=… plugin=…>` blocks.");
         let broken = "<mention-context mention=\"@task:T-2\" plugin=\"p\" title=\"a\nb\">\n</mention-context>";
         let text = format!("x\n\n{quoting}\n\n{broken}\n\n{}", block("T-3", ""));
         let tokens: Vec<String> = sent_mentions(&text).into_iter().map(|m| m.token).collect();
@@ -299,5 +363,29 @@ mod tests {
     fn slugs() {
         assert_eq!(slug("Fix the build!"), "fix-the-build");
         assert_eq!(slug("  ...  "), "untitled");
+    }
+
+    #[test]
+    fn threads_by_slug_pick_the_newest_titled_one() {
+        let t = |id: &str, title: Option<&str>, updated_at| ThreadSummary {
+            id: id.into(),
+            title: title.map(Into::into),
+            cwd: String::new(),
+            status: crate::ThreadStatus::Idle,
+            updated_at,
+            needs_input: false,
+            plugin_source: None,
+            parent: None,
+        };
+        let threads = [
+            t("old", Some("Fix the build"), 1),
+            t("new", Some("Fix the build!"), 3),
+            t("other", Some("Something else"), 5),
+            t("untitled", None, 9),
+        ];
+        let found = |token| thread_by_slug(&threads, token).map(|t| t.id.as_str());
+        assert_eq!(found("fix-the-build"), Some("new"));
+        assert_eq!(found("untitled"), None);
+        assert_eq!(found("fix-the-build."), None);
     }
 }

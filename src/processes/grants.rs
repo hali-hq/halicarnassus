@@ -16,7 +16,9 @@
 //! the user's own copies of them, have them without asking (see
 //! [`trusted_builtin`]). The composer, the conversation and the browser can't
 //! work without them, and they are the app's own UI; asking would only teach
-//! the user to click Allow.
+//! the user to click Allow. That's the user's own input, though: while
+//! `hal` input is handled (`hal click`, `keys`, `run`…), built-ins don't
+//! have "threads" (see `plugins::drive`).
 //!
 //! The question is an in-app card the window root draws (src/plugins/root.rs)
 //! the first time the plugin tries to spawn: not a native sheet, which would
@@ -24,9 +26,16 @@
 //! another way. `hal grant <id>` / `hal revoke <id>` answer it too, and
 //! `HAL_GRANT_ALL=1` allows everything (scripted tests).
 //!
+//! A plugin's first request asks about everything its manifest asks for
+//! that the user hasn't answered yet, on one card, rather than one card per
+//! capability as each is first used.
+//!
 //! Trusting a project's plugins ([`TRUST`](crate::plugins::manager::TRUST))
 //! goes through the same card, but is kept by the project's folder in
-//! `UiConfig::capabilities` (see [`project_trust`]).
+//! `UiConfig::capabilities` (see [`project_trust`]). That card also lists
+//! what the project's plugins will ask for (read from their source before
+//! they're built, since building runs the project's code), and allowing it
+//! allows those too: one question per project instead of one per capability.
 
 use std::path::PathBuf;
 
@@ -50,8 +59,21 @@ pub const THREADS: &str = "threads";
 /// network, which nothing else in the sandbox can.
 pub const WEB: &str = "web";
 
+/// The capabilities the user is asked about. Any other a manifest names
+/// (`importer`, `agent-provider`) says what the plugin is, not what it may do.
+pub const ASKED: [&str; 5] =
+    [CAPABILITY, crate::textfiles::CAPABILITY, crate::plugins::fs::WRITE, THREADS, WEB];
+
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
+}
+
+/// Whether built-ins act now without the rights they have for the user:
+/// while the app handles `hal` input ([`crate::plugins::drive::synthetic`]),
+/// unless it was started with `HAL_GRANT_ALL=1` (a test instance, whose
+/// tests drive the composer to send messages).
+pub fn driven_by_hal() -> bool {
+    crate::plugins::drive::synthetic() && !grant_all()
 }
 
 /// Who a grant belongs to: where the plugin was loaded from.
@@ -108,14 +130,8 @@ pub fn grantee(id: &str, origin: Origin, key: &str, registry: &PluginRegistry) -
         Origin::User if registry.copies_builtin(id, key) => Some(Grantee::Builtin(key.to_owned())),
         Origin::User => Some(Grantee::User(key.to_owned())),
         Origin::Project => {
-            let entry = registry
-                .entries
-                .iter()
-                .find(|e| e.origin == origin && e.key == key)?;
-            Some(Grantee::Project(
-                entry.project_root()?.to_owned(),
-                key.to_owned(),
-            ))
+            let entry = registry.entries.iter().find(|e| e.origin == origin && e.key == key)?;
+            Some(Grantee::Project(entry.project_root()?.to_owned(), key.to_owned()))
         }
     }
 }
@@ -124,23 +140,13 @@ pub fn grantee(id: &str, origin: Origin, key: &str, registry: &PluginRegistry) -
 /// (so its id is unknown) can't be told to be a built-in's copy: it's
 /// taken for a plugin of its own.
 pub fn grantee_of(entry: &PluginEntry, registry: &PluginRegistry) -> Option<Grantee> {
-    grantee(
-        entry.id().unwrap_or_default(),
-        entry.origin,
-        &entry.key,
-        registry,
-    )
+    grantee(entry.id().unwrap_or_default(), entry.origin, &entry.key, registry)
 }
 
 /// [`grantee`] for the calling instance.
 fn grantee_of_host(host: &HostState) -> Option<Grantee> {
     let (origin, key) = host.source.as_ref()?;
-    grantee(
-        &host.plugin_id,
-        *origin,
-        key,
-        host.app().try_global::<PluginRegistry>()?,
-    )
+    grantee(&host.plugin_id, *origin, key, host.app().try_global::<PluginRegistry>()?)
 }
 
 /// The plugin `id` names for `hal grant`/`hal status` (see
@@ -162,18 +168,54 @@ enum Standing {
     Declined(Grantee),
     /// Not answered yet (maybe not asked yet either).
     Unanswered(Grantee),
+    /// A built-in's own right, which `hal` input doesn't get
+    /// ([`crate::plugins::drive::synthetic`]).
+    Driven,
+}
+
+/// Whether built-ins (and the user's copies of them) have `capability`
+/// without asking, given what their manifest declares: see
+/// [`trusted_builtin`].
+fn builtins_have(capability: &str, declared: &[String]) -> bool {
+    // Built-in agent providers run their agent CLI as the app runs Claude
+    // Code: asking first would hold up every thread.
+    let provider =
+        capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
+    capability == THREADS || capability == WEB || provider
 }
 
 fn standing(host: &HostState, capability: &str) -> Standing {
-    // Built-in agent providers run their agent CLI as the app runs Claude
-    // Code: asking first would hold up every thread.
-    let provider = capability == CAPABILITY && host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
-    if (capability == THREADS || capability == WEB || provider)
-        && let Some((origin, key)) = &host.source
-        && trusted_builtin(&host.plugin_id, *origin, key, host.app())
-    {
+    let builtin_right = builtins_have(capability, &host.capabilities)
+        && host.source.as_ref().is_some_and(|(origin, key)| {
+            trusted_builtin(&host.plugin_id, *origin, key, host.app())
+        });
+    if !builtin_right {
+        return granted(host, capability);
+    }
+    if !builtin_right_withheld(capability, driven_by_hal()) {
         return Standing::Allowed;
     }
+    // Only what the user allowed themselves still holds. It doesn't ask:
+    // a built-in being driven isn't the user's doing.
+    match granted(host, capability) {
+        Standing::Allowed => Standing::Allowed,
+        _ => Standing::Driven,
+    }
+}
+
+/// Whether a built-in's own right to `capability` ([`builtins_have`]) is
+/// withheld: while `hal` drives it ([`driven_by_hal`]), a built-in acts
+/// with no more rights than any plugin, so a thread can't put another in
+/// full access or send messages as the user by driving the composer.
+/// Opening web pages stays: that's what `hal` drives the browser for, and
+/// it gives a thread nothing it can't do itself.
+fn builtin_right_withheld(capability: &str, driven: bool) -> bool {
+    driven && capability != WEB
+}
+
+/// Where `capability` stands for the calling plugin by its manifest and
+/// the user's answers.
+fn granted(host: &HostState, capability: &str) -> Standing {
     if !host.capabilities.iter().any(|c| c == capability) {
         return Standing::Undeclared;
     }
@@ -205,7 +247,8 @@ pub fn state(host: &HostState, capability: &str) -> t::CapabilityState {
             t::CapabilityState::Waiting
         }
         Standing::Unanswered(_) => t::CapabilityState::Unasked,
-        Standing::Declined(_) => t::CapabilityState::Declined,
+        // Only for the moment `hal` input is handled: asking wouldn't help.
+        Standing::Declined(_) | Standing::Driven => t::CapabilityState::Declined,
         Standing::Undeclared | Standing::NoSource => t::CapabilityState::Unavailable,
     }
 }
@@ -233,14 +276,14 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
         Standing::Unanswered(grantee) => {
             let name = name_for_hal(host, &grantee);
             if ask {
-                host.effects
-                    .push(Effect::RequestCapability(grantee, capability.into()));
+                host.effects.push(Effect::RequestCapability(grantee, capability.into()));
             }
             Err(format!(
                 "Waiting for the user to allow this plugin to {doing}. Try again after the next \
                  `plugins-changed` event (or `hal grant {name} {capability}`)."
             ))
         }
+        Standing::Driven => Err(crate::plugins::drive::refusal(doing)),
     }
 }
 
@@ -266,16 +309,15 @@ fn name_for_hal(host: &HostState, grantee: &Grantee) -> String {
 /// so copies customized before "threads" existed keep working.
 pub fn trusted_builtin(id: &str, origin: Origin, key: &str, cx: &App) -> bool {
     cx.try_global::<PluginRegistry>().is_some_and(|registry| {
-        matches!(
-            grantee(id, origin, key, registry),
-            Some(Grantee::Builtin(_))
-        )
+        matches!(grantee(id, origin, key, registry), Some(Grantee::Builtin(_)))
     })
 }
 
 /// [`trusted_builtin`] for the plugin serving `id` now (for `hal status`).
 pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
-    let (Some(registry), Some(config)) = (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>()) else {
+    let (Some(registry), Some(config)) =
+        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
+    else {
         return false;
     };
     registry
@@ -283,18 +325,32 @@ pub fn active_is_trusted_builtin(id: &str, cx: &App) -> bool {
         .is_some_and(|entry| trusted_builtin(id, entry.origin, &entry.key, cx))
 }
 
+/// A project's plugins by crate name, each with the capabilities its source
+/// asks for ([`crate::plugins::manager::declared_capabilities`]).
+pub type ProjectPlugins = Vec<(String, Vec<String>)>;
+
 /// A question waiting for the user.
-#[derive(Clone, PartialEq)]
-pub struct Question {
-    /// The plugin's id, or the project's folder for [`TRUST`].
-    pub plugin: String,
-    /// The plugin's display name.
-    pub name: String,
-    pub capability: String,
-    /// Who the answer is for; None for [`TRUST`] (kept by `plugin`, the folder).
-    pub grantee: Option<Grantee>,
-    /// Where the plugin comes from ([`Grantee::describe`]); empty for [`TRUST`].
-    pub from: String,
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// May a plugin have these capabilities?
+    Plugin {
+        /// The plugin's id.
+        id: String,
+        /// The plugin's display name.
+        name: String,
+        /// Who the answer is for.
+        grantee: Grantee,
+        /// Where the plugin comes from ([`Grantee::describe`]).
+        from: String,
+        /// What it asks for: the one it tried to use first, then the rest
+        /// of its manifest's unanswered ones.
+        capabilities: Vec<String>,
+    },
+    /// May the project in `folder` load its plugins ([`TRUST`]), and have
+    /// what they ask for?
+    Project { folder: String, plugins: ProjectPlugins },
+    /// May the app write its log to disk for `minutes` (`hal log --disk`)?
+    DiskLog { minutes: u32 },
 }
 
 /// Questions waiting to be answered, oldest first. The root shows the first.
@@ -308,17 +364,17 @@ pub fn is_allowed(grantee: &Grantee, capability: &str, cx: &App) -> Option<bool>
     if grant_all() {
         return Some(true);
     }
-    cx.try_global::<UiConfig>()?
-        .grants
-        .get(&grantee.config_key())?
-        .get(capability)
-        .copied()
+    cx.try_global::<UiConfig>()?.grants.get(&grantee.config_key())?.get(capability).copied()
 }
 
 /// Whether the user is being asked about `grantee` right now.
 pub fn is_pending(grantee: &Grantee, capability: &str, cx: &App) -> bool {
-    cx.try_global::<PendingApprovals>()
-        .is_some_and(|p| p.0.iter().any(|q| q.grantee.as_ref() == Some(grantee) && q.capability == capability))
+    cx.try_global::<PendingApprovals>().is_some_and(|p| {
+        p.0.iter().any(|q| {
+            matches!(q, Question::Plugin { grantee: g, capabilities, .. }
+                if g == grantee && capabilities.iter().any(|c| c == capability))
+        })
+    })
 }
 
 /// The loaded plugins a grant to `grantee` covers (a built-in and its copy).
@@ -326,95 +382,115 @@ fn entries_of<'a>(
     grantee: &'a Grantee,
     registry: &'a PluginRegistry,
 ) -> impl Iterator<Item = &'a PluginEntry> {
-    registry
-        .entries
-        .iter()
-        .filter(move |e| grantee_of(e, registry).as_ref() == Some(grantee))
+    registry.entries.iter().filter(move |e| grantee_of(e, registry).as_ref() == Some(grantee))
 }
 
 /// Record the user's answer (from the card or `hal`). Declining stops the
 /// plugin's processes. Every plugin hears `plugins-changed`, so one waiting
 /// for approval can retry.
 pub fn grant(grantee: &Grantee, capability: &str, allow: bool, cx: &mut App) {
+    grant_each(grantee, &[capability.to_owned()], allow, cx);
+}
+
+/// [`grant`] for several capabilities at once (one card's answer).
+fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut App) {
     let key = grantee.config_key();
     config::update(cx, |c| {
-        c.grants
-            .entry(key.clone())
-            .or_default()
-            .insert(capability.to_owned(), allow);
+        let grants = c.grants.entry(key.clone()).or_default();
+        for capability in capabilities {
+            grants.insert(capability.clone(), allow);
+        }
     });
-    eprintln!(
-        "[processes] {key}: “{capability}” {}",
+    log!(
+        "[processes] {key}: “{}” {}",
+        capabilities.join("”, “"),
         if allow { "allowed" } else { "declined" }
     );
     if !allow {
         // Processes and open files are kept by plugin id.
         let mut ids: Vec<String> = cx
             .try_global::<PluginRegistry>()
-            .map(|r| {
-                entries_of(grantee, r)
-                    .filter_map(|e| e.id().map(str::to_owned))
-                    .collect()
-            })
+            .map(|r| entries_of(grantee, r).filter_map(|e| e.id().map(str::to_owned)).collect())
             .unwrap_or_default();
         ids.sort();
         ids.dedup();
+        let declined = |name: &str| capabilities.iter().any(|c| c == name);
         for id in ids {
-            if capability == CAPABILITY {
+            if declined(CAPABILITY) {
                 super::kill_plugin(&id);
             }
-            if capability == crate::textfiles::CAPABILITY {
+            if declined(crate::textfiles::CAPABILITY) {
                 crate::textfiles::close_plugin(&id);
                 crate::plugins::fs::unwatch_plugin(&id);
             }
         }
     }
-    answered(
-        |q| q.grantee.as_ref() == Some(grantee) && q.capability == capability,
-        cx,
-    );
+    settle(cx);
 }
 
-/// Take answered questions off the card, and tell every plugin.
-fn answered(question: impl Fn(&Question) -> bool, cx: &mut App) {
-    if let Some(pending) = cx.try_global::<PendingApprovals>()
-        && pending.0.iter().any(&question)
-    {
-        cx.global_mut::<PendingApprovals>()
-            .0
-            .retain(|q| !question(q));
+/// Take what's been answered off the card (a question about several
+/// capabilities may have had some answered with `hal grant`), and tell every
+/// plugin.
+fn settle(cx: &mut App) {
+    if let Some(pending) = cx.try_global::<PendingApprovals>() {
+        let mut questions = pending.0.clone();
+        for question in &mut questions {
+            if let Question::Plugin { grantee, capabilities, .. } = question {
+                capabilities.retain(|c| is_allowed(grantee, c, cx).is_none());
+            }
+        }
+        questions.retain(|q| match q {
+            Question::Plugin { capabilities, .. } => !capabilities.is_empty(),
+            Question::Project { folder, .. } => project_trust(folder, cx).is_none(),
+            Question::DiskLog { .. } => true,
+        });
+        if questions != pending.0 {
+            cx.global_mut::<PendingApprovals>().0 = questions;
+        }
     }
     plugins::broadcast(t::HostEvent::PluginsChanged, cx);
 }
 
-/// Ask the user (once) whether `grantee`, serving plugin `id`, may have `capability`.
+/// Ask the user (once) whether `grantee`, serving plugin `id`, may have
+/// `capability`, and on the same card about the rest of what its manifest
+/// asks for that hasn't been answered.
 pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut App) {
     if is_allowed(&grantee, capability, cx).is_some() || is_pending(&grantee, capability, cx) {
         return;
     }
+    // A card about this plugin is up already: add this to it.
+    if let Some(Question::Plugin { capabilities, .. }) = cx
+        .default_global::<PendingApprovals>()
+        .0
+        .iter_mut()
+        .find(|q| matches!(q, Question::Plugin { grantee: g, .. } if g == &grantee))
+    {
+        capabilities.push(capability.to_owned());
+        cx.refresh_windows();
+        return;
+    }
     let registry = cx.try_global::<PluginRegistry>();
-    let name = registry
-        .and_then(|r| {
-            entries_of(&grantee, r)
-                .find_map(|e| e.manifest.as_ref())
-                .map(|m| m.name.clone())
-        })
-        .unwrap_or_else(|| id.to_owned());
+    let manifest = registry.and_then(|r| entries_of(&grantee, r).find_map(|e| e.manifest.as_ref()));
+    let name = manifest.map_or_else(|| id.to_owned(), |m| m.name.clone());
+    let declared = manifest.map(|m| m.capabilities.as_slice()).unwrap_or_default();
+    let builtin = matches!(grantee, Grantee::Builtin(_));
+    let mut capabilities = vec![capability.to_owned()];
+    for other in declared {
+        if ASKED.contains(&other.as_str())
+            && !capabilities.contains(other)
+            && !(builtin && builtins_have(other, declared))
+            && is_allowed(&grantee, other, cx).is_none()
+        {
+            capabilities.push(other.clone());
+        }
+    }
     let from = registry.map(|r| grantee.describe(r)).unwrap_or_default();
-    eprintln!(
-        "[processes] asking the user whether {id} ({}) may use “{capability}”",
-        grantee.config_key()
+    log!(
+        "[processes] asking the user whether {id} ({}) may use “{}”",
+        grantee.config_key(),
+        capabilities.join("”, “")
     );
-    ask(
-        Question {
-            plugin: id.to_owned(),
-            name,
-            capability: capability.to_owned(),
-            grantee: Some(grantee),
-            from,
-        },
-        cx,
-    );
+    ask(Question::Plugin { id: id.to_owned(), name, grantee, from, capabilities }, cx);
 }
 
 fn ask(question: Question, cx: &mut App) {
@@ -429,56 +505,96 @@ pub fn project_trust(folder: &str, cx: &App) -> Option<bool> {
     if grant_all() {
         return Some(true);
     }
-    cx.try_global::<UiConfig>()?
-        .capabilities
-        .get(folder)?
-        .get(TRUST)
-        .copied()
+    cx.try_global::<UiConfig>()?.capabilities.get(folder)?.get(TRUST).copied()
 }
 
-/// Ask the user (once) whether to load the plugins of the project in `folder`.
-pub fn request_project_trust(folder: &str, cx: &mut App) {
-    let pending = cx.try_global::<PendingApprovals>().is_some_and(|p| {
-        p.0.iter()
-            .any(|q| q.grantee.is_none() && q.plugin == folder)
-    });
-    if project_trust(folder, cx).is_some() || pending {
+/// Whether the user is being asked to trust the project in `folder` right now.
+pub fn is_project_pending(folder: &str, cx: &App) -> bool {
+    cx.try_global::<PendingApprovals>().is_some_and(|p| {
+        p.0.iter().any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
+    })
+}
+
+/// Ask the user (once) whether to load the plugins of the project in
+/// `folder`: each by crate name, with the capabilities it asks for.
+pub fn request_project_trust(folder: &str, plugins: ProjectPlugins, cx: &mut App) {
+    if project_trust(folder, cx).is_some() || is_project_pending(folder, cx) {
         return;
     }
-    eprintln!("[processes] asking the user whether to load {folder}'s plugins");
-    ask(
-        Question {
-            plugin: folder.to_owned(),
-            name: folder.to_owned(),
-            capability: TRUST.to_owned(),
-            grantee: None,
-            from: String::new(),
-        },
-        cx,
-    );
+    log!("[processes] asking the user whether to load {folder}'s plugins");
+    ask(Question::Project { folder: folder.to_owned(), plugins }, cx);
 }
 
-/// Record whether the user trusts the project in `folder`.
+/// Record whether the user trusts the project in `folder`. Trusting it
+/// while its card is up allows what the card listed too, except what was
+/// answered before.
 pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
+    let listed: ProjectPlugins = cx
+        .try_global::<PendingApprovals>()
+        .and_then(|p| {
+            p.0.iter().find_map(|q| match q {
+                Question::Project { folder: f, plugins } if f == folder => Some(plugins.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    let root = PathBuf::from(folder);
     config::update(cx, |c| {
-        c.capabilities
-            .entry(folder.to_owned())
-            .or_default()
-            .insert(TRUST.to_owned(), allow);
+        c.capabilities.entry(folder.to_owned()).or_default().insert(TRUST.to_owned(), allow);
+        if allow {
+            for (key, capabilities) in &listed {
+                let grants = c
+                    .grants
+                    .entry(Grantee::Project(root.clone(), key.clone()).config_key())
+                    .or_default();
+                for capability in capabilities {
+                    grants.entry(capability.clone()).or_insert(true);
+                }
+            }
+        }
     });
-    eprintln!(
-        "[processes] {folder}: plugins {}",
-        if allow { "trusted" } else { "not trusted" }
-    );
-    answered(|q| q.grantee.is_none() && q.plugin == folder, cx);
+    log!("[processes] {folder}: plugins {}", if allow { "trusted" } else { "not trusted" });
+    settle(cx);
 }
 
 /// Answer a question on the card.
 pub fn answer(question: &Question, allow: bool, cx: &mut App) {
-    match &question.grantee {
-        Some(grantee) => grant(grantee, &question.capability, allow, cx),
-        None => set_project_trust(&question.plugin, allow, cx),
+    match question {
+        Question::Plugin { grantee, capabilities, .. } => {
+            grant_each(grantee, capabilities, allow, cx)
+        }
+        Question::Project { folder, .. } => set_project_trust(folder, allow, cx),
+        Question::DiskLog { minutes } => answer_disk_log(*minutes, allow, cx),
     }
+}
+
+// ---- Writing the log to disk ------------------------------------------------------
+
+/// Ask the user whether the app may write its log to disk for `minutes`
+/// (see [`crate::log::set_disk`]). One question at a time: asking again while
+/// it's up changes nothing.
+pub fn request_disk_log(minutes: u32, cx: &mut App) {
+    if is_disk_log_pending(cx) {
+        return;
+    }
+    log!("[log] asking the user whether to write the log to disk for {minutes} min");
+    ask(Question::DiskLog { minutes }, cx);
+}
+
+/// Whether the user is being asked about writing the log to disk.
+pub fn is_disk_log_pending(cx: &App) -> bool {
+    cx.try_global::<PendingApprovals>()
+        .is_some_and(|p| p.0.iter().any(|q| matches!(q, Question::DiskLog { .. })))
+}
+
+fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
+    cx.default_global::<PendingApprovals>().0.retain(|q| !matches!(q, Question::DiskLog { .. }));
+    if allow {
+        crate::log::set_disk(minutes);
+    } else {
+        log!("[log] the user didn't allow writing the log to disk");
+    }
+    cx.refresh_windows();
 }
 
 // ---- Grants from before they were keyed by where the plugin came from -------------
@@ -505,13 +621,8 @@ fn legacy_grantee(
     match grantee(id, origin, key, registry)? {
         builtin @ Grantee::Builtin(_) => Some(builtin),
         user @ Grantee::User(_) => {
-            let mut builtins = registry
-                .entries
-                .iter()
-                .filter(|e| e.origin == Origin::Builtin);
-            builtins
-                .all(|b| b.id().is_some_and(|theirs| theirs != id))
-                .then_some(user)
+            let mut builtins = registry.entries.iter().filter(|e| e.origin == Origin::Builtin);
+            builtins.all(|b| b.id().is_some_and(|theirs| theirs != id)).then_some(user)
         }
         Grantee::Project(..) => None,
     }
@@ -522,17 +633,11 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     let Some(registry) = cx.try_global::<PluginRegistry>() else {
         return;
     };
-    let Some(old) = cx
-        .try_global::<UiConfig>()
-        .and_then(|c| c.capabilities.get(id))
-    else {
+    let Some(old) = cx.try_global::<UiConfig>().and_then(|c| c.capabilities.get(id)) else {
         return;
     };
-    let old: Vec<(String, bool)> = old
-        .iter()
-        .filter(|(c, _)| *c != TRUST)
-        .map(|(c, a)| (c.clone(), *a))
-        .collect();
+    let old: Vec<(String, bool)> =
+        old.iter().filter(|(c, _)| *c != TRUST).map(|(c, a)| (c.clone(), *a)).collect();
     if old.is_empty() {
         return;
     }
@@ -541,17 +646,13 @@ pub fn adopt_legacy(id: &str, origin: Origin, key: &str, cx: &mut App) {
     };
     let config_key = grantee.config_key();
     let have = cx.global::<UiConfig>().grants.get(&config_key);
-    let missing: Vec<(String, bool)> = old
-        .into_iter()
-        .filter(|(c, _)| have.is_none_or(|have| !have.contains_key(c)))
-        .collect();
+    let missing: Vec<(String, bool)> =
+        old.into_iter().filter(|(c, _)| have.is_none_or(|have| !have.contains_key(c))).collect();
     if missing.is_empty() {
         return;
     }
-    eprintln!("[processes] {config_key} takes over what {id} was allowed before");
-    config::update(cx, |c| {
-        c.grants.entry(config_key).or_default().extend(missing)
-    });
+    log!("[processes] {config_key} takes over what {id} was allowed before");
+    config::update(cx, |c| c.grants.entry(config_key).or_default().extend(missing));
 }
 
 /// Forget the old answers: every plugin that could take them over has loaded.
@@ -559,11 +660,7 @@ pub fn drop_legacy(cx: &mut App) {
     let Some(config) = cx.try_global::<UiConfig>() else {
         return;
     };
-    if !config
-        .capabilities
-        .values()
-        .any(|caps| caps.keys().any(|c| c != TRUST))
-    {
+    if !config.capabilities.values().any(|caps| caps.keys().any(|c| c != TRUST)) {
         return;
     }
     config::update(cx, |c| {
@@ -572,7 +669,7 @@ pub fn drop_legacy(cx: &mut App) {
         }
         c.capabilities.retain(|_, caps| !caps.is_empty());
     });
-    eprintln!(
+    log!(
         "[processes] dropped grants kept by plugin id (they're kept by where a plugin came from now)"
     );
 }
@@ -581,6 +678,18 @@ pub fn drop_legacy(cx: &mut App) {
 mod tests {
     use super::*;
     use crate::plugins::registry::tests::{entry, registry};
+
+    #[test]
+    fn hal_input_withholds_builtins_rights_but_web() {
+        // The user's own input: every right built-ins have.
+        for capability in [THREADS, WEB, CAPABILITY] {
+            assert!(!builtin_right_withheld(capability, false));
+        }
+        // `hal` input: no driving threads, no provider processes; pages still open.
+        assert!(builtin_right_withheld(THREADS, true));
+        assert!(builtin_right_withheld(CAPABILITY, true));
+        assert!(!builtin_right_withheld(WEB, true));
+    }
 
     #[test]
     fn grants_belong_to_where_a_plugin_came_from_not_its_id() {
@@ -595,16 +704,8 @@ mod tests {
         let of = |i: usize| grantee_of(&r.entries[i], &r);
         let builtin = Some(Grantee::Builtin("files".into()));
         assert_eq!(of(0), builtin);
-        assert_eq!(
-            of(2),
-            builtin,
-            "the user's copy shares the built-in's grants"
-        );
-        assert_eq!(
-            of(3),
-            Some(Grantee::User("terminal".into())),
-            "a look-alike doesn't"
-        );
+        assert_eq!(of(2), builtin, "the user's copy shares the built-in's grants");
+        assert_eq!(of(3), Some(Grantee::User("terminal".into())), "a look-alike doesn't");
         assert_eq!(
             of(4),
             Some(Grantee::User("mine".into())),
@@ -630,6 +731,88 @@ mod tests {
         );
     }
 
+    /// The questions up after `requests` (index into `plugins`, capability),
+    /// each plugin's manifest declaring the capabilities it's paired with,
+    /// and nothing answered yet: (grant key, capabilities asked) per card.
+    fn questions_after(
+        plugins: Vec<(PluginEntry, &[&str])>,
+        requests: &[(usize, &str)],
+    ) -> Vec<(String, Vec<String>)> {
+        let entries: Vec<PluginEntry> = plugins
+            .into_iter()
+            .map(|(mut e, declared)| {
+                if let Some(m) = e.manifest.as_mut() {
+                    m.capabilities = declared.iter().map(|c| (*c).to_owned()).collect();
+                }
+                e
+            })
+            .collect();
+        let r = registry(entries);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let grantees: Vec<Grantee> =
+                r.entries.iter().filter_map(|e| grantee_of(e, &r)).collect();
+            let ids: Vec<String> =
+                r.entries.iter().filter_map(|e| e.id().map(str::to_owned)).collect();
+            cx.set_global(r);
+            for &(i, capability) in requests {
+                request_approval(grantees[i].clone(), &ids[i], capability, cx);
+            }
+            cx.global::<PendingApprovals>()
+                .0
+                .iter()
+                .map(|q| match q {
+                    Question::Plugin { grantee, capabilities, .. } => {
+                        (grantee.config_key(), capabilities.clone())
+                    }
+                    Question::Project { folder, .. } => (folder.clone(), Vec::new()),
+                    Question::DiskLog { .. } => ("disk log".into(), Vec::new()),
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_plugin_is_asked_about_everything_it_declares_at_once() {
+        let questions = questions_after(
+            vec![(
+                entry("tasks", Origin::Project, "hal.tasks"),
+                &["importer", "write-files", "read-files", "threads"],
+            )],
+            &[(0, "read-files"), (0, "write-files"), (0, "threads")],
+        );
+        assert_eq!(
+            questions,
+            [(
+                "project:tasks@/repo".to_owned(),
+                vec!["read-files".to_owned(), "write-files".to_owned(), "threads".to_owned()]
+            )],
+            "one card: what it used first, then the rest it declares, not roles like importer"
+        );
+    }
+
+    #[test]
+    fn built_ins_are_not_asked_about_what_they_have_anyway() {
+        let questions = questions_after(
+            vec![
+                (
+                    entry("browser", Origin::Builtin, "hal.browser"),
+                    &["web", "threads", "read-files"],
+                ),
+                (entry("files", Origin::Builtin, "hal.files"), &["read-files", "process"]),
+            ],
+            &[(0, "read-files"), (1, "process")],
+        );
+        assert_eq!(
+            questions,
+            [
+                ("builtin:browser".to_owned(), vec!["read-files".to_owned()]),
+                ("builtin:files".to_owned(), vec!["process".to_owned(), "read-files".to_owned()]),
+            ],
+        );
+    }
+
     #[test]
     fn old_grants_go_to_what_they_could_have_been_given_to() {
         let r = registry(vec![
@@ -645,19 +828,12 @@ mod tests {
         let legacy = |id, origin, key| legacy_grantee(id, origin, key, &r);
         let builtin = Some(Grantee::Builtin("files".into()));
         assert_eq!(legacy("hal.files", Origin::Builtin, "files"), builtin);
-        assert_eq!(
-            legacy("hal.files", Origin::User, "files"),
-            builtin,
-            "the user's copy"
-        );
+        assert_eq!(legacy("hal.files", Origin::User, "files"), builtin, "the user's copy");
         assert_eq!(
             legacy("user.terminal", Origin::User, "terminal"),
             Some(Grantee::User("terminal".into()))
         );
-        assert_eq!(
-            legacy("me.todo", Origin::User, "todo"),
-            Some(Grantee::User("todo".into()))
-        );
+        assert_eq!(legacy("me.todo", Origin::User, "todo"), Some(Grantee::User("todo".into())));
         assert_eq!(
             legacy("hal.files", Origin::User, "mine"),
             None,
@@ -675,16 +851,8 @@ mod tests {
         r.entries[0].manifest = None;
         let legacy = |id, origin, key| legacy_grantee(id, origin, key, &r);
         assert_eq!(legacy("hal.files", Origin::User, "mine"), None);
-        assert_eq!(
-            legacy("hal.files", Origin::User, "files"),
-            None,
-            "can't tell it's the copy"
-        );
-        assert_eq!(
-            legacy("me.todo", Origin::User, "todo"),
-            None,
-            "asked again instead"
-        );
+        assert_eq!(legacy("hal.files", Origin::User, "files"), None, "can't tell it's the copy");
+        assert_eq!(legacy("me.todo", Origin::User, "todo"), None, "asked again instead");
         assert_eq!(
             legacy("hal.terminal", Origin::Builtin, "terminal"),
             Some(Grantee::Builtin("terminal".into())),

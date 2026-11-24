@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn the_workspace_is_about_the_thread_focused_last() {
+    // Sidebar (2) · 3 (empty) · 10 · 11.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.root.pane_mut(3).unwrap().show = String::new();
+    // Never focused one showing a thread: the first in the tree.
+    t.focus(3);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t10"));
+    t.focus(11);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t11"));
+    // Going to a panel keeps the thread you were in.
+    t.root.pane_mut(10).unwrap().show = "panel:hal.files/files".into();
+    t.focus(10);
+    assert_eq!(t.workspace_thread().as_deref(), Some("t11"));
+    // None shows a thread: nothing.
+    t.root.pane_mut(11).unwrap().show = "panel:hal.terminal/terminal".into();
+    assert_eq!(t.workspace_thread(), None);
+}
+
+#[test]
 fn neighbors_by_direction() {
     // Sidebar (2) · 3 · [10 over 11].
     let mut t = Tiling::default();
@@ -103,7 +126,21 @@ fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
 
 /// The header's own click (its root node, last in the wire format).
 fn header_click(t: &Tiling, pane: u32, top: bool) -> Option<String> {
-    let cx = Ctx { catalog: Vec::new(), recent: OnceCell::new(), active: OnceCell::new(), live: OnceCell::new(), open: Vec::new(), panes: 3, focused: 3, ghost: None, widths: Vec::new(), islands: false };
+    let cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        open: Vec::new(),
+        panes: 3,
+        focused: 3,
+        ghost: None,
+        widths: Vec::new(),
+        islands: false,
+        bare: false,
+        numbered: Vec::new(),
+    };
     let nodes = t.header(t.root.pane(pane).unwrap(), top, false, &cx).into_nodes();
     nodes.last().unwrap().on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone())
 }
@@ -120,4 +157,31 @@ fn headers_of_panes_that_arent_conversations_take_clicks() {
     assert_eq!(header_click(&t, 10, true).as_deref(), Some("tile-focus-pane:10"));
     // A conversation's header view tells the host itself.
     assert_eq!(header_click(&t, 3, false), None);
+}
+
+#[test]
+fn numbers_go_row_by_row_left_to_right() {
+    // Sidebar (2) · A · [B over C] · D: A B D / A C D.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(11), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, conv(12), Axis::Vertical, false, &mut next);
+    t.next_id = next;
+    // The sidebar has no number; C starts lower than D, so it comes last.
+    assert_eq!(t.numbered(), vec![3, 10, 11, 12]);
+}
+
+#[test]
+fn numbers_stop_at_ten() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    for id in 10..22 {
+        let at = if id == 10 { 3 } else { id - 1 };
+        t.root.insert(at, conv(id), Axis::Horizontal, false, &mut next);
+    }
+    t.next_id = next;
+    let numbered = t.numbered();
+    assert_eq!(numbered.len(), PANE_NUMBERS);
+    assert_eq!(numbered[..3], [3, 10, 11]);
 }

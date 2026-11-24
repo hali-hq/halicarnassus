@@ -22,11 +22,7 @@ pub fn str_field(value: &Value, key: &str) -> Option<String> {
 }
 
 fn u64_field(value: &Value, key: &str) -> Option<u64> {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|n| *n >= 0.)
-        .map(|n| n as u64)
+    value.get(key).and_then(Value::as_f64).filter(|n| *n >= 0.).map(|n| n as u64)
 }
 
 /// A JSON-RPC id as a map key: a number's digits, else its JSON.
@@ -47,11 +43,7 @@ pub fn string(s: &str) -> Value {
 }
 
 pub fn request(id: u64, method: &str, params: Value) -> Value {
-    object([
-        ("id", Value::Number(id as f64)),
-        ("method", string(method)),
-        ("params", params),
-    ])
+    object([("id", Value::Number(id as f64)), ("method", string(method)), ("params", params)])
 }
 
 pub fn notification(method: &str) -> Value {
@@ -65,13 +57,7 @@ pub fn response(id: Value, result: Value) -> Value {
 pub fn error_response(id: Value, message: &str) -> Value {
     object([
         ("id", id),
-        (
-            "error",
-            object([
-                ("code", Value::Number(-32601.)),
-                ("message", string(message)),
-            ]),
-        ),
+        ("error", object([("code", Value::Number(-32601.)), ("message", string(message))])),
     ])
 }
 
@@ -90,10 +76,9 @@ pub fn policy(mode: PermissionMode) -> (&'static str, &'static str) {
 pub fn sandbox_policy(mode: PermissionMode) -> Value {
     match policy(mode).1 {
         "danger-full-access" => object([("type", string("dangerFullAccess"))]),
-        "read-only" => object([
-            ("type", string("readOnly")),
-            ("networkAccess", Value::Bool(false)),
-        ]),
+        "read-only" => {
+            object([("type", string("readOnly")), ("networkAccess", Value::Bool(false))])
+        }
         _ => object([
             ("type", string("workspaceWrite")),
             ("writableRoots", Value::Array(Vec::new())),
@@ -146,10 +131,7 @@ pub fn models(result: &Value) -> Vec<Model> {
                     .get("supportedReasoningEfforts")
                     .and_then(Value::as_array)
                     .map(|efforts| {
-                        efforts
-                            .iter()
-                            .filter_map(|e| str_field(e, "reasoningEffort"))
-                            .collect()
+                        efforts.iter().filter_map(|e| str_field(e, "reasoningEffort")).collect()
                     })
                     .unwrap_or_default(),
             })
@@ -171,21 +153,13 @@ pub fn tool(item: &Value) -> Option<(String, Value)> {
             ("Bash".to_owned(), object([("command", string(&command))]))
         }
         "fileChange" => {
-            let changes = item
-                .get("changes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let changes =
+                item.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
             let path = |c: &Value| str_field(c, "path");
             let file = changes.first().and_then(path).unwrap_or_default();
-            let diff: Vec<String> = changes
-                .iter()
-                .filter_map(|c| str_field(c, "diff"))
-                .collect();
-            let files: Vec<Value> = changes
-                .iter()
-                .filter_map(|c| path(c).map(Value::String))
-                .collect();
+            let diff: Vec<String> = changes.iter().filter_map(|c| str_field(c, "diff")).collect();
+            let files: Vec<Value> =
+                changes.iter().filter_map(|c| path(c).map(Value::String)).collect();
             (
                 "Edit".to_owned(),
                 object([
@@ -196,19 +170,12 @@ pub fn tool(item: &Value) -> Option<(String, Value)> {
             )
         }
         "mcpToolCall" => (
-            format!(
-                "mcp__{}__{}",
-                str_field(item, "server")?,
-                str_field(item, "tool")?
-            ),
+            format!("mcp__{}__{}", str_field(item, "server")?, str_field(item, "tool")?),
             item.get("arguments").cloned().unwrap_or(Value::Null),
         ),
         "webSearch" => (
             "WebSearch".to_owned(),
-            object([(
-                "query",
-                string(&str_field(item, "query").unwrap_or_default()),
-            )]),
+            object([("query", string(&str_field(item, "query").unwrap_or_default()))]),
         ),
         _ => return None,
     })
@@ -232,10 +199,7 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
             };
             (output, failed || code.is_some_and(|c| c != 0.))
         }
-        "fileChange" => (
-            (if failed { "Not applied" } else { "Applied" }).to_owned(),
-            failed,
-        ),
+        "fileChange" => ((if failed { "Not applied" } else { "Applied" }).to_owned(), failed),
         "mcpToolCall" => {
             let error = item.get("error").and_then(|e| str_field(e, "message"));
             let text = item
@@ -243,10 +207,7 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
                 .and_then(|r| r.get("content"))
                 .and_then(Value::as_array)
                 .map(|c| {
-                    c.iter()
-                        .filter_map(|b| str_field(b, "text"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    c.iter().filter_map(|b| str_field(b, "text")).collect::<Vec<_>>().join("\n")
                 })
                 .unwrap_or_default();
             (error.clone().unwrap_or(text), failed || error.is_some())
@@ -254,33 +215,21 @@ fn tool_result(item: &Value) -> Option<ToolResult> {
         "webSearch" => (String::new(), failed),
         _ => return None,
     };
-    Some(ToolResult {
-        tool_use_id: id,
-        content,
-        is_error,
-    })
+    Some(ToolResult { tool_use_id: id, content, is_error })
 }
 
 /// A notification about the session's thread, as events.
 pub fn events(method: &str, params: &Value) -> Vec<Event> {
     let item = params.get("item");
-    let item_type = item
-        .and_then(|i| i.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str).unwrap_or_default();
     let item_id = item.and_then(|i| str_field(i, "id")).unwrap_or_default();
     match method {
         "item/started" => match item_type {
             "agentMessage" | "reasoning" => {
-                let kind = if item_type == "reasoning" {
-                    BlockKind::Thinking
-                } else {
-                    BlockKind::Text
-                };
+                let kind =
+                    if item_type == "reasoning" { BlockKind::Thinking } else { BlockKind::Text };
                 vec![
-                    Event::MessageStart {
-                        message_id: item_id,
-                    },
+                    Event::MessageStart { message_id: item_id },
                     Event::BlockStart { index: 0, kind },
                 ]
             }
@@ -288,11 +237,7 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
                 Some((name, input)) => vec![Event::Assistant {
                     message_id: item_id.clone(),
                     parent_tool_use_id: None,
-                    blocks: vec![ContentBlock::ToolUse {
-                        id: item_id,
-                        name,
-                        input,
-                    }],
+                    blocks: vec![ContentBlock::ToolUse { id: item_id, name, input }],
                     cache: None,
                 }],
                 None => Vec::new(),
@@ -305,30 +250,21 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
         "item/completed" => {
             let Some(item) = item else { return Vec::new() };
             let block = match item_type {
-                "agentMessage" => Some(ContentBlock::Text {
-                    text: str_field(item, "text").unwrap_or_default(),
-                }),
+                "agentMessage" => {
+                    Some(ContentBlock::Text { text: str_field(item, "text").unwrap_or_default() })
+                }
                 "reasoning" => {
                     let parts = |key| -> Vec<String> {
                         item.get(key)
                             .and_then(Value::as_array)
                             .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
+                                a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
                             })
                             .unwrap_or_default()
                     };
                     let summary = parts("summary");
-                    let text = if summary.is_empty() {
-                        parts("content")
-                    } else {
-                        summary
-                    };
-                    Some(ContentBlock::Thinking {
-                        text: text.join("\n\n"),
-                    })
+                    let text = if summary.is_empty() { parts("content") } else { summary };
+                    Some(ContentBlock::Thinking { text: text.join("\n\n") })
                 }
                 _ => None,
             };
@@ -344,10 +280,7 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
                 ],
                 None => tool_result(item)
                     .map(|result| {
-                        vec![Event::ToolResults {
-                            parent_tool_use_id: None,
-                            results: vec![result],
-                        }]
+                        vec![Event::ToolResults { parent_tool_use_id: None, results: vec![result] }]
                     })
                     .unwrap_or_default(),
             }
@@ -371,15 +304,12 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
                 output_tokens: None,
             })]
         }
-        "thread/compacted" => vec![Event::Compacted {
-            trigger: None,
-            pre_tokens: None,
-            post_tokens: None,
-        }],
-        "thread/tokenUsage/updated" => context_usage(params)
-            .map(Event::ContextUsage)
-            .into_iter()
-            .collect(),
+        "thread/compacted" => {
+            vec![Event::Compacted { trigger: None, pre_tokens: None, post_tokens: None }]
+        }
+        "thread/tokenUsage/updated" => {
+            context_usage(params).map(Event::ContextUsage).into_iter().collect()
+        }
         "error" => params
             .get("error")
             .and_then(|e| str_field(e, "message"))
@@ -392,10 +322,7 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
 
 fn delta(params: &Value, make: fn(String) -> Delta) -> Vec<Event> {
     str_field(params, "delta")
-        .map(|d| Event::BlockDelta {
-            index: 0,
-            delta: make(d),
-        })
+        .map(|d| Event::BlockDelta { index: 0, delta: make(d) })
         .into_iter()
         .collect()
 }
@@ -458,14 +385,11 @@ pub fn permission_request(
     // on), or approval for the rest of the session.
     let decisions = params.get("availableDecisions").and_then(Value::as_array);
     let always = decisions.and_then(|d| {
-        d.iter()
-            .find(|d| d.get("acceptWithExecpolicyAmendment").is_some())
-            .cloned()
-            .or_else(|| {
-                d.iter()
-                    .any(|d| d.as_str() == Some("acceptForSession"))
-                    .then(|| string("acceptForSession"))
-            })
+        d.iter().find(|d| d.get("acceptWithExecpolicyAmendment").is_some()).cloned().or_else(|| {
+            d.iter()
+                .any(|d| d.as_str() == Some("acceptForSession"))
+                .then(|| string("acceptForSession"))
+        })
     });
     let always = always.or_else(|| {
         (method == "item/fileChange/requestApproval").then(|| string("acceptForSession"))
@@ -508,11 +432,7 @@ pub fn elicitation_request(
 
 /// The answer to an elicitation: go ahead (with nothing filled in), or not.
 pub fn elicitation_answer(accept: bool) -> Value {
-    let content = if accept {
-        Value::Object(BTreeMap::new())
-    } else {
-        Value::Null
-    };
+    let content = if accept { Value::Object(BTreeMap::new()) } else { Value::Null };
     object([
         ("action", string(if accept { "accept" } else { "decline" })),
         ("content", content),
@@ -535,17 +455,10 @@ mod tests {
             r#"{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/zsh -lc 'echo hi > x.txt'","cwd":"/p","status":"inProgress","commandActions":[{"type":"unknown","command":"echo hi > x.txt"}],"aggregatedOutput":null,"exitCode":null},"threadId":"t","turnId":"u"}"#,
         );
         let started = events("item/started", &started);
-        let Some(Event::Assistant { blocks, .. }) = started.first() else {
-            panic!("{started:?}")
-        };
-        let ContentBlock::ToolUse { id, name, input } = &blocks[0] else {
-            panic!()
-        };
+        let Some(Event::Assistant { blocks, .. }) = started.first() else { panic!("{started:?}") };
+        let ContentBlock::ToolUse { id, name, input } = &blocks[0] else { panic!() };
         assert_eq!((id.as_str(), name.as_str()), ("exec-1", "Bash"));
-        assert_eq!(
-            input.get("command").and_then(Value::as_str),
-            Some("echo hi > x.txt")
-        );
+        assert_eq!(input.get("command").and_then(Value::as_str), Some("echo hi > x.txt"));
 
         let approval = parse(
             r#"{"kind":"command","threadId":"t","turnId":"u","itemId":"exec-1","command":"/bin/zsh -lc 'echo hi > x.txt'","commandActions":[{"type":"unknown","command":"echo hi > x.txt"}],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}},"cancel"]}"#,
@@ -600,9 +513,7 @@ mod tests {
             ("mcp__hal__hal", Some("call-1"))
         );
         assert_eq!(
-            elicitation_answer(false)
-                .get("action")
-                .and_then(Value::as_str),
+            elicitation_answer(false).get("action").and_then(Value::as_str),
             Some("decline")
         );
     }
@@ -613,22 +524,14 @@ mod tests {
         assert_eq!(
             events("item/started", &started),
             [
-                Event::MessageStart {
-                    message_id: "m1".into()
-                },
-                Event::BlockStart {
-                    index: 0,
-                    kind: BlockKind::Text
-                }
+                Event::MessageStart { message_id: "m1".into() },
+                Event::BlockStart { index: 0, kind: BlockKind::Text }
             ]
         );
         let delta = parse(r#"{"itemId":"m1","delta":"do"}"#);
         assert_eq!(
             events("item/agentMessage/delta", &delta),
-            [Event::BlockDelta {
-                index: 0,
-                delta: Delta::Text("do".into())
-            }]
+            [Event::BlockDelta { index: 0, delta: Delta::Text("do".into()) }]
         );
         let done = parse(r#"{"item":{"type":"agentMessage","id":"m1","text":"done"}}"#);
         assert_eq!(
@@ -636,9 +539,7 @@ mod tests {
             Event::Assistant {
                 message_id: "m1".into(),
                 parent_tool_use_id: None,
-                blocks: vec![ContentBlock::Text {
-                    text: "done".into()
-                }],
+                blocks: vec![ContentBlock::Text { text: "done".into() }],
                 cache: None,
             }
         );
@@ -648,9 +549,7 @@ mod tests {
     fn turns_end() {
         let done =
             parse(r#"{"turn":{"id":"u","status":"interrupted","error":null,"durationMs":7473}}"#);
-        let [Event::Result(result)] = &events("turn/completed", &done)[..] else {
-            panic!()
-        };
+        let [Event::Result(result)] = &events("turn/completed", &done)[..] else { panic!() };
         assert_eq!(result.subtype, "error_during_execution");
         assert_eq!(result.duration_ms, Some(7473));
     }
@@ -682,9 +581,6 @@ mod tests {
         let input = input(&content);
         let items = input.as_array().unwrap();
         assert_eq!(items[0].get("text").and_then(Value::as_str), Some("hi"));
-        assert_eq!(
-            items[1].get("url").and_then(Value::as_str),
-            Some("data:image/png;base64,AAA")
-        );
+        assert_eq!(items[1].get("url").and_then(Value::as_str), Some("data:image/png;base64,AAA"));
     }
 }

@@ -60,12 +60,7 @@ impl KeyHelper {
                 .when(on, |d| d.bg("accent-soft"))
                 .hover(|s| s.bg("surface-hover"))
                 .on_click(action("enabled", value))
-                .child(
-                    icon("check")
-                        .size(14.)
-                        .text_color("accent")
-                        .when(!on, |d| d.opacity(0.)),
-                )
+                .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
                 .child(text(label.to_owned()).text_sm())
         };
         div()
@@ -110,11 +105,8 @@ impl KeyHelper {
             _ => 1.,
         };
         let total = entries.len();
-        let cells: Vec<El> = entries
-            .into_iter()
-            .take(MAX_ENTRIES)
-            .map(|e| cell(e, columns))
-            .collect();
+        let cells: Vec<El> =
+            entries.into_iter().take(MAX_ENTRIES).map(|e| cell(e, columns)).collect();
         // "cmd-shift-" (no key): just the modifiers, "⇧⌘".
         let held_label = util::pretty_keys(&format!("{}-", held.join("-")));
         div()
@@ -135,11 +127,7 @@ impl KeyHelper {
                     .pt(10.)
                     .pb(6.)
                     .child(keycap(held_label, true))
-                    .child(
-                        text("Shortcuts you can press now")
-                            .text_xs()
-                            .text_color("text-faint"),
-                    )
+                    .child(text("Shortcuts you can press now").text_xs().text_color("text-faint"))
                     .when(total > MAX_ENTRIES, |d| {
                         d.child(
                             div()
@@ -157,11 +145,7 @@ impl KeyHelper {
 
 /// One shortcut: its key in a keycap, then what it does.
 fn cell(entry: Entry, columns: f32) -> El {
-    let key = if entry.chord {
-        format!("{} …", entry.key)
-    } else {
-        entry.key
-    };
+    let key = if entry.chord { format!("{} …", entry.key) } else { entry.key };
     div()
         .w_frac(1. / columns)
         .min_w(0.)
@@ -171,23 +155,8 @@ fn cell(entry: Entry, columns: f32) -> El {
         .px(6.)
         .py(4.)
         .tooltip(&entry.owner)
-        .child(
-            div()
-                .flex_none()
-                .w(34.)
-                .flex_row()
-                .justify_end()
-                .child(keycap(key, false)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(0.)
-                .truncate()
-                .text_sm()
-                .text_color("text")
-                .child(entry.title),
-        )
+        .child(div().flex_none().w(34.).flex_row().justify_end().child(keycap(key, false)))
+        .child(div().flex_1().min_w(0.).truncate().text_sm().text_color("text").child(entry.title))
 }
 
 fn keycap(label: String, strong: bool) -> El {
@@ -236,11 +205,8 @@ fn split_keystroke(stroke: &str) -> (Vec<String>, &str) {
         None if stroke == "-" => ("", "-"),
         None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
     };
-    let mut mods: Vec<String> = mods
-        .split('-')
-        .filter(|m| !m.is_empty())
-        .map(canonical_modifier)
-        .collect();
+    let mut mods: Vec<String> =
+        mods.split('-').filter(|m| !m.is_empty()).map(canonical_modifier).collect();
     mods.sort();
     (mods, key)
 }
@@ -279,11 +245,60 @@ fn entries(held: &[String], bindings: &[Keybinding], commands: &[CommandRef]) ->
             }
         }
     }
-    out.sort_by(|a, b| {
-        key_rank(&a.key)
-            .cmp(&key_rank(&b.key))
-            .then_with(|| a.title.cmp(&b.title))
-    });
+    out.sort_by(|a, b| key_rank(&a.key).cmp(&key_rank(&b.key)).then_with(|| a.title.cmp(&b.title)));
+    fold_digits(out)
+}
+
+/// Fold digit keys that do the same thing to a different number ("Go to 1"
+/// on 1 … "Go to 9" on 9) into one entry, "1…9", where the first of them
+/// was. Three or more in a row fold; the title keeps what they share
+/// ("Go to …").
+fn fold_digits(entries: Vec<Entry>) -> Vec<Entry> {
+    // A digit key's kin (its owner, and its title without the number at
+    // the end), and where the digit is on the keyboard: 1…9, then 0.
+    let kin = |e: &Entry| {
+        let digit = match e.key.as_bytes() {
+            [d] if d.is_ascii_digit() && !e.chord => (d - b'0' + 9) % 10,
+            _ => return None,
+        };
+        let stem = e.title.trim_end_matches(|c: char| c.is_ascii_digit());
+        (stem.len() < e.title.len()).then(|| ((e.owner.clone(), stem.to_owned()), digit))
+    };
+    let kins: Vec<_> = entries.iter().map(kin).collect();
+    let digits_of = |k: &(String, String)| {
+        let mut digits: Vec<u8> =
+            kins.iter().flatten().filter(|(o, _)| o == k).map(|(_, d)| *d).collect();
+        digits.sort_unstable();
+        digits
+    };
+    let key = |position: u8| char::from(b'0' + (position + 1) % 10);
+    let mut out = Vec::with_capacity(entries.len());
+    let mut folded: Vec<&(String, String)> = Vec::new();
+    for (entry, k) in entries.into_iter().zip(&kins) {
+        let Some((k, _)) = k else {
+            out.push(entry);
+            continue;
+        };
+        if folded.contains(&k) {
+            continue;
+        }
+        let digits = digits_of(k);
+        match (digits.first(), digits.last()) {
+            // A run with no gaps: "1…5" for 1, 2, 5 would promise 3 and 4.
+            (Some(first), Some(last))
+                if digits.len() >= 3 && usize::from(last - first) + 1 == digits.len() =>
+            {
+                out.push(Entry {
+                    key: format!("{}…{}", key(*first), key(*last)),
+                    chord: false,
+                    title: format!("{}…", k.1),
+                    owner: entry.owner,
+                });
+                folded.push(k);
+            }
+            _ => out.push(entry),
+        }
+    }
     out
 }
 
@@ -361,15 +376,13 @@ mod tests {
             title: String::new(),
             keys: None,
             plugin_name: String::new(),
+            on: None,
         }
     }
 
     #[test]
     fn splits_keystrokes() {
-        assert_eq!(
-            split_keystroke("cmd-shift-k"),
-            (vec!["cmd".into(), "shift".into()], "k")
-        );
+        assert_eq!(split_keystroke("cmd-shift-k"), (vec!["cmd".into(), "shift".into()], "k"));
         assert_eq!(split_keystroke("cmd--"), (vec!["cmd".into()], "-"));
         assert_eq!(split_keystroke("escape"), (vec![], "escape"));
         assert_eq!(split_keystroke("-"), (vec![], "-"));
@@ -377,10 +390,7 @@ mod tests {
 
     #[test]
     fn reads_the_held_modifiers() {
-        assert_eq!(
-            held_modifiers(r#"{"modifiers":["ctrl","cmd"]}"#),
-            vec!["ctrl", "cmd"]
-        );
+        assert_eq!(held_modifiers(r#"{"modifiers":["ctrl","cmd"]}"#), vec!["ctrl", "cmd"]);
         assert!(held_modifiers("{}").is_empty());
         assert!(held_modifiers("not json").is_empty());
     }
@@ -396,17 +406,11 @@ mod tests {
             binding("hal/quit", "Quit", &["cmd-q"], false),
             binding("p/digit", "Go to 1", &["cmd-1"], false),
         ];
-        let commands = [
-            command("p/new"),
-            command("p/move"),
-            command("p/split"),
-            command("p/digit"),
-        ];
+        let commands =
+            [command("p/new"), command("p/move"), command("p/split"), command("p/digit")];
         let cmd = entries(&["cmd".into()], &bindings, &commands);
-        let shown: Vec<(&str, bool, &str)> = cmd
-            .iter()
-            .map(|e| (e.key.as_str(), e.chord, e.title.as_str()))
-            .collect();
+        let shown: Vec<(&str, bool, &str)> =
+            cmd.iter().map(|e| (e.key.as_str(), e.chord, e.title.as_str())).collect();
         assert_eq!(
             shown,
             [
@@ -422,5 +426,35 @@ mod tests {
         assert_eq!(cmd_shift.len(), 1);
         assert_eq!(cmd_shift[0].title, "Pane: Move");
         assert!(entries(&["ctrl".into()], &bindings, &commands).is_empty());
+    }
+
+    #[test]
+    fn folds_numbered_digits() {
+        let mut bindings: Vec<Keybinding> = (1..=10)
+            .map(|n| {
+                let keys = format!("ctrl-{}", n % 10);
+                binding(&format!("p/pane-{n}"), &format!("Pane: Focus pane {n}"), &[&keys], false)
+            })
+            .collect();
+        bindings.push(binding("p/term", "New terminal", &["ctrl-`"], false));
+        bindings.push(binding("p/a", "Go to 1", &["ctrl-shift-1"], false));
+        bindings.push(binding("p/b", "Go to 2", &["ctrl-shift-2"], false));
+        let commands: Vec<CommandRef> = bindings.iter().map(|b| command(&b.id)).collect();
+        let shown: Vec<(String, String)> = entries(&["ctrl".into()], &bindings, &commands)
+            .into_iter()
+            .map(|e| (e.key, e.title))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("1…0".to_owned(), "Pane: Focus pane …".to_owned()),
+                ("`".to_owned(), "New terminal".to_owned()),
+            ]
+        );
+        // Two don't fold, nor do three with a gap.
+        bindings.push(binding("p/c", "Go to 5", &["ctrl-shift-5"], false));
+        let commands: Vec<CommandRef> = bindings.iter().map(|b| command(&b.id)).collect();
+        let gap = entries(&["ctrl".into(), "shift".into()], &bindings, &commands);
+        assert_eq!(gap.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["1", "2", "5"]);
     }
 }

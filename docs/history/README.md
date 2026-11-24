@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-11-23](2026-11-23.md): rustfmt everywhere and dependency upgrades; a whole-repo code
+  review fixed by worker threads (crashes, saves, restart, `hal` permissions, terminals);
+  islands, drawer tabs, Git history, Changes and preview panes, conversation import, plugin logs.
 - [2026-11-22](2026-11-22.md): Pane tabs, workspaces, presets and undo close; file viewer,
   browser, Task Manager, notifications and the thread drawer; agent providers (Claude Code,
   Codex); mention chips and the new-thread start.

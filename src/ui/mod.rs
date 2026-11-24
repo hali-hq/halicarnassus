@@ -16,8 +16,8 @@ pub mod webview;
 use std::{path::Path, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
-    pulsating_between,
+    Animation, AnimationExt, Context, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, pulsating_between,
 };
 use serde_json::Value;
 
@@ -41,17 +41,13 @@ impl Render for Tooltip {
 
 /// The pulsing activity dot.
 pub fn spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
-    div()
-        .size_2()
-        .rounded_full()
-        .bg(theme::accent())
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(1000))
-                .repeat()
-                .with_easing(pulsating_between(0.25, 1.)),
-            |d, delta| d.opacity(delta),
-        )
+    div().size_2().rounded_full().bg(theme::accent()).with_animation(
+        id,
+        Animation::new(Duration::from_millis(1000))
+            .repeat()
+            .with_easing(pulsating_between(0.25, 1.)),
+        |d, delta| d.opacity(delta),
+    )
 }
 
 /// One-line description of a tool call for the work log.
@@ -69,17 +65,14 @@ pub fn tool_summary(name: &str, input: &Value, cwd: &Path) -> String {
         "WebFetch" => s("url").map(str::to_owned),
         "WebSearch" => s("query").map(str::to_owned),
         "Task" | "Agent" => s("description").map(str::to_owned),
-        "TodoWrite" => input
-            .get("todos")
-            .and_then(Value::as_array)
-            .map(|t| format!("{} items", t.len())),
+        "TodoWrite" => {
+            input.get("todos").and_then(Value::as_array).map(|t| format!("{} items", t.len()))
+        }
         "Skill" => s("skill").or(s("command")).map(str::to_owned),
         "ExitPlanMode" => Some("Plan ready for review".to_owned()),
         "mcp__hal__hal" => hal_command_line(input),
         _ => input.as_object().and_then(|o| {
-            o.values()
-                .find_map(Value::as_str)
-                .map(|v| v.lines().next().unwrap_or("").to_owned())
+            o.values().find_map(Value::as_str).map(|v| v.lines().next().unwrap_or("").to_owned())
         }),
     };
     let mut summary = summary.unwrap_or_default();
@@ -99,7 +92,13 @@ pub fn hal_command_line(input: &Value) -> Option<String> {
             && word.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%{}".contains(c));
         if plain { word } else { format!("'{}'", word.replace('\'', "'\\''")) }
     });
-    Some(std::iter::once("hal".to_owned()).chain(words).collect::<Vec<_>>().join(" ").replace('\n', " "))
+    Some(
+        std::iter::once("hal".to_owned())
+            .chain(words)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('\n', " "),
+    )
 }
 
 fn relative_path(path: &str, cwd: &Path) -> String {
@@ -119,11 +118,21 @@ mod tests {
         let cwd = Path::new("/repo");
         assert_eq!(tool_summary("Bash", &json!({"command": "ls -la\necho"}), cwd), "ls -la");
         assert_eq!(tool_summary("Read", &json!({"file_path": "/repo/src/a.rs"}), cwd), "src/a.rs");
-        assert_eq!(tool_summary("Grep", &json!({"pattern": "foo", "path": "/repo/src"}), cwd), "foo  in src");
         assert_eq!(
-            tool_summary("mcp__hal__hal", &json!({"args": ["thread", "send", "ab", "--queue", "it's done\nok"]}), cwd),
+            tool_summary("Grep", &json!({"pattern": "foo", "path": "/repo/src"}), cwd),
+            "foo  in src"
+        );
+        assert_eq!(
+            tool_summary(
+                "mcp__hal__hal",
+                &json!({"args": ["thread", "send", "ab", "--queue", "it's done\nok"]}),
+                cwd
+            ),
             "hal thread send ab --queue 'it'\\''s done ok'"
         );
-        assert_eq!(tool_summary("mcp__hal__hal", &json!({"args": ["keys", "{enter}", ""]}), cwd), "hal keys {enter} ''");
+        assert_eq!(
+            tool_summary("mcp__hal__hal", &json!({"args": ["keys", "{enter}", ""]}), cwd),
+            "hal keys {enter} ''"
+        );
     }
 }

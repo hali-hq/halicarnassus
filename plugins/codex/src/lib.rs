@@ -2,15 +2,21 @@
 //! a `codex app-server` process holding one Codex thread (see `sdk::agent`
 //! and `rpc`).
 //!
-//! - **Models:** at startup a short-lived app-server is asked for them
-//!   (`model/list`); until it answers, or if `codex` can't run, the provider
-//!   says it isn't available and the picker leaves its models out.
+//! - **Off until the user turns it on** in Settings › Providers › Codex (this
+//!   plugin's `settings` panel, kept in `host::kv`). While off, Codex isn't
+//!   run and the picker leaves its models out; threads already on Codex keep
+//!   working, as a thread can't change provider.
+//! - **Models:** when on, at startup a short-lived app-server is asked for
+//!   them (`model/list`); until it answers, or if `codex` can't run, the
+//!   provider says it isn't available and the picker leaves its models out.
+//!   The Settings tab says which.
 //! - **Sessions:** `agent.start` spawns the app-server, initializes it and
 //!   starts, resumes or forks a Codex thread; its id is the session id the
 //!   app resumes by. A message starts a turn (`turn/start`), or joins the
 //!   running one (`turn/steer`). Approvals are permission cards. Permission
 //!   modes map onto Codex's approval policy and sandbox (`rpc::policy`).
-//! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`).
+//! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`),
+//!   whose calls Codex makes without asking (`default_tools_approval_mode`).
 //!
 //! What we know about each session (the Codex thread, the turn, requests in
 //! flight, approvals waiting) is in session storage, with the offset of the
@@ -34,6 +40,29 @@ const ID: &str = "hal.codex";
 const SESSIONS: &str = "sessions";
 /// The short-lived app-server that lists models.
 const PROBE: &str = "probe";
+/// Our Settings section, a tab in Settings › Providers.
+const SETTINGS: &str = "settings";
+/// `host::kv_*`: `on` once the user turned Codex on. Unset: off.
+const ENABLED_KEY: &str = "enabled";
+/// The command that turns Codex on or off.
+const TOGGLE: &str = "toggle";
+const INSTALL_URL: &str = "https://developers.openai.com/codex";
+/// The composer: its `models` panel lists our models to tick or untick.
+const COMPOSER: &str = "hal.composer";
+
+/// Whether Codex can run threads, as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Status {
+    /// Turned off in Settings: Codex isn't run.
+    #[default]
+    Off,
+    /// Asking Codex for its models.
+    Looking,
+    /// Codex answered with this many models.
+    Ready(usize),
+    /// Why Codex can't run threads.
+    Unavailable(String),
+}
 
 /// One agent: the `codex app-server` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
@@ -53,6 +82,9 @@ struct Sess {
     pending: BTreeMap<String, String>,
     /// Input for a turn that couldn't start yet (no thread, or one starting).
     queued: Vec<Value>,
+    /// Stop was asked for while `turn/start` hadn't answered: interrupt the
+    /// turn as soon as it has an id.
+    interrupt: bool,
     /// Input of `turn/steer` requests in flight, by id: if the turn ended
     /// meanwhile, it starts a new one instead.
     steering: BTreeMap<String, Value>,
@@ -77,6 +109,7 @@ persist!(Sess {
     effort,
     pending,
     queued,
+    interrupt,
     steering,
     approvals,
     last_tool,
@@ -84,12 +117,71 @@ persist!(Sess {
     usage
 });
 
+/// What Stop does, given where the session's turn is.
+#[derive(Debug, PartialEq)]
+enum StopPlan {
+    /// A turn with an id is running: `turn/interrupt` it.
+    Interrupt,
+    /// `turn/start` hasn't answered: interrupt the turn once it has an id.
+    WhenStarted,
+    /// No turn yet, but input waits for the thread (or there's no thread):
+    /// drop the input and end the turn.
+    DropQueued,
+    /// Nothing is running.
+    Nothing,
+}
+
+impl Sess {
+    /// A `thread/start`, `resume` or `fork` is waiting for its answer.
+    fn starting_thread(&self) -> bool {
+        self.pending.values().any(|p| p == "thread")
+    }
+
+    fn stop_plan(&self) -> StopPlan {
+        match self.turn.as_deref() {
+            Some("") => StopPlan::WhenStarted,
+            Some(_) if self.thread.is_some() => StopPlan::Interrupt,
+            // No thread: input waits for it, or the host still thinks a turn
+            // runs (it does whenever it sent something); either way only a
+            // Result ends that.
+            _ if !self.queued.is_empty() || self.thread.is_none() => StopPlan::DropQueued,
+            _ => StopPlan::Nothing,
+        }
+    }
+}
+
+/// A turn that can't run: says why, and ends it.
+fn failed_turn(command: &str, error: String) -> Vec<Event> {
+    vec![
+        Event::CommandFailed { command: command.to_owned(), error: error.clone() },
+        Event::Result(agent::TurnResult {
+            is_error: true,
+            subtype: "error".into(),
+            result: Some(error),
+            ..Default::default()
+        }),
+    ]
+}
+
+/// The end of a turn Stop dropped before it started, as Codex reports one it
+/// interrupted.
+fn interrupted() -> Event {
+    Event::Result(agent::TurnResult {
+        is_error: true,
+        subtype: "error_during_execution".into(),
+        ..Default::default()
+    })
+}
+
 #[derive(Default)]
 struct Codex {
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
     probe: Option<(Lines, Vec<String>)>,
+    /// The user turned Codex on (in Settings).
+    enabled: bool,
+    status: Status,
 }
 
 fn emit(session: &str, events: &[Event]) {
@@ -101,13 +193,8 @@ fn emit(session: &str, events: &[Event]) {
 }
 
 fn provide(available: bool, note: &str, models: Vec<agent::Model>) {
-    let info = ProviderInfo {
-        name: "Codex".into(),
-        available,
-        note: note.into(),
-        models,
-        echoes: false,
-    };
+    let info =
+        ProviderInfo { name: "Codex".into(), available, note: note.into(), models, echoes: false };
     if let Err(err) = agent::provide(&info) {
         host::log(&format!("[codex] {err}"));
     }
@@ -115,10 +202,7 @@ fn provide(available: bool, note: &str, models: Vec<agent::Model>) {
 
 /// A TOML value for `-c key=value` (JSON's strings and arrays are TOML too).
 fn toml_table(map: &BTreeMap<String, String>) -> String {
-    let pairs: Vec<String> = map
-        .iter()
-        .map(|(k, v)| format!("{k}={}", string(v)))
-        .collect();
+    let pairs: Vec<String> = map.iter().map(|(k, v)| format!("{k}={}", string(v))).collect();
     format!("{{{}}}", pairs.join(","))
 }
 
@@ -134,6 +218,10 @@ fn command(config: &StartRequest) -> Vec<String> {
         ("command", string(&mcp.command).to_string()),
         ("args", Value::Array(args).to_string()),
         ("env", toml_table(&mcp.env)),
+        // Its calls go through without asking, as in Claude threads: a
+        // worker reporting back with `hal thread send` shouldn't wait for
+        // the user. (Codex asks for every MCP tool call otherwise.)
+        ("default_tools_approval_mode", string("approve").to_string()),
     ] {
         cmd.extend(["-c".to_owned(), format!("{key}.{field}={value}")]);
     }
@@ -157,10 +245,7 @@ impl Codex {
         method: &str,
         params: Value,
     ) -> Result<String, String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         sess.next_id += 1;
         let n = sess.next_id;
         sess.pending.insert(n.to_string(), purpose.to_owned());
@@ -205,11 +290,7 @@ impl Codex {
         let method = match &config.resume {
             Some(thread) => {
                 params.insert("threadId".into(), string(thread));
-                if config.fork_session {
-                    "thread/fork"
-                } else {
-                    "thread/resume"
-                }
+                if config.fork_session { "thread/fork" } else { "thread/resume" }
             }
             None => {
                 if let Some(prompt) = &config.append_system_prompt {
@@ -228,11 +309,16 @@ impl Codex {
 
     /// Start a turn with `input`, or join the running one.
     fn send(&mut self, id: &str, input: Value) -> Result<(), String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         let Some(thread) = sess.thread.clone() else {
+            // Starting or resuming the thread failed: nothing would run it.
+            if !sess.starting_thread() {
+                // The host counts the thread as running once a send is
+                // accepted: only a Result ends that, an error alone wouldn't.
+                let error = "Codex has no thread to run this in: starting it failed.";
+                emit(id, &failed_turn("send", error.to_owned()));
+                return Ok(());
+            }
             sess.queued.push(input);
             return Ok(());
         };
@@ -288,32 +374,31 @@ impl Codex {
             .flat_map(|q| q.as_array().cloned().unwrap_or_default())
             .collect();
         if let Err(err) = self.send(id, Value::Array(input)) {
-            emit(
-                id,
-                &[Event::CommandFailed {
-                    command: "send".into(),
-                    error: err,
-                }],
-            );
+            emit(id, &[Event::CommandFailed { command: "send".into(), error: err }]);
         }
     }
 
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
-        let sess = self
-            .sessions
-            .get_mut(id)
-            .ok_or("There's no such session.")?;
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         match command {
             Command::Send { content } => return self.send(id, rpc::input(&content)),
-            Command::Interrupt => {
-                if let (Some(thread), Some(turn)) = (
-                    sess.thread.clone(),
-                    sess.turn.clone().filter(|t| !t.is_empty()),
-                ) {
-                    let params = object([("threadId", string(&thread)), ("turnId", string(&turn))]);
-                    self.request(id, "interrupt", "turn/interrupt", params)?;
+            Command::Interrupt => match sess.stop_plan() {
+                StopPlan::Interrupt => {
+                    // A message that waited for the turn to end (a failed
+                    // steer) mustn't start the next one after a Stop.
+                    sess.queued.clear();
+                    self.interrupt(id)?;
                 }
-            }
+                StopPlan::WhenStarted => {
+                    sess.interrupt = true;
+                    sess.queued.clear();
+                }
+                StopPlan::DropQueued => {
+                    sess.queued.clear();
+                    emit(id, &[interrupted()]);
+                }
+                StopPlan::Nothing => {}
+            },
             // Applied to the next turn.
             Command::SetModel { model } => sess.model = Some(model),
             Command::SetEffort { effort } => sess.effort = effort,
@@ -325,9 +410,7 @@ impl Codex {
                 }
             }
             Command::StopTask { .. } => return Err("Codex doesn't run background tasks.".into()),
-            Command::Allow {
-                request, remember, ..
-            } => {
+            Command::Allow { request, remember, .. } => {
                 let (server, elicitation) = sess
                     .approvals
                     .remove(&request.request_id)
@@ -360,6 +443,29 @@ impl Codex {
         Ok(())
     }
 
+    /// Interrupt the running turn (it has an id).
+    fn interrupt(&mut self, id: &str) -> Result<(), String> {
+        let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
+        sess.interrupt = false;
+        let (Some(thread), Some(turn)) = (sess.thread.clone(), sess.turn.clone()) else {
+            return Ok(());
+        };
+        let params = object([("threadId", string(&thread)), ("turnId", string(&turn))]);
+        self.request(id, "interrupt", "turn/interrupt", params)?;
+        Ok(())
+    }
+
+    /// The turn has its id now: interrupt it if Stop came while it started.
+    fn interrupt_if_asked(&mut self, id: &str) {
+        let asked = self
+            .sessions
+            .get(id)
+            .is_some_and(|s| s.interrupt && s.turn.as_deref().is_some_and(|t| !t.is_empty()));
+        if asked && let Err(err) = self.interrupt(id) {
+            emit(id, &[Event::CommandFailed { command: "interrupt".into(), error: err }]);
+        }
+    }
+
     fn stop(&mut self, id: &str) {
         process::kill(id);
         if !process::is_running(id) {
@@ -375,10 +481,8 @@ impl Codex {
             return;
         };
         let offset = sess.offset;
-        let lines = self
-            .lines
-            .entry(id.to_owned())
-            .or_insert_with(|| Lines::from_offset(id, offset));
+        let lines =
+            self.lines.entry(id.to_owned()).or_insert_with(|| Lines::from_offset(id, offset));
         let read = lines.read();
         let start = lines.start();
         let mut events = Vec::new();
@@ -423,35 +527,31 @@ impl Codex {
         if let Some(error) = message.get("error") {
             let error = str_field(error, "message").unwrap_or_else(|| error.to_string());
             return match purpose.as_str() {
-                // The turn ended before the message joined it: start one.
+                // The message didn't join the turn: it starts the next one,
+                // now if the turn has ended, or when it does
+                // (`turn/completed` flushes the queue).
                 "steer" => {
                     if let Some(input) = steered {
-                        sess.turn = None;
                         sess.queued.push(input);
-                        self.flush(id);
+                        if sess.turn.is_none() {
+                            self.flush(id);
+                        } else {
+                            host::log(&format!("[codex] steer: {error}; waiting for the turn"));
+                        }
                     }
                     Vec::new()
                 }
                 // Nothing will run: end the turn the thread is waiting on.
                 "thread" | "turn" => {
                     sess.turn = None;
-                    vec![
-                        Event::CommandFailed {
-                            command: purpose,
-                            error: error.clone(),
-                        },
-                        Event::Result(agent::TurnResult {
-                            is_error: true,
-                            subtype: "error".into(),
-                            result: Some(error),
-                            ..Default::default()
-                        }),
-                    ]
+                    sess.interrupt = false;
+                    // Without a thread nothing would ever run them.
+                    if purpose == "thread" {
+                        sess.queued.clear();
+                    }
+                    failed_turn(&purpose, error)
                 }
-                _ => vec![Event::CommandFailed {
-                    command: purpose,
-                    error,
-                }],
+                _ => vec![Event::CommandFailed { command: purpose, error }],
             };
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
@@ -477,6 +577,7 @@ impl Codex {
                         sess.turn = Some(turn);
                     }
                 }
+                self.interrupt_if_asked(id);
                 self.flush(id);
                 Vec::new()
             }
@@ -497,10 +598,7 @@ impl Codex {
         let ours = format!("a{}", rpc::id_key(&rpc_id));
         let elicitation = method == "mcpServer/elicitation/request";
         let request = if elicitation {
-            let last = sess
-                .last_tool
-                .as_ref()
-                .and_then(|t| sess.tools.get_key_value(t));
+            let last = sess.last_tool.as_ref().and_then(|t| sess.tools.get_key_value(t));
             rpc::elicitation_request(&ours, params, last)
         } else {
             rpc::permission_request(&ours, method, params, &sess.tools)
@@ -532,10 +630,12 @@ impl Codex {
         match method {
             "turn/started" => {
                 sess.turn = params.get("turn").and_then(|t| str_field(t, "id"));
+                self.interrupt_if_asked(id);
                 self.flush(id);
             }
             "turn/completed" => {
                 sess.turn = None;
+                sess.interrupt = false;
                 sess.tools.clear();
                 let events = rpc::events(method, params);
                 // Messages that waited for the turn to end (a steer too late).
@@ -553,9 +653,7 @@ impl Codex {
             "thread/tokenUsage/updated" => sess.usage = rpc::context_usage(params),
             "serverRequest/resolved" => {
                 // Answered by someone else, or withdrawn (an interrupt).
-                let key = params
-                    .get("requestId")
-                    .map(|r| format!("a{}", rpc::id_key(r)));
+                let key = params.get("requestId").map(|r| format!("a{}", rpc::id_key(r)));
                 if let Some(key) = key
                     && sess.approvals.remove(&key).is_some()
                 {
@@ -567,12 +665,53 @@ impl Codex {
         rpc::events(method, params)
     }
 
+    // ---- On or off -----------------------------------------------------------------
+
+    /// Tell the host what we offer now, and remember it for Settings.
+    fn report(&mut self, status: Status, models: Vec<agent::Model>) {
+        let note = match &status {
+            Status::Off => "Off: turn it on in Settings › Providers › Codex.".to_owned(),
+            Status::Looking => "Looking for Codex…".to_owned(),
+            Status::Ready(_) => String::new(),
+            Status::Unavailable(why) => why.clone(),
+        };
+        provide(matches!(status, Status::Ready(_)), &note, models);
+        self.status = status;
+    }
+
+    fn set_enabled(&mut self, on: bool) {
+        if on == self.enabled {
+            return;
+        }
+        self.enabled = on;
+        host::kv_set(ENABLED_KEY, on.then_some("on"));
+        if on {
+            self.look();
+        } else {
+            self.stop_probe();
+            self.report(Status::Off, Vec::new());
+        }
+    }
+
     // ---- The model probe ----------------------------------------------------------
+
+    /// Look for Codex and its models (again).
+    fn look(&mut self) {
+        self.stop_probe();
+        self.report(Status::Looking, Vec::new());
+        self.probe();
+    }
+
+    fn stop_probe(&mut self) {
+        self.probe = None;
+        process::kill(PROBE);
+        process::forget(PROBE);
+    }
 
     fn probe(&mut self) {
         let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(PROBE);
         if let Err(err) = start {
-            provide(false, &format!("Couldn't run Codex: {err}"), Vec::new());
+            self.report(Status::Unavailable(format!("Couldn't run Codex: {err}")), Vec::new());
             return;
         }
         self.probe = Some((Lines::from_offset(PROBE, 0), Vec::new()));
@@ -607,17 +746,17 @@ impl Codex {
                 continue;
             }
             match message.get("result") {
-                Some(result) => provide(true, "", rpc::models(result)),
+                Some(result) => {
+                    let models = rpc::models(result);
+                    self.report(Status::Ready(models.len()), models);
+                }
                 None => {
                     let error = message
                         .get("error")
                         .and_then(|e| str_field(e, "message"))
                         .unwrap_or_default();
-                    provide(
-                        false,
-                        &format!("Codex couldn't list its models: {error}"),
-                        Vec::new(),
-                    );
+                    let why = format!("Codex couldn't list its models: {error}");
+                    self.report(Status::Unavailable(why), Vec::new());
                 }
             }
             self.probe = None;
@@ -629,12 +768,12 @@ impl Codex {
     fn probe_exited(&mut self) {
         if let Some((_, said)) = self.probe.take() {
             let said = said.last().cloned().unwrap_or_default();
-            let note = if said.contains("No such file") {
-                "Codex isn't installed: get it from https://developers.openai.com/codex".to_owned()
+            let why = if said.contains("No such file") {
+                format!("Codex isn't installed: get it from {INSTALL_URL}")
             } else {
                 format!("Codex didn't start: {said}")
             };
-            provide(false, &note, Vec::new());
+            self.report(Status::Unavailable(why), Vec::new());
         }
         process::forget(PROBE);
     }
@@ -646,15 +785,28 @@ impl Plugin for Codex {
             .description("Runs threads on OpenAI's Codex")
             .capability("agent-provider")
             .capability("process")
+            // Its section is a tab in Settings › Providers (see `init`).
+            .settings(SETTINGS, "Codex", "terminal")
+            .setting(
+                "enabled",
+                "Use Codex",
+                "codex openai gpt provider enable disable turn on off models",
+            )
+            .setting("models", "Models in the picker", "codex gpt hide show model list picker")
+            .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        provide(false, "Looking for Codex…", Vec::new());
-        process::kill(PROBE);
-        process::forget(PROBE);
-        self.probe();
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", "terminal", 1)]);
+        self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
+        if self.enabled {
+            self.look();
+        } else {
+            self.stop_probe();
+            self.report(Status::Off, Vec::new());
+        }
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
             if info.id == PROBE {
@@ -668,18 +820,29 @@ impl Plugin for Codex {
             }
             self.read(&info.id);
             if !info.running {
-                emit(
-                    &info.id,
-                    &[Event::Exited {
-                        code: info.exit_code,
-                    }],
-                );
+                emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
-        div()
+    fn render(&mut self, view: &ViewInfo) -> El {
+        match view.surface.as_str() {
+            SETTINGS => self.settings(highlighted_setting(view).as_deref()),
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+        match event {
+            UiEvent::Command(c) if c == TOGGLE => self.set_enabled(!self.enabled),
+            UiEvent::Action(a) => match a.as_str() {
+                "enabled:on" => self.set_enabled(true),
+                "enabled:off" => self.set_enabled(false),
+                "look-again" => self.look(),
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
@@ -710,9 +873,10 @@ impl Plugin for Codex {
             Some(Err(err)) => return Err(err),
             // `hal call codex refresh`: look for Codex and its models again.
             None if method == "refresh" => {
-                process::kill(PROBE);
-                process::forget(PROBE);
-                self.probe();
+                if !self.enabled {
+                    return Err("Codex is off: turn it on in Settings › Providers › Codex.".into());
+                }
+                self.look();
             }
             None => return Err(format!("There's no method `{method}`.")),
         }
@@ -720,4 +884,147 @@ impl Plugin for Codex {
     }
 }
 
+// ---- Settings › Providers › Codex ---------------------------------------------------
+
+impl Codex {
+    fn settings(&self, hl: Option<&str>) -> El {
+        div()
+            .size_full()
+            .scroll_y()
+            .p(18.)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading("Use Codex", hl == Some("enabled")))
+            .child(note(
+                "Run threads on OpenAI's Codex CLI: its models join the model picker, and a new \
+                 thread runs on Codex when you pick one. While it's off, the app doesn't run \
+                 Codex at all. Threads already on Codex keep working either way.",
+            ))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(
+                        choice(!self.enabled, action("enabled", "off"))
+                            .flex_1()
+                            .child(text("Off").text_sm()),
+                    )
+                    .child(
+                        choice(self.enabled, action("enabled", "on"))
+                            .flex_1()
+                            .child(text("On").text_sm()),
+                    ),
+            )
+            .when(self.enabled, |d| d.child(div().h(6.)).child(self.status_row()))
+            // Which models the picker lists: the composer's panel, which
+            // keeps that choice for every provider.
+            .when(matches!(self.status, Status::Ready(n) if n > 0), |d| {
+                let props = props(&[("provider", ID), ("setting", hl.unwrap_or_default())]);
+                let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
+                d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
+            })
+    }
+
+    /// What the probe found, with a button to look again.
+    fn status_row(&self) -> El {
+        let (glyph, color, said) = match &self.status {
+            Status::Off => return div(),
+            Status::Looking => ("refresh", "text-muted", "Looking for Codex…".to_owned()),
+            Status::Ready(1) => ("check", "success", "Ready: 1 model".to_owned()),
+            Status::Ready(n) => ("check", "success", format!("Ready: {n} models")),
+            Status::Unavailable(why) => ("alert", "danger", why.clone()),
+        };
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(icon(glyph).size(14.).text_color(color))
+            .child(text(said).flex_1().min_w_0().text_sm())
+            .when(self.status != Status::Looking, |d| {
+                d.child(button("Look again").on_click("look-again"))
+            })
+    }
+}
+
+/// One of a row of options, ticked when `on` (as Settings draws its own).
+fn choice(on: bool, act: String) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .border_1()
+        .border_color(if on { "accent" } else { "border" })
+        .when(on, |d| d.bg("accent-soft"))
+        .hover(|s| s.bg("surface-hover"))
+        .on_click(act)
+        .child(icon("check").size(14.).text_color("accent").when(!on, |d| d.opacity(0.)))
+}
+
+fn note(body: &str) -> El {
+    text(body).text_xs().text_color("text-muted")
+}
+
 export_plugin!(Codex);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sess(thread: Option<&str>, turn: Option<&str>, queued: usize) -> Sess {
+        Sess {
+            thread: thread.map(str::to_owned),
+            turn: turn.map(str::to_owned),
+            queued: vec![Value::Array(Vec::new()); queued],
+            ..Sess::default()
+        }
+    }
+
+    #[test]
+    fn stop_interrupts_a_running_turn() {
+        assert_eq!(sess(Some("t"), Some("u"), 0).stop_plan(), StopPlan::Interrupt);
+    }
+
+    #[test]
+    fn stop_waits_for_a_starting_turn() {
+        assert_eq!(sess(Some("t"), Some(""), 0).stop_plan(), StopPlan::WhenStarted);
+        assert_eq!(sess(Some("t"), Some(""), 2).stop_plan(), StopPlan::WhenStarted);
+    }
+
+    #[test]
+    fn stop_drops_input_waiting_for_the_thread() {
+        assert_eq!(sess(None, None, 1).stop_plan(), StopPlan::DropQueued);
+        assert_eq!(sess(Some("t"), None, 0).stop_plan(), StopPlan::Nothing);
+    }
+
+    #[test]
+    fn stop_without_a_thread_ends_the_turn() {
+        // The thread failed to start: Stop still ends what the host runs.
+        assert_eq!(sess(None, None, 0).stop_plan(), StopPlan::DropQueued);
+    }
+
+    #[test]
+    fn a_turn_that_cant_run_ends() {
+        let events = failed_turn("send", "no thread".into());
+        assert!(matches!(&events[0], Event::CommandFailed { command, .. } if command == "send"));
+        assert!(matches!(&events[1], Event::Result(r) if r.is_error));
+    }
+
+    #[test]
+    fn a_thread_request_in_flight_counts_as_starting() {
+        let mut s = sess(None, None, 0);
+        assert!(!s.starting_thread());
+        s.pending.insert("2".into(), "thread".into());
+        assert!(s.starting_thread());
+    }
+
+    #[test]
+    fn sessions_saved_before_the_interrupt_flag_load() {
+        let old = Value::parse(r#"{"offset":3,"thread":"t","queued":[]}"#).unwrap();
+        let sess = <Sess as json::Persist>::from_json(&old).unwrap();
+        assert!(!sess.interrupt);
+        assert_eq!(sess.thread.as_deref(), Some("t"));
+    }
+}

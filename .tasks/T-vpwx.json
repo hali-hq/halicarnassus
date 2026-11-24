@@ -1,0 +1,13 @@
+{
+  "comments": [],
+  "created": 1795488640,
+  "description": "`hal call conversation reveal <thread> <item>` answers \"Scrolled to item N\" but the transcript doesn't move (tested on main's build, 2026-11-23, on a 470-item thread with the transcript following its end; item ids 5 and 156). The request goes through `scroll_to_child` -> `ScrollRequests` -> `reveal_row` in `src/plugins/view.rs`. Suspect the list's tail-following snaps it back to the end, or the request is taken before the rows have heights. Found while testing scroll positions across restarts.",
+  "id": "T-vpwx",
+  "labels": [
+    "host"
+  ],
+  "priority": 0,
+  "status": "todo",
+  "title": "Conversation reveal doesn't scroll the transcript",
+  "updated": 1795488640
+}
