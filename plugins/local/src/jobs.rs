@@ -55,11 +55,15 @@ pub fn projects() -> Vec<(String, String)> {
 /// or `/`, even registered as projects (everything would count).
 pub fn known_folders() -> Vec<String> {
     let home = host::home_dir();
-    projects()
-        .into_iter()
-        .map(|(_, path)| path)
-        .filter(|p| p.trim_end_matches('/') != home.trim_end_matches('/') && p != "/")
-        .collect()
+    projects().into_iter().map(|(_, path)| path).filter(|p| !holds_home(p, &home)).collect()
+}
+
+/// Whether `folder` is `/`, the home folder, or a folder the home folder is
+/// in (`/Users`): counting it as inside would let reads go anywhere there.
+fn holds_home(folder: &str, home: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    let home = home.trim_end_matches('/');
+    folder.is_empty() || folder == home || home.starts_with(&format!("{folder}/"))
 }
 
 /// The project folder `dir` is in, by name.
@@ -266,7 +270,7 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
         Job::Read { path, .. } => {
             let script = "r=$(/bin/realpath -- \"$1\") || exit 1; shift; \
                           if [ -d \"$r\" ]; then echo DIR; else echo FILE; fi; echo \"$r\"; \
-                          for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null || echo; done; \
+                          echo $#; for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null || echo; done; \
                           echo --; \
                           if [ -d \"$r\" ]; then ls -1Ap -- \"$r\"; else head -c 524288 -- \"$r\"; fi";
             let mut command = vec!["/bin/sh".to_owned(), "-c".into(), script.into(), "sh".into()];
@@ -294,7 +298,7 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             let skip: Vec<String> =
                 SKIP_DIRS.iter().map(|d| format!("--exclude-dir={d}")).collect();
             let script = format!(
-                "r=$(/bin/realpath -- \"$1\") || exit 3; q=$2; shift 2; echo \"$r\"; \
+                "r=$(/bin/realpath -- \"$1\") || exit 3; q=$2; shift 2; echo \"$r\"; echo $#; \
                  for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null || echo; done; echo --; \
                  exec /usr/bin/grep -rnIisH --null -F -m 5 {} -e \"$q\" -- \"$r\"",
                 skip.join(" ")
@@ -323,10 +327,12 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
 /// The folders reads count as inside: the thread's and the projects'.
 /// The folders a read or search resolves after its path, in this order:
 /// the home folder, the thread's folder, the projects (see [`Found`]).
+/// A folder whose name holds a newline goes as "" (it doesn't resolve, so
+/// its line stays empty): its realpath would print two lines.
 fn roots(sess: &Sess) -> Vec<String> {
     let mut roots = vec![host::home_dir(), sess.cwd.clone()];
     roots.extend(known_folders());
-    roots
+    roots.into_iter().map(|r| if r.contains('\n') { String::new() } else { r }).collect()
 }
 
 /// The folders a read or search resolved, from its header: the thread's
@@ -346,11 +352,20 @@ impl<'a> Found<'a> {
         let roots = lines
             .iter()
             .skip(1)
-            .filter(|r| !r.is_empty() && **r != "/" && **r != home)
+            .filter(|r| !r.is_empty() && !holds_home(r, home))
             .map(|r| (*r).to_owned())
             .collect();
         Found { cwd, roots }
     }
+}
+
+/// The folders' lines of a header: after `fixed` lines comes their count,
+/// then them. `None` unless there are exactly that many (a name with a
+/// newline in it would shift them).
+fn folders<'a>(head: &[&'a str], fixed: usize) -> Option<Found<'a>> {
+    let count: usize = head.get(fixed)?.parse().ok()?;
+    let lines = head.get(fixed + 1..)?;
+    (lines.len() == count).then(|| Found::new(lines))
 }
 
 /// What a read or search printed before its `--` line (one entry a line),
@@ -430,11 +445,13 @@ fn search_result(
     let (resolved, real_cwd, output) = match (code, header(output)) {
         (Some(0..=2) | None, Some((head, rest))) => {
             let resolved = head.first().copied().unwrap_or_default();
-            let found = Found::new(head.get(1..).unwrap_or_default());
-            if resolved != dir
-                && let Some(why) = check(resolved, &found)
-            {
-                return (format!("{dir} leads to {resolved}: {why}"), true);
+            let Some(found) = folders(&head, 1) else {
+                return (format!("Couldn't tell where {dir} leads, so nothing is shown."), true);
+            };
+            // Always: the real folder's rules may say more than the folder
+            // as written did before the search.
+            if let Some(why) = check(resolved, &found) {
+                return (leads(dir, resolved, &why), true);
             }
             (resolved, found.cwd, rest)
         }
@@ -483,6 +500,16 @@ fn search_result(
     }
 }
 
+/// Why a read or search of `asked` (which resolved to `resolved`) shows
+/// nothing.
+fn leads(asked: &str, resolved: &str, why: &str) -> String {
+    if asked == resolved {
+        format!("{asked}: {why}")
+    } else {
+        format!("{asked} leads to {resolved}: {why}")
+    }
+}
+
 /// What reading `path` came to: a folder's entries (`DIR`, then the
 /// resolved path, first), or a file's lines from `offset` (`FILE`, then the
 /// resolved path), numbered; why not, if the process failed or was stopped
@@ -505,11 +532,15 @@ fn read_result(
         None => (None, None, ""),
     };
     if let Some((head, _)) = &header
-        && let Some(resolved) = resolved.filter(|r| *r != path)
+        && let Some(resolved) = resolved
     {
-        let found = Found::new(head.get(2..).unwrap_or_default());
+        let Some(found) = folders(head, 2) else {
+            return (format!("Couldn't tell where {path} leads, so nothing is shown."), true);
+        };
+        // Always, as for searches: the path may be the real one of a folder
+        // that's a link, whose rules weren't known before the read.
         if let Some(why) = check(resolved, &found) {
-            return (format!("{path} leads to {resolved}: {why}"), true);
+            return (leads(path, resolved, &why), true);
         }
     }
     match (kind, resolved.map(|_| rest)) {
@@ -654,22 +685,28 @@ mod tests {
         let none = |_: &str, _: Option<&str>| false;
         let search = |out: &str, code| search_result("/p", out, code, &[], &none, &fine);
         assert_eq!(
-            search("/p\n/h\n/p\n--\n/p/src/a.rs\x003:x\n", Some(0)),
+            search("/p\n2\n/h\n/p\n--\n/p/src/a.rs\x003:x\n", Some(0)),
             ("src/a.rs:3:x".into(), false)
         );
-        assert_eq!(search("/p\n--\n", Some(1)), ("No matches.".into(), false));
-        assert_eq!(search("/p\n--\n/p/a\x001:x\n", Some(2)), ("a:1:x".into(), false));
-        assert_eq!(search("/p\n--\n", Some(2)).0, "No matches (some files couldn't be read).");
-        assert!(search("/p\n--\n", None).1);
-        assert!(search("/p\n--\n/p/a\x001:x\n", None).0.ends_with("Search a narrower folder.)"));
+        assert_eq!(search("/p\n0\n--\n", Some(1)), ("No matches.".into(), false));
+        assert_eq!(search("/p\n0\n--\n/p/a\x001:x\n", Some(2)), ("a:1:x".into(), false));
+        assert_eq!(search("/p\n0\n--\n", Some(2)).0, "No matches (some files couldn't be read).");
+        assert!(search("/p\n0\n--\n", None).1);
+        assert!(search("/p\n0\n--\n/p/a\x001:x\n", None).0.ends_with("Search a narrower folder.)"));
         // A file searched on its own keeps its full name.
-        let one =
-            search_result("/p/a.rs", "/p/a.rs\n--\n/p/a.rs\x002:x\n", Some(0), &[], &none, &fine);
+        let one = search_result(
+            "/p/a.rs",
+            "/p/a.rs\n0\n--\n/p/a.rs\x002:x\n",
+            Some(0),
+            &[],
+            &none,
+            &fine,
+        );
         assert_eq!(one.0, "/p/a.rs:2:x");
         assert!(search("realpath: /p: No such file\n", Some(3)).1);
         let files = ["src/x.rs".to_owned()];
         assert_eq!(
-            search_result("/p", "/p\n--\n", Some(1), &files, &none, &fine).0,
+            search_result("/p", "/p\n0\n--\n", Some(1), &files, &none, &fine).0,
             "Files named like it: src/x.rs"
         );
     }
@@ -684,7 +721,7 @@ mod tests {
         let read = read_result(
             "/p/notes/id",
             0,
-            "FILE\n/Users/me/.ssh/id\n/h\n/p\n--\nSECRET",
+            "FILE\n/Users/me/.ssh/id\n2\n/h\n/p\n--\nSECRET",
             Some(0),
             &check,
         );
@@ -692,12 +729,12 @@ mod tests {
         assert!(!read.0.contains("SECRET"));
         assert!(read.0.starts_with("/p/notes/id leads to /Users/me/.ssh/id"), "{}", read.0);
         // Where it leads is fine: read as usual.
-        let ok = read_result("/p/a", 0, "FILE\n/p/b\n/h\n/p\n--\nhello", Some(0), &check);
+        let ok = read_result("/p/a", 0, "FILE\n/p/b\n2\n/h\n/p\n--\nhello", Some(0), &check);
         assert_eq!(ok, ("   1  hello".into(), false));
         let none = |_: &str, _: Option<&str>| false;
         let search = search_result(
             "/p/notes",
-            "/Users/me/.ssh\n/h\n/p\n--\n/Users/me/.ssh/id\x001:SECRET\n",
+            "/Users/me/.ssh\n2\n/h\n/p\n--\n/Users/me/.ssh/id\x001:SECRET\n",
             Some(0),
             &[],
             &none,
@@ -715,8 +752,7 @@ mod tests {
         };
         // Home, the thread's folder (a link), a project that didn't resolve,
         // a project that's a link to home, and one to `/`.
-        let out =
-            "FILE\n/Volumes/Dev/code/a\n/Users/me\n/Volumes/Dev/code\n\n/Users/me\n/\n/q\n--\nhi";
+        let out = "FILE\n/Volumes/Dev/code/a\n7\n/Users/me\n/Volumes/Dev/code\n\n/Users/me\n/\n/Users\n/q\n--\nhi";
         let read = read_result("/Users/me/code/a", 0, out, Some(0), &check);
         assert_eq!(read, ("   1  hi".into(), false));
         let (cwd, roots) = seen.borrow().clone().unwrap();
@@ -731,16 +767,43 @@ mod tests {
             real.borrow_mut().push(cwd.map(str::to_owned));
             cwd.is_some_and(|c| path == format!("{c}/.env"))
         };
-        let out = "/Volumes/Dev/code\n/Users/me\n/Volumes/Dev/code\n--\n/Volumes/Dev/code/.env\x001:KEY=1\n";
+        let out = "/Volumes/Dev/code\n2\n/Users/me\n/Volumes/Dev/code\n--\n/Volumes/Dev/code/.env\x001:KEY=1\n";
         let (text, _) = search_result("/Users/me/code", out, Some(0), &[], &hidden, &fine);
         assert!(!text.contains("KEY"), "{text}");
         assert_eq!(real.borrow()[0].as_deref(), Some("/Volumes/Dev/code"));
     }
 
     #[test]
+    fn a_header_with_a_folder_too_many_shows_nothing() {
+        // A project folder named "a\n/x" would print two lines.
+        let out = "FILE\n/p/a\n2\n/h\n/p\n/x\n--\nSECRET";
+        let read = read_result("/p/a", 0, out, Some(0), &fine);
+        assert!(read.1 && !read.0.contains("SECRET"), "{read:?}");
+        let none = |_: &str, _: Option<&str>| false;
+        let search = search_result(
+            "/p",
+            "/p\n1\n/h\n/x\n--\n/p/a\x001:SECRET\n",
+            Some(0),
+            &[],
+            &none,
+            &fine,
+        );
+        assert!(search.1 && !search.0.contains("SECRET"));
+    }
+
+    #[test]
+    fn folders_holding_home_dont_count() {
+        assert!(holds_home("/Users", "/Users/me"));
+        assert!(holds_home("/", "/Users/me"));
+        assert!(holds_home("/Users/me/", "/Users/me"));
+        assert!(!holds_home("/Users/me/code", "/Users/me"));
+        assert!(!holds_home("/Users/meg", "/Users/me"));
+    }
+
+    #[test]
     fn searches_leave_out_what_the_rules_hide() {
         let hidden = |path: &str, _: Option<&str>| path.starts_with("/p/secret");
-        let out = "/p\n/h\n/p\n--\n/p/secret/k:x\x001:x\n/p/src/a\x002:x\n";
+        let out = "/p\n2\n/h\n/p\n--\n/p/secret/k:x\x001:x\n/p/src/a\x002:x\n";
         let files = ["secret/k:x".to_owned(), "src/a".to_owned()];
         let (text, _) = search_result("/p", out, Some(0), &files, &hidden, &fine);
         assert_eq!(
@@ -753,15 +816,15 @@ mod tests {
     fn reads_come_back_as_files_or_folders() {
         let read = |out: &str, code| read_result("/p/a", 0, out, code, &fine);
         assert_eq!(
-            read("DIR\n/p/a\n/h\n/p\n--\nsrc/\nREADME.md\n", Some(0)),
+            read("DIR\n/p/a\n2\n/h\n/p\n--\nsrc/\nREADME.md\n", Some(0)),
             ("src/\nREADME.md".into(), false)
         );
-        assert_eq!(read("DIR\n/p/a\n--\n", Some(0)), ("(empty folder)".into(), false));
-        assert_eq!(read("FILE\n/p/a\n--\nhello\n", Some(0)), ("   1  hello".into(), false));
-        assert_eq!(read("FILE\n/p/a\n--\n", Some(0)), ("(an empty file)".into(), false));
-        assert_eq!(read("FILE\n/p/a\n--\nab\0c", Some(0)).0, "/p/a is a binary file.");
+        assert_eq!(read("DIR\n/p/a\n0\n--\n", Some(0)), ("(empty folder)".into(), false));
+        assert_eq!(read("FILE\n/p/a\n0\n--\nhello\n", Some(0)), ("   1  hello".into(), false));
+        assert_eq!(read("FILE\n/p/a\n0\n--\n", Some(0)), ("(an empty file)".into(), false));
+        assert_eq!(read("FILE\n/p/a\n0\n--\nab\0c", Some(0)).0, "/p/a is a binary file.");
         let missing = read("realpath: /p/a: No such file or directory\n", Some(1));
         assert!(missing.1 && missing.0.contains("No such file"), "{missing:?}");
-        assert!(read("FILE\n/p/a\n--\n", None).0.contains("took too long"));
+        assert!(read("FILE\n/p/a\n0\n--\n", None).0.contains("took too long"));
     }
 }

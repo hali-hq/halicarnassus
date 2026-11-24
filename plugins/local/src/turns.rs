@@ -179,6 +179,9 @@ pub struct Sess {
     pub instructions: Option<String>,
     /// The plugin that started the thread, if one did.
     pub parent_plugin: Option<String>,
+    /// The thread's folder as it really is, when it's a link: learned from
+    /// a read or search, so path rules are read from it too before the next.
+    pub real_cwd: Option<String>,
     /// The thread's permission rules (its own and those it inherits): see
     /// [`rules`].
     pub rules: agent::Rules,
@@ -199,6 +202,7 @@ persist!(Sess {
     env,
     instructions,
     parent_plugin,
+    real_cwd,
     rules,
     allowed,
     turn,
@@ -580,7 +584,8 @@ impl Sess {
     /// What the rules for `tools` and the folders say about `path`: also
     /// asked again of where a link led, once read.
     pub fn path_verdict(&self, env: &dyn Env, tools: &[&str], path: &str) -> Option<Verdict> {
-        self.path_verdict_in(env, tools, path, None, &[])
+        let real: Vec<String> = self.real_cwd.iter().cloned().collect();
+        self.path_verdict_in(env, tools, path, self.real_cwd.as_deref(), &real)
     }
 
     /// The thread's folder as written, and as resolved (`real`) when that
@@ -1445,6 +1450,39 @@ data: [DONE]
             false,
         );
         assert!(why.is_some_and(|w| w.contains("Read(./.env)")));
+    }
+
+    #[test]
+    fn reading_a_linked_folders_real_path_keeps_its_rules() {
+        let env = Fake::default();
+        let s = Sess {
+            cwd: "/Users/me/code".into(),
+            mode: Some(PermissionMode::FullAccess),
+            rules: agent::Rules {
+                deny: vec!["Read(./.env)".into()],
+                ask: vec!["Read(./secrets/**)".into()],
+                ..Default::default()
+            },
+            ..sess()
+        };
+        let real = found(Some("/Volumes/Dev/code"), &["/Volumes/Dev/code".to_owned()]);
+        let check = |path: &str| s.link_check(&env, &["Read"], path, path, &real, false);
+        // Read by its real path: not a link, but the real folder's rules hold.
+        assert!(check("/Volumes/Dev/code/.env").is_some_and(|w| w.contains("Read(./.env)")));
+        assert!(check("/Volumes/Dev/code/secrets/k").is_some_and(|w| w.contains("itself")));
+        assert_eq!(check("/Volumes/Dev/code/src/a"), None);
+        // Once the real folder is known, before the read too.
+        let known = Sess { real_cwd: Some("/Volumes/Dev/code".into()), ..s.clone() };
+        assert!(matches!(
+            known.path_verdict(&env, &["Read"], "/Volumes/Dev/code/.env"),
+            Some(Verdict::Deny(_))
+        ));
+        let asking = Sess { mode: Some(PermissionMode::Ask), ..known };
+        assert!(matches!(
+            asking.path_verdict(&env, &["Read"], "/Volumes/Dev/code/secrets/k"),
+            Some(Verdict::Ask(_))
+        ));
+        assert_eq!(asking.path_verdict(&env, &["Read"], "/Volumes/Dev/code/src/a"), None);
     }
 
     #[test]

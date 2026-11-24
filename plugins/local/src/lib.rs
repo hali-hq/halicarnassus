@@ -329,10 +329,16 @@ impl Local {
                 Some(Job::Search { dir, .. }) => dir.clone(),
                 _ => String::new(),
             };
+            // The thread's real folder, as the read or search found it.
+            let real_cwd = std::cell::RefCell::new(None);
             let check = |resolved: &str, found: &jobs::Found<'_>| {
+                *real_cwd.borrow_mut() = found.cwd.map(str::to_owned);
                 sess.link_check(env, tools, &requested, resolved, found, approved)
             };
             let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden, &check);
+            if let Some(real) = real_cwd.into_inner() {
+                sess.real_cwd = Some(real);
+            }
             sess.process_done(env, &id, process, content, is_error);
             true
         });
