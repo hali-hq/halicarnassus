@@ -271,6 +271,11 @@ pub async fn capture_with_pages(
     max_width: u32,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
+    save_png(render_with_pages(window, cx).await?, path, max_width)
+}
+
+/// Draw a fresh frame of `window` with the web pages on screen painted in.
+pub async fn render_with_pages(window: gpui::AnyWindowHandle, cx: &mut AsyncApp) -> Result<image::RgbaImage, String> {
     #[allow(unused_mut, reason = "only macOS paints pages in")]
     let mut image = render_window(window, cx)?;
     #[cfg(target_os = "macos")]
@@ -283,7 +288,7 @@ pub async fn capture_with_pages(
             }
         }
     }
-    save_png(image, path, max_width)
+    Ok(image)
 }
 
 /// Draw a fresh frame of `window` and return it. Main thread only.
