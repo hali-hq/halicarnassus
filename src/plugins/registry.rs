@@ -13,7 +13,9 @@ use super::{
     RunPluginCommand, build_info,
     config::{self, UiConfig},
     host_api::{from_wit_attachment, from_wit_mode},
-    inputs, manager,
+    inputs,
+    interests::{self, Change, Topics},
+    manager,
     runtime::{Effect, HostState, Instance, t, wit},
 };
 use crate::app_state;
@@ -334,13 +336,12 @@ fn action_has_prefix(action: &str, prefix: &str) -> bool {
     action.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
+/// Anything plugins draw may have changed: every plugin view renders again.
+/// When it's known what changed, [`interests::bump`] with that instead, so
+/// only the plugins it concerns render.
 #[track_caller]
 pub fn bump_epoch(cx: &mut App) {
-    let next = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0) + 1;
-    if trace_epoch() {
-        eprintln!("[epoch] {next} from {}", std::panic::Location::caller());
-    }
-    cx.set_global(RenderEpoch(next));
+    interests::bump(Change::everything(), cx);
 }
 
 /// `HAL_TRACE_EPOCH=1`: log every render epoch with where it came from, and
@@ -1185,7 +1186,7 @@ pub fn call_method(
         ));
     }
     let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller))?;
-    bump_epoch(cx);
+    interests::bump(Change::plugin(id), cx);
     result
 }
 
@@ -1197,22 +1198,38 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
-    bump_epoch(cx);
+    // What it changed elsewhere comes with its effects.
+    interests::bump(Change::plugin(plugin_id), cx);
 }
 
+/// Tell the plugins that care (see `interests`) about a host event.
 pub fn broadcast(event: t::HostEvent, cx: &mut App) {
     if trace_epoch() {
         eprintln!("[epoch] host event: {event:?}");
     }
+    let change = interests::event_change(&event);
     let ids: Vec<String> = {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
-        registry.active_entries(config).filter_map(|e| e.id().map(str::to_owned)).collect()
+        registry
+            .active_entries(config)
+            .filter_map(PluginEntry::id)
+            .filter(|id| interests::hears(id, &change, cx))
+            .map(str::to_owned)
+            .collect()
     };
     for id in ids {
         let _ = call(&id, cx, |p, s| p.call_on_host_event(s, &event));
     }
-    bump_epoch(cx);
+    // Those that heard it are among those it concerns.
+    interests::bump(change, cx);
+}
+
+/// Tell `plugin` alone about a host event that's only its business (its
+/// processes, the paths it watches). Doesn't move the render epoch: bump
+/// once after a batch, with [`Change::plugin`] for each that heard one.
+pub fn deliver(plugin: &str, event: &t::HostEvent, cx: &mut App) -> Result<(), String> {
+    call(plugin, cx, |p, s| p.call_on_host_event(s, event))
 }
 
 /// Run "<plugin-id>/<command>".
@@ -1472,56 +1489,110 @@ fn claude_config_changed(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Whether plugin views must render again after `effect`. Not for the ones
-/// that change nothing a plugin's render reads, or whose handlers re-render
-/// for a change themselves (publishing the same catalog changes nothing).
-/// Plugins request some of these from `render`: a new epoch for them would
-/// render every plugin view again, for nothing.
-fn rerenders(effect: &Effect) -> bool {
-    !matches!(
-        effect,
+/// Whose views must render again after an effect is applied.
+enum Reach {
+    /// No one's: it changes nothing a plugin's render reads, or its handler
+    /// re-renders for a change itself.
+    Nothing,
+    /// The plugin that asked: it changes what only it reads, or its handler
+    /// tells the others itself (a broadcast).
+    Own,
+    /// The plugins that care about these.
+    Topics(Topics),
+    /// Everyone's.
+    Everything,
+}
+
+/// Whose views must render again after `effect`. Plugins request some
+/// effects from `render`: a new epoch for those would render the views again,
+/// for nothing.
+fn reach(effect: &Effect) -> Reach {
+    match effect {
         Effect::PublishCatalog(_)
-            | Effect::SetOffscreen(_)
-            | Effect::WebviewShow(..)
-            | Effect::WebviewFocus(_)
-            | Effect::ScrollToChild(..)
-            | Effect::ScrollToNode(_)
-            | Effect::FileViewScroll(..)
-            | Effect::FileViewReveal(..)
-            | Effect::FileViewKeys(_)
-            | Effect::SetViewKeys(_)
-            | Effect::Copy(_)
-            | Effect::OpenUrl(_)
-            | Effect::SetTimer(..)
-            | Effect::Screenshot(..)
-            | Effect::Watch(..)
-            // The menu bar isn't in the window; `host-changes` draws views
-            // again itself when the answer is new.
-            | Effect::SetMenus(_)
-            | Effect::RefreshHostChanges
-            // The updater draws views again itself when its state changes.
-            | Effect::Update(_)
-            // Files asks for its project on every render: nothing when it's
-            // indexed already, and an index finishing redraws by itself. As
-            // a new epoch it rendered Files again, which asked again, ~30
-            // times a second for as long as a Files pane was open.
-            | Effect::EnsureProject(_)
-            // Read when a drag starts, never drawn: a layout sets its cards
-            // as panes resize, every frame of a window resize.
-            | Effect::DragCards(_)
-            | Effect::WatchDrags(_)
-            // The approval card is the root's (it observes the requests); a
-            // plugin without the capability asks again each time it renders.
-            | Effect::RequestCapability(..)
-    )
+        | Effect::SetOffscreen(_)
+        | Effect::WebviewShow(..)
+        | Effect::WebviewFocus(_)
+        | Effect::ScrollToChild(..)
+        | Effect::ScrollToNode(_)
+        | Effect::FileViewScroll(..)
+        | Effect::FileViewReveal(..)
+        | Effect::FileViewKeys(_)
+        | Effect::SetViewKeys(_)
+        | Effect::Copy(_)
+        | Effect::OpenUrl(_)
+        | Effect::SetTimer(..)
+        | Effect::Screenshot(..)
+        | Effect::Watch(..)
+        // The menu bar isn't in the window; `host-changes` draws views
+        // again itself when the answer is new.
+        | Effect::SetMenus(_)
+        | Effect::RefreshHostChanges
+        // The updater draws views again itself when its state changes.
+        | Effect::Update(_)
+        // Files asks for its project on every render: nothing when it's
+        // indexed already, and an index finishing renders plugins again by
+        // itself. As
+        // a new epoch it rendered Files again, which asked again, ~30
+        // times a second for as long as a Files pane was open.
+        | Effect::EnsureProject(_)
+        // Read when a drag starts, never drawn: a layout sets its cards
+        // as panes resize, every frame of a window resize.
+        | Effect::DragCards(_)
+        | Effect::WatchDrags(_)
+        // The approval card is the root's (it observes the requests); a
+        // plugin without the capability asks again each time it renders.
+        | Effect::RequestCapability(..)
+        // Declared from `render` as often as not; what it changes is whom
+        // the next changes concern.
+        | Effect::Subscribe(_)
+        // Its handler tells those who show it.
+        | Effect::LogToDiskChanged => Reach::Nothing,
+        Effect::RequestRender
+        | Effect::SetInputText(..)
+        | Effect::ReplaceInputRange(..)
+        | Effect::SetInputChips(..)
+        | Effect::FocusInput(_)
+        | Effect::SelectInput(_)
+        | Effect::ListDrops(_)
+        | Effect::DividerClicks(_)
+        | Effect::Sliders(_)
+        | Effect::BackdropBlur(..)
+        | Effect::FileViewLanguage(..)
+        | Effect::FileViewWrap(..)
+        | Effect::CaptureKeys(_)
+        | Effect::PickFiles(..)
+        | Effect::PickFolder(..)
+        | Effect::ImportAttachments(..)
+        | Effect::WatchModifiers(..)
+        // The plugin called renders once it's done (`call_method`).
+        | Effect::CallPlugin(..)
+        // These broadcast what they change.
+        | Effect::Notify(..)
+        | Effect::WithdrawNotification(_)
+        | Effect::DismissNotification(_)
+        | Effect::SetMentionables(_)
+        // `recent::visit` tells those who care.
+        | Effect::Visit(_) => Reach::Own,
+        Effect::Changed(topics) => Reach::Topics(*topics),
+        _ => Reach::Everything,
+    }
 }
 
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
-    let rerender = effects.iter().any(rerenders);
-    if rerender && trace_epoch() {
+    let mut change = Change::default();
+    for effect in &effects {
+        match reach(effect) {
+            Reach::Nothing => continue,
+            Reach::Own => {}
+            Reach::Topics(topics) => change.topics = change.topics.union(topics),
+            Reach::Everything => change.topics = Topics::ALL,
+        }
+        change.plugin = Some(plugin_id.to_owned());
+    }
+    if change.plugin.is_some() && trace_epoch() {
         let kinds: Vec<String> = effects
             .iter()
-            .filter(|e| rerenders(e))
+            .filter(|e| !matches!(reach(e), Reach::Nothing))
             .map(|e| format!("{e:?}").chars().take(60).collect())
             .collect();
         eprintln!("[epoch] effects from {plugin_id}: {kinds:?}");
@@ -1967,6 +2038,10 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 }
             }
             Effect::Visit(key) => super::recent::visit(&key, cx),
+            Effect::Subscribe(list) => interests::declare(plugin_id, &list, cx),
+            // Bumped below.
+            Effect::Changed(_) => {}
+            Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     plugin_log!(plugin_id, "[plugins] {err}");
@@ -1974,8 +2049,8 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
         }
     }
-    if rerender {
-        bump_epoch(cx);
+    if change.plugin.is_some() {
+        interests::bump(change, cx);
     }
 }
 
@@ -2132,8 +2207,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_effects_that_change_what_plugins_render_rerender_them() {
-        // Requested from `render`: these must not render every view again.
+    fn effects_render_again_only_whom_they_concern() {
+        // Requested from `render`: these must not render any view again.
         for quiet in [
             Effect::PublishCatalog(Vec::new()),
             Effect::SetOffscreen(Vec::new()),
@@ -2145,16 +2220,21 @@ pub(crate) mod tests {
                 drawn: vec!["tile-drop".into()],
                 action: "tile-drag".into(),
             }),
+            Effect::Subscribe(Vec::new()),
         ] {
-            assert!(!rerenders(&quiet), "{quiet:?}");
+            assert!(matches!(reach(&quiet), Reach::Nothing), "{quiet:?}");
         }
-        for loud in [
-            Effect::RequestRender,
-            Effect::SelectThread("t".into()),
-            Effect::SetLayout("hal.layouts/tiling".into()),
-            Effect::Visit("thread:t".into()),
-        ] {
-            assert!(rerenders(&loud), "{loud:?}");
+        for own in [Effect::RequestRender, Effect::SetInputText("composer".into(), "hi".into())] {
+            assert!(matches!(reach(&own), Reach::Own), "{own:?}");
+        }
+        assert!(matches!(
+            reach(&Effect::Changed(Topics::of(wit::hal::plugin::host::Topic::Settings))),
+            Reach::Topics(topics) if topics == Topics::of(wit::hal::plugin::host::Topic::Settings)
+        ));
+        for loud in
+            [Effect::SelectThread("t".into()), Effect::SetLayout("hal.layouts/tiling".into())]
+        {
+            assert!(matches!(reach(&loud), Reach::Everything), "{loud:?}");
         }
     }
 

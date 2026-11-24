@@ -20,7 +20,7 @@ use gpui::{App, Global};
 
 use super::{
     config::UiConfig,
-    registry,
+    interests, registry,
     runtime::{Effect, HostState, t},
 };
 use crate::{
@@ -226,8 +226,9 @@ fn changed(plugin: &str, path: &Path, change: Result<Change, String>, cx: &mut A
 
 fn tell(plugin: &str, path: &Path, cx: &mut App) {
     let event = t::HostEvent::PathChanged(path.to_string_lossy().into_owned());
-    let _ = registry::call(plugin, cx, |p, s| p.call_on_host_event(s, &event));
-    registry::bump_epoch(cx);
+    let _ = registry::deliver(plugin, &event, cx);
+    // Only it may draw something else.
+    interests::bump(interests::Change::plugin(plugin), cx);
 }
 
 /// `plugin` was enabled again: tell it what changed meanwhile.

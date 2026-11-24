@@ -362,6 +362,9 @@ impl Plugin for IdleCompact {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Nothing of the app's: its panel draws only its own setting, and it
+        // looks at threads on its own timer.
+        interests::subscribe(&[]);
         // The presets, and the custom stop after them.
         host::sliders(&[(SLIDER.to_owned(), CUSTOM + 1)]);
         self.min_tokens = host::kv_get(MIN_TOKENS_KEY).and_then(|v| v.parse().ok());

@@ -159,6 +159,9 @@ impl Plugin for MenuBar {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Nothing of the app's: it draws nothing, and the host keeps the
+        // menus' shortcuts and ticks up to date itself.
+        interests::subscribe(&[]);
         host::set_menus(&menus());
     }
 

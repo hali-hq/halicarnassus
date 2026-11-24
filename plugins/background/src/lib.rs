@@ -6,7 +6,10 @@
 //! The host follows them from Claude Code's stream (`host::thread_tasks`);
 //! stopping one is Claude Code's own `stop_task` (`host::stop_task`).
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.background";
 /// Where the conversation mounts its drawer's sections.
@@ -17,6 +20,10 @@ const SUMMARY: &str = "summary";
 const ROWS: &str = "rows";
 /// Refresh times shown while something runs.
 const TICK_MS: u32 = 1000;
+/// Refresh finished tasks' ages while one says seconds ("12 s ago"), and
+/// while one says minutes or more.
+const AGES_SECONDS_MS: u32 = 10_000;
+const AGES_MINUTES_MS: u32 = 60_000;
 
 /// Keys the section takes while it has the keyboard: (name, title, defaults).
 const KEYS: [(&str, &str, &[&str]); 5] = [
@@ -38,8 +45,8 @@ struct Background {
     view: Option<(u64, String)>,
     /// The pending tick's token. Timers outlive a reload: one an earlier
     /// instance armed has another token and is dropped, so the chains
-    /// don't double up.
-    ticking: Option<String>,
+    /// don't double up. With how long it waits.
+    ticking: Option<(String, u32)>,
 }
 
 impl Plugin for Background {
@@ -57,6 +64,13 @@ impl Plugin for Background {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        interests::subscribe(&[
+            // Each thread's tasks (`thread_tasks`). Not what's said in
+            // threads: the sections don't draw it.
+            Interest::all(Topic::Threads),
+            // Its keys (`keys_for`, read again when they change).
+            Interest::all(Topic::Keybindings),
+        ]);
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: SECTION.into(),
@@ -73,7 +87,14 @@ impl Plugin for Background {
         };
         let tasks = background_tasks(&thread);
         if tasks.iter().any(is_running) {
-            self.tick();
+            self.tick(TICK_MS);
+        } else if view.surface != SUMMARY {
+            // The section shows when finished tasks ended.
+            let now = host::now();
+            let ages = tasks.iter().filter_map(|t| t.ended_at).map(|end| now.saturating_sub(end));
+            if let Some(age) = ages.min() {
+                self.tick(if age < 60 { AGES_SECONDS_MS } else { AGES_MINUTES_MS });
+            }
         }
         match view.surface.as_str() {
             SUMMARY => summary(&tasks),
@@ -89,7 +110,7 @@ impl Plugin for Background {
         }
         match event {
             UiEvent::Timer(t) => {
-                if self.ticking.as_ref() == Some(&t) {
+                if self.ticking.as_ref().is_some_and(|(token, _)| *token == t) {
                     self.ticking = None;
                     host::request_render();
                 }
@@ -109,13 +130,16 @@ impl Plugin for Background {
 }
 
 impl Background {
-    /// Render again in a second, so running times count up.
-    fn tick(&mut self) {
-        if self.ticking.is_none() {
-            let token = timer_token("tick");
-            host::set_timer(TICK_MS, &token);
-            self.ticking = Some(token);
+    /// Render again in `ms`, so running times count up and ages stay
+    /// current, unless a tick at least as soon is set. A sooner one
+    /// replaces a slower one, which then lapses.
+    fn tick(&mut self, ms: u32) {
+        if self.ticking.as_ref().is_some_and(|(_, set)| *set <= ms) {
+            return;
         }
+        let token = timer_token("tick");
+        host::set_timer(ms, &token);
+        self.ticking = Some((token, ms));
     }
 
     fn keys_of(&self, name: &str) -> &[String] {

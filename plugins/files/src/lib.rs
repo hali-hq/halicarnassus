@@ -47,6 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
+    interests::{self, Interest, Topic},
     process::{self, Output},
     *,
 };
@@ -218,6 +219,23 @@ impl Plugin for Files {
             process::kill(&info.id);
             process::forget(&info.id);
         }
+        interests::subscribe(&[
+            // A turn ending in any thread may have changed a folder shown
+            // (`TurnFinished`); the thread you pick (`ActiveThreadChanged`);
+            // the threads, projects and folders a pane goes by.
+            Interest::all(Topic::Threads),
+            // Which view is which pane, the one with the keyboard, and the
+            // one you went to (`FocusChanged`).
+            Interest::all(Topic::Views),
+            // The user answering the "read files" or "run programs" question
+            // (`PluginsChanged`), and `capability` read while drawing.
+            Interest::all(Topic::Plugins),
+            // Rebound keys (`KeybindingsChanged`): the keys taken and the hints.
+            Interest::all(Topic::Keybindings),
+            // The project's files changed (`FilesChanged`), and the filter's
+            // matches (`search_files`).
+            Interest::all(Topic::Files),
+        ]);
     }
 
     fn save_state(&self) -> Option<String> {

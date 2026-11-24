@@ -18,6 +18,8 @@ const MAX_KEPT: usize = 200;
 const ROWS: &str = "history-rows";
 /// The longest body a row shows.
 const MAX_BODY: usize = 300;
+/// The timer that draws the ages again.
+const AGES_TIMER: &str = "history-ages";
 
 /// The panel's keys while it has the keyboard: (name, title, defaults).
 pub const KEYS: [(&str, &str, &[&str]); 6] = [
@@ -58,9 +60,23 @@ pub struct History {
     selected: Option<u64>,
     /// The keys bound to [`KEYS`] now, once asked.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The timer set to draw the ages ("4m") again, by token.
+    ages_timer: Option<String>,
 }
 
 impl History {
+    /// A timer fired: whether it was the ages timer. Rendering after this
+    /// sets the next one; one set before a reload is left to lapse.
+    pub fn timer(&mut self, token: &str) -> bool {
+        if !token.starts_with(AGES_TIMER) {
+            return false;
+        }
+        if self.ages_timer.as_deref() == Some(token) {
+            self.ages_timer = None;
+        }
+        true
+    }
+
     pub fn load() -> Self {
         let entries = host::kv_get(KV)
             .and_then(|saved| util::restore::<Vec<Entry>>(Some(saved)))
@@ -250,6 +266,13 @@ impl History {
     /// The panel. `toasts`: the notifications whose toasts are up now.
     pub fn render(&mut self, view: &ViewInfo, toasts: &[u64]) -> El {
         self.sync_keys();
+        // Ages count in minutes: draw them again once a minute while the
+        // panel is drawn. Nothing else does while the list is quiet.
+        if self.ages_timer.is_none() {
+            let token = timer_token(AGES_TIMER);
+            host::set_timer(60_000, &token);
+            self.ages_timer = Some(token);
+        }
         let now_ms = host::now().saturating_mul(1000);
         // The selection shows only while the panel has the keyboard.
         let selected = self.current().filter(|_| host::focused_view() == Some(view.id));

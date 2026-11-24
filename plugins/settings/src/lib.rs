@@ -21,7 +21,10 @@
 
 mod keys;
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{Interest, Topic},
+    *,
+};
 
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 const SEARCH_INPUT: &str = "settings-search";
@@ -154,6 +157,18 @@ impl Plugin for Settings {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        interests::subscribe(&[
+            // The sections and their groups (`settings_sections`,
+            // `extensions`), which plugins are loaded (`plugins`) and the
+            // commands Keybindings lists (`scoped_commands`).
+            Interest::all(Topic::Plugins),
+            // The tab keys and every shortcut, for search and Keybindings
+            // (`keys_for`, `keybindings`).
+            Interest::all(Topic::Keybindings),
+            // The Claude section's config folder, prompt cache and idle
+            // timeout (`claude_config`, `idle_session_minutes`).
+            Interest::all(Topic::Settings),
+        ]);
         // The presets, and the custom stop before them.
         host::sliders(&[(
             IDLE_SLIDER.to_owned(),

@@ -55,6 +55,7 @@ use ureq::{
 
 use crate::{
     plugins::{
+        interests::{self, Change},
         registry as plugins,
         runtime::{
             HostState, t,
@@ -666,14 +667,19 @@ fn deliver(dirty: HashSet<Key>, cx: &mut App) {
     if targets.is_empty() {
         return;
     }
+    let mut told = HashSet::new();
     for (plugin, action) in targets {
         let event = t::UiEvent::Action(action);
         // A crashed or unloaded plugin misses it (its requests carry on, and
         // it reads them again once it's back). A trap is reported where the
         // plugin's panel is; logging here would add a line a frame.
         let _ = plugins::call(&plugin, cx, |p, s| p.call_handle(s, None, &event));
+        told.insert(plugin);
     }
-    plugins::bump_epoch(cx);
+    // Only those told may draw something else.
+    for plugin in told {
+        interests::bump(Change::plugin(plugin), cx);
+    }
 }
 
 /// `http-request`: needs the capability; asks the user the first time.

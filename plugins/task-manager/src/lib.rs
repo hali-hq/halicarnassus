@@ -14,7 +14,10 @@ use std::{
     fmt::Write as _,
 };
 
-use hal_sdk::*;
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    *,
+};
 
 const ID: &str = "hal.task-manager";
 const PANEL: &str = "main";
@@ -169,6 +172,10 @@ impl Plugin for TaskManager {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // The figures refresh on the panel's own timer. Rows are named
+        // after their threads (`threads`), and the footer shows the keys
+        // (`keybindings`).
+        interests::subscribe(&[Interest::all(Topic::Threads), Interest::all(Topic::Keybindings)]);
         if let Some(saved) = session::load::<Saved>("view") {
             self.saved = saved;
         }
