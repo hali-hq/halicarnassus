@@ -219,6 +219,9 @@ README.md's "Releases and updates" explains how releases are built.
   terms of what someone using the app sees, not commit titles. Then put it back with
   `scripts/release-notes.sh set-summary <file>`. Keep the summaries other threads wrote, and
   only add to them or reword them.
-- **Only the user cuts a release.** When they ask, tag `main` as `vX.Y.Z` (the next version
-  after the last `v*` tag, unless they name one) and push the tag. `release.yml` builds it and
-  publishes the draft. The tag sets the version, so `Cargo.toml`'s doesn't need a bump.
+- **Only the user cuts a release.** When they ask, push `main` first, then run
+  `gh workflow run release.yml --ref main -f version=X.Y.Z` (the next version after the last
+  `v*` tag, unless they name one). Don't push a tag yourself: the workflow builds, then tags
+  the commit and publishes the draft, so a failed build leaves no tag. The version comes from
+  there, so `Cargo.toml`'s doesn't need a bump. Watch the run (`gh run watch`) and report the
+  release, or the failure.

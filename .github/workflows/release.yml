@@ -1,20 +1,29 @@
 name: Release
 
-# A vX.Y.Z tag builds Halicarnassus.app for that version (scripts/bundle.sh,
-# with HAL_RELEASE_VERSION set, which turns on its updater: src/updater.rs),
-# signs it ad hoc, zips it as Halicarnassus-macos-arm64.zip and publishes the
-# "Next release" draft (release-notes.yml) as the tag's release, with the zip
+# Run by hand on main with a version (`gh workflow run release.yml -f
+# version=X.Y.Z`, or Run workflow on GitHub): builds Halicarnassus.app for that
+# version (scripts/bundle.sh, with HAL_RELEASE_VERSION set, which turns on its
+# updater: src/updater.rs), signs it ad hoc, zips it as
+# Halicarnassus-macos-arm64.zip, then tags the commit vX.Y.Z and publishes the
+# "Next release" draft (release-notes.yml) as that tag's release, with the zip
 # attached. Installed release builds offer it as an update.
 #
-# A manual run only builds, as the run's artifact: a plain build, like one
-# from source, that doesn't update itself.
+# Releases run on main rather than on a pushed tag for the cargo cache: GitHub
+# lets a run restore caches from its own ref or main only, so tag runs would
+# each start cold. The tag is made last, so a failed build leaves none.
+#
+# Without a version it only builds, as the run's artifact: a plain build, like
+# one from source, that doesn't update itself.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version X.Y.Z (empty: build only, don't release)"
+        required: false
+        default: ""
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 permissions:
@@ -22,6 +31,7 @@ permissions:
 
 env:
   ZIP: Halicarnassus-macos-arm64.zip # the name src/updater.rs looks for
+  VERSION: ${{ inputs.version }}
 
 jobs:
   build:
@@ -33,20 +43,31 @@ jobs:
           fetch-depth: 0 # the notes need the previous tag
 
       - name: Version
+        if: env.VERSION != ''
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            version=${GITHUB_REF_NAME#v}
-            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::Tag $GITHUB_REF_NAME isn't vX.Y.Z."
-              exit 1
-            fi
-            echo "HAL_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main, not $GITHUB_REF."
+            exit 1
           fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version $VERSION isn't X.Y.Z."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is tagged already."
+            exit 1
+          fi
+          echo "HAL_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: the cache is keyed by rustc's version, so following stable
+      # would throw it away with every Rust release. Bump with Cargo.toml's
+      # rust-version.
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           targets: wasm32-wasip2
 
+      # Only what's not ours (the registry, git checkouts, dependencies' build
+      # output); a newer lockfile still restores the nearest older cache.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -75,13 +96,16 @@ jobs:
           path: build/${{ env.ZIP }}
 
       - name: Publish the release
-        if: github.ref_type == 'tag'
+        if: env.VERSION != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Publish the "Next release" draft as this tag's release, its summary
-          # kept and its changes worked out up to the tag.
-          tag=$GITHUB_REF_NAME
+          # Publish the "Next release" draft as this version's release, its
+          # summary kept and its changes worked out up to this commit. GitHub
+          # makes the tag when the release is published; the local one is for
+          # the notes.
+          tag=v$VERSION
+          git tag "$tag" "$GITHUB_SHA"
           id=$(scripts/release-notes.sh draft-id)
           : > /tmp/summary.md
           if [ -n "$id" ]; then
@@ -90,9 +114,11 @@ jobs:
           scripts/release-notes.sh body "$tag" /tmp/summary.md > /tmp/body.md
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f tag_name="$tag" \
-              -f name="Halicarnassus $tag" -F "body=@/tmp/body.md" >/dev/null
+              -f target_commitish="$GITHUB_SHA" -f name="Halicarnassus $tag" \
+              -F "body=@/tmp/body.md" >/dev/null
           else
-            gh release create "$tag" --title "Halicarnassus $tag" --notes-file /tmp/body.md --draft
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Halicarnassus $tag" \
+              --notes-file /tmp/body.md --draft
           fi
           gh release upload "$tag" "build/$ZIP" --clobber
           gh release edit "$tag" --draft=false --latest

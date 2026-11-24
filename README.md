@@ -327,10 +327,13 @@ saved in `ui.json` in the data folder. Plugins add their own with commands' defa
 
 Releases are built by GitHub Actions. Every push to `main` refreshes a **Next release** draft on
 GitHub (`.github/workflows/release-notes.yml`): a summary kept between pushes, then the commits
-since the last `v*` tag. Pushing a `vX.Y.Z` tag builds the app on macOS for that version
-(`.github/workflows/release.yml`), signs it ad hoc and publishes the draft as the tag's release,
-with `Halicarnassus-macos-arm64.zip` attached. `scripts/release-notes.sh` reads and edits the
-draft.
+since the last `v*` tag. A release is started on `main` with a version
+(`gh workflow run release.yml -f version=X.Y.Z`, or Run workflow on GitHub). It builds the app
+on macOS for that version (`.github/workflows/release.yml`), signs it ad hoc, tags the commit
+`vX.Y.Z` and publishes the draft as that release, with `Halicarnassus-macos-arm64.zip`
+attached. It runs on `main` rather than on a pushed tag so it shares `main`'s cargo cache: GitHub
+won't let one tag's run restore another tag's cache. `scripts/release-notes.sh` reads and edits
+the draft.
 
 A copy built that way updates itself (`src/updater.rs`). It looks for a newer release a minute
 after starting and every 4 hours after that, using the token `gh auth token` gives it (the repo

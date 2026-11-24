@@ -3,7 +3,7 @@ name: Release notes
 # Keeps the "Next release" draft up to date on every push to main: the changes
 # since the last v* tag, each linked, under a summary that's kept as it is
 # (written by Claude after a push, see scripts/release-notes.sh and AGENTS.md).
-# A v* tag publishes the draft (release.yml).
+# A release (release.yml, run on main with a version) publishes the draft.
 on:
   push:
     branches: [main]

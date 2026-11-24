@@ -11,7 +11,7 @@
 #   release-notes.sh show                        print the draft's notes
 #   release-notes.sh set-summary <file>          replace the draft's summary with <file>
 #
-# A v* tag publishes the draft as that tag's release (release.yml).
+# A release (release.yml, run on main with a version) publishes the draft.
 # Needs gh (authenticated) and a full clone, so the last tag can be found.
 set -euo pipefail
 
