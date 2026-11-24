@@ -103,16 +103,25 @@ impl Persist for Tile {
             "vertical" => Axis::Vertical,
             _ => return None,
         };
-        let children = value
-            .get("children")?
-            .as_array()?
-            .iter()
-            .map(Tile::from_json)
-            .collect::<Option<Vec<_>>>()?;
+        let saved = value.get("children")?.as_array()?;
+        let saved_sizes = value
+            .get("sizes")
+            .and_then(Vec::<f32>::from_json)
+            .filter(|s| s.len() == saved.len())
+            .unwrap_or_default();
+        // A tile this build can't read (hand-edited, or from a newer one) is
+        // left out; its siblings, and the rest of the tree, stay.
+        let mut children = Vec::with_capacity(saved.len());
+        let mut sizes = Vec::with_capacity(saved.len());
+        for (ix, child) in saved.iter().enumerate() {
+            if let Some(tile) = Tile::from_json(child) {
+                children.push(tile);
+                sizes.extend(saved_sizes.get(ix));
+            }
+        }
         if children.is_empty() {
             return None;
         }
-        let sizes = value.get("sizes").and_then(Vec::<f32>::from_json).unwrap_or_default();
         let sizes = if sizes.len() == children.len() {
             normalized(&sizes)
         } else {

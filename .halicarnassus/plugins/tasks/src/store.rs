@@ -512,7 +512,29 @@ pub fn file_stamp() -> String {
 
 // ---- Claims ---------------------------------------------------------------------------
 
+/// The claims, less those on issues closed in the main checkout (dropped
+/// from the file too). A claim finished on a branch stays until the branch
+/// merges and closes the issue there; one left behind (closed by hand, or
+/// before claims were released) would otherwise keep a reopened issue in
+/// progress, not ready, and refuse anyone else's claim.
 pub fn load_claims(place: &Place) -> BTreeMap<String, Claim> {
+    let mut claims = read_claims(place);
+    let main = place.main_tasks();
+    let stale = drop_closed(&mut claims, |id| load(&main, id).is_ok_and(|i| i.status.closed()));
+    if stale && let Err(err) = save_claims(place, &claims) {
+        host::log(&format!("[tasks] dropping old claims: {err}"));
+    }
+    claims
+}
+
+/// Drop the claims on issues `closed` says are; whether any were.
+fn drop_closed(claims: &mut BTreeMap<String, Claim>, closed: impl Fn(&str) -> bool) -> bool {
+    let before = claims.len();
+    claims.retain(|id, _| !closed(id));
+    claims.len() != before
+}
+
+fn read_claims(place: &Place) -> BTreeMap<String, Claim> {
     let Ok(bytes) = host::read_file(&format!("{}/{CLAIMS}", place.main_tasks())) else {
         return BTreeMap::new();
     };
@@ -558,6 +580,19 @@ pub fn save_claims(place: &Place, claims: &BTreeMap<String, Claim>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_on_closed_issues_are_dropped() {
+        let claim = |finished| Claim { thread: "t".into(), at: 1, finished };
+        let mut claims = BTreeMap::from([
+            ("T-open".to_owned(), claim(false)),
+            ("T-done".to_owned(), claim(true)),
+            ("T-gone".to_owned(), claim(false)),
+        ]);
+        assert!(drop_closed(&mut claims, |id| id == "T-done"));
+        assert_eq!(claims.keys().collect::<Vec<_>>(), ["T-gone", "T-open"]);
+        assert!(!drop_closed(&mut claims, |_| false));
+    }
 
     #[test]
     fn hand_typed_blocker_ids_are_normalized() {

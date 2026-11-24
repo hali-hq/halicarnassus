@@ -635,7 +635,11 @@ impl Plugin for Layouts {
                     closed |= tiling.close_thread(&thread);
                 }
                 self.closed_active = closed && self.active.as_deref() == Some(thread.as_str());
-                closed
+                // A workspace off screen whose last pane showed it: nothing
+                // points that pane elsewhere until it's drawn, and until then
+                // the host was told the thread is still shown.
+                let blanked = self.ws.blank_offscreen(&thread);
+                closed || blanked
             }
             _ => false,
         };

@@ -271,3 +271,27 @@ fn cmd_n_shows_the_picker_in_place_and_goes_back() {
     assert!(!p.can_step(true));
     assert!(!t.shows_picker());
 }
+
+#[test]
+fn the_sidebar_is_never_shown_twice() {
+    // Sidebar (2) · 3.
+    let mut t = Tiling::default();
+    let count = |t: &Tiling| {
+        ids(t).iter().filter(|id| t.root.pane(**id).unwrap().tab_shows().contains(&SIDEBAR)).count()
+    };
+    for how in [How::Auto, How::Replace, How::Beside, How::Tab] {
+        assert_eq!(t.put(SIDEBAR, how, None), Ok(2));
+        assert_eq!(t.put(SIDEBAR, how, Some(3)), Ok(2));
+    }
+    assert!(t.put_in(3, SIDEBAR));
+    t.open_in_tab(SIDEBAR);
+    t.drop_tab(3, SIDEBAR, None);
+    assert_eq!(ids(&t), vec![2, 3]);
+    assert_eq!(count(&t), 1);
+    assert_eq!(t.focused, 2);
+    // Closed, it can be shown again.
+    assert!(t.close_reference(SIDEBAR));
+    assert_eq!(count(&t), 0);
+    assert!(t.put(SIDEBAR, How::Auto, None).is_ok());
+    assert_eq!(count(&t), 1);
+}

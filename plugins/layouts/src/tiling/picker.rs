@@ -68,11 +68,24 @@ impl Tiling {
         shown
     }
 
+    /// What a picker offers: the sidebar only while this layout doesn't
+    /// show it (it's one view, drawn in one pane).
+    pub(super) fn pickable(&self, mut catalog: Vec<CatalogItem>) -> Vec<CatalogItem> {
+        if self.sidebar_here() {
+            catalog.retain(|i| i.entry.reference != SIDEBAR);
+        }
+        catalog
+    }
+
     /// [`Tiling::show_in`]'s change to the tree: `pane` shows `reference`,
     /// focused, its menu and picker closed. Returns whether there was such a pane.
+    /// The sidebar, shown already, is brought up where it is instead.
     pub(super) fn put_in(&mut self, pane: u32, reference: &str) -> bool {
         self.menu = None;
         self.query = None;
+        if reference == SIDEBAR && self.raise_sidebar().is_some() {
+            return true;
+        }
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.navigate(reference);
@@ -109,7 +122,7 @@ impl Tiling {
 
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
-        let catalog = with_files(host::catalog(), self.query_for(pane));
+        let catalog = self.pickable(with_files(host::catalog(), self.query_for(pane)));
         let (recent, active, live, open) =
             (host::recent(), active_ref(), live_now(), self.open_references());
         let ranking =
@@ -159,7 +172,7 @@ impl Tiling {
     pub(super) fn picker(&self, pane: &Pane, cx: &Ctx, fill: bool) -> El {
         let id = pane.id;
         let query = self.query_for(id);
-        let catalog = with_files(cx.catalog.clone(), query);
+        let catalog = self.pickable(with_files(cx.catalog.clone(), query));
         let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
         let now = host::now();

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn an_unreadable_tile_leaves_out_only_itself() {
+    // Sidebar (2) · 3 · 10, then 10 made unreadable.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, conv(10), Axis::Horizontal, false, &mut next);
+    let text = t.to_json().to_string().replace(r#""pane":10"#, r#""pane":"ten""#);
+    let back = Tiling::from_json(&Value::parse(&text).unwrap()).unwrap();
+    assert_eq!(ids(&back), vec![2, 3]);
+    let shares: f32 = sizes(&back).iter().flatten().sum();
+    assert!((shares - 1.).abs() < 1e-4, "{:?}", sizes(&back));
+}
+
+#[test]
 fn tabs_round_trip_through_json() {
     let mut t = Tiling::default();
     let mut p = tabbed(&["thread:a", "file:/b", "terminal:c"], 1);
