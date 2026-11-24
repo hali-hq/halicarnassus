@@ -1024,6 +1024,18 @@ pub fn generation(plugin_id: &str, cx: &App) -> u64 {
         .map_or(0, |e| e.generation)
 }
 
+/// Save every plugin's storage that a failed save left unsaved (at quit).
+pub fn save_all_kv(cx: &App) {
+    let Some(registry) = cx.try_global::<PluginRegistry>() else {
+        return;
+    };
+    for instance in registry.entries.iter().filter_map(|e| e.instance.as_ref()) {
+        if let Ok(mut instance) = instance.try_borrow_mut() {
+            instance.state().save_kv(true);
+        }
+    }
+}
+
 /// Call into a plugin. Effects it requests are applied right after.
 pub fn call<R>(
     plugin_id: &str,
@@ -1040,9 +1052,7 @@ pub fn call<R>(
     let result = guard.call(cx, f);
     let state = guard.state();
     let effects = std::mem::take(&mut state.effects);
-    if std::mem::take(&mut state.kv_dirty) {
-        config::save_kv(plugin_id, &state.kv);
-    }
+    state.save_kv(false);
     drop(guard);
     if result.is_err() && !was_poisoned {
         // Just crashed: show it everywhere this plugin renders.

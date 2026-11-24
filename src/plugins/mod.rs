@@ -197,6 +197,14 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
+    // Nothing drops the plugins on the way out: save the storage of any whose
+    // last save failed.
+    cx.on_app_quit(|cx| {
+        registry::save_all_kv(cx);
+        async {}
+    })
+    .detach();
+
     recent::init(cx);
     crate::processes::init(cx);
     fs::init(cx);

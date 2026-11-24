@@ -255,7 +255,14 @@ pub struct HostState {
     app: AppPtr,
     pub effects: Vec<Effect>,
     pub kv: BTreeMap<String, String>,
+    /// `kv` changed since it was last saved (see [`HostState::save_kv`]).
     pub kv_dirty: bool,
+    /// Paces saving `kv` while saves fail.
+    kv_retry: crate::store::Retry,
+    /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
+    /// `kv` is its storage to save. Until then, `kv` may be half-written by
+    /// a build whose `init` failed, over the storage the next build reads.
+    pub kv_adopted: bool,
     /// From the manifest (e.g. "process"); the user must also allow them.
     pub capabilities: Vec<String>,
     /// Where this instance was loaded from: its origin and crate key. Set
@@ -329,6 +336,49 @@ impl HostState {
         // SAFETY: set from a live `&mut App` for the duration of the call, and
         // the caller doesn't touch the app until the call returns.
         unsafe { &*self.app.0 }
+    }
+
+    /// Save its storage if `kv-set` changed it. After a failed save the next
+    /// try waits [`KV_RETRY`] (calls come at render rate), unless `now`:
+    /// the instance is about to go (unloaded, replaced, quitting). A failure
+    /// is logged when it's new, not on every try. Nothing is saved for an
+    /// instance that never ran as its plugin (`kv_adopted`).
+    pub fn save_kv(&mut self, now: bool) {
+        if !self.kv_dirty || !self.kv_adopted {
+            return;
+        }
+        let at = Instant::now();
+        if !now && !self.kv_retry.due(at) {
+            return;
+        }
+        match super::config::save_kv(&self.plugin_id, &self.kv) {
+            Ok(()) => {
+                self.kv_dirty = false;
+                if self.kv_retry.succeeded() {
+                    plugin_log!(self.plugin_id, "[plugins] saved its storage again");
+                }
+            }
+            Err(err) => {
+                let cause = err.root_cause().to_string();
+                if self.kv_retry.failed(&cause, at) {
+                    plugin_log!(
+                        self.plugin_id,
+                        "[plugins] couldn't save its storage (trying again): {err:#}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// How long a plugin's storage waits after a failed save before the next try.
+const KV_RETRY: Duration = Duration::from_secs(5);
+
+impl Drop for HostState {
+    /// The last chance to save what `kv-set` changed: the plugin was unloaded
+    /// or replaced and may not be called again.
+    fn drop(&mut self) {
+        self.save_kv(true);
     }
 }
 
@@ -420,6 +470,8 @@ impl Runtime {
                 effects: Vec::new(),
                 kv,
                 kv_dirty: false,
+                kv_retry: crate::store::Retry::new(KV_RETRY, KV_RETRY),
+                kv_adopted: false,
                 capabilities: Vec::new(),
                 source: None,
                 usage: Usage::default(),

@@ -921,6 +921,10 @@ fn swap_in(
         }
         old.call(cx, |p, s| p.call_save_state(s)).ok().flatten()
     });
+    // The new build reads the running one's storage from disk below.
+    if let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {
+        old.state().save_kv(true);
+    }
     let rt = match runtime::runtime() {
         Ok(rt) => rt,
         Err(err) => return set_error(key, origin, Some(format!("{err:#}")), cx),
@@ -965,6 +969,9 @@ fn swap_in(
     if let Err(err) = instance.call_init(cx, previous) {
         return set_error(key, origin, Some(err), cx);
     }
+    // It runs as its plugin from here on: what `kv-set` changes is saved. An
+    // instance turned away above is dropped with its storage unsaved.
+    instance.state().kv_adopted = true;
     let mut effects = std::mem::take(&mut instance.state().effects);
     let plugin_id = manifest.id.clone();
     // What a hidden built-in's `init` asks for would act for its copy, as
