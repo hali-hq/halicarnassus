@@ -322,6 +322,10 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         interests::bump(Change { topics, thread: Some(id), plugin: None }, cx);
     }
     if changes.list {
+        // Forget threads that are gone.
+        let ids: std::collections::HashSet<String> =
+            state.read(cx).all_threads().map(|t| t.read(cx).id.clone()).collect();
+        cx.default_global::<ThreadSignatures>().0.retain(|id, _| ids.contains(id));
         interests::bump(Change::topics(Topics::of(Topic::Threads).with(Topic::Catalog)), cx);
     }
 }

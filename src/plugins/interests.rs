@@ -134,10 +134,9 @@ enum Scope {
 impl Scope {
     fn covers(&self, thread: Option<&str>) -> bool {
         match (self, thread) {
-            (Scope::All, _) => true,
             // Not about one thread: the list as a whole changed (a thread
             // made active, projects reordered), which may show anywhere.
-            (Scope::Threads(_), None) => true,
+            (Scope::All, _) | (Scope::Threads(_), None) => true,
             (Scope::Threads(ids), Some(id)) => ids.contains(id),
         }
     }
@@ -239,18 +238,9 @@ pub fn bump(change: Change, cx: &mut App) {
             eprintln!("[epoch] {next} from {caller}: {change:?}");
         }
     }
-    if let Some(interests) = cx.try_global::<Interests>()
-        && !interests.0.is_empty()
-    {
-        let concerned: Vec<String> = interests
-            .0
-            .iter()
-            .filter(|(id, p)| change.plugin.as_ref() == Some(*id) || p.declared.wants(&change))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let interests = cx.global_mut::<Interests>();
-        for id in concerned {
-            if let Some(p) = interests.0.get_mut(&id) {
+    if cx.try_global::<Interests>().is_some_and(|i| !i.0.is_empty()) {
+        for (id, p) in &mut cx.global_mut::<Interests>().0 {
+            if change.plugin.as_ref() == Some(id) || p.declared.wants(&change) {
                 p.changed_at = next;
             }
         }
@@ -345,6 +335,13 @@ mod tests {
 
     fn interest(topic: Topic, threads: Option<&[&str]>) -> Interest {
         Interest { topic, threads: threads.map(|ids| ids.iter().map(|&s| s.to_owned()).collect()) }
+    }
+
+    #[test]
+    fn topics_are_numbered_in_order() {
+        for (ix, topic) in TOPICS.into_iter().enumerate() {
+            assert_eq!(index(topic), ix);
+        }
     }
 
     #[test]
