@@ -42,6 +42,7 @@ and watch the window update while you keep working.
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
 │  hal.menu-bar  the menu bar: File, Edit, View, Window, Help (set-menus)   │
 │  hal.about     About: version, build, Claude Code  (window, Settings)     │
+│  hal.mini-agent  ⌘⇧K: a small model answers about Hal  (window)           │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
