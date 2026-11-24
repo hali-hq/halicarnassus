@@ -1529,7 +1529,8 @@ fn reach(effect: &Effect) -> Reach {
         // The updater draws views again itself when its state changes.
         | Effect::Update(_)
         // Files asks for its project on every render: nothing when it's
-        // indexed already, and an index finishing redraws by itself. As
+        // indexed already, and an index finishing renders plugins again by
+        // itself. As
         // a new epoch it rendered Files again, which asked again, ~30
         // times a second for as long as a Files pane was open.
         | Effect::EnsureProject(_)
@@ -1542,7 +1543,9 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::RequestCapability(..)
         // Declared from `render` as often as not; what it changes is whom
         // the next changes concern.
-        | Effect::Subscribe(_) => Reach::Nothing,
+        | Effect::Subscribe(_)
+        // Its handler tells those who show it.
+        | Effect::LogToDiskChanged => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -2033,6 +2036,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             Effect::Subscribe(list) => interests::declare(plugin_id, &list, cx),
             // Bumped below.
             Effect::Changed(_) => {}
+            Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     plugin_log!(plugin_id, "[plugins] {err}");

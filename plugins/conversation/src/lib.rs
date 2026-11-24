@@ -67,6 +67,10 @@ struct Conversation {
     view_keys: Vec<String>,
     /// This plugin's views on screen → the thread each shows.
     views: HashMap<u64, String>,
+    /// The threads our views on screen show, as `host::views` lists them.
+    /// Read again only when that can change (`note_views`), not on every
+    /// render: a streaming thread renders each view every frame.
+    on_screen: BTreeSet<String>,
     /// The thread whose conversation has the keyboard while it asks a
     /// question: its card shows the highlight and takes `QUESTION_KEYS`.
     keyboard: Option<String>,
@@ -171,6 +175,8 @@ impl Plugin for Conversation {
         // Answered, skipped or deleted while this wasn't running.
         self.drafts.retain(|slot, _| question_pending(slot));
         drawer::extend();
+        self.note_views(&host::views());
+        self.subscribe(None);
     }
 
     fn save_state(&self) -> Option<String> {
@@ -404,10 +410,14 @@ impl Plugin for Conversation {
             }
             HostEvent::ViewsChanged => {
                 self.focus_drawer_section();
-                let on_screen: BTreeSet<u64> = host::views().iter().map(|v| v.id).collect();
+                let views = host::views();
+                let on_screen: BTreeSet<u64> = views.iter().map(|v| v.id).collect();
                 self.views.retain(|id, _| on_screen.contains(id));
+                self.note_views(&views);
                 self.sync_keyboard();
             }
+            // Views with no thread of their own follow the active one.
+            HostEvent::ActiveThreadChanged(_) => self.note_views(&host::views()),
             HostEvent::FocusChanged(_) | HostEvent::ThreadStatusChanged(_) => self.sync_keyboard(),
             HostEvent::ThreadInput(input) if input.question => {
                 if input.pending {
@@ -452,20 +462,27 @@ impl Plugin for Conversation {
 }
 
 impl Conversation {
+    /// Note the threads our views on screen show (`on_screen`). Called when
+    /// that can change: views come and go, or the active thread changes (a
+    /// view with no thread of its own shows it, `view_thread`).
+    fn note_views(&mut self, views: &[ViewEntry]) {
+        self.on_screen =
+            views.iter().filter(|v| v.plugin == ID).cloned().filter_map(entry_thread).collect();
+    }
+
     /// Say what our views draw from (`interests`), so a conversation doesn't
     /// render again when another thread streams. On every render: it costs
     /// nothing when it's the same, and a view that now shows another thread
     /// says so as it renders. `shown` is the thread of the view rendering.
     fn subscribe(&self, shown: Option<&str>) {
         // The threads our views show: this one (a view that just mounted
-        // isn't in `views` yet), the others on screen, and those that drew
-        // since the last frame. A view with no thread of its own shows the
-        // active one (`view_thread`).
-        let shows: BTreeSet<String> = host::views()
-            .into_iter()
-            .filter(|v| v.plugin == ID)
-            .filter_map(entry_thread)
-            .chain(self.views.values().cloned())
+        // isn't in `on_screen` yet), the others on screen, and those that
+        // drew since the last frame.
+        let shows: BTreeSet<String> = self
+            .on_screen
+            .iter()
+            .chain(self.views.values())
+            .cloned()
             .chain(shown.map(str::to_owned))
             .collect();
         // And threads with a question half answered, to hear when it's

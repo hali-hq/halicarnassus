@@ -46,8 +46,9 @@ struct Layouts {
     /// later notice.
     notice_generation: u32,
     /// A picker is on screen and a [`PICKER_TICK`] timer is set, to draw it
-    /// again so its "5 min ago"s stay current.
-    picker_ticking: bool,
+    /// again so its "5 min ago"s stay current: its token and how long it
+    /// waits.
+    picker_tick: Option<(String, u32)>,
     /// The pane slot last told to the composer (`publish_accent`).
     published_accent: Option<String>,
     /// What the on/off commands were last said to be (`publish_command_states`).
@@ -79,14 +80,36 @@ const MODIFIERS_TIMER: &str = "modifiers";
 const NUMBERS_DELAY_MS: u32 = 300;
 
 /// How often a picker on screen draws again, so the time since each thread
-/// was last active is never more than this out of date.
+/// was last active is never more than this out of date: often while a
+/// thread's says seconds ("12 s ago"), else once a minute.
 const PICKER_TICK_MS: u32 = 60_000;
+const PICKER_TICK_FAST_MS: u32 = 10_000;
 const PICKER_TICK: &str = "picker-tick";
 /// The focus mode command's title (Settings › Keybindings); ⌘K says which
 /// way it goes now (`publish_command_states`).
 const FOCUS_MODE_TITLE: &str = "Pane: Enter or exit focus mode (only this pane, centred)";
 
 impl Layouts {
+    /// Set the picker's next tick, unless one is set that's soon enough.
+    /// A sooner one replaces a slower one; the slower one then lapses.
+    fn tick_picker(&mut self) {
+        if self.picker_tick.as_ref().is_some_and(|(_, set)| *set == PICKER_TICK_FAST_MS) {
+            return;
+        }
+        let now = host::now();
+        // Threads last active under a minute ago say so in seconds.
+        let seconds = host::threads()
+            .iter()
+            .any(|t| t.status != ThreadStatus::Running && now.saturating_sub(t.updated_at) < 60);
+        let ms = if seconds { PICKER_TICK_FAST_MS } else { PICKER_TICK_MS };
+        if self.picker_tick.as_ref().is_some_and(|(_, set)| *set <= ms) {
+            return;
+        }
+        let token = timer_token(PICKER_TICK);
+        host::set_timer(ms, &token);
+        self.picker_tick = Some((token, ms));
+    }
+
     fn load(&mut self) {
         if !self.loaded {
             self.loaded = true;
@@ -647,9 +670,8 @@ impl Plugin for Layouts {
             self.ws.tiling().render(size, true, self.numbered)
         };
         self.publish_drag_cards(&cards);
-        if !self.picker_ticking && self.ws.tiling().shows_picker() {
-            self.picker_ticking = true;
-            host::set_timer(PICKER_TICK_MS, PICKER_TICK);
+        if self.ws.tiling().shows_picker() {
+            self.tick_picker();
         }
         match self.notice(view.width) {
             Some(notice) => div().relative().size_full().child(layout).child(notice),
@@ -779,9 +801,11 @@ impl Plugin for Layouts {
                 return;
             }
             // Draw again; that sets the next tick if a picker is still up.
-            UiEvent::Timer(token) if token == PICKER_TICK => {
-                self.picker_ticking = false;
-                host::request_render();
+            UiEvent::Timer(token) if token.starts_with(PICKER_TICK) => {
+                if self.picker_tick.as_ref().is_some_and(|(t, _)| *t == token) {
+                    self.picker_tick = None;
+                    host::request_render();
+                }
                 return;
             }
             UiEvent::Timer(token) if token.starts_with(NOTICE_TIMER) => {

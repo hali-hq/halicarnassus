@@ -607,6 +607,7 @@ fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
     cx.default_global::<PendingApprovals>().0.retain(|q| !matches!(q, Question::DiskLog { .. }));
     if allow {
         crate::log::set_disk(minutes);
+        crate::plugins::log_to_disk_changed(cx);
     } else {
         log!("[log] the user didn't allow writing the log to disk");
     }

@@ -1025,6 +1025,7 @@ impl Host for HostState {
     }
 
     fn prompt_cache_1h(&mut self) -> bool {
+        self.reads("prompt-cache-1h", &[Topic::Settings], Read::List);
         crate::settings::get(|s| s.prompt_cache_1h)
     }
     fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
@@ -1397,13 +1398,13 @@ impl Host for HostState {
         Ok(())
     }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
-        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.
         // Decided by where this instance came from, not by its id; and not
         // for `hal` input, which would get around that card.
         self.builtin_only("turn writing the log to disk on or off")?;
         crate::log::set_disk(minutes.min(crate::log::MAX_DISK_MINUTES));
+        self.effects.push(Effect::LogToDiskChanged);
         Ok(())
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {

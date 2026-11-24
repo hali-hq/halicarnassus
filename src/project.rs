@@ -72,6 +72,8 @@ pub fn ensure(path: &Path, cx: &mut App) {
                     info.indexing = false;
                 });
                 cx.refresh_windows();
+                // Plugins search the files (`search-files`, no topic).
+                crate::plugins::registry::bump_epoch(cx);
             });
         })
         .detach();
@@ -96,6 +98,8 @@ pub fn ensure(path: &Path, cx: &mut App) {
                 // Fresher than the list saved by an earlier run.
                 ModelCatalog::update(init.models, init.version, cx);
                 cx.refresh_windows();
+                // Plugins list the commands and skills (no topic).
+                crate::plugins::registry::bump_epoch(cx);
             });
         })
         .detach();

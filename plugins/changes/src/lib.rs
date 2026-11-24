@@ -68,6 +68,8 @@ const SETTLE_MS: u32 = 1200;
 /// A checkout on screen in a pane is asked again once its scan is this old
 /// (seconds): changes made outside any thread show up too.
 const STALE_SECS: u64 = 10;
+/// The timer that draws a pane again when its scan goes stale.
+const STALE_TIMER: &str = "stale";
 /// Lines of one diff shown at most.
 const MAX_DIFF_LINES: usize = 20_000;
 /// Where the group-by-folder choice is kept (set when on).
@@ -170,6 +172,8 @@ struct Changes {
     next: u64,
     /// A settle timer is pending.
     timer: bool,
+    /// The pending [`STALE_TIMER`], by token, while a pane is drawn.
+    stale_timer: Option<String>,
     /// Spawning waits for the user to allow running programs.
     waiting: bool,
     keys: Option<Vec<(&'static str, Vec<String>)>>,
@@ -293,6 +297,14 @@ impl Plugin for Changes {
             }
         }
         match event {
+            // Rendering after this asks again about a stale checkout and
+            // sets the next one, while a pane is drawn. One set before a
+            // reload is left to lapse.
+            UiEvent::Timer(t) if t.starts_with(STALE_TIMER) => {
+                if self.stale_timer.as_ref() == Some(&t) {
+                    self.stale_timer = None;
+                }
+            }
             UiEvent::Timer(_) => {
                 self.timer = false;
                 self.run_pending();

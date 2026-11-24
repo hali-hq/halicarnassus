@@ -161,6 +161,7 @@ async fn disk(minutes: u32, cx: &mut AsyncApp) -> Reply {
         return match applog::disk_until() {
             Some(_) => {
                 applog::set_disk(0);
+                cx.update(super::log_to_disk_changed);
                 ok(format!("Stopped writing the log to {}.", path.display()))
             }
             None => ok("The log isn't being written to disk."),

@@ -413,6 +413,9 @@ impl Plugin for Notifications {
                 }
             }
             UiEvent::Timer(token) => {
+                if self.history.timer(&token) {
+                    return;
+                }
                 if let Some(id) = token.strip_prefix("fade:").and_then(|id| id.parse().ok()) {
                     self.fade(id);
                 }

@@ -316,7 +316,15 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         H::ThreadInput(input) => Change::thread(Topic::Threads, &input.thread),
         H::ThreadStatusChanged(status) => Change::thread(Topic::Threads, &status.thread),
         H::ThreadItemsChanged((id, _)) => Change::thread(Topic::ThreadItems, id),
-        H::PluginsChanged => Change::topic(Topic::Plugins),
+        // Plugins bring commands with their keys, panels to the catalog
+        // and things to mention.
+        H::PluginsChanged => Change {
+            topics: Topics::of(Topic::Plugins)
+                .with(Topic::Keybindings)
+                .with(Topic::Catalog)
+                .with(Topic::Mentionables),
+            ..Change::default()
+        },
         H::ViewsChanged | H::FocusChanged(_) => Change::topic(Topic::Views),
         H::CatalogChanged => Change::topic(Topic::Catalog),
         H::KeybindingsChanged => Change::topic(Topic::Keybindings),

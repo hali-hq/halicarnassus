@@ -254,6 +254,8 @@ pub enum Effect {
     Subscribe(Vec<wit::hal::plugin::host::Interest>),
     /// A host call changed these (a setting, say) for every plugin.
     Changed(super::interests::Topics),
+    /// `set-log-to-disk` did.
+    LogToDiskChanged,
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

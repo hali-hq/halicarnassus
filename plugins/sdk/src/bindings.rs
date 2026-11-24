@@ -10919,7 +10919,9 @@ pub mod hal {
                 /// Plugins and what they add. Reads: `plugins`, `plugin-sources`,
                 /// `capability`, `surfaces`, `current-layout`, `settings-sections`,
                 /// `extensions`, `commands`, `scoped-commands`, `importable`. Event:
-                /// `plugins-changed`.
+                /// `plugins-changed`, which counts as a `keybindings`, `catalog` and
+                /// `mentionables` change too (plugins bring commands, panels and
+                /// things to mention).
                 Plugins,
                 /// Reads: `mentionables`. Event: `mentionables-changed`.
                 Mentionables,
@@ -10928,8 +10930,8 @@ pub mod hal {
                 /// change here counts as a `threads` change as well.
                 Models,
                 /// App-wide settings and status. Reads: `claude-config`,
-                /// `idle-session-minutes`, `new-thread-defaults`, `toolchain`,
-                /// `log-to-disk`, `app-info`, `update-status`.
+                /// `prompt-cache-1h`, `idle-session-minutes`, `new-thread-defaults`,
+                /// `toolchain`, `log-to-disk`, `app-info`, `update-status`.
                 Settings,
             }
             impl ::core::fmt::Debug for Topic {

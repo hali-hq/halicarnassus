@@ -172,6 +172,14 @@ impl Plugin for Sidebar {
         if view.surface == "settings" {
             return self.settings(highlighted_setting(view).as_deref());
         }
+        // Ages count in minutes, in the list and the archive alike: draw
+        // them again once a minute, since nothing else needs to while the
+        // threads are quiet.
+        if self.ages_timer.is_none() {
+            let token = timer_token(AGES_TIMER);
+            host::set_timer(60_000, &token);
+            self.ages_timer = Some(token);
+        }
         if let Some(archive) = &self.archive {
             return self.render_archive(archive);
         }
@@ -192,13 +200,6 @@ impl Plugin for Sidebar {
             .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
         let now = host::now();
-        // Ages count in minutes: draw them again once a minute, since
-        // nothing else needs to while the threads are quiet.
-        if self.ages_timer.is_none() {
-            let token = timer_token(AGES_TIMER);
-            host::set_timer(60_000, &token);
-            self.ages_timer = Some(token);
-        }
         self.plugin_names =
             if threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_)))) {
                 host::plugins().into_iter().map(|p| (p.id, p.name)).collect()
