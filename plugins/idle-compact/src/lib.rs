@@ -366,8 +366,12 @@ impl Plugin for IdleCompact {
         host::sliders(&[(SLIDER.to_owned(), CUSTOM + 1)]);
         self.min_tokens = host::kv_get(MIN_TOKENS_KEY).and_then(|v| v.parse().ok());
         // A fresh tag per load: an earlier build's timer chain still fires
-        // into this one, and must not double up with ours.
-        self.generation = host::now();
+        // into this one, and must not double up with ours. Random, not the
+        // time: two loads within a second would share it.
+        self.generation = {
+            use std::hash::BuildHasher;
+            std::collections::hash_map::RandomState::new().hash_one(host::now())
+        };
         self.restart();
     }
 

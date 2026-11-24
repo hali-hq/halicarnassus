@@ -135,8 +135,12 @@ struct Browser {
     downloads: Vec<WebviewDownload>,
     /// Waiting for the user to allow web pages; retried on `plugins-changed`.
     waiting: bool,
-    /// Why pages can't be opened (declined, or the host can't).
+    /// Why no page can be opened (web pages declined); retried on
+    /// `plugins-changed`, like `waiting`.
     error: Option<String>,
+    /// Why one reference's page couldn't be opened: that pane says so, the
+    /// others still open theirs. Retried on `plugins-changed` too.
+    failed: BTreeMap<String, String>,
     /// The keys, as bound now (read on the first render).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// What we last put in the catalog.
@@ -245,7 +249,7 @@ impl Plugin for Browser {
             .when_some(info.as_ref().and_then(|i| i.error.clone()), |d, err| {
                 d.child(error_bar(view.id, &err))
             })
-            .child(match (handle, &self.error) {
+            .child(match (handle, self.error.as_ref().or_else(|| self.failed.get(&reference))) {
                 (Some(_), _) => div().id(node).flex_1().min_h_0().w_full().bg("app-bg"),
                 (None, Some(err)) => notice(err),
                 (None, None) if self.waiting => notice("Waiting for you to allow web pages…"),
@@ -265,6 +269,8 @@ impl Plugin for Browser {
             HostEvent::PluginsChanged => {
                 // Maybe the user answered the "web" question: try again.
                 self.waiting = false;
+                self.error = None;
+                self.failed.clear();
                 host::request_render();
             }
             HostEvent::KeybindingsChanged => self.keys = None,
@@ -591,7 +597,7 @@ impl Browser {
         {
             return Some(page.handle);
         }
-        if self.waiting || self.error.is_some() {
+        if self.waiting || self.error.is_some() || self.failed.contains_key(reference) {
             return None;
         }
         let saved = self.pages.get(reference).cloned();
@@ -611,13 +617,13 @@ impl Browser {
                 Some(handle)
             }
             Err(err) => {
-                if matches!(
-                    host::capability("web"),
-                    CapabilityState::Waiting | CapabilityState::Unasked
-                ) {
-                    self.waiting = true;
-                } else {
-                    self.error = Some(err);
+                match host::capability("web") {
+                    CapabilityState::Waiting | CapabilityState::Unasked => self.waiting = true,
+                    // Allowed: something about this page (its URL), not all of them.
+                    CapabilityState::Allowed => {
+                        self.failed.insert(reference.to_owned(), err);
+                    }
+                    _ => self.error = Some(err),
                 }
                 None
             }

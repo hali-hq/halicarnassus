@@ -13,7 +13,10 @@
 //! (`author:` for authors), `a` shows every branch or just HEAD's history.
 //! The list is read again a moment after any thread's turn ends.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use hal_sdk::{
     process::{self, Output, Spawn},
@@ -40,6 +43,18 @@ const INFO: &str = "info";
 /// Commits read first, then per page.
 const FIRST_PAGE: usize = 400;
 const PAGE: usize = 2000;
+/// Commits read again at most when the list is refreshed (after a turn):
+/// well under the host's 4 MB of a process's output, which a list scrolled
+/// deep into a big history would overrun.
+/// (A record is about 250 bytes.)
+const MAX_REFRESH: usize = 12_000;
+
+/// How many commits a refresh reads: what's loaded, and at least through
+/// the picked one (so it stays in the list), within [`MAX_REFRESH`].
+fn refresh_count(loaded: usize, picked: Option<usize>) -> usize {
+    let through_pick = picked.map_or(0, |ix| ix + NEAR_END);
+    loaded.max(through_pick).clamp(FIRST_PAGE, MAX_REFRESH)
+}
 /// The next page loads when the picked or drawn rows come this close to the end.
 const NEAR_END: usize = 100;
 const MAX_DIFF_LINES: usize = 20_000;
@@ -58,6 +73,16 @@ const REFRESH_MS: u32 = 1500;
 const ALL_KEY: &str = "all-branches";
 /// Cached commits' details and diffs at most, before the rest are dropped.
 const MAX_CACHED: usize = 200;
+/// In the saved state, beside the picked commit per repository: the splits.
+const SPLIT_KEY: &str = "split";
+const DETAIL_SPLIT_KEY: &str = "detail-split";
+
+/// Saved split sizes, if `value` is some.
+fn split_sizes(value: &json::Value) -> Option<Vec<f32>> {
+    let sizes: Vec<f32> =
+        value.as_array()?.iter().filter_map(|v| Some(v.as_f64()? as f32)).collect();
+    (sizes.len() >= 2 && sizes.iter().all(|s| s.is_finite() && *s > 0.)).then_some(sizes)
+}
 
 /// Keys taken while a history view has the keyboard: (name, title, defaults).
 const KEYS: [(&str, &str, &[&str]); 14] = [
@@ -91,11 +116,27 @@ struct Diff {
     cut: bool,
 }
 
+/// The list's row keys as last drawn, kept so a render doesn't format one
+/// per loaded commit.
+#[derive(Default)]
+struct RowKeys {
+    generation: u64,
+    selected: Option<usize>,
+    keys: Vec<String>,
+}
+
+/// A row of the commit list: `<generation>#<index>`, with `*` when picked
+/// (so the old and the new pick draw again).
+fn row_key(generation: u64, ix: usize, selected: bool) -> String {
+    format!("{generation}#{ix}{}", if selected { "*" } else { "" })
+}
+
 /// One repository's history, shared by the views that show it.
 #[derive(Default)]
 struct Repo {
     query: Query,
     commits: Vec<Commit>,
+    row_keys: RefCell<RowKeys>,
     rows: Vec<Row>,
     lanes: Lanes,
     index: HashMap<String, usize>,
@@ -110,6 +151,9 @@ struct Repo {
     stale: bool,
     /// Wants the next page.
     more: bool,
+    /// The pick was in the list before a refresh: page on until it is again
+    /// (it may lie past what a refresh reads).
+    refind: bool,
     /// git gave fewer commits than asked: there are no more.
     done: bool,
     /// What git said when the last run failed.
@@ -156,6 +200,28 @@ impl Repo {
         Some((hash, ix))
     }
 
+    /// The list's row keys: what changed since the last call is redone.
+    fn row_keys(&self) -> Vec<String> {
+        let selected = self.selected_ix();
+        let generation = self.generation;
+        let mut cache = self.row_keys.borrow_mut();
+        if cache.generation != generation || cache.keys.len() > self.commits.len() {
+            *cache = RowKeys { generation, selected: None, keys: Vec::new() };
+        }
+        if cache.selected != selected {
+            for ix in [cache.selected, selected].into_iter().flatten() {
+                if let Some(key) = cache.keys.get_mut(ix) {
+                    *key = row_key(generation, ix, Some(ix) == selected);
+                }
+            }
+            cache.selected = selected;
+        }
+        for ix in cache.keys.len()..self.commits.len() {
+            cache.keys.push(row_key(generation, ix, Some(ix) == selected));
+        }
+        cache.keys.clone()
+    }
+
     /// Start over: the list is read again from the first commit.
     fn restart(&mut self) {
         self.stale = true;
@@ -185,6 +251,11 @@ impl Repo {
         let lost = self.selected.as_ref().is_some_and(|h| !self.index.contains_key(h));
         if self.selected.is_none() || (lost && self.query.searching() && skip == 0) {
             self.selected = self.commits.first().map(|c| c.hash.clone());
+        }
+        // Read again, the pick isn't in the list yet: the next page.
+        self.refind &= lost && !self.done;
+        if self.refind {
+            self.more = true;
         }
         if skip == 0 && !self.query.searching() {
             self.head = self.find_head();
@@ -273,11 +344,17 @@ impl Plugin for History {
         self.all = host::kv_get(ALL_KEY).is_some();
         self.split = vec![0.45, 0.55];
         self.detail_split = vec![0.4, 0.6];
-        // The commit picked per repository, kept over a reload.
+        // The commit picked per repository, and the splits, kept over a reload.
         if let Some(json::Value::Object(picked)) = previous.as_deref().and_then(json::Value::parse)
         {
             for (dir, hash) in picked {
-                if let Some(hash) = hash.as_str() {
+                if let Some(sizes) = split_sizes(&hash) {
+                    match dir.as_str() {
+                        SPLIT_KEY => self.split = sizes,
+                        DETAIL_SPLIT_KEY => self.detail_split = sizes,
+                        _ => {}
+                    }
+                } else if let Some(hash) = hash.as_str() {
                     let mut repo = Repo::new(self.all);
                     repo.selected = Some(hash.to_owned());
                     self.repos.insert(dir, repo);
@@ -294,12 +371,18 @@ impl Plugin for History {
     }
 
     fn save_state(&self) -> Option<String> {
-        let picked: Vec<(&str, &str)> = self
+        // Repositories by their (absolute) paths, so the splits' names can't
+        // be taken for one; older builds skip what isn't a string.
+        let mut state: BTreeMap<String, json::Value> = self
             .repos
             .iter()
-            .filter_map(|(dir, r)| Some((dir.as_str(), r.selected.as_deref()?)))
+            .filter_map(|(dir, r)| Some((dir.clone(), json::Value::String(r.selected.clone()?))))
             .collect();
-        Some(props(&picked))
+        for (key, sizes) in [(SPLIT_KEY, &self.split), (DETAIL_SPLIT_KEY, &self.detail_split)] {
+            let sizes = sizes.iter().map(|&s| json::Value::Number(f64::from(s))).collect();
+            state.insert(key.to_owned(), json::Value::Array(sizes));
+        }
+        Some(json::Value::Object(state).to_string())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -569,7 +652,9 @@ impl History {
             repo.stale = false;
             repo.more = false;
             repo.generation += 1;
-            (0, repo.commits.len().max(FIRST_PAGE))
+            let picked = repo.selected_ix();
+            repo.refind = picked.is_some() && !repo.query.searching();
+            (0, refresh_count(repo.commits.len(), picked))
         } else if repo.more && !repo.done && repo.loading.is_none() {
             repo.more = false;
             (repo.commits.len(), PAGE)
@@ -678,9 +763,16 @@ impl History {
     /// One of our processes exited: read what it said.
     fn finished(&mut self, id: &str, code: Option<i32>) {
         let Some(job) = self.jobs.remove(id) else { return };
-        let out = Output::new(id).read_string();
+        let mut output = Output::new(id);
+        let out = output.read_string();
         process::forget(id);
-        let ok = code == Some(0);
+        // The host keeps a process's last 4 MB: past that, the start (and the
+        // first record) is gone, so what's left can't be read.
+        let cut = output.missed > 0;
+        let ok = code == Some(0) && !cut;
+        let failure = |out: &str| {
+            if cut { "git said more than the app can read.".to_owned() } else { git::failure(out) }
+        };
         match job {
             Job::Log { dir, generation, skip, asked } => {
                 let Some(repo) = self.repos.get_mut(&dir) else { return };
@@ -696,7 +788,7 @@ impl History {
                         host::scroll_to_child(&log_list(&dir), ix as u32);
                     }
                 } else {
-                    repo.error = Some(git::failure(&out));
+                    repo.error = Some(failure(&out));
                     repo.read = true;
                     repo.done = true;
                 }
@@ -723,7 +815,7 @@ impl History {
                     }
                     Some(detail) => Loaded::Ready(detail),
                     None if ok => Loaded::Failed("git's answer made no sense.".into()),
-                    None => Loaded::Failed(git::failure(&out)),
+                    None => Loaded::Failed(failure(&out)),
                 };
                 repo.details.insert(hash, state);
                 self.kick(0);
@@ -915,6 +1007,11 @@ impl History {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         // Most carry "<repo>|<what>".
         let (dir, what) = arg.rsplit_once('|').unwrap_or((arg, ""));
+        // The file's whole path, which may have a `|` of its own.
+        if name == "open-file" {
+            host::open(&Ref::file(arg.to_owned()).as_string(), Placement::Beside);
+            return;
+        }
         match name {
             "focus" => {
                 if let Ok(view) = arg.parse() {
@@ -955,7 +1052,6 @@ impl History {
             "all" => self.set_all(!self.all),
             "clear-search" => self.search(dir, ""),
             "copy" => copy_hash(what),
-            "open-file" => host::open(&Ref::file(what.to_owned()).as_string(), Placement::Beside),
             _ => {}
         }
     }
@@ -1198,15 +1294,9 @@ impl History {
                 false => message("No commits yet.", None),
             }
         } else {
-            let selected = repo.selected_ix();
-            let generation = repo.generation;
-            let mut keys: Vec<String> = (0..repo.commits.len())
-                .map(|ix| {
-                    format!("{generation}#{ix}{}", if Some(ix) == selected { "*" } else { "" })
-                })
-                .collect();
+            let mut keys = repo.row_keys();
             if !repo.done {
-                keys.push(format!("more#{generation}#{}", repo.loading.is_some()));
+                keys.push(format!("more#{}#{}", repo.generation, repo.loading.is_some()));
             }
             list(log_list(dir), keys, false)
         };
@@ -1408,7 +1498,7 @@ fn diff_pane(dir: &str, diff: Option<&Loaded<Diff>>, detail: &Detail, ix: usize)
             d.child(
                 icon_button("file")
                     .tooltip("Open the file as it is now")
-                    .on_click(action("open-file", format!("{dir}|{dir}/{}", file.path))),
+                    .on_click(action("open-file", format!("{dir}/{}", file.path))),
             )
         });
     let body = match diff {
@@ -1777,3 +1867,76 @@ fn key_label(keys: &[String]) -> String {
 }
 
 export_plugin!(History);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(hash: &str) -> Commit {
+        Commit {
+            hash: hash.into(),
+            parents: Vec::new(),
+            author: String::new(),
+            email: String::new(),
+            time: 0,
+            date: String::new(),
+            refs: Vec::new(),
+            subject: String::new(),
+        }
+    }
+
+    fn fresh(repo: &Repo) -> Vec<String> {
+        let selected = repo.selected_ix();
+        (0..repo.commits.len())
+            .map(|ix| row_key(repo.generation, ix, Some(ix) == selected))
+            .collect()
+    }
+
+    #[test]
+    fn row_keys_follow_the_list_and_the_pick() {
+        let mut repo = Repo::new(false);
+        repo.take(0, 2, vec![commit("a"), commit("b")]);
+        assert_eq!(repo.row_keys(), fresh(&repo));
+        assert!(repo.row_keys()[0].ends_with('*'));
+        repo.selected = Some("b".into());
+        assert_eq!(repo.row_keys(), fresh(&repo));
+        repo.take(2, 2, vec![commit("c")]);
+        assert_eq!(repo.row_keys(), fresh(&repo));
+        // Read again from the start: a new generation, fewer commits.
+        repo.take(0, 2, vec![commit("c")]);
+        assert_eq!(repo.row_keys(), fresh(&repo));
+        assert_eq!(repo.row_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_reads_through_the_pick() {
+        assert_eq!(refresh_count(50, None), FIRST_PAGE);
+        assert_eq!(refresh_count(3000, Some(10)), 3000);
+        assert_eq!(refresh_count(2000, Some(5000)), 5000 + NEAR_END);
+        assert_eq!(refresh_count(50_000, Some(40_000)), MAX_REFRESH);
+    }
+
+    #[test]
+    fn a_pick_lost_by_a_refresh_is_paged_back_to() {
+        let mut repo = Repo::new(false);
+        repo.take(0, 2, vec![commit("a"), commit("b")]);
+        repo.selected = Some("z".into());
+        repo.refind = true;
+        // Read again: two commits, more to come, the pick not among them.
+        repo.take(0, 2, vec![commit("a"), commit("b")]);
+        assert!(repo.refind && repo.more);
+        repo.more = false;
+        repo.take(2, 2, vec![commit("y"), commit("z")]);
+        assert!(!repo.refind && !repo.more);
+        assert_eq!(repo.selected_ix(), Some(3));
+    }
+
+    #[test]
+    fn splits_load_only_when_they_make_sense() {
+        let parse = |s: &str| split_sizes(&json::Value::parse(s).unwrap());
+        assert_eq!(parse("[0.3, 0.7]"), Some(vec![0.3, 0.7]));
+        assert_eq!(parse("[1]"), None);
+        assert_eq!(parse("[0.5, -1]"), None);
+        assert_eq!(parse("\"abc123\""), None);
+    }
+}

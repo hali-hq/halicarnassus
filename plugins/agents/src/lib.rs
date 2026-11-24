@@ -69,7 +69,16 @@ struct Agents {
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
-    ticking: bool,
+    /// The pending tick's token. Timers outlive a reload: one an earlier
+    /// instance armed has another token and is dropped, so the chains
+    /// don't double up.
+    ticking: Option<String>,
+}
+
+/// A timer token no other instance has used.
+fn fresh_token(name: &str) -> String {
+    use std::hash::BuildHasher;
+    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
 }
 
 /// A call with what the host knows of its task.
@@ -126,9 +135,10 @@ impl Plugin for Agents {
             return div();
         };
         let agents = self.agents(&thread);
-        if agents.iter().any(|a| a.status == Status::Running) && !self.ticking {
-            self.ticking = true;
-            host::set_timer(TICK_MS, "tick");
+        if agents.iter().any(|a| a.status == Status::Running) && self.ticking.is_none() {
+            let token = fresh_token("tick");
+            host::set_timer(TICK_MS, &token);
+            self.ticking = Some(token);
         }
         match view.surface.as_str() {
             SUMMARY => summary(&agents),
@@ -143,9 +153,11 @@ impl Plugin for Agents {
             self.view = Some((view.id, thread));
         }
         match event {
-            UiEvent::Timer(_) => {
-                self.ticking = false;
-                host::request_render();
+            UiEvent::Timer(t) => {
+                if self.ticking.as_ref() == Some(&t) {
+                    self.ticking = None;
+                    host::request_render();
+                }
             }
             UiEvent::Action(action) => self.action(&action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),

@@ -512,7 +512,37 @@ pub fn file_stamp() -> String {
 
 // ---- Claims ---------------------------------------------------------------------------
 
+/// The claims, less those on issues closed in the main checkout since they
+/// were claimed (dropped from the file too). A claim finished on a branch
+/// stays until the branch merges and closes the issue there; one left
+/// behind (closed by hand, or before claims were released) would otherwise
+/// keep a reopened issue in progress, not ready, and refuse anyone else's
+/// claim. A claim newer than the closing is kept: the issue was reopened
+/// on a branch, and main hasn't seen that yet.
 pub fn load_claims(place: &Place) -> BTreeMap<String, Claim> {
+    let mut claims = read_claims(place);
+    let main = place.main_tasks();
+    let stale = drop_closed(&mut claims, |id| {
+        load(&main, id).ok().filter(|i| i.status.closed()).map(|i| i.updated)
+    });
+    if stale && let Err(err) = save_claims(place, &claims) {
+        host::log(&format!("[tasks] dropping old claims: {err}"));
+    }
+    claims
+}
+
+/// Drop the claims on issues closed (`closed_at`: when, if they are) no
+/// earlier than they were claimed; whether any were.
+fn drop_closed(
+    claims: &mut BTreeMap<String, Claim>,
+    closed_at: impl Fn(&str) -> Option<u64>,
+) -> bool {
+    let before = claims.len();
+    claims.retain(|id, claim| closed_at(id).is_none_or(|at| at < claim.at));
+    claims.len() != before
+}
+
+fn read_claims(place: &Place) -> BTreeMap<String, Claim> {
     let Ok(bytes) = host::read_file(&format!("{}/{CLAIMS}", place.main_tasks())) else {
         return BTreeMap::new();
     };
@@ -558,6 +588,22 @@ pub fn save_claims(place: &Place, claims: &BTreeMap<String, Claim>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_on_closed_issues_are_dropped() {
+        let claim = |finished| Claim { thread: "t".into(), at: 1, finished };
+        let mut claims = BTreeMap::from([
+            ("T-open".to_owned(), claim(false)),
+            ("T-done".to_owned(), claim(true)),
+            ("T-gone".to_owned(), claim(false)),
+        ]);
+        assert!(drop_closed(&mut claims, |id| (id == "T-done").then_some(1)));
+        assert_eq!(claims.keys().collect::<Vec<_>>(), ["T-gone", "T-open"]);
+        assert!(!drop_closed(&mut claims, |_| None));
+        // Claimed after main's copy was closed: reopened on a branch.
+        assert!(!drop_closed(&mut claims, |id| (id == "T-open").then_some(0)));
+        assert!(claims.contains_key("T-open"));
+    }
 
     #[test]
     fn hand_typed_blocker_ids_are_normalized() {

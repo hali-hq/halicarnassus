@@ -45,7 +45,31 @@ impl Tiling {
         changed
     }
 
+    /// The sidebar is one view, drawn in one pane (its slot is `sidebar`
+    /// wherever it is): this layout shows it, in front or in a tab behind.
+    pub(super) fn sidebar_here(&self) -> bool {
+        self.showing(SIDEBAR).is_some() || self.hidden_tab_showing(SIDEBAR).is_some()
+    }
+
+    /// Bring up the sidebar where it's shown (focused, its tab in front)
+    /// rather than show it a second time. Returns its pane and whether
+    /// anything changed; `None` if this layout doesn't show it.
+    pub(super) fn raise_sidebar(&mut self) -> Option<(u32, bool)> {
+        if let Some(id) = self.showing(SIDEBAR) {
+            let changed = self.focused != id;
+            self.focus(id);
+            return Some((id, changed));
+        }
+        self.reveal_hidden_tab(SIDEBAR).map(|id| (id, true))
+    }
+
     pub(super) fn place(&mut self, reference: &str, placement: Placement) -> bool {
+        // Never two sidebars, however it's asked for (beside included).
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
+        {
+            return changed;
+        }
         // Fixed panels (the sidebar, Files…) never take a content pane's place:
         // shown already, they're focused; the sidebar docks back on the left;
         // anything else gets a pane of its own beside. Picking one from a
@@ -334,6 +358,11 @@ impl Tiling {
         pane: Option<u32>,
     ) -> Result<u32, String> {
         let gone = || format!("“{reference}” didn't land in a pane.");
+        if reference == SIDEBAR
+            && let Some((id, _)) = self.raise_sidebar()
+        {
+            return Ok(id);
+        }
         let Some(target) = pane else {
             let placement = match how {
                 How::Tab => match self.target_pane() {
@@ -468,6 +497,22 @@ impl Tiling {
             }
         }
         closed
+    }
+
+    /// Panes still showing `thread`, which is gone, show their picker.
+    /// Returns whether any did.
+    pub fn blank_thread(&mut self, thread: &str) -> bool {
+        let reference = Ref::thread(thread).as_string();
+        let mut changed = false;
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id)
+                && p.show == reference
+            {
+                p.show.clear();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Focus the pane showing `reference` (bringing its tab to the front)

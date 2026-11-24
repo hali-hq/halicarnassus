@@ -98,6 +98,20 @@ impl Workspaces {
         self.list.iter_mut().map(|w| &mut w.tiling)
     }
 
+    /// Thread `thread` is gone: panes of the workspaces off screen that
+    /// still show it (the last one in theirs) show their picker instead.
+    /// Returns whether any did.
+    pub fn blank_offscreen(&mut self, thread: &str) -> bool {
+        let active = self.active;
+        let mut changed = false;
+        for (ix, ws) in self.list.iter_mut().enumerate() {
+            if ix != active {
+                changed |= ws.tiling.blank_thread(thread);
+            }
+        }
+        changed
+    }
+
     /// The tab bar shows (and the trees lose the title bar) with two or more.
     pub fn has_tabs(&self) -> bool {
         self.list.len() > 1
@@ -786,10 +800,19 @@ impl Persist for Workspaces {
 
     fn from_json(value: &Value) -> Option<Self> {
         let mut list: Vec<Workspace> = Vec::new();
-        for item in value.get("list")?.as_array()? {
-            let Some(tiling) = item.get("tiling").and_then(Tiling::from_json) else {
+        let saved_active = value.get("active").and_then(usize::from_json).unwrap_or(0);
+        // `active` counts the saved list; it moves down past what's skipped.
+        let mut active = None;
+        for (ix, item) in value.get("list")?.as_array()?.iter().enumerate() {
+            if item.as_object().is_none() {
                 continue;
-            };
+            }
+            if ix <= saved_active {
+                active = Some(list.len());
+            }
+            // A tree this build can't read leaves the workspace (its name,
+            // project and place in the list) with a fresh layout.
+            let tiling = item.get("tiling").and_then(Tiling::from_json).unwrap_or_default();
             let id = item.get("id").and_then(u32::from_json).unwrap_or(0);
             // Ids must be unique and keep their trees' ranges in u32 (a
             // hand-edited file): anything else gets the lowest free one.
@@ -808,8 +831,7 @@ impl Persist for Workspaces {
         if list.is_empty() {
             return None;
         }
-        let active =
-            value.get("active").and_then(usize::from_json).unwrap_or(0).min(list.len() - 1);
+        let active = active.unwrap_or(0).min(list.len() - 1);
         Some(Workspaces { list, active, menu: None, sent_offscreen: None, sent_context: None })
     }
 }
@@ -836,6 +858,39 @@ mod tests {
         w.list.push(Workspace::new(1, Tiling::for_workspace(SPAN, None)));
         w.list.push(Workspace::new(2, Tiling::for_workspace(2 * SPAN, None)));
         w
+    }
+
+    #[test]
+    fn a_gone_thread_off_screen_is_no_longer_shown() {
+        let mut w = three();
+        let show = |t: &mut Tiling| assert!(t.put("thread:x", How::Replace, None).is_ok());
+        show(&mut w.list[0].tiling);
+        show(&mut w.list[1].tiling);
+        assert!(w.list[1].tiling.references().contains(&"thread:x".to_owned()));
+        assert!(w.blank_offscreen("x"));
+        assert!(!w.list[1].tiling.references().contains(&"thread:x".to_owned()));
+        // The one on screen is `fix_threads`' to point elsewhere as it draws.
+        assert!(w.list[0].tiling.references().contains(&"thread:x".to_owned()));
+        assert!(!w.blank_offscreen("x"));
+    }
+
+    #[test]
+    fn an_unreadable_tree_keeps_its_workspace_and_the_active_one() {
+        let mut w = three();
+        w.list[1].name = Some("broken".into());
+        let Value::Object(mut map) = w.to_json() else { panic!() };
+        let Some(Value::Array(list)) = map.get_mut("list") else { panic!() };
+        if let Some(Value::Object(ws)) = list.get_mut(1) {
+            ws.insert("tiling".into(), Value::String("not a tree".into()));
+        }
+        // Something that isn't a workspace at all, before them.
+        list.insert(0, Value::Null);
+        // The third workspace, counting the junk.
+        map.insert("active".into(), 3usize.to_json());
+        let back = Workspaces::from_json(&Value::Object(map)).unwrap();
+        assert_eq!(ids(&back), [0, 1, 2]);
+        assert_eq!(back.list[1].name.as_deref(), Some("broken"));
+        assert_eq!(back.active, 2);
     }
 
     fn ids(w: &Workspaces) -> Vec<u32> {

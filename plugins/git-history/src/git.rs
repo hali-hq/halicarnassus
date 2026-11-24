@@ -157,17 +157,20 @@ pub fn failure(out: &str) -> String {
 
 /// One commit in full: `$1` the commit. Prints its fields, then the files
 /// it changed against its first parent (or nothing, for a root commit) as
-/// `--raw` and `--numstat`, NUL-separated.
+/// `--raw` and `--numstat`, NUL-separated. What git says on stderr (warnings
+/// such as "exhaustive rename detection was skipped") would land in the
+/// fields, so it shows only when `git show` fails (its `fatal:` is read).
 pub const DETAIL: &str = r#"
 c="$1"
 git show -s --no-color --decorate=full --date=format-local:'%Y-%m-%d %H:%M' \
-  --format='%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%ce%x1f%cd%x1f%D%x1f%B' "$c" -- || exit 1
+  --format='%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%ce%x1f%cd%x1f%D%x1f%B' "$c" -- 2>/dev/null \
+  || { git show -s --format=%H "$c" -- >/dev/null; exit 1; }
 p=$(git rev-parse --verify -q "$c^1") || p=$(git hash-object -t tree /dev/null)
 printf '\036BASE %s\n' "$p"
 printf '\036RAW\n'
-git -c core.quotepath=off diff --no-color --raw -z -M "$p" "$c" --
+git -c core.quotepath=off diff --no-color --raw -z -M "$p" "$c" -- 2>/dev/null
 printf '\036NUMSTAT\n'
-git -c core.quotepath=off diff --no-color --numstat -z -M "$p" "$c" --
+git -c core.quotepath=off diff --no-color --numstat -z -M "$p" "$c" -- 2>/dev/null
 "#;
 
 /// One file's diff in a commit: `$1` the base, `$2` the commit, `$3` the
@@ -414,6 +417,50 @@ fn hunk_starts(rest: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `sh -c script` in `dir` with `args`, as the plugin does; stdout
+    /// and stderr together, as the host keeps them.
+    fn sh(dir: &std::path::Path, script: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exec 2>&1\n{script}"))
+            .arg("sh")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("sh runs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn details_leave_out_what_git_warns() {
+        let dir = std::env::temp_dir().join(format!("git-history-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two renames with a rename limit of 1: git warns that it skipped
+        // exhaustive rename detection, on stderr.
+        sh(
+            &dir,
+            "git init -q . && git config user.name t && git config user.email t@t \
+             && git config diff.renameLimit 1 \
+             && printf 'one\\ntwo\\nthree\\n' > a && printf 'four\\nfive\\nsix\\n' > b \
+             && git add . && git commit -qm first \
+             && git mv a c && git mv b d && printf 'x\\n' >> c && printf 'y\\n' >> d && git commit -aqm second",
+            &[],
+        );
+        let out = sh(&dir, DETAIL, &["HEAD"]);
+        // A commit that isn't there still says why.
+        let missing = sh(&dir, DETAIL, &["nope"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failure(&missing).contains("nope"), "{missing}");
+        let detail = parse_detail(&out).expect("details read");
+        assert_eq!((detail.subject.as_str(), detail.body.as_str()), ("second", ""));
+        let mut paths: Vec<&str> = detail.files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["a", "b", "c", "d"]);
+    }
 
     #[test]
     fn reads_the_log() {

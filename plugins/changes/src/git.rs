@@ -13,10 +13,11 @@
 //! on a branch of its own, the same as above; on the main checkout's
 //! branch, everything not committed yet.
 
-/// The scan: prints a header, then the changed files, then the
-/// repository's worktrees. Positional args are the files the thread edited
-/// (absolute), used only on the main checkout's branch; `--all` instead
-/// takes every change not committed yet there.
+/// The scan: prints a header, then the changed files (paths as they are:
+/// `core.quotePath` would print `é.txt` as `"\303\251.txt"`, which then names
+/// no file), then the repository's worktrees. Positional args are the files
+/// the thread edited (absolute), used only on the main checkout's branch;
+/// `--all` instead takes every change not committed yet there.
 pub const SCAN: &str = r#"
 all=""
 [ "$1" = --all ] && { all=1; shift; }
@@ -59,11 +60,11 @@ else
 fi
 echo "TOP $top"
 echo "@@NUMSTAT"
-git diff --no-renames --numstat "$base" -- "$@"
+git -c core.quotePath=false diff --no-renames --numstat "$base" -- "$@"
 echo "@@STATUS"
-git diff --no-renames --name-status "$base" -- "$@"
+git -c core.quotePath=false diff --no-renames --name-status "$base" -- "$@"
 echo "@@UNTRACKED"
-git ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
+git -c core.quotePath=false ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
   n=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
   printf '%s\t%s\n' "${n:-0}" "$f"
 done
@@ -75,10 +76,10 @@ git worktree list --porcelain
 /// "new" for an untracked file.
 pub const DIFF: &str = r#"
 if [ "$3" = new ]; then
-  git diff --no-index -- /dev/null "$2"
+  git -c core.quotePath=false diff --no-index -- /dev/null "$2"
   exit 0
 fi
-git diff --no-renames "$1" -- "$2"
+git -c core.quotePath=false diff --no-renames "$1" -- "$2"
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,10 +410,12 @@ mod tests {
         git(&["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         std::fs::write(repo.join("b.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("é.txt"), "one\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("é.txt"), "two\n").unwrap();
         let outside = std::env::temp_dir().join("hal-changes-outside.txt");
         std::fs::write(repo.join("c.txt"), "new\n").unwrap();
         let scan = |edited: &[&std::path::Path]| {
@@ -420,16 +423,21 @@ mod tests {
                 .args(["-c", SCAN, "sh"])
                 .args(edited)
                 .current_dir(&repo)
+                // `core.quotePath` as git has it by default.
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .unwrap();
             let scan = parse_scan(&String::from_utf8_lossy(&out.stdout)).unwrap().unwrap();
             scan.files.into_iter().map(|f| f.path).collect::<Vec<_>>()
         };
         assert_eq!(scan(&[&repo.join("a.txt"), &outside]), ["a.txt"]);
+        // Not quoted (`"\303\251.txt"`).
+        assert_eq!(scan(&[&repo.join("é.txt")]), ["é.txt"]);
         // Nothing left inside: no files, not every change in the checkout.
         assert!(scan(&[&outside]).is_empty());
         // The pane's scan: every change not committed yet, new files too.
-        assert_eq!(scan(&[std::path::Path::new("--all")]), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(scan(&[std::path::Path::new("--all")]), ["a.txt", "b.txt", "c.txt", "é.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

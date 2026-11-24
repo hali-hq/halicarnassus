@@ -100,6 +100,11 @@ impl Tiling {
     /// shows it already, that one comes to the front. Returns whether the
     /// tree changed.
     pub fn open_in_tab(&mut self, reference: &str) -> bool {
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
+        {
+            return changed;
+        }
         let Some(pane) = self.target_pane() else { return self.open(reference, Placement::Beside) };
         let Some(p) = self.root.pane_mut(pane) else { return false };
         match p.tab_showing(reference) {
@@ -135,6 +140,11 @@ impl Tiling {
     pub(super) fn drop_tab(&mut self, pane: u32, reference: &str, ix: Option<usize>) -> bool {
         if Ref::parse(reference).is_none() {
             return false;
+        }
+        if reference == SIDEBAR
+            && let Some((_, changed)) = self.raise_sidebar()
+        {
+            return changed;
         }
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.add_tab(reference);

@@ -44,7 +44,10 @@ fn log_of(view: &ViewInfo) -> Option<Option<String>> {
 pub struct Logs {
     /// What each open log has, by reference.
     shown: HashMap<String, Shown>,
-    ticking: bool,
+    /// The pending tick's token. Timers outlive a reload: one an earlier
+    /// instance armed has another token and is dropped, so the chains
+    /// don't double up.
+    ticking: Option<String>,
     /// What's in the catalog now (references).
     published: Option<Vec<String>>,
     /// Its keys, as bound now (`None`: ask again).
@@ -73,9 +76,8 @@ impl Logs {
             self.fetch();
             self.publish();
         }
-        if !self.ticking {
-            self.ticking = true;
-            host::set_timer(TICK_MS, TICK);
+        if self.ticking.is_none() {
+            self.arm();
         }
         let shown = &self.shown[&key];
         let title = match &plugin {
@@ -214,9 +216,21 @@ impl Logs {
         }
     }
 
+    fn arm(&mut self) {
+        use std::hash::BuildHasher;
+        let n = std::collections::hash_map::RandomState::new().hash_one(());
+        let token = format!("{TICK}:{n:x}");
+        host::set_timer(TICK_MS, &token);
+        self.ticking = Some(token);
+    }
+
     /// Ask every open log for its new lines; keep asking while any is on
-    /// screen.
-    pub fn tick(&mut self) {
+    /// screen. `token`: the timer's (one an earlier instance armed is dropped).
+    pub fn tick(&mut self, token: &str) {
+        if self.ticking.as_deref() != Some(token) {
+            return;
+        }
+        self.ticking = None;
         let views = host::views();
         let offscreen = host::offscreen();
         let before = self.shown.len();
@@ -229,9 +243,8 @@ impl Logs {
         if self.fetch() {
             host::request_render();
         }
-        self.ticking = !self.shown.is_empty();
-        if self.ticking {
-            host::set_timer(TICK_MS, TICK);
+        if !self.shown.is_empty() {
+            self.arm();
         }
     }
 
@@ -252,7 +265,7 @@ impl Logs {
     }
 
     pub fn is_timer(token: &str) -> bool {
-        token == TICK
+        token.strip_prefix(TICK).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
     }
 
     /// An action from a log pane (or the disk switch in Settings). Whether
@@ -400,4 +413,22 @@ fn clock(at_ms: u64) -> String {
 /// "17:40", local time.
 fn hh_mm(at_ms: u64) -> String {
     clock(at_ms).chars().take(5).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_ticks_are_told_apart() {
+        assert!(Logs::is_timer("log-tick:1f"));
+        // An earlier build's token.
+        assert!(Logs::is_timer("log-tick"));
+        assert!(!Logs::is_timer("log-tickle"));
+        assert!(!Logs::is_timer("focus-name"));
+        // A tick this instance didn't arm is dropped (and doesn't re-arm).
+        let mut logs = Logs::default();
+        logs.tick("log-tick:1f");
+        assert!(logs.ticking.is_none());
+    }
 }
