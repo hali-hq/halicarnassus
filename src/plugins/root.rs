@@ -615,6 +615,11 @@ fn capability_words(capability: &str) -> (String, &'static str) {
         crate::processes::grants::WEB => {
             ("open web pages", "Show web pages, which can reach the network.")
         }
+        crate::processes::grants::LOCAL_NETWORK => (
+            "reach local servers",
+            "Talk to servers on this Mac and your local network (Ollama, a dev server), \
+             but nothing on the internet.",
+        ),
         other => return (format!("use “{other}”"), "A capability this app doesn't know."),
     };
     (what.to_owned(), detail)
