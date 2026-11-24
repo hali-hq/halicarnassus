@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795559841,
+      "by": "Paulius Imbrasas",
+      "text": "Picked up 2026-11-24 for the Usage pane (T-t8yv): its context and cumulative-cost lines. First cut: the vector node (polylines, paths, rects, circles in theme colors), drawn by GPUI's path API. The pan/zoom canvas comes after, for the orchestrator graph, unless the timeline needs it sooner.",
+      "thread": "Token and cache usage drawer"
+    }
+  ],
   "created": 1795311062,
   "description": "A node kind that draws lines, polylines and béziers (with arrowheads), rects and circles in theme colors, plus a canvas that scrolls both ways and zooms. Boxes can already be placed with `absolute`, but nothing draws the edges between them. Needed for the orchestrator's graph; the usage-graphs idea wants the same node. Layout (a layered DAG) stays in plugins.",
   "id": "T-9mhv",
@@ -9,7 +16,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "backlog",
+  "status": "todo",
   "title": "Vector node and pan/zoom canvas for graphs",
-  "updated": 1795394140
+  "updated": 1795559843
 }
