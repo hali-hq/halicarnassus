@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795495028,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-plugin-bugs, merged 2f274f6: Git history refresh reads through the selection (up to 12000 commits, then pages until it's found), treats a truncated output as a failure, caches row keys, keeps git's stderr out of DETAIL, carries whole paths in open-file and saves its splits; Changes runs git with core.quotePath=false.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
   "created": 1795490044,
   "description": "From the 2026-11-23 code review.\n\n- **Git history refresh re-reads every loaded commit** (`plugins/git-history/src/lib.rs:575`) after every `TurnFinished`; past ~20k commits it overruns the host's 4 MB process buffer, `parse_log` drops the cut first record and the list starts mid-history. Refresh the first page only; treat `Output.missed > 0` as a failure. `history()` also formats a key per loaded commit on every render (1208-1215).\n- **`DETAIL` lets git's stderr into parsed output** (`plugins/git-history/src/git.rs:161-171`): \"warning: exhaustive rename detection was skipped\" joins the first `-z` record. Add `2>/dev/null` to the `git diff` lines (keep it for `git show`, whose `fatal:` is read).\n- **`open-file` key splits on `|`** (`lib.rs:922, 1417`): a file named `a|b` opens `b`.\n- **Changes shows non-ASCII paths quoted** (`plugins/changes/src/git.rs`): `core.quotePath` prints `\"\\303\\251.txt\"` and the diff then matches nothing. Use `-c core.quotePath=false` or `-z`.\n- Git history doesn't save `split`/`detail_split` across reloads.",
   "id": "T-kpsj",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Git output handling in Git history and Changes",
-  "updated": 1795490044
+  "updated": 1795495028
 }

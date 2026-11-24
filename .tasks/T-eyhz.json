@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795491012,
+  "description": "`plugins/sdk` now has `#![warn(missing_docs)]` (T-ov0o). `el`, `agent` and `import` keep an `allow` with a reason: about 260 public items, mostly `el` builder methods and agent protocol fields, have no docs. Document them and drop the allows, so user plugin authors get docs on hover.",
+  "id": "T-eyhz",
+  "labels": [
+    "sdk"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "backlog",
+  "title": "Document the rest of the SDK's public items (el, agent, import)",
+  "updated": 1795491012
+}

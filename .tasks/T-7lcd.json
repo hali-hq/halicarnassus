@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795493027,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-perf-ui, merged ce709c4: theme accessors cache by generation (no per-call allocation); SelCtx::new removes only that item's text; apply_effects bumps the epoch only for effects that change what plugins render (this also ended a ~280 renders/s loop from repeated capability requests on a fresh install); find_surface by id; file view finder borrows; markdown shares text; highlight cache prefers exact hits. Layouts' repeated catalog/threads fetches left for plugin work.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
   "created": 1795490058,
   "description": "From the 2026-11-23 code review.\n\n- **Every `theme::*()` call allocates** (`src/ui/theme.rs:51`: `stringify!($name).replace('_', \"-\")` + RefCell + HashMap): per default-colored terminal cell (`terminal/element.rs:192`, ~10k/frame for 200×50) and per highlight span (`file_view.rs:890`, `markdown.rs:792`). Emit the dashed name as a literal, or cache by `generation()`.\n- **`SelCtx::new` re-inserts every later block's text** each root render (`src/ui/selection.rs:190`, called with item 0 from `src/plugins/view.rs:2145`): O(N log N) in transcript size per frame. Remove only that item's range.\n- **Any effect from `render` re-renders every plugin view** (`apply_effects` always bumps the epoch, `registry.rs:1777`; `view.rs:498`). Bump only on a real change.\n- `find_surface`/`active_entries` allocate per pane per frame (`registry.rs:401-429`).\n- Layouts call `host::threads()` and `host::catalog()` several times per render (`lib.rs:656`, `workspaces.rs:608`, `render.rs:102`).\n- File view `matches_in` copies line and query per visible line (`file_view.rs:1180`); markdown clones paragraph and code text every frame (`markdown.rs:674, 728, 787`); the code-block highlight cache thrashes between one-line blocks (`highlight.rs:322`).",
   "id": "T-7lcd",
@@ -8,7 +15,7 @@
   ],
   "priority": 4,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Per-frame allocation and re-render hot spots",
-  "updated": 1795490058
+  "updated": 1795493027
 }

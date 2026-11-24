@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "at": 1795493033,
+      "by": "Paulius Imbrasas",
+      "text": "Also left from T-5ocz: webview snapshots still run TIFFRepresentation + imageRepWithData + a full copy of the bitmap on the main thread (src/ui/webview.rs ~1376-1403); only the per-pixel conversion moved off. Copying straight from the CGImage needs objc2-core-graphics CGImage/CGDataProvider features and care with byte order and premultiplied alpha, checked on screen.",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
+  "created": 1795491825,
+  "description": "Left out of the T-5ocz/T-8qvs fixes because each needs a redesign:\n\n- `import_attachment` still decodes and resizes images on the main thread inside the plugin call (`src/plugins/host_api.rs` → `src/attachments.rs`). It's a sync WIT function that returns the stored file; making it async needs a new event or a new function plus a completion event (additive only: a new function and a new record, not a new case on an existing variant).\n- `config_dir::prepare_resume` still runs on the main thread from `start_session` (`src/thread.rs` ~1834); `start_session` would have to become async.\n- `src/thread.rs` still matches user echoes to sent messages by position (`written`, ~1482): the protocol side now skips `isSynthetic` lines, but a mismatch would still deliver a steered message early. Match by text.",
+  "id": "T-ub1r",
+  "labels": [
+    "performance"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "backlog",
+  "title": "Leftovers from T-5ocz/T-8qvs: async attachments and resume, echo matching",
+  "updated": 1795493033
+}

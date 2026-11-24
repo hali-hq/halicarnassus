@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795492331,
+  "description": "Found while fixing T-bcjr. `hal keys` is pre-approved, and typing into a focused native terminal pane (src/ui/terminal.rs) runs shell commands. A thread whose Bash rules deny something (say `Bash(git push:*)`) can open a terminal and type it. The T-bcjr privilege strip (built-ins lose trust while hal drives the UI) doesn't cover it, because the terminal's input path writes to the PTY in the host, not through a gated host call. Options: refuse `hal keys`/`hal input` into a terminal pane (drive knows what has focus), or route it through the same driven_by_hal() check before the PTY write. Decide what UI tests of the terminal still need.\n\nAlso from T-bcjr: after a refused send (hal-driven), the composer still clears its input, because `send` returns `()` and the composer can't tell. Low impact (only under hal).",
+  "id": "T-hlr7",
+  "labels": [
+    "security"
+  ],
+  "priority": 2,
+  "size": "s",
+  "status": "todo",
+  "title": "hal keys into a terminal pane gets around a thread's Bash rules",
+  "updated": 1795492331
+}

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795491373,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on worktree-fix-plugin-runtime, merged: swap_in rejects empty ids and ids with / or whitespace; the fs poller skips disabled plugins and remove/reset unwatch when no entry keeps the id; 1 GiB memory cap per instance; build results matched by (key, origin); upstream merge skips symlinks; HostState app pointer set during instantiate; timeout message names the right budget. keys_for was already normalized (finding wrong). Left: an OOM trap doesn't name the cap, and a hot reload that changes a plugin's id keeps the old id's watches (both minor).",
+      "thread": "Code Cleanup and Review"
+    }
+  ],
   "created": 1795490037,
   "description": "From the 2026-11-23 code review.\n\n- **Empty manifest id + a scoped keyed command panics the app**: context `\"PluginView && plugin == \"` fails GPUI's predicate parse, which `KeyBinding::new` unwraps (`src/plugins/registry.rs:1172`, `keys.rs:40`). Validate ids in `swap_in` (`manager.rs:863`): non-empty, no `/` or whitespace.\n- **File watches outlive disabled/removed/reset plugins**: `fs::unwatch_plugin` only runs when read access is declined (`grants.rs:384`), not on `SetPluginEnabled(false)` (`registry.rs:1611`) or remove/reset (`manager.rs:1126, 1588`). The poller keeps walking up to 20k entries every 500 ms. Call it next to `kill_plugin`.\n- **No memory cap**: `memory_growing` always allows (`runtime.rs:278`); a runaway plugin can commit 4 GiB.\n- **Build results matched by key only** (`manager.rs:762`): a built-in and the user's copy share a key, so a failed copy build can show as success.\n- `keys_for` returns declared defaults unnormalized (`keys.rs:167`), unlike `all()`.\n- The upstream three-way merge follows symlinks (`upstream.rs:107`): a loop overflows the stack; use `entry.file_type()`.\n- `HostState::app()` asserts if a component calls an import during `instantiate` (`runtime.rs:314, 413`): set the pointer first. Timeout message says 1.5s for 5s budgets (`runtime.rs:527`).",
   "id": "T-wup7",
@@ -8,7 +15,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Plugin lifecycle hardening: manifest ids, fs watches, memory cap, build results",
-  "updated": 1795490037
+  "updated": 1795491373
 }
