@@ -84,6 +84,11 @@ struct Import {
     /// The scan stopped for want of a capability: start again once the
     /// user answers.
     retry_scan: bool,
+    /// The pending scan and load timers' tokens: one chain each. Asking
+    /// for the list while it's scanning doesn't start another, and one an
+    /// earlier instance armed (timers outlive a reload) is dropped.
+    scan_timer: Option<String>,
+    load_timer: Option<String>,
 
     // The window.
     query: String,
@@ -99,6 +104,12 @@ struct Import {
     open_after: Option<(String, String)>,
     /// Why the last import couldn't start.
     error: Option<String>,
+}
+
+/// A timer token no other instance has used.
+fn fresh_token(name: &str) -> String {
+    use std::hash::BuildHasher;
+    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
 }
 
 impl Import {
@@ -117,8 +128,24 @@ impl Import {
             places.config_dirs.join(", "),
             self.scanner.pending_len()
         ));
-        host::set_timer(0, "scan");
+        self.arm_scan();
         Ok(())
+    }
+
+    fn arm_scan(&mut self) {
+        if self.scan_timer.is_none() {
+            let token = fresh_token("scan");
+            host::set_timer(0, &token);
+            self.scan_timer = Some(token);
+        }
+    }
+
+    fn arm_load(&mut self) {
+        if self.load_timer.is_none() {
+            let token = fresh_token("load");
+            host::set_timer(0, &token);
+            self.load_timer = Some(token);
+        }
     }
 
     /// Ask T3 Code's database for its threads, if it has one.
@@ -147,10 +174,11 @@ impl Import {
     }
 
     fn scan_tick(&mut self) {
+        self.scan_timer = None;
         let more = self.scanner.step(FILES_PER_TICK);
         self.offer();
         if more {
-            host::set_timer(0, "scan");
+            self.arm_scan();
         }
     }
 
@@ -170,13 +198,12 @@ impl Import {
             return Ok(());
         }
         self.loads.push_back(Loading { id, session, offset: 0, reader: Reader::default() });
-        if self.loads.len() == 1 {
-            host::set_timer(0, "load");
-        }
+        self.arm_load();
         Ok(())
     }
 
     fn load_tick(&mut self) {
+        self.load_timer = None;
         let Some(loading) = self.loads.front_mut() else {
             return;
         };
@@ -185,7 +212,7 @@ impl Import {
                 loading.offset += chunk.len() as u64;
                 loading.reader.feed(&chunk);
                 if chunk.len() as u64 == u64::from(LOAD_CHUNK) {
-                    host::set_timer(0, "load");
+                    self.arm_load();
                     return;
                 }
                 if let Some(loading) = self.loads.pop_front() {
@@ -206,7 +233,7 @@ impl Import {
             }
         }
         if !self.loads.is_empty() {
-            host::set_timer(0, "load");
+            self.arm_load();
         }
     }
 
@@ -697,8 +724,8 @@ impl Plugin for Import {
             UiEvent::Command(c) if c == "open" => self.open(),
             UiEvent::Timer(t) => match t.as_str() {
                 "focus" => host::focus_input(INPUT),
-                "scan" => self.scan_tick(),
-                "load" => self.load_tick(),
+                t if self.scan_timer.as_deref() == Some(t) => self.scan_tick(),
+                t if self.load_timer.as_deref() == Some(t) => self.load_tick(),
                 _ => {}
             },
             UiEvent::InputChanged(state) if state.id == INPUT => {

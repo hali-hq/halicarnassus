@@ -106,7 +106,7 @@ impl Plugin for Manager {
             UiEvent::Action(a) if self.logs.action(view, &a) => return,
             UiEvent::Action(a) => a,
             UiEvent::Timer(t) if log::Logs::is_timer(&t) => {
-                self.logs.tick();
+                self.logs.tick(&t);
                 return;
             }
             // A key a Log pane asked for, while it has the keyboard.

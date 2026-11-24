@@ -77,8 +77,10 @@ struct TaskManager {
     before: Option<UsageSample>,
     /// What `KEYS` are bound to now (read on first render).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
-    /// A tick is pending.
-    ticking: bool,
+    /// The pending tick's token. Timers outlive a reload: one an earlier
+    /// instance armed has another token and is dropped, so the chains
+    /// don't double up.
+    ticking: Option<String>,
     /// A line under the table: what just happened, or what a key needs.
     status: Option<String>,
     /// A thread's session the user pressed "end" on once: pressing again ends it.
@@ -212,10 +214,12 @@ impl Plugin for TaskManager {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
-            UiEvent::Timer(_) => {
-                self.ticking = false;
-                self.refresh();
-                host::request_render();
+            UiEvent::Timer(t) => {
+                if self.ticking.as_ref() == Some(&t) {
+                    self.ticking = None;
+                    self.refresh();
+                    host::request_render();
+                }
             }
             UiEvent::Command(command) if command == "open" => {
                 host::open(&Ref::panel(format!("{ID}/{PANEL}")).to_string(), Placement::Auto);
@@ -254,6 +258,12 @@ impl Plugin for TaskManager {
     }
 }
 
+/// A timer token no other instance has used.
+fn fresh_token(name: &str) -> String {
+    use std::hash::BuildHasher;
+    format!("{name}:{:x}", std::collections::hash_map::RandomState::new().hash_one(()))
+}
+
 impl TaskManager {
     /// Read the figures now, keeping the previous reading for CPU rates.
     fn refresh(&mut self) {
@@ -267,9 +277,10 @@ impl TaskManager {
 
     /// Read again in a second, while the panel is on screen (it renders).
     fn tick(&mut self) {
-        if !self.ticking {
-            self.ticking = true;
-            host::set_timer(TICK_MS, "tick");
+        if self.ticking.is_none() {
+            let token = fresh_token("tick");
+            host::set_timer(TICK_MS, &token);
+            self.ticking = Some(token);
         }
     }
 
