@@ -1,4 +1,7 @@
 {
+  "blocked-by": [
+    "T-sxyl"
+  ],
   "comments": [
     {
       "at": 1795535553,
@@ -22,5 +25,5 @@
   "size": "l",
   "status": "todo",
   "title": "Local models as an agent provider, with escalation to Claude",
-  "updated": 1795535553
+  "updated": 1795536245
 }
