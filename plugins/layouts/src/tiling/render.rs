@@ -171,7 +171,7 @@ impl Tiling {
     pub(super) fn pane(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let ghost = cx.ghost == Some(id);
-        if ghost && self.moving.is_none() {
+        if ghost && self.moving.is_none() && self.incoming.is_none() {
             // The new pane: only the ghost until Enter.
             return Self::ghost().size_full();
         }
@@ -209,7 +209,7 @@ impl Tiling {
                     ISLAND_PROPS,
                 ))
             })
-            // The pane being moved, in its new place under the glass.
+            // The pane being moved (or carried in), in its new place under the glass.
             .when(ghost, |d| d.child(div().absolute().inset(0.).child(Self::ghost().size_full())))
             .when_some(cx.numbered.iter().position(|p| *p == id), |d, n| {
                 d.child(number_badge(n, cx.focused == id))
@@ -379,7 +379,10 @@ impl Tiling {
                 .when(!thread.is_empty(), |d| {
                     // A click on it focuses the pane, as on the rest of the
                     // header (a drag stops the press before the host sees it).
-                    let name = name().text_color("text").on_click(action("tile-focus-pane", id));
+                    let name = name()
+                        .text_color("text")
+                        .on_click(action("tile-focus-pane", id))
+                        .cursor(CursorStyle::Arrow);
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
                 })
                 .child(
@@ -409,7 +412,8 @@ impl Tiling {
             None if pane.show == SIDEBAR => div().flex_1(),
             // Click the title to change what the pane shows. It looks like
             // the rest of the header under the pointer, as a window's title
-            // does: no hand, no highlight.
+            // does: no highlight, and the arrow (`on_click` sets the hand, so
+            // every click in the header sets the arrow after it).
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -421,7 +425,8 @@ impl Tiling {
                     name()
                         .text_color("text-muted")
                         .tooltip("Change what this pane shows, or drag to move it")
-                        .on_click(action("tile-menu", id)),
+                        .on_click(action("tile-menu", id))
+                        .cursor(CursorStyle::Arrow),
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
@@ -465,7 +470,11 @@ impl Tiling {
         // window drag from starting; this way the drag sees it first.
         let row = match thread {
             Some(_) => row,
-            None => div().flex_none().on_click(action("tile-focus-pane", id)).child(row),
+            None => div()
+                .flex_none()
+                .on_click(action("tile-focus-pane", id))
+                .cursor(CursorStyle::Arrow)
+                .child(row),
         };
         row.when(whole, |d| d.draggable(action("pane", id)))
     }
@@ -594,6 +603,14 @@ impl Tiling {
         menu = menu
             .child(item("Split right".into(), false, action("tile-split-right", id)))
             .child(item("Split down".into(), false, action("tile-split-down", id)));
+        if pane.show != SIDEBAR {
+            // The workspaces' (`crate::workspaces`): it lists where to.
+            menu = menu.child(item(
+                "Move to another workspace…".into(),
+                false,
+                action("ws-move-pane", id),
+            ));
+        }
         if cx.panes > 1 {
             menu = menu.child(div().h(1.).my(4.).bg("border")).child(item(
                 "Close pane".into(),

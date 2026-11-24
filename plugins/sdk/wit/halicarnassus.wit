@@ -2535,6 +2535,77 @@ interface host {
     /// or stop now (0). It turns itself off when the time is up. Built-in
     /// plugins only, for a switch the user flipped; others get an error.
     set-log-to-disk: func(minutes: u32) -> result<_, string>;
+
+    // ---- The menu bar ----------------------------------------------------------
+
+    /// A command in a menu (see `menu-item`).
+    record menu-command {
+        /// Qualified: "<plugin-id>/<name>".
+        id: string,
+        /// What the menu says. None: what the command says now (its
+        /// `command-state` title, else its manifest's).
+        title: option<string>,
+    }
+
+    /// One line of a menu (see `set-menus`).
+    variant menu-item {
+        /// Runs the command, as ⌘K would. The menu shows the key it's bound
+        /// to and a tick while it's on (`command-state.on`). Left out while
+        /// no loaded plugin has it.
+        command(menu-command),
+        separator,
+        /// One the system provides: "hide", "hide-others", "show-all",
+        /// "services", "quit", "undo", "redo", "cut", "copy", "paste",
+        /// "select-all", "minimize", "zoom" or "fullscreen". The edit ones
+        /// act on the field (or web page) that has the keyboard. Names this
+        /// build doesn't know are left out, and logged.
+        system(string),
+    }
+
+    /// A menu in the app's menu bar.
+    record menu {
+        /// Its name in the bar. The first menu is the app's own; macOS names
+        /// it after the app whatever it says here.
+        title: string,
+        items: list<menu-item>,
+    }
+
+    /// Put `menus` in the app's menu bar, replacing the ones you put there
+    /// before (none: take them out). Several plugins can add menus: ones
+    /// with the same title are joined, with a separator between, in the
+    /// order the plugins loaded; a menu titled "Help" stays last. While no
+    /// plugin has set any, the app shows a bare menu bar of its own.
+    set-menus: func(menus: list<menu>);
+
+    // ---- About the app ---------------------------------------------------------
+
+    /// Which build of the app this is (see `app-info`).
+    record app-details {
+        /// The app's version, e.g. "0.1.0".
+        version: string,
+        /// The git commit it was built from, abbreviated, with "-dirty" when
+        /// it was built with uncommitted changes; "unknown" outside git.
+        commit: string,
+        /// When it was built, e.g. "2026-11-24 06:16 UTC".
+        built: string,
+        /// The `.app` bundle it runs from (or the binary, outside one).
+        app-path: string,
+        /// Where it keeps its data (threads, settings, plugins).
+        data-dir: string,
+        /// The app's icon as a PNG, for `image`, if it has one.
+        icon: option<string>,
+        /// The source tree it was built from and builds its built-in
+        /// plugins from, if any.
+        source-tree: option<string>,
+        /// How many of the app's own files (not plugins) changed in
+        /// `source-tree` since this build: a rebuild and restart would pick
+        /// them up. None while it isn't known: git is asked in the
+        /// background, and your views are drawn again when it answers.
+        host-changes: option<u32>,
+    }
+
+    /// Which build of the app this is, for an About card.
+    app-info: func() -> app-details;
 }
 
 world plugin {

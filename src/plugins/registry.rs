@@ -74,6 +74,9 @@ pub struct PluginEntry {
     /// Its panels mounted in other plugins' views (`extend`). Cleared when
     /// it reloads.
     pub extensions: Vec<t::Extension>,
+    /// Its menus in the app's menu bar (`set-menus`). Cleared when it
+    /// reloads.
+    pub menus: Vec<wit::hal::plugin::host::Menu>,
     /// Modification time of the `.wasm` this app last built from source.
     pub fresh_mtime: Option<std::time::SystemTime>,
     /// The build the running instance came from.
@@ -159,6 +162,7 @@ impl PluginEntry {
             sliders: Vec::new(),
             mentions: Vec::new(),
             extensions: Vec::new(),
+            menus: Vec::new(),
             fresh_mtime: None,
             loaded: None,
             source_info: None,
@@ -603,6 +607,14 @@ impl PluginRegistry {
             let stop = stop.parse::<u32>().unwrap_or(0).min(stops - 1);
             Some(Slider { prefix: prefix.clone(), stops: *stops, stop })
         })
+    }
+
+    /// Every active plugin's menus (`set-menus`), in load order.
+    pub fn menus_with(&self, config: &UiConfig) -> Vec<Vec<wit::hal::plugin::host::Menu>> {
+        self.active_entries(config)
+            .filter(|e| self.in_scope(e) && !e.menus.is_empty())
+            .map(|e| e.menus.clone())
+            .collect()
     }
 
     pub fn commands_with(&self, config: &UiConfig) -> Vec<t::CommandRef> {
@@ -1223,6 +1235,8 @@ pub fn rebind_keys(cx: &mut App) {
         }
     }
     cx.bind_keys(bindings);
+    // The bar shows the keys too.
+    super::menus::refresh_soon(cx);
 }
 
 /// Keep the panels `plugin_id` mounts in other plugins' views, replacing
@@ -1420,6 +1434,10 @@ fn rerenders(effect: &Effect) -> bool {
             | Effect::OpenUrl(_)
             | Effect::SetTimer(..)
             | Effect::Screenshot(..)
+            // The menu bar isn't in the window; `host-changes` draws views
+            // again itself when the answer is new.
+            | Effect::SetMenus(_)
+            | Effect::RefreshHostChanges
             // The approval card is the root's (it observes the requests); a
             // plugin without the capability asks again each time it renders.
             | Effect::RequestCapability(..)
@@ -1594,8 +1612,12 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
                         entry.set_command_state(&name, &state);
                     }
-                })
+                });
+                // The menu bar shows commands' titles and ticks too.
+                super::menus::refresh_soon(cx);
             }
+            Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
+            Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
             Effect::ListDrops(targets) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {

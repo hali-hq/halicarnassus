@@ -40,6 +40,8 @@ and watch the window update while you keep working.
 │  hal.notifications  toasts and their history (⇧⌘H): threads, plugins      │
 │  hal.import    import conversations: Claude Code, Claude Desktop, T3 Code │
 │  hal.git-history  commit graph, messages, files, diffs  (panes, ⌥⌘G)      │
+│  hal.menu-bar  the menu bar: File, Edit, View, Window, Help (set-menus)   │
+│  hal.about     About: version, build, Claude Code  (window, Settings)     │
 │  …your own                                                                │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -77,6 +79,11 @@ and watch the window update while you keep working.
   **Workspaces** (⌘⇧T, ⌘⇧W closes one) each hold their own panes, as tabs in the title bar (⌘1…9, ⌘⇧[ / ⌘⇧]);
   one can be tagged with a project. Each shows the sidebar or not (⌘B hides it in that one
   only); clicking a thread another workspace shows goes there, ⌥-click opens it here.
+  To move a pane to another workspace, drag it by its name onto that workspace's tab (or the +
+  for a new one), or use ⌘K, *Pane: Move to another workspace…* (also in the pane's menu), and
+  pick one. You go there and ⌘P's ghost carries the pane for the arrow keys to place: Enter
+  puts it there with its tabs and history, Esc comes back with nothing moved. A workspace
+  left without panes closes.
   Projects and their threads stay in the order you put them: drag a project's header or a
   thread's row (⌃⌥↑/↓ moves the thread you're in, ⌃⌥⇧↑/↓ its project). New threads go on top.
   A thread's project is its folder. Started one in the wrong place? Drag it onto another

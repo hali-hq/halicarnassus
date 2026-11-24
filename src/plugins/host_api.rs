@@ -9,7 +9,9 @@ use super::{
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
-        wit::hal::plugin::host::{Host, LogLine, WebviewDialogInfo, WebviewDownload, WebviewInfo},
+        wit::hal::plugin::host::{
+            self as h, Host, LogLine, WebviewDialogInfo, WebviewDownload, WebviewInfo,
+        },
     },
 };
 use crate::{
@@ -1296,6 +1298,16 @@ impl Host for HostState {
     }
     fn log_file(&mut self) -> String {
         crate::log::disk_path().display().to_string()
+    }
+    fn set_menus(&mut self, menus: Vec<h::Menu>) {
+        self.effects.push(Effect::SetMenus(menus));
+    }
+    fn app_info(&mut self) -> h::AppDetails {
+        let cx = self.app();
+        if crate::instance::host_changes_stale(cx) {
+            self.effects.push(Effect::RefreshHostChanges);
+        }
+        crate::instance::details(self.app())
     }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they

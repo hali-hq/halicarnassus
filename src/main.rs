@@ -32,8 +32,7 @@ mod usage;
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
-    point, px, size,
+    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
 use gpui_platform::application;
 
@@ -78,9 +77,6 @@ fn main() {
         #[cfg(target_os = "macos")]
         ui::webview::init(cx);
         handoff::mark("plugins started");
-        cx.set_menus([
-            Menu::new("Halicarnassus").items([MenuItem::action("Quit", plugins::QuitNow)])
-        ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

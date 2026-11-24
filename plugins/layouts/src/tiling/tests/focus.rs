@@ -179,6 +179,37 @@ fn a_pane_drags_by_its_whole_header_below_the_title_bar() {
 }
 
 #[test]
+fn a_header_and_its_title_show_the_arrow_like_a_title_bar() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(10, "panel:hal.tasks/tasks"), Axis::Vertical, false, &mut next);
+    t.root.insert(3, conv(11), Axis::Vertical, false, &mut next);
+    for (pane, top) in [(10, false), (10, true), (11, false), (11, true)] {
+        let nodes = header_nodes(&t, pane, top);
+        // The header's own click and the title's: `on_click` gives them the
+        // hand; the arrow set after it wins.
+        let clicked: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                n.on.iter().any(|h| {
+                    h.event == EventKind::Click
+                        && (h.action.starts_with("tile-focus-pane:")
+                            || h.action.starts_with("tile-menu:"))
+                })
+            })
+            .collect();
+        assert!(!clicked.is_empty(), "pane {pane}, top {top}");
+        for node in clicked {
+            let cursor = node.style.iter().rev().find_map(|s| match s {
+                Style::Cursor(c) => Some(*c),
+                _ => None,
+            });
+            assert_eq!(cursor, Some(CursorStyle::Arrow), "pane {pane}, top {top}");
+        }
+    }
+}
+
+#[test]
 fn headers_of_panes_that_arent_conversations_take_clicks() {
     let mut t = Tiling::default();
     let mut next = t.next_id;

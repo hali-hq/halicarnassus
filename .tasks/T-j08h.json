@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795528791,
+  "description": "Polish dragging a pane (by its header) or a tab, so it feels like moving a window.\n\nDecided with the user:\n\n- **What follows the pointer:** a mini window card instead of the \"Move\" text chip: rounded, shadowed, a title bar with the pane's icon and name, a blank body, shaped like the pane but scaled down.\n- **Drop preview: live reflow.** While hovering, the panes rearrange to show the layout the drop would leave, with the landing spot under glass, as keyboard move (⇧⌘P) does. This needs a drag-hover event in the plugin contract (additive), so the layout hears where a drag would land before the drop.\n- **The dragged pane collapses away** while dragging: its neighbours take its space.\n- **Scope:** pane drags and tab drags (between panes). Sidebar rows, list reordering and other drags keep today's look.\n\nThings to watch:\n\n- Reflow moves drop targets under the pointer. Needs hysteresis so the preview doesn't flicker between two layouts, and dropping on the landing glass must commit the previewed layout.\n- Performance rules (AGENTS.md): no frame-rate animations; a drag redraws on pointer moves anyway, but measure draws before and after.\n- Overlaps T-o2y4 (cached views) in `src/plugins/view.rs`: recheck after either lands.",
+  "id": "T-j08h",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Pane drags: window card, live reflow, source collapses",
+  "updated": 1795528791
+}

@@ -8,9 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AppContext as _, AsyncApp};
+use gpui::{App, AppContext as _, AsyncApp};
 
-use crate::plugins::{cli, manager, skill};
+use crate::plugins::{cli, manager, runtime::wit::hal::plugin::host as h, skill};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COMMIT: &str = env!("HAL_BUILD_COMMIT");
@@ -98,27 +98,110 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
 /// tree (uncommitted changes count: a rebuild would pick them up). Runs git,
 /// so keep it off the main thread.
 fn host_status(repo: &Path) -> String {
-    let (commit, dirty) = match COMMIT.strip_suffix("-dirty") {
-        Some(commit) => (commit, true),
-        None => (COMMIT, false),
-    };
+    let dirty = COMMIT.ends_with("-dirty");
+    match changed_host_files(repo) {
+        Ok(changed) => host_summary(
+            COMMIT.trim_end_matches("-dirty"),
+            dirty,
+            &changed.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
+        Err(err) => format!("can't tell: {err}"),
+    }
+}
+
+/// The host files changed in `repo` since the commit this build came from.
+/// Runs git.
+fn changed_host_files(repo: &Path) -> Result<Vec<String>, String> {
+    let commit = COMMIT.trim_end_matches("-dirty");
     if commit == "unknown" {
-        return "can't tell: this build doesn't know its commit".to_owned();
+        return Err("this build doesn't know its commit".to_owned());
     }
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["diff", "--name-only", commit, "--"])
         .args(HOST_PATHS)
-        .output();
-    match out {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            host_summary(commit, dirty, &stdout.lines().collect::<Vec<_>>())
-        }
-        Ok(out) => format!("can't tell: git: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        Err(err) => format!("can't tell: couldn't run git: {err}"),
+        .output()
+        .map_err(|err| format!("couldn't run git: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
+}
+
+/// How many host files changed since this build, as last asked
+/// (`app-info`'s `host-changes`), and when.
+#[derive(Default)]
+struct HostChanges {
+    count: Option<u32>,
+    asked: Option<std::time::Instant>,
+    asking: bool,
+}
+
+impl gpui::Global for HostChanges {}
+
+/// Ask git again at most this often while something reads `host-changes`.
+const HOST_CHANGES_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `app-info` for plugins. `host-changes` is what git said last; whether
+/// it's time to ask again is `host_changes_stale`.
+pub fn details(cx: &App) -> h::AppDetails {
+    let icon = app_path().join("Contents/Resources/icon.png");
+    let icon = match (icon.is_file(), source_repo()) {
+        (true, _) => Some(icon),
+        (false, Some(repo)) => Some(repo.join("assets/icon.png")).filter(|p| p.is_file()),
+        (false, None) => None,
+    };
+    h::AppDetails {
+        version: VERSION.to_owned(),
+        commit: COMMIT.to_owned(),
+        built: BUILT.to_owned(),
+        app_path: app_path().display().to_string(),
+        data_dir: crate::store::data_dir().display().to_string(),
+        icon: icon.map(|p| p.display().to_string()),
+        source_tree: source_repo().map(|p| p.display().to_string()),
+        host_changes: cx.try_global::<HostChanges>().and_then(|c| c.count),
+    }
+}
+
+/// Whether `host-changes` is due to be asked again (see `refresh_host_changes`).
+pub fn host_changes_stale(cx: &App) -> bool {
+    let Some(changes) = cx.try_global::<HostChanges>() else { return source_repo().is_some() };
+    source_repo().is_some()
+        && !changes.asking
+        && changes.asked.is_none_or(|at| at.elapsed() >= HOST_CHANGES_TTL)
+}
+
+/// Ask git how many host files changed since this build, in the background,
+/// and draw plugins' views again if the answer is new.
+pub fn refresh_host_changes(cx: &mut App) {
+    let Some(repo) = source_repo() else { return };
+    if !host_changes_stale(cx) {
+        return;
+    }
+    let changes = cx.default_global::<HostChanges>();
+    changes.asking = true;
+    changes.asked = Some(std::time::Instant::now());
+    cx.spawn(async move |cx| {
+        let changed = cx.background_spawn(async move { changed_host_files(&repo) }).await;
+        cx.update(|cx| {
+            let count = match changed {
+                Ok(files) => Some(u32::try_from(files.len()).unwrap_or(u32::MAX)),
+                Err(err) => {
+                    log!("[instance] can't tell whether the host is behind its source: {err}");
+                    None
+                }
+            };
+            let changes = cx.default_global::<HostChanges>();
+            changes.asking = false;
+            if changes.count != count {
+                changes.count = count;
+                crate::plugins::registry::bump_epoch(cx);
+                cx.refresh_windows();
+            }
+        })
+    })
+    .detach();
 }
 
 /// The `host:` line of `hal whoami`, from the host files changed since `commit`.

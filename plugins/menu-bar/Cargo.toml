@@ -1,0 +1,12 @@
+[package]
+name = "menu-bar"
+description = "The menu bar: File, Edit, View, Window and Help"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }

@@ -270,6 +270,7 @@ impl Changes {
         }
         let running = state.is_some_and(|s| s.running);
         let group_tip = format!("Group by folder ({})", key_label(self.keys_of("group")));
+        let tree_tip = format!("Show folders as a tree ({})", key_label(self.keys_of("tree")));
         div()
             .flex_none()
             .flex_row()
@@ -304,6 +305,15 @@ impl Changes {
                     .tooltip(group_tip)
                     .on_click(action("group", "")),
             )
+            .when(self.grouped, |d| {
+                d.child(
+                    tick(if narrow { "" } else { "Tree" }, self.tree)
+                        .text_xs()
+                        .text_color("text-faint")
+                        .tooltip(tree_tip)
+                        .on_click(action("tree", "")),
+                )
+            })
             .when_some(folder, |d, folder| {
                 d.child(
                     icon_button("refresh")
@@ -385,13 +395,14 @@ impl Changes {
 
     fn pane_hints(&self) -> El {
         let key = |name: &str| key_label(self.keys_of(name));
-        let hints = [
-            format!("{}{} files", key("prev"), key("next")),
+        let mut hints = vec![format!("{}{} files", key("prev"), key("next"))];
+        hints.extend(self.fold_hint());
+        hints.extend([
             format!("{} open", key("open-file")),
             format!("{} worktree", key("next-worktree")),
             format!("{} follow", key("follow")),
             format!("{} refresh", key("refresh")),
-        ];
+        ]);
         div()
             .flex_none()
             .px(12.)
@@ -434,11 +445,20 @@ impl Changes {
     /// One of `KEYS` in a pane showing `folder` (empty: none).
     pub(crate) fn pane_key(&mut self, view: u64, name: &str, folder: &str) {
         match name {
-            "next" | "next-file" => self.step(folder, 1),
-            "prev" | "prev-file" => self.step(folder, -1),
-            "open" | "open-file" => self.open_file(folder),
+            "next" => self.walk(folder, 1, true),
+            "prev" => self.walk(folder, -1, true),
+            "next-file" => self.step(folder, 1),
+            "prev-file" => self.step(folder, -1),
+            "open" | "open-file" => {
+                if !self.toggle_highlighted(folder) {
+                    self.open_file(folder);
+                }
+            }
             "refresh" => self.action(None, &action("refresh", folder)),
             "group" => self.set_grouped(!self.grouped),
+            "tree" => self.set_tree(!self.tree),
+            "fold" => self.fold_key(folder, false, true),
+            "unfold" => self.fold_key(folder, true, true),
             "follow" => self.switch(view, &Source::Follow),
             "this-thread" => {
                 if let Some(thread) = workspace::here().or_active_thread().thread() {

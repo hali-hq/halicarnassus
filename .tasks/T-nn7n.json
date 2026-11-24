@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1795528307,
+      "by": "Paulius Imbrasas",
+      "text": "A restart in place now shows a \"Restarting…\" pill in the middle of the window, in the theme's colours. The window draws it only into the curtain picture (src/handoff/curtain.rs draw_with_pill; Root renders restart_pill in src/plugins/root.rs), so it fades with the picture. Its pixels are kept over web pages pasted in after. Merged in 5156e69.",
+      "thread": "T-nn7n: Show that a restart in place is under way"
+    }
+  ],
   "created": 1795489691,
   "description": "Since T-nht0 a restart in place shows a picture of the window (hal-curtain) until the new build draws, so nothing on screen says it's restarting, yet the app is unresponsive for about half a second to a second (longer on a cold start). The user wants a visible \"Restarting…\" indicator, something small in the app (like a pane or pill) rather than the old full-window screen.\n\nWays to do it: draw the indicator into the window just before the picture is taken, so the picture carries it (`src/handoff/curtain.rs`, `try_raise`); or have `hal-curtain` draw it over the picture (`src/bin/hal-curtain.rs`). Either way it should go when the picture fades. Where it sits and how it looks is still to decide.",
   "id": "T-nn7n",
@@ -7,7 +14,7 @@
     "host"
   ],
   "priority": 0,
-  "status": "todo",
+  "status": "done",
   "title": "Show that a restart in place is under way",
-  "updated": 1795489691
+  "updated": 1795528307
 }
