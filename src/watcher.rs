@@ -630,19 +630,21 @@ impl Project {
 
     /// What the ignore files say about `path` itself, as the index's walker
     /// reads them: `.ignore` files beat `.gitignore` ones at any level, the
-    /// nearest first, then `info/exclude` and the global excludes. A nested
-    /// repository's rules stop at its top.
+    /// nearest first, then `info/exclude` and the global excludes. Inside a
+    /// nested repository, the outer `.gitignore`s and `info/exclude` don't
+    /// count (`.ignore` files still do).
     fn matches(&mut self, path: &Path, is_dir: bool) -> bool {
         let mut rules = Vec::new();
-        let mut nested = false;
+        // How many of `rules` (nearest first) are inside the nested
+        // repository, if `path` is in one.
+        let mut nested = None;
         let top = self.top.clone();
         for dir in path.ancestors().skip(1).take_while(|dir| dir.starts_with(&top)) {
             let found = self.rules_in(dir);
             let repo = found.repo;
             rules.push(found);
-            if repo && dir != top {
-                nested = true;
-                break;
+            if repo && dir != top && nested.is_none() {
+                nested = Some(rules.len());
             }
         }
         let decided = |matcher: &Gitignore| match matcher.matched(path, is_dir) {
@@ -651,8 +653,9 @@ impl Project {
             Match::Whitelist(_) => Some(false),
         };
         let ignores = rules.iter().filter_map(|r| r.ignore.as_ref());
-        let gitignores = rules.iter().filter_map(|r| r.gitignore.as_ref());
-        let exclude = self.exclude.as_ref().filter(|_| !nested);
+        let gitignores =
+            rules[..nested.unwrap_or(rules.len())].iter().filter_map(|r| r.gitignore.as_ref());
+        let exclude = self.exclude.as_ref().filter(|_| nested.is_none());
         ignores
             .chain(gitignores)
             .chain(exclude)
@@ -783,7 +786,7 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::create_dir_all(root.join("vendor/lib/.git")).unwrap();
         // The root's `.ignore` keeps what the nearer `.gitignore` drops.
-        std::fs::write(root.join(".ignore"), "!keep.log\n").unwrap();
+        std::fs::write(root.join(".ignore"), "!keep.log\n*.bak\n").unwrap();
         std::fs::write(root.join("sub/.gitignore"), "*.log\n").unwrap();
         // The outer repository's rules don't reach into the nested one.
         std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
@@ -793,10 +796,13 @@ mod tests {
             (&root.join("sub/drop.log"), false),
             (&root.join("x.tmp"), false),
             (&root.join("vendor/lib/y.tmp"), false),
+            (&root.join("vendor/lib/z.bak"), false),
         ]));
         assert_eq!(change.paths, [root.join("sub/keep.log"), root.join("vendor/lib/y.tmp")]);
         // What the index's walker keeps, the same way.
-        for file in ["sub/keep.log", "sub/drop.log", "x.tmp", "vendor/lib/y.tmp"] {
+        for file in
+            ["sub/keep.log", "sub/drop.log", "x.tmp", "vendor/lib/y.tmp", "vendor/lib/z.bak"]
+        {
             std::fs::write(root.join(file), "x").unwrap();
         }
         let mut walked: Vec<PathBuf> = ignore::WalkBuilder::new(&root)

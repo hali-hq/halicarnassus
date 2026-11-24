@@ -53,6 +53,10 @@ pub struct ProjectInfo {
     canonical: Option<PathBuf>,
     /// The walk stopped at [`MAX_FILES`]: the index is only part of the folder.
     capped: bool,
+    /// When the whole folder was last walked.
+    walked_at: Option<Instant>,
+    /// A walk is put off (see `changed`) and a timer will start it.
+    deferred: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +120,15 @@ pub fn ensure(path: &Path, cx: &mut App) {
         let task = cx.background_spawn(async move {
             let files = index_files(&root);
             let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-            (root, Outcome { files: Some(files), canonical: Some(canonical), relevant: false })
+            (
+                root,
+                Outcome {
+                    files: Some(files),
+                    canonical: Some(canonical),
+                    walked: true,
+                    relevant: false,
+                },
+            )
         });
         cx.spawn(async move |cx| {
             let (root, outcome) = task.await;
@@ -210,6 +222,36 @@ fn changed(root: &Path, change: Result<Change, String>, cx: &mut App) {
         info.pending.get_or_insert_default().merge(change);
         return;
     }
+    // A capped index walks again for files coming or going: at most once
+    // per `REINDEX_AFTER`, since in a folder that size something is always
+    // being made. What comes meanwhile waits for the next walk.
+    let wait = info.walked_at.and_then(|at| REINDEX_AFTER.checked_sub(at.elapsed()));
+    if info.capped
+        && change.names
+        && let Some(wait) = wait
+    {
+        info.pending.get_or_insert_default().merge(change);
+        if !std::mem::replace(&mut info.deferred, true) {
+            let root = root.to_owned();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(wait).await;
+                cx.update(|cx| {
+                    let Some(info) = cx.default_global::<Projects>().0.get_mut(&root) else {
+                        return;
+                    };
+                    info.deferred = false;
+                    // While indexing, `indexed` takes it.
+                    if !info.indexing
+                        && let Some(change) = info.pending.take()
+                    {
+                        changed(&root, Ok(change), cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        return;
+    }
     update(root, change, cx);
 }
 
@@ -230,10 +272,12 @@ fn watch_failed(root: &Path, err: &str, cx: &mut App) {
 struct Outcome {
     /// The new list; `None` when no file came or went.
     files: Option<Vec<String>>,
-    /// From a walk: the folder with symlinks resolved.
+    /// From the first walk: the folder with symlinks resolved.
     canonical: Option<PathBuf>,
+    /// The whole folder was walked (not only the changes applied).
+    walked: bool,
     /// Something plugins see changed besides the list: a listed file was
-    /// written, or the repository's state moved.
+    /// written, the repository's state moved, or events were lost.
     relevant: bool,
 }
 
@@ -269,7 +313,11 @@ fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
         if outcome.canonical.is_some() {
             info.canonical = outcome.canonical;
         }
-        info.indexed_at = Some(Instant::now());
+        let now = Instant::now();
+        info.indexed_at = Some(now);
+        if outcome.walked {
+            info.walked_at = Some(now);
+        }
         info.indexing = false;
         pending = info.pending.take();
     });
@@ -278,7 +326,7 @@ fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
         registry::broadcast(event, cx);
     }
     if let Some(change) = pending {
-        update(root, change, cx);
+        changed(root, Ok(change), cx);
     }
 }
 
@@ -294,16 +342,19 @@ fn apply(root: &Path, files: &[String], capped: bool, change: &Change) -> Outcom
     };
     let written =
         change.paths.iter().any(|p| rel_of(p).is_some_and(|rel| files.binary_search(&rel).is_ok()));
-    let relevant = change.git || written;
+    // Lost events may have hidden writes (or `info/exclude` changed, which
+    // git's marks read): tell plugins even if the list comes out the same.
+    let relevant = change.git || change.rescan || written;
+    let outcome = |files, walked| Outcome { files, canonical: None, walked, relevant };
     if change.rescan || (capped && change.names) || change.paths.iter().any(|p| root.starts_with(p))
     {
         let fresh = index_files(root);
-        return Outcome { files: (fresh != files).then_some(fresh), canonical: None, relevant };
+        return outcome((fresh != files).then_some(fresh), true);
     }
     if capped {
-        return Outcome { files: None, canonical: None, relevant };
+        return outcome(None, false);
     }
-    Outcome { files: apply_names(root, files, change), canonical: None, relevant }
+    outcome(apply_names(root, files, change), false)
 }
 
 /// [`apply`] for an index that holds the whole folder: the new list, or
