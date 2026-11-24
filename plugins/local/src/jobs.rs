@@ -266,7 +266,8 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
         Job::Read { path, .. } => {
             let script = "r=$(/bin/realpath -- \"$1\") || exit 1; shift; \
                           if [ -d \"$r\" ]; then echo DIR; else echo FILE; fi; echo \"$r\"; \
-                          for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null; done; echo --; \
+                          for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null || echo; done; \
+                          echo --; \
                           if [ -d \"$r\" ]; then ls -1Ap -- \"$r\"; else head -c 524288 -- \"$r\"; fi";
             let mut command = vec!["/bin/sh".to_owned(), "-c".into(), script.into(), "sh".into()];
             command.push(path.clone());
@@ -294,7 +295,7 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
                 SKIP_DIRS.iter().map(|d| format!("--exclude-dir={d}")).collect();
             let script = format!(
                 "r=$(/bin/realpath -- \"$1\") || exit 3; q=$2; shift 2; echo \"$r\"; \
-                 for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null; done; echo --; \
+                 for p in \"$@\"; do /bin/realpath -- \"$p\" 2>/dev/null || echo; done; echo --; \
                  exec /usr/bin/grep -rnIisH --null -F -m 5 {} -e \"$q\" -- \"$r\"",
                 skip.join(" ")
             );
@@ -320,10 +321,36 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
 }
 
 /// The folders reads count as inside: the thread's and the projects'.
+/// The folders a read or search resolves after its path, in this order:
+/// the home folder, the thread's folder, the projects (see [`Found`]).
 fn roots(sess: &Sess) -> Vec<String> {
-    let mut roots = vec![sess.cwd.clone()];
+    let mut roots = vec![host::home_dir(), sess.cwd.clone()];
     roots.extend(known_folders());
     roots
+}
+
+/// The folders a read or search resolved, from its header: the thread's
+/// folder (for its path rules), and the folders that count as inside (it and
+/// the projects, without the home folder or `/`, which would make
+/// everything inside). `lines`: home, thread folder, projects; an empty line
+/// for one that didn't resolve.
+pub struct Found<'a> {
+    pub cwd: Option<&'a str>,
+    pub roots: Vec<String>,
+}
+
+impl<'a> Found<'a> {
+    fn new(lines: &[&'a str]) -> Self {
+        let home = lines.first().copied().unwrap_or_default();
+        let cwd = lines.get(1).copied().filter(|c| !c.is_empty());
+        let roots = lines
+            .iter()
+            .skip(1)
+            .filter(|r| !r.is_empty() && **r != "/" && **r != home)
+            .map(|r| (*r).to_owned())
+            .collect();
+        Found { cwd, roots }
+    }
 }
 
 /// What a read or search printed before its `--` line (one entry a line),
@@ -366,8 +393,8 @@ pub fn finish(
     process: &str,
     code: Option<i32>,
     job: Option<&Job>,
-    hidden: &dyn Fn(&str) -> bool,
-    check: &dyn Fn(&str, &[String]) -> Option<String>,
+    hidden: &dyn Fn(&str, Option<&str>) -> bool,
+    check: &dyn Fn(&str, &Found<'_>) -> Option<String>,
 ) -> (String, bool) {
     let output = Output::new(process).read_string();
     process::forget(process);
@@ -394,25 +421,25 @@ fn search_result(
     output: &str,
     code: Option<i32>,
     files: &[String],
-    hidden: &dyn Fn(&str) -> bool,
-    check: &dyn Fn(&str, &[String]) -> Option<String>,
+    hidden: &dyn Fn(&str, Option<&str>) -> bool,
+    check: &dyn Fn(&str, &Found<'_>) -> Option<String>,
 ) -> (String, bool) {
-    // The folder grep searched (links followed) and the roots, then a line
-    // per match: the file's full path, a NUL, then `line:text`.
-    let (resolved, output) = match (code, header(output)) {
+    // The folder grep searched (links followed) and the folders resolved
+    // ([`Found`]), then a line per match: the file's full path, a NUL, then
+    // `line:text`.
+    let (resolved, real_cwd, output) = match (code, header(output)) {
         (Some(0..=2) | None, Some((head, rest))) => {
             let resolved = head.first().copied().unwrap_or_default();
-            let roots: Vec<String> = head.iter().skip(1).map(|r| (*r).to_owned()).collect();
+            let found = Found::new(head.get(1..).unwrap_or_default());
             if resolved != dir
-                && let Some(why) = check(resolved, &roots)
+                && let Some(why) = check(resolved, &found)
             {
                 return (format!("{dir} leads to {resolved}: {why}"), true);
             }
-            (resolved, rest)
+            (resolved, found.cwd, rest)
         }
-        (Some(0..=2), None) => ("", ""),
-        (None, None) => ("", ""),
-        _ => ("", output),
+        (Some(0..=2) | None, None) => ("", None, ""),
+        _ => ("", None, output),
     };
     // search_files names files from `dir`.
     let in_dir = |rel: &str| {
@@ -426,14 +453,14 @@ fn search_result(
     let mut lines: Vec<String> = Vec::new();
     for line in output.lines() {
         let Some((file, rest)) = line.split_once('\0') else { continue };
-        if hidden(file) {
+        if hidden(file, real_cwd) {
             left_out += 1;
         } else if lines.len() < SEARCH_LINES {
             lines.push(cut(&format!("{}:{rest}", shown(file)), 240));
         }
     }
     let files: Vec<&str> =
-        files.iter().map(String::as_str).filter(|f| !hidden(&in_dir(f))).collect();
+        files.iter().map(String::as_str).filter(|f| !hidden(&in_dir(f), real_cwd)).collect();
     if !files.is_empty() {
         lines.insert(0, format!("Files named like it: {}", files.join(", ")));
     }
@@ -465,12 +492,13 @@ fn read_result(
     offset: u64,
     output: &str,
     code: Option<i32>,
-    check: &dyn Fn(&str, &[String]) -> Option<String>,
+    check: &dyn Fn(&str, &Found<'_>) -> Option<String>,
 ) -> (String, bool) {
     if code.is_none() {
         return (format!("Reading {path} took too long, so it was stopped."), true);
     }
-    // DIR or FILE, the resolved path, the roots resolved; `--`; what's in it.
+    // DIR or FILE, the resolved path, the folders resolved ([`Found`]); `--`;
+    // what's in it.
     let header = header(output).filter(|_| code == Some(0));
     let (kind, resolved, rest) = match &header {
         Some((head, rest)) => (head.first().copied(), head.get(1).copied(), *rest),
@@ -479,8 +507,8 @@ fn read_result(
     if let Some((head, _)) = &header
         && let Some(resolved) = resolved.filter(|r| *r != path)
     {
-        let roots: Vec<String> = head.iter().skip(2).map(|r| (*r).to_owned()).collect();
-        if let Some(why) = check(resolved, &roots) {
+        let found = Found::new(head.get(2..).unwrap_or_default());
+        if let Some(why) = check(resolved, &found) {
             return (format!("{path} leads to {resolved}: {why}"), true);
         }
     }
@@ -617,16 +645,16 @@ mod tests {
         assert!(!inside("/p/apple", "/p/app"));
     }
 
-    fn fine(_: &str, _: &[String]) -> Option<String> {
+    fn fine(_: &str, _: &Found<'_>) -> Option<String> {
         None
     }
 
     #[test]
     fn searches_read_greps_exit_codes() {
-        let none = |_: &str| false;
+        let none = |_: &str, _: Option<&str>| false;
         let search = |out: &str, code| search_result("/p", out, code, &[], &none, &fine);
         assert_eq!(
-            search("/p\n/p\n--\n/p/src/a.rs\x003:x\n", Some(0)),
+            search("/p\n/h\n/p\n--\n/p/src/a.rs\x003:x\n", Some(0)),
             ("src/a.rs:3:x".into(), false)
         );
         assert_eq!(search("/p\n--\n", Some(1)), ("No matches.".into(), false));
@@ -648,7 +676,7 @@ mod tests {
 
     #[test]
     fn a_link_out_of_the_folders_is_refused() {
-        let check = |resolved: &str, _: &[String]| {
+        let check = |resolved: &str, _: &Found<'_>| {
             resolved
                 .starts_with("/Users/me/.ssh")
                 .then(|| "it's outside this thread's folder.".to_owned())
@@ -656,7 +684,7 @@ mod tests {
         let read = read_result(
             "/p/notes/id",
             0,
-            "FILE\n/Users/me/.ssh/id\n/p\n--\nSECRET",
+            "FILE\n/Users/me/.ssh/id\n/h\n/p\n--\nSECRET",
             Some(0),
             &check,
         );
@@ -664,12 +692,12 @@ mod tests {
         assert!(!read.0.contains("SECRET"));
         assert!(read.0.starts_with("/p/notes/id leads to /Users/me/.ssh/id"), "{}", read.0);
         // Where it leads is fine: read as usual.
-        let ok = read_result("/p/a", 0, "FILE\n/p/b\n/p\n--\nhello", Some(0), &check);
+        let ok = read_result("/p/a", 0, "FILE\n/p/b\n/h\n/p\n--\nhello", Some(0), &check);
         assert_eq!(ok, ("   1  hello".into(), false));
-        let none = |_: &str| false;
+        let none = |_: &str, _: Option<&str>| false;
         let search = search_result(
             "/p/notes",
-            "/Users/me/.ssh\n/p\n--\n/Users/me/.ssh/id\x001:SECRET\n",
+            "/Users/me/.ssh\n/h\n/p\n--\n/Users/me/.ssh/id\x001:SECRET\n",
             Some(0),
             &[],
             &none,
@@ -679,22 +707,40 @@ mod tests {
     }
 
     #[test]
-    fn the_check_gets_the_resolved_roots() {
-        let seen = std::cell::RefCell::new(Vec::new());
-        let check = |_: &str, roots: &[String]| {
-            seen.borrow_mut().extend(roots.iter().cloned());
+    fn the_check_gets_the_folders_resolved() {
+        let seen = std::cell::RefCell::new(None);
+        let check = |_: &str, found: &Found<'_>| {
+            *seen.borrow_mut() = Some((found.cwd.map(str::to_owned), found.roots.clone()));
             None
         };
-        let out = "FILE\n/Volumes/Dev/code/a\n/Volumes/Dev/code\n/q\n--\nhi";
+        // Home, the thread's folder (a link), a project that didn't resolve,
+        // a project that's a link to home, and one to `/`.
+        let out =
+            "FILE\n/Volumes/Dev/code/a\n/Users/me\n/Volumes/Dev/code\n\n/Users/me\n/\n/q\n--\nhi";
         let read = read_result("/Users/me/code/a", 0, out, Some(0), &check);
         assert_eq!(read, ("   1  hi".into(), false));
-        assert_eq!(*seen.borrow(), ["/Volumes/Dev/code", "/q"]);
+        let (cwd, roots) = seen.borrow().clone().unwrap();
+        assert_eq!(cwd.as_deref(), Some("/Volumes/Dev/code"));
+        assert_eq!(roots, ["/Volumes/Dev/code", "/q"]);
+    }
+
+    #[test]
+    fn a_search_in_a_linked_folder_hides_by_the_real_folder() {
+        let real = std::cell::RefCell::new(Vec::new());
+        let hidden = |path: &str, cwd: Option<&str>| {
+            real.borrow_mut().push(cwd.map(str::to_owned));
+            cwd.is_some_and(|c| path == format!("{c}/.env"))
+        };
+        let out = "/Volumes/Dev/code\n/Users/me\n/Volumes/Dev/code\n--\n/Volumes/Dev/code/.env\x001:KEY=1\n";
+        let (text, _) = search_result("/Users/me/code", out, Some(0), &[], &hidden, &fine);
+        assert!(!text.contains("KEY"), "{text}");
+        assert_eq!(real.borrow()[0].as_deref(), Some("/Volumes/Dev/code"));
     }
 
     #[test]
     fn searches_leave_out_what_the_rules_hide() {
-        let hidden = |path: &str| path.starts_with("/p/secret");
-        let out = "/p\n--\n/p/secret/k:x\x001:x\n/p/src/a\x002:x\n";
+        let hidden = |path: &str, _: Option<&str>| path.starts_with("/p/secret");
+        let out = "/p\n/h\n/p\n--\n/p/secret/k:x\x001:x\n/p/src/a\x002:x\n";
         let files = ["secret/k:x".to_owned(), "src/a".to_owned()];
         let (text, _) = search_result("/p", out, Some(0), &files, &hidden, &fine);
         assert_eq!(
@@ -707,7 +753,7 @@ mod tests {
     fn reads_come_back_as_files_or_folders() {
         let read = |out: &str, code| read_result("/p/a", 0, out, code, &fine);
         assert_eq!(
-            read("DIR\n/p/a\n/p\n--\nsrc/\nREADME.md\n", Some(0)),
+            read("DIR\n/p/a\n/h\n/p\n--\nsrc/\nREADME.md\n", Some(0)),
             ("src/\nREADME.md".into(), false)
         );
         assert_eq!(read("DIR\n/p/a\n--\n", Some(0)), ("(empty folder)".into(), false));

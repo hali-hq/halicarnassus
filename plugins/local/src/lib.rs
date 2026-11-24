@@ -310,9 +310,12 @@ impl Local {
                 .and_then(|c| Call::parse(&c.name, &c.arguments).ok())
                 .and_then(|call| env.resolve(sess, &call).ok());
             let home = host::home_dir();
-            let hidden = |path: &str| {
+            // Folder-relative rules from the thread's folder as written and
+            // as it really is (a link), as for `link_check`.
+            let hidden = |path: &str, real_cwd: Option<&str>| {
+                let cwds = sess.cwds(real_cwd);
                 matches!(
-                    rules::path(&sess.rules, &["Grep", "Read"], path, &sess.cwd, &home),
+                    rules::path(&sess.rules, &["Grep", "Read"], path, &cwds, &home),
                     Some(rules::Verdict::Deny(_) | rules::Verdict::Ask(_))
                 )
             };
@@ -326,8 +329,8 @@ impl Local {
                 Some(Job::Search { dir, .. }) => dir.clone(),
                 _ => String::new(),
             };
-            let check = |resolved: &str, roots: &[String]| {
-                sess.link_check(env, tools, &requested, resolved, roots, approved)
+            let check = |resolved: &str, found: &jobs::Found<'_>| {
+                sess.link_check(env, tools, &requested, resolved, found, approved)
             };
             let (content, is_error) = jobs::finish(process, code, job.as_ref(), &hidden, &check);
             sess.process_done(env, &id, process, content, is_error);

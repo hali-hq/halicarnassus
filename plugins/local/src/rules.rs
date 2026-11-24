@@ -194,8 +194,19 @@ fn verdict(
 /// (the Mac's disks ignore it, so `./.ENV` opens `.env`), and a `/x` pattern
 /// both from the thread's folder (as Claude Code reads it) and from the root
 /// (as people often mean it). Allow rules only as written.
-pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) -> Option<Verdict> {
+///
+/// `cwds`: the thread's folder as written first, then as resolved if it's a
+/// link. Deny and ask rules are read from each (a folder-relative rule
+/// covers the real folder too); allow rules from the first only.
+pub fn path(
+    rules: &Rules,
+    tools: &[&str],
+    path: &str,
+    cwds: &[&str],
+    home: &str,
+) -> Option<Verdict> {
     let first = |list: &[String], allow: bool| {
+        let cwds = if allow { &cwds[..cwds.len().min(1)] } else { cwds };
         let fold = |s: &str| if allow { s.to_owned() } else { s.to_lowercase() };
         // `/tmp`, `/var` and `/etc` are `/private/…` once resolved: a rule
         // written either way matches a path written either way.
@@ -207,12 +218,13 @@ pub fn path(rules: &Rules, tools: &[&str], path: &str, cwd: &str, home: &str) ->
                     Some(PathRule::Every) => true,
                     Some(PathRule::Pattern(pattern)) => {
                         let pattern = fold(&pattern);
-                        let (cwd, home) = (fold(cwd), fold(home));
+                        let home = fold(home);
                         let rooted =
                             !allow && pattern.starts_with('/') && !pattern.starts_with("//");
                         targets.iter().any(|target| {
-                            covers(&pattern_segments(&pattern, &cwd, &home), target)
-                                || (rooted && covers(&segments(&pattern), target))
+                            cwds.iter().any(|cwd| {
+                                covers(&pattern_segments(&pattern, &fold(cwd), &home), target)
+                            }) || (rooted && covers(&segments(&pattern), target))
                         })
                     }
                     None => false,
@@ -393,7 +405,7 @@ mod tests {
         let deny = |rule: &str, path: &str| {
             let r = rules(&[], &[rule], &[]);
             matches!(
-                super::path(&r, &["Read"], path, "/p/app", "/Users/me"),
+                super::path(&r, &["Read"], path, &["/p/app"], "/Users/me"),
                 Some(Verdict::Deny(_))
             )
         };
@@ -415,7 +427,7 @@ mod tests {
     #[test]
     fn deny_and_ask_rules_ignore_case_and_read_a_slash_both_ways() {
         let r = rules(&["Read(./Docs/**)"], &["Read(./.env)", "Read(/etc/**)"], &[]);
-        let read = |p| super::path(&r, &["Read"], p, "/p/app", "/h");
+        let read = |p| super::path(&r, &["Read"], p, &["/p/app"], "/h");
         assert!(matches!(read("/p/app/.ENV"), Some(Verdict::Deny(_))));
         assert!(matches!(read("/P/App/.env"), Some(Verdict::Deny(_))));
         assert!(matches!(read("/etc/hosts"), Some(Verdict::Deny(_))), "from the root");
@@ -428,7 +440,7 @@ mod tests {
     #[test]
     fn rules_match_either_spelling_of_private_folders() {
         let r = rules(&[], &["Read(//etc/**)", "Read(//private/var/log/**)"], &[]);
-        let read = |p| super::path(&r, &["Read"], p, "/p", "/h");
+        let read = |p| super::path(&r, &["Read"], p, &["/p"], "/h");
         assert!(matches!(read("/private/etc/hosts"), Some(Verdict::Deny(_))));
         assert!(matches!(read("/var/log/system.log"), Some(Verdict::Deny(_))));
         assert_eq!(read("/private/tmp/x"), None);
@@ -436,13 +448,25 @@ mod tests {
     }
 
     #[test]
+    fn folder_relative_denies_cover_the_folder_a_link_leads_to() {
+        let r = rules(&["Read(./docs/**)"], &["Read(./.env)"], &[]);
+        let cwds = ["/Users/me/code", "/Volumes/Dev/code"];
+        let read = |p| super::path(&r, &["Read"], p, &cwds, "/Users/me");
+        assert!(matches!(read("/Volumes/Dev/code/.env"), Some(Verdict::Deny(_))));
+        assert!(matches!(read("/Users/me/code/.env"), Some(Verdict::Deny(_))));
+        // Allows only as written.
+        assert!(matches!(read("/Users/me/code/docs/a"), Some(Verdict::Allow(_))));
+        assert_eq!(read("/Volumes/Dev/code/docs/a"), None);
+    }
+
+    #[test]
     fn grep_rules_cover_searches_and_read_rules_too() {
         let r = rules(&[], &["Grep(./vendor)"], &["Read(./private)"]);
-        let search = |path| super::path(&r, &["Grep", "Read"], path, "/p", "/h");
+        let search = |path| super::path(&r, &["Grep", "Read"], path, &["/p"], "/h");
         assert!(matches!(search("/p/vendor"), Some(Verdict::Deny(_))));
         assert!(matches!(search("/p/private/x"), Some(Verdict::Ask(_))));
         assert_eq!(search("/p/src"), None);
         // Reading a file isn't a search.
-        assert_eq!(super::path(&r, &["Read"], "/p/vendor/a", "/p", "/h"), None);
+        assert_eq!(super::path(&r, &["Read"], "/p/vendor/a", &["/p"], "/h"), None);
     }
 }

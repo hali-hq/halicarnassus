@@ -580,7 +580,15 @@ impl Sess {
     /// What the rules for `tools` and the folders say about `path`: also
     /// asked again of where a link led, once read.
     pub fn path_verdict(&self, env: &dyn Env, tools: &[&str], path: &str) -> Option<Verdict> {
-        self.path_verdict_in(env, tools, path, &[])
+        self.path_verdict_in(env, tools, path, None, &[])
+    }
+
+    /// The thread's folder as written, and as resolved (`real`) when that
+    /// differs: the folders its path rules are read from.
+    pub fn cwds<'a>(&'a self, real: Option<&'a str>) -> Vec<&'a str> {
+        let mut cwds = vec![self.cwd.as_str()];
+        cwds.extend(real.filter(|r| !r.is_empty() && *r != self.cwd));
+        cwds
     }
 
     /// [`Self::path_verdict`], with `roots` counting as inside too (the
@@ -590,9 +598,10 @@ impl Sess {
         env: &dyn Env,
         tools: &[&str],
         path: &str,
+        real_cwd: Option<&str>,
         roots: &[String],
     ) -> Option<Verdict> {
-        rules::path(&self.rules, tools, path, &self.cwd, &env.home_dir())
+        rules::path(&self.rules, tools, path, &self.cwds(real_cwd), &env.home_dir())
             .or_else(|| self.outside(env, path, roots))
     }
 
@@ -601,19 +610,19 @@ impl Sess {
     /// mustn't. A rule's deny refuses. Somewhere it would have asked: fine
     /// when the user allowed this very path (`/etc` read as `/private/etc`),
     /// else the model is to read the real path, which asks the user, naming
-    /// it. `roots`: the thread's folder and the projects, resolved.
+    /// it. `found`: the thread's folder and the projects, resolved.
     pub fn link_check(
         &self,
         env: &dyn Env,
         tools: &[&str],
         requested: &str,
         resolved: &str,
-        roots: &[String],
+        found: &crate::jobs::Found<'_>,
         approved: bool,
     ) -> Option<String> {
         let same = resolved == requested
             || resolved.strip_prefix("/private").is_some_and(|rest| rest == requested);
-        match self.path_verdict_in(env, tools, resolved, roots) {
+        match self.path_verdict_in(env, tools, resolved, found.cwd, &found.roots) {
             Some(Verdict::Deny(why)) => Some(why),
             Some(Verdict::Ask(_)) if approved && same => None,
             Some(Verdict::Ask(_)) => Some(format!(
@@ -1365,12 +1374,16 @@ data: [DONE]
         assert!(tool_result(&env).unwrap().content.starts_with("Plan mode"));
     }
 
+    fn found<'a>(cwd: Option<&'a str>, roots: &[String]) -> crate::jobs::Found<'a> {
+        crate::jobs::Found { cwd, roots: roots.to_vec() }
+    }
+
     #[test]
     fn an_approved_read_may_resolve_to_its_private_alias() {
         let env = Fake::default();
         let s = Sess { cwd: "/p".into(), ..sess() };
         let check = |requested, resolved, approved| {
-            s.link_check(&env, &["Read"], requested, resolved, &[], approved)
+            s.link_check(&env, &["Read"], requested, resolved, &found(None, &[]), approved)
         };
         // Outside, so it asked; the user allowed /etc/hosts.
         assert_eq!(check("/etc/hosts", "/private/etc/hosts", true), None);
@@ -1389,7 +1402,14 @@ data: [DONE]
         };
         assert!(
             denied
-                .link_check(&env, &["Read"], "/etc/hosts", "/private/etc/hosts", &[], true)
+                .link_check(
+                    &env,
+                    &["Read"],
+                    "/etc/hosts",
+                    "/private/etc/hosts",
+                    &found(None, &[]),
+                    true
+                )
                 .is_some()
         );
     }
@@ -1399,10 +1419,32 @@ data: [DONE]
         let env = Fake::default();
         let s = Sess { cwd: "/Users/me/code".into(), ..sess() };
         let roots = ["/Volumes/Dev/code".to_owned()];
-        let check =
-            |resolved| s.link_check(&env, &["Read"], "/Users/me/code/a", resolved, &roots, false);
+        let check = |resolved| {
+            s.link_check(&env, &["Read"], "/Users/me/code/a", resolved, &found(None, &roots), false)
+        };
         assert_eq!(check("/Volumes/Dev/code/a"), None);
         assert!(check("/Volumes/Dev/other/a").is_some());
+    }
+
+    #[test]
+    fn a_link_to_a_denied_file_in_a_linked_project_is_refused() {
+        let env = Fake::default();
+        let s = Sess {
+            cwd: "/Users/me/code".into(),
+            rules: agent::Rules { deny: vec!["Read(./.env)".into()], ..Default::default() },
+            ..sess()
+        };
+        let roots = ["/Volumes/Dev/code".to_owned()];
+        // `notes` -> `.env`, read in the real folder.
+        let why = s.link_check(
+            &env,
+            &["Read"],
+            "/Users/me/code/notes",
+            "/Volumes/Dev/code/.env",
+            &found(Some("/Volumes/Dev/code"), &roots),
+            false,
+        );
+        assert!(why.is_some_and(|w| w.contains("Read(./.env)")));
     }
 
     #[test]
