@@ -435,7 +435,8 @@ impl Env for HostEnv<'_> {
         let seed = transcript::seed(reason, &model, &transcript::entries(&items, 12_000));
         let options = ThreadOptions {
             model: Some(host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_else(|| "default".into())),
-            mode: None,
+            // As the local thread's: escalating mustn't loosen it.
+            mode: sess.mode,
             effort: None,
             title: None,
             instructions: None,
@@ -463,6 +464,10 @@ impl Env for HostEnv<'_> {
         host::home_dir()
     }
 
+    fn known_folders(&self) -> Vec<String> {
+        jobs::projects().into_iter().map(|(_, path)| path).collect()
+    }
+
     fn plugin_id(&self, name: &str) -> Option<String> {
         jobs::plugin_id(name)
     }
@@ -480,21 +485,51 @@ fn to_parent() -> Vec<String> {
 
 /// `escalate-to-parent <thread>`: the plugin that started `thread` handles its
 /// escalations: the call shows in the transcript and the turn ends there.
-/// Only for threads a plugin started (a caller can't be told apart from `hal
-/// call`, so this is all it can check).
-fn escalate_to_parent(thread: &str) -> Result<String, String> {
+/// Only from a plugin (`host::call_plugin`, which has no calling thread; a
+/// thread's `hal call` has one, and mustn't silence another thread's
+/// escalations), and only for a thread a plugin started. The plugin is told
+/// the hand-over model ([`tell_hand_over_model`]).
+fn escalate_to_parent(thread: &str, caller: &Caller) -> Result<String, String> {
+    if caller.thread.is_some() {
+        return Err("Only a plugin can ask for this, not a thread.".into());
+    }
     let info = host::thread(thread).ok_or_else(|| format!("There's no thread {thread}."))?;
     let Some(ThreadParent::Plugin(plugin)) = info.parent else {
         return Err("Only a thread a plugin started can leave escalating to it.".into());
     };
-    let mut threads = to_parent();
-    if !threads.iter().any(|t| t == thread) {
-        threads.push(thread.to_owned());
-    }
+    host::kv_set(TO_PARENT_KEY, util::save(&remember_thread(to_parent(), thread)).as_deref());
+    tell_hand_over_model(&plugin);
+    Ok(format!("{plugin} handles {thread}'s escalations."))
+}
+
+/// `threads` with `thread` last, keeping the newest [`TO_PARENT_KEPT`].
+fn remember_thread(mut threads: Vec<String>, thread: &str) -> Vec<String> {
+    threads.retain(|t| t != thread);
+    threads.push(thread.to_owned());
     let excess = threads.len().saturating_sub(TO_PARENT_KEPT);
     threads.drain(..excess);
-    host::kv_set(TO_PARENT_KEY, util::save(&threads).as_deref());
-    Ok(format!("{plugin} handles {thread}'s escalations."))
+    threads
+}
+
+/// Tell `plugin` which Claude model hand-overs use (`hand-over-model
+/// <value>`, "" for Claude Code's default), so the escalations it handles go
+/// to the one chosen in Settings › Providers › Local models.
+fn tell_hand_over_model(plugin: &str) {
+    let model = host::kv_get(CLAUDE_MODEL_KEY).unwrap_or_default();
+    host::call_plugin(plugin, "hand-over-model", &[model]);
+}
+
+/// The hand-over model changed: tell every plugin that handles escalations.
+fn tell_parents() {
+    let mut told = Vec::new();
+    for thread in to_parent() {
+        if let Some(ThreadParent::Plugin(plugin)) = host::thread(&thread).and_then(|t| t.parent)
+            && !told.contains(&plugin)
+        {
+            tell_hand_over_model(&plugin);
+            told.push(plugin);
+        }
+    }
 }
 
 /// "Tue 24 Nov 2026, 10:31" for unix seconds `now` in the local zone.
@@ -534,7 +569,6 @@ impl Plugin for Local {
             .capability("agent-provider")
             .capability("local-network")
             .capability("process")
-            .capability("read-files")
             .capability("threads")
             .settings(SETTINGS, NAME, "cpu")
             .setting("server", "Model server", "local ollama lm studio llama mlx server url models")
@@ -612,6 +646,7 @@ impl Plugin for Local {
                 }
                 ("claude-model", value) => {
                     host::kv_set(CLAUDE_MODEL_KEY, Some(value).filter(|v| !v.is_empty()));
+                    tell_parents();
                 }
                 _ => {}
             },
@@ -638,12 +673,7 @@ impl Plugin for Local {
         }
     }
 
-    fn call(
-        &mut self,
-        method: &str,
-        args: Vec<String>,
-        _caller: &Caller,
-    ) -> Result<String, String> {
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config),
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
@@ -673,7 +703,7 @@ impl Plugin for Local {
             }
             None if method == "escalate-to-parent" => {
                 let thread = args.first().ok_or("escalate-to-parent <thread>")?;
-                return escalate_to_parent(thread);
+                return escalate_to_parent(thread, caller);
             }
             None if method == "status" => {
                 return Ok(match &self.status {
@@ -837,6 +867,19 @@ export_plugin!(Local);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_handing_escalations_to_their_parent_are_capped() {
+        let mut threads = Vec::new();
+        for n in 0..(TO_PARENT_KEPT + 3) {
+            threads = remember_thread(threads, &n.to_string());
+        }
+        assert_eq!(threads.len(), TO_PARENT_KEPT);
+        assert_eq!(threads.first().map(String::as_str), Some("3"));
+        let again = remember_thread(threads, "10");
+        assert_eq!(again.last().map(String::as_str), Some("10"));
+        assert_eq!(again.iter().filter(|t| *t == "10").count(), 1);
+    }
 
     #[test]
     fn models_get_readable_names() {

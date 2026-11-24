@@ -204,15 +204,39 @@ fn thread_id(id: &str) -> Result<String, String> {
 
 /// `path` made absolute: `~` is the home folder, relative paths are in `cwd`.
 fn absolute(path: &str, cwd: &str) -> String {
+    absolute_in(path, cwd, &host::home_dir())
+}
+
+/// [`absolute`], with the home folder given, and `.` and `..` worked out, so
+/// a path can't climb out of a folder it seems to be in.
+fn absolute_in(path: &str, cwd: &str, home: &str) -> String {
     let path = path.trim();
-    if let Some(rest) = path.strip_prefix("~/") {
-        format!("{}/{rest}", host::home_dir())
+    let joined = if path == "~" {
+        home.to_owned()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("{home}/{rest}")
     } else if path.starts_with('/') {
         path.to_owned()
     } else {
-        let rest = path.trim_start_matches("./");
-        if rest.is_empty() || rest == "." { cwd.to_owned() } else { format!("{cwd}/{rest}") }
+        format!("{cwd}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
     }
+    format!("/{}", parts.join("/"))
+}
+
+/// Whether `path` (absolute, normalised) is `folder` or inside it.
+pub fn inside(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Do a job; `key` names its process, if it needs one.
@@ -222,7 +246,17 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
         Err(content) => Started::Done { content, is_error: true },
     };
     match job {
-        Job::Read { path, offset } => done(read(path, *offset)),
+        // In a process, under a deadline: a model-chosen path may be a FIFO
+        // or a file still in iCloud, which would block whoever opens it.
+        Job::Read { path, .. } => {
+            let script = "if [ -d \"$1\" ]; then echo DIR; ls -1Ap -- \"$1\"; \
+                          else echo FILE; head -c 524288 -- \"$1\"; fi";
+            let started = spawn(key, &Spawn::new(["/bin/sh", "-c", script, "sh", path]), done);
+            if let Started::Process(id) = &started {
+                host::set_timer(SEARCH_MS, &format!("{DEADLINE}{id}"));
+            }
+            started
+        }
         Job::ReadThread { id, last } => done(read_thread(id, *last)),
         Job::Send { thread, text } => {
             let options = SendOptions { as_plugin: true, quiet: false, meta: Vec::new() };
@@ -286,45 +320,10 @@ pub fn finish(
     process::forget(process);
     let (content, is_error) = match job {
         Some(Job::Search { query, dir }) => {
-            let in_dir = |rel: &str| format!("{dir}/{}", rel.strip_prefix("./").unwrap_or(rel));
-            let mut left_out = 0;
-            let mut lines: Vec<String> = Vec::new();
-            for line in output.lines() {
-                let file = line.split(':').next().unwrap_or_default();
-                if hidden(&in_dir(file)) {
-                    left_out += 1;
-                } else if lines.len() < SEARCH_LINES {
-                    lines.push(cut(line.strip_prefix("./").unwrap_or(line), 240));
-                }
-            }
-            let files: Vec<String> = host::search_files(dir, query, 8)
-                .into_iter()
-                .filter(|f| !hidden(&in_dir(f)))
-                .collect();
-            if !files.is_empty() {
-                lines.insert(0, format!("Files named like it: {}", files.join(", ")));
-            }
-            if left_out > 0 {
-                lines.push(format!(
-                    "({left_out} matches left out: this thread's rules keep them from you.)"
-                ));
-            }
-            match code {
-                Some(0..=2) if lines.is_empty() && code != Some(2) => {
-                    ("No matches.".to_owned(), false)
-                }
-                Some(0..=2) if !lines.is_empty() => (lines.join("\n"), false),
-                Some(2) => ("No matches (some files couldn't be read).".to_owned(), false),
-                None if lines.is_empty() => {
-                    ("The search took too long: search a narrower folder.".to_owned(), true)
-                }
-                None => {
-                    lines.push("(Stopped: it took too long. Search a narrower folder.)".into());
-                    (lines.join("\n"), false)
-                }
-                _ => (format!("The search failed: {}", output.trim()), true),
-            }
+            let files = host::search_files(dir, query, 8);
+            search_result(dir, &output, code, &files, hidden)
         }
+        Some(Job::Read { path, offset }) => read_result(path, *offset, &output, code),
         _ => {
             let text = output.trim();
             let text = if text.is_empty() { "Done." } else { text };
@@ -334,30 +333,82 @@ pub fn finish(
     (cut(&content, RESULT_CHARS), is_error)
 }
 
-/// A folder's entries, or a file's lines from `offset`, numbered.
-fn read(path: &str, offset: u64) -> Result<String, String> {
-    if let Ok(entries) = host::read_folder(path) {
-        let mut out: Vec<String> = entries
-            .iter()
-            .take(FOLDER_ENTRIES)
-            .map(|e| {
-                let slash = if e.is_dir { "/" } else { "" };
-                let ignored = if e.ignored { " (ignored)" } else { "" };
-                format!("{}{slash}{ignored}", e.name)
-            })
-            .collect();
-        if entries.len() > FOLDER_ENTRIES {
-            out.push(format!("… and {} more", entries.len() - FOLDER_ENTRIES));
+/// What a search of `dir` came to, from grep's `output` and exit `code`
+/// (none: stopped at its deadline) and the `files` named like the query;
+/// what the rules keep `hidden` (absolute paths) is left out, and counted.
+fn search_result(
+    dir: &str,
+    output: &str,
+    code: Option<i32>,
+    files: &[String],
+    hidden: &dyn Fn(&str) -> bool,
+) -> (String, bool) {
+    let in_dir = |rel: &str| format!("{dir}/{}", rel.strip_prefix("./").unwrap_or(rel));
+    let mut left_out = 0;
+    let mut lines: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let file = line.split(':').next().unwrap_or_default();
+        if hidden(&in_dir(file)) {
+            left_out += 1;
+        } else if lines.len() < SEARCH_LINES {
+            lines.push(cut(line.strip_prefix("./").unwrap_or(line), 240));
         }
-        return Ok(if out.is_empty() { "(empty folder)".into() } else { out.join("\n") });
     }
-    let bytes = host::read_file_range(path, 0, READ_BYTES)
-        .map_err(|err| format!("Couldn't read {path}: {err}"))?;
-    if bytes.contains(&0) {
-        return Ok(format!("{path} is a binary file."));
+    let files: Vec<&str> =
+        files.iter().map(String::as_str).filter(|f| !hidden(&in_dir(f))).collect();
+    if !files.is_empty() {
+        lines.insert(0, format!("Files named like it: {}", files.join(", ")));
     }
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(number_lines(&text, offset, bytes.len() == READ_BYTES as usize))
+    if left_out > 0 {
+        lines.push(format!(
+            "(Left out, by this thread's rules: {left_out}.)"
+        ));
+    }
+    match code {
+        // 1: nothing found; 2: some files couldn't be read (with -s, quietly).
+        Some(0..=2) if !lines.is_empty() => (lines.join("\n"), false),
+        Some(2) => ("No matches (some files couldn't be read).".to_owned(), false),
+        Some(0 | 1) => ("No matches.".to_owned(), false),
+        None if lines.is_empty() => {
+            ("The search took too long: search a narrower folder.".to_owned(), true)
+        }
+        None => {
+            lines.push("(Stopped: it took too long. Search a narrower folder.)".into());
+            (lines.join("\n"), false)
+        }
+        _ => (format!("The search failed: {}", output.trim()), true),
+    }
+}
+
+/// What reading `path` came to: a folder's entries (`DIR` first), or a
+/// file's lines from `offset` (`FILE` first), numbered; why not, if the
+/// process failed or was stopped at its deadline (no code).
+fn read_result(path: &str, offset: u64, output: &str, code: Option<i32>) -> (String, bool) {
+    if code.is_none() {
+        return (format!("Reading {path} took too long, so it was stopped."), true);
+    }
+    match output.split_once('\n') {
+        Some(("DIR", entries)) if code == Some(0) => {
+            let entries: Vec<&str> = entries.lines().filter(|e| !e.is_empty()).collect();
+            let mut out: Vec<String> =
+                entries.iter().take(FOLDER_ENTRIES).map(|e| (*e).to_owned()).collect();
+            if entries.len() > FOLDER_ENTRIES {
+                out.push(format!("… and {} more", entries.len() - FOLDER_ENTRIES));
+            }
+            (if out.is_empty() { "(empty folder)".into() } else { out.join("\n") }, false)
+        }
+        Some(("FILE", text)) if code == Some(0) => {
+            if text.contains('\0') {
+                return (format!("{path} is a binary file."), false);
+            }
+            (number_lines(text, offset, text.len() >= READ_BYTES as usize), false)
+        }
+        _ if output.trim() == "FILE" && code == Some(0) => ("(an empty file)".into(), false),
+        _ => {
+            let why = output.lines().filter(|l| *l != "FILE" && *l != "DIR").collect::<Vec<_>>();
+            (format!("Couldn't read {path}: {}", why.join(" ").trim()), true)
+        }
+    }
 }
 
 /// Lines from `offset` (0-based), numbered from 1: [`READ_LINES`] of them,
@@ -464,9 +515,59 @@ mod tests {
 
     #[test]
     fn relative_paths_are_in_the_folder() {
-        assert_eq!(absolute("src/a.rs", "/p"), "/p/src/a.rs");
-        assert_eq!(absolute("./a", "/p"), "/p/a");
-        assert_eq!(absolute(".", "/p"), "/p");
-        assert_eq!(absolute("/etc/hosts", "/p"), "/etc/hosts");
+        let abs = |p: &str| absolute_in(p, "/p/app", "/Users/me");
+        assert_eq!(abs("src/a.rs"), "/p/app/src/a.rs");
+        assert_eq!(abs("./a"), "/p/app/a");
+        assert_eq!(abs("."), "/p/app");
+        assert_eq!(abs("/etc/hosts"), "/etc/hosts");
+        assert_eq!(abs("~/.ssh/id"), "/Users/me/.ssh/id");
+        assert_eq!(abs("../../../Users/me/.aws/credentials"), "/Users/me/.aws/credentials");
+        assert_eq!(abs("src/../../app2"), "/p/app2");
+        assert!(inside(&abs("src/x"), "/p/app"));
+        assert!(!inside(&abs("../app2/x"), "/p/app"));
+        assert!(!inside("/p/apple", "/p/app"));
+    }
+
+    #[test]
+    fn searches_read_greps_exit_codes() {
+        let none = |_: &str| false;
+        let search = |out: &str, code| search_result("/p", out, code, &[], &none);
+        assert_eq!(search("./src/a.rs:3:x\n", Some(0)), ("src/a.rs:3:x".into(), false));
+        assert_eq!(search("", Some(1)), ("No matches.".into(), false));
+        assert_eq!(search("./a:1:x\n", Some(2)), ("a:1:x".into(), false));
+        assert_eq!(search("", Some(2)).0, "No matches (some files couldn't be read).");
+        assert!(search("", None).1);
+        assert!(search("./a:1:x\n", None).0.ends_with("Search a narrower folder.)"));
+        assert!(search("grep: bad\n", Some(3)).1);
+        let files = ["src/x.rs".to_owned()];
+        assert_eq!(
+            search_result("/p", "", Some(1), &files, &none).0,
+            "Files named like it: src/x.rs"
+        );
+    }
+
+    #[test]
+    fn searches_leave_out_what_the_rules_hide() {
+        let hidden = |path: &str| path.starts_with("/p/secret");
+        let out = "./secret/k:1:x\n./src/a:2:x\n";
+        let files = ["secret/k".to_owned(), "src/a".to_owned()];
+        let (text, _) = search_result("/p", out, Some(0), &files, &hidden);
+        assert_eq!(
+            text,
+            "Files named like it: src/a\nsrc/a:2:x\n(Left out, by this thread's rules: 1.)"
+        );
+    }
+
+    #[test]
+    fn reads_come_back_as_files_or_folders() {
+        let read = |out: &str, code| read_result("/p/a", 0, out, code);
+        assert_eq!(read("DIR\nsrc/\nREADME.md\n", Some(0)), ("src/\nREADME.md".into(), false));
+        assert_eq!(read("DIR\n", Some(0)), ("(empty folder)".into(), false));
+        assert_eq!(read("FILE\nhello\n", Some(0)), ("   1  hello".into(), false));
+        assert_eq!(read("FILE\n", Some(0)), ("(an empty file)".into(), false));
+        assert_eq!(read("FILE\nab\0c", Some(0)).0, "/p/a is a binary file.");
+        let missing = read("FILE\nhead: /p/a: No such file or directory\n", Some(1));
+        assert!(missing.1 && missing.0.contains("No such file"), "{missing:?}");
+        assert!(read("FILE\n", None).0.contains("took too long"));
     }
 }

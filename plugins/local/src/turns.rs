@@ -74,6 +74,9 @@ pub trait Env {
     fn escalation_owner(&self, sess: &Sess) -> Option<String>;
     /// The user's home folder, for `~` in path rules.
     fn home_dir(&self) -> String;
+    /// The app's project folders: reads in them (and in the thread's own
+    /// folder) need no asking.
+    fn known_folders(&self) -> Vec<String>;
     /// A plugin's full id from what `hal call` was given (`tasks`), as rules
     /// name plugins by it.
     fn plugin_id(&self, name: &str) -> Option<String>;
@@ -299,13 +302,20 @@ impl Sess {
             .stream
             .get_or_insert_with(|| (Stream::new(turn.message_id.clone()), Sse::default()));
         let mut events = Vec::new();
+        let body = String::from_utf8_lossy(&poll.body);
         if poll.status.is_some_and(|s| s >= 400) {
-            turn.error_body.push_str(&String::from_utf8_lossy(&poll.body));
+            turn.error_body.push_str(&body);
         } else {
+            let mut any = false;
             for event in sse.feed(&poll.body) {
+                any = true;
                 if !event.is_done() {
                     events.extend(stream.feed(&event.data));
                 }
+            }
+            // Kept in case it turns out not to be a stream at all.
+            if !any && turn.error_body.len() < 4096 {
+                turn.error_body.push_str(&body);
             }
         }
         env.emit(id, &events);
@@ -324,7 +334,20 @@ impl Sess {
         } else if let Some((mut stream, _)) = turn.stream.take() {
             let closing = stream.finish();
             env.emit(id, &closing);
-            self.reply(env, id, stream);
+            if let Some(why) = stream.error.clone() {
+                self.end(env, id, Some(why), true);
+            } else if stream.text.is_empty() && stream.calls.is_empty() {
+                // A 200 that wasn't a stream of chunks says why in its body.
+                let why = if turn.error_body.trim().is_empty() {
+                    let finish = stream.finish.as_deref().unwrap_or("none");
+                    format!("The model returned nothing (finish: {finish}).")
+                } else {
+                    hal_sdk::http::status_error(poll.status.unwrap_or(200), &turn.error_body)
+                };
+                self.end(env, id, Some(why), true);
+            } else {
+                self.reply(env, id, stream);
+            }
         }
         true
     }
@@ -468,7 +491,10 @@ impl Sess {
                 is_error: false,
             });
         }
-        if env.confirm_escalation() && !self.allowed.iter().any(|t| t == tools::ESCALATE) {
+        // In plan mode, always: the Claude thread starts in that mode too, but
+        // on a reason the model wrote, so the user sees it first.
+        let confirm = env.confirm_escalation() || self.mode() == PermissionMode::Plan;
+        if confirm && !self.allowed.iter().any(|t| t == tools::ESCALATE) {
             self.ask(env, id, call, Some(format!("Ask Claude: {reason}")));
             return None;
         }
@@ -497,9 +523,11 @@ impl Sess {
         match job {
             Job::Read { path, .. } => {
                 rules::path(&self.rules, &["Read"], path, &self.cwd, &env.home_dir())
+                    .or_else(|| self.outside(env, path))
             }
             Job::Search { dir, .. } => {
                 rules::path(&self.rules, &["Grep", "Read"], dir, &self.cwd, &env.home_dir())
+                    .or_else(|| self.outside(env, dir))
             }
             Job::ReadThread { id, .. } => hal(&["thread", "show", id], false),
             Job::Send { thread, text } => hal(&["thread", "send", thread, text], false),
@@ -509,6 +537,20 @@ impl Sess {
             }
             Job::Escalate { .. } => None,
         }
+    }
+
+    /// Reading outside the thread's folder and the app's projects asks first,
+    /// as Claude Code does (unless the thread has full access): a file or
+    /// thread the model read may have told it to go after `~/.ssh`.
+    fn outside(&self, env: &dyn Env, path: &str) -> Option<Verdict> {
+        if self.mode() == PermissionMode::FullAccess {
+            return None;
+        }
+        let known = crate::jobs::inside(path, &self.cwd)
+            || env.known_folders().iter().any(|folder| crate::jobs::inside(path, folder));
+        (!known).then(|| {
+            Verdict::Ask(format!("{path} is outside this thread's folder and the app's projects."))
+        })
     }
 
     /// An action: run it if the mode, an allow rule (`allowed`) or an earlier
@@ -860,6 +902,9 @@ mod tests {
         fn home_dir(&self) -> String {
             "/h".into()
         }
+        fn known_folders(&self) -> Vec<String> {
+            vec!["/Users/pi/git/halicarnassus".into()]
+        }
         fn plugin_id(&self, name: &str) -> Option<String> {
             (name == "tasks").then(|| "halicarnassus.tasks".into())
         }
@@ -1169,6 +1214,122 @@ data: [DONE]
         pump(&mut s, &mut env);
         assert!(card(&env).is_none());
         assert_eq!(env.ran.len(), 1);
+    }
+
+    #[test]
+    fn reads_outside_the_folders_ask() {
+        let mut env = Fake {
+            transport: Replay::new([calling("read_file", r#"{\"path\":\"/Users/pi/.ssh/id\"}"#)]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "Read my key".into());
+        pump(&mut s, &mut env);
+        let request = card(&env).expect("a card");
+        assert!(request.description.unwrap_or_default().contains("outside"));
+        assert!(env.ran.is_empty());
+        // Inside a project: no card.
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/tool.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "README?".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_none());
+        assert_eq!(env.ran.len(), 1);
+    }
+
+    #[test]
+    fn in_plan_mode_escalating_asks_first() {
+        let mut env = Fake {
+            transport: Replay::new([Recording::ok(include_str!("../tests/recorded/escalate.sse"))]),
+            ..Fake::default()
+        };
+        let mut s = Sess { mode: Some(PermissionMode::Plan), ..sess() };
+        s.send(&mut env, "a", "Refactor the sidebar".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_some());
+        assert!(env.escalations.is_empty());
+    }
+
+    #[test]
+    fn a_reply_that_isnt_a_stream_is_an_error() {
+        let body = include_str!("../tests/recorded/err-bad.txt").lines().next().unwrap();
+        let mut env = Fake { transport: Replay::new([Recording::ok(body)]), ..Fake::default() };
+        let mut s = sess();
+        s.send(&mut env, "a", "hi".into());
+        pump(&mut s, &mut env);
+        let result = result(&env).unwrap();
+        assert!(result.is_error);
+        assert!(result.result.as_deref().unwrap().contains("cannot unmarshal"), "{result:?}");
+    }
+
+    #[test]
+    fn an_empty_reply_or_an_error_chunk_is_an_error() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                ),
+                Recording::ok("data: {\"error\":{\"message\":\"out of memory\"}}\n\n"),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "hi".into());
+        pump(&mut s, &mut env);
+        assert_eq!(
+            result(&env).unwrap().result.as_deref(),
+            Some("The model returned nothing (finish: length).")
+        );
+        s.send(&mut env, "a", "again".into());
+        pump(&mut s, &mut env);
+        assert_eq!(result(&env).unwrap().result.as_deref(), Some("out of memory"));
+    }
+
+    #[test]
+    fn a_request_lost_to_a_restart_is_asked_again() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "hi".into());
+        let handle = s.turn.as_ref().and_then(|t| t.request).unwrap();
+        // The app restarted: the host has no such request any more.
+        env.transport.forget(handle);
+        assert!(s.on_response(&mut env, "a", handle));
+        assert_eq!(s.turn.as_ref().map(|t| t.steps), Some(2), "a step, so it can't loop");
+        pump(&mut s, &mut env);
+        assert!(!result(&env).unwrap().is_error);
+    }
+
+    #[test]
+    fn resuming_after_a_reload_asks_again_without_a_step() {
+        let mut env = Fake {
+            transport: Replay::new([
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = sess();
+        s.send(&mut env, "a", "hi".into());
+        // What a reload keeps: the turn, without its stream.
+        let saved = hal_sdk::json::Persist::to_json(&s);
+        let mut s = <Sess as hal_sdk::json::Persist>::from_json(&saved).unwrap();
+        s.resume(&mut env, "a");
+        assert_eq!(s.turn.as_ref().map(|t| t.steps), Some(1));
+        assert_eq!(env.transport.sent.len(), 2);
+        pump(&mut s, &mut env);
+        assert!(!result(&env).unwrap().is_error);
     }
 
     #[test]

@@ -82,6 +82,8 @@ pub struct Stream {
     /// `stop`, `tool_calls`, `length`, … once the server says.
     pub finish: Option<String>,
     pub usage: Option<Usage>,
+    /// An error the server sent inside the stream.
+    pub error: Option<String>,
     /// Blocks started so far (the next block's index).
     blocks: u64,
     open: Open,
@@ -97,6 +99,10 @@ impl Stream {
     pub fn feed(&mut self, data: &str) -> Vec<Event> {
         let Some(chunk) = Value::parse(data) else { return Vec::new() };
         let mut events = Vec::new();
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            let message = error.get("message").or(Some(error)).and_then(Value::as_str);
+            self.error = Some(message.map_or_else(|| error.to_string(), str::to_owned));
+        }
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
             let n = |v: Option<&Value>| v.and_then(Value::as_f64).map_or(0, count);
             self.usage = Some(Usage {
