@@ -106,6 +106,15 @@ struct Subject {
     selected: Option<String>,
 }
 
+/// Whether a view is (or stands in for) the Changes pane. The drawer's
+/// section put in a pane on its own (the pane picker lists it as "Changed
+/// files") has no thread to show: it becomes the pane, which its launcher
+/// logic turns into a real `hal.changes.pane:…` reference.
+fn acts_as_pane(view: &ViewInfo) -> bool {
+    view.surface == PANE
+        || (view.surface == SECTION && prop(view, "thread").is_none_or(|t| t.is_empty()))
+}
+
 /// Whether a subject is a checkout (a pane's), not a thread.
 fn is_checkout(subject: &str) -> bool {
     subject.starts_with('/')
@@ -229,7 +238,7 @@ impl Plugin for Changes {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        if view.surface == PANE {
+        if acts_as_pane(view) {
             return self.pane(view);
         }
         let thread = match view.surface.as_str() {
@@ -259,13 +268,17 @@ impl Plugin for Changes {
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some(view) = view {
-            let subject = match view.surface.as_str() {
-                DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
-                PANE => self.panes.get(&view.id).and_then(|p| p.folder.clone()),
-                _ => prop(view, "thread"),
-            };
-            if let Some(subject) = subject {
-                self.view = Some((view.id, view.surface.clone(), subject));
+            if acts_as_pane(view) {
+                let folder = self.panes.get(&view.id).and_then(|p| p.folder.clone());
+                self.view = Some((view.id, PANE.to_owned(), folder.unwrap_or_default()));
+            } else {
+                let subject = match view.surface.as_str() {
+                    DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
+                    _ => prop(view, "thread"),
+                };
+                if let Some(subject) = subject {
+                    self.view = Some((view.id, view.surface.clone(), subject));
+                }
             }
         }
         match event {

@@ -30,6 +30,8 @@ const FOLLOW: &str = "follow";
 const THREAD: &str = "thread:";
 /// Below this width (px) the diff goes under the list rather than beside it.
 const WIDE: f32 = 640.;
+/// Below this width (px) the header keeps only the branch and the buttons.
+const NARROW: f32 = 480.;
 
 /// What a pane shows, as its reference's id says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -173,7 +175,8 @@ impl Changes {
                 self.pane_body(view, folder)
             }
         };
-        let header = self.pane_header(&source, folder.as_deref().ok(), menu);
+        let narrow = view.width > 0. && view.width < NARROW;
+        let header = self.pane_header(&source, folder.as_deref().ok(), menu, narrow);
         div()
             .size_full()
             .flex_col()
@@ -227,7 +230,10 @@ impl Changes {
         split(format!("split:{}", view.id), axis, self.split.clone()).child(list).child(diff)
     }
 
-    fn pane_header(&self, source: &Source, folder: Option<&str>, menu: bool) -> El {
+    /// The branch (its menu), the counts and the buttons. `narrow` leaves out
+    /// what the changes are against, the counts and the tick's label, so the
+    /// branch name keeps room.
+    fn pane_header(&self, source: &Source, folder: Option<&str>, menu: bool, narrow: bool) -> El {
         let state = folder.and_then(|f| self.subjects.get(f));
         let scan = match state.and_then(|s| s.scan.as_ref()) {
             Some(Scanned::Ready(scan)) => Some(scan),
@@ -251,8 +257,8 @@ impl Changes {
             .on_click(action("menu", ""))
             .when_some(folder, |d, f| d.tooltip(f.to_owned()))
             .child(icon("git-branch").size(14.).text_color("accent"))
-            .child(div().flex_none().max_w(220.).truncate().medium().child(name))
-            .when_some(scan.map(what_it_is), |d, what| {
+            .child(div().max_w(220.).min_w_0().truncate().medium().child(name))
+            .when_some(scan.filter(|_| !narrow).map(what_it_is), |d, what| {
                 d.child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(what))
             })
             .when(*source == Source::Follow, |d| {
@@ -274,7 +280,7 @@ impl Changes {
             .border_b(1.)
             .border_color("border")
             .child(div().flex_1().min_w_0().flex_row().child(title))
-            .when_some(scan.filter(|s| !s.files.is_empty()), |d, scan| {
+            .when_some(scan.filter(|s| !narrow && !s.files.is_empty()), |d, scan| {
                 let n = scan.files.len();
                 d.child(
                     div()
@@ -292,7 +298,7 @@ impl Changes {
             })
             .when(running, |d| d.child(spinner()))
             .child(
-                tick("Folders", self.grouped)
+                tick(if narrow { "" } else { "Folders" }, self.grouped)
                     .text_xs()
                     .text_color("text-faint")
                     .tooltip(group_tip)

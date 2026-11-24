@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1795496261,
+  "description": "Panels registered as drawer sections or summaries (`host::extend` at `hal.conversation/drawer`: `hal.changes/section`, `hal.background/section`, `hal.agents/section`, their `/summary` panels) are listed in a new pane's picker and ⌘K like any panel (`src/plugins/screen.rs`, catalog: only viewer and Settings panels are hidden). Mounted in a pane they get no `thread` prop, so they draw nothing. The user hit this with \"Changed files\" and thought the new Changes pane was broken.\n\nFix: hide extension panels (and their summary panels) from the catalog like viewer panels, or let a manifest mark a panel as not for panes. `hal.changes` now works around it for its own section (a section without a thread turns into the Changes pane), but Background and Agents still draw blank.",
+  "id": "T-bsuh",
+  "labels": [
+    "layout"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Pane picker offers drawer-only panels (Changed files, Background, Agents…) that draw blank on their own",
+  "updated": 1795496261
+}
