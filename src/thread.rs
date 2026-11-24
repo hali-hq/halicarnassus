@@ -499,9 +499,8 @@ pub struct Thread {
     /// Changes with `tokens` (`token-usage-revision`; see
     /// [`crate::tokens::next_revision`]).
     pub tokens_revision: u64,
-    /// The message items are being made for now, and the first item id it
-    /// could have: its usage points at its first item.
-    message_items: (String, u64),
+    /// The main agent's latest message, whose usage may still come.
+    open_message: OpenMessage,
     /// The running turn's usage, waiting for its end.
     turn_usage: Option<Vec<ModelUsage>>,
 
@@ -591,12 +590,30 @@ pub struct ThreadHandoff {
     /// Crons and wakeups the process holds (see `Thread::scheduled`).
     #[serde(default)]
     scheduled: Scheduled,
-    /// See `Thread::message_items`.
+    /// See `Thread::open_message`.
     #[serde(default)]
-    message_items: (String, u64),
+    open_message: OpenMessage,
     /// See `Thread::turn_usage`.
     #[serde(default)]
     turn_usage: Option<Vec<ModelUsage>>,
+}
+
+/// The main agent's latest message (see `Thread::open_message`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct OpenMessage {
+    id: String,
+    /// The first item id it could have made: its usage points at its
+    /// first item.
+    first_item: u64,
+    /// Where its usage is in the token log, once it is.
+    request: Option<usize>,
+}
+
+impl OpenMessage {
+    fn new(id: &str, first_item: u64) -> Self {
+        OpenMessage { id: id.to_owned(), first_item, request: None }
+    }
 }
 
 /// Bookkeeping for `get_context_usage` requests.
@@ -677,7 +694,7 @@ impl Thread {
             tokens: TokenLog::default(),
             tokens_changed: false,
             tokens_revision: crate::tokens::next_revision(),
-            message_items: (String::new(), 0),
+            open_message: OpenMessage::default(),
             turn_usage: None,
             next_item_id: 0,
             dirty_from: None,
@@ -2140,7 +2157,7 @@ impl Thread {
             written_text: self.written.iter().map(|w| w.text.clone()).collect(),
             request_started: self.request_started,
             scheduled: self.scheduled.clone(),
-            message_items: self.message_items.clone(),
+            open_message: self.open_message.clone(),
             turn_usage: self.turn_usage.clone(),
         };
         Some(handoff)
@@ -2161,7 +2178,7 @@ impl Thread {
         self.process_cost = handoff.process_cost;
         self.stderr_tail = handoff.stderr_tail.into();
         self.current_message = handoff.current_message;
-        self.message_items = handoff.message_items;
+        self.open_message = handoff.open_message;
         self.turn_usage = handoff.turn_usage;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
@@ -2311,7 +2328,7 @@ impl Thread {
                 }
             }
             AgentEvent::MessageStart { message_id } => {
-                self.message_items = (message_id.clone(), self.next_item_id);
+                self.open_message = OpenMessage::new(&message_id, self.next_item_id);
                 self.current_message = message_id;
                 self.block_items.clear();
                 self.request_started = Some(store::now_unix());
@@ -2332,8 +2349,8 @@ impl Thread {
                     Some(parent) => self.subagent_activity(&parent, &blocks),
                     None => {
                         // Not streamed: its items start here.
-                        if self.message_items.0 != message_id {
-                            self.message_items = (message_id.clone(), self.next_item_id);
+                        if self.open_message.id != message_id {
+                            self.open_message = OpenMessage::new(&message_id, self.next_item_id);
                         }
                         if let Some(cache) = cache.filter(protocol::CacheUsage::used) {
                             self.cache_used(cache);
@@ -2423,12 +2440,7 @@ impl Thread {
             AgentEvent::Result(result) => {
                 self.finish_streaming();
                 let result_failed = result.is_error;
-                let turn_cost = result.cost_usd.map(|total| {
-                    let turn = (total - self.process_cost).max(0.);
-                    self.process_cost = total;
-                    self.total_cost += turn;
-                    turn
-                });
+                let turn_cost = self.turn_cost(result.cost_usd);
                 if result.is_error
                     && let Some(text) = result.result.clone().filter(|t| !t.is_empty())
                 {
@@ -2443,6 +2455,7 @@ impl Thread {
                     self.tokens.turn(models, self.items[end].id, store::now_unix_ms());
                     self.tokens_touched();
                 }
+                self.tokens.turn_ended();
                 self.resolve_pending_permissions(false);
                 let succeeded = !result_failed;
                 self.set_running(false, cx);
@@ -2590,13 +2603,32 @@ impl Thread {
         self.mark_dirty(ix);
     }
 
+    /// What the turn that just ended cost, added to the thread's total.
+    /// `total` is the agent's running total, from its result. The turn's
+    /// own figures win when the agent gave them ([`AgentEvent::TurnUsage`]):
+    /// Claude Code starts a resumed session's total from what the session
+    /// cost before, so the first turn of each process would otherwise be
+    /// charged the whole session again.
+    fn turn_cost(&mut self, total: Option<f64>) -> Option<f64> {
+        let billed = self
+            .turn_usage
+            .as_ref()
+            .filter(|models| !models.is_empty())
+            .and_then(|models| models.iter().map(|m| m.cost_usd).sum::<Option<f64>>());
+        let since =
+            total.map(|total| (total - std::mem::replace(&mut self.process_cost, total)).max(0.));
+        let turn = billed.or(since)?;
+        self.total_cost += turn;
+        Some(turn)
+    }
+
     /// Record what a request used. Figures without a message id are for
     /// the main agent's message streaming now.
     fn request_usage(&mut self, usage: &protocol::RequestUsage) {
         let own = usage.parent_tool_use_id.is_none();
         // The latest message, streamed or not (a build before
-        // `message_items` handed over only the streamed one).
-        let latest = match self.message_items.0.as_str() {
+        // `open_message` handed over only the streamed one).
+        let latest = match self.open_message.id.as_str() {
             "" => self.current_message.as_str(),
             id => id,
         };
@@ -2605,9 +2637,10 @@ impl Thread {
             id => id,
         };
         // Its first reply item (a user message or notice may come between).
-        let item = (own && self.message_items.0 == message_id)
+        let open = own && self.open_message.id == message_id;
+        let item = open
             .then(|| {
-                let from = self.message_items.1;
+                let from = self.open_message.first_item;
                 self.items
                     .iter()
                     .rev()
@@ -2624,7 +2657,13 @@ impl Thread {
                     .map(|item| item.id)
             })
             .flatten();
-        if self.tokens.request(usage, message_id, item, store::now_unix_ms()) {
+        let hint = self.open_message.request.filter(|_| open);
+        let (ix, changed) =
+            self.tokens.request(usage, message_id, hint, item, store::now_unix_ms());
+        if open {
+            self.open_message.request = Some(ix);
+        }
+        if changed {
             self.tokens_touched();
         }
     }
@@ -3349,6 +3388,7 @@ mod tests {
                 parent_tool_use_id: parent.map(Into::into),
                 model: model.map(Into::into),
                 tokens: TokenCounts { input: 2, output, cache_read: 23053, ..Default::default() },
+                writes_unsplit: false,
             })
         };
         let tool = |id: &str| ContentBlock::ToolUse {
@@ -3364,6 +3404,9 @@ mod tests {
             cache: None,
         };
         let events = vec![
+            // Interrupted before its first block: counted, without an item.
+            AgentEvent::MessageStart { message_id: "m0".into() },
+            usage("m0", None, Some("haiku"), 3),
             AgentEvent::MessageStart { message_id: "m1".into() },
             AgentEvent::BlockStart {
                 index: 0,
@@ -3424,9 +3467,11 @@ mod tests {
         assert_eq!(
             requests,
             [
-                ("m1", Some(tools[0]), None, 126),
+                // The turn is over: only the subagent's id is kept.
+                ("", None, None, 3),
+                ("", Some(tools[0]), None, 126),
                 ("s1", None, Some("t1"), 1),
-                ("m2", Some(replies[0]), None, 146),
+                ("", Some(replies[0]), None, 146),
             ]
         );
         assert!(tokens.requests.iter().all(|r| r.model == "haiku" && r.at_ms > 0));
@@ -3444,6 +3489,86 @@ mod tests {
         assert!(!json.contains("tokens"), "{json}");
         let back = Thread::from_snapshot(serde_json::from_str(&json).unwrap());
         assert!(back.tokens.is_empty());
+    }
+
+    /// The open message and the turn's usage go with a restart in place; a
+    /// handoff from a build before them carries neither.
+    #[test]
+    fn handoffs_carry_the_open_message_and_turn_usage() {
+        let old = serde_json::json!({"id": "t", "running_for_ms": null, "process_cost": 0.0,
+            "stderr_tail": [], "current_message": "m1", "block_items": [], "streamed": [],
+            "partial_inputs": [], "resolved_model": null, "restart_after_turn": false,
+            "mode_before_plan": null});
+        let handoff: ThreadHandoff = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(handoff.open_message, OpenMessage::default());
+        assert!(handoff.turn_usage.is_none());
+        let mut new = old;
+        new["open_message"] = serde_json::json!({"id": "m1", "first_item": 4, "request": 2});
+        new["turn_usage"] = serde_json::json!([{"model": "haiku", "tokens": {"output": 3},
+            "cost_usd": 0.1}]);
+        let handoff: ThreadHandoff = serde_json::from_value(new).unwrap();
+        let back: ThreadHandoff =
+            serde_json::from_value(serde_json::to_value(&handoff).unwrap()).unwrap();
+        let open = OpenMessage { id: "m1".into(), first_item: 4, request: Some(2) };
+        assert_eq!(back.open_message, open);
+        let models = back.turn_usage.unwrap();
+        assert_eq!((models[0].model.as_str(), models[0].tokens.output), ("haiku", 3));
+    }
+
+    /// A resumed session's first result reports the whole session's cost
+    /// so far (Claude Code restores it): the turn costs what its models did.
+    #[test]
+    fn a_resumed_sessions_first_turn_costs_only_itself() {
+        let turn = |cost: Option<f64>| AgentEvent::TurnUsage {
+            models: vec![protocol::ModelUsage {
+                model: "haiku".into(),
+                cost_usd: cost,
+                ..Default::default()
+            }],
+        };
+        let result =
+            |total| AgentEvent::Result(TurnResult { cost_usd: Some(total), ..Default::default() });
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Earlier processes cost 0.0101; this turn 0.0021.
+                t.handle_event(0, turn(Some(0.0021)), cx);
+                t.handle_event(0, result(0.0122), cx);
+                // Without the turn's figures: the difference, from there.
+                t.handle_event(0, result(0.0132), cx);
+                // A model whose cost isn't known: the difference too.
+                t.handle_event(0, turn(None), cx);
+                t.handle_event(0, result(0.0142), cx);
+                let costs: Vec<_> = t
+                    .items
+                    .iter()
+                    .filter_map(|i| match &i.kind {
+                        ItemKind::TurnEnd { turn_cost, .. } => *turn_cost,
+                        _ => None,
+                    })
+                    .map(|c| (c * 1e4).round() / 1e4)
+                    .collect();
+                assert_eq!(costs, [0.0021, 0.001, 0.001]);
+                assert!((t.total_cost - 0.0041).abs() < 1e-9, "{}", t.total_cost);
+            });
+        });
+    }
+
+    /// A process that ends between a turn's usage and its result: the next
+    /// turn doesn't get it.
+    #[test]
+    fn an_exit_drops_the_turn_usage_waiting() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                t.handle_event(0, AgentEvent::TurnUsage { models: vec![] }, cx);
+                assert!(t.turn_usage.is_some());
+                t.handle_event(0, AgentEvent::Exited { code: Some(0) }, cx);
+                assert!(t.turn_usage.is_none());
+            });
+        });
     }
 }
 

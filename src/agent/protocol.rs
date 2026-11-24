@@ -376,6 +376,10 @@ pub struct RequestUsage {
     /// The model that answered; `None`: as reported before for the message.
     pub model: Option<String>,
     pub tokens: TokenCounts,
+    /// You knew only the total written to the cache: `written_5m` holds it
+    /// all, a guess. It doesn't replace a split reported before for the
+    /// message, unless it's more.
+    pub writes_unsplit: bool,
 }
 
 /// One model's share of a turn (see [`AgentEvent::TurnUsage`]).
@@ -703,9 +707,10 @@ mod tests {
                 parent_tool_use_id: None,
                 model: None,
                 tokens: TokenCounts { output: 7, ..Default::default() },
+                writes_unsplit: false,
             }),
             json!({"type": "usage", "message_id": "", "parent_tool_use_id": null, "model": null,
-                "tokens": {"input": 0, "output": 7, "cache_read": 0, "written_5m": 0, "written_1h": 0}}),
+                "tokens": {"input": 0, "output": 7, "cache_read": 0, "written_5m": 0, "written_1h": 0}, "writes_unsplit": false}),
         );
         round_trip(
             AgentEvent::TurnUsage { models: vec![] },
@@ -904,6 +909,7 @@ mod tests {
                     written_5m: 4,
                     written_1h: 5,
                 },
+                writes_unsplit: true,
             }),
             AgentEvent::TurnUsage {
                 models: vec![ModelUsage {

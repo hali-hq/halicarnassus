@@ -234,7 +234,8 @@
       "cache_read": 3,
       "written_5m": 4,
       "written_1h": 5
-    }
+    },
+    "writes_unsplit": true
   },
   {
     "type": "turn_usage",

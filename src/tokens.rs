@@ -41,6 +41,25 @@ pub struct Tokens {
     pub written_1h: u64,
 }
 
+impl Tokens {
+    /// Take in later figures for the same request. Counts only grow (a
+    /// report may leave some out). Cache writes come as a pair: a split by
+    /// lifetime replaces the one known unless it's less; one that's a
+    /// guess (`unsplit`) only adds what's more than known, as 5-minute.
+    fn merge(&mut self, new: Tokens, unsplit: bool) {
+        self.input = self.input.max(new.input);
+        self.output = self.output.max(new.output);
+        self.cache_read = self.cache_read.max(new.cache_read);
+        let known = self.written_5m.saturating_add(self.written_1h);
+        let total = new.written_5m.saturating_add(new.written_1h);
+        if !unsplit && total >= known {
+            (self.written_5m, self.written_1h) = (new.written_5m, new.written_1h);
+        } else if unsplit && total > known {
+            self.written_5m = self.written_5m.saturating_add(total - known);
+        }
+    }
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -115,42 +134,51 @@ impl TokenLog {
 
     /// Record a request's figures, or newer ones for a request recorded
     /// already (the same message). `message_id` is resolved (never empty
-    /// unless the agent gave none); `item` is the message's first item, if
-    /// it made one yet; `at_ms` is now. Whether anything changed.
+    /// unless the agent gave none); `open` is where the message was
+    /// recorded, if known (the main agent's message streaming now: its
+    /// figures can come after many subagent requests); `item` is the
+    /// message's first item, if it made one yet; `at_ms` is now. Returns
+    /// where it's recorded, and whether anything changed.
     pub fn request(
         &mut self,
         usage: &RequestUsage,
         message_id: &str,
+        open: Option<usize>,
         item: Option<u64>,
         at_ms: u64,
-    ) -> bool {
-        let tokens = Tokens::from(usage.tokens);
-        let known = (!message_id.is_empty())
-            .then(|| {
-                let skip = self.requests.len().saturating_sub(RECENT);
-                self.requests.iter_mut().skip(skip).rev().find(|r| r.message_id == message_id)
-            })
-            .flatten();
-        let Some(request) = known else {
+    ) -> (usize, bool) {
+        let known = if message_id.is_empty() {
+            None
+        } else {
+            open.filter(|&ix| self.requests.get(ix).is_some_and(|r| r.message_id == message_id))
+                .or_else(|| {
+                    let from = self.requests.len().saturating_sub(RECENT);
+                    (from..self.requests.len())
+                        .rev()
+                        .find(|&ix| self.requests[ix].message_id == message_id)
+                })
+        };
+        let Some(ix) = known else {
             self.requests.push(Request {
                 message_id: message_id.to_owned(),
                 item: item.filter(|_| usage.parent_tool_use_id.is_none()),
                 at_ms,
                 model: usage.model.clone().unwrap_or_default(),
                 subagent: usage.parent_tool_use_id.clone(),
-                tokens,
+                tokens: usage.tokens.into(),
             });
-            return true;
+            return (self.requests.len() - 1, true);
         };
+        let request = &mut self.requests[ix];
         let before = request.clone();
-        request.tokens = tokens;
-        if let Some(model) = &usage.model {
+        request.tokens.merge(usage.tokens.into(), usage.writes_unsplit);
+        if let Some(model) = usage.model.as_ref().filter(|m| !m.is_empty()) {
             request.model.clone_from(model);
         }
         if request.item.is_none() && request.subagent.is_none() {
             request.item = item;
         }
-        *request != before
+        (ix, *request != before)
     }
 
     /// Record a turn's figures, at its `TurnEnd` item.
@@ -160,6 +188,27 @@ impl TokenLog {
             .map(|m| ModelShare { model: m.model, tokens: m.tokens.into(), cost: m.cost_usd })
             .collect();
         self.turns.push(Turn { item, at_ms, models });
+    }
+
+    /// A turn ended: no more figures come for the main agent's messages,
+    /// nor for any request outside the window, so their ids needn't be
+    /// saved. Subagents' in the window may still get theirs (one running
+    /// in the background).
+    pub fn turn_ended(&mut self) {
+        let window = self.requests.len().saturating_sub(RECENT);
+        for request in &mut self.requests[window..] {
+            if request.subagent.is_none() {
+                request.message_id.clear();
+            }
+        }
+        // Older ones were cleared at earlier turns' ends, up to the first
+        // already clear.
+        for request in self.requests[..window].iter_mut().rev() {
+            if request.message_id.is_empty() {
+                break;
+            }
+            request.message_id.clear();
+        }
     }
 }
 
@@ -173,18 +222,27 @@ mod tests {
             parent_tool_use_id: parent.map(Into::into),
             model: model.map(Into::into),
             tokens: TokenCounts { input: 2, output, cache_read: 100, written_5m: 0, written_1h: 9 },
+            writes_unsplit: false,
         }
     }
 
     #[test]
     fn merges_a_messages_repeats_and_keeps_the_last_figures() {
         let mut log = TokenLog::default();
-        assert!(log.request(&usage("m1", None, Some("haiku"), 5), "m1", None, 10));
+        assert_eq!(
+            log.request(&usage("m1", None, Some("haiku"), 5), "m1", None, None, 10),
+            (0, true)
+        );
         // Repeated per content block: nothing new.
-        assert!(!log.request(&usage("m1", None, Some("haiku"), 5), "m1", None, 11));
+        assert_eq!(
+            log.request(&usage("m1", None, Some("haiku"), 5), "m1", Some(0), None, 11),
+            (0, false)
+        );
         // A subagent's in between, then the end of m1's stream.
-        assert!(log.request(&usage("s1", Some("toolu_1"), Some("haiku"), 1), "s1", Some(4), 12));
-        assert!(log.request(&usage("", None, None, 126), "m1", Some(3), 13));
+        assert!(
+            log.request(&usage("s1", Some("toolu_1"), Some("haiku"), 1), "s1", None, Some(4), 12).1
+        );
+        assert!(log.request(&usage("", None, None, 126), "m1", Some(0), Some(3), 13).1);
         assert_eq!(log.requests.len(), 2);
         let m1 = &log.requests[0];
         assert_eq!(
@@ -193,6 +251,71 @@ mod tests {
         );
         let s1 = &log.requests[1];
         assert_eq!((s1.item, s1.subagent.as_deref()), (None, Some("toolu_1")));
+    }
+
+    /// The open message's end comes after more subagent requests than the
+    /// window holds (several Agent calls, then a long streamed tool input).
+    #[test]
+    fn finds_the_open_message_past_many_subagent_requests() {
+        let mut log = TokenLog::default();
+        let (open, _) = log.request(&usage("m1", None, Some("haiku"), 5), "m1", None, Some(1), 10);
+        for n in 0..100 {
+            let id = format!("s{n}");
+            log.request(&usage(&id, Some("t"), Some("haiku"), 1), &id, None, None, 11);
+        }
+        let (ix, changed) = log.request(&usage("", None, None, 300), "m1", Some(open), None, 12);
+        assert_eq!((ix, changed), (open, true));
+        assert_eq!(log.requests.len(), 101, "no duplicate");
+        assert_eq!((log.requests[0].tokens.output, log.requests[0].model.as_str()), (300, "haiku"));
+        // Once the turn is over, only subagents' ids in the window are kept,
+        // and theirs still merge.
+        log.turn_ended();
+        assert!(log.requests[0].message_id.is_empty());
+        assert!(log.requests[36].message_id.is_empty());
+        assert_eq!(log.requests[37].message_id, "s36");
+        assert!(!log.request(&usage("s99", Some("t"), Some("haiku"), 1), "s99", None, None, 13).1);
+        assert_eq!(log.requests.len(), 101);
+        // Later turns stop at the ids cleared before.
+        log.request(&usage("m2", None, Some("haiku"), 5), "m2", None, None, 14);
+        log.turn_ended();
+        assert!(log.requests[37].message_id.is_empty());
+        assert!(log.requests[101].message_id.is_empty());
+        assert_eq!(log.requests[38].message_id, "s37");
+    }
+
+    #[test]
+    fn later_figures_dont_undo_what_was_known() {
+        let mut log = TokenLog::default();
+        log.request(&usage("m1", None, Some("haiku"), 7), "m1", None, None, 10);
+        // A thin end of stream: only the output, and the total written
+        // without its split.
+        let thin = RequestUsage {
+            tokens: TokenCounts { output: 146, written_5m: 9, ..Default::default() },
+            writes_unsplit: true,
+            ..RequestUsage::default()
+        };
+        assert!(log.request(&thin, "m1", Some(0), None, 11).1);
+        let t = log.requests[0].tokens;
+        assert_eq!(
+            (t.input, t.output, t.cache_read, t.written_5m, t.written_1h),
+            (2, 146, 100, 0, 9),
+            "kept the input, cache read and split; took the output"
+        );
+        // An unsplit total that's more adds the rest as 5-minute.
+        let more =
+            RequestUsage { tokens: TokenCounts { written_5m: 12, ..Default::default() }, ..thin };
+        log.request(&more, "m1", Some(0), None, 12);
+        let t = log.requests[0].tokens;
+        assert_eq!((t.written_5m, t.written_1h), (3, 9));
+        // A split replaces a guess.
+        let split = RequestUsage {
+            tokens: TokenCounts { written_1h: 12, ..Default::default() },
+            writes_unsplit: false,
+            ..RequestUsage::default()
+        };
+        log.request(&split, "m1", Some(0), None, 13);
+        let t = log.requests[0].tokens;
+        assert_eq!((t.written_5m, t.written_1h), (0, 12));
     }
 
     #[test]
@@ -215,8 +338,8 @@ mod tests {
     #[test]
     fn saves_compactly_and_reads_back() {
         let mut log = TokenLog::default();
-        log.request(&usage("m1", None, Some("haiku"), 5), "m1", Some(3), 10);
-        log.request(&usage("s1", Some("t"), Some("haiku"), 1), "s1", None, 11);
+        log.request(&usage("m1", None, Some("haiku"), 5), "m1", None, Some(3), 10);
+        log.request(&usage("s1", Some("t"), Some("haiku"), 1), "s1", None, None, 11);
         log.turn(vec![ModelUsage { model: "haiku".into(), ..Default::default() }], 7, 12);
         let json = serde_json::to_string(&log).unwrap();
         assert!(json.contains(r#"{"msg":"m1","item":3,"at_ms":10,"model":"haiku","in":2,"out":5,"read":100,"w1h":9}"#), "{json}");
