@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build Halicarnassus.app (scripts/bundle.sh) and install it in /Applications,
-# where Spotlight and Launchpad find it.
+# Build Halicarnassium.app, the copy built from source (scripts/bundle.sh),
+# and install it in /Applications, where Spotlight and Launchpad find it. It
+# keeps its own data, so it runs beside an installed release (Halicarnassus).
 #
 # It's fine for the app to be running, from /Applications or from
 # target/release (which bundle.sh rebuilds): its bundle is swapped, then it
@@ -39,8 +40,8 @@ if [ -z "$force" ]; then
         exit 1
     fi
 fi
-dest=/Applications/Halicarnassus.app
-dev="$PWD/target/release/Halicarnassus.app"
+dest=/Applications/Halicarnassium.app
+dev="$PWD/target/release/Halicarnassium.app"
 if [ -z "$rebuild" ] && [ -x "$dest/Contents/MacOS/hal" ]; then
     info=$(env -u HAL_SOCKET -u HAL_DATA_DIR "$dest/Contents/MacOS/hal" whoami 2>/dev/null || true)
     app=$(printf '%s\n' "$info" | sed -n 's/^app: *//p')
@@ -70,7 +71,7 @@ fi
 ./scripts/bundle.sh
 # Swap in the new copy whole, so a half-copied app is never left in place.
 # A running copy keeps running from the old files until it restarts.
-tmp="/Applications/.Halicarnassus.app.new"
+tmp="/Applications/.Halicarnassium.app.new"
 rm -rf "$tmp"
 # `ditto` keeps modification times: the prebuilt plugins must stay newer than
 # their sources, or the app would take them for out of date.

@@ -88,7 +88,7 @@ The user usually has several threads working on this repo at once.
 - **See what others are doing** before touching host code (`src/`, the WIT, the SDK):
   - `git worktree list`
   - `git -C <worktree> status`
-  - the thread files in `~/Library/Application Support/Halicarnassus/threads/<id>.json`, which
+  - the thread files in `~/Library/Application Support/Halicarnassium/threads/<id>.json`, which
     hold each thread's title, cwd and items; if the last item is a `TurnEnd`, the thread is idle.
 - **Do non-trivial or host-side work in a new worktree.** Wait for overlapping work to land
   first when the user asks you to.

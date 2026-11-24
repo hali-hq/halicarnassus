@@ -75,7 +75,7 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
     let plugins =
         manager::builtin_root().map_or("(none found)".into(), |p| p.display().to_string());
     format!(
-        "Halicarnassus {VERSION} ({})\n\
+        "{name} {VERSION} ({})\n\
          app:       {}\n\
          kind:      {}\n\
          host:      {host}\n\
@@ -91,6 +91,7 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
         skill::cli_path().display(),
         cli::socket_path().display(),
         std::process::id(),
+        name = crate::locations::APP_NAME,
     )
 }
 
@@ -150,7 +151,8 @@ pub fn details(cx: &App) -> h::AppDetails {
     let icon = app_path().join("Contents/Resources/icon.png");
     let icon = match (icon.is_file(), source_repo()) {
         (true, _) => Some(icon),
-        (false, Some(repo)) => Some(repo.join("assets/icon.png")).filter(|p| p.is_file()),
+        // The flavor's own icon (`build.rs`), in the tree it was built from.
+        (false, Some(_)) => Some(PathBuf::from(env!("HAL_APP_ICON_PNG"))).filter(|p| p.is_file()),
         (false, None) => None,
     };
     h::AppDetails {

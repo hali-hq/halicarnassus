@@ -90,11 +90,11 @@ impl System {
     fn item(self) -> MenuItem {
         use super::{Hide, HideOthers, Minimize, QuitNow, ShowAll, ToggleFullScreen, Zoom};
         match self {
-            Self::Hide => MenuItem::action("Hide Halicarnassus", Hide),
+            Self::Hide => MenuItem::action(concat!("Hide ", env!("HAL_APP_NAME")), Hide),
             Self::HideOthers => MenuItem::action("Hide Others", HideOthers),
             Self::ShowAll => MenuItem::action("Show All", ShowAll),
             Self::Services => MenuItem::os_submenu("Services", SystemMenuType::Services),
-            Self::Quit => MenuItem::action("Quit Halicarnassus", QuitNow),
+            Self::Quit => MenuItem::action(concat!("Quit ", env!("HAL_APP_NAME")), QuitNow),
             Self::Undo => MenuItem::os_action("Undo", text_input::Undo, OsAction::Undo),
             Self::Redo => MenuItem::os_action("Redo", text_input::Redo, OsAction::Redo),
             Self::Cut => MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
@@ -294,7 +294,7 @@ fn fallback() -> Vec<Resolved> {
     };
     vec![
         menu(
-            "Halicarnassus",
+            crate::locations::APP_NAME,
             &[Some(S::Hide), Some(S::HideOthers), Some(S::ShowAll), None, Some(S::Quit)],
         ),
         menu(
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn no_menus_shows_the_apps_own() {
         let bar = resolve(&[], &[], &[]);
-        assert_eq!(titles(&bar), ["Halicarnassus", "Edit", "Window"]);
+        assert_eq!(titles(&bar), [crate::locations::APP_NAME, "Edit", "Window"]);
     }
 
     #[test]

@@ -4,13 +4,18 @@
 
 use std::path::{Path, PathBuf};
 
-/// `~/Library/Application Support/Halicarnassus`, or `$HAL_DATA_DIR`.
+/// The app's name: Halicarnassus for a release build, Halicarnassium for a
+/// copy built from source (see `build.rs`). Each keeps its own data and logs,
+/// so both can be installed and run at once.
+pub const APP_NAME: &str = env!("HAL_APP_NAME");
+
+/// `~/Library/Application Support/<APP_NAME>`, or `$HAL_DATA_DIR`.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_DATA_DIR") {
         return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/Halicarnassus")
+    home.join("Library/Application Support").join(APP_NAME)
 }
 
 /// The app's socket for a data dir: `hal.sock` inside it, unless that path is

@@ -1357,6 +1357,9 @@ impl Host for HostState {
     fn set_menus(&mut self, menus: Vec<h::Menu>) {
         self.effects.push(Effect::SetMenus(menus));
     }
+    fn app_name(&mut self) -> String {
+        crate::locations::APP_NAME.to_owned()
+    }
     fn app_info(&mut self) -> h::AppDetails {
         self.reads("app-info", &[Topic::Settings], Read::List);
         let cx = self.app();

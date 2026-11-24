@@ -17,7 +17,7 @@ Set THINK=1 to turn thinking on (the provider's "thinking" effort).
 """
 import json, os, re, subprocess, sys, time, urllib.request
 
-HAL = os.environ.get("HAL_CLI", "/Applications/Halicarnassus.app/Contents/MacOS/hal")
+HAL = os.environ.get("HAL_CLI", "/Applications/Halicarnassium.app/Contents/MacOS/hal")
 OUT = os.environ.get("BENCH_DIR", "/tmp/local-llm-provider")
 SNAP = os.path.join(os.environ.get("SNAPSHOT_DIR", "/tmp/local-llm"), "snapshot.json")
 URL = os.environ.get("CHAT_URL", "http://localhost:11434/v1/chat/completions")
