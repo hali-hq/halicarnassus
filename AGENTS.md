@@ -94,6 +94,20 @@ The user usually has several threads working on this repo at once.
   first when the user asks you to.
 - **Docs edits in worktrees:** issues and history files get edited on several branches,
   so only append or edit your own entries. When merging, keep both sides.
+- **Start from current `main`.** `.claude/settings.json` makes new worktrees branch from the
+  local HEAD (Claude Code's default is `origin/main`, which lags: it isn't pushed often). In an
+  older worktree, `git merge --ff-only main` before you change anything, and never run
+  `cargo fmt` on a base without `rustfmt.toml`.
+- **Handing work to worker threads** (`hal thread new --worktree`):
+  - Commit the issues first. A worktree only sees committed `.tasks/` files.
+  - Have every worker's branch reviewed by an agent that didn't write it. Send the must and
+    should findings back to the worker, and merge only once a review comes back clean.
+  - Workers report by `hal thread send <coordinator> --queue`. That fails while the coordinator
+    waits on a question to the user, so ask questions between reports, and check a quiet
+    worker's thread file before assuming it's still busy.
+  - Before merging, see what conflicts with `git merge-tree --write-tree main <branch>` (and
+    stop if it does: don't chain the merge after it). After merging branches that touched the
+    same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
 
 ## Testing changes
 

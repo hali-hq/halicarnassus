@@ -51,6 +51,18 @@ Layout (details in `README.md`):
 - **Errors from plugins are expected.** Plugin input is untrusted: ids, sizes, JSON and
   actions. The host validates it and returns errors; it never panics on it. A plugin panic or
   timeout shows an error box for that panel only, and the host must keep that isolation.
+  Seen in review: ranges passed in reverse order (`replace-input-range`), byte offsets that
+  split a UTF-8 character, NaN or infinite floats, empty ids or ids with `/`.
+- **Host functions that widen what a thread may do need a capability check:** changing the
+  permission mode, sending as the user, deleting, resetting or installing. Built-ins get their
+  rights implicitly, except while `hal` drives the UI (`grants::driven_by_hal`), so a thread
+  can't act through them. A new pre-approved `hal` command, or an alias of one, mustn't
+  reach a privileged path (`hal_rules`; aliases come from `cli_thread::subcommand`).
+- **Effects re-render every plugin view.** An effect that doesn't change what's drawn mustn't
+  bump the epoch (see `apply_effects`), or a plugin that repeats it in `render` loops forever.
+  Timers outlive hot reloads: a plugin that re-arms on render needs its own token per arm.
+- **Logic two plugins need goes in the SDK.** Copies drift (mention parsing and model names
+  did), and the drifted copy is the bug.
 - **Hot reload carries state:** `save_state` hands it to `init(previous)`. `init` must accept an
   older state shape, or none, and start fresh if parsing fails. Never `unwrap` the previous
   state.
@@ -64,6 +76,17 @@ Layout (details in `README.md`):
   - **New fields:** `#[serde(default)]`.
   - **Renames:** `#[serde(alias = "…")]`.
   - **Old data:** stays readable. A parse failure on one item doesn't lose the others.
+  - **A file that won't parse is set aside** (`store::load_json`) and logged, never replaced by
+    defaults on the next save. Writes go through `store::write_atomic`, and a failed write is
+    logged and retried (with backoff), not ignored.
+- **Restart in place hands state to the next build** (`src/handoff.rs`), which may be older or
+  newer. The handoff JSON follows the rules above, and `VERSION` changes only when nothing else
+  works. Anything that decides the app is quiet enough to `exec` (readers parked, events sent vs
+  handled, writers idle, provider commands delivered) must count every source and treat a
+  finished reader as done. A descriptor handed over must stay open, and ours, until `exec`.
+- **Plugins that parse git output:** `-c core.quotePath=false` (or `-z`), stderr kept out of
+  what's parsed (except where `fatal:` is read), only pathspecs inside the checkout, and an
+  empty pathspec list handled (it means everything).
 - **The Claude CLI's stream-json protocol** (`src/claude/protocol.rs`) changes under us. Parse
   it leniently: unknown events and fields are ignored, mostly by returning `None` from a `_` arm.
   The `_` arms there are correct; don't flag them. Inside our own enums, name every variant.
