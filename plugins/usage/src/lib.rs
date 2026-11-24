@@ -1,0 +1,597 @@
+//! Token usage: how a thread's cost, tokens and prompt cache changed turn by
+//! turn, and what the cache saved, in dollars.
+//!
+//! - **The pane** ([`pane`], `hal.usage:<thread>`, or `hal.usage:follow` for
+//!   the thread you're in): a timeline of the thread's turns, expandable
+//!   into their API requests. *Token usage* (⌥⌘U, ⌘K, or a new pane's
+//!   launcher `hal.usage:new`) opens one following the thread you're in.
+//! - **The summary** (`summary`, props `{"thread": …}`): cost, saved by
+//!   cache, hit rate and the subagents' share, with a button that opens the
+//!   pane on the thread. The conversation's drawer mounts it in its Session
+//!   section.
+//!
+//! The figures come from `host::token_usage` and the transcript (user
+//! messages, `turn-end` costs, `/compact` notes); [`model`] works them out.
+//! They're worked out again only when the thread's transcript grows or a
+//! turn starts or ends, so a streaming thread draws the same nodes, and the
+//! host draws nothing, until a request lands.
+
+use std::collections::HashMap;
+
+use hal_sdk::{
+    interests::{self, Interest, Topic},
+    util::format_cost,
+    *,
+};
+
+mod fixture;
+mod model;
+mod pane;
+
+use model::{Axis, Input, ModelIn, RequestIn, Tokens, TurnIn, Usage, UserIn};
+use pane::{PaneView, Source};
+
+const ID: &str = "hal.usage";
+/// The kind of reference the pane shows (see [`Source`]).
+const KIND: &str = "hal.usage";
+const PANE: &str = "pane";
+const SUMMARY: &str = "summary";
+/// The pane's title, and its command's, so ⌘K lists them as one row.
+const PANE_TITLE: &str = "Token usage";
+const LAYOUTS: &str = "hal.layouts";
+const CONVERSATION: &str = "hal.conversation";
+/// Where the units choice is kept (set when tokens).
+const UNITS_KEY: &str = "units-tokens";
+/// How wide a squeezed idle gap is (px).
+const GAP_PX: f64 = 28.;
+
+/// Keys taken while a pane has the keyboard: (name, title, defaults).
+const KEYS: [(&str, &str, &[&str]); 14] = [
+    ("prev", "Token usage: Previous bar", &["left", "h"]),
+    ("next", "Token usage: Next bar", &["right", "l"]),
+    ("first", "Token usage: First bar", &["home"]),
+    ("last", "Token usage: Last bar", &["end"]),
+    ("expand", "Token usage: Expand or collapse the turn", &["enter"]),
+    ("goto", "Token usage: Go to the message in the conversation", &["g"]),
+    ("zoom-in", "Token usage: Zoom in", &["=", "+"]),
+    ("zoom-out", "Token usage: Zoom out", &["-"]),
+    ("fit", "Token usage: Fit the whole thread", &["0"]),
+    ("pan-left", "Token usage: Scroll back", &["shift-left", "["]),
+    ("pan-right", "Token usage: Scroll on", &["shift-right", "]"]),
+    ("units", "Token usage: Show dollars or tokens", &["t"]),
+    ("follow", "Token usage: Follow the thread you're in", &["f"]),
+    ("this-thread", "Token usage: Stay on this thread", &["p"]),
+];
+
+/// A thread's usage, worked out, and what it was worked out from.
+#[derive(Default)]
+struct ThreadData {
+    /// (items, last item, running): when this changes, work it out again.
+    stamp: Option<(usize, u64, bool)>,
+    /// What the transcript's items are, read once each.
+    seen: HashMap<u64, Seen>,
+    usage: Usage,
+    axis: Option<Axis>,
+    /// Made-up usage (see [`fixture`]), from this time.
+    fixture: Option<u64>,
+}
+
+/// An item, as far as usage goes.
+#[derive(Clone)]
+enum Seen {
+    User(UserIn),
+    /// (when, cost) of a `turn-end`.
+    End(Option<u64>, Option<f64>),
+    Other,
+}
+
+#[derive(Default)]
+struct UsagePlugin {
+    threads: HashMap<String, ThreadData>,
+    panes: HashMap<u64, PaneView>,
+    /// Bars in tokens rather than dollars.
+    tokens: bool,
+    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The pane that last handled an event.
+    view: Option<u64>,
+    /// Give the next pane drawn the keyboard (just opened, or switched).
+    focus_next: bool,
+    /// What the catalog lists now: (reference, title, detail) each.
+    published: Option<Vec<(String, String, String)>>,
+}
+
+impl Plugin for UsagePlugin {
+    fn manifest(&self) -> Manifest {
+        let mut m = manifest(ID, "Token usage")
+            .description(
+                "A thread's cost, tokens and prompt cache over time, and what the cache saved",
+            )
+            .panel(PANE, PANE_TITLE)
+            .viewer(KIND, PANE)
+            .panel(SUMMARY, "Token usage: summary")
+            .command("open-pane", PANE_TITLE, Some("alt-cmd-u"));
+        for (name, title, defaults) in KEYS {
+            m = m.key(name, title, defaults);
+        }
+        m.build()
+    }
+
+    fn init(&mut self, _previous: Option<String>) {
+        self.tokens = host::kv_get(UNITS_KEY).is_some();
+        self.publish();
+        self.declare(None);
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        args: Vec<String>,
+        _caller: &Caller,
+    ) -> Result<String, String> {
+        match (method, args.as_slice()) {
+            // A dev switch: made-up usage for threads the host has none for.
+            ("fixture", [on]) => {
+                let on = on == "on";
+                host::kv_set(fixture::FLAG, on.then_some("on"));
+                self.threads.clear();
+                host::request_render();
+                Ok(format!("Fixture {}.", if on { "on" } else { "off" }))
+            }
+            ("fixture", _) => Err("Usage: fixture on|off".into()),
+            _ => Err(format!("This plugin has no method \"{method}\".")),
+        }
+    }
+
+    fn render(&mut self, view: &ViewInfo) -> El {
+        self.declare(Some(view));
+        match view.surface.as_str() {
+            PANE => self.pane(view),
+            SUMMARY => match prop(view, "thread").filter(|t| !t.is_empty()) {
+                Some(thread) => self.summary(&thread),
+                None => div(),
+            },
+            _ => div(),
+        }
+    }
+
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(view) = view.filter(|v| v.surface == PANE) {
+            self.view = Some(view.id);
+        }
+        match event {
+            UiEvent::Command(command) if command == "open-pane" => self.open_pane(None),
+            UiEvent::Action(action) => self.action(view, &action),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            _ => {}
+        }
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::ViewsChanged => {
+                let views = host::views();
+                self.panes.retain(|id, _| views.iter().any(|v| v.id == *id));
+                self.forget_threads();
+                self.publish();
+                self.declare(None);
+            }
+            HostEvent::ThreadDeleted(thread) => {
+                self.threads.remove(&thread);
+            }
+            HostEvent::KeybindingsChanged => {
+                self.keys = None;
+                host::request_render();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl UsagePlugin {
+    /// Say what we care about: the views, keys, the thread list (the
+    /// menu, following), and what's said in the threads shown.
+    fn declare(&self, view: Option<&ViewInfo>) {
+        let mut shown: Vec<String> = self.threads.keys().cloned().collect();
+        if let Some(view) = view {
+            shown.extend(thread_of(view));
+        }
+        interests::subscribe(&[
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Threads),
+            Interest::threads(Topic::ThreadItems, shown),
+        ]);
+    }
+
+    /// Drop the threads no view shows any more.
+    fn forget_threads(&mut self) {
+        let shown: Vec<String> = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID)
+            .filter_map(|v| {
+                if v.surface == SUMMARY {
+                    return json::Value::parse(&v.props)?
+                        .get("thread")?
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                let id = Ref::parse(&v.reference)?.id_of(KIND)?.to_owned();
+                match Source::parse(&id) {
+                    Source::Thread(thread) => Some(thread),
+                    _ => pane::followed(),
+                }
+            })
+            .collect();
+        self.threads.retain(|t, _| shown.contains(t));
+    }
+
+    /// The thread's usage, worked out again if its transcript changed.
+    fn data(&mut self, thread: &str) -> &ThreadData {
+        let keys = host::thread_items(thread);
+        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+        let stamp = (keys.len(), keys.last().map_or(0, |k| k.id), running);
+        let data = self.threads.entry(thread.to_owned()).or_default();
+        if data.stamp == Some(stamp) {
+            return data;
+        }
+        data.stamp = Some(stamp);
+        for key in &keys {
+            if data.seen.contains_key(&key.id) {
+                continue;
+            }
+            let seen = match host::thread_item(thread, key.id) {
+                Some(Item::User((text, _))) => match host::item_time(thread, key.id) {
+                    Some(at) => {
+                        Seen::User(UserIn { item: key.id, at_ms: at * 1000, text, compact: None })
+                    }
+                    None => Seen::Other,
+                },
+                Some(Item::TurnEnd(end)) => {
+                    Seen::End(host::item_time(thread, key.id).map(|s| s * 1000), end.cost)
+                }
+                _ => Seen::Other,
+            };
+            data.seen.insert(key.id, seen);
+        }
+        let mut users: Vec<UserIn> = Vec::new();
+        let mut ends: Vec<(u64, Option<u64>, Option<f64>)> = Vec::new();
+        for key in &keys {
+            match data.seen.get(&key.id) {
+                Some(Seen::User(user)) => {
+                    let mut user = user.clone();
+                    if user.text.trim_start().starts_with("/compact") {
+                        user.compact = Some(compact_meta(thread, key.id));
+                    }
+                    users.push(user);
+                }
+                Some(Seen::End(at, cost)) => ends.push((key.id, *at, *cost)),
+                _ => {}
+            }
+        }
+        let mut recorded = host::token_usage(thread);
+        if recorded.requests.is_empty()
+            && recorded.turns.is_empty()
+            && host::kv_get(fixture::FLAG).is_some()
+        {
+            let t0 = *data
+                .fixture
+                .get_or_insert_with(|| host::now().saturating_sub(3 * 3600).saturating_mul(1000));
+            let (fake, fake_users) = fixture::build(t0);
+            recorded = fake;
+            users = fake_users;
+            ends.clear();
+        }
+        let input = input_from(&recorded, &ends, users);
+        data.usage = model::build(&input);
+        data.axis = (!data.usage.is_empty()).then(|| Axis::new(&data.usage, GAP_PX));
+        data
+    }
+
+    /// The summary in the drawer's Session section.
+    fn summary(&mut self, thread: &str) -> El {
+        let total = host::thread(thread).map_or(0., |t| t.total_cost);
+        let key = command_key("open-pane");
+        let usage = &self.data(thread).usage;
+        let row = |label: &str, value: El| {
+            div()
+                .flex_row()
+                .items_start()
+                .gap(12.)
+                .child(div().w(56.).flex_none().text_color("text-faint").child(label.to_owned()))
+                .child(div().flex_1().min_w_0().text_color("text").child(value))
+        };
+        let mut cost = div().flex_col().gap(2.).child(sel_text(format_cost(total)));
+        let mut cache = Vec::new();
+        if usage.has_cache {
+            if let Some(saved) = usage.main.saved {
+                cache.push(format!("saved {} by cache", signed_cost(saved)));
+            }
+            if let Some(rate) = usage.main.tokens.hit_rate() {
+                cache.push(format!("{:.0}% hit rate", rate * 100.));
+            }
+        }
+        if !cache.is_empty() {
+            cost = cost.child(div().text_color("text-muted").child(cache.join(" · ")));
+        }
+        let sub =
+            (!usage.sub.tokens.is_empty() || usage.sub.cost.is_some_and(|c| c > 0.)).then(|| {
+                let mut parts = Vec::new();
+                if let Some(c) = usage.sub.cost {
+                    parts.push(format_cost(c));
+                }
+                if usage.has_cache
+                    && let Some(s) = usage.sub.saved
+                {
+                    parts.push(format!("saved {}", signed_cost(s)));
+                }
+                parts
+                    .push(format!("{} tokens", util::format_tokens(sub_tokens(&usage.sub.tokens))));
+                parts.join(" · ")
+            });
+        let tip = if key.is_empty() {
+            "Open the thread's token usage timeline".to_owned()
+        } else {
+            format!("Open the thread's token usage timeline ({key})")
+        };
+        div()
+            .flex_col()
+            .gap(10.)
+            .text_xs()
+            .child(row("Cost", cost))
+            .when_some(sub, |d, sub| {
+                d.child(row("Subagents", div().text_color("text-muted").child(sub)))
+            })
+            .child(row(
+                "",
+                div().flex_row().child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .px(8.)
+                        .py(3.)
+                        .rounded(6.)
+                        .border_1()
+                        .border_color("border")
+                        .text_color("text-muted")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .cursor_pointer()
+                        .tooltip(tip)
+                        .on_click(action("open-thread", thread))
+                        .child(icon("columns").size(12.))
+                        .child("Open timeline")
+                        .when(!key.is_empty(), |d| d.child(text(key).text_color("text-faint"))),
+                ),
+            ))
+    }
+
+    /// *Token usage*: a pane following the thread you're in, or (from a
+    /// summary) on `thread`.
+    fn open_pane(&mut self, thread: Option<&str>) {
+        let source = match thread {
+            Some(thread) => Source::Thread(thread.to_owned()),
+            None => Source::Follow,
+        };
+        self.focus_next = true;
+        // From a summary, beside the conversation rather than over it.
+        let reference = source.reference();
+        let placement = if thread.is_some() && !shown(&reference) {
+            Placement::Beside
+        } else {
+            Placement::Auto
+        };
+        host::open(&reference, placement);
+    }
+
+    /// List the pane's launcher in the catalog, and name the panes open
+    /// (their tabs' titles).
+    fn publish(&mut self) {
+        let prefix = format!("{KIND}:");
+        let mut shown: Vec<(String, String, String)> = vec![(
+            Source::Launcher.reference(),
+            PANE_TITLE.to_owned(),
+            "Cost, tokens and cache of the thread you're in".to_owned(),
+        )];
+        let mut refs: Vec<String> = host::views()
+            .into_iter()
+            .map(|v| v.reference)
+            .chain(host::offscreen())
+            .filter(|r| r.starts_with(&prefix))
+            .collect();
+        refs.sort();
+        refs.dedup();
+        for reference in refs {
+            let source = Source::parse(reference.strip_prefix(&prefix).unwrap_or_default());
+            let (title, detail) = match &source {
+                Source::Launcher => continue,
+                Source::Follow => {
+                    (PANE_TITLE.to_owned(), "Follows the thread you're in".to_owned())
+                }
+                Source::Thread(thread) => {
+                    let name = host::thread(thread)
+                        .and_then(|t| t.title)
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| "Untitled thread".into());
+                    (format!("{PANE_TITLE} · {name}"), name)
+                }
+            };
+            shown.push((reference, title, detail));
+        }
+        if self.published.as_ref() == Some(&shown) {
+            return;
+        }
+        let entries: Vec<CatalogEntry> = shown
+            .iter()
+            .map(|(reference, title, detail)| CatalogEntry {
+                reference: reference.clone(),
+                title: title.clone(),
+                icon: Some("columns".into()),
+                detail: Some(detail.clone()),
+                ..Default::default()
+            })
+            .collect();
+        host::publish_catalog(&entries);
+        self.published = Some(shown);
+    }
+
+    fn keys_of(&self, name: &str) -> &[String] {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
+            .map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    fn sync_keys(&mut self) {
+        if self.keys.is_none() {
+            let keys: Vec<_> =
+                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
+            host::set_view_keys(
+                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
+            );
+            self.keys = Some(keys);
+        }
+    }
+
+    fn key(&mut self, key: &str) {
+        let Some((name, ..)) =
+            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
+        else {
+            return;
+        };
+        if let Some(view) = self.view {
+            self.pane_key(view, name);
+        }
+    }
+
+    fn action(&mut self, view: Option<&ViewInfo>, action: &str) {
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        match name {
+            "open-thread" => self.open_pane(Some(arg)),
+            "units" => self.set_tokens(!self.tokens),
+            _ => {
+                if let Some(view) = view {
+                    self.pane_action(view.id, name, arg);
+                }
+            }
+        }
+    }
+
+    fn set_tokens(&mut self, on: bool) {
+        self.tokens = on;
+        host::kv_set(UNITS_KEY, on.then_some("on"));
+        host::request_render();
+    }
+}
+
+/// The thread a view shows.
+fn thread_of(view: &ViewInfo) -> Option<String> {
+    match view.surface.as_str() {
+        SUMMARY => prop(view, "thread").filter(|t| !t.is_empty()),
+        _ => Source::of(view).thread(),
+    }
+}
+
+/// The context's size before and after a `/compact`, once it's done.
+fn compact_meta(thread: &str, item: u64) -> (Option<u64>, Option<u64>) {
+    let meta = host::item_meta(thread, item);
+    let get = |key: &str| meta.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.parse().ok());
+    (get("hal.compact.pre-tokens"), get("hal.compact.post-tokens"))
+}
+
+/// The model's input from what the host recorded and the transcript:
+/// `ends` are the `turn-end` items (id, when, cost).
+fn input_from(
+    recorded: &ThreadTokenUsage,
+    ends: &[(u64, Option<u64>, Option<f64>)],
+    users: Vec<UserIn>,
+) -> Input {
+    let requests = recorded
+        .requests
+        .iter()
+        .map(|r| RequestIn {
+            item: r.item,
+            at_ms: r.at_ms,
+            model: r.model.clone(),
+            subagent: r.subagent.clone(),
+            tokens: Tokens {
+                input: r.input,
+                output: r.output,
+                read: r.cache_read,
+                w5m: r.cache_written_5m,
+                w1h: r.cache_written_1h,
+            },
+        })
+        .collect();
+    let models = |turn: &TurnTokens| -> Vec<ModelIn> {
+        turn.models
+            .iter()
+            .map(|m| ModelIn {
+                model: m.model.clone(),
+                tokens: Tokens {
+                    input: m.input,
+                    output: m.output,
+                    read: m.cache_read,
+                    w5m: m.cache_written_5m,
+                    w1h: m.cache_written_1h,
+                },
+                cost: m.cost,
+            })
+            .collect()
+    };
+    let mut turns: Vec<TurnIn> = ends
+        .iter()
+        .map(|&(item, at_ms, cost)| match recorded.turns.iter().find(|t| t.item == item) {
+            Some(turn) => TurnIn { item, at_ms: Some(turn.at_ms), cost, models: models(turn) },
+            None => TurnIn { item, at_ms, cost, models: Vec::new() },
+        })
+        .collect();
+    // Recorded turns whose item isn't among the ends (the fixture's).
+    for turn in &recorded.turns {
+        if !ends.iter().any(|(item, ..)| *item == turn.item) {
+            turns.push(TurnIn {
+                item: turn.item,
+                at_ms: Some(turn.at_ms),
+                cost: None,
+                models: models(turn),
+            });
+        }
+    }
+    Input { requests, turns, users }
+}
+
+/// The tokens a subagent used, all told.
+fn sub_tokens(t: &Tokens) -> u64 {
+    t.context() + t.output
+}
+
+/// "$0.12", or "−$0.03" for what cost more than it saved.
+fn signed_cost(usd: f64) -> String {
+    if usd < 0. { format!("−{}", format_cost(-usd)) } else { format_cost(usd) }
+}
+
+/// What one of our commands is bound to, as macOS shows it (`keys-for`
+/// covers declared keys, not commands).
+fn command_key(name: &str) -> String {
+    let id = format!("{ID}/{name}");
+    host::keybindings()
+        .into_iter()
+        .find(|k| k.id == id)
+        .and_then(|k| k.keys.into_iter().next())
+        .map(|k| util::pretty_keys(&k))
+        .unwrap_or_default()
+}
+
+/// A key as the hints show it.
+fn key_label(keys: &[String]) -> String {
+    match keys.first().map(String::as_str) {
+        Some("left") => "←".into(),
+        Some("right") => "→".into(),
+        Some("enter") => "↩".into(),
+        // Plain keys as they are ("g", "-"); chords as macOS shows them.
+        Some(other) if other.len() == 1 => other.to_owned(),
+        Some(other) => util::pretty_keys(other),
+        None => String::new(),
+    }
+}
+
+export_plugin!(UsagePlugin);

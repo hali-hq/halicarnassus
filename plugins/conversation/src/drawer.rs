@@ -196,7 +196,10 @@ pub fn floating(thread: &str, picked: &str) -> El {
         .child(body(thread, picked))
 }
 
-/// The Session section: model, session, cost, folder.
+/// Token usage's summary of a thread, mounted in the Session section.
+const USAGE_SUMMARY: &str = "hal.usage/summary";
+
+/// The Session section: model, session, cost (from Token usage), folder.
 pub fn session(info: &ThreadInfo) -> El {
     let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
@@ -233,6 +236,8 @@ pub fn session(info: &ThreadInfo) -> El {
                 None => div().text_color("text-faint").child("Not started yet"),
             },
         ))
-        .child(row("Cost", sel_text(format!("${:.4}", info.total_cost))))
+        // Cost, what the cache saved and the subagents' share, with a button
+        // to the timeline: Token usage's (`hal.usage`) to work out and draw.
+        .child(mount(Ref::panel(USAGE_SUMMARY), "usage-summary", thread_props(&info.id)).h_auto())
         .child(row("Folder", faint_mono(info.cwd.clone())))
 }

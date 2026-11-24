@@ -1,0 +1,209 @@
+//! Made-up usage for developing the pane before the host records any:
+//! turns of 1–10 requests, a subagent, a two-hour idle gap after which the
+//! cache is written again, a `/compact` and a model switch.
+//!
+//! Only used when the host has nothing for a thread *and* the dev flag is
+//! set (`hal call usage fixture on`, kept in [`FLAG`]); never otherwise.
+
+use hal_sdk::{ModelTokens, RequestTokens, ThreadTokenUsage, TurnTokens};
+
+use crate::model::UserIn;
+
+/// The `kv` key that turns the fixture on.
+pub const FLAG: &str = "dev-fixture";
+
+const MIN: u64 = 60_000;
+
+/// Dollars per input token, by model (made up, in the right ratios).
+fn price(model: &str) -> f64 {
+    match model {
+        "claude-haiku-4-5" => 1e-6,
+        "claude-sonnet-4-5" => 3e-6,
+        _ => 5e-6,
+    }
+}
+
+struct Builder {
+    usage: ThreadTokenUsage,
+    users: Vec<UserIn>,
+    item: u64,
+    /// The cache's size so far (what a request reads).
+    cached: u64,
+    /// This turn's requests start here.
+    turn_from: usize,
+}
+
+impl Builder {
+    fn next_item(&mut self) -> u64 {
+        self.item += 1;
+        self.item
+    }
+
+    fn user(&mut self, at_ms: u64, text: &str) {
+        let item = self.next_item();
+        self.users.push(UserIn { item, at_ms, text: text.into(), compact: None });
+    }
+
+    /// A main request reading what's cached and writing `write` more.
+    fn request(&mut self, at_ms: u64, model: &str, write: u64, output: u64) {
+        let item = Some(self.next_item());
+        self.usage.requests.push(RequestTokens {
+            item,
+            at_ms,
+            model: model.into(),
+            subagent: None,
+            input: 3 + output / 50,
+            output,
+            cache_read: self.cached,
+            cache_written_5m: write,
+            cache_written_1h: 0,
+        });
+        self.cached += write;
+    }
+
+    fn subagent(&mut self, at_ms: u64, call: &str, read: u64, write: u64, output: u64) {
+        self.usage.requests.push(RequestTokens {
+            item: None,
+            at_ms,
+            model: "claude-haiku-4-5".into(),
+            subagent: Some(call.into()),
+            input: 12,
+            output,
+            cache_read: read,
+            cache_written_5m: write,
+            cache_written_1h: 0,
+        });
+    }
+
+    /// End the turn: its per-model totals and costs from its requests.
+    fn end(&mut self, at_ms: u64) {
+        let mut models: Vec<ModelTokens> = Vec::new();
+        for r in &self.usage.requests[self.turn_from..] {
+            let ix = match models.iter().position(|m| m.model == r.model) {
+                Some(ix) => ix,
+                None => {
+                    models.push(ModelTokens {
+                        model: r.model.clone(),
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_written_5m: 0,
+                        cache_written_1h: 0,
+                        cost: Some(0.),
+                    });
+                    models.len() - 1
+                }
+            };
+            let m = &mut models[ix];
+            m.input += r.input;
+            m.output += r.output;
+            m.cache_read += r.cache_read;
+            m.cache_written_5m += r.cache_written_5m;
+            m.cache_written_1h += r.cache_written_1h;
+            let weight = r.input as f64
+                + 0.1 * r.cache_read as f64
+                + 1.25 * r.cache_written_5m as f64
+                + 2. * r.cache_written_1h as f64
+                + 5. * r.output as f64;
+            m.cost = Some(m.cost.unwrap_or(0.) + weight * price(&r.model));
+        }
+        let item = self.next_item();
+        self.usage.turns.push(TurnTokens { item, at_ms, models });
+        self.turn_from = self.usage.requests.len();
+    }
+}
+
+/// The fixture, starting at `t0` (unix ms): the usage, and the user
+/// messages (one of them a `/compact`).
+pub fn build(t0: u64) -> (ThreadTokenUsage, Vec<UserIn>) {
+    let opus = "claude-opus-4-5";
+    let sonnet = "claude-sonnet-4-5";
+    let mut b = Builder {
+        usage: ThreadTokenUsage { requests: Vec::new(), turns: Vec::new() },
+        users: Vec::new(),
+        item: 0,
+        cached: 0,
+        turn_from: 0,
+    };
+    let s = 1000;
+    // 1: reading around, six requests.
+    b.user(t0, "Look at the failing tests in the parser and tell me why they fail");
+    b.cached = 0;
+    b.request(t0 + 4 * s, opus, 24_000, 300);
+    for (i, write) in [1_800, 3_200, 900, 2_400, 600].into_iter().enumerate() {
+        b.request(t0 + (12 + 9 * i as u64) * s, opus, write, 200 + 150 * i as u64);
+    }
+    b.end(t0 + 60 * s);
+    // 2: a subagent explores while the main agent waits.
+    let t = t0 + 4 * MIN;
+    b.user(t, "Have an agent find every caller of parse_header");
+    b.request(t + 5 * s, opus, 1_200, 400);
+    for i in 0..3 {
+        b.subagent(t + (15 + 20 * i) * s, "toolu_explore", 8_000 * i, 9_000, 900);
+    }
+    b.request(t + 80 * s, opus, 3_800, 700);
+    b.request(t + 95 * s, opus, 1_100, 1_400);
+    b.end(t + 100 * s);
+    // 3: ten requests of edits.
+    let t = t0 + 8 * MIN;
+    b.user(t, "Fix them, and add a test for the empty header");
+    for i in 0..10u64 {
+        b.request(t + (6 + 14 * i) * s, opus, 800 + 300 * (i % 4), 500 + 90 * i);
+    }
+    b.end(t + 150 * s);
+    // 4: two hours later: the cache has expired and is written again.
+    let t = t0 + 2 * 60 * MIN + 15 * MIN;
+    b.user(t, "Back. Run the whole suite again?");
+    let size = b.cached;
+    b.cached = 0;
+    b.request(t + 5 * s, opus, size, 250);
+    b.request(t + 25 * s, opus, 2_000, 600);
+    b.request(t + 40 * s, opus, 400, 800);
+    b.end(t + 45 * s);
+    // 5: a /compact.
+    let t = t0 + 2 * 60 * MIN + 19 * MIN;
+    let before = b.cached;
+    b.user(t, "/compact");
+    if let Some(u) = b.users.last_mut() {
+        u.compact = Some((Some(before), Some(16_000)));
+    }
+    b.cached = 0;
+    b.request(t + 20 * s, opus, 16_000, 2_200);
+    b.end(t + 30 * s);
+    // 6: on Sonnet now.
+    let t = t0 + 2 * 60 * MIN + 22 * MIN;
+    b.user(t, "Switch to Sonnet and tidy up the docs");
+    b.cached = 0;
+    b.request(t + 6 * s, sonnet, 17_000, 400);
+    for i in 0..4u64 {
+        b.request(t + (18 + 10 * i) * s, sonnet, 700, 300 + 200 * i);
+    }
+    b.end(t + 70 * s);
+    (b.usage, b.users)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{input_from, model};
+
+    #[test]
+    fn the_fixture_has_everything_the_pane_draws() {
+        let (usage, users) = build(1_000_000);
+        let ends = Vec::new();
+        let input = input_from(&usage, &ends, users);
+        let built = model::build(&input);
+        assert_eq!(built.turns.len(), 6);
+        assert_eq!(built.gaps.len(), 1);
+        assert!(built.gaps[0].expired);
+        assert!(built.turns[3].rewrite().is_some());
+        assert!(built.sub.cost.unwrap() > 0.);
+        assert!(
+            built.markers.iter().any(|m| matches!(m.kind, model::MarkerKind::Compaction { .. }))
+        );
+        assert!(
+            built.markers.iter().any(|m| matches!(m.kind, model::MarkerKind::ModelSwitch { .. }))
+        );
+        assert!(built.saved().unwrap() > 0.);
+    }
+}
