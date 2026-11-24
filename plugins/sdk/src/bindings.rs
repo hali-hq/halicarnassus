@@ -9748,6 +9748,11 @@ pub mod hal {
                         .finish()
                 }
             }
+            /// A turn's use, per model. Their costs add up to its `turn-end`'s
+            /// `cost`, everything billed included (a `/compact`'s summary too).
+            /// Older turns that were the first of a resumed session may show a
+            /// larger `turn-end` cost (the whole session's so far, as Claude Code
+            /// restores it): trust the models' costs.
             #[derive(Clone)]
             pub struct TurnTokens {
                 /// The turn's `turn-end` item.

@@ -2440,12 +2440,7 @@ impl Thread {
             AgentEvent::Result(result) => {
                 self.finish_streaming();
                 let result_failed = result.is_error;
-                let turn_cost = result.cost_usd.map(|total| {
-                    let turn = (total - self.process_cost).max(0.);
-                    self.process_cost = total;
-                    self.total_cost += turn;
-                    turn
-                });
+                let turn_cost = self.turn_cost(result.cost_usd);
                 if result.is_error
                     && let Some(text) = result.result.clone().filter(|t| !t.is_empty())
                 {
@@ -2606,6 +2601,25 @@ impl Thread {
             _ => {}
         }
         self.mark_dirty(ix);
+    }
+
+    /// What the turn that just ended cost, added to the thread's total.
+    /// `total` is the agent's running total, from its result. The turn's
+    /// own figures win when the agent gave them ([`AgentEvent::TurnUsage`]):
+    /// Claude Code starts a resumed session's total from what the session
+    /// cost before, so the first turn of each process would otherwise be
+    /// charged the whole session again.
+    fn turn_cost(&mut self, total: Option<f64>) -> Option<f64> {
+        let billed = self
+            .turn_usage
+            .as_ref()
+            .filter(|models| !models.is_empty())
+            .and_then(|models| models.iter().map(|m| m.cost_usd).sum::<Option<f64>>());
+        let since =
+            total.map(|total| (total - std::mem::replace(&mut self.process_cost, total)).max(0.));
+        let turn = billed.or(since)?;
+        self.total_cost += turn;
+        Some(turn)
     }
 
     /// Record what a request used. Figures without a message id are for
@@ -3499,6 +3513,46 @@ mod tests {
         assert_eq!(back.open_message, open);
         let models = back.turn_usage.unwrap();
         assert_eq!((models[0].model.as_str(), models[0].tokens.output), ("haiku", 3));
+    }
+
+    /// A resumed session's first result reports the whole session's cost
+    /// so far (Claude Code restores it): the turn costs what its models did.
+    #[test]
+    fn a_resumed_sessions_first_turn_costs_only_itself() {
+        let turn = |cost: Option<f64>| AgentEvent::TurnUsage {
+            models: vec![protocol::ModelUsage {
+                model: "haiku".into(),
+                cost_usd: cost,
+                ..Default::default()
+            }],
+        };
+        let result =
+            |total| AgentEvent::Result(TurnResult { cost_usd: Some(total), ..Default::default() });
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Earlier processes cost 0.0101; this turn 0.0021.
+                t.handle_event(0, turn(Some(0.0021)), cx);
+                t.handle_event(0, result(0.0122), cx);
+                // Without the turn's figures: the difference, from there.
+                t.handle_event(0, result(0.0132), cx);
+                // A model whose cost isn't known: the difference too.
+                t.handle_event(0, turn(None), cx);
+                t.handle_event(0, result(0.0142), cx);
+                let costs: Vec<_> = t
+                    .items
+                    .iter()
+                    .filter_map(|i| match &i.kind {
+                        ItemKind::TurnEnd { turn_cost, .. } => *turn_cost,
+                        _ => None,
+                    })
+                    .map(|c| (c * 1e4).round() / 1e4)
+                    .collect();
+                assert_eq!(costs, [0.0021, 0.001, 0.001]);
+                assert!((t.total_cost - 0.0041).abs() < 1e-9, "{}", t.total_cost);
+            });
+        });
     }
 
     /// A process that ends between a turn's usage and its result: the next
