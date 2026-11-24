@@ -1,0 +1,24 @@
+{
+  "comments": [
+    {
+      "at": 1795532189,
+      "by": "Paulius Imbrasas",
+      "files": [
+        "files/T-sake/1795532189-f47b-1.png"
+      ],
+      "text": "",
+      "thread": "Truncated text fade hint"
+    }
+  ],
+  "created": 1795532189,
+  "description": "When a long message is collapsed in the conversation view, the cut-off text just ends and a small \"Show all\" link sits below the card. It's easy to miss that there's more.\n\nMake the truncation obvious: fade the last visible line (or the bottom of the clipped text) out to the card background, so it reads as text running on. Keep the \"Show all\" toggle.\n\nScreenshot attached shows the current look.",
+  "id": "T-sake",
+  "labels": [
+    "conversation"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Collapsed message: make it clearer there's more text (fade out the last visible line)",
+  "updated": 1795532189
+}
