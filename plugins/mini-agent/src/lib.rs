@@ -66,6 +66,12 @@ const FLOW_KEY: &str = "flow";
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "effort";
 const DEFAULT_EFFORT: &str = "low";
+/// The effort local models run at here: `hal.local`'s thinking. Slower (about
+/// 3 s an answer for Qwen3.5 4B, against 1.5 s), but more reliable: without
+/// it the 4B model handed a request needing real work to Claude in 1 run of 4
+/// with these instructions, with it in 3 of 3 (T-odye). Other threads on
+/// local models start quick.
+const LOCAL_EFFORT: &str = "thinking";
 /// `session`: what's typed in the window.
 const DRAFT_KEY: &str = "draft";
 /// Days the sidebar section lists before "Show more".
@@ -1299,10 +1305,10 @@ fn setting_model(models: &[ModelInfo]) -> Option<String> {
 }
 
 /// The effort the setting names, if `model` takes it (None: its default).
-/// Local models get none: thinking is most of their latency.
+/// Local models think ([`LOCAL_EFFORT`]), whatever the setting.
 fn setting_effort(model: Option<&str>, models: &[ModelInfo]) -> Option<String> {
     if flow::is_local(model) {
-        return None;
+        return Some(LOCAL_EFFORT.to_owned());
     }
     let effort = host::kv_get(EFFORT_KEY).unwrap_or_else(|| DEFAULT_EFFORT.to_owned());
     let levels = model
@@ -1467,8 +1473,8 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .child(settings_heading("Effort", highlighted == Some("effort")))
         .child(if local {
             div().text_xs().text_color("text-faint").child(
-                "Local models answer without thinking here, to stay quick. Effort applies to \
-                 Claude models.",
+                "Local models think here: a second or two slower, but they hand what needs \
+                 real work to Claude far more reliably. Effort applies to Claude models.",
             )
         } else if levels.is_empty() {
             div().text_xs().text_color("text-faint").child("This model has no effort levels.")
@@ -1860,6 +1866,11 @@ mod tests {
         assert!(out[0].1.starts_with("<focused-thread id=\"t\" />\nrefactor it"), "{}", out[0].1);
         assert!(out[0].1.ends_with("handed this question to you: big)"));
         assert!(to_forward(&[e], &["e1".into()]).is_empty());
+    }
+
+    #[test]
+    fn local_models_think_here() {
+        assert_eq!(setting_effort(Some("hal.local:qwen3.5:4b"), &[]).as_deref(), Some("thinking"));
     }
 
     #[test]
