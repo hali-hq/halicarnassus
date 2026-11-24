@@ -17,6 +17,12 @@
       "by": "Paulius Imbrasas",
       "text": "Went with option A (user's choice): restart in place stays an exec; a helper covers the window. hal-curtain (src/bin/hal-curtain.rs, bundled in Contents/Helpers so LaunchServices doesn't count it as the app; activation policy Prohibited so it never becomes the front app) shows a snapshot of the window, rendered by the app (raw RGBA, Display P3 like GPUI's layer), at the same frame: floating level when the app was in front, otherwise just above the old window, with the new window ordered under it. The new build closes its stdin after its first real frame + 50 ms; it fades over 140 ms; it gives up after 10 s on its own. Falls back to the Restarting… screen when there's no helper, the window is full screen or hidden. Measured (window-list probe every 4 ms): no moment without a window at that frame; release: curtain up 129 ms, lifted 553 ms after exec. Branch worktree-handover-instead-of-restart, not merged; waiting for the user to look at it.",
       "thread": "Handover instead of restart"
+    },
+    {
+      "at": 1795487893,
+      "by": "Paulius Imbrasas",
+      "text": "Restart in place no longer flashes the window. Before the exec, the app renders its window and hal-curtain (src/bin/hal-curtain.rs; Contents/Helpers in the bundle) shows that picture at the same frame; the new build opens its window under it and, once it has drawn a real frame, closes the helper's stdin so the picture fades out (src/handoff/curtain.rs, wired in src/handoff.rs, src/main.rs, src/plugins/root.rs). Falls back to the Restarting… screen with no helper or a full-screen/hidden window. The exec stays, so processes and permissions are untouched; the ⌘-Tab bounce (needs a fresh process) remains separate. Merged to main in 8f8e045.",
+      "thread": "Handover instead of restart"
     }
   ],
   "created": 1795310495,
@@ -27,7 +33,7 @@
   ],
   "priority": 0,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Restart in place shouldn't flash the whole window",
-  "updated": 1795487516
+  "updated": 1795487893
 }
