@@ -1780,7 +1780,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         match (tool.name == hal_call::TOOL).then(|| hal_call::words(&input)).flatten() {
             Some(words) => {
                 let call = hal_call::describe_in_app(&words);
-                (call.icon, call.title, call.detail)
+                (hal_call::ICON, call.title, call.detail)
             }
             None => (tool_icon(&tool.name), tool_display_name(&tool.name), tool.summary.clone()),
         };
@@ -2332,7 +2332,7 @@ fn subagent_steps(steps: &[SubStep], tail: Option<usize>) -> El {
                     let (sub_icon, sub_name, sub_summary) = if sub.name == hal_call::TOOL {
                         let call =
                             hal_call::describe_in_app(&hal_call::words_from_summary(&sub.summary));
-                        (call.icon, call.title, call.detail)
+                        (hal_call::ICON, call.title, call.detail)
                     } else {
                         (tool_icon(&sub.name), tool_display_name(&sub.name), sub.summary.clone())
                     };
@@ -2600,12 +2600,16 @@ fn tool_icon(name: &str) -> &'static str {
         "WebFetch" | "WebSearch" => "globe",
         "Task" | "Agent" => "bot",
         "TodoWrite" | "ExitPlanMode" => "list",
+        hal_call::TOOL => hal_call::ICON,
         _ => "tool",
     }
 }
 
 /// Short display name; MCP tools are `mcp__server__tool`.
 fn tool_display_name(name: &str) -> String {
+    if name == hal_call::TOOL {
+        return hal_call::APP.to_owned();
+    }
     match name.strip_prefix("mcp__") {
         Some(rest) => rest.replacen("__", " · ", 1),
         None => name.to_owned(),
