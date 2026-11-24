@@ -138,8 +138,15 @@ impl Tiling {
         if width > 0. {
             cx.widths = tree.rects().into_iter().map(|(id, [x0, _, x1, _])| (id, (x1 - x0) * width)).collect();
         }
+        // Resize mode: not over the ghost's preview, whose splits aren't `root`'s.
+        let resizing = if chosen.is_none() { self.resize_overlay(width, cx.islands) } else { None };
         // Islands: half the gap around the layout, and half around each pane.
-        div().size_full().relative().when(cx.islands, |d| d.p(ISLAND_GAP / 2.)).child(self.tile(tree, titlebar, true, &cx))
+        div()
+            .size_full()
+            .relative()
+            .when(cx.islands, |d| d.p(ISLAND_GAP / 2.))
+            .child(self.tile(tree, titlebar, true, &cx))
+            .when_some(resizing, |d, overlay| d.child(overlay))
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -153,23 +160,7 @@ impl Tiling {
                         Axis::Horizontal => (top, left && ix == 0),
                         Axis::Vertical => (top && ix == 0, left),
                     };
-                    let el = self.tile(child, top, left, cx);
-                    // The boundary a resize key just moved: an accent line
-                    // along the start of the tile after it.
-                    match self.flash {
-                        Some(f) if f.split == *id && f.boundary + 1 == ix => {
-                            let line = match axis {
-                                Axis::Horizontal => div().w(2.).h_full(),
-                                Axis::Vertical => div().h(2.).w_full(),
-                            };
-                            div()
-                                .size_full()
-                                .relative()
-                                .child(el)
-                                .child(line.absolute().top(0.).left(0.).bg("accent"))
-                        }
-                        _ => el,
-                    }
+                    self.tile(child, top, left, cx)
                 })),
         }
     }

@@ -410,10 +410,11 @@ impl Plugin for Layouts {
             .command("focus-right", "Pane: Focus the one to the right", Some("cmd-alt-right"))
             .command("focus-up", "Pane: Focus the one above", Some("cmd-alt-up"))
             .command("focus-down", "Pane: Focus the one below", Some("cmd-alt-down"))
-            .command("boundary-left", "Pane: Move boundary left", Some("cmd-ctrl-left"))
-            .command("boundary-right", "Pane: Move boundary right", Some("cmd-ctrl-right"))
-            .command("boundary-up", "Pane: Move boundary up", Some("cmd-ctrl-up"))
-            .command("boundary-down", "Pane: Move boundary down", Some("cmd-ctrl-down"))
+            // Resize mode (see `tiling::resize`): the ids are older than it.
+            .command("boundary-left", "Pane: Resize from its left edge (then arrows move it)", Some("cmd-ctrl-left"))
+            .command("boundary-right", "Pane: Resize from its right edge (then arrows move it)", Some("cmd-ctrl-right"))
+            .command("boundary-up", "Pane: Resize from its top edge (then arrows move it)", Some("cmd-ctrl-up"))
+            .command("boundary-down", "Pane: Resize from its bottom edge (then arrows move it)", Some("cmd-ctrl-down"))
             .command("reset-tiling", "Layout: Reset panes", None)
             .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
             .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None)
@@ -439,6 +440,8 @@ impl Plugin for Layouts {
     fn init(&mut self, previous: Option<String>) {
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[("tab-drop".into(), Axis::Horizontal), ("ws-drop".into(), Axis::Horizontal)]);
+        // A click on a divider selects it for the resize keys.
+        host::divider_clicks(tiling::DIVIDER_CLICK);
         // State from a build before workspaces has none: load what's saved instead.
         let has_workspaces = previous.as_deref().and_then(Value::parse).is_some_and(|v| v.get("ws").is_some());
         if has_workspaces && let Some(saved) = util::restore::<Layouts>(previous) {
@@ -701,13 +704,11 @@ impl Plugin for Layouts {
                     c if let Some(preset) = tiling::Preset::from_command(c) => {
                         self.arrange(|t| t.apply_preset(preset));
                     }
-                    // ⌃⌘ + arrow.
+                    // ⌃⌘ + arrow: select that edge for the arrows to move.
                     c if let Some(dir) = c.strip_prefix("boundary-").and_then(tiling::Dir::from_key) => {
                         self.arrange(|t| {
-                            if t.move_boundary(dir, tiling::RESIZE_STEP)
-                                && let Some((ms, token)) = t.flash_timer()
-                            {
-                                host::set_timer(ms, &token);
+                            if t.select_edge(dir) {
+                                tiling::focus_resize_field();
                             }
                         });
                     }

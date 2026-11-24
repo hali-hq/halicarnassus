@@ -106,20 +106,19 @@ impl Tile {
 
 
     /// The splits along `axis` that hold `pane`, outermost first: each
-    /// split's id, the index of the child holding the pane, how many
-    /// children it has, and its length along `axis` as a share of the
-    /// window's. `span` is this tile's length.
-    pub(super) fn splits_along(&self, pane: u32, axis: Axis, span: f32, out: &mut Vec<Along>) -> bool {
+    /// split's id, the index of the child holding the pane, and how many
+    /// children it has.
+    pub(super) fn splits_along(&self, pane: u32, axis: Axis, out: &mut Vec<Along>) -> bool {
         match self {
             Tile::Pane(p) => p.id == pane,
-            Tile::Split { id, axis: a, sizes, children } => {
+            Tile::Split { id, axis: a, children, .. } => {
                 let along = *a == axis;
-                children.iter().zip(sizes).enumerate().any(|(ix, (child, share))| {
+                children.iter().enumerate().any(|(ix, child)| {
                     let at = out.len();
                     if along {
-                        out.push(Along { split: *id, ix, len: children.len(), span });
+                        out.push(Along { split: *id, ix, len: children.len() });
                     }
-                    let found = child.splits_along(pane, axis, if along { span * share } else { span }, out);
+                    let found = child.splits_along(pane, axis, out);
                     if !found {
                         out.truncate(at);
                     }
@@ -334,8 +333,6 @@ pub(super) struct Along {
     /// The child holding the pane.
     pub(super) ix: usize,
     pub(super) len: usize,
-    /// The split's length along the axis, as a share of the window's.
-    pub(super) span: f32,
 }
 
 /// Add a pane along one of the window's edges: the left or right one

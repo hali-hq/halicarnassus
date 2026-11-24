@@ -59,7 +59,7 @@ impl Tiling {
         self.confirm_close = None;
         self.awaiting_thread = None;
         self.added = None;
-        self.flash = None;
+        self.resize = None;
 
         let old = std::mem::replace(&mut self.root, Tile::Pane(Pane::new(0, "")));
         let mut order = Vec::new();

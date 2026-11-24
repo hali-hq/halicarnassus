@@ -67,7 +67,7 @@ and watch the window update while you keep working.
 - **Layouts are plugins too.** The built-in one, *tiling*, splits panes any way you like (⌘D
   right, ⇧⌘D down, or the pane's buttons). ⌘P adds a ghost pane that the arrow keys move
   about, like a tiling window manager; Enter puts it there and opens its picker, Esc cancels.
-  Drag a pane by its name onto another pane's edge to move it, or its center to swap; drag dividers to resize; ⌘B hides and brings back the sidebar.
+  Drag a pane by its name onto another pane's edge to move it, or its center to swap; drag dividers to resize, or resize from the keyboard: ⌃⌘ + arrow (or a click on a divider) selects an edge of the focused pane, then the arrows move it, ↑/↓ along it reach a corner that moves every way, Tab goes round the pane's edges and corners, Enter keeps and Esc undoes; ⌘B hides and brings back the sidebar.
   Each pane remembers what it showed, like a browser tab: ⌘[ goes back, ⌘] forward.
   Closed a pane or tab by mistake? ⌘Z reopens it where it was, showing what it did (⇧⌘Z
   closes it again); in a text field, ⌘Z undoes typing first.
@@ -85,7 +85,8 @@ and watch the window update while you keep working.
   message resumes the conversation there.
   A project shows its first 10 threads and a "Show more" row for the rest (Settings → Sidebar
   sets how many); the thread you're in, and any working or waiting for you, always show.
-  Plugins get the same pieces: `split()` nodes with draggable dividers, and
+  Plugins get the same pieces: `split()` nodes with draggable dividers (and, with
+  `host::divider_clicks`, an action when one is clicked), and
   `draggable()`/`drop_target()` for moving things around.
 - **Publish, then hot reload**: saving a plugin's source changes nothing that runs, so
   half-done edits neither load nor pop up errors. Publishing does: `hal build <id>` (what Claude

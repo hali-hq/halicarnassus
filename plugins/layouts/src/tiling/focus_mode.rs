@@ -16,12 +16,13 @@ impl Tiling {
         self.focus_mode
     }
 
-    /// ⇧⌘F: in or out. Going in, a ghost being placed is given up on and the
+    /// ⇧⌘F: in or out. Going in, a ghost being placed (or resize mode) is given up on and the
     /// shown pane gets the keyboard (from the sidebar: the pane used last).
     pub fn toggle_focus_mode(&mut self) {
         self.focus_mode = !self.focus_mode;
         if self.focus_mode {
             self.drop_ghost();
+            self.resize = None;
             self.menu = None;
             self.refocus_soon();
         }

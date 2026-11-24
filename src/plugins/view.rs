@@ -1492,10 +1492,14 @@ impl PluginView {
             edge += sizes[ix];
             let drag = DividerDrag { view: self.view_id, dividers: vec![(spec.id.clone(), ix)] };
             let lit = self.divider_lit(&spec.id, ix);
+            let named = format!("{}:{ix}", spec.id);
             let handle = div()
                 .id(ElementId::NamedInteger("divider".into(), ix as u64))
                 .absolute()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // GPUI sends no click once the pointer has moved far
+                // enough to start the drag: a drag never clicks.
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.divider_clicked(&named, cx)))
                 .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)));
             let handle = if horizontal {
                 handle.top_0().bottom_0().left(relative(edge)).ml(px(-DIVIDER_HANDLE / 2.)).w(px(DIVIDER_HANDLE)).cursor_col_resize()
@@ -1600,6 +1604,7 @@ impl PluginView {
                 let key: Vec<String> = j.dividers.iter().map(|(split, ix)| format!("{split}:{ix}")).collect();
                 let lit = j.dividers.iter().all(|(split, ix)| self.divider_lit(split, *ix));
                 let dividers = j.dividers.clone();
+                let named = key.join(";");
                 let drag = DividerDrag { view: self.view_id, dividers: j.dividers };
                 div()
                     .id(SharedString::from(format!("split-junction-{}", key.join("|"))))
@@ -1620,9 +1625,23 @@ impl PluginView {
                         cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.divider_clicked(&named, cx)))
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost(None)))
             })
             .collect()
+    }
+
+    /// A divider was clicked, not dragged: `dividers` names it as
+    /// `<split>:<n>`, or each of those meeting there, joined by `;`. Sends
+    /// the plugin's `divider-clicks` action, if it asked for one.
+    fn divider_clicked(&mut self, dividers: &str, cx: &mut Context<Self>) {
+        let action = cx
+            .try_global::<registry::PluginRegistry>()
+            .and_then(|r| r.divider_click(&self.plugin))
+            .map(|action| format!("{action}:{dividers}"));
+        if let Some(action) = action {
+            self.fire(t::UiEvent::Action(action), cx);
+        }
     }
 
     /// Whether a split's divider is drawn lit (see `hovered_dividers`).

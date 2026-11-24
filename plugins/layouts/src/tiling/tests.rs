@@ -10,6 +10,7 @@ mod open;
 mod persist;
 mod picker;
 mod presets;
+mod resize;
 mod sizes;
 mod tabs;
 mod tree;

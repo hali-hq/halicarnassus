@@ -176,7 +176,7 @@ impl Persist for Tiling {
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
             added: None,
-            flash: None,
+            resize: None,
             elsewhere: Vec::new(),
             history: History::default(),
         })

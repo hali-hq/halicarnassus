@@ -893,6 +893,7 @@ fn swap_in(
             entry.scoped_commands.clear();
             entry.command_states.clear();
             entry.list_drops.clear();
+            entry.divider_clicks.clear();
             entry.sliders.clear();
             entry.mentions.clear();
             entry.extensions.clear();

@@ -96,10 +96,10 @@ impl Tiling {
                 if let Some(changed) = self.tab_menu_input(&state.id, &state.text, None) {
                     return changed;
                 }
-                if state.id == GHOST_INPUT {
-                    // A ghost only moves: what's typed goes nowhere.
+                if state.id == GHOST_INPUT || state.id == RESIZE_INPUT {
+                    // A ghost or a divider only moves: what's typed goes nowhere.
                     if !state.text.is_empty() {
-                        host::set_input_text(GHOST_INPUT, "");
+                        host::set_input_text(&state.id, "");
                     }
                 } else if let Some(id) = picker_input(&state.id) {
                     self.query = Some((id, state.text.clone()));
@@ -114,15 +114,26 @@ impl Tiling {
             // view, and something may have focused another pane since the
             // split (closing ⌘K hands the keyboard back to where it was).
             UiEvent::InputFocus((id, true)) => picker_input(id).is_some_and(|pane| self.focus_picker(pane)),
+            // The keyboard went elsewhere (a click in a pane, ⌥⌘ + arrow):
+            // resize mode is over, with the sizes as they are.
+            UiEvent::InputFocus((id, false)) if id == RESIZE_INPUT => self.end_resize(true),
             UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => self.ghost_key(key),
+            UiEvent::InputKey((state, key)) if state.id == RESIZE_INPUT => {
+                let changed = self.resize_key(key);
+                // Over (Enter, Escape): back to the pane.
+                if self.resize.is_none() {
+                    self.give_keyboard(self.focused());
+                }
+                changed
+            }
             UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
                 Some(id) => self.picker_key(id, key),
                 None => self.tab_menu_input(&state.id, &state.text, Some(key)).unwrap_or(false),
             },
             UiEvent::Timer(token) => {
-                if let Some(generation) = token.strip_prefix("tile-flash:").and_then(|g| g.parse::<u32>().ok()) {
-                    if self.flash.is_some_and(|f| f.generation == generation) {
-                        self.flash = None;
+                if token.starts_with("tile-focus-resize") {
+                    if self.resize.is_some() {
+                        host::focus_input(RESIZE_INPUT);
                     }
                 } else if let Some(pane) = token.strip_prefix("tab-focus-name:").and_then(|s| s.parse::<u32>().ok()) {
                     if self.tab_menu.as_ref().is_some_and(|m| m.pane == pane) {
@@ -174,6 +185,12 @@ impl Tiling {
     }
 
     pub(super) fn action(&mut self, action: &str) -> bool {
+        if let Some(dividers) = action.strip_prefix(DIVIDER_CLICK).and_then(|a| a.strip_prefix(':')) {
+            if self.select_clicked(dividers) {
+                focus_resize_field();
+            }
+            return false;
+        }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         let (pane, rest) = arg.split_once(':').unwrap_or((arg, ""));
         let pane: Option<u32> = pane.parse().ok();

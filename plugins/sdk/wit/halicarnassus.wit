@@ -1937,6 +1937,15 @@ interface host {
     /// of the highlight a pane gets. Replaces what you set before; set it
     /// in `init` (it's forgotten when your plugin reloads).
     list-drops: func(targets: list<tuple<string, axis>>);
+    /// Make a click on one of your splits' dividers (pressed and let go
+    /// without moving; dragging still resizes) send
+    /// `ui-event::action("<action>:<split id>:<n>")`, divider 0 being the
+    /// one after the split's first child. A click where dividers of several
+    /// splits meet names each of them, joined by `;`:
+    /// `<action>:<split>:<n>;<split>:<n>`. Empty turns it off. Replaces
+    /// what you set before; set it in `init` (it's forgotten when your
+    /// plugin reloads).
+    divider-clicks: func(action: string);
     /// Draw some of your nodes as sliders, by the start of their `click`
     /// action: `("idle", 8)` makes a node whose click is `idle:<stop>` a
     /// slider with stops 0 to 7, at the stop its action names. The node's
