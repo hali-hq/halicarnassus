@@ -567,7 +567,7 @@ pub struct ThreadHandoff {
     /// Their texts as written, in the same order. Builds before echoes were
     /// matched by text left it out; their messages match by position.
     #[serde(default)]
-    written_text: Vec<String>,
+    written_text: Vec<Option<String>>,
     #[serde(default)]
     request_started: Option<u64>,
     /// Crons and wakeups the process holds (see `Thread::scheduled`).
@@ -751,6 +751,18 @@ impl Thread {
             thread
                 .notice(format!("The app quit {what}, so this thread stayed here.{waiting}"), true);
         }
+        // Saved while a message waited for the session to be brought over:
+        // it's still in the outbox, queued, for the user to send again.
+        if let Some(id) = snapshot.resume_pending
+            && thread.outbox.iter().any(|o| o.id == id)
+        {
+            thread.notice(
+                "The app quit before your message went out. It's still queued: send it from here, \
+                 or take it back to edit."
+                    .to_owned(),
+                true,
+            );
+        }
         thread
     }
 
@@ -811,6 +823,7 @@ impl Thread {
             fork_pending: self.fork_pending,
             imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
+            resume_pending: self.resume_pending,
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             items: &self.items,
@@ -1568,15 +1581,16 @@ impl Thread {
         Some((outgoing.text, outgoing.attachments))
     }
 
-    /// The CLI read one of the messages we wrote: the oldest with this text.
-    /// A steered one joins the transcript here; if no turn was running, the
-    /// CLI just started one for it. An echo that matches nothing we wrote
-    /// delivers nothing.
+    /// The CLI read messages we wrote (see [`take_echoed`] for which): the
+    /// steered ones join the transcript here; if no turn was running, the
+    /// CLI just started one for them.
     fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
-        match take_echoed(&mut self.written, text) {
-            Some(Written { id: Some(id), .. }) => self.deliver(id),
-            Some(Written { id: None, .. }) => {}
-            None => log!("[thread {}] echo matches no message we wrote", self.id),
+        let echoed = take_echoed(&mut self.written, text);
+        if echoed.is_empty() {
+            log!("[thread {}] an echo, with nothing written to echo", self.id);
+        }
+        for id in echoed.into_iter().filter_map(|w| w.id) {
+            self.deliver(id);
         }
         if !self.is_running() {
             self.set_running(true, cx);
@@ -2065,7 +2079,7 @@ impl Thread {
             restart_after_turn: self.restart_after_turn,
             mode_before_plan: self.mode_before_plan,
             written: self.written.iter().map(|w| w.id).collect(),
-            written_text: self.written.iter().map(|w| w.text.clone().unwrap_or_default()).collect(),
+            written_text: self.written.iter().map(|w| w.text.clone()).collect(),
             request_started: self.request_started,
             scheduled: self.scheduled.clone(),
         };
@@ -2713,8 +2727,6 @@ impl ToolCall {
     }
 }
 
-/// A user message's content blocks: images first, then the text (the order
-/// the API docs recommend).
 /// A message written to the agent and not yet echoed back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Written {
@@ -2726,26 +2738,65 @@ struct Written {
     text: Option<String>,
 }
 
-/// Take the message `echo` echoes from `written`: the oldest whose text
-/// matches. One whose text isn't known (handed over by an older build)
-/// matches when it's the oldest left, as all did before.
-fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Option<Written> {
+/// Take the messages `echo` echoes from `written`, oldest first:
+///
+/// - the oldest run of consecutive messages whose texts, joined with
+///   newlines, are the echo: one message, or several the CLI read at once
+///   and merged into one input;
+/// - else the oldest run that ends such a merged echo, the start of which
+///   came back on its own (the CLI echoes a merged input's members but the
+///   last one separately, then the whole);
+/// - else the oldest message, as all were matched before echoes were
+///   matched by text (its text may be unknown, handed over by an older
+///   build, or the CLI may have echoed it differently).
+///
+/// Empty only when nothing was written.
+fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Vec<Written> {
     let echo = echo.trim();
-    let ix = written
-        .iter()
-        .position(|w| w.text.as_deref().is_some_and(|text| text.trim() == echo))
-        .or_else(|| written.front().is_some_and(|w| w.text.is_none()).then_some(0))?;
-    written.remove(ix)
+    let run = echoed_run(written, |joined| joined == echo)
+        .or_else(|| {
+            echoed_run(written, |joined| {
+                echo.strip_suffix(joined).is_some_and(|rest| rest.ends_with('\n'))
+            })
+        })
+        .unwrap_or(0..written.len().min(1));
+    written.drain(run).collect()
+}
+
+/// The oldest run of consecutive messages in `written` with known texts
+/// that, joined with newlines, `matches`.
+fn echoed_run(
+    written: &VecDeque<Written>,
+    matches: impl Fn(&str) -> bool,
+) -> Option<std::ops::Range<usize>> {
+    (0..written.len()).find_map(|start| {
+        let mut joined = String::new();
+        for (end, w) in written.iter().enumerate().skip(start) {
+            let text = w.text.as_deref()?.trim();
+            if end > start {
+                joined.push('\n');
+            }
+            joined.push_str(text);
+            if matches(&joined) {
+                return Some(start..end + 1);
+            }
+        }
+        None
+    })
 }
 
 /// [`Thread::written`] from a handoff's ids and texts. Texts that don't pair
 /// up with the ids (an older build's handoff has none) are unknown.
-fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<String>) -> VecDeque<Written> {
+fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<Option<String>>) -> VecDeque<Written> {
     let known = texts.len() == ids.len();
     let mut texts = texts.into_iter();
-    ids.into_iter().map(|id| Written { id, text: texts.next().filter(|_| known) }).collect()
+    ids.into_iter()
+        .map(|id| Written { id, text: texts.next().flatten().filter(|_| known) })
+        .collect()
 }
 
+/// A user message's content blocks: images first, then the text (the order
+/// the API docs recommend).
 fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>, String> {
     let mut content = Vec::new();
     for attachment in attachments {
@@ -2806,34 +2857,62 @@ mod tests {
         entries.iter().map(|&(id, text)| Written { id, text: text.map(str::to_owned) }).collect()
     }
 
+    /// The ids [`take_echoed`] takes for `echo`.
+    fn take(queue: &mut VecDeque<Written>, echo: &str) -> Vec<Option<u64>> {
+        take_echoed(queue, echo).into_iter().map(|w| w.id).collect()
+    }
+
     #[test]
-    fn echoes_match_by_text_not_position() {
+    fn echoes_match_by_text_before_position() {
         let mut queue = written(&[(None, Some("first")), (Some(1), Some("steered"))]);
-        // An echo of something we didn't write takes nothing.
-        assert_eq!(take_echoed(&mut queue, "a hook's context"), None);
-        assert_eq!(queue.len(), 2);
         // The steered message's echo takes it, even with an unechoed one ahead.
-        let taken = take_echoed(&mut queue, " steered\n").map(|w| w.id);
-        assert_eq!(taken, Some(Some(1)));
-        assert_eq!(take_echoed(&mut queue, "first").map(|w| w.id), Some(None));
+        assert_eq!(take(&mut queue, " steered\n"), [Some(1)]);
+        assert_eq!(take(&mut queue, "first"), [None]);
         assert!(queue.is_empty());
+        assert!(take(&mut queue, "nothing written").is_empty());
+    }
+
+    #[test]
+    fn an_echo_that_matches_nothing_takes_the_oldest() {
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "said differently"), [Some(1)]);
+        assert_eq!(take(&mut queue, "b"), [Some(2)]);
     }
 
     #[test]
     fn echoes_take_the_oldest_of_equal_texts() {
         let mut queue = written(&[(Some(1), Some("again")), (Some(2), Some("again"))]);
-        assert_eq!(take_echoed(&mut queue, "again").map(|w| w.id), Some(Some(1)));
-        assert_eq!(take_echoed(&mut queue, "again").map(|w| w.id), Some(Some(2)));
+        assert_eq!(take(&mut queue, "again"), [Some(1)]);
+        assert_eq!(take(&mut queue, "again"), [Some(2)]);
+    }
+
+    #[test]
+    fn merged_echoes_take_every_message_in_them() {
+        // Read at once and echoed as one input.
+        let mut queue =
+            written(&[(None, Some("go")), (Some(1), Some("a")), (Some(2), Some("b\nc"))]);
+        assert_eq!(take(&mut queue, "go"), [None]);
+        assert_eq!(take(&mut queue, "a\nb\nc"), [Some(1), Some(2)]);
+        assert!(queue.is_empty());
+        // "a" echoed on its own, then the whole: "b" is the rest of it.
+        let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "a"), [Some(1)]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(2)]);
+        assert!(queue.is_empty());
+        // Only on a line boundary: "xb" doesn't end with message "b".
+        let mut queue = written(&[(Some(1), Some("first")), (Some(2), Some("b"))]);
+        assert_eq!(take(&mut queue, "xb"), [Some(1)]);
     }
 
     #[test]
     fn unknown_texts_match_by_position() {
         let mut queue = adopt_written(vec![None, Some(3)], Vec::new());
         assert_eq!(queue, written(&[(None, None), (Some(3), None)]));
-        assert_eq!(take_echoed(&mut queue, "anything").map(|w| w.id), Some(None));
-        assert_eq!(take_echoed(&mut queue, "else").map(|w| w.id), Some(Some(3)));
-        let known = adopt_written(vec![Some(4)], vec!["hi".into()]);
-        assert_eq!(known, written(&[(Some(4), Some("hi"))]));
+        assert_eq!(take(&mut queue, "anything"), [None]);
+        assert_eq!(take(&mut queue, "else"), [Some(3)]);
+        // Handed over again: still unknown, not empty texts.
+        let again = adopt_written(vec![Some(4), Some(5)], vec![None, Some("hi".into())]);
+        assert_eq!(again, written(&[(Some(4), None), (Some(5), Some("hi"))]));
     }
 
     #[test]
@@ -3040,6 +3119,32 @@ mod tests {
             expanded: false,
         })));
         assert!(!thread.is_idle(0));
+    }
+
+    #[test]
+    fn a_message_saved_waiting_for_a_resume_stays_queued() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.session_id = Some("s".into());
+        thread.resume_pending = Some(0);
+        thread.outbox.push(Outgoing {
+            id: 0,
+            text: "Carry on".into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            envelope: Envelope::default(),
+        });
+        let bytes = store::encode_thread(&thread.snapshot()).unwrap();
+        let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(back.resume_pending, None);
+        assert_eq!(back.outbox.len(), 1);
+        assert!(matches!(
+            &back.items[..],
+            [Item { kind: ItemKind::Notice { error: true, .. }, .. }]
+        ));
+        // Not saved when nothing waits.
+        let idle = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json = String::from_utf8(store::encode_thread(&idle.snapshot()).unwrap()).unwrap();
+        assert!(!json.contains("resume_pending"));
     }
 
     #[test]
