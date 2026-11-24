@@ -346,13 +346,21 @@ Unzip a first download, then right-click → Open: an ad-hoc signature only sati
 for files that weren't downloaded by a browser.
 
 A copy built from source is **Halicarnassium**, like Chromium next to Chrome. It has the icon
-as a blueprint (`assets/AppIcon-source.icns`, made by `scripts/make-icons.sh` from the same
-render), its own bundle ID (`dev.halicarnassus.source`), its own data folder
+lit in a pale blue light (`assets/AppIcon-pale-blue.icns`), its own bundle ID
+(`dev.halicarnassus.source`), its own data folder
 (`~/Library/Application Support/Halicarnassium`) and its own logs. So it can be installed
 (`scripts/install.sh` puts it in `/Applications/Halicarnassium.app`) and run beside a release
 without either touching the other's threads, settings or `hal` socket. `build.rs` picks the
 name: a build with `HAL_RELEASE_VERSION` set is Halicarnassus, any other is Halicarnassium.
 Plugins read it with `host::app_name()`.
+
+**Settings → Appearance → App icon** picks the icon either copy shows: Original (warm light),
+Pale blue or Blueprint. Each can also be picked from ⌘K ("App icon: …"). The choice shows in
+the Dock and ⌘Tab while the app runs, and in the app (`icon("halicarnassus")`). Finder and
+Spotlight keep the bundle's own icon. All three come from one render (`scripts/make-icons.sh`,
+with `scripts/render-icon.swift` and `scripts/blueprint-icon.swift`). In-app icons are resized
+for the size they're drawn at, because GPUI shrinks images without mipmaps and fine lines
+alias.
 
 ## Layout
 

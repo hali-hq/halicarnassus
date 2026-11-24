@@ -2754,6 +2754,14 @@ interface host {
     /// side by side, so say which one in menus and headings.
     app-name: func() -> string;
 
+    /// The app icon the user picked: "original" (warm light, a release's own),
+    /// "pale-blue" (Halicarnassium's own) or "blueprint". More may come. It's
+    /// the Dock's and ⌘Tab's icon and `icon("halicarnassus")`; draw one in
+    /// particular with `icon("halicarnassus-<name>")`, as a picker does.
+    app-icon: func() -> string;
+    /// Pick the app icon (see `app-icon`). Built-ins only.
+    set-app-icon: func(name: string) -> result<_, string>;
+
     // ---- Interests: what you care about ----------------------------------------
 
     /// A kind of change to the app's state. Each function that reads app

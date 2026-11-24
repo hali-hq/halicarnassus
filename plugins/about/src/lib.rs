@@ -173,7 +173,9 @@ impl About {
             .flex_row()
             .items_center()
             .gap(14.)
-            .when_some(info.icon.clone(), |d, path| d.child(image(path).size(56.)))
+            // The host's app icon, resized for this size: the 512 px PNG
+            // (`info.icon`) shrunk on the GPU came out jagged.
+            .child(icon("halicarnassus").size(56.))
             .child(
                 div().flex_col().gap(2.).child(text(host::app_name()).text_lg().semibold()).child(
                     text(format!("Version {}", info.version)).text_sm().text_color("text-muted"),

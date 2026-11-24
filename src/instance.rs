@@ -151,8 +151,14 @@ pub fn details(cx: &App) -> h::AppDetails {
     let icon = app_path().join("Contents/Resources/icon.png");
     let icon = match (icon.is_file(), source_repo()) {
         (true, _) => Some(icon),
-        // The flavor's own icon (`build.rs`), in the tree it was built from.
-        (false, Some(_)) => Some(PathBuf::from(env!("HAL_APP_ICON_PNG"))).filter(|p| p.is_file()),
+        // This copy's own icon, in the tree it was built from.
+        (false, Some(repo)) => {
+            Some(repo.join("assets").join(match crate::settings::AppIcon::for_this_build() {
+                crate::settings::AppIcon::PaleBlue => "icon-pale-blue.png",
+                _ => "icon.png",
+            }))
+            .filter(|p| p.is_file())
+        }
         (false, None) => None,
     };
     h::AppDetails {

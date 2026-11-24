@@ -45,9 +45,6 @@ fn main() {
     // (Halicarnassus) and run at the same time.
     let name = if release.is_empty() { "Halicarnassium" } else { "Halicarnassus" };
     println!("cargo:rustc-env=HAL_APP_NAME={name}");
-    let icon = if release.is_empty() { "icon-source.png" } else { "icon.png" };
-    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    println!("cargo:rustc-env=HAL_APP_ICON_PNG={root}/assets/{icon}");
     println!("cargo:rustc-env=HAL_VERSION={version}");
     println!("cargo:rustc-env=HAL_RELEASE_VERSION={release}");
     println!("cargo:rustc-env=HAL_RELEASE_REPO={repo}");

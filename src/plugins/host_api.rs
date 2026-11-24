@@ -1360,6 +1360,16 @@ impl Host for HostState {
     fn app_name(&mut self) -> String {
         crate::locations::APP_NAME.to_owned()
     }
+    fn app_icon(&mut self) -> String {
+        crate::settings::AppIcon::current().name().to_owned()
+    }
+    fn set_app_icon(&mut self, name: String) -> Result<(), String> {
+        self.builtin_only("change the app icon")?;
+        let icon = crate::settings::AppIcon::parse(&name)
+            .ok_or_else(|| format!("No app icon {name:?}: original, pale-blue or blueprint."))?;
+        self.effects.push(Effect::SetAppIcon(icon));
+        Ok(())
+    }
     fn app_info(&mut self) -> h::AppDetails {
         self.reads("app-info", &[Topic::Settings], Read::List);
         let cx = self.app();

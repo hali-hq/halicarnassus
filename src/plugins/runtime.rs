@@ -128,6 +128,8 @@ pub enum Effect {
     RefreshHostChanges,
     /// `check-for-updates`, `install-update`, `set-update-channel`.
     Update(crate::updater::Request),
+    /// `set-app-icon`. Views draw the app icon again (a new epoch).
+    SetAppIcon(crate::settings::AppIcon),
     SetInputText(String, String),
     ReplaceInputRange(String, u32, u32, String),
     /// `set-input-spans` (with empty labels) and `set-input-chips`.

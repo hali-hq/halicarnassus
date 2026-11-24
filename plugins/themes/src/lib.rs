@@ -12,6 +12,10 @@ const THEME_KEY: &str = "theme";
 const SEE_THROUGH_KEY: &str = "see-through";
 const BLUR_KEY: &str = "blur";
 
+/// The app icons (the host's `app-icon` names) and what the picker calls them.
+const APP_ICONS: [(&str, &str); 3] =
+    [("original", "Original"), ("pale-blue", "Pale blue"), ("blueprint", "Blueprint")];
+
 /// How see-through the window is, for any theme: (name, the background's
 /// opacity). Above "Off" the desktop shows through the panes, blurred.
 const SEE_THROUGH: [(&str, u8); 5] =
@@ -239,6 +243,29 @@ impl Themes {
         host::set_blur(BLUR[self.blur].1);
     }
 
+    /// The app icon picker: each icon as a tile, the one in use marked.
+    fn app_icons() -> El {
+        let current = host::app_icon();
+        div().flex_row().gap(8.).children(APP_ICONS.iter().map(|(name, label)| {
+            let on = current == *name;
+            div()
+                .flex_col()
+                .items_center()
+                .gap(6.)
+                .p(10.)
+                .w(104.)
+                .rounded(8.)
+                .border(1.)
+                .border_color(if on { "accent" } else { "border" })
+                .when(on, |d| d.bg("accent-soft"))
+                .when(!on, |d| d.hover(|s| s.bg("surface-hover")))
+                .cursor_pointer()
+                .on_click(format!("app-icon:{name}"))
+                .child(icon(&format!("halicarnassus-{name}")).size(56.))
+                .child(text(*label).text_xs().text_color(if on { "text" } else { "text-muted" }))
+        }))
+    }
+
     /// A row of buttons, one per level, the current one raised.
     fn levels(label: &str, names: &[&str], on: usize, act: &str) -> El {
         div()
@@ -352,9 +379,13 @@ impl Plugin for Themes {
             .setting("theme", "Theme", "dark light oled black glass colors")
             .setting("see-through", "See-through", "transparent translucent opacity window desktop")
             .setting("blur", "Blur", "frosted glass backdrop")
+            .setting("app-icon", "App icon", "icon dock logo blueprint blue original")
             .command("settings", "Appearance…", None);
         for theme in THEMES {
             m = m.command(theme.id, &format!("Theme: {}", theme.name), None);
+        }
+        for (name, label) in APP_ICONS {
+            m = m.command(&format!("app-icon-{name}"), &format!("App icon: {label}"), None);
         }
         m.command("clearer", "Appearance: more see-through", None)
             .command("frostier", "Appearance: less see-through", None)
@@ -403,6 +434,13 @@ impl Plugin for Themes {
                     .text_xs()
                     .text_color("text-faint"),
             )
+            .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
+            .child(Self::app_icons())
+            .child(
+                text("In the Dock and ⌘Tab while the app runs, and in the app. Finder keeps the one the app came with.")
+                    .text_xs()
+                    .text_color("text-faint"),
+            )
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
@@ -414,9 +452,14 @@ impl Plugin for Themes {
             UiEvent::Command(id) if id == "more-blur" => self.set_blur(self.blur + 1),
             UiEvent::Command(id) if id == "less-blur" => self.set_blur(self.blur.saturating_sub(1)),
             UiEvent::Command(id) if id == "settings" => open_settings(Some("hal.themes/themes")),
+            UiEvent::Command(id) if id.starts_with("app-icon-") => {
+                set_app_icon(id.trim_start_matches("app-icon-"));
+            }
             UiEvent::Command(id) => self.pick(&id),
             UiEvent::Action(a) => {
-                if let Some(id) = a.strip_prefix("pick:") {
+                if let Some(name) = a.strip_prefix("app-icon:") {
+                    set_app_icon(name);
+                } else if let Some(id) = a.strip_prefix("pick:") {
                     self.pick(id);
                 } else if let Some(level) =
                     a.strip_prefix("see-through:").and_then(|l| l.parse().ok())
@@ -428,6 +471,13 @@ impl Plugin for Themes {
             }
             _ => {}
         }
+    }
+}
+
+/// Ask the host for app icon `name`; why it wouldn't goes to the log.
+fn set_app_icon(name: &str) {
+    if let Err(err) = host::set_app_icon(name) {
+        host::log(&format!("[themes] {err}"));
     }
 }
 

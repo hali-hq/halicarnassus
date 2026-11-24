@@ -46,6 +46,27 @@ pub struct Settings {
         deserialize_with = "crate::store::lenient"
     )]
     pub update_channel: Option<UpdateChannel>,
+    /// The icon in the Dock, ⌘Tab and the app's own views (Settings →
+    /// Appearance). `None`, or one this build doesn't know: this copy's own
+    /// (`AppIcon::for_this_build`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub app_icon: Option<AppIcon>,
+}
+
+/// The app's icons: the same rendered temple three ways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppIcon {
+    /// Warm light: a release's icon.
+    Original,
+    /// The same in a pale blue light: Halicarnassium's (built from source).
+    PaleBlue,
+    /// Its edges as white lines on blueprint blue.
+    Blueprint,
 }
 
 /// Which releases a release build follows.
@@ -77,6 +98,7 @@ impl Default for Settings {
             new_thread_effort: None,
             new_thread_mode: None,
             update_channel: None,
+            app_icon: None,
         }
     }
 }

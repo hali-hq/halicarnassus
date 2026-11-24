@@ -163,10 +163,12 @@ fn default_project() -> PathBuf {
     }
 }
 
-/// A bare binary has no bundle icon, so give the Dock ours at runtime.
-/// (A `.app` built with `scripts/bundle.sh` also gets it from `AppIcon.icns`.)
+/// The Dock's (and ⌘Tab's) icon while the app runs: the one picked in
+/// Settings → Appearance (`AppIcon::current`). Again when that changes. A bare
+/// binary has no bundle icon, so this is its only one.
+/// (Finder and Spotlight show the bundle's, which `scripts/bundle.sh` sets.)
 #[cfg(target_os = "macos")]
-fn set_dock_icon() {
+pub(crate) fn set_dock_icon() {
     use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
@@ -174,7 +176,7 @@ fn set_dock_icon() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let data = NSData::with_bytes(ui::icons::APP_ICON_PNG);
+    let data = NSData::with_bytes(ui::icons::AppIcon::current().png());
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
         unsafe { app.setApplicationIconImage(Some(&image)) };
@@ -182,7 +184,7 @@ fn set_dock_icon() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_dock_icon() {}
+pub(crate) fn set_dock_icon() {}
 
 /// Record panics (with a backtrace) in ~/Library/Logs/<app name>/panic.log,
 /// since a GUI app's stderr usually goes nowhere.
