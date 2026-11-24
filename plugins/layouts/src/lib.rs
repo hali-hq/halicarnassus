@@ -470,6 +470,8 @@ impl Plugin for Layouts {
             Interest::all(Topic::Plugins),
             // The last-pane notice names the keys that close a workspace.
             Interest::all(Topic::Keybindings),
+            // The picker's files matching what's typed (`search_files`).
+            Interest::all(Topic::Files),
         ]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[

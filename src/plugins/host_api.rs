@@ -331,6 +331,7 @@ impl Host for HostState {
     }
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
+        self.reads("search-files", &[Topic::Files], Read::List);
         let path = PathBuf::from(&cwd);
         self.effects.push(Effect::EnsureProject(path.clone()));
         let cx = self.app();

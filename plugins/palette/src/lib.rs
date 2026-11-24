@@ -466,6 +466,8 @@ impl Plugin for Palette {
             Interest::all(Topic::Threads),
             Interest::all(Topic::Catalog),
             Interest::all(Topic::Keybindings),
+            // Files matching what's typed (`search_files`).
+            Interest::all(Topic::Files),
             Interest::all(Topic::Plugins),
         ]);
         // The list the palette kept itself: hand it to the host, oldest first

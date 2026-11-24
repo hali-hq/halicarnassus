@@ -507,7 +507,9 @@ can open text files of any size and list folders:
   folders.
 - Small files whole: `host::read_file(path)` (bytes, up to 16 MB).
   `host::watch(path, true)` sends `HostEvent::PathChanged(path)` when the file, or anything
-  under the folder, changes (checked about twice a second).
+  under the folder, changes (from the OS's file events, once per burst of changes; no need to
+  poll). A project's files: `host::search_files(cwd, query, limit)` reads the host's index,
+  and `HostEvent::FilesChanged(cwd)` says when files under `cwd` (or its git state) changed.
 
 ## Web pages
 

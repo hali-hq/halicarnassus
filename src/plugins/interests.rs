@@ -29,7 +29,7 @@ use super::{
 };
 
 /// Every topic, in the WIT's order.
-const TOPICS: [Topic; 10] = [
+const TOPICS: [Topic; 11] = [
     Topic::Threads,
     Topic::ThreadItems,
     Topic::Views,
@@ -39,6 +39,7 @@ const TOPICS: [Topic; 10] = [
     Topic::Plugins,
     Topic::Mentionables,
     Topic::Models,
+    Topic::Files,
     Topic::Settings,
 ];
 
@@ -53,7 +54,8 @@ fn index(topic: Topic) -> usize {
         Topic::Plugins => 6,
         Topic::Mentionables => 7,
         Topic::Models => 8,
-        Topic::Settings => 9,
+        Topic::Files => 9,
+        Topic::Settings => 10,
     }
 }
 
@@ -330,6 +332,7 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         H::KeybindingsChanged => Change::topic(Topic::Keybindings),
         H::NotificationsChanged => Change::topic(Topic::Notifications),
         H::MentionablesChanged => Change::topic(Topic::Mentionables),
+        H::FilesChanged(_) => Change::topic(Topic::Files),
         // Only ever sent to the plugin they're about, never broadcast.
         H::ProcessOutput(_) | H::ProcessExited(_) | H::ProcessTitle(_) | H::PathChanged(_) => {
             Change::everything()
