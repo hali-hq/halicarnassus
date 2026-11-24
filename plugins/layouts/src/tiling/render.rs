@@ -520,7 +520,7 @@ impl Tiling {
             })
             .pr(if sliver { 2. } else { 8. })
             .when(top, |d| d.window_drag())
-            .when(finished, |d| d.bg(faded("success", 0.14)))
+            .when(finished, |d| d.bg(faded("success", 0.06)))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the drawer's button…) jumped about.
