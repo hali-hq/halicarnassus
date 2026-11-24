@@ -2524,8 +2524,6 @@ fn trace_views() -> bool {
     *ON.get_or_init(|| std::env::var_os("HAL_TRACE_VIEWS").is_some())
 }
 
-/// `HAL_NO_VIEW_CACHE=1`: draw every view on every frame, as builds before
-/// view caching did, to tell whether a view drawing stale is caching's fault.
 /// Run a render with what its plugin declared at hand, so its reads can be
 /// checked against it (debug builds; see `HostState::reads`).
 fn with_read_check<R>(
@@ -2536,12 +2534,16 @@ fn with_read_check<R>(
     if check.is_none() {
         return render(store);
     }
-    store.data_mut().render_check = check;
+    // What it declared last, which the registry may not have yet.
+    let data = store.data_mut();
+    data.render_check = data.last_declared.clone().or(check);
     let result = render(store);
     store.data_mut().render_check = None;
     result
 }
 
+/// `HAL_NO_VIEW_CACHE=1`: draw every view on every frame, as builds before
+/// view caching did, to tell whether a view drawing stale is caching's fault.
 fn no_view_cache() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("HAL_NO_VIEW_CACHE").is_some_and(|v| v == "1"))

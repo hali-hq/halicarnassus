@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui::App;
 
 use super::{
-    interests::{Read, Topics},
+    interests::{Declared, Read, Topics},
     registry::{self, PluginRegistry},
     runtime::{
         Effect, HostState, t,
@@ -631,6 +631,15 @@ impl Host for HostState {
         self.effects.push(Effect::RequestRender);
     }
     fn subscribe(&mut self, interests: Vec<h::Interest>) {
+        // Check renders against this from now on, this one's rest included:
+        // the registry has it once the call returns.
+        if cfg!(debug_assertions) {
+            let declared = std::sync::Arc::new(Declared::new(&interests));
+            if self.render_check.is_some() {
+                self.render_check = Some(declared.clone());
+            }
+            self.last_declared = Some(declared);
+        }
         self.effects.push(Effect::Subscribe(interests));
     }
     fn set_timer(&mut self, ms: u32, token: String) {

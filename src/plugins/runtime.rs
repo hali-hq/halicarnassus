@@ -295,6 +295,9 @@ pub struct HostState {
     /// While it renders, in debug builds: what it declared (`subscribe`),
     /// to check what the render reads against.
     pub render_check: Option<std::sync::Arc<super::interests::Declared>>,
+    /// What it declared last (debug builds): the registry has it only once
+    /// the call that declared it returns, and a list's rows render before.
+    pub last_declared: Option<std::sync::Arc<super::interests::Declared>>,
     /// The reads it was told about already (see `HostState::reads`).
     pub warned_reads: std::collections::HashSet<&'static str>,
 }
@@ -501,6 +504,7 @@ impl Runtime {
                 usage: Usage::default(),
                 notify_limit: Default::default(),
                 render_check: None,
+                last_declared: None,
                 warned_reads: Default::default(),
             },
         );

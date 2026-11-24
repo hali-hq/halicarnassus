@@ -63,6 +63,8 @@ impl Plugin for Manager {
             Interest::all(Topic::Plugins),
             // The panels Layout offers to open (`catalog`).
             Interest::all(Topic::Catalog),
+            // Which of them are on screen (`shown`, from `views`).
+            Interest::all(Topic::Views),
             // The toolchain and writing logs to disk (`toolchain`,
             // `log_to_disk`).
             Interest::all(Topic::Settings),
