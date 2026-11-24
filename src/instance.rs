@@ -12,7 +12,8 @@ use gpui::{App, AppContext as _, AsyncApp};
 
 use crate::plugins::{cli, manager, runtime::wit::hal::plugin::host as h, skill};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Cargo.toml's version, or a release build's tag (see `build.rs`).
+pub const VERSION: &str = env!("HAL_VERSION");
 pub const COMMIT: &str = env!("HAL_BUILD_COMMIT");
 pub const BUILT: &str = env!("HAL_BUILD_TIME");
 

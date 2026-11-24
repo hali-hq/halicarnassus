@@ -1499,6 +1499,8 @@ fn rerenders(effect: &Effect) -> bool {
             // again itself when the answer is new.
             | Effect::SetMenus(_)
             | Effect::RefreshHostChanges
+            // The updater draws views again itself when its state changes.
+            | Effect::Update(_)
             // Files asks for its project on every render: nothing when it's
             // indexed already, and an index finishing redraws by itself. As
             // a new epoch it rendered Files again, which asked again, ~30
@@ -1702,6 +1704,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
             }
             Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
+            Effect::Update(request) => crate::updater::handle(request, cx),
             Effect::ListDrops(targets) => {
                 cx.update_global::<PluginRegistry, _>(|registry, _| {
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {

@@ -2663,6 +2663,50 @@ interface host {
 
     /// Which build of the app this is, for an About card.
     app-info: func() -> app-details;
+
+    // ---- Updates ---------------------------------------------------------------
+
+    /// A release of the app on GitHub (see `app-updates`).
+    record app-release {
+        /// Its version, e.g. "0.2.0".
+        version: string,
+        /// Its release notes (Markdown), and their page.
+        notes: string,
+        notes-url: string,
+        /// When it was published, e.g. "2026-11-24T10:00:00Z".
+        published: string,
+    }
+
+    /// Whether this copy updates itself, and how far it got.
+    record app-updates {
+        /// Only release builds update themselves. A copy built from a source
+        /// tree is updated by rebuilding it (`source-tree` in `app-info`).
+        supported: bool,
+        /// Which releases it follows: "production" (the latest release) or
+        /// "off" (it doesn't look). More may come.
+        channel: string,
+        /// "idle", "checking", "downloading", or "installed" (the newer
+        /// release is in place; it runs once the app restarts, which it does
+        /// by itself). More may come.
+        phase: string,
+        /// The latest release, when it's newer than this copy.
+        newer: option<app-release>,
+        /// When it last asked (unix milliseconds).
+        checked: option<u64>,
+        /// Why the last check or install failed.
+        error: option<string>,
+    }
+
+    /// The updater's state. Your views are drawn again when it changes.
+    update-status: func() -> app-updates;
+    /// Look for a newer release now. Built-ins only.
+    check-for-updates: func() -> result<_, string>;
+    /// Download the newer release, put it in place of this copy and restart
+    /// in place (conversations keep running); once it's in place, restart.
+    /// Built-ins only.
+    install-update: func() -> result<_, string>;
+    /// Follow `channel` ("production" or "off"). Built-ins only.
+    set-update-channel: func(channel: string) -> result<_, string>;
 }
 
 world plugin {

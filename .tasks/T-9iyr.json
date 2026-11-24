@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Before starting this: the ~30 epochs a second seen while idle were two render loops, now fixed (merge 4e006d7). Files' render asked for EnsureProject, which counted as a change, and Changes re-armed a 0 ms timer while waiting for permission to run git. Idle with Files and Task Manager open is now ~3 epochs a second and the main thread ~0.9% busy. So the render calls this task would skip mostly cost while something really changes (a reply streaming, timers); measure that case first. `HAL_TRACE_EPOCH=1` shows where epochs come from.",
       "thread": "Input lag on external monitor"
+    },
+    {
+      "at": 1795536951,
+      "by": "Paulius Imbrasas",
+      "text": "Settled with the user (2026-11-24): declarations are made at runtime (e.g. `host::subscribe([...])`, called in `init` and again whenever what a plugin shows changes), since interests depend on what its views show (one thread's items, the threads Changes' panes show). Compatibility: a plugin that has never declared counts as interested in everything, so plugins that don't use it re-render and hear every host event exactly as today; only plugins that declare get narrowed (their own events, timers and calls always count). A plugin is 'everything' until its first declaration, so nothing is missed before it declares. The risk is a plugin that declares but forgets a topic: the debug-build warning for reads outside its declared topics is part of the work.",
+      "thread": "Monitor Input Lag Issue"
     }
   ],
   "created": 1795530902,
@@ -17,5 +23,5 @@
   "size": "l",
   "status": "todo",
   "title": "Plugins declare what they care about: only those re-render and hear events",
-  "updated": 1795534209
+  "updated": 1795536951
 }

@@ -185,6 +185,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    plugin-only work committed there directly) is pushed right away; there's no reason to hold
    it back. If the push is rejected because `origin` moved, `git pull --rebase` isn't safe on
    merge commits: `git fetch` and `git merge origin/main`, then push.
+   After a push that changes something users notice, update the release summary (see
+   "Releases").
 5. Run `scripts/install.sh`. If only plugins changed, it publishes the built-ins with
    unpublished changes (`hal build`, which hot-swaps them) and stops: no restart. If the
    host changed (`hal whoami`'s `host:` line says "behind"), it builds the bundle and puts it
@@ -198,3 +200,19 @@ Restarting in place keeps every conversation and terminal running, so it needs n
 
 "Merge" on its own means steps 1–4 and 6 (pushing included). Skip the install only when the
 user says so.
+
+## Releases
+
+README.md's "Releases and updates" explains how releases are built.
+
+- **The summary is ours to keep up.** Each push to `main` regenerates the "Next release"
+  draft's list of changes on GitHub, but its summary is written by hand. After pushing
+  something users would notice, wait for the "Release notes" workflow, then read the draft
+  (`scripts/release-notes.sh show`). Rewrite the summary to cover everything since the last
+  release: an opening paragraph, then a bullet for each change worth knowing about, in
+  terms of what someone using the app sees, not commit titles. Then put it back with
+  `scripts/release-notes.sh set-summary <file>`. Keep the summaries other threads wrote, and
+  only add to them or reword them.
+- **Only the user cuts a release.** When they ask, tag `main` as `vX.Y.Z` (the next version
+  after the last `v*` tag, unless they name one) and push the tag. `release.yml` builds it and
+  publishes the draft. The tag sets the version, so `Cargo.toml`'s doesn't need a bump.
