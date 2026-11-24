@@ -372,7 +372,8 @@ up before it returns.
   events at window points, hit-tested like a mouse (`click` above skips that). Use them for
   drags, drops and anything that depends on where the press lands; find positions in a
   screenshot (points are half its pixels). `--fast` presses in the same frame the pointer
-  arrives, as a quick hand does.
+  arrives, as a quick hand does. `hal mouse scroll <x> <y> <dy>` scrolls what's there by
+  `dy` points (positive goes up, toward the start).
 - `hal modifiers cmd-shift` holds modifier keys (a real modifiers-changed event);
   `hal modifiers` releases them.
 

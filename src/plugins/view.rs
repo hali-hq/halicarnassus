@@ -25,6 +25,7 @@ use super::{
     registry::{self, RenderEpoch},
     runtime::t,
     screen::{self, ViewRecord},
+    scrolls::{self, ScrollAt, ScrollHandoff},
     slider,
 };
 use crate::ui::{
@@ -168,6 +169,9 @@ struct ListEntry {
     /// list is per thread, so a pane would otherwise keep every thread it
     /// ever showed).
     drawn: bool,
+    /// Where it was before a restart in place: the top row's key and how far
+    /// into it, put back once that row is in the list.
+    restore: Option<scrolls::Pending<(String, Pixels)>>,
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
@@ -189,6 +193,9 @@ struct ScrollBox {
     handle: ScrollHandle,
     /// The last render drew it (`scrolls` keeps boxes that are gone too).
     drawn: bool,
+    /// Where it was before a restart in place, put back once its content is
+    /// tall (or wide) enough to scroll that far.
+    restore: Option<scrolls::Pending<Point<Pixels>>>,
 }
 
 /// Nodes a plugin rendered (children first, root last), with what drawing
@@ -594,6 +601,41 @@ impl PluginView {
         self.mounted_slots.clone()
     }
 
+    /// Its lists and boxes scrolled away from where they start, for a
+    /// restart in place. A list following its end isn't one: it starts there.
+    pub fn scroll_handoffs(&self) -> Vec<ScrollHandoff> {
+        let handoff = |id: &String, at| ScrollHandoff {
+            plugin: self.plugin.clone(),
+            surface: self.surface.clone(),
+            reference: self.reference.clone(),
+            id: id.clone(),
+            at,
+        };
+        let lists = self
+            .lists
+            .iter()
+            .filter(|(_, entry)| entry.drawn && !entry.state.is_following_tail())
+            .filter_map(|(id, entry)| {
+                let top = entry.state.logical_scroll_top();
+                let row = entry.keys.get(top.item_ix)?;
+                let at_start = top.item_ix == 0 && top.offset_in_item == px(0.);
+                (!at_start).then(|| {
+                    handoff(
+                        id,
+                        ScrollAt::List { row: row.clone(), offset: f32::from(top.offset_in_item) },
+                    )
+                })
+            });
+        let boxes =
+            self.scrolls.iter().filter(|(_, scroll)| scroll.drawn).filter_map(|(id, scroll)| {
+                let offset = scroll.handle.offset();
+                (offset != Point::default()).then(|| {
+                    handoff(id, ScrollAt::Box { x: f32::from(offset.x), y: f32::from(offset.y) })
+                })
+            });
+        lists.chain(boxes).collect()
+    }
+
     /// Deliver an action as if the user had clicked the element carrying it.
     pub fn fire_action(&mut self, action: String, cx: &mut Context<Self>) {
         self.fire(t::UiEvent::Action(action), cx);
@@ -847,13 +889,29 @@ impl PluginView {
         if scrolls && let Some(id) = &node.id {
             let scroll = match self.scrolls.get_mut(id) {
                 Some(scroll) => scroll,
-                None => self
-                    .scrolls
-                    .entry(id.clone())
-                    .or_insert(ScrollBox { handle: ScrollHandle::default(), drawn: false }),
+                None => {
+                    let restore =
+                        scrolls::take_box(&self.plugin, &self.surface, &self.reference, id);
+                    self.scrolls.entry(id.clone()).or_insert(ScrollBox {
+                        handle: ScrollHandle::default(),
+                        drawn: false,
+                        restore,
+                    })
+                }
             };
             scroll.drawn = true;
             el = el.track_scroll(&scroll.handle);
+            if let Some(pending) = &scroll.restore {
+                // Layout clamps the offset to the content: wait (a frame at a
+                // time) until there's enough of it, or until giving up.
+                let (to, max) = (pending.at, scroll.handle.max_offset());
+                if (-to.y <= max.y && -to.x <= max.x) || pending.expired() {
+                    scroll.handle.set_offset(to);
+                    scroll.restore = None;
+                } else {
+                    cx.notify();
+                }
+            }
             if let Some(child) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, id) {
                 scroll.handle.scroll_to_item(child as usize);
             }
@@ -1881,12 +1939,15 @@ impl PluginView {
                 }
                 let base = self.next_list_base * LIST_KEY_STRIDE;
                 self.next_list_base += 1;
+                let restore =
+                    scrolls::take_list(&self.plugin, &self.surface, &self.reference, &spec.id);
                 let entry = ListEntry {
                     state,
                     keys: Vec::new(),
                     cache: HashMap::new(),
                     base,
                     drawn: false,
+                    restore,
                 };
                 self.lists.entry(spec.id.clone()).or_insert(entry)
             }
@@ -1910,6 +1971,15 @@ impl PluginView {
             let keep: std::collections::HashSet<&String> = new.iter().collect();
             entry.cache.retain(|k, _| keep.contains(k));
             entry.keys = new.clone();
+        }
+        if let Some(pending) = &entry.restore {
+            let (row, offset) = &pending.at;
+            if let Some(item_ix) = entry.keys.iter().position(|key| key == row) {
+                entry.state.scroll_to(ListOffset { item_ix, offset_in_item: *offset });
+                entry.restore = None;
+            } else if pending.expired() {
+                entry.restore = None;
+            }
         }
         (entry.state.clone(), spliced_from)
     }
