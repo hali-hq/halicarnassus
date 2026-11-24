@@ -434,6 +434,16 @@ pub enum Event {
     /// Work the agent runs beside the conversation (background commands,
     /// subagents, …).
     Task(TaskEvent),
+    /// What an API request used (the Usage pane, the session's cost). Send
+    /// it after the request's [`Event::Assistant`], and again whenever the
+    /// figures grow: the last one for a message counts.
+    Usage(RequestUsage),
+    /// What the turn used, per model, subagents included. Send it just
+    /// before the turn's [`Event::Result`].
+    TurnUsage {
+        /// One per model the turn used.
+        models: Vec<ModelUsage>,
+    },
     /// The turn is over.
     Result(TurnResult),
     /// A line the agent wrote to stderr (shown if it exits unexpectedly).
@@ -538,6 +548,8 @@ impl Event {
             ),
             Event::ContextUsage(usage) => ("context_usage", usage.to_json()),
             Event::Task(task) => ("task", task.to_json()),
+            Event::Usage(usage) => ("usage", usage.to_json()),
+            Event::TurnUsage { models } => ("turn_usage", object([("models", models.to_json())])),
             Event::Result(result) => ("result", result.to_json()),
             Event::Stderr { line } => ("stderr", object([("line", line.to_json())])),
             Event::ProcessStarted { pid } => ("process_started", object([("pid", pid.to_json())])),
@@ -871,6 +883,50 @@ pub struct CacheUsage {
 }
 persist!(CacheUsage { read, written_5m, written_1h });
 
+/// Tokens a request (or a turn) used, as the provider counts them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    /// The uncached part of the prompt.
+    pub input: u64,
+    /// Generated.
+    pub output: u64,
+    /// Read from the prompt cache.
+    pub cache_read: u64,
+    /// Written to the cache with the 5-minute lifetime.
+    pub written_5m: u64,
+    /// Written to the cache with the 1-hour lifetime.
+    pub written_1h: u64,
+}
+persist!(TokenCounts { input, output, cache_read, written_5m, written_1h });
+
+/// What one API request used (see [`Event::Usage`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestUsage {
+    /// The message it made, as in [`Event::Assistant`]. Empty: your own
+    /// message streaming now (the last [`Event::MessageStart`]'s), for
+    /// figures that come at the end of its stream.
+    pub message_id: String,
+    /// Set when a subagent (that tool call) made the request.
+    pub parent_tool_use_id: Option<String>,
+    /// The model that answered; `None`: as reported before for the message.
+    pub model: Option<String>,
+    /// What it used.
+    pub tokens: TokenCounts,
+}
+persist!(RequestUsage { message_id, parent_tool_use_id, model, tokens });
+
+/// One model's share of a turn (see [`Event::TurnUsage`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelUsage {
+    /// The model, as the provider names it.
+    pub model: String,
+    /// What the turn used of it.
+    pub tokens: TokenCounts,
+    /// In US dollars; `None` when you don't know.
+    pub cost_usd: Option<f64>,
+}
+persist!(ModelUsage { model, tokens, cost_usd });
+
 /// A message from another session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerMessage {
@@ -1014,6 +1070,25 @@ mod tests {
                 tool_uses: Some(1),
                 last_tool: Some("Read".into()),
             }),
+            Event::Usage(RequestUsage {
+                message_id: "m1".into(),
+                parent_tool_use_id: Some("t".into()),
+                model: Some("opus".into()),
+                tokens: TokenCounts {
+                    input: 1,
+                    output: 2,
+                    cache_read: 3,
+                    written_5m: 4,
+                    written_1h: 5,
+                },
+            }),
+            Event::TurnUsage {
+                models: vec![ModelUsage {
+                    model: "opus".into(),
+                    tokens: TokenCounts { input: 1, ..Default::default() },
+                    cost_usd: Some(0.5),
+                }],
+            },
             Event::Result(TurnResult {
                 is_error: false,
                 subtype: "success".into(),

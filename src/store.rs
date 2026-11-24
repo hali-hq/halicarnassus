@@ -23,6 +23,7 @@ use crate::{
     background::Tasks,
     import::ImportOrigin,
     thread::{CacheState, Item, Outgoing, PermissionRules, ThreadParent},
+    tokens::TokenLog,
 };
 
 pub fn data_dir() -> PathBuf {
@@ -156,6 +157,10 @@ pub struct ThreadSnapshot {
     /// A turn ended that the user hasn't looked at yet.
     #[serde(default)]
     pub finished_unseen: bool,
+    /// Tokens per API request and per turn. Empty for threads saved before
+    /// they were recorded.
+    #[serde(default)]
+    pub tokens: TokenLog,
     pub items: Vec<Item>,
 }
 
@@ -202,6 +207,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub tasks: &'a Tasks,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub finished_unseen: bool,
+    #[serde(skip_serializing_if = "TokenLog::is_empty")]
+    pub tokens: &'a TokenLog,
     pub items: &'a [Item],
 }
 
@@ -588,6 +595,14 @@ pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Now, in unix milliseconds.
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
 }
 

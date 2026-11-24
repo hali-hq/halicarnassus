@@ -420,13 +420,15 @@ impl AppState {
     /// Whether the thread's items changed.
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) -> bool {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
-        let (id, dirty, len, status, pending, unseen) = thread.update(cx, |t, _| {
+        let (id, dirty, len, status, pending, unseen, tokens) = thread.update(cx, |t, _| {
             let dirty = t.take_dirty();
+            let tokens = t.take_tokens_changed();
             // Only a change can add or settle a prompt, but a thread seen for
             // the first time may already be waiting (handed over by a
             // restart in place mid-prompt).
             let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
-            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, t.finished_unseen())
+            let unseen = t.finished_unseen();
+            (t.id.clone(), dirty, t.items.len(), t.status.clone(), pending, unseen, tokens)
         });
         let entry = self.revs.entry(id.clone()).or_default();
         let first_sync = entry.status.is_none();
@@ -439,6 +441,9 @@ impl AppState {
             entry.revs.truncate(from.min(len));
             entry.revs.resize(len, rev);
         }
+        // Token usage comes with the items (`token-usage`), but no item
+        // changed: plugins hear of it, the transcript redraws nothing.
+        let items_changed = items_changed || tokens;
 
         let mut events = Vec::new();
         let had_input = !entry.pending.is_empty();

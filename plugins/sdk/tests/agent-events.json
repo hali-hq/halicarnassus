@@ -224,6 +224,35 @@
     "last_tool": "Read"
   },
   {
+    "type": "usage",
+    "message_id": "m1",
+    "parent_tool_use_id": "t",
+    "model": "opus",
+    "tokens": {
+      "input": 1,
+      "output": 2,
+      "cache_read": 3,
+      "written_5m": 4,
+      "written_1h": 5
+    }
+  },
+  {
+    "type": "turn_usage",
+    "models": [
+      {
+        "model": "opus",
+        "tokens": {
+          "input": 1,
+          "output": 0,
+          "cache_read": 0,
+          "written_5m": 0,
+          "written_1h": 0
+        },
+        "cost_usd": 0.5
+      }
+    ]
+  },
+  {
     "type": "result",
     "is_error": false,
     "subtype": "success",

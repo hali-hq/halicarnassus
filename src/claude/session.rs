@@ -504,7 +504,7 @@ fn spawn_stdout_reader(
             }
             // Anything after the last newline is still a line.
             let rest = std::mem::take(&mut *ctl.partial.lock().unwrap_or_else(|e| e.into_inner()));
-            if let Some(event) = protocol::parse_line(&String::from_utf8_lossy(&rest)) {
+            for event in protocol::parse_events(&String::from_utf8_lossy(&rest)) {
                 ctl.sent.fetch_add(1, Ordering::AcqRel);
                 let _ = tx.unbounded_send(event);
             }
@@ -561,7 +561,7 @@ fn read_lines(
             if line.is_empty() {
                 continue;
             }
-            if let Some(event) = protocol::parse_line(&String::from_utf8_lossy(line)) {
+            for event in protocol::parse_events(&String::from_utf8_lossy(line)) {
                 ctl.sent.fetch_add(1, Ordering::AcqRel);
                 tx.unbounded_send(event).map_err(|_| ())?;
             }

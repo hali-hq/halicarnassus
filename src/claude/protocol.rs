@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::session::CONTEXT_USAGE_REQUEST;
 use crate::agent::protocol::{
     AgentEvent, BlockKind, CacheUsage, CommandInfo, ContentBlock, ContextCategory, ContextKind,
-    ContextUsage, Delta, ModelInfo, PeerMessage, PermissionMode, PermissionRequest, TaskBrief,
-    TaskEvent, ToolResult, TurnResult,
+    ContextUsage, Delta, ModelInfo, ModelUsage, PeerMessage, PermissionMode, PermissionRequest,
+    RequestUsage, TaskBrief, TaskEvent, TokenCounts, ToolResult, TurnResult,
 };
 
 /// The CLI's name for a permission mode (`--permission-mode`, `set_permission_mode`).
@@ -90,18 +90,111 @@ fn parse_task(subtype: &str, msg: &Value) -> Option<TaskEvent> {
 
 /// How a request used the prompt cache, from its `usage`.
 fn parse_cache(usage: &Value) -> CacheUsage {
-    let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
-    let creation = usage.get("cache_creation");
-    let mut cache = CacheUsage {
-        read: n(usage.get("cache_read_input_tokens")),
-        written_5m: n(creation.and_then(|c| c.get("ephemeral_5m_input_tokens"))),
-        written_1h: n(creation.and_then(|c| c.get("ephemeral_1h_input_tokens"))),
-    };
-    // Older CLIs report only the total written (5-minute lifetime).
-    if creation.is_none() {
-        cache.written_5m = n(usage.get("cache_creation_input_tokens"));
+    let tokens = parse_tokens(usage);
+    CacheUsage {
+        read: tokens.cache_read,
+        written_5m: tokens.written_5m,
+        written_1h: tokens.written_1h,
     }
-    cache
+}
+
+/// A request's tokens, from a message's `usage`.
+fn parse_tokens(usage: &Value) -> TokenCounts {
+    let n = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let lifetimes = |c: &Value| {
+        let n = |key| c.get(key).and_then(Value::as_u64).unwrap_or(0);
+        (n("ephemeral_5m_input_tokens"), n("ephemeral_1h_input_tokens"))
+    };
+    // By lifetime: on the usage itself, or (at the end of a stream) per
+    // server-side iteration.
+    let (written_5m, written_1h) =
+        match (usage.get("cache_creation"), usage.get("iterations").and_then(Value::as_array)) {
+            (Some(c), _) => lifetimes(c),
+            (None, Some(iterations)) => iterations
+                .iter()
+                .filter_map(|i| i.get("cache_creation"))
+                .map(lifetimes)
+                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d)),
+            (None, None) => (0, 0),
+        };
+    let (written_5m, written_1h) =
+        with_unsplit(written_5m, written_1h, n("cache_creation_input_tokens"));
+    TokenCounts {
+        input: n("input_tokens"),
+        output: n("output_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        written_5m,
+        written_1h,
+    }
+}
+
+/// One model's tokens, from a `result`'s `model_usage_since_last_result`.
+fn parse_model_tokens(usage: &Value) -> TokenCounts {
+    let n = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (written_5m, written_1h) = with_unsplit(
+        n("cacheCreationEphemeral5mInputTokens"),
+        n("cacheCreationEphemeral1hInputTokens"),
+        n("cacheCreationInputTokens"),
+    );
+    TokenCounts {
+        input: n("inputTokens"),
+        output: n("outputTokens"),
+        cache_read: n("cacheReadInputTokens"),
+        written_5m,
+        written_1h,
+    }
+}
+
+/// Cache writes by lifetime, with whatever of the `total` the split leaves
+/// out (older CLIs report only the total) counted as 5-minute ones.
+fn with_unsplit(written_5m: u64, written_1h: u64, total: u64) -> (u64, u64) {
+    (written_5m + total.saturating_sub(written_5m + written_1h), written_1h)
+}
+
+/// What a line says about token usage: a request's (an `assistant` line,
+/// or the end of the main agent's stream) or a turn's (`result`).
+fn parse_usage(msg: &Value) -> Option<AgentEvent> {
+    let parent = str_field(msg, "parent_tool_use_id");
+    match msg.get("type")?.as_str()? {
+        // The figures as the request started (output tokens so far).
+        "assistant" => {
+            let message = msg.get("message")?;
+            Some(AgentEvent::Usage(RequestUsage {
+                message_id: str_field(message, "id").unwrap_or_default(),
+                parent_tool_use_id: parent,
+                model: str_field(message, "model"),
+                tokens: parse_tokens(message.get("usage")?),
+            }))
+        }
+        // The final figures, for the message streaming now. Subagents'
+        // requests don't stream, so theirs keep the output counted at
+        // the start.
+        "stream_event" if parent.is_none() => {
+            let event = msg.get("event")?;
+            if event.get("type")?.as_str()? != "message_delta" {
+                return None;
+            }
+            Some(AgentEvent::Usage(RequestUsage {
+                tokens: parse_tokens(event.get("usage")?),
+                ..RequestUsage::default()
+            }))
+        }
+        // This turn's share (`modelUsage` has the session's totals). Older
+        // CLIs leave it out: the turn goes without.
+        "result" => {
+            let models = msg.get("model_usage_since_last_result")?.as_object()?;
+            let models = models
+                .iter()
+                .map(|(model, usage)| ModelUsage {
+                    model: model.clone(),
+                    tokens: parse_model_tokens(usage),
+                    cost_usd: usage.get("costUSD").and_then(Value::as_f64),
+                })
+                .collect();
+            Some(AgentEvent::TurnUsage { models })
+        }
+        _ => None,
+    }
 }
 
 /// From a `user` line Claude Code wrote for a peer's message: its `origin`
@@ -154,9 +247,29 @@ fn user_text(content: &Value) -> Option<String> {
     }
 }
 
-/// Parse one stdout line. Returns `None` for messages the UI doesn't need.
+/// Parse one stdout line: its event (`None` for messages the UI doesn't
+/// need), without the token usage [`parse_events`] adds.
 pub fn parse_line(line: &str) -> Option<AgentEvent> {
-    let msg: Value = serde_json::from_str(line).ok()?;
+    parse_message(&serde_json::from_str(line).ok()?)
+}
+
+/// Every event one stdout line makes: its event, and what it says about
+/// token usage. A request's [`AgentEvent::Usage`] follows its
+/// [`AgentEvent::Assistant`]; a turn's [`AgentEvent::TurnUsage`] comes
+/// before its [`AgentEvent::Result`]. Empty for a line that isn't JSON.
+pub fn parse_events(line: &str) -> Vec<AgentEvent> {
+    let Ok(msg) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let usage = parse_usage(&msg);
+    let event = parse_message(&msg);
+    match usage {
+        Some(turn @ AgentEvent::TurnUsage { .. }) => {
+            [Some(turn), event].into_iter().flatten().collect()
+        }
+        usage => [event, usage].into_iter().flatten().collect(),
+    }
+}
+
+fn parse_message(msg: &Value) -> Option<AgentEvent> {
     let ty = msg.get("type")?.as_str()?;
     let parent = msg.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_owned);
 
@@ -727,6 +840,80 @@ mod tests {
     }
 
     /// Lines as CLI 2.1.330 writes them for a background command that was stopped.
+    /// Lines as Claude Code 2.x writes them (`--include-partial-messages`).
+    #[test]
+    fn parses_token_usage() {
+        let tokens = |input, output, cache_read, written_5m, written_1h| TokenCounts {
+            input,
+            output,
+            cache_read,
+            written_5m,
+            written_1h,
+        };
+        // An assistant line: its event, then the request's usage.
+        let assistant = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"claude-haiku-5-5","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":494,"cache_read_input_tokens":23053,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":494},"output_tokens":7}}}"#;
+        let events = parse_events(assistant);
+        assert!(
+            matches!(&events[0], AgentEvent::Assistant { message_id, .. } if message_id == "m1")
+        );
+        assert_eq!(
+            events[1],
+            AgentEvent::Usage(RequestUsage {
+                message_id: "m1".into(),
+                parent_tool_use_id: None,
+                model: Some("claude-haiku-5-5".into()),
+                tokens: tokens(2, 7, 23053, 0, 494),
+            })
+        );
+        // A subagent's, with its tool call.
+        let sub = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"s1","model":"claude-haiku-5-5","content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":11917,"cache_read_input_tokens":0,"output_tokens":1}}}"#;
+        let events = parse_events(sub);
+        let AgentEvent::Usage(usage) = &events[1] else { panic!("{events:?}") };
+        assert_eq!(usage.parent_tool_use_id.as_deref(), Some("toolu_1"));
+        // No split by lifetime (an older CLI): 5-minute.
+        assert_eq!(usage.tokens, tokens(2, 1, 0, 11917, 0));
+        // The end of the main agent's stream: the final output, for the
+        // message streaming now; the split is per iteration.
+        let delta = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":494,"cache_read_input_tokens":23053,"output_tokens":146,"iterations":[{"input_tokens":2,"output_tokens":146,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":494},"type":"message"}]}}}"#;
+        assert_eq!(
+            parse_events(delta),
+            [AgentEvent::Usage(RequestUsage {
+                tokens: tokens(2, 146, 23053, 0, 494),
+                ..Default::default()
+            })]
+        );
+        // Without usage, nothing; a subagent's stream isn't read.
+        assert!(
+            parse_events(r#"{"type":"stream_event","event":{"type":"message_delta"}}"#).is_empty()
+        );
+        assert!(
+            parse_events(
+                &delta.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"t""#)
+            )
+            .is_empty()
+        );
+        let bare = r#"{"type":"assistant","message":{"id":"m","content":[]}}"#;
+        assert_eq!(parse_events(bare).len(), 1, "no usage, no usage event");
+        // The result: the turn's usage per model first, then the result.
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.005,"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"costUSD":0.005}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":25,"cacheReadInputTokens":23606,"cacheCreationInputTokens":515,"costUSD":0.00035196,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":515}}}"#;
+        let events = parse_events(result);
+        assert_eq!(
+            events[0],
+            AgentEvent::TurnUsage {
+                models: vec![ModelUsage {
+                    model: "claude-haiku-5-5".into(),
+                    tokens: tokens(4, 25, 23606, 0, 515),
+                    cost_usd: Some(0.00035196),
+                }]
+            }
+        );
+        assert!(matches!(events[1], AgentEvent::Result(_)));
+        // An older CLI's result: no turn usage (none made up).
+        let old = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01}"#;
+        assert!(matches!(&parse_events(old)[..], [AgentEvent::Result(_)]));
+        assert!(parse_events("not json").is_empty());
+    }
+
     #[test]
     fn parses_task_messages() {
         let task = |line| match parse_line(line) {

@@ -407,15 +407,27 @@ impl Sess {
             };
             blocks.push(ContentBlock::ToolUse { id: call.id.clone(), name, input });
         }
-        env.emit(
-            id,
-            &[Event::Assistant {
+        let mut events = vec![Event::Assistant {
+            message_id: stream.message_id.clone(),
+            parent_tool_use_id: None,
+            blocks,
+            cache: None,
+        }];
+        // The server's prefix cache costs nothing to write: only reads count.
+        if let Some(usage) = stream.usage {
+            events.push(Event::Usage(agent::RequestUsage {
                 message_id: stream.message_id.clone(),
                 parent_tool_use_id: None,
-                blocks,
-                cache: None,
-            }],
-        );
+                model: Some(self.model(env)),
+                tokens: agent::TokenCounts {
+                    input: usage.prompt.saturating_sub(usage.cached),
+                    output: usage.completion,
+                    cache_read: usage.cached,
+                    ..Default::default()
+                },
+            }));
+        }
+        env.emit(id, &events);
         if calls.is_empty() {
             if !self.queued.is_empty() {
                 return self.ask_model(env, id);
