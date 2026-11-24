@@ -46,7 +46,15 @@ const PAGE: usize = 2000;
 /// Commits read again at most when the list is refreshed (after a turn):
 /// well under the host's 4 MB of a process's output, which a list scrolled
 /// deep into a big history would overrun.
-const MAX_REFRESH: usize = 4000;
+/// (A record is about 250 bytes.)
+const MAX_REFRESH: usize = 12_000;
+
+/// How many commits a refresh reads: what's loaded, and at least through
+/// the picked one (so it stays in the list), within [`MAX_REFRESH`].
+fn refresh_count(loaded: usize, picked: Option<usize>) -> usize {
+    let through_pick = picked.map_or(0, |ix| ix + NEAR_END);
+    loaded.max(through_pick).clamp(FIRST_PAGE, MAX_REFRESH)
+}
 /// The next page loads when the picked or drawn rows come this close to the end.
 const NEAR_END: usize = 100;
 const MAX_DIFF_LINES: usize = 20_000;
@@ -143,6 +151,9 @@ struct Repo {
     stale: bool,
     /// Wants the next page.
     more: bool,
+    /// The pick was in the list before a refresh: page on until it is again
+    /// (it may lie past what a refresh reads).
+    refind: bool,
     /// git gave fewer commits than asked: there are no more.
     done: bool,
     /// What git said when the last run failed.
@@ -240,6 +251,11 @@ impl Repo {
         let lost = self.selected.as_ref().is_some_and(|h| !self.index.contains_key(h));
         if self.selected.is_none() || (lost && self.query.searching() && skip == 0) {
             self.selected = self.commits.first().map(|c| c.hash.clone());
+        }
+        // Read again, the pick isn't in the list yet: the next page.
+        self.refind &= lost && !self.done;
+        if self.refind {
+            self.more = true;
         }
         if skip == 0 && !self.query.searching() {
             self.head = self.find_head();
@@ -636,7 +652,9 @@ impl History {
             repo.stale = false;
             repo.more = false;
             repo.generation += 1;
-            (0, repo.commits.len().clamp(FIRST_PAGE, MAX_REFRESH))
+            let picked = repo.selected_ix();
+            repo.refind = picked.is_some() && !repo.query.searching();
+            (0, refresh_count(repo.commits.len(), picked))
         } else if repo.more && !repo.done && repo.loading.is_none() {
             repo.more = false;
             (repo.commits.len(), PAGE)
@@ -1888,6 +1906,29 @@ mod tests {
         repo.take(0, 2, vec![commit("c")]);
         assert_eq!(repo.row_keys(), fresh(&repo));
         assert_eq!(repo.row_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_reads_through_the_pick() {
+        assert_eq!(refresh_count(50, None), FIRST_PAGE);
+        assert_eq!(refresh_count(3000, Some(10)), 3000);
+        assert_eq!(refresh_count(2000, Some(5000)), 5000 + NEAR_END);
+        assert_eq!(refresh_count(50_000, Some(40_000)), MAX_REFRESH);
+    }
+
+    #[test]
+    fn a_pick_lost_by_a_refresh_is_paged_back_to() {
+        let mut repo = Repo::new(false);
+        repo.take(0, 2, vec![commit("a"), commit("b")]);
+        repo.selected = Some("z".into());
+        repo.refind = true;
+        // Read again: two commits, more to come, the pick not among them.
+        repo.take(0, 2, vec![commit("a"), commit("b")]);
+        assert!(repo.refind && repo.more);
+        repo.more = false;
+        repo.take(2, 2, vec![commit("y"), commit("z")]);
+        assert!(!repo.refind && !repo.more);
+        assert_eq!(repo.selected_ix(), Some(3));
     }
 
     #[test]

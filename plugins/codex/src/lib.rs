@@ -124,7 +124,8 @@ enum StopPlan {
     Interrupt,
     /// `turn/start` hasn't answered: interrupt the turn once it has an id.
     WhenStarted,
-    /// No turn yet, but input waits for the thread: drop it and end the turn.
+    /// No turn yet, but input waits for the thread (or there's no thread):
+    /// drop the input and end the turn.
     DropQueued,
     /// Nothing is running.
     Nothing,
@@ -140,10 +141,26 @@ impl Sess {
         match self.turn.as_deref() {
             Some("") => StopPlan::WhenStarted,
             Some(_) if self.thread.is_some() => StopPlan::Interrupt,
-            _ if !self.queued.is_empty() => StopPlan::DropQueued,
+            // No thread: input waits for it, or the host still thinks a turn
+            // runs (it does whenever it sent something); either way only a
+            // Result ends that.
+            _ if !self.queued.is_empty() || self.thread.is_none() => StopPlan::DropQueued,
             _ => StopPlan::Nothing,
         }
     }
+}
+
+/// A turn that can't run: says why, and ends it.
+fn failed_turn(command: &str, error: String) -> Vec<Event> {
+    vec![
+        Event::CommandFailed { command: command.to_owned(), error: error.clone() },
+        Event::Result(agent::TurnResult {
+            is_error: true,
+            subtype: "error".into(),
+            result: Some(error),
+            ..Default::default()
+        }),
+    ]
 }
 
 /// The end of a turn Stop dropped before it started, as Codex reports one it
@@ -296,7 +313,11 @@ impl Codex {
         let Some(thread) = sess.thread.clone() else {
             // Starting or resuming the thread failed: nothing would run it.
             if !sess.starting_thread() {
-                return Err("Codex has no thread to run this in: starting it failed.".into());
+                // The host counts the thread as running once a send is
+                // accepted: only a Result ends that, an error alone wouldn't.
+                let error = "Codex has no thread to run this in: starting it failed.";
+                emit(id, &failed_turn("send", error.to_owned()));
+                return Ok(());
             }
             sess.queued.push(input);
             return Ok(());
@@ -362,7 +383,12 @@ impl Codex {
         match command {
             Command::Send { content } => return self.send(id, rpc::input(&content)),
             Command::Interrupt => match sess.stop_plan() {
-                StopPlan::Interrupt => self.interrupt(id)?,
+                StopPlan::Interrupt => {
+                    // A message that waited for the turn to end (a failed
+                    // steer) mustn't start the next one after a Stop.
+                    sess.queued.clear();
+                    self.interrupt(id)?;
+                }
                 StopPlan::WhenStarted => {
                     sess.interrupt = true;
                     sess.queued.clear();
@@ -523,15 +549,7 @@ impl Codex {
                     if purpose == "thread" {
                         sess.queued.clear();
                     }
-                    vec![
-                        Event::CommandFailed { command: purpose, error: error.clone() },
-                        Event::Result(agent::TurnResult {
-                            is_error: true,
-                            subtype: "error".into(),
-                            result: Some(error),
-                            ..Default::default()
-                        }),
-                    ]
+                    failed_turn(&purpose, error)
                 }
                 _ => vec![Event::CommandFailed { command: purpose, error }],
             };
@@ -978,8 +996,20 @@ mod tests {
     #[test]
     fn stop_drops_input_waiting_for_the_thread() {
         assert_eq!(sess(None, None, 1).stop_plan(), StopPlan::DropQueued);
-        assert_eq!(sess(None, None, 0).stop_plan(), StopPlan::Nothing);
         assert_eq!(sess(Some("t"), None, 0).stop_plan(), StopPlan::Nothing);
+    }
+
+    #[test]
+    fn stop_without_a_thread_ends_the_turn() {
+        // The thread failed to start: Stop still ends what the host runs.
+        assert_eq!(sess(None, None, 0).stop_plan(), StopPlan::DropQueued);
+    }
+
+    #[test]
+    fn a_turn_that_cant_run_ends() {
+        let events = failed_turn("send", "no thread".into());
+        assert!(matches!(&events[0], Event::CommandFailed { command, .. } if command == "send"));
+        assert!(matches!(&events[1], Event::Result(r) if r.is_error));
     }
 
     #[test]
