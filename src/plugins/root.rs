@@ -281,7 +281,7 @@ impl Root {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(spinner("splash"))
+            .child(spinner())
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Building plugins…"))
             .child(
                 div()
