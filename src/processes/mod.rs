@@ -23,7 +23,7 @@
 
 pub mod grants;
 mod registry;
-mod ring;
+pub(crate) mod ring;
 
 use std::{
     collections::{HashMap, HashSet},

@@ -104,6 +104,7 @@ pub mod rt;
 
 pub mod agent;
 mod el;
+pub mod http;
 pub mod import;
 pub mod json;
 pub mod mention;
@@ -373,12 +374,13 @@ impl ManifestBuilder {
     /// `host::file_open` and show them with [`file_view`]; `host::read_file`,
     /// `read_folder`, `watch`), `"write-files"` (`host::write_file`,
     /// `copy_file`, `remove_file`, `screenshot`), `"web"` (open web pages:
-    /// `host::webview_open`) and `"threads"` (drive Claude threads:
+    /// `host::webview_open`), `"local-network"` (HTTP to servers on this Mac
+    /// and the local network, see [`http`]) and `"threads"` (drive Claude threads:
     /// `host::send(_with)`, `queue_message`, `start_thread(_with)`,
     /// `answer_permission`, `answer_question`, `delete_thread`,
     /// `create_plugin`, `move_to_new_worktree`, and `set_mode` or
     /// `set_new_thread_defaults` to a mode other than `Ask`/`Plan`). Built-ins and your copies of them have
-    /// "threads" and "web" without asking. `set_claude_config_dir` needs
+    /// "threads", "web" and "local-network" without asking. `set_claude_config_dir` needs
     /// `"process"`, except for built-ins.
     ///
     /// Two more say what your plugin is and need no approval:

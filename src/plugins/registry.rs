@@ -1804,6 +1804,7 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
                 if !enabled {
                     super::screen::forget_plugin(&id, cx);
                     crate::processes::kill_plugin(&id);
+                    crate::http::close_plugin(&id);
                     crate::textfiles::close_plugin(&id);
                     #[cfg(target_os = "macos")]
                     crate::ui::webview::close_plugin(&id);

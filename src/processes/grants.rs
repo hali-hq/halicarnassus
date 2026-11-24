@@ -12,7 +12,8 @@
 //! [`adopt_legacy`].
 //!
 //! "threads" (driving Claude threads: sending, answering prompts, full
-//! access) and "web" (opening web pages) are the exceptions: built-ins, and
+//! access), "web" (opening web pages) and "local-network" (HTTP to local
+//! servers) are the exceptions: built-ins, and
 //! the user's own copies of them, have them without asking (see
 //! [`trusted_builtin`]). The composer, the conversation and the browser can't
 //! work without them, and they are the app's own UI; asking would only teach
@@ -59,10 +60,20 @@ pub const THREADS: &str = "threads";
 /// network, which nothing else in the sandbox can.
 pub const WEB: &str = "web";
 
+/// The capability HTTP to local servers needs (`http-request`; see
+/// `crate::http`).
+pub const LOCAL_NETWORK: &str = crate::http::CAPABILITY;
+
 /// The capabilities the user is asked about. Any other a manifest names
 /// (`importer`, `agent-provider`) says what the plugin is, not what it may do.
-pub const ASKED: [&str; 5] =
-    [CAPABILITY, crate::textfiles::CAPABILITY, crate::plugins::fs::WRITE, THREADS, WEB];
+pub const ASKED: [&str; 6] = [
+    CAPABILITY,
+    crate::textfiles::CAPABILITY,
+    crate::plugins::fs::WRITE,
+    THREADS,
+    WEB,
+    LOCAL_NETWORK,
+];
 
 fn grant_all() -> bool {
     std::env::var("HAL_GRANT_ALL").is_ok_and(|v| v == "1")
@@ -181,7 +192,7 @@ fn builtins_have(capability: &str, declared: &[String]) -> bool {
     // Code: asking first would hold up every thread.
     let provider =
         capability == CAPABILITY && declared.iter().any(|c| c == crate::agent::plugins::CAPABILITY);
-    capability == THREADS || capability == WEB || provider
+    capability == THREADS || capability == WEB || capability == LOCAL_NETWORK || provider
 }
 
 fn standing(host: &HostState, capability: &str) -> Standing {
@@ -208,9 +219,11 @@ fn standing(host: &HostState, capability: &str) -> Standing {
 /// with no more rights than any plugin, so a thread can't put another in
 /// full access or send messages as the user by driving the composer.
 /// Opening web pages stays: that's what `hal` drives the browser for, and
-/// it gives a thread nothing it can't do itself.
+/// it gives a thread nothing it can't do itself. So does reaching local
+/// servers (a thread can `curl` them), which a local-model provider driven
+/// through `hal` needs.
 fn builtin_right_withheld(capability: &str, driven: bool) -> bool {
-    driven && capability != WEB
+    driven && capability != WEB && capability != LOCAL_NETWORK
 }
 
 /// Where `capability` stands for the calling plugin by its manifest and
@@ -422,6 +435,9 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
             if declined(crate::textfiles::CAPABILITY) {
                 crate::textfiles::close_plugin(&id);
                 crate::plugins::fs::unwatch_plugin(&id);
+            }
+            if declined(LOCAL_NETWORK) {
+                crate::http::close_plugin(&id);
             }
         }
     }
@@ -680,15 +696,17 @@ mod tests {
     use crate::plugins::registry::tests::{entry, registry};
 
     #[test]
-    fn hal_input_withholds_builtins_rights_but_web() {
+    fn hal_input_withholds_builtins_rights_but_web_and_local_network() {
         // The user's own input: every right built-ins have.
-        for capability in [THREADS, WEB, CAPABILITY] {
+        for capability in [THREADS, WEB, LOCAL_NETWORK, CAPABILITY] {
             assert!(!builtin_right_withheld(capability, false));
         }
-        // `hal` input: no driving threads, no provider processes; pages still open.
+        // `hal` input: no driving threads, no provider processes; pages
+        // still open, local servers still answer.
         assert!(builtin_right_withheld(THREADS, true));
         assert!(builtin_right_withheld(CAPABILITY, true));
         assert!(!builtin_right_withheld(WEB, true));
+        assert!(!builtin_right_withheld(LOCAL_NETWORK, true));
     }
 
     #[test]
