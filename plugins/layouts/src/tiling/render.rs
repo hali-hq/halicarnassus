@@ -379,7 +379,10 @@ impl Tiling {
                 .when(!thread.is_empty(), |d| {
                     // A click on it focuses the pane, as on the rest of the
                     // header (a drag stops the press before the host sees it).
-                    let name = name().text_color("text").on_click(action("tile-focus-pane", id));
+                    let name = name()
+                        .text_color("text")
+                        .on_click(action("tile-focus-pane", id))
+                        .cursor(CursorStyle::Arrow);
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
                 })
                 .child(
@@ -409,7 +412,8 @@ impl Tiling {
             None if pane.show == SIDEBAR => div().flex_1(),
             // Click the title to change what the pane shows. It looks like
             // the rest of the header under the pointer, as a window's title
-            // does: no hand, no highlight.
+            // does: no highlight, and the arrow (`on_click` sets the hand, so
+            // every click in the header sets the arrow after it).
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -421,7 +425,8 @@ impl Tiling {
                     name()
                         .text_color("text-muted")
                         .tooltip("Change what this pane shows, or drag to move it")
-                        .on_click(action("tile-menu", id)),
+                        .on_click(action("tile-menu", id))
+                        .cursor(CursorStyle::Arrow),
                 )
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
@@ -465,7 +470,11 @@ impl Tiling {
         // window drag from starting; this way the drag sees it first.
         let row = match thread {
             Some(_) => row,
-            None => div().flex_none().on_click(action("tile-focus-pane", id)).child(row),
+            None => div()
+                .flex_none()
+                .on_click(action("tile-focus-pane", id))
+                .cursor(CursorStyle::Arrow)
+                .child(row),
         };
         row.when(whole, |d| d.draggable(action("pane", id)))
     }
