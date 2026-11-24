@@ -921,10 +921,15 @@ fn swap_in(
         }
         old.call(cx, |p, s| p.call_save_state(s)).ok().flatten()
     });
-    // The new build reads the running one's storage from disk below.
-    if let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {
-        old.state().save_kv(true);
-    }
+    // The new build reads the running one's storage from disk below. If
+    // that save fails too, it starts from the running one's copy instead
+    // (id, storage), so its own saves don't drop what's unsaved.
+    let unsaved_kv = old.as_ref().and_then(|old| {
+        let mut old = old.try_borrow_mut().ok()?;
+        let state = old.state();
+        state.save_kv(true);
+        state.kv_dirty.then(|| (state.plugin_id.clone(), state.kv.clone()))
+    });
     let rt = match runtime::runtime() {
         Ok(rt) => rt,
         Err(err) => return set_error(key, origin, Some(format!("{err:#}")), cx),
@@ -948,7 +953,15 @@ fn swap_in(
         );
         return set_error(key, origin, Some(error), cx);
     }
-    instance.state().kv = config::load_kv(&manifest.id);
+    let carried_kv = match unsaved_kv {
+        Some((id, kv)) if id == manifest.id => {
+            instance.state().kv_dirty = true;
+            Some(kv)
+        }
+        _ => None,
+    };
+    let carries_kv = carried_kv.is_some();
+    instance.state().kv = carried_kv.unwrap_or_else(|| config::load_kv(&manifest.id));
     instance.state().source = Some((origin, key.to_owned()));
     // Lines about the crate (its build) belong to the plugin.
     crate::log::alias(key, &manifest.id);
@@ -972,6 +985,11 @@ fn swap_in(
     // It runs as its plugin from here on: what `kv-set` changes is saved. An
     // instance turned away above is dropped with its storage unsaved.
     instance.state().kv_adopted = true;
+    // Its unsaved storage is this one's to save now; the old build, dropped
+    // below, would only save an older copy over it.
+    if carries_kv && let Some(Ok(mut old)) = old.as_ref().map(|old| old.try_borrow_mut()) {
+        old.state().kv_dirty = false;
+    }
     let mut effects = std::mem::take(&mut instance.state().effects);
     let plugin_id = manifest.id.clone();
     // What a hidden built-in's `init` asks for would act for its copy, as

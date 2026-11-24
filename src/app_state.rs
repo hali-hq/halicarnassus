@@ -67,6 +67,21 @@ fn requeue_archived(writes: &mut Vec<ThreadWrite>, failed: ThreadWrite) {
     }
 }
 
+/// The newest of thread `id`'s copies `queued` or `in_flight` (see
+/// [`AppState::archived_copy`]): the one latest in the order of writes, and
+/// a queued one without a place yet is newer than any.
+fn newest_copy<'a>(
+    id: &str,
+    queued: &'a [ThreadWrite],
+    in_flight: &'a [(u64, ThreadWrite)],
+) -> Option<&'a ThreadWrite> {
+    queued
+        .iter()
+        .chain(in_flight.iter().map(|(_, write)| write))
+        .filter(|w| w.id == id)
+        .max_by_key(|w| w.seq.unwrap_or(u64::MAX))
+}
+
 /// The unreadable threads among a project's `kept` ones (id, whether it's
 /// unreadable), in order, each before the next one kept.
 fn unreadable_among(kept: &[(&str, bool)]) -> Vec<Unreadable> {
@@ -171,6 +186,10 @@ pub struct AppState {
     /// Threads archived since the last save, written out with it: they're no
     /// longer in a project, so the save wouldn't see them otherwise.
     archived_writes: Vec<ThreadWrite>,
+    /// Copies of the `archived_writes` a batch is writing now, with the
+    /// batch's `seq` (each copy's own place set), until it's done: until
+    /// then they may be the only copy (see [`AppState::archived_copy`]).
+    archiving: Vec<(u64, ThreadWrite)>,
     save_task: Option<Task<()>>,
     /// Live threads a save couldn't write, until `retry_task` puts them back
     /// in line (see [`AppState::save_failed`]). Archived ones go straight
@@ -215,6 +234,7 @@ impl AppState {
             archived: Vec::new(),
             deleted: Vec::new(),
             archived_writes: Vec::new(),
+            archiving: Vec::new(),
             save_task: None,
             unsaved: Vec::new(),
             retry_task: None,
@@ -881,18 +901,18 @@ impl AppState {
             .iter()
             .position(|a| a.id == id)
             .ok_or_else(|| format!("No archived thread {id}."))?;
-        // Archived moments ago: the file may not be written yet.
-        let snapshot = match self.archived_writes.iter().position(|w| w.id == id) {
-            Some(w) => {
-                let bytes = self.archived_writes.remove(w).bytes;
-                serde_json::from_slice(&bytes).map_err(|err| err.to_string())?
-            }
+        // Archived moments ago, or its save failed: the file may not have
+        // its newest copy yet.
+        let snapshot = match self.archived_copy(id) {
+            Some(write) => serde_json::from_slice(&write.bytes).map_err(|err| err.to_string())?,
             None => match store::load_thread(id) {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return Err(format!("Thread {id} has no file.")),
                 Err(err) => return Err(format!("Couldn't read thread {id}'s file: {err}")),
             },
         };
+        // Live again: saved from what it holds from now on.
+        self.archived_writes.retain(|w| w.id != id);
         let entry = self.archived.remove(ix);
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
@@ -1152,18 +1172,32 @@ impl AppState {
                 if batch.is_empty() {
                     return;
                 }
+                let seq = batch.seq();
                 cx.spawn(async move |this, cx| {
                     let written = cx.background_spawn(async move { batch.write() }).await;
-                    this.update(cx, |this, cx| match written {
-                        Ok(()) => this.saved(cx),
-                        Err(err) => this.save_failed(err, cx),
-                    })
-                    .ok();
+                    this.update(cx, |this, cx| this.batch_done(seq, written, cx)).ok();
                 })
                 .detach();
             })
             .ok();
         }));
+    }
+
+    /// Batch `seq` is written (or not): its archived copies are on disk now,
+    /// or back in `archived_writes`.
+    fn batch_done(&mut self, seq: u64, written: Result<(), SaveError>, cx: &mut Context<Self>) {
+        self.archiving.retain(|(batch, _)| *batch != seq);
+        match written {
+            Ok(()) => self.saved(cx),
+            Err(err) => self.save_failed(err, cx),
+        }
+    }
+
+    /// The newest copy of archived thread `id` that may not be on disk:
+    /// queued (`archived_writes`) or being written (`archiving`). `None` if
+    /// there's none, or the file is newer (a later write superseded it).
+    fn archived_copy(&self, id: &str) -> Option<&ThreadWrite> {
+        newest_copy(id, &self.archived_writes, &self.archiving).filter(|w| !w.superseded())
     }
 
     /// A save went through. If saves had been failing: with nothing waiting
@@ -1233,10 +1267,11 @@ impl AppState {
                 if !self.unsaved.contains(&write.id) {
                     self.unsaved.push(write.id);
                 }
-            } else if self.archived.iter().any(|a| a.id == write.id) {
+            } else if self.archived.iter().any(|a| a.id == write.id) && !write.superseded() {
                 requeue_archived(&mut self.archived_writes, write);
             }
-            // Otherwise it's been deleted since.
+            // Otherwise it's been deleted since, or a later write (of a
+            // newer copy) replaced it.
         }
     }
 
@@ -1274,19 +1309,41 @@ impl AppState {
     /// threads in `keep` (on screen, or active) are saved too, so the new
     /// build has them, under the same ids, for the drafts it hands back.
     pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
-        self.collect_save(true, keep, cx).write().map_err(|err| {
-            let error = anyhow::anyhow!("{err}");
-            self.save_failed(err, cx);
-            error
-        })
+        let batch = self.collect_save(true, keep, cx);
+        let seq = batch.seq();
+        let written = batch.write();
+        let result = written.as_ref().map_err(|err| anyhow::anyhow!("{err}")).copied();
+        self.batch_done(seq, written, cx);
+        result
     }
 
     /// Serialize the index and every changed thread (all threads if `all`).
     /// Empty threads are left out, except plugin threads and those in `keep`.
     fn collect_save(&mut self, all: bool, keep: &[String], cx: &mut App) -> SaveBatch {
         let mut batch = SaveBatch::start();
+        let seq = batch.seq();
         batch.deleted = std::mem::take(&mut self.deleted);
-        batch.threads = std::mem::take(&mut self.archived_writes);
+        // Archived threads' bytes stay reachable while this batch writes
+        // them (unarchiving, a failed write: see `archived_copy`)...
+        let archived = std::mem::take(&mut self.archived_writes);
+        if all {
+            // ...and a final save (restart, quit) writes those of batches
+            // still writing, which the exit may cut short: in their places,
+            // so not over a newer copy.
+            let fresh = |id: &str| archived.iter().any(|w| w.id == id);
+            let in_flight = self.archiving.iter().map(|(_, w)| w);
+            batch.threads.extend(
+                in_flight
+                    .filter(|w| !fresh(&w.id) && self.archived.iter().any(|a| a.id == w.id))
+                    .cloned(),
+            );
+        }
+        self.archiving.extend(
+            archived
+                .iter()
+                .map(|w| (seq, ThreadWrite { seq: Some(w.seq.unwrap_or(seq)), ..w.clone() })),
+        );
+        batch.threads.extend(archived);
         let mut index = Index::default();
         for project in &self.projects {
             let mut ids = Vec::new();
@@ -1494,6 +1551,24 @@ mod tests {
             unreadable_among(&kept),
             [before("u1", Some("c")), before("u2", Some("u3")), before("u3", None)]
         );
+    }
+
+    #[test]
+    fn unarchiving_takes_the_newest_copy_queued_or_in_flight() {
+        let write = |id: &str, bytes: &str, seq: Option<u64>| ThreadWrite {
+            id: id.into(),
+            bytes: bytes.into(),
+            seq,
+        };
+        // A failed v1 (batch 5) back in the queue; v2 being written (batch 6).
+        let queued = [write("a", "v1", Some(5)), write("b", "b", None)];
+        let in_flight = [(6, write("a", "v2", Some(6))), (6, write("c", "c", Some(6)))];
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v2");
+        assert_eq!(newest_copy("c", &queued, &in_flight).unwrap().bytes, b"c");
+        assert_eq!(newest_copy("x", &queued, &in_flight), None);
+        // Archived again since: newer than anything with a place.
+        let queued = [write("a", "v3", None)];
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v3");
     }
 
     #[test]
