@@ -169,7 +169,7 @@ impl AppState {
         }
         this.restore(&index, cx);
         this.archived = index.archived;
-        crate::handoff::discard_unclaimed_threads();
+        crate::handoff::discard_unclaimed();
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
         match (explicit_project, restored) {

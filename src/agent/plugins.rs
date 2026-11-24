@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -65,6 +65,9 @@ static ENDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default)
 
 /// Commands on their way to plugins (see [`init`]).
 static OUTBOX: OnceLock<UnboundedSender<Delivery>> = OnceLock::new();
+
+/// Commands queued in [`OUTBOX`] and not yet delivered (see [`commands_pending`]).
+static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -115,6 +118,7 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(delivery) = rx.next().await {
             cx.update(|cx| deliver(delivery, cx));
+            PENDING.fetch_sub(1, Ordering::AcqRel);
         }
     })
     .detach();
@@ -141,11 +145,19 @@ fn deliver(delivery: Delivery, cx: &mut App) {
 }
 
 fn queue(delivery: Delivery) -> anyhow::Result<()> {
-    OUTBOX
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?
-        .unbounded_send(delivery)
-        .map_err(|err| anyhow::anyhow!("provider plugins have stopped: {err}"))
+    let outbox = OUTBOX.get().ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?;
+    PENDING.fetch_add(1, Ordering::AcqRel);
+    outbox.unbounded_send(delivery).map_err(|err| {
+        PENDING.fetch_sub(1, Ordering::AcqRel);
+        anyhow::anyhow!("provider plugins have stopped: {err}")
+    })
+}
+
+/// Whether commands are still on their way to plugins. A restart in place
+/// waits for them: the queue lives only in memory, so the new build would
+/// never deliver them.
+pub fn commands_pending() -> bool {
+    PENDING.load(Ordering::Acquire) > 0
 }
 
 // ---- Host functions ---------------------------------------------------------------
